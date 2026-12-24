@@ -12,11 +12,12 @@
 
 use core::marker::PhantomData;
 
+use crate::ops::VRF;
 use crate::ops::linear::decode::Coded;
 use crate::ops::linear::kernel::{Contraction, Rounded};
 use crate::ops::linear::quantize::{Group, Quantization};
+use crate::ops::linear::tiling;
 use crate::ops::normalization::Spread;
-use crate::specialize::{VRF, contraction};
 use crate::tensor::form::BlockScaled;
 use crate::tensor::form::nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16};
 use crate::tensor::memory::Memory;
@@ -38,7 +39,7 @@ struct Chunk<I>(PhantomData<I>);
 
 impl<I: AxisName> AxisName for Chunk<I> {
     const NAME: Ident = Ident::new("Chunk");
-    const SIZE: usize = I::SIZE / contraction::parts(I::SIZE);
+    const SIZE: usize = I::SIZE / tiling::parts(I::SIZE);
 }
 
 /// Output rows one slice owns: its cluster's half of the output over the cluster's owners.
@@ -57,7 +58,7 @@ struct Height<I, O>(PhantomData<(I, O)>);
 
 impl<I: AxisName, O: AxisName> AxisName for Height<I, O> {
     const NAME: Ident = Ident::new("Height");
-    const SIZE: usize = contraction::height(Owned::<I, O>::SIZE, Chunk::<I>::SIZE);
+    const SIZE: usize = tiling::height(Owned::<I, O>::SIZE, Chunk::<I>::SIZE);
 }
 
 type Width<I> = Symbol<Chunk<I>>;

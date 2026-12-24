@@ -4,17 +4,15 @@
 //! E4M3 scale, adds a row's blocks, divides by the tensor scale and adds the slices that hold parts
 //! of the row. The live rows of a launch through such a weight are a todo.
 //!
-//! - A row splits into the input parts [`contraction::summed_parts`] derives, each in a slice.
-//! - Each cluster keeps half of the outputs in the blocks [`contraction::summed_blocks`] derives, a
+//! - A row splits into the input parts [`tiling::summed_parts`] derives, each in a slice.
+//! - Each cluster keeps half of the outputs in the blocks [`tiling::summed_blocks`] derives, a
 //!   block's parts in adjacent slices; the slices no block fills idle.
 
 use super::Vector;
 use crate::Module;
+use crate::ops::SLICES;
+use crate::ops::linear::tiling::{self, SUMMED};
 use crate::ops::normalization::Spread;
-use crate::specialize::{
-    SLICES,
-    contraction::{self, SUMMED},
-};
 use crate::tensor::form::BlockScaled;
 use crate::tensor::form::nvfp4::{Held, Scale, Scales, Summed, W4A16};
 use crate::tensor::memory::Memory;
@@ -28,7 +26,7 @@ struct Parts<I>(std::marker::PhantomData<I>);
 
 impl<I: AxisName> AxisName for Parts<I> {
     const NAME: Ident = Ident::new("Parts");
-    const SIZE: usize = contraction::summed_parts(I::SIZE);
+    const SIZE: usize = tiling::summed_parts(I::SIZE);
 }
 
 /// Blocks each cluster keeps.
@@ -37,7 +35,7 @@ struct Blocks<I, O>(std::marker::PhantomData<(I, O)>);
 
 impl<I: AxisName, O: AxisName> AxisName for Blocks<I, O> {
     const NAME: Ident = Ident::new("Blocks");
-    const SIZE: usize = contraction::summed_blocks(I::SIZE, O::SIZE);
+    const SIZE: usize = tiling::summed_blocks(I::SIZE, O::SIZE);
 }
 
 /// Slices of a block's span no part fills, so the blocks span a cluster's slices.
@@ -338,7 +336,7 @@ mod tests {
     /// and one that 256 split takes every slice.
     #[test]
     fn derives_the_widest_tiling() {
-        use crate::specialize::contraction::{summed_blocks, summed_parts};
+        use crate::ops::linear::tiling::{summed_blocks, summed_parts};
         let tiling = |i, o| (summed_parts(i), summed_blocks(i, o));
         assert_eq!(tiling(3840, 15360), (1, 128));
         assert_eq!(tiling(15360, 3840), (4, 32));

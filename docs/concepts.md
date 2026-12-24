@@ -23,17 +23,17 @@ Four limits come from compilation:
 
 A step split into several calls runs them one after another, so its time grows with its rows.
 
-## The framework and the engine
+## The framework and furiosa-opt-models
 
-The framework decides which requests run in each step; the plugin turns that step into engine calls, and the engine runs them on the device.
+The framework decides which requests run in each step; the plugin turns that step into furiosa-opt-models calls, and furiosa-opt-models runs them on the device.
 A step of greedy requests takes its tokens from the device; the plugins refuse a request that needs token scores or changes the token distribution, since a decoder's calls return no scores yet.
-[Integrating frameworks](engine/frameworks.md) gives each framework's eligibility rules, and [Architecture](design/architecture.md#boundaries) states what each part owns.
+[Integrating frameworks](develop/frameworks.md) gives each framework's eligibility rules, and [Architecture](design/architecture.md#boundaries) states what each part owns.
 
 ## Calls are asynchronous
 
-An engine call checks its inputs, submits its launches and returns device tensors before they finish, as PyTorch and JAX calls do.
+A furiosa-opt-models call checks its inputs, submits its launches and returns device tensors before they finish, as PyTorch and JAX calls do.
 Only copies to the host and explicit waits block, so the next step is prepared while the device still runs the current one.
-[Using the engine](engine/usage.md#run-calls-asynchronously) lists the calls that wait.
+[Using furiosa-opt-models from Python](serving/python.md#run-calls-asynchronously) lists the calls that wait.
 
 ## Refusals come first
 

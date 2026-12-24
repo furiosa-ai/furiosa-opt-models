@@ -12,7 +12,7 @@ use crate::modules::feedforward::moe::Normalize;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::{attention, feedforward};
-use crate::ops::attention::Attention;
+use crate::ops::attention::{Attention, Strategy};
 use crate::ops::embedding;
 use crate::ops::index::scatter::Scatter;
 use crate::ops::pointwise::activation::Silu;
@@ -25,7 +25,6 @@ use crate::ops::{
     linear::{Affine, Experts},
     normalization::RmsNorm,
 };
-use crate::specialize::attention::Strategy;
 use crate::tensor::form::Weight;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Memory;

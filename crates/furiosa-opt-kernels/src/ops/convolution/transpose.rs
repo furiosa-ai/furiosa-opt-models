@@ -13,9 +13,9 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Blocks, Frames, Groups, LEAD, Pads, Phase, Stereo, Window};
+use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Lag, Packet, Split, Term};
 use crate::Module;
-use crate::specialize::convolution::{Narrow, Strategy};
 use crate::tensor::form::Weight;
 use crate::tensor::parallel::Chip;
 

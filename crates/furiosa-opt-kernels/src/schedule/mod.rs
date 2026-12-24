@@ -3,6 +3,4 @@
 //!
 //! - [`decoder`]: a decoder's family loops over its layers and its row tiles.
 
-pub mod decoder;
-
-pub use decoder::{Decoder, Tokenwise};
+pub(crate) mod decoder;

@@ -13,12 +13,12 @@ use crate::modules::feedforward::glu::Glu;
 use crate::modules::language::Greedy;
 use crate::modules::parallel::RowParallel;
 use crate::ops;
+use crate::ops::attention::Strategy;
 use crate::ops::collective::AllGather;
 use crate::ops::linear::{self, fp8};
 use crate::ops::pointwise::multiply::Multiply;
 use crate::ops::pointwise::multiply::{QueryScale, Temperature};
 use crate::ops::rotary;
-use crate::specialize::attention::Strategy;
 use crate::tensor::axis;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::parallel::Chip;
@@ -36,6 +36,25 @@ pub mod attention;
 pub mod hybrid;
 pub mod launch;
 pub mod recurrent;
+
+/// How a decode call of a model is compiled today, by the model's size: the rows of a call, the
+/// history each row attends, and the envelope one launch of the catalog model is compiled for.
+pub trait Decode {
+    /// The rows a call runs at most when each attends its whole history as a work item.
+    type Rows: AxisName;
+    /// The 512-key windows of history a row attends at most: the context the model is compiled
+    /// for.
+    type Windows: AxisName;
+    /// The rows of a launch; a runtime count of them is live.
+    type Capacity: AxisName;
+    /// The rows attention reads and writes: a chunk's last query tile reaches up to one tile past
+    /// the launch's rows.
+    type Reach: AxisName;
+    /// The prompt chunks of a launch.
+    type Sequences: AxisName;
+    /// The rotary tiles of a launch's rows.
+    type Slots: AxisName;
+}
 
 /// A decoder's declaration, holding no parameters: its geometry, cache scalar, placement `P`, the
 /// [`Query`] pass, rotated coordinates, call [`Envelope`] and loaded `Composition`.

@@ -33,6 +33,7 @@ use crate::load::{self, Quantization};
 use crate::registry::{Class, Implementation};
 use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias, dtype};
 use furiosa_opt_kernels::Module;
+use furiosa_opt_kernels::models::decoder::Decode;
 use furiosa_opt_kernels::models::decoder::attention::qwen3::{LmHead, fp8};
 use furiosa_opt_kernels::models::decoder::attention::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, llama,
@@ -47,7 +48,6 @@ use furiosa_opt_kernels::modules::lora::{Rank, States};
 use furiosa_opt_kernels::ops::attention::full::paged::{Tiling, chunks::Masks};
 use furiosa_opt_kernels::ops::index::table::BlockIndex;
 use furiosa_opt_kernels::ops::linear::affine::{COLUMNS, Columns};
-use furiosa_opt_kernels::specialize::attention::Decode;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks as CacheBlocks};
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::parallel::Chip;

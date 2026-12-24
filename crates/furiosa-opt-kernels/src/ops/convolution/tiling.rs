@@ -3,14 +3,12 @@
 //! slice, rows a slice and output slabs in turn), each the choice the slice's register file and
 //! device memory allow.
 
-#![deny(clippy::arbitrary_source_item_ordering)]
-
 use core::marker::PhantomData;
 use core::mem;
 
 use furiosa_opt_std::prelude::*;
 
-use super::{SLICES, TRF};
+use crate::ops::{SLICES, TRF};
 
 /// How a convolution's contraction maps onto a slice's lanes.
 pub(crate) enum Strategy {

@@ -22,8 +22,7 @@ pub use module::{Module, Named};
 pub mod models;
 pub mod modules;
 pub mod ops;
-pub mod schedule;
-pub mod specialize;
+pub(crate) mod schedule;
 pub mod tensor;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -43,21 +42,22 @@ pub mod tests {
     #[cfg(test)]
     use tokio::sync::Mutex;
 
-    const GATE: &str = "/tmp/furiosa-rngd-gate.lock";
+    const GATE: &str = "furiosa-rngd-gate.lock";
     const POLL: Duration = Duration::from_millis(50);
     const TIMEOUT: Duration = Duration::from_secs(600);
 
     /// Opens a device of `topology`, queueing behind a host lock until enough chips are free.
     pub fn open(topology: Topology) -> Device {
+        let gate_path = std::env::temp_dir().join(GATE);
         let gate = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(GATE)
-            .unwrap_or_else(|error| panic!("opening {GATE}: {error}"));
+            .open(&gate_path)
+            .unwrap_or_else(|error| panic!("opening {}: {error}", gate_path.display()));
         gate.lock()
-            .unwrap_or_else(|error| panic!("locking {GATE}: {error}"));
+            .unwrap_or_else(|error| panic!("locking {}: {error}", gate_path.display()));
         let start = Instant::now();
         loop {
             match Device::new(topology) {
@@ -81,18 +81,6 @@ pub mod tests {
     #[cfg(test)]
     #[device(chip = 1)]
     pub(crate) fn forward<M, Args, O>(device: &mut Device, module: &M, args: Args) -> O
-    where
-        M: DeviceSend + Module<Args, Output = O>,
-        Args: DeviceSend,
-        O: DeviceOutput,
-    {
-        module.forward(device, args)
-    }
-
-    /// `forward` on four chips.
-    #[cfg(test)]
-    #[device(chip = 4)]
-    pub(crate) fn four<M, Args, O>(device: &mut Device, module: &M, args: Args) -> O
     where
         M: DeviceSend + Module<Args, Output = O>,
         Args: DeviceSend,

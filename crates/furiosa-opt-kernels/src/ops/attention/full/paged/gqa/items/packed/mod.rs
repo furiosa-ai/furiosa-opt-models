@@ -14,7 +14,7 @@
 //! - A packed row is one item: a row longer than a cluster's columns hold is wide.
 
 use super::*;
-use crate::specialize::attention::WAVES;
+use crate::ops::attention::WAVES;
 use std::io;
 
 mod attend;

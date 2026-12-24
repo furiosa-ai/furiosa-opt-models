@@ -78,7 +78,7 @@ FURIOSA_VISIBLE_CHIPS: `a` is not a chip index
 ValueError: Non-integer device ID 'a' is not supported by cpu.
 ```
 
-The engine's `Placement.visible`, which both plugins open their chips with, and the runtime's automatic placement read `FURIOSA_VISIBLE_CHIPS` as comma-separated chip numbers, such as `0,1` ([Environment variables](environment.md)); vLLM also reads it when it applies `--device-ids`.
+furiosa-opt-models' `Placement.visible`, which both plugins open their chips with, and the runtime's automatic placement read `FURIOSA_VISIBLE_CHIPS` as comma-separated chip numbers, such as `0,1` ([Environment variables](environment.md)); vLLM also reads it when it applies `--device-ids`.
 
 ### Too few chips are listed
 
@@ -103,7 +103,7 @@ Run a forward test, whose harness installs one ([Reproduce a benchmark](../devel
 ### Every request fails after one error
 
 A device launch failed, which fails the device: every later call on it raises `RuntimeError`.
-Restart the server and resubmit the affected requests; with the engine API, follow [Errors and limits](../engine/usage.md#errors-and-limits).
+Restart the server and resubmit the affected requests; with the furiosa-opt-models API, follow [Errors and limits](../serving/python.md#errors-and-limits).
 
 ## Benchmarks
 

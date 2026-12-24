@@ -2,9 +2,8 @@ use crate::Module;
 use crate::tensor::{axis::Lanes, live::Live, mapping::Rows as Layout};
 use furiosa_opt_std::prelude::*;
 
-use super::{Attention, Chip, KeyValue, TileGroups};
+use super::{Attention, Chip, KeyValue, Strategy, TileGroups};
 use crate::ops::index::table::{BlockCounts, BlockIndex};
-use crate::specialize::attention::Strategy;
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::scalar::{F32, Value};
 use std::marker::PhantomData;

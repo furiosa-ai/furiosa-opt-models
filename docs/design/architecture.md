@@ -1,96 +1,190 @@
 # Architecture
 
-The three components between a checkpoint and a serving call, and which way dependencies point.
+How a checkpoint becomes a serving call, from the serving framework down to the device, and which way dependencies point.
 Each concept has one owner. For API details, see [Python reference](../reference/python.md) and [Model composition](../develop/compose.md).
 
-## Boundaries
+## Overview
 
-| Component | Responsibility | Public trait(s) | Key API surface | Leaves to others |
-| --- | --- | --- | --- | --- |
-| `furiosa-opt-kernels` (device kernels) | Pure device numerical ops, reusable modules, sized model trees, schedules, and hardware tile constants | `Module<Args>` (the only public device trait), `Memory` (`Hbm`, `&X`, `Layered<N, X>`, `StackedTensor`) | `ops/`, `modules/`, `models/`, `schedule/`, `specialize/`, `tensor/` | Checkpoint I/O, host staging, registry, batching, serving |
-| `furiosa-opt-models` (host serving) and `furiosa-opt-python` (PyO3 binding, `furiosa_opt_models` wheel) | Checkpoint loading, config validation, registry, memory lifecycle, KV cache, batch planning, model roots, Python bindings and `.pyi` stubs | None at the crate root; `checkpoint::{Load, Tree}` are crate-internal | `Checkpoint`, `LoadError`, `Tensor<M>`, `Cache`, `Batch`, `Adapter<M>`, `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, `Diffusion`, `to_host`, `to_hbm`, `replace`, `overwrite` | Device vISA, request scheduling, cache block allocation, sampling, framework policy |
-| Framework integrations (`furiosa-opt-vllm`, `furiosa-opt-sglang`, `furiosa-opt-serve`) | Serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, HTTP and OpenAI API | Framework plugin interfaces | Platform and model-runner adapters that call `furiosa_opt_models` | Device kernels, checkpoint packing, HBM layout |
+A serving call enters at the top and descends one layer at a time.
+Weights take the same path once, at load.
 
-No component reaches back up. Every public type in `furiosa-opt-models` serves standalone Rust frontends, C-ABI plugins, and Python framework adapters alike.
+```text
+Framework integrations    furiosa-opt-vllm, furiosa-opt-sglang
+        │  requests in, tokens out; checkpoint paths in
+        ▼
+Host serving              furiosa-opt-python (1:1 FFI) ──▶ furiosa-opt-models
+        │  launch(entry, (device, &module, args))
+        ▼
+Device kernels            furiosa-opt-kernels (Module<Args>, device vISA)
+        │
+        ▼
+RNGD SDK / Runtime
+```
 
-## 1. Device kernels (`furiosa-opt-kernels`)
+Dependencies point down only. No layer calls up, and each layer below works without the layers above it.
+A Rust caller can drive host serving directly, and a device kernel runs with no checkpoint at all.
 
-Pure device computation. This component has no checkpoint I/O, weight loading, host staging, serving, or Python dependency.
+## Terms
 
-- **Trait:** every device computation implements `furiosa_opt_kernels::Module<Args>`, whose `forward` takes the device and one `args` value ([The `Module` contract](../develop/compose.md#the-module-contract)).
-- **Memory:** `Memory` is implemented by `Hbm` (device tensors), by borrowed `&X` for kernel execution, and by `Layered<N, X>`, which stacks `N` layers as a `StackedTensor`.
-- **Modules:** `ops/` holds leaf operations, the scheduler's targets. `modules/` holds domain blocks such as `Attention`, `Residual`, and the layer stacks `Layers` and `Interleave`. `models/` holds sized model definitions that fix constants and bind an upstream architecture to those modules.
-- **Schedules:** `schedule/` and `specialize/` hold tile constants and specialization. Offline schedule generation (`tools/furiosa-opt-scheduler`) sits strictly below `Module::forward`, so schedule changes never alter serving signatures.
-- **Composition:** decoders run plain loops over layers and row tiles that meet only at attention ([Execution order](../develop/compose.md#execution-order)).
-- **Checked:** shapes, dtypes, and mappings are verified at compile time with no CPU fallback.
+Every section below uses the terms in this section.
+Read them first.
 
-Kernels are built bottom-up and meet the host at the `#[device]` launch boundary.
+### Memory states
 
-## 2. Host serving (`furiosa-opt-models`)
+A tensor's type parameter names the memory it lives in, and the same weights move through three states.
 
-Executes `furiosa-opt-kernels` trees from the host, one device launch at a time, across `Storage`, `Host`, and `Hbm`.
+| State | Holds | Callable |
+| --- | --- | --- |
+| `Storage` | A validated load plan. No weight bytes are loaded. | No |
+| `Host` | Weights in kernel layout, in host memory | No |
+| `Hbm` | Weights in device HBM | Yes, a call runs on a device |
 
-### Checkpoint and loading
+### Model taxonomy
 
-`checkpoint::Load` and `checkpoint::Tree` are crate-internal traits. They are not part of the crate's public surface.
-
-- **Checkpoint:** maps a directory's tensors and config, or wraps in-memory `Tensor<Storage>` values, without choosing an architecture. A directory is one model (`.safetensors` beside `config.json`) or a pipeline (`model_index.json` naming a folder per component, whose tensor names take the folder path as a prefix). Malformed files, byte-length mismatches, and duplicate tensor names are refused at open time. No weight bytes are read until a load converts and stages them ([`checkpoint.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/checkpoint.rs)).
-- **Load:** `checkpoint::Load` maps a checkpoint to `Storage`. It parses unstructured checkpoints into kernel layouts (packing, sharding, tied storage, stacked layer backings, and online quantization), failing with `LoadError` ([Weights and loading](../develop/compose.md#weights-and-loading)).
-- **Tree:** `checkpoint::Tree` moves leaves between `Storage`, `Host`, and `Hbm`.
-
-### Registry and pre-weight sizing
-
-The registry resolves a checkpoint's config and caller options into a `Storage` root without opening a device or reading weights.
-
-- **Single source of truth:** every upstream architecture appears once with its compiled implementations or an explicit refusal ([The model registry](../develop/compose.md#the-model-registry)).
-- **Pre-weight sizing:** opening in `Storage` fixes the exact chip count and cache spec while HBM is still empty, so callers can allocate contiguous KV caches before uploading weights.
-- **Early refusal:** unknown architectures fail as invalid, and refused architectures or unsupported choices fail as unsupported before any weight is read.
-
-#### Model terms
-
-Four orthogonal terms classify models across code, registry, and docs:
+Four orthogonal terms classify a model across code, registry, and docs.
+Each term varies independently of the others.
 
 | Term | Meaning | Examples | Owner |
 | --- | --- | --- | --- |
-| `model_kind` | Execution contract (1:1 with public struct) | `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, `Diffusion` | `furiosa-opt-models`, `furiosa-opt-python` |
+| `model_kind` | Execution contract, one per public struct | `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, `Diffusion` | `furiosa-opt-models`, `furiosa-opt-python` |
 | `model_type` | Upstream model lineage (`config.json:"model_type"`) | `qwen3`, `llama`, `deepseek_v4`, `gemma4`, `wan` | `furiosa-opt-kernels` |
 | `architecture` | Upstream concrete class (`architectures` / `_class_name`) | `Qwen3ForCausalLM`, `ExaoneMoEForCausalLM`, `MiniMaxH3Pipeline` | `furiosa-opt-models` registry |
 | `task` | Serving or benchmark workload | `text`, `embedding`, `reranking`, `audio`, `video` | Frontends, docs, CI |
 
-### Memory lifecycle
+## Boundaries
 
-- **Memory (`Storage` / `Host` / `Hbm`):** `Storage` holds a validated load plan with zero bytes loaded. `Host` holds kernel-laid-out shared weights and is not callable. `Hbm` executes calls on a device.
-- **Memory transitions (`to_host` / `to_hbm`):** inherent methods on tensors and model roots move already kernel-laid-out values losslessly between `Host` and `Hbm`. They complement `checkpoint::Tree`.
-- **Weight updates (`replace` vs. `overwrite`):** `replace` builds a new handle while aliasing untouched leaves zero-copy, never mutating in-flight models. `overwrite` mutates existing backings in place with zero extra HBM, refusing aliased handles and poisoning the handle on post-admission failure.
-- **Runtime memory:** a thin wrapper over the runtime's `Device`, `HbmBuffer`, `HostBuffer`, and typed tensors. Contiguous page-locked `HostBuffer` arenas slice without re-registration for offload and RDMA. Views retain their allocations, and a device stays open while any buffer on it lives.
+The three layers, caller first.
+Each row owns what its responsibility column names and leaves the rest to the row below or beside it.
 
-### Execution contracts
+| Layer | Components | Responsibility | Public surface | Leaves to others |
+| --- | --- | --- | --- | --- |
+| Framework integrations | `furiosa-opt-vllm`, `furiosa-opt-sglang` | Serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, HTTP and OpenAI API | Framework plugin interfaces | Device kernels, checkpoint packing, HBM layout |
+| Host serving | `furiosa-opt-models` (Rust crate), `furiosa-opt-python` (PyO3 binding, `furiosa_opt_models` wheel) | Checkpoint loading, config validation, registry, memory lifecycle, KV cache, batch planning, model roots | `Checkpoint`, `Tensor<M>`, `Cache`, `Batch`, `Adapter<M>`, `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, `Diffusion`, `to_host`, `to_hbm`, `replace`, `overwrite`, and their `.pyi` stubs | Device vISA, request scheduling, cache block allocation, sampling, framework policy |
+| Device kernels | `furiosa-opt-kernels` | Numerical ops, reusable modules, sized model trees, schedules | `Module<Args>` (the only public device trait), `Memory` | Checkpoint I/O, host staging, registry, batching, serving |
 
-- **Roots:** every root owns its serving config directly. Component views share backing storage zero-copy with their parent. Each root exposes an inherent `forward` method taking self-contained call inputs and launches a compiled `#[device]` entry directly.
-- **Batch:** decoder calls take a flat `Batch` of `Tensor<Hbm>` inputs with per-sequence history and LoRA adapter bindings (`Adapter<M>`). Rules are checked on the host, and only compact request metadata is uploaded, so one launch derives per-layer attention context on device.
-- **Async execution:** buffer dependencies order subsequent launches without host stalls. In-place `out=` and batched transfers return `Submitted` for non-blocking polling.
+## 1. Framework integrations
+
+Components: `furiosa-opt-vllm` and `furiosa-opt-sglang`.
+
+### Responsibility
+
+Adapt a serving framework's host to `furiosa_opt_models`.
+The plugin owns the serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, and the HTTP or OpenAI API.
+Each plugin registers the RNGD platform with its framework.
+
+### Public surface and contracts
+
+- **Plugin interfaces:** the framework's own platform and model-runner hooks. Each plugin installs `furiosa_opt_models` as a dependency.
+- **Call path:** a framework request becomes a `Batch` of device tensors, and the plugin calls the host serving `forward` ([Execution contracts](#execution-contracts)).
+- **Model choice:** the plugin passes the checkpoint path and its options, and the host chooses the model ([Registry and pre-weight sizing](#registry-and-pre-weight-sizing)).
+
+### Invariants
+
+- A plugin crosses one boundary only: the `furiosa_opt_models` Python package.
+- A plugin never touches device kernels, checkpoint packing, or HBM layout.
+- Framework policy stays in the plugin, so `furiosa-opt-models` carries no scheduler and no sampler.
+
+## 2. Host serving
+
+Components: `furiosa-opt-models`, which runs `furiosa-opt-kernels` trees from the host, and `furiosa-opt-python`, its 1:1 Python binding.
+The host runs one device launch at a time and moves weights across the three [memory states](#memory-states).
+
+### Responsibility
+
+Open a checkpoint, validate its config, choose a model, load its weights into device memory, and submit its calls.
+Batch planning and root wiring belong here too.
+
+### Public surface and contracts
+
+#### Checkpoint and two-stage loading
+
+- **Checkpoint** maps a directory's tensors and config, or accepts tensors already in memory, without choosing an architecture.
+  A directory is one model (`.safetensors` beside `config.json`) or a pipeline (`model_index.json` naming a folder per component, whose tensor names take the folder path as a prefix).
+  No weight bytes are read until a load converts and stages them ([`checkpoint.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/checkpoint.rs)).
+- **Stage 1, `checkpoint::Load`** maps a checkpoint to a `Storage` tree. It parses unstructured tensors into kernel layouts (packing, sharding, tied storage, stacked layer backings, and online quantization), failing with `LoadError` ([Weights and loading](../develop/compose.md#weights-and-loading)).
+- **Stage 2, `checkpoint::Tree`** moves leaves between `Storage`, `Host`, and `Hbm`.
+  Both traits are crate-internal.
+
+#### Registry and pre-weight sizing
+
+- **Single source of truth:** every upstream architecture appears once, with its compiled implementations or an explicit refusal ([The model registry](../develop/compose.md#the-model-registry)).
+- **Pre-weight sizing:** opening in `Storage` fixes the exact chip count and cache spec while HBM is still empty.
+  Callers can then allocate contiguous KV caches before any weight is uploaded.
+
+#### Memory lifecycle
+
+- **Transitions:** `to_host` and `to_hbm` are inherent methods that move already kernel-laid-out values losslessly between `Host` and `Hbm`.
+- **Weight updates:** `replace` builds a new handle and aliases untouched leaves zero-copy, so in-flight models never mutate.
+  `overwrite` changes existing backings in place with zero extra HBM.
+- **Runtime memory:** a thin wrapper over the runtime's `Device`, `HbmBuffer`, `HostBuffer`, and typed tensors.
+  Page-locked `HostBuffer` arenas slice without re-registration for offload and RDMA.
+
+#### Execution contracts
+
+- **Roots** own their serving config directly. Component views share backing storage zero-copy with their parent.
+  Each root exposes an inherent `forward` that takes self-contained call inputs and launches a compiled `#[device]` entry.
+- **Batch:** a decoder call takes a flat `Batch` of `Tensor<Hbm>` inputs with per-sequence history and LoRA adapter bindings (`Adapter<M>`).
+  Batch rules are checked on the host, and only compact request metadata is uploaded, so one launch derives per-layer attention context on device.
+- **Async execution:** buffer dependencies order later launches without host stalls. In-place `out=` and batched transfers return `Submitted` for non-blocking polling.
 - **Cache:** `Cache` exposes semantic pools, groups, layer buffers, and block slices for offload and RDMA. Physical lane packing stays private.
-- **Media encoders and diffusion:** `Vision` and `Audio` validate domain inputs (`Image`, `Clip`) into hidden rows. `Diffusion` validates, stages, and places a multi-component pipeline whose component views retain the shared owner and device.
+- **Media and diffusion:** `Vision` and `Audio` validate domain inputs (`Image`, `Clip`) into hidden rows.
+  `Diffusion` validates, stages, and places a multi-component pipeline whose component views retain the shared owner and device.
 
-### Refusal rungs
+#### Python surface
+
+`furiosa-opt-python` is a 1:1 PyO3 projection of `furiosa-opt-models`.
+It packages the `furiosa_opt_models` wheel and generates its `.pyi` stubs, and it adds no abstraction beyond the FFI boundary.
+Python callers open a `Checkpoint`, validate a root in `Storage`, size and allocate `Cache`, move weights with `to_host` and `to_hbm`, and call `Hbm` roots directly.
+
+### Invariants
+
+Each refusal happens at the earliest rung that can see it.
 
 | Rung | Refused | When |
 | --- | --- | --- |
 | Type | Mismatched composition or invalid typed Python usage | Compile or type check |
-| Construction | Unknown or unsupported architecture, options, or mismatched weights | `open` / `to_host` / `to_hbm` |
-| Runtime | Wrong memory (`TypeError`), invalid input or aliased `overwrite` (`ValueError`), unsupported capability (`NotImplementedError`), or device/poison failure (`RuntimeError`) | Each call |
+| Construction | Unknown or unsupported architecture, options, or mismatched weights | `open`, `to_host`, `to_hbm` |
+| Runtime | Wrong memory (`TypeError`), invalid input or aliased `overwrite` (`ValueError`), unsupported capability (`NotImplementedError`), or device or poison failure (`RuntimeError`) | Each call |
 
-## 3. Python surface and framework integrations
+- Malformed files, byte-length mismatches, and duplicate tensor names are refused at open time.
+- An unknown architecture fails as invalid, and a refused architecture fails as unsupported, both before any weight is read.
+- `overwrite` refuses aliased handles and poisons the handle on a post-admission failure.
 
-### `furiosa-opt-python`
+## 3. Device kernels
 
-`furiosa-opt-python` is a 1:1 PyO3 projection of `furiosa-opt-models`. It packages the `furiosa_opt_models` wheel and generates its `.pyi` stubs. It adds no abstractions beyond the FFI boundary.
+Components: `furiosa-opt-kernels`.
 
-Python callers open a `Checkpoint`, validate a root in `Storage`, size and allocate `Cache`, move weights with `to_host` / `to_hbm`, and call `Hbm` roots directly.
+### Responsibility
 
-### Framework integrations
+Pure device computation: numerical ops, reusable modules, sized model trees, and schedules.
+This layer has no checkpoint I/O, weight loading, host staging, serving, or Python dependency.
 
-`furiosa-opt-vllm`, `furiosa-opt-sglang`, and `furiosa-opt-serve` adapt `furiosa_opt_models` to their hosts. They own the serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, and the HTTP or OpenAI API. They leave device kernels, checkpoint packing, and HBM layout to the lower components.
+### Public surface and contracts
+
+- **`Module<Args>`:** the only public device trait. Its `forward` takes the device and one `args` value ([The `Module` contract](../develop/compose.md#the-module-contract)).
+- **`Memory`:** implemented by `Hbm` (device tensors), by borrowed `&X` (kernel execution), and by `Layered<N, X>`, which stacks `N` layers as a `StackedTensor`.
+- **Module hierarchy:** `ops/` holds leaf operations, the scheduler's targets. `modules/` holds domain blocks such as `Attention`, `Residual`, `Layers`, and `Interleave`. `models/` holds sized definitions that fix constants and bind an upstream architecture to modules.
+- **Execution order:** `schedule/` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).
+- **Offline scheduling:** `tools/furiosa-opt-scheduler` generates schedules below `Module::forward`, so a schedule change never alters a serving signature.
+- **Launch boundary:** a kernel meets the host at the `#[device]` entry.
+
+### Invariants
+
+- Shapes, dtypes, and mappings are checked at compile time. There is no CPU fallback.
+- Only leaf operations touch hardware ([Kinds of module](../develop/compose.md#kinds-of-module)).
+- Modules own weights and never state, so one loaded tree serves any number of requests ([The `Module` contract](../develop/compose.md#the-module-contract)).
+
+## End-to-end lifecycle
+
+One model load and call, traced across the three layers. Every term used here is defined above.
+
+1. **Open.** `Checkpoint` maps the directory's tensors and config ([section 2](#checkpoint-and-two-stage-loading)). Malformed files and duplicate names are refused here, and no weight bytes are read.
+2. **Validate and size.** The registry resolves the config to a `Storage` root with zero bytes loaded.
+   The root fixes the chip count and cache spec while HBM is still empty.
+3. **Allocate cache.** `Cache` reserves contiguous KV blocks in HBM, sized from step 2, before any weight arrives.
+4. **Stream weights.** Each leaf moves from `Storage` to `Hbm` through its kernel layout, one leaf at a time, with no host copy kept.
+5. **Forward.** A call passes a `Batch` of `Tensor<Hbm>` inputs and launches the `#[device]` entry of the tree ([section 3](#3-device-kernels)).
+   The call returns once the device accepts it, and buffer dependencies order later launches without host stalls.
 
 ## Enabling a model family
 

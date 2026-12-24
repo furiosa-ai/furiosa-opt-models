@@ -3,6 +3,7 @@
 
 use crate::Named;
 use crate::models::decoder::{
+    Decode,
     attention::{self, Geometry, Head, KvHeads, qwen3},
     form, launch,
 };
@@ -20,7 +21,6 @@ use crate::ops::linear::nvfp4::tiled::{
 };
 use crate::ops::rotary::Rotary;
 use crate::ops::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
-use crate::specialize::attention::Decode;
 use crate::tensor::{
     form::{BlockScaled, Weight, nvfp4::W4A16},
     memory::{Hbm, Layered, Memory, StackedMemory},

@@ -11,12 +11,12 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+use super::Run;
 use super::rows::Narrow;
 use super::rows::Wide;
 use crate::Module;
 use crate::ops::index::packed::{Group, Join, Packed, Rows, Table};
 use crate::ops::normalization::{self, Root, Squares};
-use crate::specialize::diffusion::Run;
 
 /// Rows of a block of packed rows: 512 when the rows come in whole 512-row blocks, else 256.
 #[derive(Clone, Debug)]

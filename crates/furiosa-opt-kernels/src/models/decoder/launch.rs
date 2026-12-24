@@ -8,6 +8,7 @@
 //! - The envelope a launch is compiled for is the size's [`Decode`]: its rows, and the context its
 //!   rotary table, prompt chunks and work items cover, its windows' [`Positions`].
 
+use super::Decode;
 use crate::Named;
 use crate::models::decoder::attention::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
 use crate::models::decoder::attention::{
@@ -27,7 +28,6 @@ use crate::ops::rotary::{
     group::{self, TableIn},
 };
 use crate::ops::swiglu::GateUp;
-use crate::specialize::attention::Decode;
 use crate::tensor::cache::Blocks;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;

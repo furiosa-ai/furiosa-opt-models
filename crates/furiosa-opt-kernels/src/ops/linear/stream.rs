@@ -13,21 +13,33 @@ use crate::ops::linear::kernel::{self, Unrounded};
 use crate::ops::linear::{Affine, Groups};
 use crate::ops::normalization::{self, FeatureSlices, Spread};
 use crate::ops::reduction::Candidates;
-use crate::specialize::vocabulary;
 use crate::tensor::{axis::Tile, mapping::Rows as Layout, parallel::Chip};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 
-/// A slice's vocabulary rows one pass holds: the most rows, at most `vocabulary::ROWS` and whole
-/// multiples of `vocabulary::STEP`, that split the slice's `Block` of rows into passes.
+/// A slice's data memory is sixteen pages of 32 KiB.
+const PAGE: usize = 32 * 1024;
+
+/// Data memory two passes of BF16 weights may take: the rest holds a pass's FP32 logits, the
+/// resident per-vocabulary vectors and the staged rows.
+const WEIGHTS: usize = 9 * PAGE;
+
+/// The most vocabulary rows a pass holds.
+const ROWS: usize = 264;
+
+/// A pass's rows come eight at a time, since a per-vocabulary vector holds eight rows a word.
+const STEP: usize = 8;
+
+/// A slice's vocabulary rows one pass holds: the most rows, at most `ROWS` and whole
+/// multiples of `STEP`, that split the slice's `Block` of rows into passes.
 #[derive(Clone, Debug)]
 pub(crate) struct Pass<Block>(PhantomData<Block>);
 
 impl<Block: M + 'static> AxisName for Pass<Block> {
     const NAME: Ident = Ident::new("Pass");
 
-    const SIZE: usize = vocabulary::pass(<Block as M>::SIZE, vocabulary::ROWS, vocabulary::STEP);
+    const SIZE: usize = pass(<Block as M>::SIZE, ROWS, STEP);
 }
 
 pub(crate) type PassRows<Hidden, V> = Symbol<Pass<Block<Hidden, V>>>;
@@ -39,7 +51,7 @@ pub(crate) struct Contraction<Hidden>(PhantomData<Hidden>);
 impl<Hidden: AxisName> AxisName for Contraction<Hidden> {
     const NAME: Ident = Ident::new("Contraction");
 
-    const SIZE: usize = vocabulary::chunk(Hidden::SIZE);
+    const SIZE: usize = chunk(Hidden::SIZE);
 }
 
 type Chunk<Hidden> = Symbol<Contraction<Hidden>>;
@@ -479,6 +491,28 @@ fn stage<
             ], m![Hidden % 16]>()
             .to_trf()
     }
+}
+
+/// Hidden features each slice contracts.
+const fn chunk(hidden: usize) -> usize {
+    match 2 * ROWS * (hidden / 16) * 2 <= WEIGHTS {
+        true => hidden / 16,
+        false => hidden / 32,
+    }
+}
+
+/// The rows a pass holds: the most rows, at most `most` and a multiple of `step`, that split a
+/// slice's `block` of vocabulary rows into whole passes.
+const fn pass(block: usize, most: usize, step: usize) -> usize {
+    let mut rows = most - most % step;
+    while rows > 0 && !block.is_multiple_of(rows) {
+        rows -= step;
+    }
+    assert!(
+        rows > 0,
+        "no pass of whole steps splits the vocabulary block"
+    );
+    rows
 }
 
 #[cfg(test)]

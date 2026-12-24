@@ -55,7 +55,7 @@ Test each property at the lowest surface where a caller observes it, named for t
 
 | Layer | Scaling | Scope |
 | --- | --- | --- |
-| Engine forward table | `O(M)` | Every inventory checkpoint verified once against its reference |
+| furiosa-opt-models forward table | `O(M)` | Every inventory checkpoint verified once against its reference |
 | Framework adapter smoke | Signatures on PR, `O(M)` on nightly | One representative per unique `(architecture, quantization, serve-flags)` signature by default; every inventory checkpoint with `--all-models` |
 | Framework feature contracts | `O(F)` | One witness checkpoint per feature by default, expanding to distinct kernel precision paths (BF16, FP8) under `--all-models` |
 

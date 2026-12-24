@@ -7,10 +7,6 @@ use crate::ops::linear::Groups;
 use crate::ops::normalization::span::Owned;
 use crate::ops::normalization::{Blocked, Chunk, Spread};
 use crate::ops::pointwise::{Float, add::Add};
-use crate::specialize::index::{
-    FEATURES,
-    embedding::{BLOCK, REST, SPAN},
-};
 use crate::tensor::form::Weight;
 use crate::tensor::mapping::{self, Clusters, Packets, Rows as Layout};
 use crate::tensor::parallel::Chip;
@@ -22,6 +18,19 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use std::borrow::{Borrow, Cow};
 use std::marker::PhantomData;
+
+/// Features one gather moves of a row: 16 divides it and it divides 4096 = 256 * 16, so a tile
+/// fills 32 slices and `Hidden / FEATURES` gathers cover any such width.
+const FEATURES: usize = 512;
+
+/// Rows of a gather of whole rows, one DMA element a row.
+const SPAN: usize = 512;
+
+/// Rows of a gather of feature tiles.
+const BLOCK: usize = 128;
+
+/// Rows of the last gather of feature tiles.
+const REST: usize = 8;
 
 /// The ids of `Rows` tokens, a packet of eight per row group as the DMA moves them; the lanes past
 /// `Rows` are ignored.

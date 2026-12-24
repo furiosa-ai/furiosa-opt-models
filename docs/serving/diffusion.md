@@ -1,6 +1,6 @@
 # Diffusion serving
 
-Diffusion support uses each framework's native API, and the engine runs supported model computation on RNGD.
+Diffusion support uses each framework's native API, and furiosa-opt-models runs supported model computation on RNGD.
 The plugin adapts component calls; the serving framework keeps its Python and HTTP request/response APIs.
 
 ## Framework integrations
@@ -66,7 +66,7 @@ Each framework uses one control worker to drive four selected chips; replace the
     --cache-backend tea_cache --cache-config '{"rel_l1_thresh": 0.17}'
     ```
 
-    The engine retains H3 probe and residual rows; Omni applies the scalar policy and resets retained rows for each generation.
+    furiosa-opt-models retains H3 probe and residual rows; Omni applies the scalar policy and resets retained rows for each generation.
 
 === "SGLang Diffusion"
 
@@ -108,9 +108,9 @@ Each framework uses one control worker to drive four selected chips; replace the
     ```
 
     Set `SGLANG_EXTERNAL_MODEL_PACKAGE` so SGLang registers the out-of-tree pipeline for `MiniMaxAI/MiniMax-H3`.
-    The custom pipeline keeps SGLang's text, timestep, solver, and media orchestration; engine components own the model computations.
+    The custom pipeline keeps SGLang's text, timestep, solver, and media orchestration; furiosa-opt-models components own the model computations.
 
-The engine owns H3 computation and all four RNGD chips in both examples.
+furiosa-opt-models owns H3 computation and all four RNGD chips in both examples.
 vLLM-Omni requires eager execution and `--trust-remote-code` to construct component skeletons from this checkpoint.
 Its startup timeouts accommodate observed loading time; they are startup limits, not request latency targets.
 Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower disk; raise both timeouts there.
@@ -120,9 +120,9 @@ Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower
 Only FL2VA text-to-video-and-audio requests without conditioning media are supported. Ref2VA, other H3 tasks, additional resolutions or media shapes, batching or concurrent requests, LoRA, and FastH3 adapter fusion are outside this profile.
 Extra encoder chips and separate resident text stages are also outside scope.
 
-SGLang refuses multiple workers, request batching, framework compilation, ComfyUI execution, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. The engine serializes active inference on its one H3 pipeline.
+SGLang refuses multiple workers, request batching, framework compilation, ComfyUI execution, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. furiosa-opt-models serializes active inference on its one H3 pipeline.
 vLLM-Omni refuses sleep/wake, framework weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
-The engine refuses KV-cache options, batch-invariant attention tiling, and partial-layer loading.
+furiosa-opt-models refuses KV-cache options, batch-invariant attention tiling, and partial-layer loading.
 Lifecycle support in other models does not establish H3 support.
 
 ### Tests
@@ -137,7 +137,7 @@ hf download MiniMaxAI/MiniMax-H3 \
   --revision "$H3_REVISION" --include 'FL2VA/**'
 ```
 
-#### Engine tests
+#### furiosa-opt-models tests
 
 The H3 kernel and composition tests use synthetic inputs and run in the normal models test suite on up to four RNGD chips.
 To run the four-chip attention and exchange case, make four free chips available before starting.

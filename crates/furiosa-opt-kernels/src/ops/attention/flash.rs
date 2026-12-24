@@ -16,8 +16,8 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
+use crate::ops::SLICES;
 use crate::ops::attention::Attention;
-use crate::specialize::SLICES;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar;
 use core::marker::PhantomData;
@@ -2351,9 +2351,8 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
 
     use super::{Duo, Head, KeyCount, Queries, Rows, Span, Tokens, Visible};
-    use crate::ops::attention::Attention;
+    use crate::ops::attention::{Attention, Flash, Strategy};
     use crate::ops::normalization::tests::random;
-    use crate::specialize::attention::{Flash, Strategy};
     use crate::tensor::axis::Single;
     use crate::tensor::live::{Live, tests::count};
     use crate::tensor::scalar::F32;

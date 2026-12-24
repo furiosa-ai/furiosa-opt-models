@@ -1,8 +1,8 @@
 //! The weight forms a contraction reads as BF16 tiles: each decodes its stored coefficients and
 //! scales into the BF16 values the contraction multiplies.
 
+use super::tiling;
 use crate::ops::vector::{Restore, Scaled};
-use crate::specialize::contraction;
 use crate::tensor::form::nvfp4::{Early, Held, Scale, Scales, W4A16};
 use crate::tensor::form::{BlockScaled, sharded::Sharded};
 use crate::tensor::memory::Memory;
@@ -197,7 +197,7 @@ impl<T, In, Out> fmt::Debug for Pass<T, In, Out> {
 
 impl<In: AxisName, Out: AxisName, T: Tiling<In, Out>> AxisName for Pass<T, In, Out> {
     const NAME: Ident = Ident::new("Pass");
-    const SIZE: usize = contraction::height(<T::Rows as M>::SIZE, <T::Inputs as M>::SIZE);
+    const SIZE: usize = tiling::height(<T::Rows as M>::SIZE, <T::Inputs as M>::SIZE);
 }
 
 /// A tile of E2M1 codes, `Rows` rows of `Inputs` inputs in each slice of partition `(C, S)`, and

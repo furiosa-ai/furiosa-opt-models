@@ -1,8 +1,8 @@
 //! Elementwise functions over bounded device-memory windows: FP32 arithmetic, rounded once to the
 //! source element type.
 
+use crate::ops::SLICES;
 use crate::ops::normalization::Chunk;
-use crate::specialize::pointwise;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -43,13 +43,16 @@ impl<S: M + 'static> AxisName for Vector<S> {
     const SIZE: usize = if S::SIZE == 1 { 8 } else { S::SIZE };
 }
 
+/// Elements a part holds at most.
+const PART: usize = 512;
+
 /// Elements per slice, an eight-element multiple.
 #[derive(Clone, Debug)]
 pub struct Part<S>(PhantomData<S>);
 
 impl<S: M + 'static> AxisName for Part<S> {
     const NAME: Ident = Ident::new("Part");
-    const SIZE: usize = pointwise::part(S::SIZE);
+    const SIZE: usize = part(S::SIZE);
 }
 
 /// One transfer window covering equal slices and dividing the flattened input.
@@ -58,7 +61,7 @@ pub struct Window<S>(PhantomData<S>);
 
 impl<S: M + 'static> AxisName for Window<S> {
     const NAME: Ident = Ident::new("Window");
-    const SIZE: usize = pointwise::window(S::SIZE);
+    const SIZE: usize = window(S::SIZE);
 }
 
 type Width<S> = Symbol<Vector<S>>;
@@ -245,6 +248,31 @@ impl<S: M + 'static> Window<S> {
 /// One feature-slice tile of every row: its time and packet axes.
 pub(super) type SpreadTime<W, R> = m![R, W % ({ Symbol<Chunk<W>> }) / 8];
 pub(super) type SpreadPacket<W> = m![W % 8];
+
+/// Elements per slice for `elements` inputs: the smallest multiple of eight that spreads them
+/// over the slices, at most [`PART`], lowered by eights until it divides them.
+const fn part(elements: usize) -> usize {
+    assert!(
+        elements > 0 && elements.is_multiple_of(8),
+        "pointwise tensors require complete eight-element vectors"
+    );
+    let minimum = elements.div_ceil(SLICES).next_multiple_of(8);
+    let mut part = if minimum < PART { minimum } else { PART };
+    while elements % part != 0 {
+        part -= 8;
+    }
+    part
+}
+
+/// Elements per window for `elements` inputs: as many parts as divide them, at most one a slice.
+const fn window(elements: usize) -> usize {
+    let parts = elements / part(elements);
+    let mut lanes = if parts < SLICES { parts } else { SLICES };
+    while parts % lanes != 0 {
+        lanes -= 1;
+    }
+    lanes * part(elements)
+}
 
 #[cfg(test)]
 mod tests {

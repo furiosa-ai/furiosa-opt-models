@@ -8,9 +8,9 @@
 //! - The arrays are the launch's row count, then the packed domain's, then the wide domain's.
 
 use super::*;
+use crate::ops::attention::DECODES;
 use crate::ops::index::table::FIELDS;
 use crate::ops::index::table::{CACHED, LEN, START};
-use crate::specialize::attention::DECODES;
 use std::iter;
 use std::slice;
 
@@ -109,7 +109,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::specialize::attention::{HISTORY_WAVES, WAVES};
+    use crate::ops::attention::{HISTORY_WAVES, WAVES};
     use crate::tensor::axis::Rows;
 
     use super::super::tests::{Heads, QueryGroups as Groups, QueryPairs as Pairs, Width as Head};

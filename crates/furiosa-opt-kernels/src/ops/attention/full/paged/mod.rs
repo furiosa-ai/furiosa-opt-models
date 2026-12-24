@@ -402,11 +402,9 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::attention::Attention;
-    use crate::ops::attention::Heads;
     use crate::ops::attention::gqa::{Cache, Pages};
+    use crate::ops::attention::{Attention, HISTORY_WAVES, Heads, Strategy, WAVES};
     use crate::ops::index::table::{BlockIndex, PADDING_BIAS};
-    use crate::specialize::attention::{HISTORY_WAVES, Strategy, WAVES};
     use crate::tensor::axis::Rows;
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::live::tests::count;

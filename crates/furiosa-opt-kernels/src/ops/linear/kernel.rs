@@ -2,8 +2,8 @@ use crate::tensor::mapping;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
+use super::tiling::{self, BAND, Routing};
 use crate::Module;
-use crate::specialize::contraction::{self, BAND, Routing};
 use furiosa_opt_std::prelude;
 use furiosa_opt_std::prelude::*;
 
@@ -40,7 +40,7 @@ impl Config {
             output.is_multiple_of(2 * passes * block),
             "the passes and blocks split the outputs over both clusters"
         );
-        let top = contraction::odd(output / (2 * passes * block));
+        let top = tiling::odd(output / (2 * passes * block));
         assert!(
             top == 1 || passes == 1,
             "the top digit and the slab index are one digit"
@@ -59,7 +59,7 @@ impl Config {
 impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     /// The tiling of `(In, Out)` and the geometry it fixes.
     const fn config() -> Config {
-        Config::new(Out::SIZE, contraction::tiling(In::SIZE, Out::SIZE))
+        Config::new(Out::SIZE, tiling::tiling(In::SIZE, Out::SIZE))
     }
 }
 
@@ -196,7 +196,7 @@ pub(crate) struct Batch<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
 impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Batch<In, Out, Rows> {
     const NAME: Ident = Ident::new("Batch");
 
-    const SIZE: usize = contraction::batch(
+    const SIZE: usize = tiling::batch(
         Rows::SIZE,
         <Chunked<In, Out> as M>::SIZE,
         axis::Lanes::<Rows>::SIZE,
@@ -842,7 +842,7 @@ where
 impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     const TILED: () = {
         let c = Self::config();
-        assert!(contraction::legal(
+        assert!(tiling::legal(
             In::SIZE,
             Out::SIZE,
             (c.chunk, c.block, c.passes)
@@ -880,7 +880,7 @@ pub(crate) struct RestoredRows<In, Out>(PhantomData<(In, Out)>);
 
 impl<In: AxisName, Out: AxisName> AxisName for RestoredRows<In, Out> {
     const NAME: Ident = Ident::new("RestoredRows");
-    const SIZE: usize = contraction::restored(Contraction::<In, Out>::config().block);
+    const SIZE: usize = tiling::restored(Contraction::<In, Out>::config().block);
 }
 
 /// The restorations of a slice's block.

@@ -4,7 +4,7 @@
 use super::super::kernel::Rounded;
 use super::super::projection::{Block, Cluster, Reduced, Slices};
 use super::Vector;
-use crate::specialize::VRF;
+use crate::ops::VRF;
 use crate::tensor::form::BlockScaled;
 use crate::tensor::form::fp8::{self, Blocks, GROUP, Group, Scales};
 use crate::{Module, ops::pointwise::cast::Finite};

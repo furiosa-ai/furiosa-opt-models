@@ -9,14 +9,13 @@ use furiosa_opt_kernels::ops::attention::full::{
     HeadNorm, Joined as FullJoined, Joint, Projection, QkvSource, UnitDivision, head,
 };
 use furiosa_opt_kernels::ops::attention::gqa::causal::Causal;
-use furiosa_opt_kernels::ops::attention::{Attention, Packed, Split};
+use furiosa_opt_kernels::ops::attention::{Attention, Flash, Packed, Split, Strategy};
 use furiosa_opt_kernels::ops::embedding::{Embedding, Factorized};
 use furiosa_opt_kernels::ops::linear::Linear;
 use furiosa_opt_kernels::ops::normalization::{
     AdaptiveRms, FinalNorm, LayerNorm, PerRow, RmsNorm, UnitRmsNorm,
 };
 use furiosa_opt_kernels::ops::rotary::{Coefficients, Component, Rotary, SplitHalf};
-use furiosa_opt_kernels::specialize::attention::{Flash, Strategy};
 use furiosa_opt_kernels::tensor::form::Weight;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;

@@ -23,7 +23,7 @@ pub struct Chunk<In, Out>(PhantomData<(In, Out)>);
 impl<In: AxisName, Out: AxisName> AxisName for Chunk<In, Out> {
     const NAME: Ident = Ident::new("RowChunk");
     const SIZE: usize =
-        In::SIZE / crate::specialize::contraction::RowConfig::new(In::SIZE, Out::SIZE, 256).parts;
+        In::SIZE / crate::ops::linear::tiling::RowConfig::new(In::SIZE, Out::SIZE, 256).parts;
 }
 
 /// BF16 coefficients packed by output block and K group, held as `T`, owned or borrowed.

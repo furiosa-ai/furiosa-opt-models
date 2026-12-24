@@ -115,10 +115,9 @@ mod tests {
         //! Live attention with single-pass maximum updates and whole prefix exchange in one four-chip module call.
 
         use crate::Module;
-        use crate::ops::attention::Attention;
         use crate::ops::attention::flash::{Duo, Head, KeyCount, Queries, Span, Tokens, Visible};
+        use crate::ops::attention::{Attention, Flash, Strategy};
         use crate::ops::collective::{Exchange, Pieces};
-        use crate::specialize::attention::{Flash, Strategy};
         use crate::tensor::axis::Rows;
         use crate::tensor::live::{BlockPrefix, ExtentRange, Live, PrefixInputs, PrefixPlan};
         use crate::tensor::parallel::{Parallel, Part, Shard};

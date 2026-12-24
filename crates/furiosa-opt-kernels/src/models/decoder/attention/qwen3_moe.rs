@@ -14,7 +14,7 @@ use crate::models::decoder::attention::{
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::{attention, feedforward};
-use crate::ops::attention::Attention;
+use crate::ops::attention::{Attention, Strategy};
 use crate::ops::embedding;
 use crate::ops::index::scatter::Scatter;
 use crate::ops::pointwise::activation::Silu;
@@ -27,7 +27,6 @@ use crate::ops::{
     normalization::RmsNorm,
     swiglu,
 };
-use crate::specialize::attention::Strategy;
 use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;

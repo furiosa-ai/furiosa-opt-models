@@ -2,8 +2,7 @@
 //! Checkpoint codes are preserved; the catalog reuses the decoder family's layer composition.
 
 use crate::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
-use crate::models::decoder::{form::TokenScaled, launch};
-use crate::specialize::attention::Decode;
+use crate::models::decoder::{Decode, form::TokenScaled, launch};
 use crate::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 

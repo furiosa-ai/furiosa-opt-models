@@ -1,4 +1,4 @@
-# Using the engine
+# Using furiosa-opt-models from Python
 
 This page loads a checkpoint onto one RNGD chip, runs a three-token prompt and then appends the next token in the same KV cache, without a serving framework.
 Install either plugin first ([Installation](../getting-started/installation.md)); both install the `furiosa_opt_models` package, and the [Python reference](../reference/python.md) lists every signature.
@@ -8,11 +8,11 @@ Install either plugin first ([Installation](../getting-started/installation.md))
 ```python
 from huggingface_hub import snapshot_download
 
-import furiosa_opt_models as engine
+import furiosa_opt_models
 
-checkpoint = engine.Checkpoint(snapshot_download("Qwen/Qwen3-0.6B"))
-storage = engine.Decoder.open(checkpoint)  # (1)!
-device = engine.Device(engine.Placement([0], range(8)))  # (2)!
+checkpoint = furiosa_opt_models.Checkpoint(snapshot_download("Qwen/Qwen3-0.6B"))
+storage = furiosa_opt_models.Decoder.open(checkpoint)  # (1)!
+device = furiosa_opt_models.Device(furiosa_opt_models.Placement([0], range(8)))  # (2)!
 decoder = storage.to_hbm(device)  # (3)!
 ```
 
@@ -30,11 +30,12 @@ Dropping `decoder` frees its device memory while keeping `storage` reusable for 
 ## Run a prompt
 
 ```python
-cache = engine.decoder.Cache(decoder.cache, device, 1)  # (1)!
-prompt = engine.Tensor([642, 643, 644]).to_hbm(device)  # (2)!
-history = engine.decoder.History(0, [engine.decoder.Slot.paged([0])])
-batch = engine.decoder.Batch(
-    engine.decoder.Input.ids(prompt), [engine.decoder.Sequence(3, history)]
+cache = furiosa_opt_models.decoder.Cache(decoder.cache, device, 1)  # (1)!
+prompt = furiosa_opt_models.Tensor([642, 643, 644]).to_hbm(device)  # (2)!
+history = furiosa_opt_models.decoder.History(0, [furiosa_opt_models.decoder.Slot.paged([0])])
+batch = furiosa_opt_models.decoder.Batch(
+    furiosa_opt_models.decoder.Input.ids(prompt),
+    [furiosa_opt_models.decoder.Sequence(3, history)],
 )  # (3)!
 token = decoder.forward(cache, batch)
 ```
@@ -44,14 +45,15 @@ token = decoder.forward(cache, batch)
 3. Block `0` of the cache's one group, no position cached yet, three tokens appended. `Keep.LAST`, the default, returns the last row's greedy token.
 
 !!! warning "Keep token IDs within the vocabulary"
-    The engine never reads an ID on the host, and an ID outside the model's vocabulary reads other device memory.
+    furiosa-opt-models never reads an ID on the host, and an ID outside the model's vocabulary reads other device memory.
 
 ## Append the next token
 
 ```python
-next_history = engine.decoder.History(3, [engine.decoder.Slot.paged([0])])
-next_batch = engine.decoder.Batch(
-    engine.decoder.Input.ids(token), [engine.decoder.Sequence(1, next_history)]
+next_history = furiosa_opt_models.decoder.History(3, [furiosa_opt_models.decoder.Slot.paged([0])])
+next_batch = furiosa_opt_models.decoder.Batch(
+    furiosa_opt_models.decoder.Input.ids(token),
+    [furiosa_opt_models.decoder.Sequence(1, next_history)],
 )
 following = decoder.forward(cache, next_batch)
 print(token.to_host().numpy(), following.to_host().numpy())
@@ -59,7 +61,7 @@ print(token.to_host().numpy(), following.to_host().numpy())
 
 It prints one token ID from each call.
 The second sequence appends `token` after the three positions the first call wrote, so `History.tokens` is `3` and the block is the same: position `p` writes slot `p % block` of the sequence's block `p // block`.
-The engine cannot check what the block holds: `History.tokens` must count positions this sequence already wrote.
+furiosa-opt-models cannot check what the block holds: `History.tokens` must count positions this sequence already wrote.
 `token` stays on the device, so the next call takes it without a copy to the host.
 
 ## Plan framework batches
@@ -70,7 +72,7 @@ The engine cannot check what the block holds: `History.tokens` must count positi
 - `Call.plan` groups contiguous rows by sequence and reports which output rows to read.
 - `operand` checks token IDs against the vocabulary and converts them to `int32` for upload.
 
-The adapters use these helpers where their framework's request and cache representation fits, then map the planned rows to `engine.decoder.Batch`, `Sequence`, `History`, `Slot` and `Keep` values.
+The adapters use these helpers where their framework's request and cache representation fits, then map the planned rows to `furiosa_opt_models.decoder.Batch`, `Sequence`, `History`, `Slot` and `Keep` values.
 
 ## Draft with another decoder
 
@@ -92,10 +94,10 @@ The framework still owns speculative configuration, target scheduling, verificat
 token commits. Its adapter translates request IDs, tokens and block tables to `DraftRequest`, then
 maps proposed token IDs back to framework order.
 
-The engine also owns the checks both adapters share: draft and target vocabulary size, causal token
+furiosa-opt-models also owns the checks both adapters share: draft and target vocabulary size, causal token
 output, paged-cache block layout and minimum context. `resolve_mask_token` reads a parallel draft
 config's mask token as vLLM's proposer does and checks it in the draft vocabulary. Cache helpers
-calculate bytes and block limits from engine cache specs; adapters still choose each framework's
+calculate bytes and block limits from furiosa-opt-models cache specs; adapters still choose each framework's
 memory budget.
 
 ## Run calls asynchronously
@@ -107,7 +109,7 @@ An in-place `out=` transfer (or a batched `device.to_host(pairs)` / `device.to_h
 
 ```python
 layer = cache.layers[0]  # (1)!
-host = engine.HostBuffer(len(layer))  # (2)!
+host = furiosa_opt_models.HostBuffer(len(layer))  # (2)!
 submitted = layer.to_host(out=host)
 submitted.wait()
 ```
@@ -117,7 +119,7 @@ submitted.wait()
 
 ## Run sequences with LoRA adapters
 
-A decoder whose projections take LoRA adapters describes them as `decoder.adapters`, an `engine.decoder.AdapterSpec`, and any other decoder as `None`; calling `engine.Decoder.open(checkpoint, adapters=True)` refuses any other one from its config.
+A decoder whose projections take LoRA adapters describes them as `decoder.adapters`, a `furiosa_opt_models.decoder.AdapterSpec`, and any other decoder as `None`; calling `furiosa_opt_models.Decoder.open(checkpoint, adapters=True)` refuses any other one from its config.
 An `Adapter` is a PEFT checkpoint loaded onto `device`, and each `Sequence` binds its own adapter directly:
 
 ```python
@@ -125,13 +127,17 @@ import json
 
 spec = decoder.adapters
 config = json.loads(open("/path/to/adapter/adapter_config.json").read())
-adapter = engine.decoder.Adapter(
-    spec, device, engine.Checkpoint("/path/to/adapter", config)
+adapter = furiosa_opt_models.decoder.Adapter(
+    spec, device, furiosa_opt_models.Checkpoint("/path/to/adapter", config)
 )  # (1)!
-sequence = engine.decoder.Sequence(
-    3, engine.decoder.History(0, [engine.decoder.Slot.paged([0])]), adapter=adapter
+sequence = furiosa_opt_models.decoder.Sequence(
+    3,
+    furiosa_opt_models.decoder.History(0, [furiosa_opt_models.decoder.Slot.paged([0])]),
+    adapter=adapter,
 )  # (2)!
-batch = engine.decoder.Batch(engine.decoder.Input.ids(prompt), [sequence])
+batch = furiosa_opt_models.decoder.Batch(
+    furiosa_opt_models.decoder.Input.ids(prompt), [sequence]
+)
 token = decoder.forward(cache, batch)
 ```
 

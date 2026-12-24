@@ -1,6 +1,9 @@
 //! The tilings a linear's contraction runs with: the listed tiling of a shape that has one, and
 //! for any other the widest legal one; the contraction derives its geometry from them.
 
+use self::Routing::*;
+use crate::ops::{SLICES, TRF, VRF};
+
 /// How a projection's input rows reach the slices that hold its contraction parts, and how the
 /// parts' partial sums meet.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -14,8 +17,6 @@ pub(crate) enum Routing {
     /// Each part's slice holds that part of the rows.
     Chunk,
 }
-
-use Routing::*;
 
 /// A slice's data memory is sixteen pages of 32 KiB.
 const PAGE: usize = 32 * 1024;
@@ -44,6 +45,13 @@ const BF16: usize = 2;
 /// Data memory a derived row tile's weight slab takes at most: a quarter of a slice's, so the
 /// slab and its staged rows hold less than half of it and a second live layer fits beside them.
 const DERIVED_SLAB: usize = 4 * PAGE;
+
+/// Output rows of every block one summed NVFP4 pass covers: the transpose to the output packet
+/// takes at most four, and a commit packet at least eight bytes.
+pub(crate) const SUMMED: usize = 4;
+
+/// BF16 elements one register fill holds a slice: one bank, so the next fill takes the other.
+const REGISTER: usize = 16_384;
 
 /// A shape `input` by `output`, the tiling listed for it, and how long a BF16 projection of `rows`
 /// rows took on RNGD with that tiling and with the derived one.
@@ -749,6 +757,41 @@ const ROW_TILES: [RowTile; 22] = [
     },
 ];
 
+#[derive(Clone, Copy)]
+pub(crate) struct RowConfig {
+    /// K groups: the slices whose partials one inter-slice reduction sums.
+    pub(crate) parts: usize,
+    /// Outputs one slice holds after the reduction, for each of its rows.
+    pub(crate) kept: usize,
+    pub(crate) passes: usize,
+}
+
+/// The row tile of `(input, output)` at a cluster's rows of `rows`, checked against the register,
+/// slab and slice geometry so a tile that cannot hold fails to compile.
+impl RowConfig {
+    pub(crate) const fn new(input: usize, output: usize, rows: usize) -> Self {
+        let (parts, kept, passes) = row_tile(input, output, half(rows));
+        let tiling = RowConfig {
+            parts,
+            kept,
+            passes,
+        };
+        let chunk = input / parts;
+        let outputs = tiling.outputs(rows);
+        assert!(input.is_multiple_of(parts) && chunk.is_multiple_of(4));
+        assert!(half(rows) * chunk <= REGISTER);
+        assert!(kept.is_multiple_of(8) && outputs * chunk * 2 <= SLAB);
+        assert!(256 / parts * outputs * passes == output);
+        tiling
+    }
+
+    /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a
+    /// slice.
+    pub(crate) const fn outputs(self, rows: usize) -> usize {
+        self.parts / (half(rows) / 8) * self.kept
+    }
+}
+
 /// The `(chunk, block, passes, routing)` of `(input, output)`: a listed shape's entry, else the
 /// widest legal replicated tiling of fewest passes, preferring parts of whole E2M1 scale blocks.
 pub(crate) const fn tiling(input: usize, output: usize) -> (usize, usize, usize, Routing) {
@@ -797,12 +840,12 @@ const fn widest(
     let mut best = None;
     let mut rank = (0, false);
     let mut parts = 1;
-    while parts <= super::SLICES {
+    while parts <= SLICES {
         let mut blocks = 1;
-        while parts * blocks <= super::SLICES {
+        while parts * blocks <= SLICES {
             // A slab index shares its digit with the top, so several passes leave it one.
             let mut top = 1;
-            while top <= if passes == 1 { super::SLICES - 1 } else { 1 } {
+            while top <= if passes == 1 { SLICES - 1 } else { 1 } {
                 if input.is_multiple_of(parts) && half.is_multiple_of(blocks * top) {
                     let (chunk, block) = (input / parts, half / (blocks * top));
                     let active = parts * blocks * top;
@@ -827,7 +870,7 @@ const fn widest(
 /// Whether a part's eight-lane fill ping-pongs in half the tensor registers and a band of staged
 /// rows fits the data memory beside the slab.
 const fn cheap(chunk: usize, block: usize) -> bool {
-    2 * LANES * chunk * 2 <= super::TRF && 2 * BAND * chunk + 3 * block * chunk <= 16 * PAGE
+    2 * LANES * chunk * 2 <= TRF && 2 * BAND * chunk + 3 * block * chunk <= 16 * PAGE
 }
 
 /// Whether `(chunk, block, passes)` partitions `input` by `output` into the slice layout and fits a
@@ -849,8 +892,8 @@ pub(crate) const fn legal(
     let top = odd(output / (2 * passes * block));
     let slices = output / (2 * passes * block * top) * (input / chunk) * top.next_power_of_two();
     (top == 1 || passes == 1)
-        && super::SLICES.is_multiple_of(slices)
-        && LANES * chunk * 2 <= super::TRF
+        && SLICES.is_multiple_of(slices)
+        && LANES * chunk * 2 <= TRF
         && 3 * block * chunk <= RESIDENT
 }
 
@@ -863,11 +906,11 @@ pub(crate) const fn odd(value: usize) -> usize {
 /// fit the tensor registers beside the weight, else the most whole lane groups of `lanes`, at most
 /// 32 rows, that divide them and fit, since each pass fetches the whole weight slab once.
 pub(crate) const fn batch(rows: usize, inputs: usize, lanes: usize) -> usize {
-    if rows <= 32 && rows * inputs * 2 <= super::TRF {
+    if rows <= 32 && rows * inputs * 2 <= TRF {
         return rows;
     }
     let mut batch = 32 / lanes * lanes;
-    while batch > lanes && !(rows.is_multiple_of(batch) && batch * inputs * 2 <= super::TRF) {
+    while batch > lanes && !(rows.is_multiple_of(batch) && batch * inputs * 2 <= TRF) {
         batch -= lanes;
     }
     batch
@@ -887,7 +930,7 @@ pub(crate) const fn restored(block: usize) -> usize {
 /// eight rows' BF16 parts fill at most a slice's tensor registers.
 pub(crate) const fn parts(input: usize) -> usize {
     let mut parts = 2;
-    while 8 * 2 * (input / parts) > super::TRF {
+    while 8 * 2 * (input / parts) > TRF {
         parts *= 2;
     }
     parts
@@ -897,22 +940,18 @@ pub(crate) const fn parts(input: usize) -> usize {
 /// dividing its `owned` rows whose block scales over a `part`-input part fill at most the VRF.
 pub(crate) const fn height(owned: usize, part: usize) -> usize {
     let mut rows = 12;
-    while !owned.is_multiple_of(rows) || rows * part / 16 * 4 > super::VRF {
+    while !owned.is_multiple_of(rows) || rows * part / 16 * 4 > VRF {
         rows -= 1;
     }
     rows
 }
-
-/// Output rows of every block one summed NVFP4 pass covers: the transpose to the output packet
-/// takes at most four, and a commit packet at least eight bytes.
-pub(crate) const SUMMED: usize = 4;
 
 /// Input parts a summed NVFP4 row splits into across slices: the fewest, a power of two, whose
 /// FP32 block scales over a pass's [`SUMMED`] rows take at most half a slice's VRF, the budget the
 /// kernel was validated at; each part holds whole [`SCALED`] runs of inputs.
 pub(crate) const fn summed_parts(input: usize) -> usize {
     let mut parts = 1;
-    while SUMMED * (input / parts) / 16 * 4 > super::VRF / 2 {
+    while SUMMED * (input / parts) / 16 * 4 > VRF / 2 {
         parts *= 2;
     }
     assert!(
@@ -927,7 +966,7 @@ pub(crate) const fn summed_parts(input: usize) -> usize {
 /// block scales fit [`RESIDENT`].
 pub(crate) const fn summed_blocks(input: usize, output: usize) -> usize {
     let parts = summed_parts(input);
-    let mut blocks = super::SLICES / parts;
+    let mut blocks = SLICES / parts;
     while blocks > 0 && !output.is_multiple_of(2 * blocks * SUMMED) {
         blocks /= 2;
     }
@@ -963,44 +1002,6 @@ pub(crate) const fn row_tile(input: usize, output: usize, half: usize) -> (usize
     derived(input, output, half)
 }
 
-/// BF16 elements one register fill holds a slice: one bank, so the next fill takes the other.
-const REGISTER: usize = 16_384;
-
-#[derive(Clone, Copy)]
-pub(crate) struct RowConfig {
-    /// K groups: the slices whose partials one inter-slice reduction sums.
-    pub(crate) parts: usize,
-    /// Outputs one slice holds after the reduction, for each of its rows.
-    pub(crate) kept: usize,
-    pub(crate) passes: usize,
-}
-
-/// The row tile of `(input, output)` at a cluster's rows of `rows`, checked against the register,
-/// slab and slice geometry so a tile that cannot hold fails to compile.
-impl RowConfig {
-    pub(crate) const fn new(input: usize, output: usize, rows: usize) -> Self {
-        let (parts, kept, passes) = row_tile(input, output, half(rows));
-        let tiling = RowConfig {
-            parts,
-            kept,
-            passes,
-        };
-        let chunk = input / parts;
-        let outputs = tiling.outputs(rows);
-        assert!(input.is_multiple_of(parts) && chunk.is_multiple_of(4));
-        assert!(half(rows) * chunk <= REGISTER);
-        assert!(kept.is_multiple_of(8) && outputs * chunk * 2 <= SLAB);
-        assert!(256 / parts * outputs * passes == output);
-        tiling
-    }
-
-    /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a
-    /// slice.
-    pub(crate) const fn outputs(self, rows: usize) -> usize {
-        self.parts / (half(rows) / 8) * self.kept
-    }
-}
-
 /// The row tile of the fewest weight passes, then the fewest K groups, whose slab fits
 /// [`DERIVED_SLAB`]: a K group's rows of a block fill one of the two TRF banks, and each slice's
 /// outputs are whole groups of eight kept outputs over the K groups the reduction spreads them on.
@@ -1008,15 +1009,15 @@ const fn derived(input: usize, output: usize, half: usize) -> (usize, usize, usi
     let mut passes = 1;
     while passes <= output {
         let mut parts = half / 8;
-        while parts <= super::SLICES {
+        while parts <= SLICES {
             let chunk = input / parts;
             let groups = parts / (half / 8);
             if input.is_multiple_of(parts)
                 && chunk.is_multiple_of(4)
-                && half * chunk * BF16 <= super::TRF / 2
-                && output.is_multiple_of(super::SLICES / parts * passes)
+                && half * chunk * BF16 <= TRF / 2
+                && output.is_multiple_of(SLICES / parts * passes)
             {
-                let outputs = output / (super::SLICES / parts * passes);
+                let outputs = output / (SLICES / parts * passes);
                 if outputs.is_multiple_of(8 * groups) && outputs * chunk * BF16 <= DERIVED_SLAB {
                     return (parts, outputs / groups, passes);
                 }

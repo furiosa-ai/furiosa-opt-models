@@ -34,7 +34,7 @@ use crate::models::decoder::attention::{
 };
 use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::launch;
-use crate::models::decoder::{Form, SliceForm};
+use crate::models::decoder::{Decode, Form, SliceForm};
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
@@ -51,7 +51,6 @@ use crate::ops::pointwise::{SwiGlu, add::Add};
 use crate::ops::rotary::group::{self, ToDm};
 use crate::ops::rotary::{Rotary, Row, SplitHalf};
 use crate::ops::swiglu::{self, Mlp};
-use crate::specialize::attention::Decode;
 use crate::tensor::axis;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::form::Weight;
@@ -66,10 +65,10 @@ pub(crate) mod nvfp4;
 mod rows;
 
 /// The work between two attentions on one row tile: the end of `A`, then the start of `B`.
-pub struct Tokenwise<A, B>(pub A, pub B);
+struct Tokenwise<A, B>(A, B);
 
 /// A decoder run by its family's loops over its layers and its row tiles.
-pub struct Decoder<M>(pub M);
+struct Decoder<M>(M);
 
 /// The catalog's layer of the size `Z` whose projections hold form `P`: a [`Layer`] of the
 /// form's leaves.
@@ -143,14 +142,14 @@ type Projecting<'o, 'r, Z, L> = (&'o mut L, Live<&'r QueryRows<Z>, Capacity<Z>>)
 
 /// What a layer's start stores of a launch's tiles: their rows, which its end reads after the
 /// attention, and their queries, keys and values, which the attention reads.
-pub struct Stored<Z: Geometry + Decode> {
+struct Stored<Z: Geometry + Decode> {
     rows: Rows<Z>,
     queries: QueryRows<Z>,
     retained: (KeyRows<Z>, KeyRows<Z>),
 }
 
 /// The rows a layer's attention attends of a launch.
-pub struct Attended<Z: Geometry + Decode>(QueryRows<Z>);
+struct Attended<Z: Geometry + Decode>(QueryRows<Z>);
 
 /// A tile of a layer's attention output: the attended rows and the output projection over them,
 /// `L` as its form lands it.

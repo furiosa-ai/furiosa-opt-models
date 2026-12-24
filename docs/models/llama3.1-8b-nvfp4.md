@@ -4,7 +4,7 @@ hide: [toc]
 
 # Llama 3.1 8B NVFP4
 
-`nvidia/Llama-3.1-8B-Instruct-NVFP4` declares NVFP4 weights and activations (W4A4). The engine runs its
+`nvidia/Llama-3.1-8B-Instruct-NVFP4` declares NVFP4 weights and activations (W4A4). furiosa-opt-models runs its
 weights with BF16 activations (W4A16), so startup refuses the checkpoint unless the command names W4A16
 explicitly. Outputs can differ from W4A4.
 

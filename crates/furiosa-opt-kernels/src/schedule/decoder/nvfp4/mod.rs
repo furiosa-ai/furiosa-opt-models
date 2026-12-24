@@ -22,8 +22,8 @@ use furiosa_opt_std::prelude::*;
 
 mod prefetch;
 type Capacity = launch::Capacity<Size>;
-type Reach = <Size as crate::specialize::attention::Decode>::Reach;
-type Slots = <Size as crate::specialize::attention::Decode>::Slots;
+type Reach = <Size as crate::models::decoder::Decode>::Reach;
+type Slots = <Size as crate::models::decoder::Decode>::Slots;
 
 impl<'i, 'a, 's, 'b, M: Mode>
     Module<(
@@ -261,7 +261,7 @@ impl<M: Mode> ForCausalLM<M> {
 
 /// Exercise the production MLP-to-next-layer prefetch before normalizing and projecting.
 #[cfg(test)]
-pub fn inspect_transition(
+pub(crate) fn inspect_transition(
     device: &mut Device,
     mlp: &mlp::Mlp<Hidden, Intermediate>,
     norm: &Norm,

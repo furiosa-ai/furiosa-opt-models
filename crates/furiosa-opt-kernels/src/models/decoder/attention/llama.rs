@@ -9,10 +9,10 @@
 
 use super::qwen3::{self, Front};
 use super::{Geometry, Head, KvHeads};
+use crate::models::decoder::Decode;
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::swiglu;
-use crate::specialize::attention::Decode;
 use crate::tensor::axis::Limit;
 use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;

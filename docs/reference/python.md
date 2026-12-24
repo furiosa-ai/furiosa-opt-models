@@ -1,8 +1,8 @@
 # Python reference
 
-The engine is the `furiosa_opt_models` package, which both plugins install as a dependency.
+furiosa-opt-models is the `furiosa_opt_models` package, which both plugins install as a dependency.
 This page documents the public Python API and groups its symbols by task.
-For a walkthrough, see [Using the engine](../engine/usage.md).
+For a walkthrough, see [Using furiosa-opt-models from Python](../serving/python.md).
 
 ## Load a checkpoint
 
@@ -35,7 +35,7 @@ For a walkthrough, see [Using the engine](../engine/usage.md).
 ## Loaded models
 
 `Decoder.open(checkpoint, ...)`, `CausalLM.open(checkpoint, ...)`, and `Classifier.open(checkpoint, ...)` validate text models in `Storage` without opening a device; `to_host()` stages weights in `Host`, `to_hbm(device)` loads weights into `Hbm`, and `replace(delta)` and `overwrite(delta)` apply checkpoint deltas in `Host` or `Hbm`.
-Each `Hbm` model's `forward(cache, batch)` (or `__call__`) takes `Tensor[Hbm]` inputs in `Batch` and returns its device outputs directly once the device accepts the call; in-place `out=` transfers and batched `device.to_host(pairs)` / `device.to_hbm(pairs)` return a `Submitted` handle (`.done()`, `.wait()`), while `Submitted.wait`, `to_host()`, `Tensor.wait`, and `Device.synchronize` wait for the device ([asynchronous calls](../engine/usage.md#run-calls-asynchronously)).
+Each `Hbm` model's `forward(cache, batch)` (or `__call__`) takes `Tensor[Hbm]` inputs in `Batch` and returns its device outputs directly once the device accepts the call; in-place `out=` transfers and batched `device.to_host(pairs)` / `device.to_hbm(pairs)` return a `Submitted` handle (`.done()`, `.wait()`), while `Submitted.wait`, `to_host()`, `Tensor.wait`, and `Device.synchronize` wait for the device ([asynchronous calls](../serving/python.md#run-calls-asynchronously)).
 
 ::: furiosa_opt_models.Decoder
 
@@ -136,7 +136,7 @@ A call takes one flat `Batch` of `Tensor[Hbm]` inputs and the `Cache` its sequen
 
 ## Batch planning
 
-[Plan framework batches](../engine/usage.md#plan-framework-batches) explains these helpers.
+[Plan framework batches](../serving/python.md#plan-framework-batches) explains these helpers.
 
 ::: furiosa_opt_models.batch.Batch
 
@@ -154,7 +154,7 @@ A call takes one flat `Batch` of `Tensor[Hbm]` inputs and the `Cache` its sequen
 
 ## Speculative drafting
 
-[Draft with another decoder](../engine/usage.md#draft-with-another-decoder) explains the session.
+[Draft with another decoder](../serving/python.md#draft-with-another-decoder) explains the session.
 
 ::: furiosa_opt_models.speculative.TokenSource
 

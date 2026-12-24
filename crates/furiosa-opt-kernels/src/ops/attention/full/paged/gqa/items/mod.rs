@@ -225,7 +225,7 @@ pub(crate) mod tests {
         Pairs as QueryPairs, Single as QuerySingle, Sixteens as QuerySixteens,
     };
     use super::*;
-    use crate::specialize::attention::{DECODES, HISTORY_WAVES, WAVES};
+    use crate::ops::attention::{DECODES, HISTORY_WAVES, WAVES};
     use crate::tensor::axis::Rows;
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::{live::tests::count, scalar::Value};

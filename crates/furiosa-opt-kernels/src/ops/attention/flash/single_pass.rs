@@ -18,8 +18,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Duo, Head, KeyCount, Queries, Rows, Scattered, Span, TailRows, Term, Tokens, Visible};
 use crate::Module;
-use crate::ops::attention::Attention;
-use crate::specialize::attention::{Flash, Strategy};
+use crate::ops::attention::{Attention, Flash, Strategy};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;

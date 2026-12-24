@@ -764,11 +764,10 @@ pub(crate) fn writes<R: AxisName, Chips: M>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::attention::Attention;
     use crate::ops::attention::geometry::QueryGroups;
     use crate::ops::attention::gqa::{self, Paged};
     use crate::ops::attention::tests::{Blocks, Chunks, Head, KvHeads};
-    use crate::specialize::attention::Strategy;
+    use crate::ops::attention::{Attention, Strategy};
     use crate::tensor::axis::Eight;
     use crate::tensor::cache::KeyValue;
     use crate::tensor::live::tests::count;

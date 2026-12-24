@@ -11,7 +11,7 @@
 //!   next tile computes.
 
 use crate::ops::linear::rows::RowBlock;
-use crate::specialize::contraction::BAND;
+use crate::ops::linear::tiling::BAND;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;

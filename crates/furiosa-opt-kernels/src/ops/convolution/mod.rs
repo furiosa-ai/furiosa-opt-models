@@ -3,7 +3,7 @@
 //! signals and images, which no kernel implements yet.
 //!
 //! - The strategy is how the contraction maps onto a slice's lanes, chosen from the groups, the
-//!   output channels and the taps (`specialize::convolution::Strategy::of`): dense, banded or
+//!   output channels and the taps (`tiling::Strategy::of`): dense, banded or
 //!   depthwise. The loader builds the coefficients in the strategy's mapping.
 //! - Dense: a cluster's slices split the work three ways, groups of rows, blocks of output channels
 //!   and parts of the input channels. A slice keeps its block's weights for its part, every tap,
@@ -26,16 +26,17 @@ use furiosa_opt_std::prelude::*;
 use crate::Module;
 use crate::ops::image::{self, Grid, Image};
 use crate::ops::linear;
-use crate::specialize::convolution::{Group, Narrow, Outputs, Slabs, Strategy};
 use crate::tensor::form::Weight;
 use crate::tensor::{axis::Single, parallel::Chip};
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Pads, Stereo, Window};
+use tiling::{Group, Narrow, Outputs, Slabs, Strategy};
 
 pub mod activation;
 pub mod frames;
 pub mod input;
 pub mod output;
 pub mod residual;
+pub(crate) mod tiling;
 pub mod transpose;
 
 axes![Term = 2, Lag = 8, Lane = 8, Reach = 16, Split = 2];

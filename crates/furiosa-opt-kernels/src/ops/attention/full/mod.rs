@@ -1,7 +1,7 @@
 //! Dense attention over caller-supplied visible keys.
 
 use super::flash;
-use super::{Rows, Scale};
+use super::{Flash, Rows, Scale, Strategy};
 use crate::Module;
 use crate::ops::collective::Pieces;
 use crate::ops::index::gather::RowStorage;
@@ -13,7 +13,6 @@ use crate::ops::linear::Linear;
 use crate::ops::normalization;
 use crate::ops::rotary;
 use crate::ops::rotary::Rotary;
-use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
@@ -2677,10 +2676,9 @@ mod envelope_tests {
     //! softmax values. This is an attention boundary contract, not an owning-refiner execution test.
 
     use crate::Module;
-    use crate::ops::attention::Attention;
     use crate::ops::attention::flash::{Head, KeyCount, Span, Visible};
+    use crate::ops::attention::{Attention, Flash, Strategy};
     use crate::ops::index::packed;
-    use crate::specialize::attention::{Flash, Strategy};
     use crate::tensor::parallel::Shard;
     use crate::tensor::scalar::F32;
     use furiosa_opt_std::prelude::*;
