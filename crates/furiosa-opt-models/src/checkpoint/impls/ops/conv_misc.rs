@@ -265,8 +265,8 @@ impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Convoluti
         loader.strict(|l| {
             let weight = l.field("weight", "", |l| load_raw(l, band_values::<C, X>))?;
             Ok(Self {
-                weight,
-                bias: (),
+                weight: TransposeCoefficients::new(weight),
+                bias,
                 pads: PhantomData,
             })
         })
