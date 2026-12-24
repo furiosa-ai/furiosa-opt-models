@@ -13,12 +13,11 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use furiosa_opt_kernels::tensor::form::fp8::Granularity;
 use memmap2::Mmap;
 use safetensors::SafeTensors;
 use safetensors::tensor::{Metadata, TensorView};
 
-use super::{Load, LoadError, Loader};
+use super::{Granularity, Load, LoadError, Loader};
 use crate::tensor::{Dtype, Storage, Tensor};
 
 /// Tensors by name and the config of one model or pipeline. Stage 1 parses it into validated lazy

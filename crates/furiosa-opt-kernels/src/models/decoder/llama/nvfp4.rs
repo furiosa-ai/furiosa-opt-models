@@ -22,9 +22,10 @@ use crate::ops::linear::nvfp4::tiled::{
 use crate::ops::rotary::Rotary;
 use crate::ops::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
 use crate::tensor::{
-    form::{BlockScaled, Weight, nvfp4::W4A16},
+    Weight,
     memory::{Hbm, Layered, Memory, StackedMemory},
     parallel::Chip,
+    quant::{BlockScaled, nvfp4::W4A16},
     scalar::F32,
 };
 use furiosa_opt_std::prelude::*;
@@ -166,7 +167,7 @@ fn slice_weights<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static, X: St
 ) -> tiled::Weights<I, O, W, B, Hbm> {
     BlockScaled::new(
         X::slice(&from.weight, index),
-        tiled::Blocks::new(X::slice(&from.weight_scale.tensor, index)),
+        X::slice(&from.weight_scale, index),
         tiled::Scales {
             output: X::slice(&from.contract.output, index),
         },

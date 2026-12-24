@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_kernels::tensor::form::fp8::Granularity;
+use furiosa_opt_models::checkpoint::Granularity;
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };

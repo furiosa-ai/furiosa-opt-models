@@ -2103,7 +2103,7 @@ mod tests {
     use crate::ops::attention::flash::{Head as Dims, KeyCount, Span as KeySpan, Visible};
     use crate::ops::linear::Linear;
     use crate::ops::normalization::tests::random;
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     use std::f32::consts::FRAC_1_SQRT_2;

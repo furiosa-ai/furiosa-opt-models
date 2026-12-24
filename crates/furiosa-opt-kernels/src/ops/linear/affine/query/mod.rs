@@ -70,9 +70,9 @@ mod tests {
     use crate::ops::normalization::{Blocked, Scaled, span::Span};
     use crate::ops::rotary::group::{InputHalf, OutputHalf, Rotation};
     use crate::ops::rotary::{Rotary, Row, SplitHalf};
-    use crate::tensor::form::Weight;
-    use crate::tensor::form::fp8::Cancelled;
+    use crate::tensor::Weight;
     use crate::tensor::live::{self, Fill, Live, Spill};
+    use crate::tensor::quant::fp8::Cancelled;
     use crate::tensor::scalar::{F32, Value};
     use crate::tests::DEVICE;
     use core::marker::PhantomData;
@@ -268,7 +268,7 @@ mod tests {
                 .unwrap();
             Projection {
                 query: Affine::new(
-                    crate::tensor::form::fp8::Rows::new(
+                    crate::tensor::quant::fp8::Rows::new(
                         upload::<QueryHeads>(device, &self.codes[0]).await,
                         Cancelled,
                     ),
@@ -276,7 +276,7 @@ mod tests {
                 ),
                 key: Affine::new(
                     (
-                        crate::tensor::form::fp8::Rows::new(
+                        crate::tensor::quant::fp8::Rows::new(
                             upload::<KvHeads>(device, &self.codes[1]).await,
                             Cancelled,
                         ),
@@ -285,7 +285,7 @@ mod tests {
                     (),
                 ),
                 value: Affine::new(
-                    crate::tensor::form::fp8::Rows::new(
+                    crate::tensor::quant::fp8::Rows::new(
                         upload::<KvHeads>(device, &self.codes[2]).await,
                         scales,
                     ),

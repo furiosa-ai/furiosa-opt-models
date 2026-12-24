@@ -17,11 +17,11 @@ use crate::modules::{attention, diffusion, feedforward};
 use crate::ops::attention::flash;
 use crate::ops::attention::{Attention, Flash, Strategy, full, geometry};
 use crate::ops::collective::InTiles;
-use crate::ops::linear::{Linear, modulation};
+use crate::ops::linear::{Linear, grouped, modulation};
 use crate::ops::normalization::{AdaptiveRms, RmsNorm};
 use crate::ops::pointwise::{SwiGlu, add::Add, gated};
 use crate::ops::swiglu::GateUp;
-use crate::tensor::form::{Weight, grouped};
+use crate::tensor::Weight;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Parallelism;
@@ -312,12 +312,7 @@ pub type Norm<W = Width, X = Hbm, P = Placement> = RmsNorm<
 >;
 
 /// Linear projection with K-grouped weights.
-pub type GroupedLinear<I, O, X = Hbm> = Linear<
-    I,
-    O,
-    Chips,
-    grouped::Grouped<I, O, Chips, <X as Memory>::Tensor<bf16, Chips, grouped::Layout<I, O>>>,
->;
+pub type GroupedLinear<I, O, X = Hbm> = Linear<I, O, Chips, grouped::Grouped<I, O, Chips, X>>;
 
 pub type Dense<I, O, X = Hbm, P = Placement> =
     Linear<I, O, ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![O, I]>>;

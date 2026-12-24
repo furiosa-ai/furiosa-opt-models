@@ -449,11 +449,12 @@ pub mod form {
     use crate::ops::linear::{output, query};
     use crate::ops::swiglu;
     use crate::tensor;
-    use crate::tensor::form::fp8::{Block, Cancelled, Rows, Scales};
-    use crate::tensor::form::nvfp4::{self, Early, Late, Summed, W4A4, W4A16};
-    use crate::tensor::form::{BlockScaled as BlockWeight, Weight};
+    use crate::tensor::Weight;
     use crate::tensor::memory::Hbm;
     use crate::tensor::parallel::Chip;
+    use crate::tensor::quant::BlockScaled as BlockWeight;
+    use crate::tensor::quant::fp8::{Block, Cancelled, Rows, Scales};
+    use crate::tensor::quant::nvfp4::{self, Early, Late, Summed, W4A4, W4A16};
     use furiosa_opt_std::prelude::*;
 
     /// BF16 weights.
@@ -466,17 +467,7 @@ pub mod form {
         type Stored = bf16;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            linear::Affine<
-                tensor::form::sharded::Sharded<
-                    In,
-                    Out,
-                    WholeIn,
-                    WholeOut,
-                    Chips,
-                    X::Tensor<bf16, Chips, m![Out, In]>,
-                >,
-                (),
-            >;
+            linear::Affine<linear::sharded::Sharded<In, Out, WholeIn, WholeOut, Chips, X>, ()>;
 
         type Caches = (bf16,);
     }
@@ -603,7 +594,7 @@ pub mod form {
         type Stored = f8e4m3;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            fp8::ChannelScaled<In, Out, V, X::Tensor<f32, Chip, m![Out, 1 # 8]>>;
+            fp8::ChannelScaled<In, Out, X>;
 
         type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             query::matrix::ChannelScaled<Hidden, Heads, Head, X>;
@@ -711,12 +702,12 @@ pub mod form {
         type Stored = f8e4m3;
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             linear::Affine<
-                tensor::form::fp8::Rows<
+                tensor::quant::fp8::Rows<
                     m![In],
                     m![Out],
                     V,
                     X::Tensor<f32, Chips, m![Out]>,
-                    tensor::form::fp8::Channel,
+                    tensor::quant::fp8::Channel,
                 >,
                 (),
             >;
@@ -825,17 +816,7 @@ pub mod form {
         type Stored = f8e4m3;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::form::BlockScaled<
-                In,
-                Out,
-                f8e4m3,
-                f32,
-                Scales<In, Out>,
-                Block,
-                Chips,
-                V,
-                X::Tensor<f32, Chips, Scales<In, Out>>,
-            >;
+            tensor::quant::BlockScaled<In, Out, f8e4m3, f32, Scales<In, Out>, Block, Chips, X>;
 
         /// Each run of heads spread over the slices, the values' with their heads' scales (the head
         /// norms cancel the queries' and keys'), in memory `X`.
@@ -945,7 +926,7 @@ pub mod form {
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             linear::Affine<
-                tensor::form::BlockScaled<
+                tensor::quant::BlockScaled<
                     In,
                     Out,
                     f4e2m1,
@@ -953,8 +934,7 @@ pub mod form {
                     nvfp4::Scales<In, Out>,
                     Early<W4A16, X>,
                     Chip,
-                    V,
-                    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
+                    X,
                 >,
                 (),
             >;
@@ -966,7 +946,7 @@ pub mod form {
         type Stored = f4e2m1;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::form::BlockScaled<
+            tensor::quant::BlockScaled<
                 In,
                 Out,
                 f4e2m1,
@@ -974,8 +954,7 @@ pub mod form {
                 nvfp4::Scales<In, Out>,
                 Summed<W4A16, X>,
                 Chip,
-                V,
-                X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
+                X,
             >;
 
         type Caches = (bf16,);
@@ -985,7 +964,7 @@ pub mod form {
         type Stored = f4e2m1;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::form::BlockScaled<
+            tensor::quant::BlockScaled<
                 In,
                 Out,
                 f4e2m1,
@@ -993,8 +972,7 @@ pub mod form {
                 nvfp4::Scales<In, Out>,
                 Late<W4A4<X>, X>,
                 Chip,
-                V,
-                X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
+                X,
             >;
 
         type Caches = (bf16,);
@@ -1004,7 +982,7 @@ pub mod form {
         type Stored = f4e2m1;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::form::BlockScaled<
+            tensor::quant::BlockScaled<
                 In,
                 Out,
                 f4e2m1,
@@ -1012,8 +990,7 @@ pub mod form {
                 nvfp4::Scales<In, Out>,
                 Late<W4A16, X>,
                 Chip,
-                V,
-                X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
+                X,
             >;
 
         type Caches = (bf16,);

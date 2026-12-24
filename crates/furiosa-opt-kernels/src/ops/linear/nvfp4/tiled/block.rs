@@ -3,8 +3,8 @@
 use super::Scales;
 pub(crate) use crate::ops::pointwise::Flat;
 use crate::ops::vector::Restore as _;
-use crate::tensor::form::nvfp4::Scale;
 use crate::tensor::parallel::Chip;
+use crate::tensor::quant::nvfp4::Scale;
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
 

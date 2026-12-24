@@ -40,7 +40,7 @@ pub trait Tokens {
     );
 }
 
-impl Tokens for crate::tensor::form::fp8::Block {
+impl Tokens for crate::tensor::quant::fp8::Block {
     type Scale = bf16;
     type Packet = m![16];
     fn first<H: AxisName, Q: AxisName, R: AxisName>(
@@ -61,7 +61,7 @@ impl Tokens for crate::tensor::form::fp8::Block {
     }
 }
 
-impl Tokens for crate::tensor::form::fp8::Channel {
+impl Tokens for crate::tensor::quant::fp8::Channel {
     type Scale = f32;
     type Packet = m![8];
     fn pass<H: AxisName, Q: AxisName, R: AxisName>(

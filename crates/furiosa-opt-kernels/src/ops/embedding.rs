@@ -7,7 +7,7 @@ use crate::ops::linear::Groups;
 use crate::ops::normalization::span::Owned;
 use crate::ops::normalization::{Blocked, Chunk, Spread};
 use crate::ops::pointwise::{Float, add::Add};
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 use crate::tensor::mapping::{self, Clusters, Packets, Rows as Layout};
 use crate::tensor::parallel::Chip;
 use crate::tensor::{
@@ -504,8 +504,8 @@ mod tests {
 
     use crate::Module;
     use crate::ops::normalization::{Blocked, RowMajor};
+    use crate::tensor::Weight;
     use crate::tensor::axis::{Eight, Single, Sixteen};
-    use crate::tensor::form::Weight;
     use crate::tensor::live::Live;
     use crate::tensor::parallel::{Parallelism, Replicated};
     use crate::tensor::{live::tests::count, scalar::Value};

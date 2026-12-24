@@ -7,7 +7,7 @@ use furiosa_opt_kernels::ops::linear::modulation::{self, HeadModulation, Modulat
 use furiosa_opt_kernels::ops::linear::nvfp4::tiled::output::{self, Output};
 use furiosa_opt_kernels::ops::linear::nvfp4::tiled::panels::{self, Panels};
 use furiosa_opt_kernels::ops::linear::nvfp4::tiled::qkv::{self, QkvProjection};
-use furiosa_opt_kernels::ops::linear::nvfp4::tiled::{Blocks, Scales, Weights, mlp};
+use furiosa_opt_kernels::ops::linear::nvfp4::tiled::{Scales, Weights, mlp};
 use furiosa_opt_kernels::ops::linear::split::{
     Biased, Embedding, Frequency, Precise, ResidentEmbedding, TimeEmbedding,
 };
@@ -16,15 +16,16 @@ use furiosa_opt_kernels::ops::swiglu::{
     self,
     spans::{self, Term},
 };
-use furiosa_opt_kernels::tensor::form::split::{Sides, Stacked};
-use furiosa_opt_kernels::tensor::form::{BlockScaled, Part, Weight, fp8, nvfp4};
+use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Layered, Memory, StackedTensor};
 use furiosa_opt_kernels::tensor::parallel::Chip;
+use furiosa_opt_kernels::tensor::quant::split::{Sides, Stacked};
+use furiosa_opt_kernels::tensor::quant::{BlockScaled, Part, fp8, nvfp4};
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
 use super::super::{
-    HostReader, Target, form, load_host, load_host_const, load_pair, load_triple, ready_bytes,
+    HostReader, Target, load_host, load_host_const, load_pair, load_triple, quant, ready_bytes,
     ready_vec,
 };
 use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_scales};
@@ -760,8 +761,6 @@ impl<In: AxisName, W: AxisName, Chips: M, L: AxisName, T: Transfer, B: Transfer>
     }
 }
 
-// nvfp4::tiled::Blocks
-
 fn tiled_blocks_reader<I: AxisName, O: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f8e4m3, m![O, I / 16]>, LoadError> {
@@ -783,93 +782,6 @@ fn tiled_blocks_reader<I: AxisName, O: AxisName>(
         ));
     }
     Ok(ready_bytes(name, tensor.data().to_vec()))
-}
-
-impl<I: AxisName, O: AxisName, B: M + 'static, X: Memory> Load for Blocks<I, O, B, X>
-where
-    X::Tensor<f8e4m3, Chip, B>: Target<HostReader<f8e4m3, m![O, I / 16]>>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        let tensor = load_host(loader, tiled_blocks_reader::<I, O>)?;
-        Ok(Self {
-            tensor,
-            shape: PhantomData,
-        })
-    }
-}
-
-impl<I: AxisName, O: AxisName, B: M + 'static> Transfer for Blocks<I, O, B, Hbm> {
-    type In<X: Memory> = Blocks<I, O, B, X>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let tensor = path.push("tensor", |p| {
-            <HbmTensor<f8e4m3, Chip, B> as Transfer>::map::<From, To, Op>(&from.tensor, op, p)
-        })?;
-        Ok(Blocks {
-            tensor,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("tensor", |p| {
-            <HbmTensor<f8e4m3, Chip, B> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.tensor,
-                &patch.tensor,
-                op,
-                p,
-            )
-        })
-    }
-}
-
-impl<I: AxisName, O: AxisName, B: M + 'static, const N: usize> Transfer
-    for Blocks<I, O, B, Layered<N, Hbm>>
-{
-    type In<X: Memory> = Blocks<I, O, B, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let tensor = path.push("tensor", |p| {
-            <StackedTensor<f8e4m3, Chip, B, N> as Transfer>::map::<From, To, Op>(
-                &from.tensor,
-                op,
-                p,
-            )
-        })?;
-        Ok(Blocks {
-            tensor,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("tensor", |p| {
-            <StackedTensor<f8e4m3, Chip, B, N> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.tensor,
-                &patch.tensor,
-                op,
-                p,
-            )
-        })
-    }
 }
 
 // nvfp4::tiled::Scales
@@ -959,34 +871,22 @@ impl<const N: usize> Transfer for Scales<Layered<N, Hbm>> {
 
 // nvfp4::tiled::Weights
 
-impl<I: AxisName, O: AxisName, W, B: M + 'static, X: Memory> Load
-    for BlockScaled<
-        I,
-        O,
-        f4e2m1,
-        f8e4m3,
-        nvfp4::Scales<I, O>,
-        Scales<X>,
-        Chip,
-        W,
-        Blocks<I, O, B, X>,
-    >
+impl<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static, X: Memory> Load
+    for BlockScaled<I, O, f4e2m1, f8e4m3, B, Scales<X>, Chip, X, W>
 where
-    W: Target<HostReader<f4e2m1, m![{ Chip }, { m![O, I] }]>>,
-    Blocks<I, O, B, X>: Load,
+    X::Tensor<f4e2m1, Chip, W>: Target<HostReader<f4e2m1, m![{ Chip }, { m![O, I] }]>>,
+    X::Tensor<f8e4m3, Chip, B>: Target<HostReader<f8e4m3, m![O, I / 16]>>,
     Scales<X>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", |l| {
-                load_host(l, form::nvfp4_code_reader::<Chip, I, O>)
+                load_host(l, quant::nvfp4_code_reader::<Chip, I, O>)
             }))?;
-            let weight_scale = children.ask(l.field(
-                "weight_scale",
-                "weight_scale",
-                Blocks::<I, O, B, X>::load,
-            ))?;
+            let weight_scale = children.ask(l.field("weight_scale", "weight_scale", |l| {
+                load_host(l, tiled_blocks_reader::<I, O>)
+            }))?;
             let contract = children.ask(l.field("contract", "", Scales::<X>::load))?;
             let ((weight, weight_scale), contract) =
                 children.node(weight.zip(weight_scale).zip(contract))?;
@@ -1689,20 +1589,34 @@ where
     }
 }
 
-impl<H: AxisName, I: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, WF, TF, WD, TD> Load
+impl<
+    H: AxisName,
+    I: AxisName,
+    G: AxisName,
+    DIn: AxisName,
+    Chips: M + 'static,
+    XF: Memory,
+    XD: Memory,
+> Load
     for swiglu::Mlp<
         H,
         I,
-        Linear<H, G, Chips, BlockScaled<H, G, f8e4m3, f32, m![G, 1 # 8], (), Chips, WF, TF>>,
-        Linear<DIn, H, Chips, BlockScaled<DIn, H, f8e4m3, f32, m![H, 1 # 8], (), Chips, WD, TD>>,
+        Linear<H, G, Chips, BlockScaled<H, G, f8e4m3, f32, m![G, 1 # 8], (), Chips, XF>>,
+        Linear<DIn, H, Chips, BlockScaled<DIn, H, f8e4m3, f32, m![H, 1 # 8], (), Chips, XD>>,
     >
 where
     swiglu::Down<I>: AxisName,
-    (WF, TF): Target<(
+    (
+        XF::Tensor<f8e4m3, Chips, m![G, H]>,
+        XF::Tensor<f32, Chips, m![G, 1 # 8]>,
+    ): Target<(
         HostReader<f8e4m3, m![{ Chips }, { m![G, H] }]>,
         HostReader<f32, m![{ Chips }, { m![G, 1 # 8] }]>,
     )>,
-    (WD, TD): Target<(
+    (
+        XD::Tensor<f8e4m3, Chips, m![H, DIn]>,
+        XD::Tensor<f32, Chips, m![H, 1 # 8]>,
+    ): Target<(
         HostReader<f8e4m3, m![{ Chips }, { m![H, DIn] }]>,
         HostReader<f32, m![{ Chips }, { m![H, 1 # 8] }]>,
     )>,
@@ -1711,17 +1625,14 @@ where
         load_swiglu(
             loader,
             |l| {
-                form::load_joined_block_scaled::<H, G, Chips, WF, TF, 2>(
-                    l,
-                    ["gate_proj", "up_proj"],
-                )
-                .map(|weight| Linear {
-                    affine: Affine::new(weight, ()),
-                    shape: PhantomData,
-                })
+                quant::load_joined_block_scaled::<H, G, Chips, XF, 2>(l, ["gate_proj", "up_proj"])
+                    .map(|weight| Linear {
+                        affine: Affine::new(weight, ()),
+                        shape: PhantomData,
+                    })
             },
             |l| {
-                form::load_joined_block_scaled::<DIn, H, Chips, WD, TD, 1>(l, ["down_proj"]).map(
+                quant::load_joined_block_scaled::<DIn, H, Chips, XD, 1>(l, ["down_proj"]).map(
                     |weight| Linear {
                         affine: Affine::new(weight, ()),
                         shape: PhantomData,

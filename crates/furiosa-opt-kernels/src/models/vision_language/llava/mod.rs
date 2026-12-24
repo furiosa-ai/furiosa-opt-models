@@ -22,8 +22,8 @@ use std::io;
 use crate::models::decoder::catalog::Geometry;
 use crate::ops::attention::geometry::QueryGroups;
 use crate::ops::normalization::RmsNorm;
+use crate::tensor::Weight;
 use crate::tensor::cache::Blocks;
-use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
 pub use language::{Head, Heads, Hidden, LAYERS, Vocabulary, Windows};
 

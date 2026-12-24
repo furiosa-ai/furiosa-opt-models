@@ -25,7 +25,7 @@ use crate::ops::{
     normalization::RmsNorm,
     swiglu,
 };
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;

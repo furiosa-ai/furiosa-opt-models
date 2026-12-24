@@ -2,9 +2,9 @@ use super::{HeadScales, Stored, ValueScale, Weight, Weights};
 use crate::Begin;
 use crate::Module;
 use crate::ops::linear::Affine;
-use crate::tensor::form::fp8::Cancelled;
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
+use crate::tensor::quant::fp8::Cancelled;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

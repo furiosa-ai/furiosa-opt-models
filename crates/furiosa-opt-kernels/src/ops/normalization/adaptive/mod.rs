@@ -7,7 +7,7 @@
 use crate::Module;
 use crate::ops::index::packed::{Packed, Rows, Table};
 use crate::ops::normalization::{Lanes, Root, Scale, Squares};
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;

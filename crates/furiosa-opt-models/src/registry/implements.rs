@@ -9,7 +9,7 @@ use crate::config::{
     families,
 };
 use furiosa_opt_kernels::models::decoder::{catalog, form, llama, qwen3};
-use furiosa_opt_kernels::tensor::form::nvfp4::W4A16;
+use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 
 /// The scope a decoder's base model is read at in a checkpoint of a class with a head: Hugging
 /// Face's `base_model_prefix`.
@@ -178,9 +178,8 @@ fn refusal(error: io::Error) -> LoadError {
 #[cfg(test)]
 mod tests {
     use super::{attention_base, gemma4_encoder, llama_nvfp4};
-    use crate::checkpoint::{Checkpoint, LoadError};
+    use crate::checkpoint::{Checkpoint, Granularity, LoadError};
     use furiosa_opt_kernels::models::decoder::{form, qwen3};
-    use furiosa_opt_kernels::tensor::form::fp8::Granularity;
     use serde_json::{Value, json};
 
     /// A base model is read at the root of a checkpoint of its own layout and under `model` of a

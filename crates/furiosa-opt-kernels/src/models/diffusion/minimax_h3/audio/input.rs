@@ -16,7 +16,7 @@ use crate::Module;
 use crate::ops::convolution::frames::{Frames, Window, Zero};
 use crate::ops::convolution::input::{Latent, Lifted};
 use crate::ops::convolution::{self, Bias, Coefficients, Convolution, Produced};
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 

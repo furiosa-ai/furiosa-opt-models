@@ -32,7 +32,7 @@ use crate::ops::{
     recurrent::Length,
     rotary::prefix,
 };
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use nine_billion::Kernel;

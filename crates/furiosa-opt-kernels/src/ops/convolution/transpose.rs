@@ -16,7 +16,7 @@ use super::frames::{self, Blocks, Frames, Groups, LEAD, Pads, Phase, Stereo, Win
 use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Lag, Packet, Split, Term};
 use crate::Module;
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 use crate::tensor::parallel::Chip;
 
 axes![Three = 3, Quad = 4, Half = 2];

@@ -13,9 +13,9 @@ use crate::Module;
 use crate::ops::SLICES;
 use crate::ops::linear::tiling::{self, SUMMED};
 use crate::ops::normalization::Spread;
-use crate::tensor::form::BlockScaled;
-use crate::tensor::form::nvfp4::{Held, Scale, Scales, Summed, W4A16};
 use crate::tensor::memory::Memory;
+use crate::tensor::quant::BlockScaled;
+use crate::tensor::quant::nvfp4::{Held, Scale, Scales, Summed, W4A16};
 use crate::tensor::{live::Live, parallel::Chip, scalar};
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
@@ -72,11 +72,11 @@ type Part<I> = m![I % (I / ({ Ways<I> }))];
 type Elements<I, O> = m![O % ({ Block<I, O> }) = { SUMMED }];
 
 /// One contiguous BF16 row through a weight under the summed contract.
-impl<I: AxisName, O: AxisName, K, V, Y: Memory> Module<&Vector<I>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, K, V>
+impl<I: AxisName, O: AxisName, X: Memory, Y: Memory> Module<&Vector<I>>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
 {
     type Output = Vector<O>;
@@ -90,12 +90,12 @@ where
 }
 
 /// The live rows of a launch in HBM through a weight under the summed contract, into HBM.
-impl<I: AxisName, O: AxisName, R: AxisName, K, V, Y: Memory>
+impl<I: AxisName, O: AxisName, R: AxisName, X: Memory, Y: Memory>
     Module<(Live<(), R>, &HbmTensor<bf16, Chip, m![R, I]>)>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, K, V>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
 {
     type Output = HbmTensor<bf16, Chip, m![R, O]>;
@@ -111,12 +111,12 @@ where
 
 /// The live rows of a launch on chip through a weight under the summed contract, into the feature
 /// slices the next projection reads.
-impl<'x, I: AxisName, O: AxisName, R: AxisName, C: M, S: M, F: M, K, V, Y: Memory>
+impl<'x, I: AxisName, O: AxisName, R: AxisName, C: M, S: M, F: M, X: Memory, Y: Memory>
     Module<&'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, K, V>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
 {
     type Output = Live<Spread<O, R>, R>;
@@ -217,9 +217,9 @@ fn project<I: AxisName, O: AxisName>(
 #[cfg(test)]
 mod tests {
     use crate::Module;
-    use crate::tensor::form::BlockScaled;
-    use crate::tensor::form::nvfp4::{Scales, Summed, W4A16};
     use crate::tensor::parallel::Chip;
+    use crate::tensor::quant::BlockScaled;
+    use crate::tensor::quant::nvfp4::{Scales, Summed, W4A16};
     use core::marker::PhantomData;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

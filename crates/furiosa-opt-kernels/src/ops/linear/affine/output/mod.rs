@@ -210,7 +210,7 @@ mod tests {
         };
         check(&mut device, &matrix, run, &weights, 0.004).await;
         let quantized_weights = Affine::new(
-            crate::tensor::form::fp8::Rows::new(
+            crate::tensor::quant::fp8::Rows::new(
                 HostTensor::<f8e4m3, m![H, QWidth]>::from_vec(codes)
                     .to_hbm::<Chip, Blocked<H, QWidth>>(&mut device.pdma)
                     .await

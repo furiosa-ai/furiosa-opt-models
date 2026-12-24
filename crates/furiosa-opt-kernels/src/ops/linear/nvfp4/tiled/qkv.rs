@@ -135,11 +135,7 @@ pub(crate) fn stage<H: AxisName, O: AxisName>(
         Cluster<O>,
         m![O % (O / 2) / (O / 8), H / 64],
         m![O % (O / 8), H % 64 / 16],
-    > = projection
-        .weights
-        .weight_scale
-        .tensor
-        .to_dm(&mut device.tdma);
+    > = projection.weights.weight_scale.to_dm(&mut device.tdma);
     // SAFETY: rename the same eight output owners, preserving physical order.
     unsafe { (codes.reshape(), scales.reshape()) }
 }
@@ -728,9 +724,8 @@ pub(crate) fn store_wave<O: AxisName, R: AxisName>(
 #[cfg(test)]
 mod tests {
     use super::{self as qkv, QkvProjection};
-    use crate::ops::linear::nvfp4::tiled::Blocks;
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::form::BlockScaled;
+    use crate::tensor::quant::BlockScaled;
     use crate::tensor::scalar::Value as Count;
     use fixtures::*;
     use furiosa_opt_std::{prelude::*, runtime::launch};
@@ -834,7 +829,7 @@ mod tests {
             <QkvProjection<Hidden, OutputWidth>>::reorder::<1, _>(&codes),
         )
         .await;
-        qn.weights.weight_scale.tensor =
+        qn.weights.weight_scale =
             fixtures::upload::<f8e4m3, qkv::StoredScales<Hidden, OutputWidth>>(
                 &mut device.pdma,
                 <QkvProjection<Hidden, OutputWidth>>::reorder::<16, _>(&scales),
@@ -885,7 +880,7 @@ mod tests {
             vec![f4e2m1::from_bits(2); Hidden::SIZE * OutputWidth::SIZE],
         )
         .await;
-        qn.weights.weight_scale.tensor =
+        qn.weights.weight_scale =
             fixtures::upload::<f8e4m3, qkv::StoredScales<Hidden, OutputWidth>>(
                 &mut device.pdma,
                 vec![f8e4m3::from_f32(0.125); Hidden::SIZE * OutputWidth::SIZE / 16],
@@ -931,7 +926,7 @@ mod tests {
         )
         .await;
         QkvProjection {
-            weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+            weights: BlockScaled::new(weight, weight_scale, scales),
         }
     }
 

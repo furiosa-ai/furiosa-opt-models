@@ -16,7 +16,7 @@ use furiosa_opt_kernels::ops::normalization::{
     AdaptiveRms, FinalNorm, LayerNorm, PerRow, RmsNorm, UnitRmsNorm,
 };
 use furiosa_opt_kernels::ops::rotary::{Coefficients, Component, Rotary, SplitHalf};
-use furiosa_opt_kernels::tensor::form::Weight;
+use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;

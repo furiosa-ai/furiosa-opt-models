@@ -220,8 +220,8 @@ mod tests {
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::linear::Linear;
     use crate::ops::normalization;
+    use crate::tensor::Weight;
     use crate::tensor::axis::Rows;
-    use crate::tensor::form::Weight;
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
 

@@ -26,7 +26,7 @@ use furiosa_opt_std::prelude::*;
 use crate::Module;
 use crate::ops::image::{self, Grid, Image};
 use crate::ops::linear;
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 use crate::tensor::{axis::Single, parallel::Chip};
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Pads, Stereo, Window};
 use tiling::{Group, Narrow, Outputs, Slabs, Strategy};

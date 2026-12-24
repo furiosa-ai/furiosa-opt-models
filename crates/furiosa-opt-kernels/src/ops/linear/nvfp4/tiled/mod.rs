@@ -2,13 +2,12 @@
 //! The panel layouts and transfer overlap follow internal PR #457 (d2186073c).
 
 use crate::tensor::{
-    form::{BlockScaled, nvfp4},
     memory::{Hbm, Memory},
     parallel::Chip,
+    quant::{BlockScaled, nvfp4},
 };
 use furiosa_opt_std::prelude::*;
 use std::collections::VecDeque;
-use std::marker::PhantomData;
 
 pub(crate) mod block;
 pub(crate) mod compact;
@@ -21,34 +20,7 @@ pub mod qkv;
 
 /// The existing block-scaled form with each kernel's packed storage mapping.
 /// Canonical checkpoint tensors are transposed by the host upload, never at runtime.
-pub type Weights<I, O, W, B, X = Hbm> = BlockScaled<
-    I,
-    O,
-    f4e2m1,
-    f8e4m3,
-    nvfp4::Scales<I, O>,
-    Scales<X>,
-    Chip,
-    <X as Memory>::Tensor<f4e2m1, Chip, W>,
-    Blocks<I, O, B, X>,
->;
-
-/// A scale per 16 canonical input features, uploaded into a kernel's storage mapping.
-/// The explicit source shape avoids inferring checkpoint axes from a partitioned mapping.
-#[derive(DeviceSend)]
-pub struct Blocks<I: AxisName, O: AxisName, B: M + 'static, X: Memory = Hbm> {
-    pub tensor: X::Tensor<f8e4m3, Chip, B>,
-    pub shape: PhantomData<fn() -> (I, O)>,
-}
-
-impl<I: AxisName, O: AxisName, B: M + 'static, X: Memory> Blocks<I, O, B, X> {
-    pub(crate) fn new(tensor: X::Tensor<f8e4m3, Chip, B>) -> Self {
-        Self {
-            tensor,
-            shape: PhantomData,
-        }
-    }
-}
+pub type Weights<I, O, W, B, X = Hbm> = BlockScaled<I, O, f4e2m1, f8e4m3, B, Scales<X>, Chip, X, W>;
 
 /// Only the weight tensor scale participates in W4A16 arithmetic. Input calibration is
 /// validated when loading and discarded; activations and cached keys/values remain BF16.
@@ -62,7 +34,7 @@ mod tests {
     // Scalar oracle and transfers shared by the child projection tests.
     use crate::{
         ops::linear::nvfp4::tiled::Scales,
-        tensor::{form::nvfp4::Scale, scalar::Value as Count},
+        tensor::{quant::nvfp4::Scale, scalar::Value as Count},
     };
     use furiosa_opt_std::prelude::*;
 

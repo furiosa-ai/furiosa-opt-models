@@ -5,8 +5,8 @@
 use super::*;
 use super::{channel_compute as compute, channel_down as down};
 use crate::ops::vector::{self, Quantization};
-use crate::tensor::form::fp8::{Channel, Rows as StoredRows};
 use crate::tensor::live::Live;
+use crate::tensor::quant::fp8::{Channel, Rows as StoredRows};
 
 type InputQuantizer<H, R> = Quantization<
     m![R % (R / 2), H % 16 / 8],

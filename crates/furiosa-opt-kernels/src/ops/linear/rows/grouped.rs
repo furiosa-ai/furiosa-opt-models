@@ -12,7 +12,7 @@ use super::{
 };
 use super::{InDm, Offset, Parts, Pass, Passes, Rounding, Source, tiled};
 use crate::Module;
-use crate::tensor::form::grouped::Layout;
+use crate::ops::linear::grouped::Layout;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 

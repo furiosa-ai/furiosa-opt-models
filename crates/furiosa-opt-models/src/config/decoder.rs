@@ -8,7 +8,7 @@ use super::{
 use crate::checkpoint::{Checkpoint, LoadError};
 use furiosa_opt_kernels::models::decoder::{Projections, form};
 use furiosa_opt_kernels::ops::rotary::PairFrequencies;
-use furiosa_opt_kernels::tensor::form::nvfp4::{W4A4, W4A16};
+use furiosa_opt_kernels::tensor::quant::nvfp4::{W4A4, W4A16};
 use furiosa_opt_std::prelude::AxisName;
 use serde::{Deserialize, de};
 use std::{collections::BTreeMap, io, num::NonZeroUsize};
@@ -579,7 +579,7 @@ mod tests {
     /// forms.
     #[test]
     fn admits_absent_and_null_declarations_alike() {
-        use furiosa_opt_kernels::tensor::form::fp8::Granularity;
+        use crate::checkpoint::Granularity;
         let directory = tempfile::tempdir().unwrap();
         let source = |declared: Option<serde_json::Value>| {
             let mut config = json!({});

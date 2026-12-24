@@ -377,7 +377,7 @@ mod device_tests {
     use crate::ops::normalization::AdaptiveRms;
     use crate::ops::pointwise::SwiGlu;
     use crate::ops::swiglu::{GateUp, Intermediate};
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use crate::tests::DEVICE;
     use flash::{Duo, Head, Span};
     use furiosa_opt_std::prelude::*;

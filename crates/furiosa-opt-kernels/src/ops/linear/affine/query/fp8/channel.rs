@@ -6,7 +6,7 @@ use super::activation::Copies;
 use super::*;
 use crate::ops::linear::query::group::TilePair;
 use crate::ops::vector::Quantization;
-use crate::tensor::form::fp8::{Channel, Rows as StoredRows};
+use crate::tensor::quant::fp8::{Channel, Rows as StoredRows};
 
 pub type Weights<Hidden, Heads, Head> = StoredRows<
     m![Hidden],

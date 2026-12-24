@@ -17,10 +17,10 @@ use furiosa_opt_kernels::ops::rotary::{
     self, Coefficients, Component, PairFrequencies, SplitHalf,
     group::{InputHalf, OutputHalf},
 };
-use furiosa_opt_kernels::tensor::form::nvfp4::W4A16;
 use furiosa_opt_kernels::tensor::mapping::Packets;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_kernels::tensor::parallel::Chip;
+use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 

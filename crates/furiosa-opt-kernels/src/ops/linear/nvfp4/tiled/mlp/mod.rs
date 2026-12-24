@@ -208,9 +208,8 @@ fn sum_into<C: M, S: M, Time: M, Feature: M, Prefix: M, Input: M, E: M>(
 
 #[cfg(test)]
 mod tests {
-    use crate::ops::linear::nvfp4::tiled::Blocks;
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::form::BlockScaled;
+    use crate::tensor::quant::BlockScaled;
 
     use crate::{
         models::decoder::llama::nvfp4::{Hidden, Intermediate, QWidth},
@@ -324,7 +323,7 @@ mod tests {
         )
         .await;
         let gate = Panels {
-            weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+            weights: BlockScaled::new(weight, weight_scale, scales),
         };
         let (weight, weight_scale, mut scales) = fixtures::weights::<Hidden, Intermediate, _, _>(
             &mut device,
@@ -342,7 +341,7 @@ mod tests {
         // Distinct weight tensor factors detect swapped gate/up paths.
         scales.output = fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![0.25; 8]).await;
         let up = Panels {
-            weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+            weights: BlockScaled::new(weight, weight_scale, scales),
         };
         let (weight, weight_scale, scales) = fixtures::weights_with::<Intermediate, Hidden, _, _>(
             &mut device,
@@ -356,14 +355,14 @@ mod tests {
             gate_proj: gate,
             up_proj: up,
             down_proj: mlp::Down {
-                weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+                weights: BlockScaled::new(weight, weight_scale, scales),
             },
         };
         let expected = (0..512).map(reference).collect::<Vec<_>>();
         {
             use crate::{
                 models::decoder::llama::nvfp4::{Norm, QWidth, Qkv},
-                tensor::form::Weight,
+                tensor::Weight,
             };
             let qkv = Qkv {
                 query: crate::Named(projection(&mut device).await),
@@ -425,7 +424,7 @@ mod tests {
         )
         .await;
         QkvProjection {
-            weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+            weights: BlockScaled::new(weight, weight_scale, scales),
         }
     }
 
@@ -545,7 +544,7 @@ mod tests {
         )
         .await;
         let gate_proj = Panels {
-            weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+            weights: BlockScaled::new(weight, weight_scale, scales),
         };
         let (weight, weight_scale, scales) = dense_weights::<Hidden, Intermediate, _, _>(
             &mut device,
@@ -555,7 +554,7 @@ mod tests {
         )
         .await;
         let up_proj = Panels {
-            weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+            weights: BlockScaled::new(weight, weight_scale, scales),
         };
         let (weight, weight_scale, scales) = dense_weights::<Intermediate, Hidden, _, _>(
             &mut device,
@@ -568,7 +567,7 @@ mod tests {
             gate_proj,
             up_proj,
             down_proj: mlp::Down {
-                weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+                weights: BlockScaled::new(weight, weight_scale, scales),
             },
         };
         let expected: [[f32; 16]; 4] = std::array::from_fn(dense_reference);

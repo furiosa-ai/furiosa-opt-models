@@ -1,6 +1,6 @@
 use crate::ops::linear;
 use crate::ops::normalization::{Lanes, RmsNorm, Root, Scale, Squares};
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 use crate::tensor::mapping::Rows as Layout;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;

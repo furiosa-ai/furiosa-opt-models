@@ -59,7 +59,8 @@ impl<I: AxisName, O: AxisName> Panels<I, O> {
                 .view()
                 .tile::<m![I / 1024], 1, m![I / 1024 = 1 # (I / 1024), O / (O / 64), I % 1024 / 128, O % (O / 64), I % 128]>(panel)
                 .to_dm(&mut device.tdma),
-            self.weights.weight_scale.tensor
+            self.weights
+                .weight_scale
                 .view()
                 .tile::<m![I / 1024], 1, m![I / 1024 = 1 # (I / 1024), O / (O / 64), I % 1024 / 128, O % (O / 64), I % 128 / 16]>(panel)
                 .to_dm(&mut device.tdma),

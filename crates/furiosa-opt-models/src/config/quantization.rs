@@ -6,7 +6,7 @@ use super::{
     Absent, Constant, Disabled, Enabled, Exclusion, Exclusions, Literal, UNSUPPORTED, flattened,
     located,
 };
-use furiosa_opt_kernels::tensor::form::fp8::GROUP;
+use furiosa_opt_kernels::tensor::quant::fp8::GROUP;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;

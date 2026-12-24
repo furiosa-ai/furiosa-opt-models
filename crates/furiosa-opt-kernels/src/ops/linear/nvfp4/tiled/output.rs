@@ -272,14 +272,13 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
             .to_dm_view(&mut device.tdma, staged.0.view_mut());
         self.weights
             .weight_scale
-            .tensor
             .view()
             .to_dm_view(&mut device.tdma, staged.1.view_mut());
     }
 
     pub(crate) fn prepare(&self, device: &mut Device) -> Staged<I, O> {
         let codes: Weight<I, O, f4e2m1> = self.weights.weight.to_dm(&mut device.tdma);
-        let scales: Scales<I, O> = self.weights.weight_scale.tensor.to_dm(&mut device.tdma);
+        let scales: Scales<I, O> = self.weights.weight_scale.to_dm(&mut device.tdma);
         (codes, scales)
     }
 
@@ -447,10 +446,9 @@ impl<I: AxisName, O: AxisName, R: AxisName, All: AxisName>
 
 #[cfg(test)]
 mod tests {
-    use crate::ops::linear::nvfp4::tiled::Blocks;
     use crate::ops::linear::nvfp4::tiled::output::Output as OutputProjection;
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::form::BlockScaled;
+    use crate::tensor::quant::BlockScaled;
     use crate::{
         Module,
         tensor::{live::Live, scalar::Value as Count},
@@ -490,7 +488,7 @@ mod tests {
         )
         .await;
         let projection = OutputProjection {
-            weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+            weights: BlockScaled::new(weight, weight_scale, scales),
         };
         let input = input::<Hidden>(&mut device).await;
         let original = fixtures::read::<_, m![Rows, Hidden]>(&mut device.pdma, &input).await;
@@ -542,7 +540,7 @@ mod tests {
         let projection = OutputProjection {
             weights: BlockScaled::new(
                 weight,
-                Blocks::new(weight_scale),
+                weight_scale,
                 crate::ops::linear::nvfp4::tiled::Scales {
                     output: fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![factor; 8])
                         .await,

@@ -19,8 +19,9 @@ use crate::ops::index::scatter::{RegisterShape, Registers, Run};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
-use crate::tensor::form::{Weight, rounded::Bf16Rounded};
+use crate::tensor::Weight;
 use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::quant::rounded::Bf16Rounded;
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -147,7 +148,7 @@ pub type Embedding<C = Chips, X = Hbm> = VideoEmbedding<
         TOKENS,
         REGISTER_ROWS,
         C,
-        Bf16Rounded<C, RegisterRows, <X as Memory>::Tensor<f32, C, RegisterRows>>,
+        Bf16Rounded<C, RegisterRows, X>,
         { RegisterShape::Batched(LEARNED_REGISTERS) },
     >,
 >;
@@ -181,21 +182,14 @@ pub type Mlp<C = Chips, X = Hbm> = feedforward::Mlp<
 >;
 
 /// Ordinary BF16 coefficients and a BF16-rounded FP32 bias, retaining generic storage.
-pub type Linear<In, Out, C = Chips, X = Hbm> = parameters::Dense<
-    In,
-    Out,
-    C,
-    <X as Memory>::Tensor<bf16, C, m![Out, In]>,
-    <X as Memory>::Tensor<f32, C, m![Out]>,
->;
+pub type Linear<In, Out, C = Chips, X = Hbm> = parameters::Dense<In, Out, C, X>;
 
 /// RMS normalization into BF16, with a `1e-5` stabilizer.
 pub type Norm<C = Chips, X = Hbm> =
     RmsNorm<Hidden, EPSILON, C, Weight<m![Hidden], C, <X as Memory>::Tensor<bf16, C, m![Hidden]>>>;
 
 /// BF16-rounded learned FP32 gate applied to the branch before the FP32 residual add.
-pub type Add<C = Chips, X = Hbm> =
-    parameters::Scale<C, <X as Memory>::Tensor<f32, C, parameters::Gate>>;
+pub type Add<C = Chips, X = Hbm> = parameters::Scale<C, X>;
 
 /// Final BF16 LayerNorm parameters and an FP32 `1e-5` epsilon on every chip.
 pub type FinalNorm<C = Chips, X = Hbm> = parameters::FinalNorm<
@@ -205,13 +199,7 @@ pub type FinalNorm<C = Chips, X = Hbm> = parameters::FinalNorm<
 >;
 
 /// BF16 coefficients and rounded FP32 bias, with FP32 sums returned by public `Unrounded`.
-pub type Head<C = Chips, X = Hbm> = parameters::Readout<
-    Hidden,
-    Patch,
-    C,
-    <X as Memory>::Tensor<bf16, C, m![Patch, Hidden]>,
-    <X as Memory>::Tensor<f32, C, m![Patch]>,
->;
+pub type Head<C = Chips, X = Hbm> = parameters::Readout<Hidden, Patch, C, X>;
 
 /// Split-BF16 latent parts; callers initialize padding rows to finite zero values.
 pub type Latent<C = Chips> = HbmTensor<bf16, C, m![Rows, Parts]>;

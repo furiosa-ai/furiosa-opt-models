@@ -104,7 +104,7 @@ impl<I: AxisName, O: AxisName> Down<I, O> {
                 .to_dm_view(&mut device.tdma, target);
             let target = scales.view_mut().tile::<m![{Symbol<K>} / 32], 1,
                 m![{Symbol<K>} / 32 = 1 #{!} ({Symbol<K>} / 32), O % 512, I % 32 / 16]>(part);
-            self.weights.weight_scale.tensor.view().tile::<m![I % 224 / 32], 1,
+            self.weights.weight_scale.view().tile::<m![I % 224 / 32], 1,
                 m![I % 224 / 32 = 1 # 7,I / (I / 2),O / 512,I % (I / 2) / 224,O % 512,I % 32 / 16]>(stripe + part)
                 .to_dm_view(&mut device.tdma, target);
         }

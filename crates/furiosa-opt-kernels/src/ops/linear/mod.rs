@@ -14,8 +14,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::normalization::Spread;
-use crate::tensor::form::Weight;
-use crate::tensor::form::{BlockScaled, Part};
+use crate::tensor::Weight;
 use crate::tensor::mapping;
 use crate::tensor::{axis::Lanes, live::Live};
 
@@ -23,13 +22,14 @@ pub mod affine;
 mod decode;
 pub(crate) mod experts;
 pub mod fp8;
-mod grouped;
+pub mod grouped;
 pub(crate) mod kernel;
 pub mod modulation;
 pub mod nvfp4;
 mod projection;
 mod quantize;
 pub(crate) mod rows;
+pub mod sharded;
 pub mod split;
 pub(crate) mod stream;
 pub(crate) mod tiling;
@@ -398,7 +398,7 @@ pub(crate) mod tests {
     use crate::tensor::live::Live;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
-    use crate::{Module, ops::linear::Linear, tensor::form::Weight};
+    use crate::{Module, ops::linear::Linear, tensor::Weight};
     use core::marker::PhantomData;
 
     struct Fixture;

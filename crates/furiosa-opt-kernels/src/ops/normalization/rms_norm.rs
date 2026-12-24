@@ -2,7 +2,7 @@
 
 use super::{Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 use crate::tensor::{axis::Single, live::Live, scalar};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -734,7 +734,7 @@ mod tests {
     };
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
-    use crate::{ops::normalization::RmsNorm, tensor::form::Weight};
+    use crate::{ops::normalization::RmsNorm, tensor::Weight};
 
     type Chip = m![1];
     type Rows<Width, Count> = HbmTensor<bf16, Chip, RowMajor<Width, Count>>;

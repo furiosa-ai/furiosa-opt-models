@@ -10,9 +10,9 @@ use crate::Begin;
 use crate::Module;
 use crate::modules::lora::{self, Term};
 use crate::ops::linear::{Affine, Matrix, fp8};
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 use crate::tensor::live::Live;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::Hbm;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -34,27 +34,8 @@ type Flat<Hidden, Heads, Head> = HbmTensor<bf16, Chip, m![{ Symbol<Width<Heads, 
 
 /// A projection's channel-scaled weight: `Heads` heads of `Head` rows over `Hidden` inputs, the
 /// E4M3 codes and the FP32 scale of each row in memory `X`.
-pub type ChannelScaled<Hidden, Heads, Head, X = Hbm> = Weight<
-    m![Heads, Head, Hidden],
-    Chip,
-    Coded<
-        Hidden,
-        Heads,
-        Head,
-        <X as Memory>::Tensor<f8e4m3, Chip, m![{ Symbol<Width<Heads, Head>> }, Hidden]>,
-        <X as Memory>::Tensor<f32, Chip, m![{ Symbol<Width<Heads, Head>> }, 1 # 8]>,
-    >,
->;
-
-/// A channel-scaled weight as the contraction reads it, its heads' rows one output axis, the codes
-/// held as `W` and the scales as `T`.
-type Coded<
-    Hidden,
-    Heads,
-    Head,
-    W = HbmTensor<f8e4m3, Chip, m![{ Symbol<Width<Heads, Head>> }, Hidden]>,
-    T = HbmTensor<f32, Chip, m![{ Symbol<Width<Heads, Head>> }, 1 # 8]>,
-> = fp8::ChannelScaled<Hidden, Width<Heads, Head>, W, T>;
+pub type ChannelScaled<Hidden, Heads, Head, X = Hbm> =
+    Weight<m![Heads, Head, Hidden], Chip, fp8::ChannelScaled<Hidden, Width<Heads, Head>, X>>;
 
 /// A period's live rows where the launch stored them, as the dense contraction reads them.
 #[must_use]

@@ -9,8 +9,9 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::linear::{Affine, Linear};
-use furiosa_opt_kernels::tensor::form::{Weight, rounded::Bf16Rounded};
+use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::Memory;
+use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 
@@ -19,10 +20,10 @@ use crate::tensor::Source;
 
 mod decoder;
 mod encoder;
-pub(crate) mod form;
 mod minimax_h3;
 mod modules;
 mod ops;
+pub(crate) mod quant;
 
 /// Lazy host-tensor builder producing scalar `D` in host layout `E`.
 pub(super) type HostReader<D, E> =
@@ -356,17 +357,19 @@ impl<In: AxisName, Out: AxisName, Chips: M, V, T: Target<V>> Target<V>
     }
 }
 
-impl<C: M, S: M, E: M, T: Target<RawReader<f32>>> Target<RawReader<f32>>
-    for Bf16Rounded<C, S, T, E>
+impl<C: M + 'static, S: M + 'static, E: M + 'static, X: Memory> Target<RawReader<f32>>
+    for Bf16Rounded<C, S, X, E>
+where
+    X::Tensor<f32, C, E>: Target<RawReader<f32>>,
 {
     fn load_with(
         loader: &mut Loader<'_>,
         mut parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<f32>, LoadError>,
     ) -> Result<Self, LoadError> {
-        load_raw::<f32, T>(loader, |l| {
+        load_raw::<f32, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = parse(l)?;
             Ok(Arc::new(move || {
-                Ok(reader()?.into_iter().map(form::round_f32).collect())
+                Ok(reader()?.into_iter().map(quant::round_f32).collect())
             }))
         })
         .map(|tensor| Self(tensor, PhantomData))
@@ -376,26 +379,28 @@ impl<C: M, S: M, E: M, T: Target<RawReader<f32>>> Target<RawReader<f32>>
         loader: &mut Loader<'_>,
         build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<f32>, LoadError>,
     ) -> Result<Self, LoadError> {
-        load_raw_const::<f32, T>(loader, |l| {
+        load_raw_const::<f32, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = build(l)?;
             Ok(Arc::new(move || {
-                Ok(reader()?.into_iter().map(form::round_f32).collect())
+                Ok(reader()?.into_iter().map(quant::round_f32).collect())
             }))
         })
         .map(|tensor| Self(tensor, PhantomData))
     }
 }
 
-impl<C: M, S: M, E: M, L: M + 'static, T: Target<HostReader<f32, L>>> Target<HostReader<f32, L>>
-    for Bf16Rounded<C, S, T, E>
+impl<C: M + 'static, S: M + 'static, E: M + 'static, L: M + 'static, X: Memory>
+    Target<HostReader<f32, L>> for Bf16Rounded<C, S, X, E>
+where
+    X::Tensor<f32, C, E>: Target<HostReader<f32, L>>,
 {
     fn load_with(
         loader: &mut Loader<'_>,
         mut parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<f32, L>, LoadError>,
     ) -> Result<Self, LoadError> {
-        load_host::<f32, L, T>(loader, |l| {
+        load_host::<f32, L, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = parse(l)?;
-            Ok(Arc::new(move || Ok(form::round_host(reader()?))))
+            Ok(Arc::new(move || Ok(quant::round_host(reader()?))))
         })
         .map(|tensor| Self(tensor, PhantomData))
     }
@@ -404,9 +409,9 @@ impl<C: M, S: M, E: M, L: M + 'static, T: Target<HostReader<f32, L>>> Target<Hos
         loader: &mut Loader<'_>,
         build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<f32, L>, LoadError>,
     ) -> Result<Self, LoadError> {
-        load_host_const::<f32, L, T>(loader, |l| {
+        load_host_const::<f32, L, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = build(l)?;
-            Ok(Arc::new(move || Ok(form::round_host(reader()?))))
+            Ok(Arc::new(move || Ok(quant::round_host(reader()?))))
         })
         .map(|tensor| Self(tensor, PhantomData))
     }

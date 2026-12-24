@@ -3,11 +3,14 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
+pub use weight::Weight;
+
 pub mod axis;
 pub mod cache;
-pub mod form;
 pub mod live;
 pub mod mapping;
 pub mod memory;
 pub mod parallel;
+pub mod quant;
 pub mod scalar;
+pub mod weight;

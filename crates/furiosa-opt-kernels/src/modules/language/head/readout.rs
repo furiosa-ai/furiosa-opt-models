@@ -225,7 +225,7 @@ mod tests {
     use crate::ops::linear::Affine;
     use crate::ops::normalization::tests::blocked;
     use crate::ops::reduction::Argmax;
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use crate::tests::DEVICE;
 
     axes![Hidden = 4096, Padded = 152064];

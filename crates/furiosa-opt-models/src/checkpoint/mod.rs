@@ -1,6 +1,7 @@
 //! Stage-1 checkpoint parsing and Stage-2 leaf-level memory transfers.
 //!
-//! - Public surface exports only [`Checkpoint`] and [`LoadError`] (zero public traits).
+//! - Public surface exports only [`Checkpoint`], [`Granularity`], and [`LoadError`] (zero public
+//!   traits).
 //! - Stage 1 (`Load::load(&mut Loader<'_>)`) is host-only, 0-byte copy, and device-free, parsing a
 //!   [`Checkpoint`] into `Model<Storage>` (strict full load) or `Model<Delta>` (partial update).
 //! - Stage 2 (`Transfer` via `LeafOp`, `PatchOp`) streams leaves between `Storage`, `Host`, `Hbm`,
@@ -8,6 +9,7 @@
 
 pub use checkpoint::Checkpoint;
 pub use error::LoadError;
+pub use quantization::Granularity;
 
 use std::sync::Arc;
 

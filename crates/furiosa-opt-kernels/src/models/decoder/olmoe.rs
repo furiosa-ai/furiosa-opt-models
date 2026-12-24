@@ -25,7 +25,7 @@ use crate::ops::{
     linear::{Affine, Experts},
     normalization::RmsNorm,
 };
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;

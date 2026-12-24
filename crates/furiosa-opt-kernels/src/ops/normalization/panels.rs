@@ -171,7 +171,7 @@ mod tests {
     use crate::ops::index::panels::FeatureBlock;
     use crate::ops::linear::rows::panels::blocked;
     use crate::ops::normalization::{EPSILON, UnitRmsNorm};
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use furiosa_opt_std::runtime::launch;
 
     axes![

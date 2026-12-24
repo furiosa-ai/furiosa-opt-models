@@ -28,8 +28,8 @@ use crate::ops::{
     normalization::RmsNorm,
     rotary,
 };
+use crate::tensor::Weight;
 use crate::tensor::axis::Single;
-use crate::tensor::form::Weight;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::mapping::Split;
 use crate::tensor::memory::Memory;

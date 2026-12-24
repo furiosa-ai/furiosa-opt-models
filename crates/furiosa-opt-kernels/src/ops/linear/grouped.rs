@@ -1,20 +1,71 @@
-//! BF16 row projections whose Linear retains K-grouped coefficients.
+//! K-grouped BF16 coefficients and row projections whose Linear retains them.
 
 use core::borrow::Borrow;
+use core::marker::PhantomData;
 
 use super::Linear;
 use crate::Module;
-use crate::tensor::form::grouped::{Grouped, Layout};
+use crate::tensor::Weight;
 use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 
-impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M, T>
+const OUTPUT_BLOCK: usize = 32;
+
+/// Coefficients grouped as 32 outputs by one K group of the 256-row tile.
+pub type Layout<In, Out> = m![
+    Out / { OUTPUT_BLOCK },
+    In / ({ Symbol<Chunk<In, Out>> }),
+    Out % { OUTPUT_BLOCK },
+    In % ({ Symbol<Chunk<In, Out>> })
+];
+
+/// Features of one K group in the packed 256-row projection's weight.
+#[derive(Clone, Debug)]
+pub struct Chunk<In, Out>(PhantomData<(In, Out)>);
+
+impl<In: AxisName, Out: AxisName> AxisName for Chunk<In, Out> {
+    const NAME: Ident = Ident::new("RowChunk");
+    const SIZE: usize =
+        In::SIZE / crate::ops::linear::tiling::RowConfig::new(In::SIZE, Out::SIZE, 256).parts;
+}
+
+/// BF16 coefficients packed by output block and K group, held in memory `X`.
+#[derive(DeviceSend)]
+pub struct Grouped<In: AxisName, Out: AxisName, Chips: M + 'static = m![1], X: Memory = Hbm> {
+    pub weight: X::Tensor<bf16, Chips, Layout<In, Out>>,
+    pub shape: PhantomData<fn() -> (In, Out, Chips)>,
+}
+
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Grouped<In, Out, Chips, X> {
+    /// Retain an already packed matrix without copying it.
+    pub fn new(
+        weight: Weight<Layout<In, Out>, Chips, X::Tensor<bf16, Chips, Layout<In, Out>>>,
+    ) -> Self {
+        Self {
+            weight: weight.into_tensor(),
+            shape: PhantomData,
+        }
+    }
+}
+
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Grouped<In, Out, Chips, X>
+where
+    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+{
+    /// The packed coefficients of this projection.
+    pub fn tensor(&self) -> &HbmTensor<bf16, Chips, Layout<In, Out>> {
+        self.weight.borrow()
+    }
+}
+
+impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>
     Module<(
         &'x HbmTensor<bf16, Chips, m![R, In]>,
         &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
+    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
 where
-    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
     type Output = ();
 
@@ -32,11 +83,11 @@ where
     }
 }
 
-impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, T>
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>
     Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
-    for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
+    for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
 where
-    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
     type Output = HbmTensor<bf16, Chips, m![R, Out]>;
 
@@ -54,13 +105,23 @@ where
 /// Project a checked prefix into caller-owned storage. The grouped coefficient layout always
 /// uses 256-row blocks; a different block size fails at compilation. Rows outside the returned
 /// interval are untouched, and an empty prefix issues no row or coefficient transfer.
-impl<'x, 'r, 'o, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M, T>
+impl<
+    'x,
+    'r,
+    'o,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    B: AxisName,
+    Chips: M + 'static,
+    X: Memory,
+>
     Module<(
         &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
         &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
+    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
 where
-    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
     type Output = Live<(), R>;
 
@@ -90,11 +151,11 @@ where
 
 /// Allocate the usual row envelope and initialize only its checked work prefix. The owned result
 /// carries that interval; allocation rows outside it are not initialized or exposed as work.
-impl<'x, 'r, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M, T>
+impl<'x, 'r, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M + 'static, X: Memory>
     Module<&'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>>
-    for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
+    for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
 where
-    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
     type Output = Live<HbmTensor<bf16, Chips, m![R, Out]>, R>;
 
@@ -112,13 +173,21 @@ where
 mod tests {
     use super::*;
     use crate::ops::attention::geometry::{Hidden, ProjectionWidth};
+    use crate::tensor::Weight;
     use crate::tensor::axis::Rows;
-    use crate::tensor::form::Weight;
-    use crate::tensor::form::grouped::pack;
 
     type In = Hidden<128>;
     type Out = ProjectionWidth<2048>;
     type R = Rows<768>;
+
+    fn pack<In: AxisName, Out: AxisName, Chips: M>(
+        host: HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>,
+    ) -> HostTensor<bf16, m![{ Chips }, { Layout<In, Out> }]> {
+        let packed = Tensor::<bf16, m![{ Chips }, { m![Out, In] }]>::from_vec(host.into_vec())
+            .transpose::<m![{ Chips }, { Layout<In, Out> }]>(false)
+            .into_vec();
+        HostTensor::from_vec(packed)
+    }
 
     #[device(chip = 1)]
     fn project(
@@ -184,13 +253,14 @@ mod tests {
 mod prefix_tests {
     //! Checked runtime prefixes across strict loading, borrowed storage and public grouped Ops.
 
+    use super::{Grouped, Layout};
     use crate::Module;
     use crate::ops::attention::geometry::{Hidden, ProjectionWidth};
     use crate::ops::linear::Linear;
+    use crate::tensor::Weight;
     use crate::tensor::axis::Rows;
-    use crate::tensor::form::Weight;
-    use crate::tensor::form::grouped::{Grouped, Layout};
     use crate::tensor::live::{BlockPrefix, Live};
+    use crate::tensor::memory::Hbm;
     use crate::tensor::scalar::Value;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -202,12 +272,7 @@ mod prefix_tests {
     type Input = HbmTensor<bf16, m![1], m![R, In]>;
     type Output = HbmTensor<bf16, m![1], m![R, Out]>;
     type Owned = Linear<In, Out, m![1], Grouped<In, Out>>;
-    type Borrowed<'a> = Linear<
-        In,
-        Out,
-        m![1],
-        Grouped<In, Out, m![1], &'a HbmTensor<bf16, m![1], Layout<In, Out>>>,
-    >;
+    type Borrowed<'a> = Linear<In, Out, m![1], Grouped<In, Out, m![1], &'a Hbm>>;
 
     type FullIn = Hidden<5376>;
     type FullOut = ProjectionWidth<28672>;

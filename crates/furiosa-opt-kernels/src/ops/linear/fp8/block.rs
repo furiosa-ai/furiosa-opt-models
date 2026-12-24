@@ -5,8 +5,9 @@ use super::super::kernel::Rounded;
 use super::super::projection::{Block, Cluster, Reduced, Slices};
 use super::Vector;
 use crate::ops::VRF;
-use crate::tensor::form::BlockScaled;
-use crate::tensor::form::fp8::{self, Blocks, GROUP, Group, Scales};
+use crate::tensor::memory::Memory;
+use crate::tensor::quant::BlockScaled;
+use crate::tensor::quant::fp8::{self, Blocks, GROUP, Group, Scales};
 use crate::{Module, ops::pointwise::cast::Finite};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -174,11 +175,12 @@ type Halves<I> = Activations<
     m![{ Half<I> }, Group / 4],
 >;
 
-impl<I: AxisName, O: AxisName, Chips: M, K, V> Module<HbmTensorView<'_, bf16, Chips, m![I]>>
-    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
+impl<I: AxisName, O: AxisName, Chips: M + 'static, X: Memory>
+    Module<HbmTensorView<'_, bf16, Chips, m![I]>>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, X>
 where
-    K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
-    V: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+    X::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+    X::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
 {
     type Output = Vector<O, bf16, Chips>;
 
@@ -277,11 +279,11 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName, Chips: M, K, V> Module<&Vector<I, bf16, Chips>>
-    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
+impl<I: AxisName, O: AxisName, Chips: M + 'static, X: Memory> Module<&Vector<I, bf16, Chips>>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, X>
 where
-    K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
-    V: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+    X::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+    X::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
 {
     type Output = Vector<O, bf16, Chips>;
 
@@ -290,12 +292,12 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName, Heads: AxisName, Head: AxisName, Chips: M, K, V>
+impl<I: AxisName, O: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static, X: Memory>
     Module<&HbmTensor<bf16, Chips, m![Heads, Head]>>
-    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, X>
 where
-    K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
-    V: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+    X::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+    X::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
 {
     type Output = Vector<O, bf16, Chips>;
 
@@ -374,6 +376,17 @@ pub(super) mod tests {
             .collect()
     }
 
+    fn layout<In: AxisName, Out: AxisName>(grid: &[f32]) -> Vec<f32> {
+        let (half, padded) = (In::SIZE / (2 * GROUP), Blocks::<In>::SIZE);
+        (0..Out::SIZE / 4)
+            .flat_map(|tile| (0..2 * padded).map(move |at| (tile, at / padded, at % padded)))
+            .map(|(tile, side, block)| match block < half {
+                true => grid[tile * 4 / GROUP * (2 * half) + side * half + block],
+                false => 0.0,
+            })
+            .collect()
+    }
+
     async fn run<I: AxisName, O: AxisName>(
         device: &mut Device,
         input: &[bf16],
@@ -385,7 +398,7 @@ pub(super) mod tests {
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            weight_scale: HostTensor::<f32, Scales<I, O>>::from_vec(fp8::layout::<I, O>(grid))
+            weight_scale: HostTensor::<f32, Scales<I, O>>::from_vec(layout::<I, O>(grid))
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),

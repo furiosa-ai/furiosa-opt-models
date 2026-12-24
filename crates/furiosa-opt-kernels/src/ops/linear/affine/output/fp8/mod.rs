@@ -1,8 +1,8 @@
 //! E4M3 projection with per-row activation scales and per-channel weight scales.
 
 use super::*;
-use crate::tensor::form::fp8::Rows;
 use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::quant::fp8::Rows;
 pub(crate) use to_dm::ToDm;
 
 pub use quantize::Tokens;
@@ -72,7 +72,7 @@ type Channels<Hidden, QWidth, S = f32> =
 axes![Replicas = 16];
 
 pub type Blocked<Hidden, QWidth> = m![QWidth / 128, Hidden, QWidth % 128];
-pub type Stored<Hidden, QWidth, Format = crate::tensor::form::fp8::Block, S = f32> = Affine<
+pub type Stored<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f32> = Affine<
     Rows<
         m![QWidth],
         m![Hidden],
@@ -82,7 +82,7 @@ pub type Stored<Hidden, QWidth, Format = crate::tensor::form::fp8::Block, S = f3
     >,
     (),
 >;
-pub type StoredIn<Hidden, QWidth, Format = crate::tensor::form::fp8::Block, S = f32, X = Hbm> =
+pub type StoredIn<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f32, X = Hbm> =
     Affine<
         Rows<
             m![QWidth],

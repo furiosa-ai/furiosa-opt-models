@@ -1,7 +1,7 @@
 //! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for MiniMax H3 video
 //! decoder structs.
 
-use furiosa_opt_kernels::tensor::memory::Memory;
+use furiosa_opt_kernels::tensor::memory::{Hbm, Layered, Memory, StackedTensor};
 use std::marker::PhantomData;
 
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::input::{
@@ -21,11 +21,11 @@ use furiosa_opt_kernels::modules::attention;
 use furiosa_opt_kernels::ops::linear::{Affine, PerHead};
 use furiosa_opt_kernels::ops::normalization::LayerNorm;
 use furiosa_opt_kernels::ops::rotary::Rotary;
-use furiosa_opt_kernels::tensor::form::rounded::Bf16Rounded;
+use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
-use super::super::form::round_f32;
+use super::super::quant::round_f32;
 use super::super::{HostReader, Target, load_pair, load_triple, ready_bytes, ready_vec};
 use crate::checkpoint::tensor::convert;
 use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
@@ -379,10 +379,10 @@ fn split_bf16(value: f32) -> [bf16; 2] {
 
 // video::parameters::Dense
 
-impl<In: AxisName, Out: AxisName, C: M, T, B> Load for Dense<In, Out, C, T, B>
+impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Load for Dense<In, Out, C, X>
 where
-    T: Load,
-    Bf16Rounded<C, m![Out], B>: Load,
+    X::Tensor<bf16, C, m![Out, In]>: Load,
+    Bf16Rounded<C, m![Out], X>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -391,7 +391,7 @@ where
                 if !l.has_layer_slot() {
                     check_shape(l, &[Out::SIZE, In::SIZE])?;
                 }
-                T::load(l)
+                <X::Tensor<bf16, C, m![Out, In]> as Load>::load(l)
             }))?;
             let bias = children.ask(l.field("bias", "bias", Bf16Rounded::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
@@ -404,19 +404,19 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
-    for Dense<In, Out, C, T, B>
-{
-    type In<X: Memory> = Dense<In, Out, C, T::In<X>, B::In<X>>;
+impl<In: AxisName, Out: AxisName, C: M + 'static> Transfer for Dense<In, Out, C, Hbm> {
+    type In<X: Memory> = Dense<In, Out, C, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
-        let weight = path.push("weight", |p| T::map::<From, To, O>(&from.weight, op, p))?;
+        let weight = path.push("weight", |p| {
+            <HbmTensor<bf16, C, m![Out, In]> as Transfer>::map::<From, To, O>(&from.weight, op, p)
+        })?;
         let bias = path.push("bias", |p| {
-            Bf16Rounded::<C, m![Out], B>::map::<From, To, O>(&from.bias, op, p)
+            Bf16Rounded::<C, m![Out], Hbm>::map::<From, To, O>(&from.bias, op, p)
         })?;
         Ok(Dense {
             weight,
@@ -432,10 +432,67 @@ impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            T::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            <HbmTensor<bf16, C, m![Out, In]> as Transfer>::patch::<Target, Patch, O>(
+                &mut target.weight,
+                &patch.weight,
+                op,
+                p,
+            )
         })?;
         path.push("bias", |p| {
-            Bf16Rounded::<C, m![Out], B>::patch::<Target, Patch, O>(
+            Bf16Rounded::<C, m![Out], Hbm>::patch::<Target, Patch, O>(
+                &mut target.bias,
+                &patch.bias,
+                op,
+                p,
+            )
+        })
+    }
+}
+
+impl<In: AxisName, Out: AxisName, C: M + 'static, const N: usize> Transfer
+    for Dense<In, Out, C, Layered<N, Hbm>>
+{
+    type In<X: Memory> = Dense<In, Out, C, Layered<N, X>>;
+
+    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+        from: &'a Self::In<From>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<Self::In<To>, LoadError> {
+        let weight = path.push("weight", |p| {
+            <StackedTensor<bf16, C, m![Out, In], N> as Transfer>::map::<From, To, O>(
+                &from.weight,
+                op,
+                p,
+            )
+        })?;
+        let bias = path.push("bias", |p| {
+            Bf16Rounded::<C, m![Out], Layered<N, Hbm>>::map::<From, To, O>(&from.bias, op, p)
+        })?;
+        Ok(Dense {
+            weight,
+            bias,
+            shape: PhantomData,
+        })
+    }
+
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
+        target: &mut Self::In<Target>,
+        patch: &'a Self::In<Patch>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<(), LoadError> {
+        path.push("weight", |p| {
+            <StackedTensor<bf16, C, m![Out, In], N> as Transfer>::patch::<Target, Patch, O>(
+                &mut target.weight,
+                &patch.weight,
+                op,
+                p,
+            )
+        })?;
+        path.push("bias", |p| {
+            Bf16Rounded::<C, m![Out], Layered<N, Hbm>>::patch::<Target, Patch, O>(
                 &mut target.bias,
                 &patch.bias,
                 op,
@@ -447,19 +504,17 @@ impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
 
 // video::parameters::Readout
 
-impl<In: AxisName, Out: AxisName, C: M, T, B> Load for Readout<In, Out, C, T, B>
+impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Load for Readout<In, Out, C, X>
 where
-    Dense<In, Out, C, T, B>: Load,
+    Dense<In, Out, C, X>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", Dense::load).map(Self))
     }
 }
 
-impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
-    for Readout<In, Out, C, T, B>
-{
-    type In<X: Memory> = Readout<In, Out, C, T::In<X>, B::In<X>>;
+impl<In: AxisName, Out: AxisName, C: M + 'static> Transfer for Readout<In, Out, C, Hbm> {
+    type In<X: Memory> = Readout<In, Out, C, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -467,7 +522,7 @@ impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         path.push("0", |p| {
-            Dense::<In, Out, C, T, B>::map::<From, To, O>(&from.0, op, p)
+            Dense::<In, Out, C, Hbm>::map::<From, To, O>(&from.0, op, p)
         })
         .map(Readout)
     }
@@ -479,16 +534,49 @@ impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("0", |p| {
-            Dense::<In, Out, C, T, B>::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+            Dense::<In, Out, C, Hbm>::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+        })
+    }
+}
+
+impl<In: AxisName, Out: AxisName, C: M + 'static, const N: usize> Transfer
+    for Readout<In, Out, C, Layered<N, Hbm>>
+{
+    type In<X: Memory> = Readout<In, Out, C, Layered<N, X>>;
+
+    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+        from: &'a Self::In<From>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<Self::In<To>, LoadError> {
+        path.push("0", |p| {
+            Dense::<In, Out, C, Layered<N, Hbm>>::map::<From, To, O>(&from.0, op, p)
+        })
+        .map(Readout)
+    }
+
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
+        target: &mut Self::In<Target>,
+        patch: &'a Self::In<Patch>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<(), LoadError> {
+        path.push("0", |p| {
+            Dense::<In, Out, C, Layered<N, Hbm>>::patch::<Target, Patch, O>(
+                &mut target.0,
+                &patch.0,
+                op,
+                p,
+            )
         })
     }
 }
 
 // video::parameters::Scale
 
-impl<C: M, T> Load for Scale<C, T>
+impl<C: M + 'static, X: Memory> Load for Scale<C, X>
 where
-    Bf16Rounded<C, m![Hidden], T, Gate>: Load,
+    Bf16Rounded<C, m![Hidden], X, Gate>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -498,8 +586,8 @@ where
     }
 }
 
-impl<C: M, T: Transfer> Transfer for Scale<C, T> {
-    type In<X: Memory> = Scale<C, T::In<X>>;
+impl<C: M + 'static> Transfer for Scale<C, Hbm> {
+    type In<X: Memory> = Scale<C, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -507,7 +595,7 @@ impl<C: M, T: Transfer> Transfer for Scale<C, T> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let weight = path.push("weight", |p| {
-            Bf16Rounded::<C, m![Hidden], T, Gate>::map::<From, To, O>(&from.weight, op, p)
+            Bf16Rounded::<C, m![Hidden], Hbm, Gate>::map::<From, To, O>(&from.weight, op, p)
         })?;
         Ok(Scale { weight })
     }
@@ -519,7 +607,42 @@ impl<C: M, T: Transfer> Transfer for Scale<C, T> {
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            Bf16Rounded::<C, m![Hidden], T, Gate>::patch::<Target, Patch, O>(
+            Bf16Rounded::<C, m![Hidden], Hbm, Gate>::patch::<Target, Patch, O>(
+                &mut target.weight,
+                &patch.weight,
+                op,
+                p,
+            )
+        })
+    }
+}
+
+impl<C: M + 'static, const N: usize> Transfer for Scale<C, Layered<N, Hbm>> {
+    type In<X: Memory> = Scale<C, Layered<N, X>>;
+
+    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+        from: &'a Self::In<From>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<Self::In<To>, LoadError> {
+        let weight = path.push("weight", |p| {
+            Bf16Rounded::<C, m![Hidden], Layered<N, Hbm>, Gate>::map::<From, To, O>(
+                &from.weight,
+                op,
+                p,
+            )
+        })?;
+        Ok(Scale { weight })
+    }
+
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
+        target: &mut Self::In<Target>,
+        patch: &'a Self::In<Patch>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<(), LoadError> {
+        path.push("weight", |p| {
+            Bf16Rounded::<C, m![Hidden], Layered<N, Hbm>, Gate>::patch::<Target, Patch, O>(
                 &mut target.weight,
                 &patch.weight,
                 op,

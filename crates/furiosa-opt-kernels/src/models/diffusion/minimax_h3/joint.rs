@@ -15,10 +15,11 @@ use crate::modules::parallel::Exchanged;
 use crate::ops::attention::{Attention, Flash, Strategy, flash, full::PackKeys};
 use crate::ops::collective::Pieces;
 use crate::ops::linear::Linear;
+use crate::ops::linear::grouped::{Grouped, Layout};
 use crate::ops::rotary::{Rotary, Rotation};
 use crate::tensor::axis::Rows;
-use crate::tensor::form::grouped::{Grouped, Layout};
 use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::memory::Memory;
 use crate::tensor::parallel::{Parallel, Part};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -28,7 +29,7 @@ use exchange::ExchangedPrefix;
 
 mod exchange;
 
-impl<'i, 'p, 'e, 'c, 'a, R, K, W, A, Qkv, Storage>
+impl<'i, 'p, 'e, 'c, 'a, R, K, W, A, Qkv, X>
     Module<(
         &'i Live<Local<R, W>, R>,
         (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
@@ -41,17 +42,15 @@ impl<'i, 'p, 'e, 'c, 'a, R, K, W, A, Qkv, Storage>
             { Strategy::Items },
             { Flash::SinglePass },
         >,
-        Named<
-            "out_proj",
-            Exchanged<Linear<A, W, Chips, Grouped<A, W, Chips, Storage>>, Parallel<PARTS>>,
-        >,
+        Named<"out_proj", Exchanged<Linear<A, W, Chips, Grouped<A, W, Chips, X>>, Parallel<PARTS>>>,
     >
 where
     R: AxisName,
     K: AxisName,
     W: AxisName,
     A: AxisName,
-    Storage: Borrow<HbmTensor<bf16, Chips, Layout<A, W>>>,
+    X: Memory,
+    X::Tensor<bf16, Chips, Layout<A, W>>: Borrow<HbmTensor<bf16, Chips, Layout<A, W>>>,
     Qkv: for<'x, 'v> Module<
             &'v BlockPrefix<&'x Local<R, W>, R, Rows<ROW_BLOCK>>,
             Output = Live<(Split<R, A>, Split<R, A>, Split<R, A>), Joined<R>>,

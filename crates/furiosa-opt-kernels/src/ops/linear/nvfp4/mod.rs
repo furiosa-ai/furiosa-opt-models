@@ -1,4 +1,4 @@
-//! The linear of the late NVFP4 contract of [`crate::tensor::form::nvfp4`]: a contiguous row
+//! The linear of the late NVFP4 contract of [`crate::tensor::quant::nvfp4`]: a contiguous row
 //! through a [`BlockScaled`] projection, its inputs entering in the contract's input form. The
 //! experimental summed contract's row projects in [`summed`].
 
@@ -11,9 +11,9 @@ use crate::{
 use furiosa_opt_std::prelude::*;
 
 use super::quantize::{Group, Quantization};
-use crate::tensor::form::BlockScaled;
-use crate::tensor::form::nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16};
 use crate::tensor::memory::Memory;
+use crate::tensor::quant::BlockScaled;
+use crate::tensor::quant::nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16};
 use core::borrow::Borrow;
 
 mod rows;
@@ -78,11 +78,11 @@ type Packet<I> = DmTensor<f32, Chip, Cluster, Halves<I>, m![1 # 8]>;
 type Elements<O> = m![O % ({ Block<O> }) = 4];
 type Tile<I, O> = DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![{ Elements<O> }, I % (I / 2)]>;
 
-impl<I: AxisName, O: AxisName, A, K, V, Y: Memory> Module<&Vector<I>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, K, V>
+impl<I: AxisName, O: AxisName, A, X: Memory, Y: Memory> Module<&Vector<I>>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
     A: Module<Half<I>, Output = Half<I>>,
 {
@@ -159,7 +159,7 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::ops::pointwise::cast::Finite;
-    use crate::tensor::form::nvfp4::Scale;
+    use crate::tensor::quant::nvfp4::Scale;
     use core::marker::PhantomData;
     use furiosa_opt_std::runtime::launch;
     use std::iter;

@@ -197,7 +197,7 @@ where
 mod tests {
     use super::*;
     use crate::ops::normalization::UnitRmsNorm;
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use furiosa_opt_std::runtime::launch;
 
     axes![Panel = 128, Heads = 4, Head = 128, Width = 512];

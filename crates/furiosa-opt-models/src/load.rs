@@ -12,10 +12,9 @@ use std::num::NonZeroUsize;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::checkpoint::{Checkpoint, LoadError};
+use crate::checkpoint::{Checkpoint, Granularity, LoadError};
 use crate::registry::Implementation;
 use crate::tensor::Dtype;
-use furiosa_opt_kernels::tensor::form::fp8::Granularity;
 use serde_json::Value;
 
 /// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
