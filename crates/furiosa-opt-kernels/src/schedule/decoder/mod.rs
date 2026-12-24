@@ -28,11 +28,10 @@
 
 use crate::Begin;
 use crate::Module;
-use crate::models::decoder::attention::qwen3::{self, LmHead, QueryHeads, fp8};
+use crate::models::decoder::attention::qwen3::{self, LmHead, QueryHeads};
 use crate::models::decoder::attention::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, Qwen2Layer,
 };
-use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::launch;
 use crate::models::decoder::{Form, SliceForm};
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
@@ -1755,35 +1754,6 @@ where
     }
 }
 
-/// Block-scaled FP8 Qwen3-8B's launch runs its catalog model.
-impl<'i, 'a, 's, L>
-    Module<(
-        &'i mut launch::Input<'a, qwen3::Size<"8B">>,
-        launch::State<'s, qwen3::Size<"8B">, L>,
-    )> for fp8::ForCausalLM
-where
-    launch::Model<qwen3::Size<"8B">, BlockScaled>: Module<
-            (
-                &'i mut launch::Input<'a, qwen3::Size<"8B">>,
-                launch::State<'s, qwen3::Size<"8B">, L>,
-            ),
-            Output = (),
-        >,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        args: (
-            &'i mut launch::Input<'a, qwen3::Size<"8B">>,
-            launch::State<'s, qwen3::Size<"8B">, L>,
-        ),
-    ) {
-        self.model.forward(device, args)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1917,10 +1887,6 @@ mod tests {
         verify_ir(
             &Decoder::<launch::Base<Q<"4B">, ChannelScaled>>::quote("qwen3::4B::fp8"),
             "qwen3::4B::fp8",
-        );
-        verify_ir(
-            &Decoder::<launch::Base<Q<"8B">, BlockScaled>>::quote("qwen3::8B::fp8"),
-            "qwen3::8B::fp8",
         );
         verify_ir(
             &Decoder::<launch::Base<llama::Size<"8B">, Affine>>::quote("llama::8B::bf16"),

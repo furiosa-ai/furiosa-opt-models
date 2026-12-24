@@ -140,23 +140,32 @@ impl Sequencer for Eval<'_> {
     {
         let start = range.start.value();
         let end = range.end.value();
+        let count = if start == 0 {
+            end
+        } else if end > start {
+            end - start
+        } else {
+            0
+        };
         let mut acc = init;
-        for step in start..end {
-            acc = body(self, Index::loop_var(step, A::VAR), acc);
+        for step in 0..count {
+            let cur = if start == 0 { step } else { start + step };
+            acc = body(self, Index::loop_var(cur, A::VAR), acc);
         }
         acc
     }
 
-    fn branch<A, V>(
+    fn branch<A, I, O>(
         &mut self,
         cond: Condition<A>,
-        input: V,
-        then_arm: impl FnOnce(&mut Self, V) -> V,
-        else_arm: impl FnOnce(&mut Self, V) -> V,
-    ) -> V
+        input: I,
+        then_arm: impl FnOnce(&mut Self, I) -> O,
+        else_arm: impl FnOnce(&mut Self, I) -> O,
+    ) -> O
     where
         A: Axis,
-        V: Carry<Self>,
+        I: Carry<Self>,
+        O: Carry<Self>,
     {
         if cond.eval() {
             then_arm(self, input)

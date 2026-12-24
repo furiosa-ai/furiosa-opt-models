@@ -399,6 +399,127 @@ impl<
     }
 }
 
+/// Multi-layer paged KV cache handle threaded by value through scheduled `Scatter` and attention.
+pub struct Cache<'a, Heads: AxisName, Head: AxisName, Reach: AxisName, Cap: AxisName> {
+    pub blocks: &'a mut Blocks<Heads, Head>,
+    pub slots: &'a HbmTensor<i32, Chip, m![Reach]>,
+    pub rows: Live<(), Cap>,
+    pub stride: usize,
+}
+
+impl<Heads: AxisName, Head: AxisName, Reach: AxisName, Cap: AxisName>
+    crate::tensor::describe::TensorDesc for Cache<'_, Heads, Head, Reach, Cap>
+{
+    fn describe() -> crate::tensor::describe::ValueType {
+        crate::tensor::describe::ValueType::Opaque {
+            rust_type: format!(
+                "paged::Cache<{}, {}, {}>",
+                Heads::NAME.as_str(),
+                Head::NAME.as_str(),
+                Reach::NAME.as_str(),
+            ),
+        }
+    }
+}
+
+impl<Heads: AxisName, Head: AxisName, Reach: AxisName, Cap: AxisName>
+    crate::tensor::describe::SingleTensor for Cache<'_, Heads, Head, Reach, Cap>
+{
+}
+
+impl<
+    Sequences: AxisName,
+    KvHeads: AxisName,
+    G: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    W: AxisName,
+    R: AxisName,
+> crate::tensor::describe::TensorDesc for Context<'_, Sequences, KvHeads, G, Head, Waves, W, R>
+{
+    fn describe() -> crate::tensor::describe::ValueType {
+        crate::tensor::describe::ValueType::Opaque {
+            rust_type: format!(
+                "paged::Context<{}, {}, {}>",
+                KvHeads::NAME.as_str(),
+                G::NAME.as_str(),
+                Head::NAME.as_str(),
+            ),
+        }
+    }
+}
+
+impl<
+    Sequences: AxisName,
+    KvHeads: AxisName,
+    G: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    W: AxisName,
+    R: AxisName,
+> crate::tensor::describe::SingleTensor for Context<'_, Sequences, KvHeads, G, Head, Waves, W, R>
+{
+}
+
+impl<
+    'a,
+    's,
+    'q,
+    'k,
+    'v,
+    'c,
+    'w,
+    Reach: AxisName,
+    Sequences: AxisName,
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    W: AxisName,
+    Cap: AxisName,
+    const SCALE: usize,
+>
+    Module<(
+        &'a Cache<'s, Heads, Head, Reach, Cap>,
+        (
+            &'q Rows<Reach, Heads, Groups, Head>,
+            &'k HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+            &'v HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+        ),
+        &'c Context<'w, Sequences, Heads, Groups, Head, Waves, W, Cap>,
+        usize,
+    )>
+    for attention::Attention<PhantomData<(Heads, Groups, Head)>, crate::tensor::scalar::F32<SCALE>>
+{
+    type Output = Rows<Reach, Heads, Groups, Head>;
+
+    fn forward(
+        &self,
+        context: &mut Device,
+        (cache, (query, key, value), work, layer): (
+            &'a Cache<'s, Heads, Head, Reach, Cap>,
+            (
+                &'q Rows<Reach, Heads, Groups, Head>,
+                &'k HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+                &'v HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+            ),
+            &'c Context<'w, Sequences, Heads, Groups, Head, Waves, W, Cap>,
+            usize,
+        ),
+    ) -> Self::Output {
+        let history = Retained {
+            pool: Layer {
+                blocks: cache.blocks,
+                entry: layer * cache.stride,
+            },
+            key,
+            value,
+            read: &Gather,
+        };
+        self.forward(context, (query, history, work))
+    }
+}
+
 impl<A> crate::ops::describe::Describe<A> for append::Attend {
     fn describe(&self) -> crate::ops::describe::OpDesc {
         crate::ops::describe::OpDesc {

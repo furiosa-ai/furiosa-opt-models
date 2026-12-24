@@ -20,6 +20,7 @@ mod fresh;
 mod history;
 mod panel;
 mod state;
+mod wide_causal;
 
 axes![Rows = 128];
 // Query tiles that share each history block's fills, and the one tile of a chunk's remainder.
@@ -1070,84 +1071,20 @@ where
             ((&H, &mut S), usize),
         ),
     ) {
-        let mut queries = Halved::<KvHeads, Groups, bf16, m![Head]>::new();
-        let mut carry = Halved::<KvHeads, Groups, f32, m![Head]>::new();
-        let mut running = Halved::<KvHeads, Groups, f32, m![1 # 8]>::new();
-        // Group 0's own panels are group 1's preceding block, so their fill layouts are kept.
-        let mut kept = (DmTensor::new(), DmTensor::new());
-        let mut own = (DmTensor::new(), DmTensor::new());
-        // Both groups' causal masks are the same tiles: group 1 reads the one group 0 writes.
-        let mask = {
-            let (key, mut source) = Module::forward(
-                &ToDm::<0>,
-                &mut *context,
-                (input, &mut kept, record, &mut queries),
-            );
-            Module::forward(
-                &CausalBlock::<TileGroup>(PhantomData),
-                &mut *context,
-                (
-                    input,
-                    (key, &mut source),
-                    &Paired::<_, 0>(&queries),
-                    (
-                        &mut Paired::<_, 0>(&mut carry),
-                        &mut Paired::<_, 0>(&mut running),
-                    ),
-                    (|| record.guest(), boundary, keeps),
-                ),
-            )
-        };
-        {
-            let (key, mut source) = Module::forward(
-                &ToDm::<1>,
-                &mut *context,
-                (input, &mut own, record, &mut queries),
-            );
-            let queries = Paired::<_, 1>(&queries);
-            let scores = <TileGroup as Group<KvHeads, Groups, Head>>::scores(
-                input.attention,
-                context,
-                (&mut source, key),
-                &queries,
-            );
-            <TileGroup as Group<KvHeads, Groups, Head>>::seed(
-                context,
-                (&scores, &mask),
-                &mut source,
-                (
-                    &mut Paired::<_, 1>(&mut carry),
-                    &mut Paired::<_, 1>(&mut running),
-                ),
-            );
+        let row = input.start + record.first() * 128;
+        let (queries, mut carry, mut running) =
+            wide_causal::attend_pair_fresh(&mut *context, input, row);
+        for _ in 0..keeps {
+            for _ in 0..record.guest() {
+                Module::forward(boundary.0, &mut *context, &mut *boundary.1);
+            }
         }
-        // The first 1024-key block is written under group 1's preceding block, not after it; with
-        // less history the gather's prefix reads only committed rows, which no block then uses.
-        let early = Module::forward(
-            &history::Gathered::<Wide>(PhantomData),
-            &mut *context,
-            ((input.table, pool, input.history), 0),
-        );
-        Module::forward(
-            &Preceding::<Half, TileGroup>(PhantomData),
-            &mut *context,
-            (
-                input.attention,
-                &mut Reuse::<KvHeads, Head, _>(&kept),
-                &Paired::<_, 1>(&queries),
-                (
-                    &mut Paired::<_, 1>(&mut carry),
-                    &mut Paired::<_, 1>(&mut running),
-                ),
-            ),
-        );
-        // SAFETY: the groups' tiles, in order, are the pair's tiles.
-        let (queries, mut carry, mut running): (
-            history::Group<KvHeads, Groups, Head, TilePair>,
-            state::Carry<KvHeads, Groups, Head, TilePair>,
-            state::Running<KvHeads, Groups, TilePair>,
-        ) = unsafe { (queries.reshape(), carry.reshape(), running.reshape()) };
         for _ in 0..runs.early().count() {
+            let early = Module::forward(
+                &history::Gathered::<Wide>(PhantomData),
+                &mut *context,
+                ((input.table, pool, input.history), 0),
+            );
             Module::forward(
                 &history::FoldWide,
                 &mut *context,
@@ -1200,25 +1137,13 @@ where
     }
 }
 
-/// A pair's owner of per-row values over its two groups' tiles.
-type Halved<KvHeads, Groups, D, E> = DmTensor<
-    D,
-    Chip,
-    Cluster<KvHeads>,
-    Slice<KvHeads, Groups>,
-    m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, { E }],
->;
-/// One group's half of a pair's owner, read and written in place, and one tile of that half.
+/// One group's half of a pair's owner, read and written in place.
 type HalfOf<E> = m![{ Symbol<Halves> } = 1 # ({ Symbol<Halves> }), { Symbol<TileGroup> },
     Rows % 8, { E }];
 type HalfSlot<E> = m![{ Symbol<Halves> } = 1 #{!} ({ Symbol<Halves> }), { Symbol<TileGroup> },
     Rows % 8, { E }];
-type HalfTile<E> = m![{ Symbol<Halves> } = 1 # ({ Symbol<Halves> }), { TileOf<TileGroup> },
-    Rows % 8, { E }];
-type HalfTileSlot<E> = m![{ Symbol<Halves> } = 1 #{!} ({ Symbol<Halves> }),
-    { TileSlot<TileGroup> }, Rows % 8, { E }];
 
-/// A group's queries: an owner of its own, or its half of a pair's.
+/// A group's queries.
 trait QueryTiles<KvHeads: AxisName, Groups: AxisName, Head: AxisName> {
     type Group: M;
     type From<R: AxisName>: M;
@@ -1255,128 +1180,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
             >(s)
             .reshape()
         }
-    }
-}
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const G: usize>
-    QueryTiles<KvHeads, Groups, Head> for Paired<&Halved<KvHeads, Groups, bf16, m![Head]>, G>
-{
-    type Group = HalfOf<m![Head]>;
-    type From<R: AxisName> = m![{ Symbol<Halves> } = 1 # ({ Symbol<Halves> }),
-        { Symbol<R> } # ({ Symbol<TileGroup> }), Rows % 8, Head];
-    fn group(
-        &self,
-    ) -> DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::Group> {
-        self.0
-            .view()
-            .tile::<m![{ Symbol<Halves> }], 1, HalfOf<m![Head]>>(G)
-    }
-    fn from<R: AxisName, const N: usize>(
-        &self,
-        s: usize,
-    ) -> DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::From<R>> {
-        // SAFETY: the tiles from `s` keep their positions in the group's footprint.
-        unsafe {
-            self.group()
-            .tile::<m![{ Symbol<TileGroup> }], N, m![{ Symbol<Halves> } = 1 # ({ Symbol<Halves> }),
-                { Symbol<TileGroup> } = { N } # ({ Symbol<TileGroup> }), Rows % 8, Head]>(s)
-            .reshape()
-        }
-    }
-}
-
-/// Group `G`'s tiles of a pair's owner, through a shared or a mutable reference `O`.
-struct Paired<O, const G: usize>(O);
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M, const G: usize>
-    state::Tiles<KvHeads, Groups, Head> for Paired<&mut Halved<KvHeads, Groups, f32, E>, G>
-{
-    type Group = HalfOf<E>;
-    type GroupSlot = HalfSlot<E>;
-    type Tile = HalfTile<E>;
-    type TileSlot = HalfTileSlot<E>;
-    fn group(
-        &self,
-    ) -> DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, HalfOf<E>> {
-        self.0
-            .view()
-            .tile::<m![{ Symbol<Halves> }], 1, HalfOf<E>>(G)
-    }
-    fn group_mut(
-        &mut self,
-    ) -> DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, HalfSlot<E>> {
-        self.0
-            .view_mut()
-            .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<E>>(G)
-    }
-    fn tile(
-        &self,
-        t: usize,
-    ) -> DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, HalfTile<E>> {
-        <Self as state::Tiles<KvHeads, Groups, Head>>::group(self)
-            .tile::<m![{ Symbol<TileGroup> }], 1, HalfTile<E>>(t)
-    }
-    fn tile_mut(
-        &mut self,
-        t: usize,
-    ) -> DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, HalfTileSlot<E>>
-    {
-        <Self as state::Tiles<KvHeads, Groups, Head>>::group_mut(self)
-            .tile::<m![{ Symbol<TileGroup> }], 1, HalfTileSlot<E>>(t)
-    }
-}
-
-/// Writes group `G` of a pair's record: the first panel of its fresh keys, its fill layouts kept
-/// in `own`, then its queries into their half of `queries`.
-struct ToDm<const G: usize>;
-
-impl<
-    'a,
-    'b,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    All: AxisName,
-    W: AxisName,
-    const G: usize,
->
-    Module<(
-        &'a Input<'b, KvHeads, Groups, Head, All, W>,
-        &'a mut Kept<KvHeads, Head, Half>,
-        Record,
-        &mut Halved<KvHeads, Groups, bf16, m![Head]>,
-    )> for ToDm<G>
-{
-    type Output = (
-        fresh::Keys<KvHeads, Groups, Head>,
-        Load<'a, 'b, KvHeads, Groups, Head, All, W, Half>,
-    );
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        (input, own, record, queries): (
-            &'a Input<'b, KvHeads, Groups, Head, All, W>,
-            &'a mut Kept<KvHeads, Head, Half>,
-            Record,
-            &mut Halved<KvHeads, Groups, bf16, m![Head]>,
-        ),
-    ) -> Self::Output {
-        let row = input.start + (record.first() + G * TileGroup::SIZE) * 128;
-        let mut source = Load {
-            input,
-            start: row,
-            kept: own,
-            record,
-            tile: G * TileGroup::SIZE,
-        };
-        // The first key panel loads ahead of the queries, so its fill runs under their copy.
-        let key = source.key(context, 0);
-        TileGroup::queries::<KvHeads, Groups, Head, All>(input.query, row).to_dm_view(
-            &mut context.tdma,
-            queries
-                .view_mut()
-                .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![Head]>>(G),
-        );
-        (key, source)
     }
 }
 

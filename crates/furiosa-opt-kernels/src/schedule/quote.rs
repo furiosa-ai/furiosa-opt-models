@@ -375,26 +375,27 @@ impl Sequencer for Quote {
         V::rebind(&out_vals, &mut 0)
     }
 
-    fn branch<A, V>(
+    fn branch<A, I, O>(
         &mut self,
         cond: Condition<A>,
-        input: V,
-        then_arm: impl FnOnce(&mut Self, V) -> V,
-        else_arm: impl FnOnce(&mut Self, V) -> V,
-    ) -> V
+        input: I,
+        then_arm: impl FnOnce(&mut Self, I) -> O,
+        else_arm: impl FnOnce(&mut Self, I) -> O,
+    ) -> O
     where
         A: Axis,
-        V: Carry<Self>,
+        I: Carry<Self>,
+        O: Carry<Self>,
     {
         let mut inputs = Vec::new();
         input.vals(&mut inputs);
 
         self.frames.push(Vec::new());
-        let then_out = then_arm(self, V::rebind(&inputs, &mut 0));
+        let then_out = then_arm(self, I::rebind(&inputs, &mut 0));
         let then_body = self.frames.pop().expect("then quote frame");
 
         self.frames.push(Vec::new());
-        let else_out = else_arm(self, V::rebind(&inputs, &mut 0));
+        let else_out = else_arm(self, I::rebind(&inputs, &mut 0));
         let else_body = self.frames.pop().expect("else quote frame");
 
         let mut then_vals = Vec::new();
@@ -457,7 +458,7 @@ impl Sequencer for Quote {
             },
         };
         self.push_stmt(stmt);
-        V::rebind(&out_vals, &mut 0)
+        O::rebind(&out_vals, &mut 0)
     }
 }
 

@@ -358,7 +358,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
 
 /// Each tile row's total over a `P`-wide block of probabilities, one contraction against ones: a
 /// vector-engine sum takes a pass of four lanes a cycle per tile.
-struct Totals<P>(PhantomData<P>);
+pub(crate) struct Totals<P>(pub(crate) PhantomData<P>);
 
 impl<KvHeads: AxisName, Groups: AxisName, P: Panel, T: AxisName>
     Module<&Keyed<KvHeads, Groups, P, T>> for Totals<P>

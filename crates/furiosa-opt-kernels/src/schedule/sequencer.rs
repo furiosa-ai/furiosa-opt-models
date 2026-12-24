@@ -659,6 +659,7 @@ impl<S: Sequencer, A: Arg<S>, B: Arg<S>, C: Arg<S>, D: Arg<S>> Args<S> for (A, B
         self.0.rebind_mut(updated, cursor);
         self.1.rebind_mut(updated, cursor);
         self.2.rebind_mut(updated, cursor);
+        self.3.rebind_mut(updated, cursor);
     }
 }
 
@@ -1167,14 +1168,15 @@ pub trait Sequencer: Sized {
         A: Axis,
         V: Carry<Self>;
 
-    fn branch<A, V>(
+    fn branch<A, I, O>(
         &mut self,
         cond: Condition<A>,
-        input: V,
-        then_arm: impl FnOnce(&mut Self, V) -> V,
-        else_arm: impl FnOnce(&mut Self, V) -> V,
-    ) -> V
+        input: I,
+        then_arm: impl FnOnce(&mut Self, I) -> O,
+        else_arm: impl FnOnce(&mut Self, I) -> O,
+    ) -> O
     where
         A: Axis,
-        V: Carry<Self>;
+        I: Carry<Self>,
+        O: Carry<Self>;
 }

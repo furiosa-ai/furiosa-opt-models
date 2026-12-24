@@ -574,47 +574,25 @@ impl<'a, V: AxisName, Count: M, Slices: M, Rows: AxisName, Chips: M + 'static>
             .commit_trim::<Lanes<Rows>>()
             .commit();
         let mut rank: Summary<Chips, i32, V, Slices, Rows> = DmTensor::new();
-        if const { Rows::SIZE <= 64 } {
+        #[unroll]
+        for batch in 0..<Batches<Rows> as M>::SIZE {
             let ranks: VrfTensor<
                 i32,
                 Chips,
                 stream::Cluster<V>,
                 Slices,
-                m![{ Groups<Rows> }, { Count }, { Lanes<Rows> }],
+                m![{ Batch<Rows> }, { Count }, { Lanes<Rows> }],
             > = context
                 .sub
-                .begin(ranks.view())
-                .fetch::<m![{ Groups<Rows> }, { Count }], Lanes<Rows>>()
-                .collect::<m![{ Groups<Rows> }, { Count }], Lanes<Rows>>()
-                .to_vrf();
-            context.main.begin(shifted.view())
-                .fetch::<m![{ Groups<Rows> }, { Count }], Lanes<Rows>>()
-                .collect::<m![{ Groups<Rows> }, { Count }], Lanes<Rows>>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_reinterpret::<i32>()
-                .vector_fxp(FxpBinaryOp::AddFxpSat, &ranks)
-                .vector_narrow_split::<
-                    m![{ Groups<Rows> }, { Count }, { Layout<Rows>::Lanes } # 8 / 4],
-                    Half<Rows>,
-                >()
-                .vector_intra_slice_reduce::<V, Times<Rows>, Half<Rows>>(IntraSliceReduceOpI32::Max)
-                .vector_widen_concat::<Groups<Rows>, Lanes<Rows>>()
-                .vector_final()
-                .commit_trim::<Lanes<Rows>>()
-                .commit_view(rank.view_mut());
-        } else {
-            #[unroll]
-            for batch in 0..<Batches<Rows> as M>::SIZE {
-                let ranks: VrfTensor<i32, Chips, stream::Cluster<V>, Slices,
-                    m![{ Batch<Rows> }, { Count }, { Lanes<Rows> }]> =
-                context.sub.begin(ranks.view().tile::<Batches<Rows>, 1,
+                .begin(ranks.view().tile::<Batches<Rows>, 1,
                     m![{ Count }, 1 # ({ Batches<Rows> }), { Batch<Rows> }, { Lanes<Rows> }],
                 >(batch))
-                    .fetch::<m![{ Batch<Rows> }, { Count }], Lanes<Rows>>()
-                    .collect::<m![{ Batch<Rows> }, { Count }], Lanes<Rows>>()
-                    .to_vrf();
-                context.main.begin(shifted.view().tile::<Batches<Rows>, 1,
+                .fetch::<m![{ Batch<Rows> }, { Count }], Lanes<Rows>>()
+                .collect::<m![{ Batch<Rows> }, { Count }], Lanes<Rows>>()
+                .to_vrf();
+            context
+                .main
+                .begin(shifted.view().tile::<Batches<Rows>, 1,
                     m![{ Count }, 1 # ({ Batches<Rows> }), { Batch<Rows> }, { Lanes<Rows> }],
                 >(batch))
                 .fetch::<m![{ Batch<Rows> }, { Count }], Lanes<Rows>>()
@@ -638,7 +616,6 @@ impl<'a, V: AxisName, Count: M, Slices: M, Rows: AxisName, Chips: M + 'static>
                 .commit_view(rank.view_mut().tile::<Batches<Rows>, 1,
                     m![1 #{!} ({ Batches<Rows> }), { Batch<Rows> }, { Lanes<Rows> }],
                 >(batch));
-            }
         }
         rank
     }

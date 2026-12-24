@@ -87,6 +87,23 @@ where
     }
 }
 
+impl<'a, 'b, SrcC, SrcS, DstC, DstS, F, Method> Module<(&'a SrcC, &'b SrcS)>
+    for Transfer<Scaled<DstC, DstS, F>, Method>
+where
+    F: ScaleFormat,
+    Method: TransferMethod,
+    Transfer<DstC, Method>: Module<&'a SrcC, Output = DstC>,
+    Transfer<DstS, Method>: Module<&'b SrcS, Output = DstS>,
+{
+    type Output = Scaled<DstC, DstS, F>;
+
+    fn forward(&self, device: &mut Device, (codes, scales): (&'a SrcC, &'b SrcS)) -> Self::Output {
+        let codes = Transfer::<DstC, Method>::new().forward(device, codes);
+        let scales = Transfer::<DstS, Method>::new().forward(device, scales);
+        Scaled::new(codes, scales)
+    }
+}
+
 impl<'a, SrcC, SrcS, DstC, DstS, F, U> Module<(&'a Scaled<SrcC, SrcS, F>, usize)>
     for Transfer<Scaled<DstC, DstS, F>, Direct<U>>
 where

@@ -1457,6 +1457,62 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
     }
 }
 
+impl<
+    'a,
+    'k,
+    'v,
+    'c,
+    'w,
+    Reach: AxisName,
+    Sequences: AxisName,
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    W: AxisName,
+    Cap: AxisName,
+>
+    Module<(
+        attention::full::paged::Cache<'a, Heads, Head, Reach, Cap>,
+        (
+            &'k HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+            &'v HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+        ),
+        &'c attention::full::paged::Context<'w, Sequences, Heads, Groups, Head, Waves, W, Cap>,
+        usize,
+    )> for Scatter
+{
+    type Output = attention::full::paged::Cache<'a, Heads, Head, Reach, Cap>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (cache, pair, _work, layer): (
+            attention::full::paged::Cache<'a, Heads, Head, Reach, Cap>,
+            (
+                &'k HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+                &'v HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
+            ),
+            &'c attention::full::paged::Context<'w, Sequences, Heads, Groups, Head, Waves, W, Cap>,
+            usize,
+        ),
+    ) -> Self::Output {
+        self.forward(
+            device,
+            Rows {
+                pair,
+                slot: cache.slots,
+                rows: cache.rows,
+                pool: Layer {
+                    blocks: cache.blocks,
+                    entry: layer * cache.stride,
+                },
+            },
+        );
+        cache
+    }
+}
+
 impl<A> Describe<A> for Scatter {
     fn describe(&self) -> OpDesc {
         OpDesc {

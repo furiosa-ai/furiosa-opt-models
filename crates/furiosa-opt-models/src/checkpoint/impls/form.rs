@@ -4,6 +4,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use furiosa_opt_kernels::models::decoder::attention::{Head, KvHeads, qwen3};
 use furiosa_opt_kernels::tensor::form::fp8::{self, GROUP};
 use furiosa_opt_kernels::tensor::form::grouped::{self, Chunk, Grouped};
 use furiosa_opt_kernels::tensor::form::nvfp4::{self, Early, Held, Late, Summed, W4A4, W4A16};
@@ -12,6 +13,7 @@ use furiosa_opt_kernels::tensor::form::sharded::Sharded;
 use furiosa_opt_kernels::tensor::form::{BlockScaled, Part, Weight};
 use furiosa_opt_kernels::tensor::memory::{Hbm, Layered, Memory, StackedTensor};
 use furiosa_opt_kernels::tensor::parallel::Chip;
+use furiosa_opt_kernels::tensor::scaled::{Fp8Channel, ScaleFormat, Scaled};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
@@ -70,6 +72,130 @@ impl<S: M, Chips: M, T: Tree> Tree for Weight<S, Chips, T> {
         path.push("tensor", |p| {
             T::overwrite::<Target, Patch, O>(&mut target.tensor, &patch.tensor, op, p)
         })
+    }
+}
+
+// Scaled
+
+impl<C: Tree, S: Tree, F: ScaleFormat> Tree for Scaled<C, S, F> {
+    type In<X: Memory> = Scaled<C::In<X>, S::In<X>, F>;
+
+    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+        from: &'a Self::In<From>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<Self::In<To>, LoadError> {
+        let codes = path.push("codes", |p| C::map::<From, To, O>(&from.codes, op, p))?;
+        let scales = path.push("scales", |p| S::map::<From, To, O>(&from.scales, op, p))?;
+        Ok(Scaled::new(codes, scales))
+    }
+
+    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
+        base: &'a Self::In<Base>,
+        patch: &'a Self::In<Patch>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<Self::In<Dst>, LoadError> {
+        let codes = path.push("codes", |p| {
+            C::zip::<Base, Patch, Dst, O>(&base.codes, &patch.codes, op, p)
+        })?;
+        let scales = path.push("scales", |p| {
+            S::zip::<Base, Patch, Dst, O>(&base.scales, &patch.scales, op, p)
+        })?;
+        Ok(Scaled::new(codes, scales))
+    }
+
+    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+        target: &mut Self::In<Target>,
+        patch: &'a Self::In<Patch>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<(), LoadError> {
+        path.push("codes", |p| {
+            C::overwrite::<Target, Patch, O>(&mut target.codes, &patch.codes, op, p)
+        })?;
+        path.push("scales", |p| {
+            S::overwrite::<Target, Patch, O>(&mut target.scales, &patch.scales, op, p)
+        })
+    }
+}
+
+trait CodeLayout {
+    type Codes: M + 'static;
+}
+
+impl<E: M + 'static> CodeLayout for Source<f8e4m3, Chip, E> {
+    type Codes = E;
+}
+
+impl<E: M + 'static> CodeLayout for Option<Source<f8e4m3, Chip, E>> {
+    type Codes = E;
+}
+
+impl<E: M + 'static, const N: usize> CodeLayout for [Source<f8e4m3, Chip, E>; N] {
+    type Codes = E;
+}
+
+impl<E: M + 'static, const N: usize> CodeLayout for [Option<Source<f8e4m3, Chip, E>>; N] {
+    type Codes = E;
+}
+
+trait Fp8ChannelShape {
+    type In: M + 'static;
+    type Out: M + 'static;
+}
+
+impl Fp8ChannelShape for qwen3::fp8::QCodes {
+    type In = m![{ Symbol<qwen3::fp8::Hidden> }];
+    type Out = m![KvHeads, { Symbol<qwen3::fp8::Groups> }, Head];
+}
+
+impl Fp8ChannelShape for qwen3::fp8::KvCodes {
+    type In = m![{ Symbol<qwen3::fp8::Hidden> }];
+    type Out = m![KvHeads, Head];
+}
+
+impl Fp8ChannelShape for qwen3::fp8::OCodes {
+    type In = m![{ Symbol<qwen3::fp8::QWidth> }];
+    type Out = m![{ Symbol<qwen3::fp8::Hidden> }];
+}
+
+impl Fp8ChannelShape for qwen3::fp8::MlpCodes {
+    type In = m![{ Symbol<qwen3::fp8::Hidden> }];
+    type Out = m![{ Symbol<qwen3::fp8::Intermediate> }];
+}
+
+impl Fp8ChannelShape for qwen3::fp8::DownCodes {
+    type In = m![{ Symbol<qwen3::fp8::Intermediate> }];
+    type Out = m![{ Symbol<qwen3::fp8::Hidden> }];
+}
+
+impl<W, T> Load for Scaled<W, T, Fp8Channel>
+where
+    W: CodeLayout,
+    W::Codes: Fp8ChannelShape,
+    (W, T): PairTarget<
+            f8e4m3,
+            m![{ Chip }, { <W::Codes as Fp8ChannelShape>::Out }, {
+                <W::Codes as Fp8ChannelShape>::In
+            }],
+            f32,
+            m![{ Chip }, { <W::Codes as Fp8ChannelShape>::Out }],
+        >,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = <(W, T)>::from_pair(loader, |l| {
+            let (codes, scales) = l.field(
+                "weight",
+                "weight",
+                fp8_folded::<<W::Codes as Fp8ChannelShape>::In, <W::Codes as Fp8ChannelShape>::Out>,
+            )?;
+            Ok((
+                ready_vec(codes.repeat(Chip::SIZE)),
+                ready_vec(scales.repeat(Chip::SIZE)),
+            ))
+        })?;
+        Ok(Scaled::new(codes, scales))
     }
 }
 

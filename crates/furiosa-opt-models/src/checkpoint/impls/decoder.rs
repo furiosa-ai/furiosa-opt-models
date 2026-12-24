@@ -503,25 +503,37 @@ impl<Op: Tree> Tree for Scaled<Op> {
 
 // qwen3::fp8::ForCausalLM
 
-impl<Inner: Load> Load for qwen3::fp8::ForCausalLM<Inner> {
+type Qwen3Fp8Inner<X> = ForCausalLM<
+    qwen3::fp8::Size,
+    launch::Over<qwen3::fp8::Size, qwen3::fp8::Body<X>, form::BlockScaled, X>,
+    qwen3::LmHead<qwen3::fp8::Size, X>,
+    form::BlockScaled,
+>;
+
+impl<X: Memory> Load for qwen3::fp8::ForCausalLM<X>
+where
+    Qwen3Fp8Inner<X>: Load,
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            l.field("model", "", Inner::load)
+            l.field("model", "", Qwen3Fp8Inner::<X>::load)
                 .map(|model| Self { model })
         })
     }
 }
 
-impl<Inner: Tree> Tree for qwen3::fp8::ForCausalLM<Inner> {
-    type In<X: Memory> = qwen3::fp8::ForCausalLM<Inner::In<X>>;
+impl Tree for qwen3::fp8::ForCausalLM<Hbm> {
+    type In<X: Memory> = qwen3::fp8::ForCausalLM<X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
-        path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))
-            .map(|model| qwen3::fp8::ForCausalLM { model })
+        path.push("model", |p| {
+            <Qwen3Fp8Inner<Hbm> as Tree>::map::<From, To, O>(&from.model, op, p)
+        })
+        .map(|model| qwen3::fp8::ForCausalLM { model })
     }
 
     fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
@@ -531,7 +543,12 @@ impl<Inner: Tree> Tree for qwen3::fp8::ForCausalLM<Inner> {
         path: &mut Path,
     ) -> Result<Self::In<Out>, LoadError> {
         path.push("model", |p| {
-            Inner::zip::<Base, Patch, Out, O>(&base.model, &patch.model, op, p)
+            <Qwen3Fp8Inner<Hbm> as Tree>::zip::<Base, Patch, Out, O>(
+                &base.model,
+                &patch.model,
+                op,
+                p,
+            )
         })
         .map(|model| qwen3::fp8::ForCausalLM { model })
     }
@@ -543,7 +560,12 @@ impl<Inner: Tree> Tree for qwen3::fp8::ForCausalLM<Inner> {
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("model", |p| {
-            Inner::overwrite::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
+            <Qwen3Fp8Inner<Hbm> as Tree>::overwrite::<Target, Patch, O>(
+                &mut target.model,
+                &patch.model,
+                op,
+                p,
+            )
         })
     }
 }
