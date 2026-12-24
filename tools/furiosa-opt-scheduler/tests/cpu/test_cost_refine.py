@@ -711,9 +711,7 @@ def test_cost_invariants_carry_free_conservation_and_disjoint_cancellation() -> 
             sc.OpId(0): OpWork(
                 items=(work.Hbm("op:0", 2_097_152, 256, work.HbmDirection.READ, work.Engine.TDMA),)
             ),
-            sc.OpId(1): OpWork(
-                items=(work.Dpe("op:1", 268_435_456, FP8, work.ComputeUnit.MAIN),)
-            ),
+            sc.OpId(1): OpWork(items=(work.Dpe("op:1", 268_435_456, FP8, work.ComputeUnit.MAIN),)),
         },
     )
     eg = expand(sched, visa, Shape((("Row", 1024),)), machine=machine)
@@ -810,14 +808,13 @@ def test_cost_invariants_carry_free_conservation_and_disjoint_cancellation() -> 
     assert duration(sub_it, MemoryContention.UNCONTENDED, machine, rngd) == duration(
         sub_it, MemoryContention.UNCONTENDED, machine, Compiler.ideal()
     )
-    assert (
-        duration(sub_tb, MemoryContention.UNCONTENDED, machine, rngd).midpoint.microseconds
-        == pytest.approx(
-            duration(
-                sub_tb, MemoryContention.UNCONTENDED, machine, Compiler.ideal()
-            ).midpoint.microseconds
-            * rngd.sub_switch_scale
-        )
+    assert duration(
+        sub_tb, MemoryContention.UNCONTENDED, machine, rngd
+    ).midpoint.microseconds == pytest.approx(
+        duration(
+            sub_tb, MemoryContention.UNCONTENDED, machine, Compiler.ideal()
+        ).midpoint.microseconds
+        * rngd.sub_switch_scale
     )
 
     body = (
@@ -1038,8 +1035,15 @@ def test_relayout_coalescing_and_insert_transfer_cost() -> None:
             sc.OpId(0): OpWork(
                 items=(
                     work.Hbm(
-                        "op:0", 1_048_576, 32, work.HbmDirection.WRITE, work.Engine.TDMA,
-                        2, 8, 512, 2,
+                        "op:0",
+                        1_048_576,
+                        32,
+                        work.HbmDirection.WRITE,
+                        work.Engine.TDMA,
+                        2,
+                        8,
+                        512,
+                        2,
                     ),  # fmt: skip
                 )
             )
@@ -1184,4 +1188,3 @@ def test_diagnose_trace_conservation_and_lockstep_witness() -> None:
     assert diag.sub_only_us == pytest.approx(30.0)
     assert any(d.code is ErrorCode.E04_EXPOSED_SUB for d in diag.diagnostics)
     assert any(w.victim_op == sc.OpId(1) and w.blocker_op == sc.OpId(2) for w in diag.witnesses)
-

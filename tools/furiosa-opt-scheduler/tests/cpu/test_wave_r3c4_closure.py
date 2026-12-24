@@ -203,12 +203,26 @@ def test_sub_ve_overhead_scales_by_sub_ve_scale_at_small_rows() -> None:
     """Sub VE reduction/SFU overhead scales by `sub_ve_scale` so serial Sub is never mispriced."""
     mach, comp = Machine(), Compiler.rngd()
     ve_main = work.Ve(
-        "norm", 32 * 4096, 1, work.ComputeUnit.MAIN, dtype=mp.Scalar.BF16,
-        slice_ops=256, sfu_ops=1, reduce_stages=1, inter_slice=True,
+        "norm",
+        32 * 4096,
+        1,
+        work.ComputeUnit.MAIN,
+        dtype=mp.Scalar.BF16,
+        slice_ops=256,
+        sfu_ops=1,
+        reduce_stages=1,
+        inter_slice=True,
     )
     ve_sub = work.Ve(
-        "norm", 32 * 4096, 1, work.ComputeUnit.SUB, dtype=mp.Scalar.BF16,
-        slice_ops=256, sfu_ops=1, reduce_stages=1, inter_slice=True,
+        "norm",
+        32 * 4096,
+        1,
+        work.ComputeUnit.SUB,
+        dtype=mp.Scalar.BF16,
+        slice_ops=256,
+        sfu_ops=1,
+        reduce_stages=1,
+        inter_slice=True,
     )
     d_main = duration(ve_main, MemoryContention.UNCONTENDED, mach, comp).midpoint.microseconds
     d_sub = duration(ve_sub, MemoryContention.UNCONTENDED, mach, comp).midpoint.microseconds
@@ -221,40 +235,70 @@ def test_reorder_ctrl_slot_places_pure_input_tdma_before_preceding_fold() -> Non
     hbm = sc.Hbm(scalar=mp.Scalar.BF16, chip=one, element=mp.Symbol(symbol="Layer", size=2))
     dm = sc.Dm(scalar=mp.Scalar.BF16, chip=one, cluster=one, slice=one, element=one)
     inner_op = sc.Op(
-        id=sc.OpId(1), op=sc.OpName.ADD, method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
-        args=(sc.Val(val=sc.ValId(3)), sc.Val(val=sc.ValId(2))), outs=(sc.ValId(4),),
+        id=sc.OpId(1),
+        op=sc.OpName.ADD,
+        method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
+        args=(sc.Val(val=sc.ValId(3)), sc.Val(val=sc.ValId(2))),
+        outs=(sc.ValId(4),),
     )
     in_carry = sc.Carry(init=sc.ValId(2), param=sc.ValId(3), result=sc.ValId(4), out=sc.ValId(5))
     inner_fold = sc.Fold(
-        var="t", axis="Row", tile=1, start=sc.Start(axis="Row"), end=sc.End(axis="Row"),
+        var="t",
+        axis="Row",
+        tile=1,
+        start=sc.Start(axis="Row"),
+        end=sc.End(axis="Row"),
         carries=(in_carry,),
         body=(inner_op,),
     )
     op_a = sc.Op(
-        id=sc.OpId(0), op=sc.OpName.TRANSFER, method=mt.TdmaMethod(),
-        args=(sc.Val(val=sc.ValId(0)), sc.Idx(index=sc.Loop(var="l"))), outs=(sc.ValId(2),),
+        id=sc.OpId(0),
+        op=sc.OpName.TRANSFER,
+        method=mt.TdmaMethod(),
+        args=(sc.Val(val=sc.ValId(0)), sc.Idx(index=sc.Loop(var="l"))),
+        outs=(sc.ValId(2),),
     )
     op_b = sc.Op(
-        id=sc.OpId(2), op=sc.OpName.TRANSFER, method=mt.TdmaMethod(),
-        args=(sc.Val(val=sc.ValId(1)), sc.Idx(index=sc.Loop(var="l"))), outs=(sc.ValId(6),),
+        id=sc.OpId(2),
+        op=sc.OpName.TRANSFER,
+        method=mt.TdmaMethod(),
+        args=(sc.Val(val=sc.ValId(1)), sc.Idx(index=sc.Loop(var="l"))),
+        outs=(sc.ValId(6),),
     )
     op_c = sc.Op(
-        id=sc.OpId(3), op=sc.OpName.ADD, method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
-        args=(sc.Val(val=sc.ValId(5)), sc.Val(val=sc.ValId(6))), outs=(sc.ValId(7),),
+        id=sc.OpId(3),
+        op=sc.OpName.ADD,
+        method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
+        args=(sc.Val(val=sc.ValId(5)), sc.Val(val=sc.ValId(6))),
+        outs=(sc.ValId(7),),
     )
     out_carry = sc.Carry(init=sc.ValId(8), param=sc.ValId(9), result=sc.ValId(7), out=sc.ValId(10))
     outer_fold = sc.Fold(
-        var="l", axis="Layer", tile=None, start=sc.Start(axis="Layer"), end=sc.End(axis="Layer"),
+        var="l",
+        axis="Layer",
+        tile=None,
+        start=sc.Start(axis="Layer"),
+        end=sc.End(axis="Layer"),
         carries=(out_carry,),
         body=(op_a, inner_fold, op_b, op_c),
     )
     ir = sc.ScheduleIr(
-        family="ctrl_slot_test", chips=1,
-        inputs=(sc.ValId(0), sc.ValId(1), sc.ValId(8)), outputs=(sc.ValId(10),),
+        family="ctrl_slot_test",
+        chips=1,
+        inputs=(sc.ValId(0), sc.ValId(1), sc.ValId(8)),
+        outputs=(sc.ValId(10),),
         values={
-            sc.ValId(0): hbm, sc.ValId(1): hbm, sc.ValId(2): dm, sc.ValId(3): dm,
-            sc.ValId(4): dm, sc.ValId(5): dm, sc.ValId(6): dm, sc.ValId(7): dm,
-            sc.ValId(8): dm, sc.ValId(9): dm, sc.ValId(10): dm,
+            sc.ValId(0): hbm,
+            sc.ValId(1): hbm,
+            sc.ValId(2): dm,
+            sc.ValId(3): dm,
+            sc.ValId(4): dm,
+            sc.ValId(5): dm,
+            sc.ValId(6): dm,
+            sc.ValId(7): dm,
+            sc.ValId(8): dm,
+            sc.ValId(9): dm,
+            sc.ValId(10): dm,
         },
         body=(outer_fold,),
     )
@@ -268,7 +312,6 @@ def test_reorder_ctrl_slot_places_pure_input_tdma_before_preceding_fold() -> Non
     f0 = res.value.body[0]
     assert isinstance(f0, sc.Fold)
     kinds = [
-        type(st).__name__ if not isinstance(st, sc.Op) else f"op:{int(st.id)}"
-        for st in f0.body
+        type(st).__name__ if not isinstance(st, sc.Op) else f"op:{int(st.id)}" for st in f0.body
     ]
     assert kinds == ["op:0", "op:2", "Fold", "op:3"]

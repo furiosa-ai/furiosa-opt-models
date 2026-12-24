@@ -274,9 +274,7 @@ class RustEmitter:
                 return None
             ep_by_ty[c.out] = hit
             used_ep.add(hit)
-        out_ids = tuple(
-            c.out if c.result in sh_outs else ep_by_ty[c.out] for c in fold.carries
-        )
+        out_ids = tuple(c.out if c.result in sh_outs else ep_by_ty[c.out] for c in fold.carries)
         base_r = self.axis_range[fold.axis]
         init_s = self.pack_vals(tuple(c.init for c in fold.carries))
         param_s = self.pack_vals(tuple(c.param for c in fold.carries))
@@ -288,15 +286,17 @@ class RustEmitter:
         br_in = self.pack_vals(sh_params)
         br_lines = (
             f"let {br_lhs} = s.branch(",
-            *self.indent((
-                f"Range {{ start: {fold.var} + 1, end: {base_r}.end }},",
-                "0,",
-                f"{br_in},",
-                "|_, prev| prev,",
-                "|s, _| {",
-                *self.indent((*(self.emit_op(op) for op in sh_ops), self.pack_vals(sh_res))),
-                "},",
-            )),
+            *self.indent(
+                (
+                    f"Range {{ start: {fold.var} + 1, end: {base_r}.end }},",
+                    "0,",
+                    f"{br_in},",
+                    "|_, prev| prev,",
+                    "|s, _| {",
+                    *self.indent((*(self.emit_op(op) for op in sh_ops), self.pack_vals(sh_res))),
+                    "},",
+                )
+            ),
             ");",
         )
         sh_map = {c.result: bv for c, bv in zip(sh_cs, br_vars, strict=True)}
@@ -310,9 +310,9 @@ class RustEmitter:
             if isinstance(stmt, sc.Op):
                 return any(isinstance(a, sc.Val) and a.val in sh_p_set for a in stmt.args)
             if isinstance(stmt, sc.Fold):
-                return any(
-                    c.init in sh_p_set or c.result in sh_p_set for c in stmt.carries
-                ) or any(uses_sh_param(s) for s in stmt.body)
+                return any(c.init in sh_p_set or c.result in sh_p_set for c in stmt.carries) or any(
+                    uses_sh_param(s) for s in stmt.body
+                )
             if isinstance(stmt, sc.Branch):
                 return (
                     any(v in sh_p_set for v in stmt.inputs)
@@ -431,7 +431,8 @@ class RustEmitter:
             )
         sd = tuple(
             f"let {self.axis_range[a]} = Range::<ReduceTile>::new({a}::SIZE);"
-            for a in self.axes if a in sa
+            for a in self.axes
+            if a in sa
         )
         td = tuple(
             f"let {tv} = {self.axis_range[a]}.tiled::<{t}>();"

@@ -55,6 +55,7 @@ def apply_tensor(
     bounds: PyMapping[str, int] | None = None,
 ) -> Result[sc.ScheduleIr, sc.Violation]:
     """Applies one Axis-2 `TensorRewrite` to `ir`, enforcing hardware capacity and SSA dominance."""
+
     def locate(
         target_val: sc.ValId, want_ops: frozenset[sc.OpId]
     ) -> tuple[list[tuple[BlockPath, int]], dict[sc.OpId, tuple[BlockPath, int, sc.Op]]]:
@@ -148,7 +149,8 @@ def apply_tensor(
                         if not isinstance(new_layout, sc.Vrf):
                             return False
                         cons = [
-                            o for o in all_ops
+                            o
+                            for o in all_ops
                             if any(isinstance(a, sc.Val) and a.val == vid for a in o.args)
                         ]
                         if len(cons) != 1 or not cons[0].is_contract:
@@ -178,7 +180,8 @@ def apply_tensor(
                 ):
                     np = tuple(
                         sc.TensorParam(tensor=new_layout)
-                        if isinstance(p, sc.TensorParam) and p.tensor == cur else p
+                        if isinstance(p, sc.TensorParam) and p.tensor == cur
+                        else p
                         for p in st.params
                     )
                     if rewire_id is not None and rewire_args is not None:

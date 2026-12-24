@@ -126,9 +126,7 @@ def resolve_edges(
                     return Err(Violations.one("EdgeCapacity", f"edge:{eid} unknown pool r{rid}"))
                 lim = params.resource_limits[rid]
                 if amt > lim:
-                    return Err(
-                        Violations.one("EdgeCapacity", f"edge:{eid} r{rid} {amt} > {lim}")
-                    )
+                    return Err(Violations.one("EdgeCapacity", f"edge:{eid} r{rid} {amt} > {lim}"))
             per_shape[s].append(
                 ActiveEdge(
                     eid, p, q, st, e_dur, wrap_k, row[s].resource_demands, cons_wraps, ed.war
@@ -145,9 +143,7 @@ def resolve_edges(
     for s, tm in enumerate(solution.sequence.timings):
         extra = set(tm.edge_starts) - active_ids
         if extra:
-            return Err(
-                Violations.one("EdgeTiming", f"s{s} extra edge_starts {sorted(extra)}")
-            )
+            return Err(Violations.one("EdgeTiming", f"s{s} extra edge_starts {sorted(extra)}"))
     return Ok(tuple(tuple(items) for items in per_shape))
 
 

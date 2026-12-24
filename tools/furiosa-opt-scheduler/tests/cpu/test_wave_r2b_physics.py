@@ -68,12 +68,24 @@ def test_law_a1_a12_a14_dm_to_hbm_256b_burst_alignment_cliff() -> None:
         cl = 2 if slices == 512 else 1
         pe = 8 if slices == 512 else 4
         bad = work.Hbm(
-            f"bad_{burst}", burst * slices, burst, work.HbmDirection.WRITE, work.Engine.TDMA,
-            cl, pe, slices,
+            f"bad_{burst}",
+            burst * slices,
+            burst,
+            work.HbmDirection.WRITE,
+            work.Engine.TDMA,
+            cl,
+            pe,
+            slices,
         )
         good = work.Hbm(
-            f"good_{burst}", 256 * slices, 256, work.HbmDirection.WRITE, work.Engine.TDMA,
-            cl, pe, slices,
+            f"good_{burst}",
+            256 * slices,
+            256,
+            work.HbmDirection.WRITE,
+            work.Engine.TDMA,
+            cl,
+            pe,
+            slices,
         )
         d_bad = duration(bad, MemoryContention.UNCONTENDED, mach).midpoint.microseconds
         d_good = duration(good, MemoryContention.UNCONTENDED, mach).midpoint.microseconds
@@ -104,8 +116,14 @@ def test_law_a2_a17_a19_tdma_vs_switch_and_fanout_vs_hbm_multicast() -> None:
     sl_b = 2560
     sram_1to1 = work.Sram("tdma_1to1", sl_b * 256, 4, False, active_slices=256, cross_pe=True)
     sw_sub = work.Switch(
-        "sw_sub", sl_b * 256, 256, "Broadcast1", slice0=16, slice_bytes=sl_b,
-        unit=work.ComputeUnit.SUB, slice1=16,
+        "sw_sub",
+        sl_b * 256,
+        256,
+        "Broadcast1",
+        slice0=16,
+        slice_bytes=sl_b,
+        unit=work.ComputeUnit.SUB,
+        slice1=16,
     )
     d_tdma = duration(sram_1to1, MemoryContention.UNCONTENDED, mach, comp).midpoint.microseconds
     d_sw = duration(sw_sub, MemoryContention.UNCONTENDED, mach, comp).midpoint.microseconds
@@ -163,12 +181,28 @@ def test_law_a3_replicated_dm_gather_rx_traffic_multiplier() -> None:
     """Law A3: Gather into R-broadcast DM multiplies HBM read bytes and requests by R."""
     mach, comp = Machine(), Compiler()
     g1 = work.Hbm(
-        "g1", 256 * 1024, 256, work.HbmDirection.GATHER, work.Engine.TDMA, 2, 8, 512,
-        replicas=1, requests=512,
+        "g1",
+        256 * 1024,
+        256,
+        work.HbmDirection.GATHER,
+        work.Engine.TDMA,
+        2,
+        8,
+        512,
+        replicas=1,
+        requests=512,
     )
     g32 = work.Hbm(
-        "g32", 256 * 1024, 256, work.HbmDirection.GATHER, work.Engine.TDMA, 2, 8, 512,
-        replicas=32, requests=512,
+        "g32",
+        256 * 1024,
+        256,
+        work.HbmDirection.GATHER,
+        work.Engine.TDMA,
+        2,
+        8,
+        512,
+        replicas=32,
+        requests=512,
     )
     d1 = duration(g1, MemoryContention.UNCONTENDED, mach).midpoint.microseconds
     d32 = duration(g32, MemoryContention.UNCONTENDED, mach).midpoint.microseconds
@@ -418,8 +452,13 @@ def test_law_a16_custom_broadcast_linear_ring_size_packets_and_solver_selection(
         segments=(SegmentSpec((), "", (0, 1), None),),
     )
     ed = EdgeDomain(
-        EdgeId(0), sc.OpId(0), sc.OpId(1), sc.ValId(0), {(0, 0): (plan_bad, plan_good)},
-        0, ShiftScope.NONE,
+        EdgeId(0),
+        sc.OpId(0),
+        sc.OpId(1),
+        sc.ValId(0),
+        {(0, 0): (plan_bad, plan_good)},
+        0,
+        ShiftScope.NONE,
     )
     ten_v = TensorVars(
         MappingProxyType({o: (LayoutChoice({}, dm_good),) for o in op_ids}),

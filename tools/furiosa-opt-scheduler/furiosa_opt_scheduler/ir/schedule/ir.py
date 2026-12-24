@@ -219,8 +219,10 @@ class ScheduleIr(StrictModel):
                             if isinstance(arg, Val):
                                 if err := check_use(arg.val, scope):
                                     return err
-                            elif isinstance(arg, Idx) and isinstance(arg.index, Count) and (
-                                err := check_count(arg.index, scope)
+                            elif (
+                                isinstance(arg, Idx)
+                                and isinstance(arg.index, Count)
+                                and (err := check_count(arg.index, scope))
                             ):
                                 return err
                         seen_a, seen_o, tag = set[int](), set[int](), op_tag(oid)
@@ -234,19 +236,33 @@ class ScheduleIr(StrictModel):
                         if err := next((e for o in outs if (e := define(o, scope))), None):
                             return err
                     case Fold(start=start, end=end, carries=carries, body=body):
-                        if err := next((e for b in (start, end) if isinstance(b, Count)
-                                        and (e := check_count(b, scope))), None):
+                        if err := next(
+                            (
+                                e
+                                for b in (start, end)
+                                if isinstance(b, Count) and (e := check_count(b, scope))
+                            ),
+                            None,
+                        ):
                             return err
-                        if err := next((e for c in carries if (e := check_use(c.init, scope))),
-                                       None):
+                        if err := next(
+                            (e for c in carries if (e := check_use(c.init, scope))), None
+                        ):
                             return err
                         inner = set(scope)
-                        if err := (next((e for c in carries if (e := define(c.param, inner))), None)
-                                   or walk(body, inner)):
+                        if err := (
+                            next((e for c in carries if (e := define(c.param, inner))), None)
+                            or walk(body, inner)
+                        ):
                             return err
-                        if err := next((e for c in carries
-                                        if (e := check_use(c.result, inner)
-                                            or define(c.out, scope))), None):
+                        if err := next(
+                            (
+                                e
+                                for c in carries
+                                if (e := check_use(c.result, inner) or define(c.out, scope))
+                            ),
+                            None,
+                        ):
                             return err
                     case Branch(inputs=inps, merges=merges, then_body=tb, else_body=eb):
                         if err := next((e for v in inps if (e := check_use(v, scope))), None):
@@ -254,17 +270,27 @@ class ScheduleIr(StrictModel):
                         t_sc, e_sc = set(scope), set(scope)
                         if err := (walk(tb, t_sc) or walk(eb, e_sc)):
                             return err
-                        if err := next((e for m in merges
-                                        if (e := check_use(m.then_val, t_sc)
-                                            or check_use(m.else_val, e_sc)
-                                            or define(m.out, scope))), None):
+                        if err := next(
+                            (
+                                e
+                                for m in merges
+                                if (
+                                    e := check_use(m.then_val, t_sc)
+                                    or check_use(m.else_val, e_sc)
+                                    or define(m.out, scope)
+                                )
+                            ),
+                            None,
+                        ):
                             return err
             return None
 
         root_scope: set[ValId] = set()
-        if err := (next((e for i in self.inputs if (e := define(i, root_scope))), None)
-                   or walk(self.body, root_scope)
-                   or next((e for o in self.outputs if (e := check_use(o, root_scope))), None)):
+        if err := (
+            next((e for i in self.inputs if (e := define(i, root_scope))), None)
+            or walk(self.body, root_scope)
+            or next((e for o in self.outputs if (e := check_use(o, root_scope))), None)
+        ):
             return Err(err)
         return Ok(self)
 
@@ -298,6 +324,7 @@ def migrate_legacy_schedule_json(raw: str | bytes) -> str:
 def export_schema() -> str:
     """Exports the canonical Draft 2020-12 JSON Schema for `ScheduleIr`."""
     return json.dumps(ScheduleIr.model_json_schema(), indent=2, sort_keys=True) + "\n"
+
 
 for model in (Carry, Merge, Empty, Op, Fold, Branch, ScheduleIr):
     model.model_rebuild()

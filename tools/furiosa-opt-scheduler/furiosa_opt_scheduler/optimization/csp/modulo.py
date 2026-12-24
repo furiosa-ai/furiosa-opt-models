@@ -138,9 +138,9 @@ class ModelVars:
         default_factory=dict
     )
     edge_starts: dict[tuple[int, int, int, int, int], cp_model.IntVar] = field(default_factory=dict)
-    edge_loads: dict[
-        tuple[int, int], list[tuple[cp_model.IntVar, int | cp_model.IntVar, int]]
-    ] = field(default_factory=dict)
+    edge_loads: dict[tuple[int, int], list[tuple[cp_model.IntVar, int | cp_model.IntVar, int]]] = (
+        field(default_factory=dict)
+    )
     edge_excl: dict[
         tuple[int, int], list[tuple[int, cp_model.IntVar, cp_model.IntVar, cp_model.IntVar]]
     ] = field(default_factory=dict)
@@ -183,9 +183,7 @@ def item_before_lit(
     return item_before_lit(model, b, a, mv).negated()
 
 
-def before_lit(
-    model: cp_model.CpModel, a: int, b: int, mv: ModelVars
-) -> cp_model_helper.Literal:
+def before_lit(model: cp_model.CpModel, a: int, b: int, mv: ModelVars) -> cp_model_helper.Literal:
     """Returns a cached literal equivalent to `rank[a] < rank[b]` for same-segment ops."""
     return item_before_lit(model, (False, a), (False, b), mv)
 

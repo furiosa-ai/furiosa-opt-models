@@ -200,8 +200,7 @@ def solve_inner_folds(
 
     inner_env = Envelope(
         axes=tuple(
-            AxisRange(a.axis, range(1, 2)) if a.axis == outer_f.axis else a
-            for a in env.axes
+            AxisRange(a.axis, range(1, 2)) if a.axis == outer_f.axis else a for a in env.axes
         )
     )
     per_budget = max(2.0, budget_s / len(inner_folds))
@@ -213,9 +212,7 @@ def solve_inner_folds(
         cur_inners = [st for st in cur_outer.body if isinstance(st, sc.Fold)]
         fk = cur_inners[k]
         fk_uses = collect_uses((fk,))
-        other_uses = collect_uses(
-            tuple(st for idx_s, st in enumerate(cur_inners) if idx_s != k)
-        )
+        other_uses = collect_uses(tuple(st for idx_s, st in enumerate(cur_inners) if idx_s != k))
         ext_ops = tuple(
             st
             for st in cur_outer.body
@@ -226,9 +223,7 @@ def solve_inner_folds(
             and all(a.val in cur.value.inputs for a in st.args if isinstance(a, sc.Val))
         )
         sub_ir = extract_fold_ir(cur.value, cur_outer, fk, ext_ops)
-        sub_prog = build_program(
-            sub_ir, visa, inner_env, machine, BuildConfig(compiler=compiler)
-        )
+        sub_prog = build_program(sub_ir, visa, inner_env, machine, BuildConfig(compiler=compiler))
         res = csp.solve_program(sub_prog, budget=per_budget)
         if not isinstance(res, csp.Optimal | csp.Bounded):
             return Err(f"inner fold {k} failed: {type(res).__name__}")

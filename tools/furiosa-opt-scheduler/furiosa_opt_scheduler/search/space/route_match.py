@@ -1,4 +1,5 @@
 """Sole packet and switch relation with 1:1 Rust `route.rs` / `map.rs` resolution order."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping as PyMapping
@@ -18,9 +19,15 @@ from ...machine import Machine
 from . import coordinates as co
 
 __all__ = [
-    "covers_slice", "factorized_inter_transpose", "factorized_route",
-    "local_slice_cover", "packet_elems", "switch_route",
-    "switch_weight_config", "trf_switch_config", "trf_switch_pair",
+    "covers_slice",
+    "factorized_inter_transpose",
+    "factorized_route",
+    "local_slice_cover",
+    "packet_elems",
+    "switch_route",
+    "switch_weight_config",
+    "trf_switch_config",
+    "trf_switch_pair",
 ]
 
 

@@ -1,4 +1,5 @@
 """Factor-algebra `(Row_slice, Out_slice)` layout combinations for `Switch -> Contract`."""
+
 from __future__ import annotations
 
 from collections import deque
@@ -202,12 +203,8 @@ def row_slice_combinations(
                     top_rep = (r_top_in, rf_hi)
                 else:
                     continue
-                ns_sl = tuple(
-                    x for f in s_sl for x in ((r_out, rf_lo) if f == rf else (f,))
-                )
-                ns_el = tuple(
-                    x for f in s_el for x in (top_rep if f == r_top else (f,))
-                )
+                ns_sl = tuple(x for f in s_sl for x in ((r_out, rf_lo) if f == rf else (f,)))
+                ns_el = tuple(x for f in s_el for x in (top_rep if f == r_top else (f,)))
                 nsrc = src_t.model_copy(
                     update={
                         "slice": co.factors_to_mapping(ns_sl, sizes),
@@ -237,9 +234,7 @@ def row_slice_combinations(
                 trf_sl = co.factors_to_mapping(
                     (r_out, *(o_sub if f == of else f for f in d_sl)), sizes
                 )
-                trf_el = co.factors_to_mapping(
-                    tuple(r_in if f == rf else f for f in d_el), sizes
-                )
+                trf_el = co.factors_to_mapping(tuple(r_in if f == rf else f for f in d_el), sizes)
                 ntrf = dst_t.model_copy(update={"slice": trf_sl, "element": trf_el})
                 rf_down = rf
             if value_tile_error(ntrf, rf.axis, mach.chip, sizes, trf_half=True) is not None:
@@ -287,10 +282,9 @@ def row_slice_combinations(
                             break
                         nwt = wres[0]
                         w_dm = nwt.data if isinstance(nwt, sc.Scaled) else nwt
-                        if (
-                            isinstance(w_dm, sc.Dm)
-                            and w_dm.slice_size(ext) > leg.max_replicated_weight_dm(mach)
-                        ):
+                        if isinstance(w_dm, sc.Dm) and w_dm.slice_size(
+                            ext
+                        ) > leg.max_replicated_weight_dm(mach):
                             ok = False
                             break
                         win = v_args(pop)

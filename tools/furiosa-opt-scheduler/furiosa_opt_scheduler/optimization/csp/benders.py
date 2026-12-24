@@ -91,9 +91,7 @@ def solve_benders(
 
     now0 = time.monotonic()
     eff_dl = (
-        min(now0 + max(0.0, budget), deadline)
-        if deadline is not None
-        else now0 + max(0.0, budget)
+        min(now0 + max(0.0, budget), deadline) if deadline is not None else now0 + max(0.0, budget)
     )
     scale = max(1, obj.scale)
 
@@ -432,8 +430,10 @@ def solve_benders(
                         return ModelInvalid(f"master bound inversion: {dz} > {z_m}")
                     choice_lb = z_m if m_opt else dz
                     master_dual_z = max(master_dual_z, dz)
-                    if best_u_z is not None and master_dual_z > best_u_z and (
-                        open_min is None or open_min > best_u_z
+                    if (
+                        best_u_z is not None
+                        and master_dual_z > best_u_z
+                        and (open_min is None or open_min > best_u_z)
                     ):
                         break
                     rem2 = eff_dl - time.monotonic()
@@ -474,9 +474,7 @@ def solve_benders(
                             try_fast_probe(choice)
                             if not master.add_nogood(choice):
                                 master_exhausted = True
-                        case Stage2Bounded(
-                            solution=sol, z_val=u_z, dual_z=sub_dz, tie_key=t_key
-                        ):
+                        case Stage2Bounded(solution=sol, z_val=u_z, dual_z=sub_dz, tie_key=t_key):
                             if sub_dz > u_z:
                                 record_stats()
                                 return ModelInvalid(f"stage2 bound inversion: {sub_dz} > {u_z}")
@@ -527,9 +525,7 @@ def solve_benders(
                     return ModelInvalid(reason)
                 case Stage2Infeasible(reasons=rs):
                     infeas_reasons.extend(rs)
-                case Stage2Optimal(
-                    solution=sol, z_val=q_z, ties_optimal=ties_opt, tie_key=t_key
-                ):
+                case Stage2Optimal(solution=sol, z_val=q_z, ties_optimal=ties_opt, tie_key=t_key):
                     if old_lb > q_z:
                         record_stats()
                         return ModelInvalid(f"open bound inversion: {old_lb} > {q_z}")

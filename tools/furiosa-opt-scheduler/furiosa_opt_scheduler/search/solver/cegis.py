@@ -228,9 +228,7 @@ def interior_candidates(
         push_coords(lex.corners()[0].axes)
 
     var_axes = [
-        (i, e)
-        for i, e in enumerate(env.axes)
-        if len(e.span) >= 3 and e.axis not in skip_axes
+        (i, e) for i, e in enumerate(env.axes) if len(e.span) >= 3 and e.axis not in skip_axes
     ]
     if not var_axes:
         return tuple(out)
@@ -274,8 +272,7 @@ def interior_candidates(
                 for xa in pts_a:
                     for xb in pts_b:
                         coords = tuple(
-                            (a, xa if a == ax_a else (xb if a == ax_b else v))
-                            for a, v in base_axes
+                            (a, xa if a == ax_a else (xb if a == ax_b else v)) for a, v in base_axes
                         )
                         push_coords(coords)
 
@@ -335,9 +332,7 @@ def refine_leaf_proof(
     tiles = tuple(sorted({t for t in leaf.solution.sequence.tiles.values() if t > 1}))
     hit = scan_interior_2d(sched, env, tiles, ctx)
     if hit is None:
-        return PartitionSolved(
-            sched, leaf, leaf.dual_lower, leaf.primal_upper or 0.0, False
-        )
+        return PartitionSolved(sched, leaf, leaf.dual_lower, leaf.primal_upper or 0.0, False)
     pt_env, ratio = hit
     is_overflow = not math.isfinite(ratio)
     pt_map = {a.axis: a.span.start for a in pt_env.axes}
@@ -348,25 +343,19 @@ def refine_leaf_proof(
         if len(e.span) >= 3 and e.span.start < pt_map[e.axis] < e.span.stop - 1
     ]
     if not cand_axes:
-        return PartitionSolved(
-            sched, leaf, leaf.dual_lower, leaf.primal_upper or 0.0, False
-        )
+        return PartitionSolved(sched, leaf, leaf.dual_lower, leaf.primal_upper or 0.0, False)
     if not is_overflow:
         mid_res = solve_rect(pt_env, 0.30)
         if isinstance(mid_res, ModelInvalid):
             return mid_res
         if not isinstance(mid_res, RegionSolved):
-            return PartitionSolved(
-                sched, leaf, leaf.dual_lower, leaf.primal_upper or 0.0, False
-            )
+            return PartitionSolved(sched, leaf, leaf.dual_lower, leaf.primal_upper or 0.0, False)
         cur_mid = eval_schedule_point(sched, ctx, pt_env)
         new_mid = eval_schedule_point(mid_res.schedule, ctx, pt_env)
         leaf_u = leaf.primal_upper or 0.0
         pt_exceeds_leaf = mid_res.primal_upper > leaf_u + 1e-4
         if not pt_exceeds_leaf and new_mid * (1.0 + ctx.tolerance) >= cur_mid:
-            return PartitionSolved(
-                sched, leaf, leaf.dual_lower, leaf_u, False
-            )
+            return PartitionSolved(sched, leaf, leaf.dual_lower, leaf_u, False)
     ax_i, entry = cand_axes[0]
     lo, hi = entry.span.start, entry.span.stop - 1
     th = min(hi - 1, max(lo, pt_map[entry.axis] - 1))
@@ -381,9 +370,7 @@ def refine_leaf_proof(
     if not isinstance(r_lo, RegionSolved) or not isinstance(r_hi, RegionSolved):
         if is_overflow:
             return Unknown(leaf.dual_lower)
-        return PartitionSolved(
-            sched, leaf, leaf.dual_lower, leaf.primal_upper or 0.0, False
-        )
+        return PartitionSolved(sched, leaf, leaf.dual_lower, leaf.primal_upper or 0.0, False)
     lo_single = all(len(a.span) <= 1 for a in e_lo.axes)
     hi_single = all(len(a.span) <= 1 for a in e_hi.axes)
     lo_dl = r_lo.dual_lower if lo_single else 0.0
@@ -391,8 +378,12 @@ def refine_leaf_proof(
     p_lo = PartitionSolved(
         r_lo.schedule,
         LeafProof(
-            e_lo, r_lo.derivation, r_lo.solution, r_lo.corner_targets,
-            lo_dl, r_lo.primal_upper,
+            e_lo,
+            r_lo.derivation,
+            r_lo.solution,
+            r_lo.corner_targets,
+            lo_dl,
+            r_lo.primal_upper,
         ),
         lo_dl,
         r_lo.primal_upper,
@@ -402,8 +393,12 @@ def refine_leaf_proof(
     p_hi = PartitionSolved(
         r_hi.schedule,
         LeafProof(
-            e_hi, r_hi.derivation, r_hi.solution, r_hi.corner_targets,
-            hi_dl, r_hi.primal_upper,
+            e_hi,
+            r_hi.derivation,
+            r_hi.solution,
+            r_hi.corner_targets,
+            hi_dl,
+            r_hi.primal_upper,
         ),
         hi_dl,
         r_hi.primal_upper,
@@ -416,7 +411,5 @@ def refine_leaf_proof(
     if built is None:
         if is_overflow:
             return Unknown(leaf.dual_lower)
-        return PartitionSolved(
-            sched, leaf, leaf.dual_lower, leaf.primal_upper or 0.0, False
-        )
+        return PartitionSolved(sched, leaf, leaf.dual_lower, leaf.primal_upper or 0.0, False)
     return built

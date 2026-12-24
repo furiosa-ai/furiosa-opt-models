@@ -134,21 +134,31 @@ def test_equal_printed_syntax_data_scale_sizes_never_collide() -> None:
     mach = Machine()
     shape = Shape((("Row", 128),))
     op0 = sc.Op(
-        id=sc.OpId(0), op="Transfer", method=mt.TdmaMethod(),
-        args=(sc.Val(val=sc.ValId(0)),), outs=(sc.ValId(1),),
+        id=sc.OpId(0),
+        op="Transfer",
+        method=mt.TdmaMethod(),
+        args=(sc.Val(val=sc.ValId(0)),),
+        outs=(sc.ValId(1),),
     )
     op1 = sc.Op(
-        id=sc.OpId(1), op="Transfer", method=mt.TdmaMethod(),
-        args=(sc.Val(val=sc.ValId(2)),), outs=(sc.ValId(3),),
+        id=sc.OpId(1),
+        op="Transfer",
+        method=mt.TdmaMethod(),
+        args=(sc.Val(val=sc.ValId(2)),),
+        outs=(sc.ValId(3),),
     )
     ir_ab = sc.ScheduleIr(
-        family="cache_ab", chips=1, inputs=(sc.ValId(0), sc.ValId(2)),
+        family="cache_ab",
+        chips=1,
+        inputs=(sc.ValId(0), sc.ValId(2)),
         outputs=(sc.ValId(1), sc.ValId(3)),
         values={sc.ValId(0): a, sc.ValId(1): a, sc.ValId(2): b, sc.ValId(3): b},
         body=(op0, op1),
     )
     ir_ba = sc.ScheduleIr(
-        family="cache_ba", chips=1, inputs=(sc.ValId(0), sc.ValId(2)),
+        family="cache_ba",
+        chips=1,
+        inputs=(sc.ValId(0), sc.ValId(2)),
         outputs=(sc.ValId(1), sc.ValId(3)),
         values={sc.ValId(0): b, sc.ValId(1): b, sc.ValId(2): a, sc.ValId(3): a},
         body=(op0, op1),
@@ -178,11 +188,13 @@ def test_same_length_different_work_and_format_provenance_distinct() -> None:
     assert len({value_key(fb), value_key(fc), value_key(bf)}) == 3
 
     with pytest.raises(ValidationError):
-        sc.Scaled.model_validate({
-            "data": fb.data.model_dump(),
-            "scale": fb.scale.model_dump(),
-            "format": "UnknownQuant",
-        })
+        sc.Scaled.model_validate(
+            {
+                "data": fb.data.model_dump(),
+                "scale": fb.scale.model_dump(),
+                "format": "UnknownQuant",
+            }
+        )
 
     w_a = (work.Switch("op:0", 65536, 4, "Broadcast1", 1, 8192, work.ComputeUnit.MAIN, slice1=4),)
     w_b = (
@@ -197,20 +209,34 @@ def test_same_length_different_work_and_format_provenance_distinct() -> None:
     assert len(xfer.items) == 0
 
     op_multi = sc.Op(
-        id=sc.OpId(0), op="Transfer", method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
-        args=(sc.Val(val=sc.ValId(0)),), outs=(sc.ValId(1), sc.ValId(2)),
+        id=sc.OpId(0),
+        op="Transfer",
+        method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
+        args=(sc.Val(val=sc.ValId(0)),),
+        outs=(sc.ValId(1), sc.ValId(2)),
     )
     ir_multi = sc.ScheduleIr(
-        family="multi_out", chips=1, inputs=(sc.ValId(0),), outputs=(sc.ValId(1), sc.ValId(2)),
+        family="multi_out",
+        chips=1,
+        inputs=(sc.ValId(0),),
+        outputs=(sc.ValId(1), sc.ValId(2)),
         values={sc.ValId(0): bf, sc.ValId(1): bf, sc.ValId(2): fb},
         body=(op_multi,),
     )
     good_choice = LayoutChoice(
-        MappingProxyType({sc.ValId(0): bf}), bf, None, False, None,
+        MappingProxyType({sc.ValId(0): bf}),
+        bf,
+        None,
+        False,
+        None,
         MappingProxyType({sc.ValId(1): bf, sc.ValId(2): fb}),
     )
     dropped_second = LayoutChoice(
-        MappingProxyType({sc.ValId(0): bf}), bf, None, False, None,
+        MappingProxyType({sc.ValId(0): bf}),
+        bf,
+        None,
+        False,
+        None,
         MappingProxyType({sc.ValId(1): bf}),
     )
     assert validate_choice_outputs(op_multi, good_choice, ir_multi)
@@ -234,36 +260,53 @@ def test_inter_transpose_work_binding_on_padded_k4_switch() -> None:
     )
     out_sl = mp.Pair(left=mp.Stride(inner=h, stride=64), right=mp.Padding(inner=one, padding=8))
     src_dm = sc.Dm(
-        scalar=mp.Scalar.BF16, chip=one, cluster=cl2, slice=src_sl,
+        scalar=mp.Scalar.BF16,
+        chip=one,
+        cluster=cl2,
+        slice=src_sl,
         element=mp.Pair(left=rt, right=mp.Modulo(inner=h, modulo=16)),
     )
     out_dm = sc.Dm(
-        scalar=mp.Scalar.BF16, chip=one, cluster=cl2, slice=out_sl,
+        scalar=mp.Scalar.BF16,
+        chip=one,
+        cluster=cl2,
+        slice=out_sl,
         element=mp.Pair(left=rt, right=mp.Modulo(inner=h, modulo=64)),
     )
     sw_op = sc.Op(
-        id=sc.OpId(0), op="Transfer", params=(sc.TensorParam(tensor=out_dm),),
+        id=sc.OpId(0),
+        op="Transfer",
+        params=(sc.TensorParam(tensor=out_dm),),
         method=mt.SwitchMethod(tu=work.ComputeUnit.MAIN, switch=mt.Broadcast1(slice1=4, slice0=1)),
-        args=(sc.Val(val=sc.ValId(0)),), outs=(sc.ValId(1),),
+        args=(sc.Val(val=sc.ValId(0)),),
+        outs=(sc.ValId(1),),
     )
     sched = sc.ScheduleIr(
-        family="pad_k4_it", chips=1, inputs=(sc.ValId(0),), outputs=(sc.ValId(1),),
-        values={sc.ValId(0): src_dm, sc.ValId(1): out_dm}, body=(sw_op,),
+        family="pad_k4_it",
+        chips=1,
+        inputs=(sc.ValId(0),),
+        outputs=(sc.ValId(1),),
+        values={sc.ValId(0): src_dm, sc.ValId(1): out_dm},
+        body=(sw_op,),
     )
     base_sw = work.Switch("op:0", 65536, 4, "Broadcast1", 1, 8192, work.ComputeUnit.MAIN)
     visa = VisaIr(function="f", chips=1, ops={sc.OpId(0): OpWork((base_sw,))})
     mach, eff = Machine(), {"H": 2048, "RowTile": 64}
     choices = tensor_choices(sw_op, sched, visa, Shape(tuple(eff.items())), mach).items
     it_hits = [
-        c for c in choices
+        c
+        for c in choices
         if isinstance(c.out_layout, sc.Dm)
         and (
             fr := factorized_route(
                 (src_dm.slice, c.out_layout.slice),
                 (src_dm.element, c.out_layout.element),
-                eff, 8, 256,
+                eff,
+                8,
+                256,
             )
-        ) is not None
+        )
+        is not None
         and isinstance(fr[0], mt.InterTranspose)
     ]
     assert it_hits, "expected InterTranspose choice on padded k=4 Switch"
@@ -273,7 +316,9 @@ def test_inter_transpose_work_binding_on_padded_k4_switch() -> None:
     fr0 = factorized_route(
         (src_dm.slice, it_hits[0].out_layout.slice),
         (src_dm.element, it_hits[0].out_layout.element),
-        eff, 8, 256,
+        eff,
+        8,
+        256,
     )
     assert fr0 is not None and isinstance(fr0[0], mt.InterTranspose)
     assert sw_work[0].slice0 == fr0[0].slice0
@@ -326,12 +371,14 @@ def test_coordinate_algebra_laws_and_non_pow2_shapes() -> None:
 def test_frontier_dominance_budget_and_seventh_layout_recovery() -> None:
     """Frontier preserves incomparable engines, caps active <= 6, and reopens 7th layout."""
     sw_main = TransferPlan(
-        TransferKind.SWITCH, mt.Broadcast1(slice1=4, slice0=1),
+        TransferKind.SWITCH,
+        mt.Broadcast1(slice1=4, slice0=1),
         (work.Switch("e", 4096, 4, "Broadcast1", 1, 1024, work.ComputeUnit.MAIN, slice1=4),),
         work.ComputeUnit.MAIN,
     )
     sw_sub = TransferPlan(
-        TransferKind.SWITCH, mt.Broadcast1(slice1=4, slice0=1),
+        TransferKind.SWITCH,
+        mt.Broadcast1(slice1=4, slice0=1),
         (work.Switch("e", 8192, 4, "Broadcast1", 1, 2048, work.ComputeUnit.SUB, slice1=4),),
         work.ComputeUnit.SUB,
     )
@@ -339,7 +386,8 @@ def test_frontier_dominance_budget_and_seventh_layout_recovery() -> None:
         TransferKind.DMA_COPY, None, (work.Sram("e", 8192, 1, False, 8),), work.ComputeUnit.SUB
     )
     sw_main_worse = TransferPlan(
-        TransferKind.SWITCH, mt.Broadcast1(slice1=4, slice0=1),
+        TransferKind.SWITCH,
+        mt.Broadcast1(slice1=4, slice0=1),
         (work.Switch("e", 8192, 4, "Broadcast1", 1, 2048, work.ComputeUnit.MAIN, slice1=4),),
         work.ComputeUnit.MAIN,
     )
@@ -400,8 +448,12 @@ def test_empty_support_is_infeasible_not_fallback() -> None:
         outs=(sc.ValId(1),),
     )
     ir = sc.ScheduleIr(
-        family="infeas_sw", chips=1, inputs=(sc.ValId(0),), outputs=(sc.ValId(1),),
-        values={sc.ValId(0): bf_a, sc.ValId(1): bf_b}, body=(bad_sw_op,),
+        family="infeas_sw",
+        chips=1,
+        inputs=(sc.ValId(0),),
+        outputs=(sc.ValId(1),),
+        values={sc.ValId(0): bf_a, sc.ValId(1): bf_b},
+        body=(bad_sw_op,),
     )
     visa = VisaIr(function="f", chips=1, ops={})
     mach = Machine()
@@ -421,24 +473,41 @@ def test_bounded_ssa_scalar_count_range_roundtrip_and_check() -> None:
     start, end = count_range("Group", cnt)
     carry = sc.Carry(init=sc.ValId(0), param=sc.ValId(2), result=sc.ValId(3), out=sc.ValId(4))
     fold = sc.Fold(
-        axis="Group", tile=None, start=start, end=end, var="g",
+        axis="Group",
+        tile=None,
+        start=start,
+        end=end,
+        var="g",
         carries=(carry,),
         body=(
             sc.Op(
-                id=sc.OpId(1), op="Add", method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
-                args=(sc.Val(val=sc.ValId(2)), sc.Val(val=sc.ValId(2))), outs=(sc.ValId(3),),
+                id=sc.OpId(1),
+                op="Add",
+                method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
+                args=(sc.Val(val=sc.ValId(2)), sc.Val(val=sc.ValId(2))),
+                outs=(sc.ValId(3),),
             ),
         ),
     )
     prod = sc.Op(
-        id=sc.OpId(0), op="Histogram", method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
-        args=(sc.Val(val=sc.ValId(0)),), outs=(sc.ValId(1),),
+        id=sc.OpId(0),
+        op="Histogram",
+        method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
+        args=(sc.Val(val=sc.ValId(0)),),
+        outs=(sc.ValId(1),),
     )
     vals: dict[sc.ValId, sc.ValueType] = {
-        sc.ValId(0): dm, sc.ValId(1): cnt_vt, sc.ValId(2): dm, sc.ValId(3): dm, sc.ValId(4): dm,
+        sc.ValId(0): dm,
+        sc.ValId(1): cnt_vt,
+        sc.ValId(2): dm,
+        sc.ValId(3): dm,
+        sc.ValId(4): dm,
     }
     ir = sc.ScheduleIr(
-        family="dyn_count", chips=1, inputs=(sc.ValId(0),), outputs=(sc.ValId(4),),
+        family="dyn_count",
+        chips=1,
+        inputs=(sc.ValId(0),),
+        outputs=(sc.ValId(4),),
         values=vals,
         body=(prod, fold),
     )
@@ -462,9 +531,7 @@ def test_bounded_ssa_scalar_count_range_roundtrip_and_check() -> None:
 
     bad_fold = fold.model_copy(
         update={
-            "end": Count(
-                value=sc.ValId(99), projection=ElementProjection(index=0), upper=16, off=0
-            )
+            "end": Count(value=sc.ValId(99), projection=ElementProjection(index=0), upper=16, off=0)
         }
     )
     bad_ir = ir.model_copy(update={"body": (prod, bad_fold)})
@@ -494,49 +561,68 @@ def test_wire_abi_scalar_format_peer_and_transfer_scatter_unquote() -> None:
     )
     ops = (
         sc.Op(
-            id=sc.OpId(0), op="Convert",
+            id=sc.OpId(0),
+            op="Convert",
             params=(ScalarParam(scalar=mp.Scalar.BF16),),
             method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
-            args=(sc.Val(val=sc.ValId(2)),), outs=(sc.ValId(3),),
+            args=(sc.Val(val=sc.ValId(2)),),
+            outs=(sc.ValId(3),),
         ),
         sc.Op(
-            id=sc.OpId(1), op="Scale",
+            id=sc.OpId(1),
+            op="Scale",
             params=(FormatParam(format=ScaleFormat.NV_FP4), sc.TensorParam(tensor=sc_dm)),
             method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
-            args=(sc.Val(val=sc.ValId(3)),), outs=(sc.ValId(4),),
+            args=(sc.Val(val=sc.ValId(3)),),
+            outs=(sc.ValId(4),),
         ),
         sc.Op(
-            id=sc.OpId(2), op="Peer",
+            id=sc.OpId(2),
+            op="Peer",
             params=(
                 sc.AxisParam(axis=mp.Symbol(symbol="Swap2", size=2)),
                 sc.TensorParam(tensor=tile_dm),
             ),
             method=mt.TdmaMethod(),
-            args=(sc.Val(val=sc.ValId(3)),), outs=(sc.ValId(5),),
+            args=(sc.Val(val=sc.ValId(3)),),
+            outs=(sc.ValId(5),),
         ),
         sc.Op(
-            id=sc.OpId(3), op="transfer::Scatter",
+            id=sc.OpId(3),
+            op="transfer::Scatter",
             params=(sc.TensorParam(tensor=table),),
             method=mt.TdmaMethod(),
             args=(sc.Val(val=sc.ValId(0)), sc.Val(val=sc.ValId(5)), sc.Val(val=sc.ValId(1))),
-            outs=(sc.ValId(6),), aliases=((0, 0),),
+            outs=(sc.ValId(6),),
+            aliases=((0, 0),),
         ),
         sc.Op(
-            id=sc.OpId(4), op="Scatter",
+            id=sc.OpId(4),
+            op="Scatter",
             params=(),
             method=mt.TdmaMethod(),
             args=(sc.Val(val=sc.ValId(6)), sc.Val(val=sc.ValId(5))),
-            outs=(sc.ValId(7),), aliases=((0, 0),),
+            outs=(sc.ValId(7),),
+            aliases=((0, 0),),
         ),
     )
     vals: dict[sc.ValId, sc.ValueType] = {
-        sc.ValId(0): table, sc.ValId(1): off, sc.ValId(2): tile_dm, sc.ValId(3): tile_dm,
-        sc.ValId(4): sc_dm, sc.ValId(5): tile_dm, sc.ValId(6): table, sc.ValId(7): table,
+        sc.ValId(0): table,
+        sc.ValId(1): off,
+        sc.ValId(2): tile_dm,
+        sc.ValId(3): tile_dm,
+        sc.ValId(4): sc_dm,
+        sc.ValId(5): tile_dm,
+        sc.ValId(6): table,
+        sc.ValId(7): table,
     }
     ir = sc.ScheduleIr(
-        family="wire_abi", chips=2,
-        inputs=(sc.ValId(0), sc.ValId(1), sc.ValId(2)), outputs=(sc.ValId(7),),
-        values=vals, body=ops,
+        family="wire_abi",
+        chips=2,
+        inputs=(sc.ValId(0), sc.ValId(1), sc.ValId(2)),
+        outputs=(sc.ValId(7),),
+        values=vals,
+        body=ops,
     )
     assert isinstance(ir.check(), Ok)
     rt = sc.ScheduleIr.model_validate_json(ir.model_dump_json())
@@ -560,7 +646,10 @@ def test_scale_pairs_rejects_wrong_idx_and_aliases() -> None:
     wt_dm = make_scaled_dm(64, 512)
     one, cl2 = mp.Broadcast(size=1), mp.Broadcast(size=2)
     trf_data = sc.Trf(
-        scalar=mp.Scalar.F8E4M3, chip=one, cluster=cl2, slice=sc_dm.data.slice,
+        scalar=mp.Scalar.F8E4M3,
+        chip=one,
+        cluster=cl2,
+        slice=sc_dm.data.slice,
         lane=mp.Modulo(inner=mp.Symbol(symbol="RowTile", size=64), modulo=8),
         element=mp.Pair(
             left=mp.Stride(inner=mp.Symbol(symbol="RowTile", size=64), stride=8),
@@ -568,33 +657,48 @@ def test_scale_pairs_rejects_wrong_idx_and_aliases() -> None:
         ),
     )
     vrf_sc = sc.Vrf(
-        scalar=mp.Scalar.F32, chip=one, cluster=cl2, slice=sc_dm.scale.slice,
+        scalar=mp.Scalar.F32,
+        chip=one,
+        cluster=cl2,
+        slice=sc_dm.scale.slice,
         element=sc_dm.scale.element,
     )
     act_trf = sc.Scaled(data=trf_data, scale=vrf_sc, format=ScaleFormat.FP8_BLOCK)
     out_dm = make_dm_tensor(("RowTile", 64), ("K", 128), sl=sc_dm.data.slice)
 
     w_xfer = sc.Op(
-        id=sc.OpId(0), op="Transfer", method=mt.TdmaMethod(),
+        id=sc.OpId(0),
+        op="Transfer",
+        method=mt.TdmaMethod(),
         args=(sc.Val(val=sc.ValId(0)), sc.Idx(index=sc.Start(axis="L", off=0))),
         outs=(sc.ValId(2),),
     )
     s_xfer = sc.Op(
-        id=sc.OpId(1), op="Transfer", method=mt.DirectMethod(tu=work.ComputeUnit.SUB),
+        id=sc.OpId(1),
+        op="Transfer",
+        method=mt.DirectMethod(tu=work.ComputeUnit.SUB),
         args=(sc.Val(val=sc.ValId(0)), sc.Idx(index=sc.Start(axis="L", off=1))),
         outs=(sc.ValId(3),),
     )
     ct = sc.Op(
-        id=sc.OpId(2), op="Contract", method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
+        id=sc.OpId(2),
+        op="Contract",
+        method=mt.DirectMethod(tu=work.ComputeUnit.MAIN),
         args=(sc.Val(val=sc.ValId(1)), sc.Val(val=sc.ValId(2)), sc.Val(val=sc.ValId(3))),
         outs=(sc.ValId(4),),
     )
     vals: dict[sc.ValId, sc.ValueType] = {
-        sc.ValId(0): wt_dm, sc.ValId(1): act_trf, sc.ValId(2): wt_dm,
-        sc.ValId(3): vrf_sc, sc.ValId(4): out_dm,
+        sc.ValId(0): wt_dm,
+        sc.ValId(1): act_trf,
+        sc.ValId(2): wt_dm,
+        sc.ValId(3): vrf_sc,
+        sc.ValId(4): out_dm,
     }
     ir = sc.ScheduleIr(
-        family="bad_idx", chips=1, inputs=(sc.ValId(0), sc.ValId(1)), outputs=(sc.ValId(4),),
+        family="bad_idx",
+        chips=1,
+        inputs=(sc.ValId(0), sc.ValId(1)),
+        outputs=(sc.ValId(4),),
         values=vals,
         body=(w_xfer, s_xfer, ct),
     )

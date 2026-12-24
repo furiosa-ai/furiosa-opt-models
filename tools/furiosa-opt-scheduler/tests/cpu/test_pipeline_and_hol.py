@@ -112,9 +112,7 @@ def test_shift_caps_unlocks_dm_contract_and_wraps_dm_capacity() -> None:
         start=sc.Start(axis="Row", off=0),
         end=sc.End(axis="Row", off=0),
         carries=(
-            sc.Carry(
-                init=sc.ValId(0), param=sc.ValId(1), result=sc.ValId(6), out=sc.ValId(7)
-            ),
+            sc.Carry(init=sc.ValId(0), param=sc.ValId(1), result=sc.ValId(6), out=sc.ValId(7)),
         ),
         body=(op0, op1, op2, op3, op4),
     )
@@ -209,9 +207,7 @@ def test_fold_epilogue_and_future_prefetch_obey_witnessed_rank_order() -> None:
         start=sc.Start(axis="Row", off=0),
         end=sc.End(axis="Row", off=0),
         carries=(
-            sc.Carry(
-                init=sc.ValId(0), param=sc.ValId(1), result=sc.ValId(1), out=sc.ValId(2)
-            ),
+            sc.Carry(init=sc.ValId(0), param=sc.ValId(1), result=sc.ValId(1), out=sc.ValId(2)),
         ),
         body=(),
     )
@@ -355,9 +351,7 @@ def test_two_stage_shift_assigns_cap2_to_pre_contract_stage_and_replays() -> Non
         start=sc.Start(axis="Row", off=0),
         end=sc.End(axis="Row", off=0),
         carries=(
-            sc.Carry(
-                init=sc.ValId(0), param=sc.ValId(1), result=sc.ValId(6), out=sc.ValId(7)
-            ),
+            sc.Carry(init=sc.ValId(0), param=sc.ValId(1), result=sc.ValId(6), out=sc.ValId(7)),
         ),
         body=(op0, op1, op2, op3, op4),
     )
@@ -440,9 +434,7 @@ def test_rf_carry_war_marks_trf_to_contract_precedence() -> None:
         start=sc.Start(axis="Row", off=0),
         end=sc.End(axis="Row", off=0),
         carries=(
-            sc.Carry(
-                init=sc.ValId(0), param=sc.ValId(1), result=sc.ValId(5), out=sc.ValId(6)
-            ),
+            sc.Carry(init=sc.ValId(0), param=sc.ValId(1), result=sc.ValId(5), out=sc.ValId(6)),
         ),
         body=(op0, op1, op2, op3),
     )

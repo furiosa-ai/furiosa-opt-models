@@ -109,7 +109,10 @@ def test_astra_p0_indexed_switch_domain_and_scale_mismatch_and_dup_val() -> None
         if isinstance(res, Optimal | Bounded):
             assert isinstance(certify(res, ir_sw, visa, env, Target(mach, comp)), Ok)
             routed_op = next(
-                st for f in res.schedule.body if isinstance(f, sc.Fold) for st in f.body
+                st
+                for f in res.schedule.body
+                if isinstance(f, sc.Fold)
+                for st in f.body
                 if isinstance(st, sc.Op)
             )
             vr = verify_replayed_route(routed_op, res.schedule, mach, {"Layer": 2})
@@ -526,24 +529,33 @@ def test_direct_sub_offload_quantize_swiglu_and_normalize_emit_verbatim_rust() -
         },
     )
     sub_m = mt.DirectMethod(tu=work.ComputeUnit.SUB)
-    assert sub_m in method_sp.legal_methods(
-        op_norm,
-        opd.LayoutChoice(MappingProxyType({sc.ValId(0): dm_x, sc.ValId(1): dm_g}), dm_x),
-        visa,
-        mach,
-    ).items
-    assert sub_m in method_sp.legal_methods(
-        op_swi,
-        opd.LayoutChoice(MappingProxyType({sc.ValId(2): dm_x}), dm_x),
-        visa,
-        mach,
-    ).items
-    assert sub_m in method_sp.legal_methods(
-        op_q,
-        opd.LayoutChoice(MappingProxyType({sc.ValId(3): dm_x}), dm_q),
-        visa,
-        mach,
-    ).items
+    assert (
+        sub_m
+        in method_sp.legal_methods(
+            op_norm,
+            opd.LayoutChoice(MappingProxyType({sc.ValId(0): dm_x, sc.ValId(1): dm_g}), dm_x),
+            visa,
+            mach,
+        ).items
+    )
+    assert (
+        sub_m
+        in method_sp.legal_methods(
+            op_swi,
+            opd.LayoutChoice(MappingProxyType({sc.ValId(2): dm_x}), dm_x),
+            visa,
+            mach,
+        ).items
+    )
+    assert (
+        sub_m
+        in method_sp.legal_methods(
+            op_q,
+            opd.LayoutChoice(MappingProxyType({sc.ValId(3): dm_x}), dm_q),
+            visa,
+            mach,
+        ).items
+    )
 
     ir_sub = sc.ScheduleIr(
         family="sub_ops",

@@ -504,9 +504,7 @@ def test_derivation_grouped_transfer_relayout_remove_shift_and_reorder() -> None
     )
     patched_prog = replace(
         prog,
-        variables=replace(
-            prog.variables, tensor=replace(ten_v, layouts=layouts, edges=in_edges)
-        ),
+        variables=replace(prog.variables, tensor=replace(ten_v, layouts=layouts, edges=in_edges)),
     )
 
     sol = Solution(

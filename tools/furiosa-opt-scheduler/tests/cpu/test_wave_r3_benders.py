@@ -845,7 +845,10 @@ def test_two_separately_fitting_arms_exceeding_code_region_rejected_for_single_t
             sc.OpId(1): OpWork(
                 (
                     work.Dpe(
-                        "op:1", 2_000_000_000, mp.Scalar.F8E4M3, work.ComputeUnit.MAIN,
+                        "op:1",
+                        2_000_000_000,
+                        mp.Scalar.F8E4M3,
+                        work.ComputeUnit.MAIN,
                         axes=("RowTile",),
                     ),
                 ),
@@ -854,7 +857,11 @@ def test_two_separately_fitting_arms_exceeding_code_region_rejected_for_single_t
             sc.OpId(2): OpWork(
                 (
                     work.Hbm(
-                        "op:2", 524_288, 256, work.HbmDirection.WRITE, work.Engine.TDMA,
+                        "op:2",
+                        524_288,
+                        256,
+                        work.HbmDirection.WRITE,
+                        work.Engine.TDMA,
                         axes=("RowTile",),
                     ),
                 ),
@@ -889,9 +896,18 @@ def test_benders_matches_brute_force_global_dual_across_small_trees() -> None:
     # 3-op diamond: op0 -> op1, op0 -> op2, each with 2 layouts, 2 methods, and edge transfer cost.
     op_ids = (sc.OpId(0), sc.OpId(1), sc.OpId(2))
     durs_op = {
-        (0, 0, 0): 40, (0, 0, 1): 55, (0, 1, 0): 35, (0, 1, 1): 50,
-        (1, 0, 0): 60, (1, 0, 1): 45, (1, 1, 0): 50, (1, 1, 1): 30,
-        (2, 0, 0): 50, (2, 0, 1): 35, (2, 1, 0): 70, (2, 1, 1): 40,
+        (0, 0, 0): 40,
+        (0, 0, 1): 55,
+        (0, 1, 0): 35,
+        (0, 1, 1): 50,
+        (1, 0, 0): 60,
+        (1, 0, 1): 45,
+        (1, 1, 0): 50,
+        (1, 1, 1): 30,
+        (2, 0, 0): 50,
+        (2, 0, 1): 35,
+        (2, 1, 0): 70,
+        (2, 1, 1): 40,
     }
     eng_of_m = {0: ResourceId.MAIN, 1: ResourceId.SUB}
     dm_of_l = {0: 400, 1: 700}
@@ -919,14 +935,22 @@ def test_benders_matches_brute_force_global_dual_across_small_trees() -> None:
         TransferKind.DIRECT, None, (work.Sram("e", 1024, 1, False, 32),), work.ComputeUnit.SUB
     )
     ed01 = EdgeDomain(
-        EdgeId(0), sc.OpId(0), sc.OpId(1), sc.ValId(10),
+        EdgeId(0),
+        sc.OpId(0),
+        sc.OpId(1),
+        sc.ValId(10),
         plans={(0, 1): (plan_fast,), (1, 0): (plan_fast,)},
-        distance=0, scope=ShiftScope.NONE,
+        distance=0,
+        scope=ShiftScope.NONE,
     )
     ed02 = EdgeDomain(
-        EdgeId(1), sc.OpId(0), sc.OpId(2), sc.ValId(10),
+        EdgeId(1),
+        sc.OpId(0),
+        sc.OpId(2),
+        sc.ValId(10),
         plans={(0, 1): (plan_fast,), (1, 0): (plan_fast,)},
-        distance=0, scope=ShiftScope.NONE,
+        distance=0,
+        scope=ShiftScope.NONE,
     )
     edge_costs = {
         EdgeId(0): {
@@ -970,12 +994,8 @@ def test_benders_matches_brute_force_global_dual_across_small_trees() -> None:
         Precedence(0, 1, distance=0, scope=ShiftScope.NONE),
         Precedence(0, 2, distance=0, scope=ShiftScope.NONE),
     )
-    main_dems = tuple(
-        Demand(int(o), Span(int(o), (int(o),)), 1, Guard(method=0)) for o in op_ids
-    )
-    sub_dems = tuple(
-        Demand(int(o), Span(int(o), (int(o),)), 1, Guard(method=1)) for o in op_ids
-    )
+    main_dems = tuple(Demand(int(o), Span(int(o), (int(o),)), 1, Guard(method=0)) for o in op_ids)
+    sub_dems = tuple(Demand(int(o), Span(int(o), (int(o),)), 1, Guard(method=1)) for o in op_ids)
     dm_dems = (
         Demand(0, Span(0, (0, 1, 2)), dm_of_l[0], Guard(layout=0)),
         Demand(0, Span(0, (0, 1, 2)), dm_of_l[1], Guard(layout=1)),
@@ -1019,9 +1039,7 @@ def test_benders_matches_brute_force_global_dual_across_small_trees() -> None:
     for l0, l1, l2 in itertools.product((0, 1), repeat=3):
         for m0, m1, m2 in itertools.product((0, 1), repeat=3):
             fixed_oc = {
-                sc.OpId(i): {
-                    (0, li, mi, False): op_costs[sc.OpId(i)][(0, li, mi, False)]
-                }
+                sc.OpId(i): {(0, li, mi, False): op_costs[sc.OpId(i)][(0, li, mi, False)]}
                 for i, (li, mi) in enumerate(((l0, m0), (l1, m1), (l2, m2)))
             }
             sub_p = replace(

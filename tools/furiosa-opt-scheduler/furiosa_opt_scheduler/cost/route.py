@@ -129,9 +129,7 @@ def mapping_atoms(n: mp.Mapping, sizes: PyMapping[str, int]) -> tuple[Atom, ...]
         return None
     atoms = [
         (
-            f"#{f.axis}:{f.live_extent}"
-            if f.kind is FactorKind.PAD and f.axis != "#"
-            else f.axis,
+            f"#{f.axis}:{f.live_extent}" if f.kind is FactorKind.PAD and f.axis != "#" else f.axis,
             f.stride,
             f.extent,
         )
@@ -226,9 +224,7 @@ def switch_route(
         if atom[0] in NON_NAMED:
             return True
         a_end = atom[1] * atom[2]
-        return all(
-            b[0] != atom[0] or a_end <= b[1] or b[1] * b[2] <= atom[1] for b in atoms
-        )
+        return all(b[0] != atom[0] or a_end <= b[1] or b[1] * b[2] <= atom[1] for b in atoms)
 
     def matches_outer(src: tuple[Atom, ...], dst: tuple[Atom, ...]) -> bool:
         if src == dst:
@@ -317,9 +313,7 @@ def switch_route(
                     return None
                 (ib, ir), (ob, or_) = cov(ic[1]), cov(oc[1])
                 return (
-                    (ly.CustomBroadcast(ring_size=ring), ring)
-                    if ob <= ib and or_ <= ir
-                    else None
+                    (ly.CustomBroadcast(ring_size=ring), ring) if ob <= ib and or_ <= ir else None
                 )
         return None
     ratio = out_sz // in_sz

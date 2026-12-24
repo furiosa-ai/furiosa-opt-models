@@ -1,4 +1,5 @@
 """Per-`Fold` SSA analysis and hardware-invariant tile domain enumeration."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping as PyMapping
@@ -20,6 +21,7 @@ SELF_TILED_VRF_OPS = frozenset(
     {"Add", "Encode", "Magnitude", "Max", "Normalize", "RmsNorm", "Rotary", "Scale", "SwiGlu"}
 )
 
+
 @dataclass(frozen=True, slots=True)
 class FoldInfo:
     fold_id: int
@@ -38,43 +40,73 @@ class FoldInfo:
     has_inner_tiled: bool
     has_count: bool = False
 
+
 def collect_folds(ir: sc.ScheduleIr) -> tuple[FoldInfo, ...]:
     folds: list[FoldInfo] = []
+
     def enter(st: sc.Stmt, ctx: tuple[int, int | None]) -> tuple[int, int | None]:
         if not isinstance(st, sc.Fold):
             return ctx
         fid, defs = len(folds), frozenset(collect_defs(st.body)) | {c.param for c in st.carries}
-        vids = defs | frozenset(collect_uses(st.body)) | {
-            v for c in st.carries for v in (c.init, c.result, c.out)}
-        folds.append(FoldInfo(
-            fid, st.axis, st.tile, resolve_tile_sym(ir, st), st.var,
-            tuple(op.id for op in collect_ops(st.body)),
-            tuple(op.id for op in st.body if isinstance(op, sc.Op)),
-            vids, defs, frozenset(c.param for c in st.carries),
-            frozenset(c.result for c in st.carries), ctx[0], ctx[1],
-            any(isinstance(sub, sc.Fold) and sub.tile is not None for sub in st.body),
-            isinstance(st.start, sc.Count) or isinstance(st.end, sc.Count)))
+        vids = (
+            defs
+            | frozenset(collect_uses(st.body))
+            | {v for c in st.carries for v in (c.init, c.result, c.out)}
+        )
+        folds.append(
+            FoldInfo(
+                fid,
+                st.axis,
+                st.tile,
+                resolve_tile_sym(ir, st),
+                st.var,
+                tuple(op.id for op in collect_ops(st.body)),
+                tuple(op.id for op in st.body if isinstance(op, sc.Op)),
+                vids,
+                defs,
+                frozenset(c.param for c in st.carries),
+                frozenset(c.result for c in st.carries),
+                ctx[0],
+                ctx[1],
+                any(isinstance(sub, sc.Fold) and sub.tile is not None for sub in st.body),
+                isinstance(st.start, sc.Count) or isinstance(st.end, sc.Count),
+            )
+        )
         return (ctx[0] + 1, fid)
+
     visit_stmts_ctx(ir.body, (0, None), enter)
     return tuple(folds)
+
+
 def value_tile_error(
-    val: sc.ValueType, tile_ax: str, chip: Chip, bounds: PyMapping[str, int],
-    *, trf_half: bool = False,
+    val: sc.ValueType,
+    tile_ax: str,
+    chip: Chip,
+    bounds: PyMapping[str, int],
+    *,
+    trf_half: bool = False,
 ) -> str | None:
     if isinstance(val, sc.Opaque):
         return None
     sram, flit = chip.cluster.pe.sram, chip.cluster.pe.instruction_size
     if isinstance(val, sc.Scaled):
-        if err := (value_tile_error(val.data, tile_ax, chip, bounds, trf_half=trf_half)
-                   or value_tile_error(val.scale, tile_ax, chip, bounds, trf_half=False)):
+        if err := (
+            value_tile_error(val.data, tile_ax, chip, bounds, trf_half=trf_half)
+            or value_tile_error(val.scale, tile_ax, chip, bounds, trf_half=False)
+        ):
             return err
         if not isinstance(val.scale, sc.Hbm) and (
-            (sc_sz := val.scale.slice_size(bounds)) <= 0 or sc_sz % flit != 0):
+            (sc_sz := val.scale.slice_size(bounds)) <= 0 or sc_sz % flit != 0
+        ):
             return f"scaled scale {sc_sz}B not {flit}B flit-aligned"
-        if isinstance(val.data, sc.Dm) and isinstance(val.scale, sc.Dm) and (
-            val.slice_size(bounds) > sram.dm or val.per_chip_size(bounds) > chip.dm):
+        if (
+            isinstance(val.data, sc.Dm)
+            and isinstance(val.scale, sc.Dm)
+            and (val.slice_size(bounds) > sram.dm or val.per_chip_size(bounds) > chip.dm)
+        ):
             return "scaled DM exceeds chip capacity"
         return None
+
     def valid_map(n: mp.Mapping) -> bool:
         if isinstance(n, mp.Pair):
             return valid_map(n.left) and valid_map(n.right)
@@ -84,6 +116,7 @@ def value_tile_error(
         if isinstance(n, mp.Padding) and tile_ax in n.inner.axes():
             return valid_map(n.inner) and n.inner.allocated(bounds) <= n.padding
         return valid_map(n.inner) if isinstance(n, mp.UnaryMapping) else True
+
     if any(not valid_map(m) for _, m in val.fields()):
         return f"Stride/Modulo/Padding violation on {tile_ax}"
     cl_sl = chip.cluster.pes * chip.cluster.pe.slices
@@ -102,9 +135,12 @@ def value_tile_error(
         if (sz := val.slice_size(bounds)) <= 0 or sz > sram.vrf_usable or sz % vrf_flit != 0:
             return f"VRF {sz} invalid"
     elif isinstance(val, sc.Dm) and (
-        val.slice_size(bounds) > sram.dm or val.per_chip_size(bounds) > chip.dm):
+        val.slice_size(bounds) > sram.dm or val.per_chip_size(bounds) > chip.dm
+    ):
         return "DM exceeds chip capacity"
     return None
+
+
 def fold_tiles(
     ir: sc.ScheduleIr, fold_id: int, envelope: Envelope, mach: Machine, visa: VisaIr | None = None
 ) -> Space[int, Proof]:
@@ -117,22 +153,38 @@ def fold_tiles(
     ops_by = {op.id: op for op in collect_ops(ir.body)}
     fold_ops = tuple(ops_by[oid] for oid in info.op_ids if oid in ops_by)
     trf_in = frozenset(
-        a.val for op in fold_ops if op.is_contract for a in op.args if isinstance(a, sc.Val))
+        a.val for op in fold_ops if op.is_contract for a in op.args if isinstance(a, sc.Val)
+    )
     touched = tuple(
-        (vid, vt) for vid in sorted(info.val_ids)
-        if not isinstance(vt := ir.values[vid], sc.Hbm | sc.Opaque) and sym in vt.axes())
+        (vid, vt)
+        for vid in sorted(info.val_ids)
+        if not isinstance(vt := ir.values[vid], sc.Hbm | sc.Opaque) and sym in vt.axes()
+    )
     hbm_caps = {
-        ht.element.left.size for op in fold_ops for a in op.args if isinstance(a, sc.Val)
+        ht.element.left.size
+        for op in fold_ops
+        for a in op.args
+        if isinstance(a, sc.Val)
         and isinstance(
             ht := (r.data if isinstance(r := ir.values[a.val], sc.Scaled) else r), sc.Hbm
-        ) and isinstance(ht.element, mp.Pair) and isinstance(ht.element.left, mp.Symbol)
-        and ht.element.left.size > 0}
+        )
+        and isinstance(ht.element, mp.Pair)
+        and isinstance(ht.element.left, mp.Symbol)
+        and ht.element.left.size > 0
+    }
     max_ext = envelope.max_extent(info.axis, base)
     hi = max(base, min(min(hbm_caps) if hbm_caps else max_ext * 2, max_ext * 2))
-    raw = sorted({base} | {1 << b for b in range(hi.bit_length())
-                           if (1 << b) <= hi and ((1 << b) >= base or base % (1 << b) == 0)})
+    raw = sorted(
+        {base}
+        | {
+            1 << b
+            for b in range(hi.bit_length())
+            if (1 << b) <= hi and ((1 << b) >= base or base % (1 << b) == 0)
+        }
+    )
     t_ids = {v for v, _ in touched}
     vrf_lim, errs = chip.cluster.pe.sram.vrf_usable, dict[int, str]()
+
     def ok_tile(cand: int) -> bool:
         if cand == base:
             return True
@@ -150,7 +202,8 @@ def fold_tiles(
                     return False
         for vid, vt in touched:
             if err := value_tile_error(
-                vt.rescale(sym, base, cand), sym, chip, ext, trf_half=vid in trf_in):
+                vt.rescale(sym, base, cand), sym, chip, ext, trf_half=vid in trf_in
+            ):
                 errs[cand] = f"tile={cand} v{vid}: {err}"
                 return False
         for op in fold_ops:
@@ -194,10 +247,12 @@ def fold_tiles(
             )
             dd = dv.data if isinstance(dv, sc.Scaled) else dv
             if op.method.kind == "Switch":
-                if (isinstance(sd, sc.Dm | sc.Trf | sc.Vrf)
-                        and isinstance(dd, sc.Dm | sc.Trf | sc.Vrf)
-                        and sd.slice.allocated({**sd.axis_sizes(), **ext})
-                        != dd.slice.allocated({**dd.axis_sizes(), **ext})):
+                if (
+                    isinstance(sd, sc.Dm | sc.Trf | sc.Vrf)
+                    and isinstance(dd, sc.Dm | sc.Trf | sc.Vrf)
+                    and sd.slice.allocated({**sd.axis_sizes(), **ext})
+                    != dd.slice.allocated({**dd.axis_sizes(), **ext})
+                ):
                     errs[cand] = f"tile={cand} {op.tag}: Switch slice mismatch"
                     return False
                 if (
@@ -232,4 +287,5 @@ def fold_tiles(
                 errs[cand] = f"tile={cand} {op.tag}: Hbm->Dm element mismatch"
                 return False
         return True
+
     return dedup_space(filter_space(of_space(raw), ok_tile, lambda c: errs[c]), lambda c: c)

@@ -36,9 +36,7 @@ __all__ = [
 ]
 
 
-def spill_hbm_type(
-    vt: ValueType, tile_sym: str, cap_sym: str, cap_size: int
-) -> ValueType | None:
+def spill_hbm_type(vt: ValueType, tile_sym: str, cap_sym: str, cap_size: int) -> ValueType | None:
     """Builds a runtime-capacity `Hbm` (or `Scaled<Hbm, Hbm>`) spill buffer type for `vt`."""
     if isinstance(vt, Scaled):
         d_hbm = spill_hbm_type(vt.data, tile_sym, cap_sym, cap_size)
@@ -74,6 +72,7 @@ def spill_hbm_type(
         and cap_size % tile_sz == 0
         and vt.slice_size() % 256 == 0
     ):
+
         def live_atoms(node: Mapping) -> list[Mapping]:
             if isinstance(node, Pair):
                 return [*live_atoms(node.left), *live_atoms(node.right)]
@@ -129,9 +128,7 @@ def remat_hbm_load(ir: ScheduleIr, p1: tuple[Stmt, ...], st: Fold, vid: ValId) -
         ):
             svt = ir.values.get(src)
             if isinstance(svt, Hbm) or (
-                isinstance(svt, Scaled)
-                and isinstance(svt.data, Hbm)
-                and isinstance(svt.scale, Hbm)
+                isinstance(svt, Scaled) and isinstance(svt.data, Hbm) and isinstance(svt.scale, Hbm)
             ):
                 return item
     return None

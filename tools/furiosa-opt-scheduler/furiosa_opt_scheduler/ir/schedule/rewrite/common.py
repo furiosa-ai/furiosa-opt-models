@@ -168,7 +168,9 @@ def subst_vals(stmts: tuple[Stmt, ...], subs: PyMapping[ValId, ValId]) -> tuple[
                 out.append(
                     st.model_copy(
                         update={
-                            "start": ns, "end": ne, "carries": nc,
+                            "start": ns,
+                            "end": ne,
+                            "carries": nc,
                             "body": subst_vals(body, inner),
                         }
                     )

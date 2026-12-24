@@ -238,10 +238,14 @@ def certify(
                         else (math.inf if (tm.period + disp_ticks) else 1.0)
                     )
                     leaf_floor = max(leaf_floor, ratio)
-                    if finite and eff_layers <= 1 and any(
-                        sol.sequence.shifts.get(int(oid), 0) > 0
-                        for oid in prog.variables.op_ids
-                        if oid not in inner_sh
+                    if (
+                        finite
+                        and eff_layers <= 1
+                        and any(
+                            sol.sequence.shifts.get(int(oid), 0) > 0
+                            for oid in prog.variables.op_ids
+                            if oid not in inner_sh
+                        )
                     ):
                         return Err(
                             Violations.one("FinitePeel", "outer shift illegal when layers <= 1")

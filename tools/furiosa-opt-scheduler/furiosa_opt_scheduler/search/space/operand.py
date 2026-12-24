@@ -1,4 +1,5 @@
 """Structural identity, shared operand primitives, provenance, and VRF-scale discovery."""
+
 from __future__ import annotations
 
 import math
@@ -19,21 +20,51 @@ from ...ir.visa.ir import VisaIr
 from ...machine import Machine
 
 __all__ = [
-    "LayoutChoice", "PortProvenance", "ScalePair", "SpaceCtx", "StructKey", "choice_identity",
-    "derive_provenance", "dm_parts", "find_scale_pairs", "is_hbm_vt", "is_rf_vt", "is_trf_vt",
-    "layout_key", "make_sw", "mapping_key", "mk_choice", "normalize_layout_mode", "op_loop_bounds",
-    "op_vals", "resolve_indexed_vt", "scale_owner_ok", "scale_work",
-    "scaled_dm", "scaled_trf", "single_xfer", "slice_pe", "ssa_versions", "upd_dm",
-    "validate_choice_outputs", "value_key", "with_dm", "work_key",
+    "LayoutChoice",
+    "PortProvenance",
+    "ScalePair",
+    "SpaceCtx",
+    "StructKey",
+    "choice_identity",
+    "derive_provenance",
+    "dm_parts",
+    "find_scale_pairs",
+    "is_hbm_vt",
+    "is_rf_vt",
+    "is_trf_vt",
+    "layout_key",
+    "make_sw",
+    "mapping_key",
+    "mk_choice",
+    "normalize_layout_mode",
+    "op_loop_bounds",
+    "op_vals",
+    "resolve_indexed_vt",
+    "scale_owner_ok",
+    "scale_work",
+    "scaled_dm",
+    "scaled_trf",
+    "single_xfer",
+    "slice_pe",
+    "ssa_versions",
+    "upd_dm",
+    "validate_choice_outputs",
+    "value_key",
+    "with_dm",
+    "work_key",
 ]
 StructKey = tuple[object, ...]
 BlockPath = tuple[tuple[int, int], ...]
+
+
 @dataclass(frozen=True, slots=True)
 class SpaceCtx:
     schedule: sc.ScheduleIr
     visa: VisaIr
     shape: Shape
     machine: Machine
+
+
 @dataclass(frozen=True, slots=True)
 class PortProvenance:
     root: sc.ValId
@@ -43,6 +74,8 @@ class PortProvenance:
     format: str
     scale_group: tuple[str | None, int | None]
     accum_law: str
+
+
 @dataclass(frozen=True, slots=True)
 class ScalePair:
     scale_op: sc.OpId
@@ -50,6 +83,8 @@ class ScalePair:
     act_val: sc.ValId
     weight_val: sc.ValId
     scale_val: sc.ValId
+
+
 @dataclass(frozen=True, slots=True)
 class LayoutChoice:
     in_layouts: PyMapping[sc.ValId, sc.ValueType]
@@ -60,33 +95,66 @@ class LayoutChoice:
     out_layouts: PyMapping[sc.ValId, sc.ValueType] = MappingProxyType({})
     provenance: tuple[PortProvenance, ...] = ()
     is_base: bool = False
+
     def out_for(self, vid: sc.ValId) -> sc.ValueType:
         return self.out_layouts.get(vid, self.out_layout)
+
+
 def op_vals(op: sc.Op) -> tuple[sc.ValId, ...]:
     return tuple(a.val for a in op.args if isinstance(a, sc.Val))
+
+
 def single_xfer(op: sc.Op) -> sc.ValId | None:
-    return (op.args[0].val if op.is_transfer and not op.aliases and len(op.args) == 1
-            and isinstance(op.args[0], sc.Val) and len(op.outs) == 1 else None)
+    return (
+        op.args[0].val
+        if op.is_transfer
+        and not op.aliases
+        and len(op.args) == 1
+        and isinstance(op.args[0], sc.Val)
+        and len(op.outs) == 1
+        else None
+    )
+
+
 def scaled_dm(vt: sc.ValueType) -> tuple[sc.Dm, sc.Dm] | None:
-    return ((vt.data, vt.scale) if isinstance(vt, sc.Scaled) and isinstance(vt.data, sc.Dm)
-            and isinstance(vt.scale, sc.Dm) else None)
+    return (
+        (vt.data, vt.scale)
+        if isinstance(vt, sc.Scaled) and isinstance(vt.data, sc.Dm) and isinstance(vt.scale, sc.Dm)
+        else None
+    )
+
+
 def scaled_trf(vt: sc.ValueType) -> tuple[sc.Trf, sc.Vrf] | None:
-    return ((vt.data, vt.scale) if isinstance(vt, sc.Scaled) and isinstance(vt.data, sc.Trf)
-            and isinstance(vt.scale, sc.Vrf) else None)
+    return (
+        (vt.data, vt.scale)
+        if isinstance(vt, sc.Scaled)
+        and isinstance(vt.data, sc.Trf)
+        and isinstance(vt.scale, sc.Vrf)
+        else None
+    )
+
+
 def dm_parts(vt: sc.ValueType) -> tuple[sc.Dm, sc.Dm | None] | None:
     return (vt, None) if isinstance(vt, sc.Dm) else scaled_dm(vt)
+
+
 def is_trf_vt(vt: sc.ValueType) -> bool:
     return isinstance(vt, sc.Trf) or scaled_trf(vt) is not None
+
+
 def is_hbm_vt(vt: sc.ValueType) -> bool:
     return isinstance(vt, sc.Hbm) or (
-        isinstance(vt, sc.Scaled)
-        and (isinstance(vt.data, sc.Hbm) or isinstance(vt.scale, sc.Hbm))
+        isinstance(vt, sc.Scaled) and (isinstance(vt.data, sc.Hbm) or isinstance(vt.scale, sc.Hbm))
     )
+
+
 def is_rf_vt(vt: sc.ValueType) -> bool:
     return isinstance(vt, sc.Trf | sc.Vrf) or (
         isinstance(vt, sc.Scaled)
         and (isinstance(vt.data, sc.Trf | sc.Vrf) or isinstance(vt.scale, sc.Trf | sc.Vrf))
     )
+
+
 def op_loop_bounds(
     ir: sc.ScheduleIr, op_id: sc.OpId, bounds: PyMapping[str, int] | None = None
 ) -> dict[str, tuple[int, int, int]]:
@@ -306,21 +374,33 @@ def normalize_layout_mode(
     if (cross := slice_reduce_cross(inp.slice)) is not None:
         return None if (cross and inp.cluster.allocated() != 2) else "inter_sub"
     return None
+
+
 def upd_dm(dm: sc.Dm, sl: mp.Mapping, el: mp.Mapping | None = None) -> sc.Dm:
     return dm.model_copy(update={"slice": sl, **({"element": el} if el is not None else {})})
+
+
 def with_dm(
     vt: sc.ValueType, sl: mp.Mapping, el: mp.Mapping | None = None, sc_el: mp.Mapping | None = None
 ) -> sc.ValueType | None:
     if isinstance(vt, sc.Dm):
         return upd_dm(vt, sl, el)
-    return (vt.model_copy(update={"data": upd_dm(sd[0], sl, el), "scale": upd_dm(sd[1], sl, sc_el)})
-            if (sd := scaled_dm(vt)) is not None and isinstance(vt, sc.Scaled) else None)
+    return (
+        vt.model_copy(update={"data": upd_dm(sd[0], sl, el), "scale": upd_dm(sd[1], sl, sc_el)})
+        if (sd := scaled_dm(vt)) is not None and isinstance(vt, sc.Scaled)
+        else None
+    )
+
+
 def slice_pe(
     dm: sc.Dm | sc.Trf | sc.Vrf, eff: PyMapping[str, int], pe_sl: int, *, logical: bool = False
 ) -> tuple[int, int]:
     asl = max(1, dm.cluster.allocated(eff)) * max(
-        1, dm.slice.logical(eff) if logical else dm.slice.allocated(eff))
+        1, dm.slice.logical(eff) if logical else dm.slice.allocated(eff)
+    )
     return asl, max(1, (asl + pe_sl - 1) // pe_sl)
+
+
 def make_sw(
     tag: str, hit: tuple[mt.SwitchConfig, int], tb: int, sl_b: int, unit: work.ComputeUnit | None
 ) -> work.Switch:
@@ -328,56 +408,126 @@ def make_sw(
     s1 = hit[0].slice1 if isinstance(hit[0], mt.SliceSwitch) else None
     t0 = hit[0].time0 if isinstance(hit[0], mt.InterTranspose | mt.Broadcast01) else 1
     return work.Switch(
-        tag, tb, max(1, s1 * s0) if (s1 and s0) else r, hit[0].kind, s0, sl_b, unit,
-        slice1=s1, time0=t0,
+        tag,
+        tb,
+        max(1, s1 * s0) if (s1 and s0) else r,
+        hit[0].kind,
+        s0,
+        sl_b,
+        unit,
+        slice1=s1,
+        time0=t0,
     )
+
+
 def scale_work(it: work.Item, k: int, n_sl: int, ape: int) -> work.Item:
     if isinstance(it, work.Ve):
-        return (replace(it, slice_ops=max(1, math.ceil(it.slice_ops / k))) if it.slice_ops
-                else replace(it, ops=max(1, math.ceil(it.ops / k))))
+        return (
+            replace(it, slice_ops=max(1, math.ceil(it.slice_ops / k)))
+            if it.slice_ops
+            else replace(it, ops=max(1, math.ceil(it.ops / k)))
+        )
     if isinstance(it, work.Te):
-        return (replace(it, slice_bytes=max(1, math.ceil(it.slice_bytes / k))) if it.slice_bytes
-                else replace(it, bytes_count=max(1, math.ceil(it.bytes_count / k))))
+        return (
+            replace(it, slice_bytes=max(1, math.ceil(it.slice_bytes / k)))
+            if it.slice_bytes
+            else replace(it, bytes_count=max(1, math.ceil(it.bytes_count / k)))
+        )
     if isinstance(it, work.Sram):
         sb = max(1, math.ceil(it.slice_bytes / k)) if it.slice_bytes is not None else None
         return replace(it, slice_bytes=sb, active_slices=n_sl, active_pes=ape)
-    return (replace(it, slice_bytes=max(1, math.ceil(it.slice_bytes / k)))
-            if isinstance(it, work.Switch) and it.slice_bytes is not None else it)
+    return (
+        replace(it, slice_bytes=max(1, math.ceil(it.slice_bytes / k)))
+        if isinstance(it, work.Switch) and it.slice_bytes is not None
+        else it
+    )
+
+
 def mk_choice(
-    ins: PyMapping[sc.ValId, sc.ValueType], outs: PyMapping[sc.ValId, sc.ValueType],
-    dst: sc.ValueType, items: tuple[work.Item, ...] | None = None, *, elided: bool = False,
+    ins: PyMapping[sc.ValId, sc.ValueType],
+    outs: PyMapping[sc.ValId, sc.ValueType],
+    dst: sc.ValueType,
+    items: tuple[work.Item, ...] | None = None,
+    *,
+    elided: bool = False,
 ) -> LayoutChoice:
     return LayoutChoice(MappingProxyType(ins), dst, items, elided, None, MappingProxyType(outs))
+
+
 def mapping_key(n: mp.Mapping) -> StructKey:
     if isinstance(n, mp.Pair):
         return ("P", mapping_key(n.left), mapping_key(n.right))
     if isinstance(n, mp.UnaryMapping):
-        ex = ((n.padding, n.padding_kind.value) if isinstance(n, mp.Padding)
-              else (n.stride,) if isinstance(n, mp.Stride)
-              else (n.modulo,) if isinstance(n, mp.Modulo) else (n.resize,))
+        ex = (
+            (n.padding, n.padding_kind.value)
+            if isinstance(n, mp.Padding)
+            else (n.stride,)
+            if isinstance(n, mp.Stride)
+            else (n.modulo,)
+            if isinstance(n, mp.Modulo)
+            else (n.resize,)
+        )
         return (type(n).__name__, *ex, mapping_key(n.inner))
-    return (("Sh", n.offset, mapping_key(n.axis)) if isinstance(n, mp.Shift)
-            else (type(n).__name__, *(getattr(n, k) for k in type(n).model_fields)))
+    return (
+        ("Sh", n.offset, mapping_key(n.axis))
+        if isinstance(n, mp.Shift)
+        else (type(n).__name__, *(getattr(n, k) for k in type(n).model_fields))
+    )
+
+
 def value_key(vt: sc.ValueType) -> StructKey:
     if isinstance(vt, sc.Scaled):
-        return ("Scaled", vt.format.value, vt.group_axis, vt.group_size,
-                value_key(vt.data), value_key(vt.scale))
-    return (("Opaque", vt.rust_type) if isinstance(vt, sc.Opaque)
-            else (vt.kind, vt.scalar.value, *(mapping_key(m) for _, m in vt.fields())))
+        return (
+            "Scaled",
+            vt.format.value,
+            vt.group_axis,
+            vt.group_size,
+            value_key(vt.data),
+            value_key(vt.scale),
+        )
+    return (
+        ("Opaque", vt.rust_type)
+        if isinstance(vt, sc.Opaque)
+        else (vt.kind, vt.scalar.value, *(mapping_key(m) for _, m in vt.fields()))
+    )
+
+
 def work_key(items: tuple[work.Item, ...] | None) -> tuple[StructKey, ...] | None:
     if items is None:
         return None
+
     def ik(it: work.Item) -> StructKey:
-        return (type(it).__name__, *(
-            ik(v) if isinstance(v := getattr(it, f.name), work.Switch) else v for f in fields(it)))
+        return (
+            type(it).__name__,
+            *(
+                ik(v) if isinstance(v := getattr(it, f.name), work.Switch) else v
+                for f in fields(it)
+            ),
+        )
+
     return tuple(ik(it) for it in items)
+
+
 def choice_identity(c: LayoutChoice, prov: tuple[PortProvenance, ...] = ()) -> StructKey:
     ins = tuple(sorted((int(v), value_key(t)) for v, t in c.in_layouts.items()))
-    outs = (tuple(sorted((int(v), value_key(t)) for v, t in c.out_layouts.items()))
-            if c.out_layouts else ((0, value_key(c.out_layout)),))
-    return (ins, outs, c.elided, int(c.source) if c.source is not None else -1,
-            work_key(c.work), prov or c.provenance)
+    outs = (
+        tuple(sorted((int(v), value_key(t)) for v, t in c.out_layouts.items()))
+        if c.out_layouts
+        else ((0, value_key(c.out_layout)),)
+    )
+    return (
+        ins,
+        outs,
+        c.elided,
+        int(c.source) if c.source is not None else -1,
+        work_key(c.work),
+        prov or c.provenance,
+    )
+
+
 layout_key = choice_identity
+
+
 def validate_choice_outputs(op: sc.Op, choice: LayoutChoice, ir: sc.ScheduleIr) -> bool:
     if len(op.outs) > 1 and any(v not in choice.out_layouts for v in op.outs):
         return False
@@ -396,6 +546,8 @@ def validate_choice_outputs(op: sc.Op, choice: LayoutChoice, ir: sc.ScheduleIr) 
         )
         for v in op.outs
     )
+
+
 def ssa_versions(ir: sc.ScheduleIr) -> dict[sc.ValId, int]:
     """Assigns deterministic SSA definition versions in program order across all defs."""
     vers: dict[sc.ValId, int] = {}
@@ -440,6 +592,7 @@ def derive_provenance(
     versions: PyMapping[sc.ValId, int],
 ) -> tuple[PortProvenance, ...]:
     """Derives ordered, versioned `PortProvenance` preserving argument port multiplicity."""
+
     def fmt_idx(idx: sc.LoopIndex) -> str:
         match idx:
             case sc.Start(axis=ax, off=off):
@@ -559,6 +712,7 @@ def find_scale_pairs(ir: sc.ScheduleIr) -> tuple[ScalePair, ...]:
     vloc: dict[sc.ValId, tuple[BlockPath, int]] = {v: ((), -1) for v in ir.inputs}
     oloc: dict[sc.OpId, tuple[BlockPath, int]] = {}
     unproved: set[sc.ValId] = set()
+
     def scan(stmts: tuple[sc.Stmt, ...], p: BlockPath) -> None:
         for i, st in enumerate(stmts):
             if isinstance(st, sc.Empty):
@@ -586,33 +740,53 @@ def find_scale_pairs(ir: sc.ScheduleIr) -> tuple[ScalePair, ...]:
                     unproved.add(m.out)
                 scan(st.then_body, (*p, (i, 0)))
                 scan(st.else_body, (*p, (i, 1)))
+
     scan(ir.body, ())
     pairs: list[ScalePair] = []
     for cop in ops:
-        if (not cop.is_contract or not cop.outs or len(vals := op_vals(cop)) != 3 or cop.aliases
-                or (so := prod.get(sv := vals[2])) is None or not so.is_transfer or so.aliases
-                or so.outs != (sv,) or uses.get(sv, 0) != 1 or sv in ir.outputs
-                or len(sc_v := op_vals(so)) != 1
-                or not (so.args and isinstance(so.args[0], sc.Val) and so.args[0].val == sc_v[0])):
+        if (
+            not cop.is_contract
+            or not cop.outs
+            or len(vals := op_vals(cop)) != 3
+            or cop.aliases
+            or (so := prod.get(sv := vals[2])) is None
+            or not so.is_transfer
+            or so.aliases
+            or so.outs != (sv,)
+            or uses.get(sv, 0) != 1
+            or sv in ir.outputs
+            or len(sc_v := op_vals(so)) != 1
+            or not (so.args and isinstance(so.args[0], sc.Val) and so.args[0].val == sc_v[0])
+        ):
             continue
         av, wv = vals[0], vals[1]
         if sc_v[0] in unproved or av in unproved or wv in unproved:
             continue
         at, wt = ir.values[av], ir.values[wv]
-        if not (scaled_trf(at) and scaled_dm(wt) and isinstance(at, sc.Scaled)
-                and isinstance(wt, sc.Scaled) and at.format == wt.format
-                and at.group_axis == wt.group_axis and at.group_size == wt.group_size
-                and isinstance(ir.values[sv], sc.Vrf)
-                and isinstance(ir.values[cop.outs[0]], sc.Dm)):
+        if not (
+            scaled_trf(at)
+            and scaled_dm(wt)
+            and isinstance(at, sc.Scaled)
+            and isinstance(wt, sc.Scaled)
+            and at.format == wt.format
+            and at.group_axis == wt.group_axis
+            and at.group_size == wt.group_size
+            and isinstance(ir.values[sv], sc.Vrf)
+            and isinstance(ir.values[cop.outs[0]], sc.Dm)
+        ):
             continue
         wp, sc_i = prod.get(wv), tuple(a for a in so.args if isinstance(a, sc.Idx))
         slc = bool(
-            wp and wp.is_transfer and not wp.aliases and op_vals(wp) == (sc_v[0],)
+            wp
+            and wp.is_transfer
+            and not wp.aliases
+            and op_vals(wp) == (sc_v[0],)
             and tuple(a for a in wp.args if isinstance(a, sc.Idx)) == sc_i
         )
         if ((sc_v[0] == wv and not sc_i) or slc) and av in vloc and so.id in oloc:
             (pp, pi), (cp, ci) = vloc[av], oloc[so.id]
             if (pp == cp and pi < ci) or (
-                len(pp) < len(cp) and cp[: len(pp)] == pp and pi < cp[len(pp)][0]):
+                len(pp) < len(cp) and cp[: len(pp)] == pp and pi < cp[len(pp)][0]
+            ):
                 pairs.append(ScalePair(so.id, cop.id, av, wv, sv))
     return tuple(pairs)

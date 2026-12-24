@@ -134,8 +134,11 @@ def build_program(
     segments = tuple(segments_list)
 
     def eval_fold_trips(
-        fid: int, tile_override: int | None, ext: dict[str, int],
-        loop_vals: dict[str, int], s_idx: int,
+        fid: int,
+        tile_override: int | None,
+        ext: dict[str, int],
+        loop_vals: dict[str, int],
+        s_idx: int,
     ) -> int:
         rf = raw_fold_by_id[fid]
         if rf.tile is not None and tile_override is not None and tile_override != rf.tile:
@@ -267,7 +270,8 @@ def build_program(
             )
             if not any(
                 value_tile_error(rv, t_sym, machine.chip, {**ax_s, **sd, t_sym: t}) is not None
-                for rv, ax_s in r_pairs for sd in shape_dicts
+                for rv, ax_s in r_pairs
+                for sd in shape_dicts
             ):
                 return True
         return False
@@ -310,11 +314,7 @@ def build_program(
             if vid in prod_of:
                 continue
             src_vt = schedule.values.get(vid)
-            if (
-                src_vt is not None
-                and src_vt != dst_vt
-                and not cached_transfers(src_vt, dst_vt)
-            ):
+            if src_vt is not None and src_vt != dst_vt and not cached_transfers(src_vt, dst_vt):
                 return False
         return True
 
@@ -391,8 +391,7 @@ def build_program(
                 if not aw:
                     continue
                 ok_w = {
-                    lw for lw in aw
-                    if (0, lw) not in plans_by_pair or bool(plans_by_pair[(0, lw)])
+                    lw for lw in aw if (0, lw) not in plans_by_pair or bool(plans_by_pair[(0, lw)])
                 }
                 if len(ok_w) < len(aw):
                     alive[w_id] = ok_w
@@ -402,14 +401,15 @@ def build_program(
             if not au or not aw:
                 continue
             ok_u = {
-                lu for lu in au
+                lu
+                for lu in au
                 if any((lu, lw) not in plans_by_pair or bool(plans_by_pair[(lu, lw)]) for lw in aw)
             }
             ok_w = {
-                lw for lw in aw
+                lw
+                for lw in aw
                 if any(
-                    (lu, lw) not in plans_by_pair or bool(plans_by_pair[(lu, lw)])
-                    for lu in ok_u
+                    (lu, lw) not in plans_by_pair or bool(plans_by_pair[(lu, lw)]) for lu in ok_u
                 )
             }
             if len(ok_u) < len(au):
@@ -533,9 +533,7 @@ def build_program(
             if idx + 1 >= len(chain):
                 return tr
             nxt_rf = raw_fold_by_id[chain[idx + 1]]
-            dep = any(
-                isinstance(b, Loop) and b.var == rf.var for b in (nxt_rf.start, nxt_rf.end)
-            )
+            dep = any(isinstance(b, Loop) and b.var == rf.var for b in (nxt_rf.start, nxt_rf.end))
             if not dep:
                 return tr * walk_chain(idx + 1, loop_vals)
             return sum(walk_chain(idx + 1, {**loop_vals, rf.var: step}) for step in range(tr))

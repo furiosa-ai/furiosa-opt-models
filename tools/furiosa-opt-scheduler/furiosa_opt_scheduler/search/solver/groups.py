@@ -30,7 +30,9 @@ def rescale_for_fold(
 ) -> sc.ValueType:
     """Rescales `vt` along `info.tile_sym` when `Tile` changed `info.tile -> chosen_tile`."""
     if (
-        info is None or info.tile is None or chosen_tile is None
+        info is None
+        or info.tile is None
+        or chosen_tile is None
         or chosen_tile == info.tile
         or isinstance(vt, sc.Opaque)
         or (isinstance(vt, sc.Hbm) and info.tile_sym not in vt.axes())

@@ -429,9 +429,7 @@ def test_slice_factor_translayout_speeds_up_padded_dm_compute() -> None:
         function="f",
         chips=1,
         ops={
-            OpId(0): OpWork(
-                (work.Ve("op:0", 1_048_576, 2, ComputeUnit.MAIN, slice_ops=262_144),)
-            )
+            OpId(0): OpWork((work.Ve("op:0", 1_048_576, 2, ComputeUnit.MAIN, slice_ops=262_144),))
         },
     )
     sh = Shape((("Row", 64),))
@@ -676,11 +674,18 @@ def test_non_tiled_row_scaling_monotone() -> None:
             OpId(0): OpWork(
                 items=(
                     work.Hbm(
-                        "op:0", 4_194_304, 256, HbmDirection.READ, Engine.TDMA,
+                        "op:0",
+                        4_194_304,
+                        256,
+                        HbmDirection.READ,
+                        Engine.TDMA,
                         axes=("Cache", "Head", "Rows"),
                     ),
                     work.Dpe(
-                        "op:0", 64_000_000, Scalar.BF16, ComputeUnit.MAIN,
+                        "op:0",
+                        64_000_000,
+                        Scalar.BF16,
+                        ComputeUnit.MAIN,
                         axes=("Head", "Span512"),
                     ),
                 )
@@ -833,9 +838,7 @@ def test_partition_tight_tolerance_splits_small_midrange_gap() -> None:
         function="f",
         chips=1,
         ops={
-            OpId(0): OpWork(
-                (work.Hbm("op:0", 200_000_000, 256, HbmDirection.READ, Engine.TDMA),)
-            ),
+            OpId(0): OpWork((work.Hbm("op:0", 200_000_000, 256, HbmDirection.READ, Engine.TDMA),)),
             OpId(1): OpWork(
                 (
                     work.Dpe(
@@ -939,11 +942,7 @@ def test_benders_hoists_invariant_weight_load_per_leaf() -> None:
                 (work.Hbm("op:0", 8 * 1024 * 1024, 256, HbmDirection.READ, Engine.TDMA),)
             ),
             OpId(1): OpWork(
-                (
-                    work.Dpe(
-                        "op:1", 512_000_000, Scalar.F8E4M3, ComputeUnit.MAIN, axes=("RowTile",)
-                    ),
-                )
+                (work.Dpe("op:1", 512_000_000, Scalar.F8E4M3, ComputeUnit.MAIN, axes=("RowTile",)),)
             ),
             OpId(2): OpWork(
                 (
@@ -1135,7 +1134,9 @@ def test_switch_sub_scaled_trf_elides_tdma_and_certifies() -> None:
     )
     el_sc, cl2, ch1 = Pair(left=k_blk, right=row), Broadcast(size=2), Broadcast(size=1)
     v0 = Dm(
-        scalar=Scalar.BF16, chip=ch1, cluster=cl2,
+        scalar=Scalar.BF16,
+        chip=ch1,
+        cluster=cl2,
         slice=Pair(left=Modulo(inner=Stride(inner=hid, stride=16), modulo=8), right=hid_sl),
         element=Pair(left=row, right=Modulo(inner=hid, modulo=16)),
     )
@@ -1154,7 +1155,10 @@ def test_switch_sub_scaled_trf_elides_tdma_and_certifies() -> None:
     )
     v4 = Scaled(
         data=Trf(
-            scalar=Scalar.F8E4M3, chip=ch1, cluster=cl2, slice=sl_og,
+            scalar=Scalar.F8E4M3,
+            chip=ch1,
+            cluster=cl2,
+            slice=sl_og,
             lane=Modulo(inner=row, modulo=8),
             element=Pair(left=Stride(inner=row, stride=8), right=k_mod),
         ),
@@ -1163,17 +1167,26 @@ def test_switch_sub_scaled_trf_elides_tdma_and_certifies() -> None:
     )
     v5 = Scaled(
         data=Dm(
-            scalar=Scalar.F8E4M3, chip=ch1, cluster=cl2, slice=sl_og,
+            scalar=Scalar.F8E4M3,
+            chip=ch1,
+            cluster=cl2,
+            slice=sl_og,
             element=Pair(left=out_ax, right=k_mod),
         ),
         scale=Dm(
-            scalar=Scalar.F32, chip=ch1, cluster=cl2, slice=sl_og,
+            scalar=Scalar.F32,
+            chip=ch1,
+            cluster=cl2,
+            slice=sl_og,
             element=Pair(left=out_ax, right=k_blk),
         ),
         format=ScaleFormat.FP8_BLOCK,
     )
     v6 = Vrf(
-        scalar=Scalar.F32, chip=ch1, cluster=cl2, slice=sl_og,
+        scalar=Scalar.F32,
+        chip=ch1,
+        cluster=cl2,
+        slice=sl_og,
         element=Pair(left=out_ax, right=k_blk),
     )
     v7 = Dm(
@@ -1185,34 +1198,57 @@ def test_switch_sub_scaled_trf_elides_tdma_and_certifies() -> None:
         inputs=(ValId(0), ValId(5)),
         outputs=(ValId(7),),
         values={
-            ValId(0): v0, ValId(1): v1, ValId(2): v2, ValId(3): v3,
-            ValId(4): v4, ValId(5): v5, ValId(6): v6, ValId(7): v7,
+            ValId(0): v0,
+            ValId(1): v1,
+            ValId(2): v2,
+            ValId(3): v3,
+            ValId(4): v4,
+            ValId(5): v5,
+            ValId(6): v6,
+            ValId(7): v7,
         },
         body=(
             Op(
-                id=OpId(0), op="Transfer",
+                id=OpId(0),
+                op="Transfer",
                 method=SwitchMethod(tu=ComputeUnit.MAIN, switch=Forwarding()),
-                args=(Val(val=ValId(0)),), outs=(ValId(1),),
+                args=(Val(val=ValId(0)),),
+                outs=(ValId(1),),
             ),
             Op(
-                id=OpId(1), op="Transfer", method=DirectMethod(tu=ComputeUnit.MAIN),
-                args=(Val(val=ValId(1)),), outs=(ValId(2),),
+                id=OpId(1),
+                op="Transfer",
+                method=DirectMethod(tu=ComputeUnit.MAIN),
+                args=(Val(val=ValId(1)),),
+                outs=(ValId(2),),
             ),
             Op(
-                id=OpId(2), op="Transfer", method=TdmaMethod(),
-                args=(Val(val=ValId(2)),), outs=(ValId(3),),
+                id=OpId(2),
+                op="Transfer",
+                method=TdmaMethod(),
+                args=(Val(val=ValId(2)),),
+                outs=(ValId(3),),
             ),
             Op(
-                id=OpId(3), op="Transfer", method=DirectMethod(tu=ComputeUnit.SUB),
-                args=(Val(val=ValId(3)),), outs=(ValId(4),),
+                id=OpId(3),
+                op="Transfer",
+                method=DirectMethod(tu=ComputeUnit.SUB),
+                args=(Val(val=ValId(3)),),
+                outs=(ValId(4),),
             ),
             Op(
-                id=OpId(4), op="Transfer", method=DirectMethod(tu=ComputeUnit.SUB),
-                args=(Val(val=ValId(5)),), outs=(ValId(6),),
+                id=OpId(4),
+                op="Transfer",
+                method=DirectMethod(tu=ComputeUnit.SUB),
+                args=(Val(val=ValId(5)),),
+                outs=(ValId(6),),
             ),
             Op(
-                id=OpId(5), op="Contract", method=DirectMethod(tu=ComputeUnit.MAIN),
-                args=(Val(val=ValId(4)), Val(val=ValId(5)), Val(val=ValId(6))), outs=(ValId(7),),
+                id=OpId(5),
+                op="Contract",
+                method=DirectMethod(tu=ComputeUnit.MAIN),
+                args=(Val(val=ValId(4)), Val(val=ValId(5)), Val(val=ValId(6))),
+                outs=(ValId(7),),
             ),
         ),
     )
@@ -1248,7 +1284,8 @@ def test_switch_sub_scaled_trf_elides_tdma_and_certifies() -> None:
     op3 = next(op for op in collect_ops(sched.body) if op.id == OpId(3))
     choices = tensor_choices(op3, sched, visa, shape, m).items
     sw_choices = [
-        lc for lc in choices
+        lc
+        for lc in choices
         if not lc.elided
         and isinstance(in_vt := lc.in_layouts.get(ValId(3)), Scaled)
         and isinstance(in_vt.data, Dm)
@@ -1259,7 +1296,9 @@ def test_switch_sub_scaled_trf_elides_tdma_and_certifies() -> None:
     assert sw_choices, "expected Switch<Sub> LayoutChoice accepting sharded Quantize output"
     assert all(lc.out_layout != v4 for lc in sw_choices)
     sw_methods = [
-        meth for lc in sw_choices for meth in legal_methods(op3, lc, visa, m).items
+        meth
+        for lc in sw_choices
+        for meth in legal_methods(op3, lc, visa, m).items
         if isinstance(meth, SwitchMethod) and meth.tu is ComputeUnit.SUB
     ]
     assert any(isinstance(meth.switch, Broadcast1) for meth in sw_methods)
@@ -1286,7 +1325,9 @@ def test_partition_prunes_invariant_axis_in_child_depths(monkeypatch: pytest.Mon
     )
     hbm_out = make_bf16_hbm(192, 4096)
     dm_w = Dm(
-        scalar=Scalar.BF16, chip=Broadcast(size=1), cluster=Broadcast(size=2),
+        scalar=Scalar.BF16,
+        chip=Broadcast(size=1),
+        cluster=Broadcast(size=2),
         slice=Stride(inner=Symbol(symbol="Hidden", size=4096), stride=16),
         element=Modulo(inner=Symbol(symbol="Hidden", size=4096), modulo=16),
     )
@@ -1297,27 +1338,45 @@ def test_partition_prunes_invariant_axis_in_child_depths(monkeypatch: pytest.Mon
         inputs=(ValId(0),),
         outputs=(ValId(6),),
         values={
-            ValId(0): hbm_w, ValId(1): dm_w, ValId(2): hbm_out, ValId(3): hbm_out,
-            ValId(4): dm_x, ValId(5): hbm_out, ValId(6): hbm_out,
+            ValId(0): hbm_w,
+            ValId(1): dm_w,
+            ValId(2): hbm_out,
+            ValId(3): hbm_out,
+            ValId(4): dm_x,
+            ValId(5): hbm_out,
+            ValId(6): hbm_out,
         },
         body=(
             Empty(out=ValId(2)),
             Op(
-                id=OpId(0), op="Transfer", method=TdmaMethod(),
-                args=(Val(val=ValId(0)),), outs=(ValId(1),),
+                id=OpId(0),
+                op="Transfer",
+                method=TdmaMethod(),
+                args=(Val(val=ValId(0)),),
+                outs=(ValId(1),),
             ),
             Fold(
-                axis="Row", tile=64, start=Start(axis="Row"), end=End(axis="Row"), var="t",
+                axis="Row",
+                tile=64,
+                start=Start(axis="Row"),
+                end=End(axis="Row"),
+                var="t",
                 carries=(Carry(init=ValId(2), param=ValId(3), result=ValId(5), out=ValId(6)),),
                 body=(
                     Op(
-                        id=OpId(1), op="Contract", method=DirectMethod(tu=ComputeUnit.MAIN),
-                        args=(Val(val=ValId(1)), Idx(index=Loop(var="t"))), outs=(ValId(4),),
+                        id=OpId(1),
+                        op="Contract",
+                        method=DirectMethod(tu=ComputeUnit.MAIN),
+                        args=(Val(val=ValId(1)), Idx(index=Loop(var="t"))),
+                        outs=(ValId(4),),
                     ),
                     Op(
-                        id=OpId(2), op="Transfer", method=TdmaMethod(),
+                        id=OpId(2),
+                        op="Transfer",
+                        method=TdmaMethod(),
                         args=(Val(val=ValId(4)), Val(val=ValId(3)), Idx(index=Loop(var="t"))),
-                        outs=(ValId(5),), aliases=((1, 0),),
+                        outs=(ValId(5),),
+                        aliases=((1, 0),),
                     ),
                 ),
             ),
@@ -1360,7 +1419,8 @@ def test_partition_prunes_invariant_axis_in_child_depths(monkeypatch: pytest.Mon
     assert isinstance(res.proof, SplitProof)
     assert res.proof.axis == "Row"
     child_aux_anchors = [
-        k for k in seen_envs
+        k
+        for k in seen_envs
         if (k[0][1] > 96 or k[0][2] < 193) and (k[0][2] - k[0][1] > 1) and (k[1][2] - k[1][1] == 1)
     ]
     assert not child_aux_anchors, f"invariant axis Aux re-anchored in children: {child_aux_anchors}"

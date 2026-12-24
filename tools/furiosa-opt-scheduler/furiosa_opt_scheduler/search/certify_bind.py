@@ -108,9 +108,7 @@ def verify_replayed_route(
         in_x = sched.values.get(val_args[0].val)
         in_g = sched.values.get(val_args[1].val)
         mode = (
-            normalize_layout_mode(op, in_x, in_g)
-            if in_x is not None and in_g is not None
-            else None
+            normalize_layout_mode(op, in_x, in_g) if in_x is not None and in_g is not None else None
         )
         if mode is None:
             return sc.Violation("CertifyBind", f"{op.tag} Normalize violates Width invariant")
@@ -169,9 +167,7 @@ def verify_replayed_route(
             return sc.Violation("CertifyBind", f"{op.tag} replayed TRF Switch route invalid")
         return None
 
-    def check_dm_pair(
-        s_dm: sc.Dm, d_dm: sc.Dm | sc.Vrf, *, match_cfg: bool
-    ) -> sc.Violation | None:
+    def check_dm_pair(s_dm: sc.Dm, d_dm: sc.Dm | sc.Vrf, *, match_cfg: bool) -> sc.Violation | None:
         eff = {**s_dm.axis_sizes(), **d_dm.axis_sizes()}
         cl_ok = s_dm.cluster == d_dm.cluster or (
             isinstance(d_dm, sc.Vrf)
@@ -312,9 +308,7 @@ def reconstruct_selected_program(
         return Err(Violations.one("CertifyBind", "solution selected_layouts key set mismatch"))
     if set(solution.method.selected_methods) != exp_op_ids:
         return Err(Violations.one("CertifyBind", "solution selected_methods key set mismatch"))
-    valid_out_vids = {
-        int(v) for op in ops if op.id not in removed_ops for v in op.outs
-    }
+    valid_out_vids = {int(v) for op in ops if op.id not in removed_ops for v in op.outs}
     if not (set(solution.tensor.selected_out_layouts) <= valid_out_vids):
         return Err(Violations.one("CertifyBind", "solution selected_out_layouts has extra keys"))
     for op in ops:
@@ -325,9 +319,7 @@ def reconstruct_selected_program(
                     return Err(Violations.one("CertifyBind", msg))
 
     # Replay Tile and Elide steps logically over nest_sched folds to validate tiles and elisions.
-    exp_tiles: dict[int, int] = {
-        f.fold_id: (f.tile if f.tile is not None else 1) for f in folds
-    }
+    exp_tiles: dict[int, int] = {f.fold_id: (f.tile if f.tile is not None else 1) for f in folds}
     live_tiled = [f for f in folds if f.tile is not None]
     elided_folds: set[int] = set()
     for step in deriv:
@@ -502,9 +494,7 @@ def reconstruct_selected_program(
         ow = visa.work_for(op.id, op.origin)
         ext0 = {**dict(shape0.axes), **(ow.axes if ow is not None else {})}
         syn_raw = (
-            synth_op_items(op, in_map, out_vt, p_op.method, (ext0, machine))
-            if changed
-            else ()
+            synth_op_items(op, in_map, out_vt, p_op.method, (ext0, machine)) if changed else ()
         )
         syn_work = syn_raw if syn_raw else None
         if syn_work is None and out_vt != orig_out and ow is not None:
@@ -520,12 +510,7 @@ def reconstruct_selected_program(
                 n_sl, _ = slice_pe(n_d, n_eff, pe_sl, logical=True)
                 a_sl, ape = slice_pe(n_d, n_eff, pe_sl)
                 o_sb, n_sb = o_d.slice_size(o_eff), n_d.slice_size(n_eff)
-                if (
-                    n_sl > o_sl > 0
-                    and n_sl % o_sl == 0
-                    and o_sb > n_sb > 0
-                    and o_sb % n_sb == 0
-                ):
+                if n_sl > o_sl > 0 and n_sl % o_sl == 0 and o_sb > n_sb > 0 and o_sb % n_sb == 0:
                     k_f = min(n_sl // o_sl, o_sb // n_sb)
                     syn_work = tuple(scale_work(it, k_f, a_sl, ape) for it in ow.items)
                 elif n_sb > o_sb > 0 and n_sb % o_sb == 0:
@@ -697,8 +682,15 @@ def reconstruct_selected_program(
         ins_map[eid_int] = ins.id
 
     seq_vars = SequenceVars(
-        fold_domains, hoistable, sh_caps, fold_of, inner_shift, deferred,
-        segments=segments, fold_enclosing=fold_enclosing, fold_min_trips=fold_min_trips,
+        fold_domains,
+        hoistable,
+        sh_caps,
+        fold_of,
+        inner_shift,
+        deferred,
+        segments=segments,
+        fold_enclosing=fold_enclosing,
+        fold_min_trips=fold_min_trips,
     )
     variables = Variables(
         op_ids, seq_vars, TensorVars(layouts, tuple(edge_domains)), MethodVars(methods)
@@ -954,11 +946,7 @@ def check_replay_binding(
                     eid = ins_oid_to_eid[oid]
                     replayed_ins[eid] = replayed_ins.get(eid, 0) + dist
                 else:
-                    return Err(
-                        Violations.one(
-                            "CertifyBind", f"Shift {sc.op_tag(oid)} unknown op"
-                        )
-                    )
+                    return Err(Violations.one("CertifyBind", f"Shift {sc.op_tag(oid)} unknown op"))
 
     for oid in vars_p.op_ids:
         oi = int(oid)
@@ -1017,10 +1005,7 @@ def check_replay_binding(
             st
             for st in leaf_stmts
             if isinstance(st, sc.Fold | sc.Branch)
-            and (
-                not collect_ops((st,))
-                or any(o.id in pre_ops for o in collect_ops((st,)))
-            )
+            and (not collect_ops((st,)) or any(o.id in pre_ops for o in collect_ops((st,))))
         ]
         if len(pre_ctrl) != len(leaf_ctrl):
             return sc.Violation("CertifyBind", f"control structure mismatch at {pre_path}")
@@ -1077,7 +1062,9 @@ def check_replay_binding(
 
         for ho_flag in (False, True):
             expected_ops = tuple(
-                oid_s for entry in stream if entry is not None and entry[1] is ho_flag
+                oid_s
+                for entry in stream
+                if entry is not None and entry[1] is ho_flag
                 for oid_s in (entry[0],)
             )
             if not expected_ops:

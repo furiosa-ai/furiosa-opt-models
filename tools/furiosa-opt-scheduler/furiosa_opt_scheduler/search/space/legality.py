@@ -36,11 +36,7 @@ def switch_transfer_legal(
     pes = mach.chip.cluster.pes
     cl_sl = pes * mach.chip.cluster.pe.slices
     pkt = mach.chip.cluster.switch.packet_bytes
-    if (
-        src.scalar != dst.scalar
-        or src.slice_size(eff) % pkt != 0
-        or dst.slice_size(eff) % pkt != 0
-    ):
+    if src.scalar != dst.scalar or src.slice_size(eff) % pkt != 0 or dst.slice_size(eff) % pkt != 0:
         return None
     hit = switch_route(
         (src.slice, dst.slice),
@@ -193,9 +189,7 @@ def contract_row_coverage_legal(
     return True
 
 
-def direct_dm_vrf_legal(
-    src: sc.Dm, dst: sc.Vrf, ext: PyMapping[str, int] | None = None
-) -> bool:
+def direct_dm_vrf_legal(src: sc.Dm, dst: sc.Vrf, ext: PyMapping[str, int] | None = None) -> bool:
     """Enforces Rust `ops/transfer.rs:467` (`Direct Dm -> Vrf` cluster, slice, elem size match)."""
     eff = {**src.axis_sizes(), **dst.axis_sizes(), **(ext or {})}
     return (

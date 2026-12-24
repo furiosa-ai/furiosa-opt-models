@@ -417,8 +417,7 @@ def test_inner_shift_scaled_trf_enforces_double_buffer_wrap_capacity() -> None:
 
     # Now verify check_solution rejects sh[2]=1 when op:2(t+1) overlaps op:3(t) (98 KiB > 64 KiB).
     durs = {
-        i: prog.parameters.op_costs[OpId(i)][(128, 0, 0, False)][0].duration_ticks
-        for i in range(5)
+        i: prog.parameters.op_costs[OpId(i)][(128, 0, 0, False)][0].duration_ticks for i in range(5)
     }
     st3, en3 = 0, durs[3]
     st0, en0 = 0, durs[0]
@@ -589,9 +588,7 @@ def test_engine_load_cuts_sound_and_tighten_dual_lower() -> None:
             (0, 0, 0, False): (ticks_cost(100, frozenset({ResourceId.MAIN})),),
             (0, 0, 1, False): (ticks_cost(100, frozenset({ResourceId.SUB})),),
         }
-    edge_costs = {
-        EdgeId(0): {(0, 0, 0, 0): (ticks_cost(50, frozenset({ResourceId.MAIN})),)}
-    }
+    edge_costs = {EdgeId(0): {(0, 0, 0, 0): (ticks_cost(50, frozenset({ResourceId.MAIN})),)}}
     main_dems = [
         Demand(0, Span(0, (0,)), 1, Guard()),
         Demand(1, Span(1, (1,)), 1, Guard()),
@@ -670,18 +667,12 @@ def test_sub_switch_transpose_and_dm_broadcast_preserve_slice0_and_sub_scale() -
     )
     tr_us = duration(tr_item, MemoryContention.UNCONTENDED, machine, compiler).midpoint.microseconds
     assert tr_us >= 12.0, f"expected Transpose(8,32) on Sub >= 12 us, got {tr_us:.2f} us"
-    bc_main = work.Switch(
-        "op:1", 2048 * 512, 8, "Broadcast1", 1, 2048, ComputeUnit.MAIN, slice1=8
-    )
-    bc_sub = work.Switch(
-        "op:1", 2048 * 512, 8, "Broadcast1", 1, 2048, ComputeUnit.SUB, slice1=8
-    )
+    bc_main = work.Switch("op:1", 2048 * 512, 8, "Broadcast1", 1, 2048, ComputeUnit.MAIN, slice1=8)
+    bc_sub = work.Switch("op:1", 2048 * 512, 8, "Broadcast1", 1, 2048, ComputeUnit.SUB, slice1=8)
     us_main = duration(
         bc_main, MemoryContention.UNCONTENDED, machine, compiler
     ).midpoint.microseconds
-    us_sub = duration(
-        bc_sub, MemoryContention.UNCONTENDED, machine, compiler
-    ).midpoint.microseconds
+    us_sub = duration(bc_sub, MemoryContention.UNCONTENDED, machine, compiler).midpoint.microseconds
     assert us_sub > us_main * 3.0, (
         f"expected Sub Broadcast1(8,1) > 3x Main, got sub={us_sub:.2f} vs main={us_main:.2f}"
     )

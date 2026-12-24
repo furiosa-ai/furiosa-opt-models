@@ -123,9 +123,7 @@ def compose_bounded(
                 else min(then_res.dual_lower, else_res.dual_lower)
             )
             if dual_l > primal_u + 1e-6:
-                return ct.ModelInvalid(
-                    f"bound inversion in split compose: {dual_l} > {primal_u}"
-                )
+                return ct.ModelInvalid(f"bound inversion in split compose: {dual_l} > {primal_u}")
             is_opt = (
                 both_single
                 and then_res.optimal
@@ -204,9 +202,7 @@ def partition(
             dual_l,
             res.primal_upper,
         )
-        return ct.PartitionSolved(
-            res.schedule, leaf, dual_l, res.primal_upper, is_opt, res.pruned
-        )
+        return ct.PartitionSolved(res.schedule, leaf, dual_l, res.primal_upper, is_opt, res.pruned)
 
     def solve_rect(
         env: Envelope, share: float, lim_dl: float = deadline, leaf_cap: int = 0
@@ -223,10 +219,9 @@ def partition(
             if isinstance(cached.outcome, ct.ProvenInfeasible):
                 return cached.outcome
             if isinstance(cached.outcome, ct.RegionSolved):
-                fits_cap = (
-                    (not use_cap)
-                    or len(collect_ops(cached.outcome.schedule.body)) <= leaf_cap
-                )
+                fits_cap = (not use_cap) or len(
+                    collect_ops(cached.outcome.schedule.body)
+                ) <= leaf_cap
                 if fits_cap and (cached.optimal or share < 0.9):
                     return cached.outcome
             elif not use_cap and cached.optimal:
@@ -411,14 +406,10 @@ def partition(
         corner_per: dict[tuple[tuple[str, int], ...], int] = {}
         if isinstance(root_res, ct.RegionSolved):
             r_sched = root_res.schedule
-            r_tiles = tuple(
-                sorted({t for t in root_res.solution.sequence.tiles.values() if t > 1})
-            )
+            r_tiles = tuple(sorted({t for t in root_res.solution.sequence.tiles.values() if t > 1}))
             r_corners = env.corners()
             r_timings = root_res.solution.sequence.timings
-            corner_per = {
-                sh.axes: tm.period for sh, tm in zip(r_corners, r_timings, strict=False)
-            }
+            corner_per = {sh.axes: tm.period for sh, tm in zip(r_corners, r_timings, strict=False)}
             corners_ok = len(corner_per) == len(r_corners)
             worst_corner_ratio = root_res.primal_upper
             for ax_i, entry in var_axes:
@@ -490,6 +481,7 @@ def partition(
             )
 
         if isinstance(root_res, ct.RegionSolved) and corners_ok:
+
             def ax_priority(item: tuple[int, object]) -> tuple[int, int]:
                 ai = item[0]
                 ent = env.axes[ai]
@@ -518,9 +510,13 @@ def partition(
             is_non_fold_non_launch = entry.axis not in ax_fold_ids and not any(
                 any(a == entry.axis for a, _ in coords) for coords, _ in env.launches
             )
-            if scored and is_non_fold_non_launch and (
-                any(not it[4].single_covers or it[5] for it in scored)
-                or (node_dl - time.monotonic()) < 15.0
+            if (
+                scored
+                and is_non_fold_non_launch
+                and (
+                    any(not it[4].single_covers or it[5] for it in scored)
+                    or (node_dl - time.monotonic()) < 15.0
+                )
             ):
                 break
             if any(not it[4].single_covers or it[5] for it in scored) and (
@@ -536,8 +532,7 @@ def partition(
                 lo_t = tuple(
                     r_lo.solution.sequence.tiles[fid]
                     for fid in fids
-                    if fid in r_lo.solution.sequence.tiles
-                    and r_lo.solution.sequence.tiles[fid] > 1
+                    if fid in r_lo.solution.sequence.tiles and r_lo.solution.sequence.tiles[fid] > 1
                 )
                 if (
                     lo_t
@@ -652,6 +647,7 @@ def partition(
             | invariant_axes
             | frozenset(ax for _, ax, _, _, c, is_c, _ in scored if c.single_covers and not is_c)
         )
+
         def log_weight(e: Envelope) -> float:
             return sum(
                 math.log2((a.span.stop - 1) / max(1, a.span.start))

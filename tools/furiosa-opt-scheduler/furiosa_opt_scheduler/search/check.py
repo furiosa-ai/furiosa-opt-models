@@ -203,9 +203,7 @@ def check_solution(program: Program, solution: Solution) -> Result[None, Violati
                     )
                 )
 
-    rank_pos: dict[int, int] = {
-        it[1]: pos for it, pos in item_pos.items() if not it[0]
-    }
+    rank_pos: dict[int, int] = {it[1]: pos for it, pos in item_pos.items() if not it[0]}
 
     # Build fold member sets for exact fold-boundary [L, H) events.
     fold_members: dict[int, list[int]] = {}
@@ -216,9 +214,7 @@ def check_solution(program: Program, solution: Solution) -> Result[None, Violati
 
     def fold_lh(fid: int, s: int) -> tuple[int, int]:
         tm = solution.sequence.timings[s]
-        mems = [
-            m for m in fold_members.get(fid, ()) if not solution.sequence.hoists.get(m, False)
-        ]
+        mems = [m for m in fold_members.get(fid, ()) if not solution.sequence.hoists.get(m, False)]
         if not mems:
             return (0, tm.period)
         return (min(tm.starts[m] for m in mems), max(tm.ends[m] for m in mems))
