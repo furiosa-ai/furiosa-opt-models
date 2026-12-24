@@ -3,8 +3,7 @@
 //! - Up to 32 rows and up to 128 rows run as one row tile; more rows run in tiles of 128.
 //! - A tiled stage prepares its first two tiles, loops with the next tile's operand and the
 //!   one after it in flight, then drains the last two.
-//! - A layer loads the next layer's query, key and value weights behind its down projection's
-//!   inputs.
+//! - A [`Plan`] names the arms that trade engines or DM for time; a launch folds them to one.
 
 use core::marker::PhantomData;
 
@@ -12,10 +11,10 @@ use furiosa_opt_std::prelude::*;
 
 use super::{
     Capacity, ClDown, ClInter, ClO, ClQ, DownE, DownS, EPSILON, Groups, Hidden, Intermediate,
-    KvHeads, MlpE, MlpS, OE, OS, QE, QS, QWidth, Reach, SCALE, Sequences, Waves, Windows,
+    KvHeads, MlpE, MlpS, OE, OS, QE, QS, QWidth, Reach, SCALE, Sequences, Waves, Windows, selected,
 };
-use crate::Module;
 use crate::models::decoder::attention::Head;
+use crate::modules::attention::Projection;
 use crate::ops::{
     attention::{self, full::paged},
     index::scatter::Scatter,
@@ -36,6 +35,7 @@ use crate::tensor::{
     scalar::F32,
     scaled::{Fp8Channel, Scaled},
 };
+use crate::{Module, Named};
 
 axes![
     RowTile32 = 32,
@@ -45,11 +45,57 @@ axes![
     OutGroups4 = 4
 ];
 
+/// The arms a launch runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Load the next layer's query, key and value weights behind this layer's down projection,
+    /// holding them in DM, rather than at the layer that reads them.
+    pub prefetch_weights: bool,
+    /// Split one row tile's down projection between the clusters by input, its codes kept in DM
+    /// and its partial rows summed, rather than by output, its codes rejoined through HBM.
+    pub split_down_input: bool,
+    /// Quantize a tiled stage's next rows on `Sub` behind the contraction, rather than after it.
+    pub quantize_on_sub: bool,
+}
+
+impl Plan {
+    /// The arms `optimize-visa` selects from the dump of [`capture`](super::entry::capture).
+    pub const SELECTED: Self = Self {
+        prefetch_weights: selected::PREFETCH_WEIGHTS,
+        split_down_input: selected::SPLIT_DOWN_INPUT,
+        quantize_on_sub: selected::QUANTIZE_ON_SUB,
+    };
+
+    /// The selected arms but for `prefetch_weights`.
+    pub const FLIP_PREFETCH: Self = Self {
+        prefetch_weights: !Self::SELECTED.prefetch_weights,
+        ..Self::SELECTED
+    };
+
+    /// The selected arms but for `split_down_input`.
+    pub const FLIP_SPLIT: Self = Self {
+        split_down_input: !Self::SELECTED.split_down_input,
+        ..Self::SELECTED
+    };
+
+    /// The selected arms but for `quantize_on_sub`.
+    pub const FLIP_QUANTIZE: Self = Self {
+        quantize_on_sub: !Self::SELECTED.quantize_on_sub,
+        ..Self::SELECTED
+    };
+}
+
 pub type HiddenHbm = HbmTensor<bf16, Chip, m![Capacity, Hidden]>;
 pub type RotHbm = HbmTensor<bf16, Chip, m![Capacity, Head]>;
 pub type LayerCache<'a> = paged::Cache<'a, KvHeads, Head, Reach, Capacity>;
 pub type LayerWork<'a> =
     paged::Context<'a, Sequences, KvHeads, Groups, Head, Waves, Windows, Capacity>;
+
+type LayeredQkv<const L: usize> = Projection<
+    Named<"q_proj", super::QWeight<Layered<L, Hbm>>>,
+    Named<"k_proj", super::KvWeight<Layered<L, Hbm>>>,
+    Named<"v_proj", super::KvWeight<Layered<L, Hbm>>>,
+>;
 
 type PagedAttn = attention::Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>;
 type ClRep = m![2];
@@ -83,6 +129,12 @@ type KvWeightDmP = Scaled<
     DmTensor<f32, Chip, ClQ, KvScSP, m![Head]>,
     Fp8Channel,
 >;
+
+/// A head projection's weights in DM.
+type Held<C, S, E, Scales> =
+    Scaled<DmTensor<f8e4m3, Chip, C, S, E>, DmTensor<f32, Chip, C, Scales, m![Head]>, Fp8Channel>;
+type QkvWeightDm = (QWeightDm, KvWeightDm, KvWeightDm);
+type QkvWeightDmP = (QWeightDmP, KvWeightDmP, KvWeightDmP);
 
 type OutScS = m![Hidden % 2048 / 128, 16];
 type OWeightDm = Scaled<
@@ -460,10 +512,91 @@ where
     Transfer::<Scaled<DstC, DstS, Fp8Channel>, Tdma>::new().forward(device, (&codes, &scales))
 }
 
-/// Weight storage the last layer leaves unwritten, as no layer follows it.
+/// Weight storage left unwritten, as the arm or layer that names it never reads it.
 fn unloaded<C: M, S: M, E: M, ScS: M, ScE: M>()
 -> Scaled<DmTensor<f8e4m3, Chip, C, S, E>, DmTensor<f32, Chip, C, ScS, ScE>, Fp8Channel> {
     Scaled::new(DmTensor::new(), DmTensor::new())
+}
+
+/// A layer's query, key and value weights.
+fn load_qkv<QC, QS, KC, KS, const L: usize>(
+    device: &mut Device,
+    weights: &LayeredQkv<L>,
+    layer: usize,
+) -> (
+    Scaled<QC, QS, Fp8Channel>,
+    Scaled<KC, KS, Fp8Channel>,
+    Scaled<KC, KS, Fp8Channel>,
+)
+where
+    Transfer<QC, Tdma>: for<'a> Module<&'a HbmTensor<f8e4m3, Chip, super::QCodes>, Output = QC>,
+    Transfer<QS, Tdma>:
+        for<'a> Module<&'a HbmTensor<f32, Chip, m![KvHeads, Groups, Head]>, Output = QS>,
+    Transfer<KC, Tdma>: for<'a> Module<&'a HbmTensor<f8e4m3, Chip, super::KvCodes>, Output = KC>,
+    Transfer<KS, Tdma>: for<'a> Module<&'a HbmTensor<f32, Chip, m![KvHeads, Head]>, Output = KS>,
+{
+    (
+        load_scaled(device, &weights.query.0, layer),
+        load_scaled(device, &weights.key.0, layer),
+        load_scaled(device, &weights.value.0, layer),
+    )
+}
+
+/// The weights `layer` finds loaded: left unwritten past the last layer, and where `plan` loads
+/// them at the layer itself.
+fn load_next<C: M, QS: M, QE: M, QSS: M, KS: M, KE: M, KSS: M, const L: usize>(
+    device: &mut Device,
+    weights: &LayeredQkv<L>,
+    layer: usize,
+    plan: Plan,
+) -> (
+    Held<C, QS, QE, QSS>,
+    Held<C, KS, KE, KSS>,
+    Held<C, KS, KE, KSS>,
+)
+where
+    Transfer<DmTensor<f8e4m3, Chip, C, QS, QE>, Tdma>: for<'a> Module<
+            &'a HbmTensor<f8e4m3, Chip, super::QCodes>,
+            Output = DmTensor<f8e4m3, Chip, C, QS, QE>,
+        >,
+    Transfer<DmTensor<f32, Chip, C, QSS, m![Head]>, Tdma>: for<'a> Module<
+            &'a HbmTensor<f32, Chip, m![KvHeads, Groups, Head]>,
+            Output = DmTensor<f32, Chip, C, QSS, m![Head]>,
+        >,
+    Transfer<DmTensor<f8e4m3, Chip, C, KS, KE>, Tdma>: for<'a> Module<
+            &'a HbmTensor<f8e4m3, Chip, super::KvCodes>,
+            Output = DmTensor<f8e4m3, Chip, C, KS, KE>,
+        >,
+    Transfer<DmTensor<f32, Chip, C, KSS, m![Head]>, Tdma>: for<'a> Module<
+            &'a HbmTensor<f32, Chip, m![KvHeads, Head]>,
+            Output = DmTensor<f32, Chip, C, KSS, m![Head]>,
+        >,
+{
+    if plan.prefetch_weights {
+        if layer < L {
+            load_qkv(device, weights, layer)
+        } else {
+            (unloaded(), unloaded(), unloaded())
+        }
+    } else {
+        (unloaded(), unloaded(), unloaded())
+    }
+}
+
+/// A row tile's scales and codes, on `Sub` or on the contraction's own engine.
+fn quantize(device: &mut Device, rows: &ActInDm, on_sub: bool) -> (ActScDm, ActCodesDm) {
+    if on_sub {
+        let scale = Scale::<Fp8Channel, ActScDm, Direct<Sub>>::new().forward(device, rows);
+        let by = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &scale);
+        let codes =
+            Encode::<Fp8Channel, ActCodesDm, Direct<Sub>>::new().forward(device, (rows, &by));
+        (scale, codes)
+    } else {
+        let scale = Scale::<Fp8Channel, ActScDm>::new().forward(device, rows);
+        let by = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &scale);
+        let codes = Encode::<Fp8Channel, ActCodesDm>::new().forward(device, (rows, &by));
+        (scale, codes)
+    }
 }
 
 fn load_norm<W, Dst, const L: usize>(
@@ -503,13 +636,18 @@ fn run_small<const L: usize>(
     rot_high: &RotHbm,
     mut cache: LayerCache<'_>,
     work: &LayerWork<'_>,
+    plan: Plan,
 ) -> HiddenHbm {
     let qkv = &stack.self_attn.qkv.projection;
     let t = 0;
-    let mut w_q: QWeightDm = load_scaled(device, &qkv.projection.query.0, 0);
-    let mut w_k: KvWeightDm = load_scaled(device, &qkv.projection.key.0, 0);
-    let mut w_v: KvWeightDm = load_scaled(device, &qkv.projection.value.0, 0);
+    let mut ahead: QkvWeightDm = load_next(device, &qkv.projection, 0, plan);
     for l in 0..L {
+        let (w_q, w_k, w_v) = if plan.prefetch_weights {
+            ahead
+        } else {
+            drop(ahead);
+            load_qkv(device, &qkv.projection, l)
+        };
         let q_init = QRowsHbm::new();
         let k_init = KvRowsHbm::new();
         let v_init = KvRowsHbm::new();
@@ -590,16 +728,7 @@ fn run_small<const L: usize>(
         let dsc_v = Transfer::<DScEncVrf32, Direct<Sub>>::new().forward(device, &dsc_dm);
         let dc = Encode::<Fp8Channel, DCodes32>::new().forward(device, (&sw, &dsc_v));
         let dr = Transfer::<DRoute32I, Tdma>::new().forward(device, &dc);
-        let (w_q_n, w_k_n, w_v_n) = if l + 1 < L {
-            let next = l + 1;
-            (
-                load_scaled(device, &qkv.projection.query.0, next),
-                load_scaled(device, &qkv.projection.key.0, next),
-                load_scaled(device, &qkv.projection.value.0, next),
-            )
-        } else {
-            (unloaded(), unloaded(), unloaded())
-        };
+        ahead = load_next(device, &qkv.projection, l + 1, plan);
         let d_trf = Transfer::<DTrf32I, Switch<Sub>>::new().forward(device, &dr);
         let d_asc = Transfer::<DActScVrf32I, Direct<Sub>>::new().forward(device, &dsc_dm);
         let d_wsc = Transfer::<DownWSc32I, Direct<Sub>>::new().forward(device, &w_down);
@@ -611,7 +740,6 @@ fn run_small<const L: usize>(
         let d = Transfer::<OutHidden32, Tdma>::new().forward(device, &d_full);
         let sum1 = Target::<Add, OutHidden32, Direct<Sub>>::default().forward(device, (&sum0, &d));
         x_hbm = Transfer::<HiddenHbm, Tdma>::new().forward(device, (x_hbm, t, &sum1));
-        (w_q, w_k, w_v) = (w_q_n, w_k_n, w_v_n);
     }
     x_hbm
 }
@@ -625,13 +753,18 @@ fn run_medium<const L: usize>(
     rot_high: &RotHbm,
     mut cache: LayerCache<'_>,
     work: &LayerWork<'_>,
+    plan: Plan,
 ) -> HiddenHbm {
     let qkv = &stack.self_attn.qkv.projection;
     let t = 0;
-    let mut w_q: QWeightDm = load_scaled(device, &qkv.projection.query.0, 0);
-    let mut w_k: KvWeightDm = load_scaled(device, &qkv.projection.key.0, 0);
-    let mut w_v: KvWeightDm = load_scaled(device, &qkv.projection.value.0, 0);
+    let mut ahead: QkvWeightDm = load_next(device, &qkv.projection, 0, plan);
     for l in 0..L {
+        let (w_q, w_k, w_v) = if plan.prefetch_weights {
+            ahead
+        } else {
+            drop(ahead);
+            load_qkv(device, &qkv.projection, l)
+        };
         let q_init = QRowsHbm::new();
         let k_init = KvRowsHbm::new();
         let v_init = KvRowsHbm::new();
@@ -693,7 +826,16 @@ fn run_medium<const L: usize>(
         let mc = Encode::<Fp8Channel, ActCodesDm>::new().forward(device, (&mn, &msc_v));
         let mr = Transfer::<ActRouteDm, Tdma>::new().forward(device, &mc);
         let w_up: MlpWeightDm = load_scaled(device, &stack.mlp.up_proj, l);
-        let w_down: DownWeightDmI = load_scaled(device, &stack.mlp.down_proj, l);
+        let w_down: DownWeightDmI = if plan.split_down_input {
+            load_scaled(device, &stack.mlp.down_proj, l)
+        } else {
+            unloaded()
+        };
+        let w_down_output: DownWeightDm = if plan.split_down_input {
+            unloaded()
+        } else {
+            load_scaled(device, &stack.mlp.down_proj, l)
+        };
         let mtrf = Transfer::<ActTrf, Switch<Sub>>::new().forward(device, &mr);
         let g_asc_dm = Transfer::<MlpActScDm, Switch<Sub>>::new().forward(device, &msc);
         let g_asc = Transfer::<MlpActScVrf, Direct<Sub>>::new().forward(device, &g_asc_dm);
@@ -714,29 +856,38 @@ fn run_medium<const L: usize>(
         let dsc_dm = Transfer::<DScDm, Switch<Sub>>::new().forward(device, &dsc_tr);
         let dsc_v = Transfer::<DScEncVrf, Direct<Sub>>::new().forward(device, &dsc_dm);
         let dc = Encode::<Fp8Channel, DCodesDm>::new().forward(device, (&sw, &dsc_v));
-        let dr = Transfer::<DRoute128I, Tdma>::new().forward(device, &dc);
-        let (w_q_n, w_k_n, w_v_n) = if l + 1 < L {
-            let next = l + 1;
-            (
-                load_scaled(device, &qkv.projection.query.0, next),
-                load_scaled(device, &qkv.projection.key.0, next),
-                load_scaled(device, &qkv.projection.value.0, next),
-            )
+        let (d, next) = if plan.split_down_input {
+            let dr = Transfer::<DRoute128I, Tdma>::new().forward(device, &dc);
+            let next = load_next(device, &qkv.projection, l + 1, plan);
+            let d_trf = Transfer::<DTrf128I, Switch<Sub>>::new().forward(device, &dr);
+            let d_asc = Transfer::<DActScVrf128I, Direct<Sub>>::new().forward(device, &dsc_dm);
+            let d_wsc = Transfer::<DownWScVrfI, Direct<Sub>>::new().forward(device, &w_down);
+            let d_part = Contract::<DownPart128, Direct<Main>>::new()
+                .forward(device, (&d_trf, &d_asc, &w_down, &d_wsc));
+            let d_peer = Transfer::<DownPart128, ClusterSwap>::new().forward(device, &d_part);
+            let d_full = Sum::<Intermediate, DownFull128, Direct<Main>>::new()
+                .forward(device, (&d_part, &d_peer));
+            let d = Transfer::<OutHiddenDm, Tdma>::new().forward(device, &d_full);
+            (d, next)
         } else {
-            (unloaded(), unloaded(), unloaded())
+            let dsc_w = Transfer::<DScWriteDm, Switch<Sub>>::new().forward(device, &dsc_tr);
+            let codes =
+                Transfer::<SwFp8Hbm, Tdma>::new().forward(device, (SwFp8Hbm::new(), t, &dc));
+            let scale =
+                Transfer::<RowScHbm, Tdma>::new().forward(device, (RowScHbm::new(), t, &dsc_w));
+            let d_in = Transfer::<DLoadCodesDm, Tdma>::new().forward(device, (&codes, t));
+            let d_asc_dm = Transfer::<DActScDm, Tdma>::new().forward(device, (&scale, t));
+            let next = load_next(device, &qkv.projection, l + 1, plan);
+            let d_trf = Transfer::<DTrf, Direct<Sub>>::new().forward(device, &d_in);
+            let d_asc = Transfer::<DActScVrf, Direct<Sub>>::new().forward(device, &d_asc_dm);
+            let d_wsc = Transfer::<DownWScVrf, Direct<Sub>>::new().forward(device, &w_down_output);
+            let d = Contract::<OutHiddenDm, Direct<Main>>::new()
+                .forward(device, (&d_trf, &d_asc, &w_down_output, &d_wsc));
+            (d, next)
         };
-        let d_trf = Transfer::<DTrf128I, Switch<Sub>>::new().forward(device, &dr);
-        let d_asc = Transfer::<DActScVrf128I, Direct<Sub>>::new().forward(device, &dsc_dm);
-        let d_wsc = Transfer::<DownWScVrfI, Direct<Sub>>::new().forward(device, &w_down);
-        let d_part = Contract::<DownPart128, Direct<Main>>::new()
-            .forward(device, (&d_trf, &d_asc, &w_down, &d_wsc));
-        let d_peer = Transfer::<DownPart128, ClusterSwap>::new().forward(device, &d_part);
-        let d_full = Sum::<Intermediate, DownFull128, Direct<Main>>::new()
-            .forward(device, (&d_part, &d_peer));
-        let d = Transfer::<OutHiddenDm, Tdma>::new().forward(device, &d_full);
+        ahead = next;
         let sum1 = Target::<Add, OutHiddenDm, Direct<Sub>>::default().forward(device, (&sum0, &d));
         x_hbm = Transfer::<HiddenHbm, Tdma>::new().forward(device, (x_hbm, t, &sum1));
-        (w_q, w_k, w_v) = (w_q_n, w_k_n, w_v_n);
     }
     x_hbm
 }
@@ -751,15 +902,20 @@ fn run_prefill<const L: usize>(
     rot_high: &RotHbm,
     mut cache: LayerCache<'_>,
     work: &LayerWork<'_>,
+    plan: Plan,
 ) -> HiddenHbm {
     let qkv = &stack.self_attn.qkv.projection;
     let tiles = rows.div_ceil(RowTile128::SIZE);
     let te = tiles - 1;
     let te_prev = tiles - 2;
-    let mut w_q: QWeightDmP = load_scaled(device, &qkv.projection.query.0, 0);
-    let mut w_k: KvWeightDmP = load_scaled(device, &qkv.projection.key.0, 0);
-    let mut w_v: KvWeightDmP = load_scaled(device, &qkv.projection.value.0, 0);
+    let mut ahead: QkvWeightDmP = load_next(device, &qkv.projection, 0, plan);
     for l in 0..L {
+        let (w_q, w_k, w_v) = if plan.prefetch_weights {
+            ahead
+        } else {
+            drop(ahead);
+            load_qkv(device, &qkv.projection, l)
+        };
         let mut q_hbm = QRowsHbm::new();
         let mut k_hbm = KvRowsHbm::new();
         let mut v_hbm = KvRowsHbm::new();
@@ -805,10 +961,7 @@ fn run_prefill<const L: usize>(
             let q_asc_n = Transfer::<QActScDmP, Switch<Sub>>::new().forward(device, &xsc_next);
             let xn_n2 =
                 RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x_n2, &w_n));
-            let xsc_n2 = Scale::<Fp8Channel, ActScDm, Direct<Sub>>::new().forward(device, &xn_n2);
-            let xsc_vn2 = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &xsc_n2);
-            let xc_n2 = Encode::<Fp8Channel, ActCodesDm, Direct<Sub>>::new()
-                .forward(device, (&xn_n2, &xsc_vn2));
+            let (xsc_n2, xc_n2) = quantize(device, &xn_n2, plan.quantize_on_sub);
             let xr_n2 = Transfer::<ActRouteDmP, Tdma>::new().forward(device, &xc_n2);
             let qn = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&q, &w_nq));
             let qr = Rotary::<Head, Head>::new().forward(device, (&qn, &r_lo, &r_hi));
@@ -942,10 +1095,7 @@ fn run_prefill<const L: usize>(
             let u = Contract::<MlpOutDm, Direct<Main>>::new()
                 .forward(device, (&mtrf, &g_asc, &w_up, &u_wsc));
             let g_asc_n = Transfer::<MlpActScDm, Switch<Sub>>::new().forward(device, &msc_next);
-            let msc_n2 = Scale::<Fp8Channel, ActScDm, Direct<Sub>>::new().forward(device, &mn_n2);
-            let msc_vn2 = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &msc_n2);
-            let mc_n2 = Encode::<Fp8Channel, ActCodesDm, Direct<Sub>>::new()
-                .forward(device, (&mn_n2, &msc_vn2));
+            let (msc_n2, mc_n2) = quantize(device, &mn_n2, plan.quantize_on_sub);
             let mr_n2 = Transfer::<ActRouteDm, Tdma>::new().forward(device, &mc_n2);
             let sw = SwiGlu.forward(device, (&g, &u));
             let da_loc = Magnitude::<Intermediate, DAmaxLocDm>::new().forward(device, &sw);
@@ -1009,16 +1159,7 @@ fn run_prefill<const L: usize>(
         let res_p = Transfer::<OutHiddenDm, Tdma>::new().forward(device, (&mid_all, te_prev));
         let d_asc_e = Transfer::<DActScDm, Tdma>::new().forward(device, (&sw_sc_all, te));
         let res_e = Transfer::<OutHiddenDm, Tdma>::new().forward(device, (&mid_all, te));
-        let (w_q_n, w_k_n, w_v_n) = if l + 1 < L {
-            let next = l + 1;
-            (
-                load_scaled(device, &qkv.projection.query.0, next),
-                load_scaled(device, &qkv.projection.key.0, next),
-                load_scaled(device, &qkv.projection.value.0, next),
-            )
-        } else {
-            (unloaded(), unloaded(), unloaded())
-        };
+        ahead = load_next(device, &qkv.projection, l + 1, plan);
         let d_p = Contract::<OutHiddenDm, Direct<Main>>::new()
             .forward(device, (&d_trf, &d_asc_pv, &w_down, &d_wsc));
         let d_trf_e = Transfer::<DTrf, Direct<Sub>>::new().forward(device, &d_in_next);
@@ -1031,7 +1172,6 @@ fn run_prefill<const L: usize>(
         let sum_e =
             Target::<Add, OutHiddenDm, Direct<Main>>::default().forward(device, (&res_e, &d_e));
         x_hbm = Transfer::<HiddenHbm, Tdma>::new().forward(device, (x_hbm, te, &sum_e));
-        (w_q, w_k, w_v) = (w_q_n, w_k_n, w_v_n);
     }
     x_hbm
 }
@@ -1047,12 +1187,15 @@ pub fn run<const L: usize>(
     rot_high: &RotHbm,
     cache: LayerCache<'_>,
     work: &LayerWork<'_>,
+    plan: Plan,
 ) -> HiddenHbm {
     if rows <= RowTile32::SIZE {
-        run_small(device, stack, input, rot_low, rot_high, cache, work)
+        run_small(device, stack, input, rot_low, rot_high, cache, work, plan)
     } else if rows <= RowTile128::SIZE {
-        run_medium(device, stack, input, rot_low, rot_high, cache, work)
+        run_medium(device, stack, input, rot_low, rot_high, cache, work, plan)
     } else {
-        run_prefill(device, rows, stack, input, rot_low, rot_high, cache, work)
+        run_prefill(
+            device, rows, stack, input, rot_low, rot_high, cache, work, plan,
+        )
     }
 }

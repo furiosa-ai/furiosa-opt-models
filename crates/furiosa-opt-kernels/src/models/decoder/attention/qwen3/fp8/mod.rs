@@ -1,6 +1,8 @@
 //! Qwen3-8B FP8 (`W8A8`) catalog tree and its launch by the layer [`schedule`].
 
+pub mod entry;
 pub mod schedule;
+mod selected;
 
 use core::marker::PhantomData;
 
@@ -334,6 +336,7 @@ impl<'i, 'a, 's, 'b>
             &rot_high,
             cache,
             &work_ctx,
+            schedule::Plan::SELECTED,
         );
         let head = normalize_to_blocked(&mut *device, norm, &out, live);
         self.model.lm_head.read(device, &head, selected, tokens);
