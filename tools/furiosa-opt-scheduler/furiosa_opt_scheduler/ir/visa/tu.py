@@ -1,0 +1,123 @@
+"""Tensor-unit (`Tu`) VISA lowering for DPE, VE, TE, fused broadcast, and inter-slice scratch."""
+
+from __future__ import annotations
+
+from .. import work as wk
+from ..mapping import Scalar
+from .broadcast import parse_broadcast
+from .schema import RawTensorOp, RawVisaShape, VisaBroadcast
+
+__all__ = ["lower_tu", "shape_axes"]
+
+
+def shape_axes(*shapes: RawVisaShape | None) -> tuple[str, ...]:
+    """Collects sorted distinct symbolic axes across non-null VISA tensor shapes."""
+    return tuple(
+        sorted(
+            {ax for sh in shapes if sh is not None for m in sh.mappings.values() for ax in m.axes()}
+        )
+    )
+
+
+def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
+    """Lowers one `VisaOpKind.TU` statement into `Switch`, `Dpe`, `Ve`, and `Te` work items."""
+    args = op.args
+
+    def parse_dtype(raw: str) -> Scalar:
+        return Scalar.parse_or(raw, Scalar.I8)
+
+    def bytes_of(shape: RawVisaShape | None, elem_type: Scalar | str | None) -> tuple[int, int]:
+        return shape.byte_size(elem_type) if shape is not None else (0, 0)
+
+    def elems_of(shape: RawVisaShape | None) -> int:
+        return shape.elements()[0] if shape is not None else 0
+
+    unit = wk.ComputeUnit.SUB if args.is_main_context is False else wk.ComputeUnit.MAIN
+    fsrc = args.fetch or args.fetch_args
+    sw: tuple[wk.Switch, ...] = ()
+    if fsrc is not None and fsrc.broadcast_kind not in (
+        VisaBroadcast.DIRECT,
+        VisaBroadcast.DIRECT_CAST,
+    ):
+        ftot, fsl = bytes_of(fsrc.sram_input_shape, fsrc.sram_input_element_type)
+        p = parse_broadcast(fsrc.broadcast_kind)
+        fu = (
+            wk.ComputeUnit.SUB
+            if fsrc.is_main_context is False
+            else wk.ComputeUnit.MAIN
+            if fsrc.is_main_context is True
+            else unit
+        )
+        sw = (
+            wk.Switch(
+                origin, ftot, p.ring_size, p.label, p.slice0, fsl or None, fu,
+                axes=shape_axes(fsrc.sram_input_shape), slice1=p.slice1,
+            ),
+        )  # fmt: skip
+    ca, va, ta = args.contraction_args, args.ve_args, args.transpose_args
+    if ca is not None:
+        c_sh = ca.computation_shape or ca.input_shape
+        c_dt = parse_dtype(ca.input_element_type)
+        has_p = bool(c_sh and ("Partitioning" in c_sh.mappings or "Slice" in c_sh.mappings))
+        act_sl = c_sh.slice_counts()[0] if has_p and c_sh is not None else 0
+        fused = sw[0] if len(sw) == 1 and sw[0].unit is unit else None
+        dpe: tuple[wk.Item, ...] = (
+            wk.Dpe(
+                origin,
+                elems_of(c_sh),
+                c_dt,
+                unit,
+                active_slices=act_sl if 0 < act_sl < 512 else None,
+                axes=shape_axes(ca.computation_shape, ca.input_shape, args.output_shape),
+                inter_slice=bool(va and va.is_inter_slice()),
+                fetch=fused,
+            ),
+        )
+        return dpe if fused is not None else (*sw, *dpe)
+    vrf_raw = op.inputs.get("vrf_inputs") if isinstance(op.inputs, dict) else None
+    vrf_slots = len(vrf_raw) if isinstance(vrf_raw, tuple) else 0
+    ve_active = va is not None and (
+        va.vau is not None or va.is_inter_slice() or (not sw and ta is None)
+    )
+    if va is not None and ve_active:
+        sig_sh = va.signature.input_shape if va.signature else None
+        fb_ops = elems_of(sig_sh or args.output_shape)
+        o_et = args.output_element_type
+        ve_dt = parse_dtype(o_et) if o_et else Scalar.BF16
+        v_tot, v_sl, sfu_n, red_n, lin_n = (
+            va.vau.profile() if va.vau is not None else (0, 0, 0, 0, 1)
+        )
+        ve: tuple[wk.Item, ...] = (
+            wk.Ve(
+                origin,
+                v_tot or fb_ops,
+                vrf_slots,
+                unit,
+                va.is_inter_slice(),
+                ve_dt,
+                slice_ops=v_sl if v_sl > 0 else None,
+                sfu_ops=sfu_n,
+                reduce_stages=red_n,
+                linear_stages=lin_n,
+                axes=shape_axes(sig_sh, args.output_shape),
+            ),
+        )
+    else:
+        v_tot, ve = 0, ()
+    if ta is not None:
+        sc = parse_dtype(ta.element_type or args.output_element_type)
+        te_sh = ta.te_input_shape or ta.input_shape or args.output_shape
+        te_tot, te_sl = bytes_of(te_sh, sc)
+        sl_b = te_sl if ta.te_input_shape is not None and te_sl > 0 else None
+        if ve and va is not None and va.vau is not None and v_tot >= te_tot:
+            te: tuple[wk.Item, ...] = ()
+        else:
+            te = (
+                wk.Te(
+                    origin, te_tot, 1, sc, slice_bytes=sl_b,
+                    axes=shape_axes(te_sh, args.output_shape),
+                ),
+            )  # fmt: skip
+    else:
+        te = ()
+    return (*sw, *ve, *te)

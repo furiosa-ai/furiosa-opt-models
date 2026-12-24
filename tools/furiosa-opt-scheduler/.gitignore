@@ -1,0 +1,2 @@
+# Root .gitignore ignores device trace output (`trace/`); keep the `ir/trace/` package tracked.
+!furiosa_opt_scheduler/ir/trace/
