@@ -8,10 +8,7 @@ use crate::config::{
     decoder::{self, Required},
     families,
 };
-use furiosa_opt_kernels::models::decoder::{
-    attention::{self, llama, qwen3},
-    form,
-};
+use furiosa_opt_kernels::models::decoder::{catalog, form, llama, qwen3};
 use furiosa_opt_kernels::tensor::form::nvfp4::W4A16;
 
 /// The scope a decoder's base model is read at in a checkpoint of a class with a head: Hugging
@@ -33,7 +30,7 @@ pub(super) struct Descriptor {
     pub(super) scope: fn(&Checkpoint) -> Result<&'static str, LoadError>,
 }
 
-pub(super) const fn attention_causal<G: attention::Geometry + Family, P: Required>() -> Descriptor {
+pub(super) const fn attention_causal<G: catalog::Geometry + Family, P: Required>() -> Descriptor {
     Descriptor {
         size: G::SIZE,
         class: Class {
@@ -44,7 +41,7 @@ pub(super) const fn attention_causal<G: attention::Geometry + Family, P: Require
     }
 }
 
-pub(super) const fn attention_base<G: attention::Geometry + Family, P: Required>() -> Descriptor {
+pub(super) const fn attention_base<G: catalog::Geometry + Family, P: Required>() -> Descriptor {
     Descriptor {
         size: G::SIZE,
         class: Class {
@@ -55,8 +52,8 @@ pub(super) const fn attention_base<G: attention::Geometry + Family, P: Required>
     }
 }
 
-pub(super) const fn attention_classifier<G: attention::Geometry + Family, P: Required>()
--> Descriptor {
+pub(super) const fn attention_classifier<G: catalog::Geometry + Family, P: Required>() -> Descriptor
+{
     Descriptor {
         size: G::SIZE,
         class: Class {
@@ -71,7 +68,7 @@ pub(super) const fn qwen3_fp8() -> Descriptor {
     Descriptor {
         size: "8B",
         class: Class {
-            model_type: <qwen3::Size<"8B"> as attention::Geometry>::MODEL_TYPE,
+            model_type: <qwen3::Size<"8B"> as catalog::Geometry>::MODEL_TYPE,
             name: "ForCausalLM",
         },
         scope: qwen3_fp8_scope,
@@ -111,14 +108,14 @@ pub(super) const fn gemma4_encoder() -> Descriptor {
     }
 }
 
-fn attention_root<G: attention::Geometry + Family, P: Required>(
+fn attention_root<G: catalog::Geometry + Family, P: Required>(
     source: &Checkpoint,
 ) -> Result<&'static str, LoadError> {
     check::<G>(source.config())?;
     decoder::admits::<P>(source).map(|()| "")
 }
 
-fn base_scope<G: attention::Geometry + Family, P: Required>(
+fn base_scope<G: catalog::Geometry + Family, P: Required>(
     source: &Checkpoint,
 ) -> Result<&'static str, LoadError> {
     check::<G>(source.config())?;
@@ -182,7 +179,7 @@ fn refusal(error: io::Error) -> LoadError {
 mod tests {
     use super::{attention_base, gemma4_encoder, llama_nvfp4};
     use crate::checkpoint::{Checkpoint, LoadError};
-    use furiosa_opt_kernels::models::decoder::{attention::qwen3, form};
+    use furiosa_opt_kernels::models::decoder::{form, qwen3};
     use furiosa_opt_kernels::tensor::form::fp8::Granularity;
     use serde_json::{Value, json};
 

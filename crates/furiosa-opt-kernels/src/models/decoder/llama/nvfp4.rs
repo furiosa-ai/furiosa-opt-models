@@ -4,8 +4,8 @@
 use crate::Named;
 use crate::models::decoder::{
     Decode,
-    attention::{self, Geometry, Head, KvHeads, qwen3},
-    form, launch,
+    catalog::{self, Geometry, Head, KvHeads},
+    form, launch, qwen3,
 };
 use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
 use crate::modules::language;
@@ -52,7 +52,7 @@ impl Mode for Invariant {
 /// The served causal model: a native catalog tree and validated, unused cache calibration.
 #[derive(DeviceSend)]
 pub struct ForCausalLM<M: Mode = Adaptive, X: Memory = Hbm> {
-    pub model: attention::ForCausalLM<
+    pub model: catalog::ForCausalLM<
         Size,
         launch::Over<Size, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
         qwen3::LmHead<Size, X>,
@@ -81,7 +81,7 @@ pub type Catalog<Mem = Hbm> = language::Decoder<
     Norm<Mem>,
     qwen3::LmHead<Size, Mem>,
 >;
-pub type Layer<X = Hbm> = attention::Qwen2Layer<
+pub type Layer<X = Hbm> = catalog::Qwen2Layer<
     Qkv<X>,
     Rotary<Head, Head, bf16>,
     Scatter,

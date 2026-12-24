@@ -34,12 +34,13 @@ use crate::registry::{Class, ErasedDecoder, Implementation};
 use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias, dtype};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::Decode;
-use furiosa_opt_kernels::models::decoder::attention::qwen3::{LmHead, fp8};
-use furiosa_opt_kernels::models::decoder::attention::{
-    ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, llama,
-};
+use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::decoder::form;
 use furiosa_opt_kernels::models::decoder::launch;
+use furiosa_opt_kernels::models::decoder::qwen3::{LmHead, fp8};
+use furiosa_opt_kernels::models::decoder::{
+    ForCausalLM, ForSequenceClassification, Head, KvHeads, llama,
+};
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::{
     Classifier as LanguageClassifier, Input as LanguageInput, Selected,
@@ -1019,7 +1020,7 @@ impl Root for llama::fp8::ForCausalLM {
     type Adapting = Infallible;
 }
 
-type Size8B = furiosa_opt_kernels::models::decoder::attention::qwen3::Size<"8B">;
+type Size8B = furiosa_opt_kernels::models::decoder::qwen3::Size<"8B">;
 
 /// The adapters a call of a root of the size `S` may run its rows with: LoRA terms of every dense
 /// BF16 projection, or none.
@@ -1430,7 +1431,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furiosa_opt_kernels::models::decoder::attention::qwen3;
+    use furiosa_opt_kernels::models::decoder::qwen3;
     use furiosa_opt_std::prelude::Topology;
     use std::sync::Arc;
 

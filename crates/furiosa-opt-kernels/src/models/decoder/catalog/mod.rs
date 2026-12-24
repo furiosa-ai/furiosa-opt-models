@@ -9,9 +9,7 @@
 
 use std::marker::PhantomData;
 
-use super::hybrid::{
-    Glm5NextForCausalLM, GraniteMoeHybridForCausalLM, K3DSparkModel, OlmoHybridForCausalLM,
-};
+use super::qwen3::Qwen3ForCausalLM;
 use crate::Module;
 use crate::models::decoder::form;
 use crate::modules::generic::{Either, Interleave, Layers, Repeat, Unrolled};
@@ -21,16 +19,9 @@ use crate::modules::{
 };
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
-use qwen3::Qwen3ForCausalLM;
+pub use hybrid::*;
 
-pub mod deepseek_v2;
-pub mod gemma4;
-pub mod llama;
-pub mod mistral;
-pub mod mixtral;
-pub mod olmoe;
-pub mod qwen3;
-pub mod qwen3_moe;
+pub mod hybrid;
 
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct NoPosition;

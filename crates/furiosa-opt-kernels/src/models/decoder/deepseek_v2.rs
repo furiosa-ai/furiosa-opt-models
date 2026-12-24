@@ -8,7 +8,8 @@
 //! - [`Model`] is the catalog's composition, over the [`AXK1ForCausalLM`] template.
 
 use crate::Module;
-use crate::models::decoder::attention::{Geometry, mixtral::TopKRouter};
+use crate::models::decoder::catalog::Geometry;
+use crate::models::decoder::mixtral::TopKRouter;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::generic::{Branch, Interleave};

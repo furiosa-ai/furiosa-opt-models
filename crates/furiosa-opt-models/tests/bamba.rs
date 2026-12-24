@@ -7,7 +7,7 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_kernels::models::decoder::hybrid::bamba::Size;
+use furiosa_opt_kernels::models::decoder::bamba::Size;
 use furiosa_opt_models::config::Family;
 use serde_json::json;
 

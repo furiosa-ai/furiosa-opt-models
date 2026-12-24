@@ -6,7 +6,7 @@
 //!   interleave two; a family's configuration names the declaration its checkpoint compiles to.
 //! - A group's [`Rotation`] is the coordinates its positions turn: the leading `R` of each head
 //!   for an axis `R`.
-//! - [`attention`] holds the attention decoder families declared by their Hugging Face classes.
+//! - [`catalog`] holds the decoder families' shared catalog types and architecture aliases.
 
 use crate::Module;
 use crate::modules::feedforward::glu::Glu;
@@ -28,14 +28,27 @@ use crate::tensor::{
     parallel::{Parallel, Parallelism as Placement},
     scalar::F32,
 };
+pub use catalog::{
+    Chunks, ForCausalLM, ForSequenceClassification, Head, KvHeads, LayerType, NoPosition,
+    PaddedVocabulary, Windows,
+};
 use furiosa_opt_std::prelude::*;
 use std::fmt::Debug;
 use std::{io, marker::PhantomData};
 
-pub mod attention;
-pub mod hybrid;
+pub mod bamba;
+pub mod catalog;
+pub mod deepseek_v2;
+pub mod gemma4;
 pub mod launch;
-pub mod recurrent;
+pub mod llama;
+pub mod mamba;
+pub mod mamba2;
+pub mod mistral;
+pub mod mixtral;
+pub mod olmoe;
+pub mod qwen3;
+pub mod qwen3_moe;
 
 /// How a decode call of a model is compiled today, by the model's size: the rows of a call, the
 /// history each row attends, and the envelope one launch of the catalog model is compiled for.

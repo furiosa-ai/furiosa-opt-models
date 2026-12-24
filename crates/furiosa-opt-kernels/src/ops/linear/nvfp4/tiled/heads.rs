@@ -3,7 +3,7 @@
 use super::qkv::{self as qkv_resident, QkvProjection, Weight};
 use crate::Module;
 #[cfg(test)]
-use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::QueryHeads};
+use crate::models::decoder::{Head, KvHeads, llama::nvfp4::QueryHeads};
 use crate::ops::normalization::span::{Owned, Span};
 use crate::ops::rotary::{
     self as rope, SplitHalf,

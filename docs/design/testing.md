@@ -22,7 +22,7 @@ Listed by how much each removes.
 | Const assert | `Live::groups` in [`tensor/live.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) |
 | Phantom types | `Rows<D, Row>` in [`decoder/batch.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/decoder/batch/mod.rs) |
 | Newtypes, enums | `Keep` in [`decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/decoder/mod.rs) |
-| Checked constructors | `qwen3::Size<N>` from its `Config` in [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/attention/qwen3/mod.rs) |
+| Checked constructors | `qwen3::Size<N>` from its `Config` in [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs) |
 | Typestate | Call order as one type per state |
 
 - Exhaustive `match` makes a new variant a compile error at every use.

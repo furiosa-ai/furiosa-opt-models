@@ -5,11 +5,10 @@ use std::f32::consts::FRAC_PI_2;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
-use furiosa_opt_kernels::models::decoder::attention::{
-    ForCausalLM, ForSequenceClassification, Geometry, LayerType, Model, llama, qwen3,
-};
+use furiosa_opt_kernels::models::decoder::catalog::{Geometry, Model};
 use furiosa_opt_kernels::models::decoder::{
-    GatheredLogits, HeadNorm, ProjectedHeads, Scaled, form, launch,
+    ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, LayerType, ProjectedHeads,
+    Scaled, form, launch, llama, qwen3,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::ops::attention::gqa::Cache;

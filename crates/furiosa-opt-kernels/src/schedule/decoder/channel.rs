@@ -4,13 +4,11 @@
 use super::{Decoder, Tokenwise};
 use crate::Begin;
 use crate::Module;
-use crate::models::decoder::attention::{
-    Geometry, Head, KvHeads,
-    llama::fp8,
-    qwen3::{self, QueryHeads},
-};
+use crate::models::decoder::catalog::{Geometry, Head, KvHeads};
 use crate::models::decoder::form::TokenScaled;
 use crate::models::decoder::launch;
+use crate::models::decoder::llama::fp8;
+use crate::models::decoder::qwen3::{self, QueryHeads};
 use crate::modules::attention::{Attention, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call};
 use crate::modules::transformer::PreNorm;

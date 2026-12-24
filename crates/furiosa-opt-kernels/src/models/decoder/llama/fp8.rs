@@ -1,8 +1,8 @@
 //! Llama 3.1 8B with native E4M3 channel weights, dynamic token activations and BF16 KV.
 //! Checkpoint codes are preserved; the catalog reuses the decoder family's layer composition.
 
-use crate::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
-use crate::models::decoder::{Decode, form::TokenScaled, launch};
+use crate::models::decoder::catalog::{Geometry, Head, KvHeads};
+use crate::models::decoder::{Decode, form::TokenScaled, launch, qwen3};
 use crate::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 

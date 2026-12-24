@@ -7,9 +7,9 @@
 
 use crate::Module;
 use crate::models::Scalar;
-use crate::models::decoder::attention::{Chunks, Geometry};
-use crate::models::decoder::recurrent::mamba::{self, Ids, Rows};
-use crate::models::decoder::recurrent::mamba2;
+use crate::models::decoder::catalog::{Chunks, Geometry};
+use crate::models::decoder::mamba::{self, Ids, Rows};
+use crate::models::decoder::mamba2;
 use crate::modules::attention;
 use crate::modules::generic::{Branch, Interleave};
 use crate::modules::recurrent::GateFirst;

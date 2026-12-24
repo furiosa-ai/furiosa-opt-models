@@ -9,7 +9,6 @@
 use crate::Module;
 pub use crate::models::Ids;
 use crate::models::Scalar;
-use crate::models::decoder::recurrent::Geometry;
 use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::recurrent::Gate;
 use crate::modules::recurrent::{Convolution, Projection};
@@ -28,6 +27,37 @@ use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use std::io;
 use std::marker::PhantomData;
+
+/// A published size of a recurrent decoder: its axes and the config values its type fixes.
+pub trait Geometry {
+    /// Features of a row: `hidden_size`.
+    type Hidden: AxisName;
+    /// Rows of the embedding and of the head as compiled: `vocab_size` tokens at most.
+    type Vocabulary: AxisName;
+    /// `num_hidden_layers` layers of `L`.
+    type Layers<L>;
+    /// A norm of `W` features of memory `X` with the size's `layer_norm_epsilon`.
+    type Norm<W: AxisName, X: Memory>;
+
+    /// The hub spelling of the size, as `"130m"`.
+    const SIZE: &'static str;
+    /// The model type whose classes the size is of, as `"mamba"`.
+    const MODEL_TYPE: &'static str;
+    /// `num_hidden_layers`.
+    const LAYERS: usize;
+    /// `layer_norm_epsilon`, as the bits of the FP32 nearest to it.
+    const EPSILON: usize;
+    /// `tie_word_embeddings`: the head reads the embedding's table.
+    const TIED_EMBEDDINGS: bool;
+}
+
+/// A causal language model of size `G`: the backbone, then the head that reads its rows.
+#[derive(DeviceSend)]
+pub struct ForCausalLM<G: Geometry, Backbone, Head> {
+    pub size: PhantomData<G>,
+    pub backbone: Backbone,
+    pub lm_head: Head,
+}
 
 pub type Model<
     Vocabulary,

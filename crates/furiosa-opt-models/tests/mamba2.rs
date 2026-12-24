@@ -7,7 +7,7 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_kernels::models::decoder::recurrent::mamba2::Size;
+use furiosa_opt_kernels::models::decoder::mamba2::Size;
 use furiosa_opt_models::config::Family;
 use serde_json::json;
 

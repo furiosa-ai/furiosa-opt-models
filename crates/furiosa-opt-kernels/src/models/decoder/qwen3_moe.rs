@@ -7,10 +7,8 @@
 //! - [`Model`] and [`Body`] are the catalog's composition, over the [`Qwen3Moe`] template.
 
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::attention::{
-    Chunks, Geometry,
-    mixtral::{DbrxForCausalLM, NormalizedRouter, RowHead},
-};
+use crate::models::decoder::catalog::{Chunks, Geometry};
+use crate::models::decoder::mixtral::{DbrxForCausalLM, NormalizedRouter, RowHead};
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::{attention, feedforward};

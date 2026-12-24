@@ -7,10 +7,8 @@
 
 use crate::Module;
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::attention::{
-    Chunks, Geometry,
-    mixtral::{DbrxForCausalLM, RowHead, TopKRouter},
-};
+use crate::models::decoder::catalog::{Chunks, Geometry};
+use crate::models::decoder::mixtral::{DbrxForCausalLM, RowHead, TopKRouter};
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::{attention, feedforward};

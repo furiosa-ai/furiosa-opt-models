@@ -28,12 +28,12 @@
 
 use crate::Begin;
 use crate::Module;
-use crate::models::decoder::attention::qwen3::{self, LmHead, QueryHeads, fp8};
-use crate::models::decoder::attention::{
+use crate::models::decoder::catalog::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, Qwen2Layer,
 };
 use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::launch;
+use crate::models::decoder::qwen3::{self, LmHead, QueryHeads, fp8};
 use crate::models::decoder::{Decode, Form, SliceForm};
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
@@ -1091,8 +1091,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::decoder::attention::llama;
     use crate::models::decoder::form::{Affine, ChannelScaled};
+    use crate::models::decoder::llama;
 
     /// Each catalog root, of every size and projection form a registry row serves, runs by the
     /// decoder family's one loop on its launch's input and the state ending in the place its head

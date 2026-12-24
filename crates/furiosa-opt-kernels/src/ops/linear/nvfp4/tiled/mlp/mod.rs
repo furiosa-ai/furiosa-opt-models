@@ -213,7 +213,7 @@ mod tests {
     use crate::tensor::form::BlockScaled;
 
     use crate::{
-        models::decoder::attention::llama::nvfp4::{Hidden, Intermediate, QWidth},
+        models::decoder::llama::nvfp4::{Hidden, Intermediate, QWidth},
         ops::linear::nvfp4::tiled::{mlp, panels::Panels, qkv::QkvProjection},
         tensor::scalar::Value as Count,
     };
@@ -247,12 +247,12 @@ mod tests {
     fn transition(
         device: &mut Device,
         mlp: &mlp::Mlp<Hidden, Intermediate>,
-        norm: &crate::models::decoder::attention::llama::nvfp4::Norm,
-        qkv: &crate::models::decoder::attention::llama::nvfp4::Qkv,
+        norm: &crate::models::decoder::llama::nvfp4::Norm,
+        qkv: &crate::models::decoder::llama::nvfp4::Qkv,
         count: &Count,
         input: &HbmTensor<bf16, m![1], m![Rows, Hidden]>,
     ) -> HbmTensor<bf16, m![1], m![Rows, QWidth]> {
-        use crate::models::decoder::attention::llama::nvfp4::QWidth;
+        use crate::models::decoder::llama::nvfp4::QWidth;
         use crate::schedule::decoder::nvfp4::inspect_transition;
         let rows = crate::tensor::live::Live::<(), Rows>::read(count).rows();
         let input = input.to_dm(&mut device.tdma);
@@ -362,7 +362,7 @@ mod tests {
         let expected = (0..512).map(reference).collect::<Vec<_>>();
         {
             use crate::{
-                models::decoder::attention::llama::nvfp4::{Norm, QWidth, Qkv},
+                models::decoder::llama::nvfp4::{Norm, QWidth, Qkv},
                 tensor::form::Weight,
             };
             let qkv = Qkv {

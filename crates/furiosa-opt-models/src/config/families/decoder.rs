@@ -4,7 +4,7 @@ pub use crate::config::decoder::{Required, Requirement};
 
 pub mod qwen3 {
     use crate::config::{self, Family, scaling::Spectrum};
-    use furiosa_opt_kernels::models::decoder::attention::{Geometry, qwen3::Size};
+    use furiosa_opt_kernels::models::decoder::{catalog::Geometry, qwen3::Size};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -120,8 +120,8 @@ pub mod qwen3 {
         use crate::config::{
             self, Exclusions, Family, Quantization, Scheme, compiled, decoder, scaling::Spectrum,
         };
-        use furiosa_opt_kernels::models::decoder::attention::{Geometry, qwen3::Size};
         use furiosa_opt_kernels::models::decoder::launch;
+        use furiosa_opt_kernels::models::decoder::{catalog::Geometry, qwen3::Size};
         use furiosa_opt_std::prelude::AxisName;
         use std::io;
 
@@ -197,7 +197,7 @@ pub mod qwen3 {
 
 pub mod llama {
     use crate::config::{self, Family};
-    use furiosa_opt_kernels::models::decoder::attention::{Geometry, llama::Size};
+    use furiosa_opt_kernels::models::decoder::{catalog::Geometry, llama::Size};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -309,7 +309,7 @@ pub mod llama {
         use crate::config::{
             Exclusion, Exclusions, Family, Scheme, compiled, decoder, scaling::Spectrum,
         };
-        use furiosa_opt_kernels::models::decoder::attention::{
+        use furiosa_opt_kernels::models::decoder::{
             Head,
             llama::fp8::{DEPTH, Size},
         };
@@ -376,7 +376,7 @@ pub mod llama {
         use crate::config::{
             Exclusion, Exclusions, Family, Scheme, compiled, decoder, scaling::Spectrum,
         };
-        use furiosa_opt_kernels::models::decoder::attention::{
+        use furiosa_opt_kernels::models::decoder::{
             Head,
             llama::nvfp4::{DEPTH, Size},
         };
@@ -446,7 +446,7 @@ pub mod mistral {
         self, Absent, Constant, Disabled, Family, Quantization, Scheme, Size, compiled, flattened,
         scaling,
     };
-    use furiosa_opt_kernels::models::decoder::attention::mistral::{
+    use furiosa_opt_kernels::models::decoder::mistral::{
         LAYERS, NORM_EPSILON, Quantized, SCORE_SCALE, Sizes,
     };
     use furiosa_opt_kernels::models::decoder::{Attention, Envelope, Query, Shape};
@@ -672,8 +672,9 @@ pub mod mistral {
 
 pub mod mixtral {
     use crate::config::{self, Family};
-    use furiosa_opt_kernels::models::decoder::attention::{
-        Chunks, Geometry,
+    use furiosa_opt_kernels::models::decoder::{
+        Chunks,
+        catalog::Geometry,
         mixtral::{ExpertCount, Selected, Size},
     };
     use furiosa_opt_kernels::ops::attention::gqa::Cache;
@@ -800,8 +801,9 @@ pub mod mixtral {
 
 pub mod olmoe {
     use crate::config::{self, Family};
-    use furiosa_opt_kernels::models::decoder::attention::{
-        Chunks, Geometry,
+    use furiosa_opt_kernels::models::decoder::{
+        Chunks,
+        catalog::Geometry,
         olmoe::{ExpertCount, Selected, Size},
     };
     use furiosa_opt_kernels::ops::attention::gqa::Cache;
@@ -945,8 +947,9 @@ pub mod olmoe {
 
 pub mod qwen3_moe {
     use crate::config::{self, Family};
-    use furiosa_opt_kernels::models::decoder::attention::{
-        Chunks, Geometry,
+    use furiosa_opt_kernels::models::decoder::{
+        Chunks,
+        catalog::Geometry,
         qwen3_moe::{EXPERTS, ExpertCount, Selected, Size},
     };
     use furiosa_opt_kernels::ops::attention::gqa::Cache;
@@ -1103,8 +1106,8 @@ pub mod qwen3_moe {
 
 pub mod deepseek_v2 {
     use crate::config::Family;
-    use furiosa_opt_kernels::models::decoder::attention::{
-        Geometry,
+    use furiosa_opt_kernels::models::decoder::{
+        catalog::Geometry,
         deepseek_v2::{
             Content, DENSE_LAYERS, ExpertCount, ExpertWidth, Latent, Rotary, Selected, SharedWidth,
             Size, Tokens,
@@ -1367,9 +1370,7 @@ pub mod gemma4 {
         self, Constant, Disabled, Enabled, Family, Literal, Positive, Quantization, Scheme, Size,
         compiled, scaling::Spectra,
     };
-    use furiosa_opt_kernels::models::decoder::attention::gemma4::{
-        FULL, ORDER, Quantized, SLIDING, Sizes,
-    };
+    use furiosa_opt_kernels::models::decoder::gemma4::{FULL, ORDER, Quantized, SLIDING, Sizes};
     use furiosa_opt_kernels::models::decoder::{Attention, Shape};
     use furiosa_opt_kernels::modules::generic::Branch;
     use furiosa_opt_kernels::ops::attention::gqa::Cache;
@@ -1629,11 +1630,11 @@ pub mod gemma4 {
 
 pub mod bamba {
     use crate::config::Family;
-    use furiosa_opt_kernels::models::decoder::attention::{Chunks, Geometry};
-    use furiosa_opt_kernels::models::decoder::hybrid::bamba::{
+    use furiosa_opt_kernels::models::decoder::bamba::{
         ATTENTION_LAYERS, Size,
         nine_billion::{Groups, Head, Heads, Intermediate, Kernel, Rotated, State},
     };
+    use furiosa_opt_kernels::models::decoder::catalog::{Chunks, Geometry};
     use furiosa_opt_kernels::ops::attention::gqa;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
@@ -1826,10 +1827,7 @@ pub mod bamba {
 
 pub mod mamba {
     use crate::config::Family;
-    use furiosa_opt_kernels::models::decoder::recurrent::{
-        Geometry,
-        mamba::{Size, axis},
-    };
+    use furiosa_opt_kernels::models::decoder::mamba::{Geometry, Size, axis};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use serde_json::Value;
@@ -1966,10 +1964,8 @@ pub mod mamba {
 
 pub mod mamba2 {
     use crate::config::Family;
-    use furiosa_opt_kernels::models::decoder::recurrent::{
-        Geometry,
-        mamba2::{Size, TIME_STEP_LIMIT, axis},
-    };
+    use furiosa_opt_kernels::models::decoder::mamba::Geometry;
+    use furiosa_opt_kernels::models::decoder::mamba2::{Size, TIME_STEP_LIMIT, axis};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;

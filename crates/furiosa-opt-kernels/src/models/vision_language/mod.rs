@@ -1,6 +1,6 @@
 //! Vision-language families and the catalog of multimodal compositions.
 
-use super::decoder::attention::MuseGlimmerBody;
+use super::decoder::catalog::MuseGlimmerBody;
 use crate::Module;
 use crate::modules::generic::{Branch, Either, Interleave, Layers};
 use crate::modules::{
@@ -33,7 +33,7 @@ pub type Emu3ForConditionalGeneration<
     ImageDecoder,
     const DEPTH: usize,
 > = (
-    super::decoder::attention::Qwen2ForCausalLM<
+    super::decoder::catalog::Qwen2ForCausalLM<
         Embedding,
         Qkv,
         Position,

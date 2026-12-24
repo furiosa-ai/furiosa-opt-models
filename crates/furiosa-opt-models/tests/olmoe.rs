@@ -8,7 +8,7 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_kernels::models::decoder::attention::olmoe::Size;
+use furiosa_opt_kernels::models::decoder::olmoe::Size;
 use furiosa_opt_models::LoadError;
 use furiosa_opt_models::config::Family;
 use safetensors::Dtype;

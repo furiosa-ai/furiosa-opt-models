@@ -1,8 +1,8 @@
 //! Qwen3-8B with block-scaled E4M3 projections: the catalog model a launch runs in that form.
 
 use super::{QueryHeads, Size};
-use crate::models::decoder::attention::Head;
-use crate::models::decoder::attention::extra_large::QWidth;
+use crate::models::decoder::Head;
+use crate::models::decoder::catalog::extra_large::QWidth;
 use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::launch;
 use crate::tensor::memory::Hbm;

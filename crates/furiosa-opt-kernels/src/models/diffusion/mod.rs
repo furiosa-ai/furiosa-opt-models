@@ -1,6 +1,6 @@
 //! Diffusion families, pipelines, codecs and the catalog of generation compositions.
 
-use super::decoder::attention::{
+use super::decoder::catalog::{
     MiMoAudioLLMModel, MingLLMModel, MiniCPMO45OmniTTSForConditionalGeneration,
     Qwen2_5OmniTalkerModel, Qwen3TTSTalkerForConditionalGeneration,
 };

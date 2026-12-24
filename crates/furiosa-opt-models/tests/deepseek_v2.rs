@@ -7,7 +7,7 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_kernels::models::decoder::attention::deepseek_v2::Size;
+use furiosa_opt_kernels::models::decoder::deepseek_v2::Size;
 use furiosa_opt_models::config::Family;
 use serde_json::json;
 

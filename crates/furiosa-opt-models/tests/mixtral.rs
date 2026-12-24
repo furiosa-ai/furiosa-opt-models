@@ -7,7 +7,7 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_kernels::models::decoder::attention::mixtral::Size;
+use furiosa_opt_kernels::models::decoder::mixtral::Size;
 use furiosa_opt_models::config::Family;
 use serde_json::json;
 

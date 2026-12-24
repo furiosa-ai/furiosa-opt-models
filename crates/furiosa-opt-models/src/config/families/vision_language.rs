@@ -93,7 +93,7 @@ pub mod gemma4_unified {
 
 pub mod llava {
     use crate::config::Family;
-    use furiosa_opt_kernels::models::decoder::attention::Geometry;
+    use furiosa_opt_kernels::models::decoder::catalog::Geometry;
     use furiosa_opt_kernels::models::vision_language::llava::Size;
     use serde::Deserialize;
     use std::io;
@@ -821,7 +821,7 @@ pub mod mllama {
 
 pub mod qwen3_vl {
     use crate::config::Family;
-    use furiosa_opt_kernels::models::decoder::attention::Geometry;
+    use furiosa_opt_kernels::models::decoder::catalog::Geometry;
     use furiosa_opt_kernels::models::vision_language::qwen3_vl::Size;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;

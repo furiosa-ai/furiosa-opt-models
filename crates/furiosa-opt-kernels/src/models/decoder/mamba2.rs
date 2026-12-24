@@ -6,10 +6,9 @@
 //! - The published size's head reads its embedding's table, and its residual rows stay in FP32.
 //! - [`Model`] is the catalog's composition, over the [`Mamba2ForCausalLM`] template.
 
-use super::mamba::{Body, CastEmbedding, Head, ResidualBranch};
+use super::mamba::{Body, CastEmbedding, Geometry, Head, ResidualBranch};
 use crate::Module;
 use crate::models::Scalar;
-use crate::models::decoder::recurrent::Geometry;
 use crate::modules::recurrent::{Channels, Convolution, History, Projected, Projection};
 use crate::modules::recurrent::{GateFirst, RmsNormGated};
 use crate::modules::{language, recurrent, residual};

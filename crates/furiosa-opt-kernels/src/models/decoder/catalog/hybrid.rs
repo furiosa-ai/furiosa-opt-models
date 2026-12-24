@@ -1,6 +1,6 @@
 //! Decoders that interleave attention with state-space or linear-attention mixers.
 
-use super::attention::Qwen2Layer;
+use super::Qwen2Layer;
 use crate::Module;
 use crate::modules::generic::{Either, Interleave};
 use crate::modules::{
@@ -8,8 +8,6 @@ use crate::modules::{
     transformer,
 };
 use furiosa_opt_std::prelude::{Device, DeviceSend};
-
-pub mod bamba;
 
 #[derive(DeviceSend)]
 pub struct ParallelMixer<Attention, Recurrent, Merge> {

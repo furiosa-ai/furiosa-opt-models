@@ -3,8 +3,8 @@
 //! and the first MLP operands with O. The native cache stage writes fresh BF16 K/V
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
 use crate::Module;
-use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::*};
 use crate::models::decoder::launch;
+use crate::models::decoder::{Head, KvHeads, llama::nvfp4::*};
 use crate::modules::language::{Backbone, Normalized};
 use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full::paged::Retained;

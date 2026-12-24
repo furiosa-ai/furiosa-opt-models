@@ -19,7 +19,7 @@ use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
 use std::io;
 
-use crate::models::decoder::attention::Geometry;
+use crate::models::decoder::catalog::Geometry;
 use crate::ops::attention::geometry::QueryGroups;
 use crate::ops::normalization::RmsNorm;
 use crate::tensor::cache::Blocks;

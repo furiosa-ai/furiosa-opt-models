@@ -9,7 +9,7 @@
 
 use crate::Module;
 use crate::Named;
-use crate::models::decoder::{self, attention::Geometry, form::ShardedAffine};
+use crate::models::decoder::{self, catalog::Geometry, form::ShardedAffine};
 use crate::models::vision_language::qwen3_vl;
 use crate::modules::generic::{Layers, Rolled};
 use crate::modules::{attention, language::Backbone, transformer};
@@ -156,8 +156,7 @@ type Heads<Width, Count, P, X> = decoder::Heads<
 >;
 
 /// Full-head rotation and grouped-query attention geometry.
-pub type Group =
-    decoder::Group<KvHeads, Head, Groups, QueryWidth, KvWidth, Head, decoder::attention::Chunks>;
+pub type Group = decoder::Group<KvHeads, Head, Groups, QueryWidth, KvWidth, Head, decoder::Chunks>;
 type Language = qwen3_vl::Size<"32B">;
 pub type Hidden = <Language as Geometry>::Hidden;
 pub type Intermediate = <Language as Geometry>::Intermediate;
@@ -166,7 +165,7 @@ pub type QueryWidth = <Language as Geometry>::Queries;
 pub(crate) type Head = <Language as Geometry>::Head;
 pub(crate) type KvHeads = <Language as Geometry>::KvHeads;
 
-pub type Queries = decoder::attention::qwen3::QueryHeads<Language>;
+pub type Queries = decoder::qwen3::QueryHeads<Language>;
 pub type KvWidth = crate::ops::attention::geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;
 
 axes![Vocabulary = 151936];

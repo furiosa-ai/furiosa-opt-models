@@ -1,7 +1,7 @@
 //! Mistral NeMo's dense decoder of separate query, key and value projections, sized by type data;
 //! every default is the served checkpoint, whose projections are independently scaled FP8.
 
-use crate::models::decoder::attention::{Qwen2ForCausalLM, Qwen2Layer};
+use crate::models::decoder::catalog::{Qwen2ForCausalLM, Qwen2Layer};
 use crate::models::decoder::{self, Attention, Envelope, Forms, Query, Shape, form};
 use crate::modules::{attention, language};
 use crate::ops::attention::gqa::Read;

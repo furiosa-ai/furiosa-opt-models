@@ -7,7 +7,7 @@
 
 use crate::Module;
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::attention::{Chunks, Geometry, Qwen2ForCausalLM};
+use crate::models::decoder::catalog::{Chunks, Geometry, Qwen2ForCausalLM};
 use crate::modules::feedforward::moe::Normalize;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;

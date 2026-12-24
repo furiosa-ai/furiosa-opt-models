@@ -28,11 +28,11 @@ A leaf that lacks a kernel still lets the model compile and load, but its first 
 Create the model type's file in its family's directory of `models/`, declare it in that directory's `mod.rs` with `pub mod <model type>;`, and bind the checkpoint's catalog architecture to existing modules at the checkpoint's dimensions:
 
 ```rust
---8<-- "crates/furiosa-opt-kernels/src/models/decoder/attention/mistral.rs:composition"
+--8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
 ```
 
 The config lives apart from the composition, in [`config/families/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/config/families/mod.rs) of `furiosa-opt-models`, and checks `config.json` against the compiled dimensions.
-A model type that `furiosa-opt-models` serves also declares each published size, as [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/attention/qwen3/mod.rs) does:
+A model type that `furiosa-opt-models` serves also declares each published size, as [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs) does:
 
 - Its classes are aliases over a size, the form of its projections, a placement, a KV cache form and a memory, such as `ForCausalLM<Size<"0.6B">, form::Affine, Parallel<1>, cache::Bf16, X>`.
 - Each size implements `Geometry`, the values its checkpoints declare, and `Decode`, how a call of it compiles.

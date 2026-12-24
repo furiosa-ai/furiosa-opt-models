@@ -14,10 +14,11 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::{Geometry, LlamaEmbeddingModel, Qwen2ForCausalLM};
+use super::catalog::{Geometry, LlamaEmbeddingModel, Qwen2ForCausalLM};
 use crate::Named;
-use crate::models::decoder::attention::{Chunks, Head, KvHeads, PaddedVocabulary, Windows};
-use crate::models::decoder::{Decode, Form, SliceForm, launch};
+use crate::models::decoder::{
+    Chunks, Decode, Form, Head, KvHeads, PaddedVocabulary, SliceForm, Windows, launch,
+};
 use crate::modules::attention::{self, NormalizedQkv};
 use crate::modules::language::{self, Greedy};
 use crate::modules::transformer;
@@ -274,7 +275,7 @@ pub type Qwen3ForRewardModel<
     Pool,
     Score,
     const DEPTH: usize,
-> = super::GPT2ForSequenceClassification<
+> = super::catalog::GPT2ForSequenceClassification<
     Embedding,
     attention::NormalizedQkv<Qkv, QueryNorm, KeyNorm>,
     Position,
@@ -406,7 +407,7 @@ type Ffn<S, P, X> = swiglu::Mlp<
 >;
 
 /// One layer of the catalog binding, `model.layers.N`: a subtree that loads alone.
-pub type Layer<S, P, C, X> = super::Qwen2Layer<
+pub type Layer<S, P, C, X> = super::catalog::Qwen2Layer<
     Heads<S, P, X>,
     Rotary<HeadOf<S>, HeadOf<S>, C>,
     Scatter,

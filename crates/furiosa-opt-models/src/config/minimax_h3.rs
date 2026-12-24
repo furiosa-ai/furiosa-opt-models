@@ -3,7 +3,7 @@
 
 use super::{self as schema, Constant, Family, Literal, Size};
 use crate::checkpoint::{Checkpoint, LoadError};
-use furiosa_opt_kernels::models::decoder::attention::Geometry;
+use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio, denoiser, embeddings, text, transformer, video,
 };

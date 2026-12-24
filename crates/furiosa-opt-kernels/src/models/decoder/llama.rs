@@ -7,8 +7,8 @@
 //! - The vocabulary compiles as 131072 rows, `vocab_size` 128256 padded; the head's bias lowers the
 //!   padded rows.
 
+use super::catalog::{Geometry, Head, KvHeads};
 use super::qwen3::{self, Front};
-use super::{Geometry, Head, KvHeads};
 use crate::models::decoder::Decode;
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::ops::normalization::RmsNorm;
