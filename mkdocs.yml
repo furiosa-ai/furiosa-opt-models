@@ -154,6 +154,9 @@ nav:
       - Embedding:
           - Qwen3:
               - models/qwen3-embedding.md
+      - Rust engine examples:
+          - K-EXAONE:
+              - models/k-exaone-nvfp4.md
       - Reranking and classification:
           - Qwen3:
               - models/qwen3-reranker.md

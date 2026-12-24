@@ -15,10 +15,12 @@ use crate::{
 };
 use furiosa_opt_std::prelude::*;
 pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};
+pub(crate) use residual::ReduceScatter;
 
 mod gather;
 pub mod packed;
 pub mod prefix;
+mod residual;
 
 /// Sum chip-local vectors in a fixed pairwise f32 order and replicate the result on every chip.
 #[derive(DeviceSend)]

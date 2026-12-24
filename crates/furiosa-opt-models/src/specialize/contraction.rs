@@ -570,7 +570,7 @@ struct RowTile {
 /// The listed row tiles of served shapes; a shape they lack takes [`derived`]'s.
 ///
 /// TODO: replace them by a cost-model rule calibrated on measurements; none records these values.
-const ROW_TILES: [RowTile; 22] = [
+const ROW_TILES: [RowTile; 24] = [
     RowTile {
         input: 128,
         output: 2048,
@@ -699,6 +699,17 @@ const ROW_TILES: [RowTile; 22] = [
         kept: 168,
         passes: 2,
     },
+    // K-EXAONE dense down and gate/up each fit in one 216 KiB
+    // weight slab per slice. Keep 32 input groups so the FP32 reduction
+    // tree stays unchanged when doubling the output width per pass.
+    RowTile {
+        input: 4608,
+        output: 6144,
+        half: 64,
+        parts: 32,
+        kept: 192,
+        passes: 1,
+    },
     RowTile {
         input: 5120,
         output: 5376,
@@ -730,6 +741,14 @@ const ROW_TILES: [RowTile; 22] = [
         parts: 64,
         kept: 224,
         passes: 4,
+    },
+    RowTile {
+        input: 6144,
+        output: 4608,
+        half: 64,
+        parts: 32,
+        kept: 144,
+        passes: 1,
     },
     RowTile {
         input: 7168,

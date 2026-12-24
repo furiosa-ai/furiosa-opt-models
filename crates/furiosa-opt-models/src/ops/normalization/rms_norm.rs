@@ -238,35 +238,42 @@ where
         device: &mut Device,
         input: &'x Live<DmTensor<bf16, Chips, m![1 # 2], S, m![{ P }, Head]>, R>,
     ) -> Self::Output {
-        let mean: DmTensor<f32, Chips, m![1 # 2], S, m![{ P }, 1 # 8]> =
+        input.with(Self::head_rows::<S, P, _>(
+            device,
+            input.value(),
+            |device| self.weight.tensor().to_dm(&mut device.tdma),
+        ))
+    }
+}
+
+impl<Head: AxisName, const EPSILON: usize, Chips: M, T> RmsNorm<Head, EPSILON, Chips, T> {
+    /// Apply the same per-head passes when adjacent slices hold distinct
+    /// gains. Supply a resident gain or issue the read alongside the root.
+    pub(crate) fn head_rows<S: M, P: M, C: M>(
+        device: &mut Device,
+        input: &DmTensor<bf16, Chips, C, S, m![{ P }, Head]>,
+        gain: impl FnOnce(&mut Device) -> DmTensor<bf16, Chips, C, S, m![Head]>,
+    ) -> DmTensor<bf16, Chips, C, S, m![{ P }, Head]> {
+        let mean: DmTensor<f32, Chips, C, S, m![{ P }, 1 # 8]> =
             Squares::<HeadLanes<P, Head>, Head, m![{ P }], m![1], EPSILON>::of(
                 &mut device.main,
-                input.value().view(),
+                input.view(),
             )
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
-        let inverse: VrfTensor<f32, Chips, m![1 # 2], S, m![{ P }, 1 # 8]> =
+        let inverse: VrfTensor<f32, Chips, C, S, m![{ P }, 1 # 8]> =
             Root::<m![{ P }], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
                 .to_vrf();
-        let weight: DmTensor<bf16, Chips, m![1 # 2], S, m![Head]> =
-            self.weight.tensor().to_dm(&mut device.tdma);
-        let weight: VrfTensor<f32, Chips, m![1 # 2], S, m![Head]> = device
+        let weight = gain(device);
+        let weight: VrfTensor<f32, Chips, C, S, m![Head]> = device
             .sub
             .begin(weight.view())
             .fetch::<m![Head / 16], m![Head % 16]>()
             .fetch_cast::<f32>()
             .collect::<m![Head / 8], m![Head % 8]>()
             .to_vrf();
-        input.with(
-            Scale::<HeadLanes<P, Head>>::of(
-                &mut device.main,
-                input.value().view(),
-                &inverse,
-                &weight,
-            )
-            .commit(),
-        )
+        Scale::<HeadLanes<P, Head>>::of(&mut device.main, input.view(), &inverse, &weight).commit()
     }
 }
 

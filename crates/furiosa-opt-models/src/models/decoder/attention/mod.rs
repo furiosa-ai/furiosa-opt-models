@@ -38,6 +38,7 @@ use furiosa_opt_std::prelude::*;
 use qwen3::Qwen3ForCausalLM;
 
 pub mod deepseek_v2;
+pub mod exaone_moe;
 pub mod gemma4;
 pub mod llama;
 pub mod mistral;

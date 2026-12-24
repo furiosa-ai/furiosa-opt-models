@@ -56,6 +56,10 @@ class FuriosaPlatform(Platform):
         from vllm.model_executor.models import ModelRegistry
 
         ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.recurrent:Bamba")
+        # K-EXAONE's checkpoint capitalizes MoE differently from vLLM's model class.
+        ModelRegistry.register_model(
+            "ExaoneMoEForCausalLM", "vllm.model_executor.models.exaone_moe:ExaoneMoeForCausalLM"
+        )
 
     @classmethod
     @override

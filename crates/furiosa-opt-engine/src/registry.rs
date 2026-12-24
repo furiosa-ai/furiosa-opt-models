@@ -13,7 +13,7 @@ use crate::diffusion::minimax_h3;
 use crate::encoder;
 use furiosa_opt_models::encoder as encoder_model;
 use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
-use furiosa_opt_models::models::decoder::attention::{llama, qwen3};
+use furiosa_opt_models::models::decoder::attention::{exaone_moe, llama, qwen3};
 use furiosa_opt_models::models::decoder::form;
 use furiosa_opt_models::models::decoder::launch;
 use furiosa_opt_models::models::vision_language::gemma4_unified;
@@ -94,7 +94,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Exaone4ForCausalLM", &[]),
     ("Exaone4_5_MTP", &[]),
     ("ExaoneForCausalLM", &[]),
-    ("ExaoneMoEForCausalLM", &[]),
+    (
+        "ExaoneMoEForCausalLM",
+        &[Implementation::of::<exaone_moe::ForCausalLM>()],
+    ),
     ("ExaoneMoEForCausalLMMTP", &[]),
     ("ExaoneMoeForCausalLM", &[]),
     ("ExaoneMoeMTP", &[]),
@@ -816,6 +819,8 @@ pub struct Implementation {
 #[derive(Debug)]
 enum Entry {
     Decoder {
+        chips: usize,
+        batch_invariant: bool,
         adapters: usize,
         serve: fn(Tiling) -> Box<dyn decoder::Served>,
     },
@@ -868,12 +873,15 @@ impl Implementation {
     {
         const {
             assert!(A::ADAPTERS == F::ADAPTERS);
+            assert!(A::CHIPS == F::CHIPS);
         }
         Self {
             size: A::SIZE,
             class: A::CLASS,
             scope: A::scope,
             entry: Entry::Decoder {
+                chips: A::CHIPS,
+                batch_invariant: F::BATCH_INVARIANT,
                 adapters: A::ADAPTERS,
                 serve: |tiling| match tiling {
                     Tiling::Adaptive => Box::new(decoder::Stateless::<A>::new(tiling)),
@@ -1071,9 +1079,19 @@ impl Implementation {
     /// The chip count of this implementation; it is not a global parallelism choice.
     pub fn chips(&self) -> usize {
         match self.entry {
-            Entry::Decoder { .. } | Entry::Encoder { .. } => 1,
-            Entry::Pipeline { chips, .. } => chips,
+            Entry::Encoder { .. } => 1,
+            Entry::Decoder { chips, .. } | Entry::Pipeline { chips, .. } => chips,
         }
+    }
+
+    pub(crate) fn supports_fixed_tiling(&self) -> bool {
+        matches!(
+            self.entry,
+            Entry::Decoder {
+                batch_invariant: true,
+                ..
+            }
+        )
     }
 
     /// The size, as the hub spells it.
