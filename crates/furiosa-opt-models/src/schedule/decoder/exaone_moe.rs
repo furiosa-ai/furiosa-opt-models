@@ -273,6 +273,56 @@ impl<F> Layer<F> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use crate::load::Checkpoint;
+    use crate::models::decoder::attention::exaone_moe::{Chips, Embeddings, Hidden, Tokens};
+    use furiosa_opt_std::prelude::*;
+
+    axes![Entries = 17, Samples = 4];
+
+    #[device(chip = 4)]
+    fn embed(
+        device: &mut Device,
+        embeddings: &Embeddings<Entries>,
+        tokens: &Tokens<Samples>,
+    ) -> HbmTensor<bf16, Chips, m![Samples, Hidden]> {
+        embeddings.forward(device, tokens)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn embedding_reassembles_checkpoint_columns() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::tensor::memory::Dtype;
+        let values = (0..Entries::SIZE * Hidden::SIZE)
+            .map(|at| bf16::from_f32((at % 251) as f32))
+            .collect::<Vec<_>>();
+        let mut source = Checkpoint::default();
+        source.insert(
+            "weight",
+            Dtype::BF16,
+            &[Entries::SIZE, Hidden::SIZE],
+            bf16::to_buf(&values),
+        )?;
+        let mut device = crate::tests::open(embed.topology());
+        let embeddings = source.load::<Embeddings<Entries>>(&mut device)?;
+        let ids = [16, 0, 11, 0];
+        let tokens: Tokens<Samples> =
+            HostTensor::<i32, m![{ Chips }, Samples]>::from_vec(ids.repeat(Chips::SIZE))
+                .to_hbm(&mut device.pdma)
+                .await?;
+        let output = launch(embed, (&mut device, &embeddings, &tokens))
+            .await?
+            .to_host::<m![{ Chips }, Samples, Hidden]>(&mut device.pdma)
+            .await?
+            .into_vec();
+        for (at, row) in output.chunks_exact(Hidden::SIZE).enumerate() {
+            let start = ids[at % Samples::SIZE] as usize * Hidden::SIZE;
+            assert_eq!(row, &values[start..start + Hidden::SIZE]);
+        }
+        Ok(())
+    }
+}
+
 fn add_shards<R: AxisName>(device: &mut Device, residual: &Rows<R>, partial: Rows<R>) -> Rows<R> {
     AllReduce::<Parallel<4>>::default().forward(device, (residual, partial))
 }
