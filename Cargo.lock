@@ -515,7 +515,11 @@ version = "0.1.0"
 dependencies = [
  "furiosa-opt-std",
  "half",
+ "memmap2",
+ "safetensors",
+ "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -15,6 +15,10 @@ furiosa-opt-std = { workspace = true }
 half = "2"
 
 [dev-dependencies]
+memmap2 = "0.9"
+safetensors = "=0.4.5"
+serde_json = "1"
+tracing = "0.1"
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
 
 [features]
