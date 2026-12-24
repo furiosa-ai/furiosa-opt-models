@@ -1,4 +1,4 @@
-"""Command-line interface (`optimize`, `certify`, `analyze`, `compare`, `diff`)."""
+"""Command-line interface (`optimize`, `optimize-visa`, `certify`, `analyze`, `compare`, `diff`)."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from .app import (
     compare,
     diff,
     optimize,
+    optimize_visa,
     run_cli,
 )
 from .io import CliError, ExitCode, RunContext
@@ -46,6 +47,7 @@ __all__ = [
     "io",
     "main",
     "optimize",
+    "optimize_visa",
     "run_cli",
     "schemas",
 ]

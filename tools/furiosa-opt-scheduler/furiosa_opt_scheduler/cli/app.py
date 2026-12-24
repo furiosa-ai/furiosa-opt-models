@@ -19,6 +19,7 @@ from .commands import (
     RunOpts,
     ScheduleCommands,
 )
+from .direct import optimize_visa
 from .io import CliError, ExitCode
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "diagnose",
     "diff",
     "optimize",
+    "optimize_visa",
     "run_cli",
 ]
 
@@ -49,6 +51,9 @@ def optimize(
 ) -> Result[CliResult, CliError]:
     """Runs `solve -> certify -> emit_rust`, optionally writing `--rust-out` and `--ir-out`."""
     return ScheduleCommands.optimize(schedule=schedule, visa=visa, opts=opts, outputs=outputs)
+
+
+app.command(optimize_visa)
 
 
 @app.command

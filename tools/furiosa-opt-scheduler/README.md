@@ -33,7 +33,7 @@ furiosa_opt_scheduler/
 │   ├── certify.py          # Independent TCB proof checker (zero `solver`/`csp`/`ortools` imports)
 │   └── analyze.py          # `F0..F4` floor hierarchy and counterfactual relaxation
 ├── refine/                 # `OpId`-keyed `compare(timeline, trace)` and cross-stage conservation `diff`
-└── cli/                    # `optimize`, `certify`, `analyze`, `compare`, and `diff` CLI commands
+└── cli/                    # `optimize`, `optimize-visa`, `certify`, `analyze`, `compare`, and `diff` CLI commands
 ```
 
 ## Install
@@ -54,6 +54,12 @@ furiosa-opt-scheduler optimize \
   --budget 35s \
   --import "crate::models::my_model::*" \
   --rust-out crates/furiosa-opt-models/src/generated/my_model.rs
+
+# Pick every `choice:<name>` arm of a compiler dump and emit them as Rust constants
+furiosa-opt-scheduler optimize-visa \
+  --visa kernel.visa.json \
+  --rust-out plan.rs \
+  --report-out decision.json
 
 # Independently certify a candidate schedule through the TCB
 furiosa-opt-scheduler certify \
