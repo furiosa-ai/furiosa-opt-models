@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from typing import TypeGuard
 
 import pytest
 
@@ -302,7 +303,13 @@ def test_unlisted_runtime_branch_takes_the_heavier_arm() -> None:
     one = [dma(0, fresh(10), (DRAM, MAIN))]
     three = [loop(1, const(3), [dma(0, fresh(11), (DRAM, MAIN))])]
     computed: Json = {"BinaryOp": ["Lt", {"Var": 5}, const(2)]}
-    for arms, expected in ((([], one), 1), ((one, []), 1), ((one, three), 3), ((three, one), 3)):
+    empty: list[Json] = []
+    for arms, expected in (
+        ((empty, one), 1),
+        ((one, empty), 1),
+        ((one, three), 3),
+        ((three, one), 3),
+    ):
         for condition in (computed, {"Var": 7}):
             assert len(graph_of(document([branch(condition, arms)])).events) == expected
     body = document([branch({"Var": 7}, (one, three))])
@@ -462,39 +469,71 @@ def test_cyclic_graph_is_refused() -> None:
 def recount(body: list[Json]) -> tuple[int, int, int]:
     """Counts `(macs, vector ops, dma bytes)` straight from the JSON, without the lowering."""
 
-    def size(node: Json) -> int:
-        ((tag, value),) = node.items()
-        assert isinstance(value, dict)
-        if tag in ("Symbol", "Broadcast"):
-            return int(value["size"])
-        inner = size(value["inner"])
-        return -(-inner // int(value["stride"])) if tag == "Stride" else int(value["modulo"])
+    def is_map(value: object) -> TypeGuard[Json]:
+        return isinstance(value, dict)
 
-    def elements(shape: Json) -> int:
-        maps = shape["mappings"]
-        assert isinstance(maps, dict)
+    def is_list(value: object) -> TypeGuard[list[object]]:
+        return isinstance(value, list)
+
+    def field(node: object, *keys: str) -> object:
+        for key in keys:
+            assert is_map(node)
+            node = node[key]
+        return node
+
+    def number(node: object, *keys: str) -> int:
+        value = field(node, *keys)
+        assert isinstance(value, int)
+        return value
+
+    def size(node: object) -> int:
+        assert is_map(node)
+        ((tag, value),) = node.items()
+        if tag in ("Symbol", "Broadcast"):
+            return number(value, "size")
+        inner = size(field(value, "inner"))
+        return -(-inner // number(value, "stride")) if tag == "Stride" else number(value, "modulo")
+
+    def elements(shape: object) -> int:
+        maps = field(shape, "mappings")
+        assert is_map(maps)
         return math.prod(size(node) for node in maps.values())
 
     macs = ops = moved = 0
     for st in body:
         kind = st["kind"]
-        assert isinstance(kind, dict)
+        assert is_map(kind)
         if "For" in kind:
-            trips = kind["For"]["end"]["Const"]["Int"]["U64"]
-            sub = recount(kind["For"]["inner"])
-            macs, ops, moved = (a + trips * b for a, b in zip((macs, ops, moved), sub, strict=True))
-        for tag, op in kind.get("TensorOp", {}).items():
-            args = op["args"]
+            trips = number(kind["For"], "end", "Const", "Int", "U64")
+            statements = field(kind["For"], "inner")
+            assert is_list(statements)
+            inner: list[Json] = []
+            for child in statements:
+                assert is_map(child)
+                inner.append(child)
+            dots, vectors, transfers = recount(inner)
+            macs += trips * dots
+            ops += trips * vectors
+            moved += trips * transfers
+        tensors = kind.get("TensorOp", {})
+        assert is_map(tensors)
+        for tag, op in tensors.items():
+            args = field(op, "args")
+            assert is_map(args)
             if tag == "Dma":
-                moved += elements(args["input_shape"]) * DTYPE_BYTES[args["input_element_type"]]
+                dtype = args["input_element_type"]
+                assert isinstance(dtype, str)
+                moved += elements(args["input_shape"]) * DTYPE_BYTES[dtype]
             elif args.get("contraction_args"):
-                macs += elements(args["contraction_args"]["computation_shape"])
+                macs += elements(field(args, "contraction_args", "computation_shape"))
             else:
-                ops += math.prod(
-                    ax["Axis"]["axis"]["size"]
-                    for _, axes in args["ve_args"]["vau"]["input_shape"]["shape"]
-                    for ax in axes
-                )
+                levels = field(args, "ve_args", "vau", "input_shape", "shape")
+                assert is_list(levels)
+                factors: list[int] = []
+                for level in levels:
+                    assert is_list(level) and is_list(level[1])
+                    factors.extend(number(ax, "Axis", "axis", "size") for ax in level[1])
+                ops += math.prod(factors)
     return macs, ops, moved
 
 
