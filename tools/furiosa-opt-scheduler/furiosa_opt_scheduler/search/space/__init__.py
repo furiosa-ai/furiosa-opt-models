@@ -17,9 +17,23 @@ from .proof import reduce_space as reduce_space
 from .sequence import fold_tiles, hoistable_ops, loop_nests, shift_caps
 
 __all__ = [
-    "AxisRange", "Envelope", "LayoutChoice", "Proof", "TransferKind", "dedup_space",
-    "filter_space", "fold_tiles", "hoistable_ops", "legal_methods", "loop_nests", "of_space",
-    "pure_space", "reduce_space", "shift_caps", "tensor_choices", "transfer_alternatives",
+    "AxisRange",
+    "Envelope",
+    "LayoutChoice",
+    "Proof",
+    "TransferKind",
+    "dedup_space",
+    "filter_space",
+    "fold_tiles",
+    "hoistable_ops",
+    "legal_methods",
+    "loop_nests",
+    "of_space",
+    "pure_space",
+    "reduce_space",
+    "shift_caps",
+    "tensor_choices",
+    "transfer_alternatives",
 ]
 
 

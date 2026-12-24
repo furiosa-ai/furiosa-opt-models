@@ -1,4 +1,5 @@
 """Search-space `Proof` monoid, `Envelope`, and lossless `Space[T, Proof]` combinators."""
+
 from __future__ import annotations
 
 import math
@@ -12,36 +13,65 @@ from ...ir.visa.control import Launch
 from ...space import Space
 
 __all__ = [
-    "AxisRange", "Envelope", "Funnel", "Nogood", "Proof",
-    "dedup_space", "filter_space", "of_space", "pure_space", "reduce_space",
+    "AxisRange",
+    "Envelope",
+    "Funnel",
+    "Nogood",
+    "Proof",
+    "dedup_space",
+    "filter_space",
+    "of_space",
+    "pure_space",
+    "reduce_space",
     "uncovered_launch_witnesses",
 ]
 T = TypeVar("T")
+
+
 class AxisRange(NamedTuple):
     axis: str
     span: range
+
+
 @dataclass(frozen=True, slots=True)
 class Envelope:
     axes: tuple[AxisRange, ...]
     launches: tuple[tuple[tuple[tuple[str, int], ...], Launch], ...] = ()
-    def __init__(self, axes: Sequence[AxisRange | tuple[str, range]] = (),
-                 launches: Sequence[tuple[tuple[tuple[str, int], ...], Launch]] = ()) -> None:
-        object.__setattr__(self, "axes", tuple(
-            x if isinstance(x, AxisRange) else AxisRange(*x) for x in axes))
+
+    def __init__(
+        self,
+        axes: Sequence[AxisRange | tuple[str, range]] = (),
+        launches: Sequence[tuple[tuple[tuple[str, int], ...], Launch]] = (),
+    ) -> None:
+        object.__setattr__(
+            self, "axes", tuple(x if isinstance(x, AxisRange) else AxisRange(*x) for x in axes)
+        )
         object.__setattr__(self, "launches", tuple(launches))
+
     def launch_for(self, axes: tuple[tuple[str, int], ...]) -> Launch | None:
         ax = dict(axes)
         return next((ln for k, ln in self.launches if all(ax.get(a) == v for a, v in k)), None)
+
     def corners(self) -> tuple[Shape, ...]:
-        vs = [[(e.axis, e.span.start)] if len(e.span) <= 1
-              else [(e.axis, e.span.start), (e.axis, e.span.stop - 1)] for e in self.axes]
-        return (tuple(Shape(c, self.launch_for(c)) for c in product(*vs))
-                if vs else (Shape((), self.launch_for(())),))
+        vs = [
+            [(e.axis, e.span.start)]
+            if len(e.span) <= 1
+            else [(e.axis, e.span.start), (e.axis, e.span.stop - 1)]
+            for e in self.axes
+        ]
+        return (
+            tuple(Shape(c, self.launch_for(c)) for c in product(*vs))
+            if vs
+            else (Shape((), self.launch_for(())),)
+        )
+
     def span_of(self, axis: str) -> range | None:
         lo = axis.lower()
         return next((e.span for e in self.axes if e.axis == axis or e.axis.lower() == lo), None)
+
     def max_extent(self, axis: str, fallback: int = 1) -> int:
         return max(1, sp.stop - 1) if (sp := self.span_of(axis)) and len(sp) > 0 else fallback
+
     def min_extent(self, axis: str, fallback: int = 1) -> int:
         sp = self.span_of(axis)
         return (sp.start if len(sp) > 0 else 0) if sp is not None else fallback
@@ -106,21 +136,15 @@ def uncovered_launch_witnesses(env: Envelope) -> tuple[tuple[tuple[str, int], ..
             min_free = next((x for x in range(lo, hi + 1) if x not in ment), None)
             max_free = next((x for x in range(hi, lo - 1, -1) if x not in ment), None)
             asc = tuple(sorted({*ment, *(() if min_free is None else (min_free,))}))
-            desc = tuple(
-                sorted({*ment, *(() if max_free is None else (max_free,))}, reverse=True)
-            )
+            desc = tuple(sorted({*ment, *(() if max_free is None else (max_free,))}, reverse=True))
             ax_bounds.append((e.axis, asc, desc))
 
         if len(free) <= 3:
-            dirs: tuple[tuple[bool, ...], ...] = tuple(
-                product((False, True), repeat=len(free))
-            )
+            dirs: tuple[tuple[bool, ...], ...] = tuple(product((False, True), repeat=len(free)))
         else:
             base_min = (False,) * len(free)
             base_max = (True,) * len(free)
-            flips = tuple(
-                tuple(i == j for j in range(len(free))) for i in range(len(free))
-            )
+            flips = tuple(tuple(i == j for j in range(len(free))) for i in range(len(free)))
             dirs = (base_min, base_max, *flips)
 
         for d_vec in dirs:
@@ -171,6 +195,8 @@ def uncovered_launch_witnesses(env: Envelope) -> tuple[tuple[tuple[str, int], ..
                     seen.add(coords)
                     out.append(coords)
     return tuple(out)
+
+
 @dataclass(frozen=True, slots=True)
 class Funnel:
     raw: int = 0
@@ -184,32 +210,52 @@ class Funnel:
     active: int = 0
     deferred: int = 0
     reopened: int = 0
+
     def combine(self, o: Funnel) -> Funnel:
         return Funnel(*(getattr(self, f.name) + getattr(o, f.name) for f in fields(self)))
+
+
 @dataclass(frozen=True, slots=True)
 class Nogood:
     keys: frozenset[str]
+
     def matches(self, live: frozenset[str]) -> bool:
         return bool(self.keys) and self.keys <= live
+
+
 @dataclass(frozen=True, slots=True)
 class Proof:
     lower: float = math.inf
     nogoods: frozenset[Nogood] = frozenset()
     funnel: Funnel = Funnel()
     reasons: tuple[str, ...] = ()
+
     def combine(self, other: Proof) -> Proof:
-        return Proof(min(self.lower, other.lower), self.nogoods | other.nogoods,
-                     self.funnel.combine(other.funnel),
-                     tuple(dict.fromkeys((*self.reasons, *other.reasons))))
+        return Proof(
+            min(self.lower, other.lower),
+            self.nogoods | other.nogoods,
+            self.funnel.combine(other.funnel),
+            tuple(dict.fromkeys((*self.reasons, *other.reasons))),
+        )
+
+
 def pure_space(item: T) -> Space[T, Proof]:
     return Space.pure(item, Proof(funnel=Funnel(raw=1)))
+
+
 def of_space(items: Iterable[T]) -> Space[T, Proof]:
     return Space.of(tup := tuple(items), Proof(funnel=Funnel(raw=len(tup))))
+
+
 def filter_space(
     sp: Space[T, Proof], p: Callable[[T], bool], r: Callable[[T], str]
 ) -> Space[T, Proof]:
     return sp.filter(p, lambda item: Proof(reasons=(r(item),)))
+
+
 def dedup_space(sp: Space[T, Proof], key: Callable[[T], Hashable]) -> Space[T, Proof]:
     return sp.dedup(key, lambda _item: Proof(funnel=Funnel(canonical=1)))
+
+
 def reduce_space(sp: Space[T, Proof], dom: Callable[[T, T], bool]) -> Space[T, Proof]:
     return sp.reduce(dom, lambda _w, _l: Proof(funnel=Funnel(bound=1, dominated=1)))

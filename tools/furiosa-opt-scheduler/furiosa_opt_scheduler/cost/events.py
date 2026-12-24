@@ -185,6 +185,7 @@ def expand(
         next_slot -= 1
         dm_sz[sid] = dm_sz.get(like, 0)
         return sid
+
     it_cache: dict[tuple[sc.OpId, tuple[str, int] | None], tuple[work.Item, ...]] = {}
     ctrl_deps: list[tuple[int, ...]] = []
     peak_mem = visa.static
@@ -208,10 +209,12 @@ def expand(
         if (cached := it_cache.get(ck)) is None:
             bound = (
                 eval_body(ow.control, shape.launch, visa.digest)
-                if ow is not None and ow.control and shape.launch is not None else None
+                if ow is not None and ow.control and shape.launch is not None
+                else None
             )
             leaves = (
-                bound.value if isinstance(bound, Ok)
+                bound.value
+                if isinstance(bound, Ok)
                 else resolve_op_items(st, visa, schedule, extents, target)
             )
             ts = TileScale.for_op(
@@ -230,13 +233,17 @@ def expand(
                 if isinstance(s_it, work.Dpe) and isinstance(st.method, mt.DirectMethod):
                     s_it = replace(s_it, fetch=None)
                 elif (
-                    isinstance(s_it, work.Dpe) and isinstance(st.method, mt.SwitchMethod)
+                    isinstance(s_it, work.Dpe)
+                    and isinstance(st.method, mt.SwitchMethod)
                     and isinstance(sw := st.method.switch, mt.Broadcast1 | mt.TransposedBroadcast1)
                     and (
-                        s_it.fetch is None or s_it.fetch.config != sw.kind
-                        or s_it.fetch.slice0 != sw.slice0 or s_it.fetch.slice1 != sw.slice1
+                        s_it.fetch is None
+                        or s_it.fetch.config != sw.kind
+                        or s_it.fetch.slice0 != sw.slice0
+                        or s_it.fetch.slice1 != sw.slice1
                     )
-                    and st.args and isinstance(st.args[0], sc.Val)
+                    and st.args
+                    and isinstance(st.args[0], sc.Val)
                 ):
                     raw_a = schedule.values.get(st.args[0].val)
                     a_dm = raw_a.data if isinstance(raw_a, sc.Scaled) else raw_a
@@ -300,7 +307,9 @@ def expand(
                 case sc.Fold(axis=ax, tile=t, var=var, carries=carries, body=body):
                     trips = fold_trips(st, extents, loop_vals, schedule, shape.launch)
                     c_evs = tuple(
-                        ev for b in (st.start, st.end) if isinstance(b, sc.Count)
+                        ev
+                        for b in (st.start, st.end)
+                        if isinstance(b, sc.Count)
                         for ev in producers.get(b.value, ())
                     )
                     if c_evs:

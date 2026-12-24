@@ -82,9 +82,7 @@ def build_precedences(
         return isinstance(inner, Trf) and 2 * inner.slice_size() < trf_cap
 
     rf_prods = frozenset(
-        int(op.id)
-        for op in ops
-        if any(needs_rf_war(schedule.values[v]) for v in op.outs)
+        int(op.id) for op in ops if any(needs_rf_war(schedule.values[v]) for v in op.outs)
     )
     dm_prods = frozenset(
         int(op.id)
@@ -96,9 +94,7 @@ def build_precedences(
         )
     )
     pp_trf_prods = frozenset(
-        int(op.id)
-        for op in ops
-        if any(is_ping_pong_trf(schedule.values[v]) for v in op.outs)
+        int(op.id) for op in ops if any(is_ping_pong_trf(schedule.values[v]) for v in op.outs)
     )
     first_pp_cons: dict[int, int] = {}
     for op in ops:
@@ -114,9 +110,7 @@ def build_precedences(
     seen_p: dict[tuple[int, int], Precedence] = {}
     guarded_p: list[Precedence] = []
 
-    def add_p(
-        src: int, dst: int, dist: int, cons_layouts: frozenset[int] | None = None
-    ) -> None:
+    def add_p(src: int, dst: int, dist: int, cons_layouts: frozenset[int] | None = None) -> None:
         if src == dst and dist == 0:
             return
         key = (src, dst)
@@ -244,6 +238,7 @@ def build_precedences(
             for member in f_ops:
                 if (member, ext_c) not in seen_p:
                     seen_p[(member, ext_c)] = Precedence(member, ext_c, None, 0, ShiftScope.NONE)
+
     # Preserve same-block relative order across nested `Fold`/`Branch` barriers (cannot reorder),
     # while allowing pure input-only ops to hoist across sibling folds under shift-partition rank.
     def emit_blk_barrier(p_o: int, c_o: int) -> None:
@@ -434,12 +429,7 @@ def build_precedences(
                 for v in op.outs
             )
         ):
-            c_pos = [
-                op_pos[r]
-                for out_v in op.outs
-                for r in readers.get(out_v, ())
-                if r in op_pos
-            ]
+            c_pos = [op_pos[r] for out_v in op.outs for r in readers.get(out_v, ()) if r in op_pos]
             if c_pos:
                 by_fold_wt.setdefault(seq_v.fold_of.get(op.id), []).append((min(c_pos), oid))
     for w_list in by_fold_wt.values():
@@ -447,13 +437,9 @@ def build_precedences(
         for idx_a, (ca, wa) in enumerate(w_list):
             for cb, wb in w_list[idx_a + 1 :]:
                 if ca < cb and (wa, wb) not in seen_p and (wb, wa) not in seen_p:
-                    seen_p[(wa, wb)] = Precedence(
-                        wa, wb, None, 0, ShiftScope.BOTH, barrier=False
-                    )
+                    seen_p[(wa, wb)] = Precedence(wa, wb, None, 0, ShiftScope.BOTH, barrier=False)
 
-    final_guarded = tuple(
-        g for g in guarded_p if (g.producer, g.consumer) not in seen_p
-    )
+    final_guarded = tuple(g for g in guarded_p if (g.producer, g.consumer) not in seen_p)
     return (*seen_p.values(), *final_guarded)
 
 

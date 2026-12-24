@@ -1,4 +1,5 @@
 """Axis 3 (`Method`) monadic space: intersect supported `ExecMethod`s with realized ports."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping as PyMapping
@@ -18,6 +19,7 @@ from .proof import Proof, dedup_space, filter_space, of_space, pure_space
 
 __all__ = ["legal_methods"]
 
+
 def legal_methods(
     op: Op,
     layout: opd.LayoutChoice,
@@ -32,6 +34,7 @@ def legal_methods(
     has_dpe = op.is_contract or any(isinstance(it, work.Dpe) for it in items)
     out_l = layout.out_layout
     main_u, sub_u = work.ComputeUnit.MAIN, work.ComputeUnit.SUB
+
     def route_dm(s: Dm, d: Dm | Vrf) -> mt.SwitchConfig | None:
         eff = {**s.axis_sizes(), **d.axis_sizes()}
         cl_ok = s.cluster == d.cluster or (
@@ -40,24 +43,37 @@ def legal_methods(
             and s.cluster.size >= d.cluster.allocated(eff)
         )
         return leg.switch_transfer_legal(s, d, mach, eff) if cl_ok else None
+
     if has_dpe:
         if isinstance(op.method, mt.SwitchMethod):
             return pure_space(mt.SwitchMethod(tu=main_u, switch=op.method.switch))
         vs = tuple(layout.in_layouts.values())
         a_dm = next((v.data for v in vs if isinstance(v, Scaled) and isinstance(v.data, Dm)), None)
         w_tr = next((v.data for v in vs if isinstance(v, Scaled) and isinstance(v.data, Trf)), None)
-        if a_dm and w_tr and a_dm.slice != w_tr.slice and (
-            sw := rm.switch_weight_config(a_dm, w_tr, {**a_dm.axis_sizes(), **w_tr.axis_sizes()},
-                                          mach)):
+        if (
+            a_dm
+            and w_tr
+            and a_dm.slice != w_tr.slice
+            and (
+                sw := rm.switch_weight_config(
+                    a_dm, w_tr, {**a_dm.axis_sizes(), **w_tr.axis_sizes()}, mach
+                )
+            )
+        ):
             return pure_space(mt.SwitchMethod(tu=main_u, switch=sw))
         return pure_space(mt.DirectMethod(tu=main_u))
     if layout.source is not None and isinstance(out_l, Vrf):
         st = layout.in_layouts.get(layout.source)
-        if (any(isinstance(i, work.Switch) for i in items) and isinstance(st, Scaled)
-                and isinstance(st.scale, Dm)):
-            return (pure_space(mt.SwitchMethod(tu=sub_u, switch=sw))
-                    if (sw := route_dm(st.scale, out_l)) is not None
-                    else Space.of((), Proof(reasons=(f"{op.tag}:no_scale_switch",))))
+        if (
+            any(isinstance(i, work.Switch) for i in items)
+            and isinstance(st, Scaled)
+            and isinstance(st.scale, Dm)
+        ):
+            return (
+                pure_space(mt.SwitchMethod(tu=sub_u, switch=sw))
+                if (sw := route_dm(st.scale, out_l)) is not None
+                else Space.of((), Proof(reasons=(f"{op.tag}:no_scale_switch",)))
+            )
         return pure_space(mt.DirectMethod(tu=sub_u))
     if op.is_transfer:
         in_vts = tuple(layout.in_layouts.values())
@@ -79,9 +95,7 @@ def legal_methods(
     if op.is_transfer and isinstance(op.method, mt.SwitchMethod) and len(val_args) != 1:
         return Space.of((), Proof(reasons=(f"{op.tag}:switch_requires_single_val",)))
     sv_raw = (
-        layout.in_layouts.get(val_args[0].val)
-        if op.is_transfer and len(val_args) == 1
-        else None
+        layout.in_layouts.get(val_args[0].val) if op.is_transfer and len(val_args) == 1 else None
     )
     ir, bounds = scope if scope is not None else (None, None)
     loop_b = opd.op_loop_bounds(ir, op.id, bounds) if ir is not None and idx_args else None
@@ -125,8 +139,11 @@ def legal_methods(
                 return Space.of((), Proof(reasons=(f"{op.tag}:direct_slice_mismatch",)))
     if sv is not None and isinstance(out_l, Vrf) and isinstance(op.method, mt.TdmaMethod):
         return Space.of((), Proof(reasons=(f"{op.tag}:tdma_to_vrf_unsupported",)))
-    dual = (op.is_transfer and not any(isinstance(v, Scaled) for v in layout.in_layouts.values())
-            and isinstance(out_l, Dm | Trf))
+    dual = (
+        op.is_transfer
+        and not any(isinstance(v, Scaled) for v in layout.in_layouts.values())
+        and isinstance(out_l, Dm | Trf)
+    )
     is_quantize = (
         op.is_transfer
         and sv is not None
@@ -138,17 +155,27 @@ def legal_methods(
     cands: list[mt.ExecMethod] = [op.method]
     if isinstance(op.method, mt.SwitchMethod):
         sw = op.method.switch
-        if sv is not None and isinstance(out_l, Dm | Vrf) and (
-            s_dm := sv if isinstance(sv, Dm) else (
-                sv.scale if isinstance(sv, Scaled) and isinstance(sv.scale, Dm) else None)):
+        if (
+            sv is not None
+            and isinstance(out_l, Dm | Vrf)
+            and (
+                s_dm := sv
+                if isinstance(sv, Dm)
+                else (sv.scale if isinstance(sv, Scaled) and isinstance(sv.scale, Dm) else None)
+            )
+        ):
             if (sw_r := route_dm(s_dm, out_l)) is None:
                 return Space.of((), Proof(reasons=(f"{op.tag}:illegal_switch_route",)))
             sw = sw_r
             cands[:] = [mt.SwitchMethod(tu=op.method.tu, switch=sw_r)]
         elif (
-            sv is not None and isinstance(sv, Scaled) and isinstance(out_l, Scaled)
-            and isinstance(sv.data, Dm) and isinstance(sv.scale, Dm)
-            and isinstance(out_l.data, Dm) and isinstance(out_l.scale, Dm)
+            sv is not None
+            and isinstance(sv, Scaled)
+            and isinstance(out_l, Scaled)
+            and isinstance(sv.data, Dm)
+            and isinstance(sv.scale, Dm)
+            and isinstance(out_l.data, Dm)
+            and isinstance(out_l.scale, Dm)
         ):
             if (sw_d := route_dm(sv.data, out_l.data)) is None or route_dm(
                 sv.scale, out_l.scale
@@ -186,17 +213,31 @@ def legal_methods(
                     sw_c = None
                 else:
                     sw_c = route_dm(sp[0], dp[0])
-            elif (sp[1] is not None and dp[1] is not None and isinstance(sv, Scaled)
-                  and isinstance(out_l, Scaled) and sv.format == out_l.format
-                  and (c_d := route_dm(sp[0], dp[0])) is not None
-                  and route_dm(sp[1], dp[1]) is not None):
+            elif (
+                sp[1] is not None
+                and dp[1] is not None
+                and isinstance(sv, Scaled)
+                and isinstance(out_l, Scaled)
+                and sv.format == out_l.format
+                and (c_d := route_dm(sp[0], dp[0])) is not None
+                and route_dm(sp[1], dp[1]) is not None
+            ):
                 sw_c = c_d
         if sw_c is not None:
             cands.extend(mt.SwitchMethod(tu=u, switch=sw_c) for u in (sub_u, main_u))
         if sp is not None and dp is not None and sp[0].cluster != dp[0].cluster:
             cands.append(mt.HbmMulticastMethod())
-    return dedup_space(filter_space(
-        of_space(cands),
-        lambda m: not (has_dpe and isinstance(m, mt.DirectMethod | mt.SwitchMethod)
-                       and m.tu is not main_u),
-        lambda m: f"{op.tag}:illegal_method:{m.kind}"), lambda m: m.model_dump_json())
+    return dedup_space(
+        filter_space(
+            of_space(cands),
+            lambda m: (
+                not (
+                    has_dpe
+                    and isinstance(m, mt.DirectMethod | mt.SwitchMethod)
+                    and m.tu is not main_u
+                )
+            ),
+            lambda m: f"{op.tag}:illegal_method:{m.kind}",
+        ),
+        lambda m: m.model_dump_json(),
+    )

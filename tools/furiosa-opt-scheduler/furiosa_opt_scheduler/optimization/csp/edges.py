@@ -87,9 +87,7 @@ def add_precedences(
                     enforce_if(model.add(mv.shifts[pr.consumer] > 0), c_pos)
                     enforce_if(model.add(mv.shifts[pr.consumer] == 0), c_pos.negated())
                     l_cp = (
-                        bool_and(model, act, c_pos, f"sbcp_g_{p_idx}")
-                        if act is not None
-                        else c_pos
+                        bool_and(model, act, c_pos, f"sbcp_g_{p_idx}") if act is not None else c_pos
                     )
                     enforce_rank(pr.producer, pr.consumer, l_cp, f"sb_rp_{p_idx}")
                 elif c_z and not p_z:
@@ -97,9 +95,7 @@ def add_precedences(
                     enforce_if(model.add(mv.shifts[pr.producer] > 0), p_pos)
                     enforce_if(model.add(mv.shifts[pr.producer] == 0), p_pos.negated())
                     l_pp = (
-                        bool_and(model, act, p_pos, f"sbpp_g_{p_idx}")
-                        if act is not None
-                        else p_pos
+                        bool_and(model, act, p_pos, f"sbpp_g_{p_idx}") if act is not None else p_pos
                     )
                     enforce_rank(pr.consumer, pr.producer, l_pp, f"sb_rc_{p_idx}")
                 elif not p_z and not c_z:
@@ -112,14 +108,10 @@ def add_precedences(
                     enforce_if(model.add(sh_p > sh_c), p_gt)
                     enforce_if(model.add(sh_p == sh_c), p_eq)
                     l_lt = (
-                        bool_and(model, act, p_lt, f"sblt_g_{p_idx}")
-                        if act is not None
-                        else p_lt
+                        bool_and(model, act, p_lt, f"sblt_g_{p_idx}") if act is not None else p_lt
                     )
                     l_gt = (
-                        bool_and(model, act, p_gt, f"sbgt_g_{p_idx}")
-                        if act is not None
-                        else p_gt
+                        bool_and(model, act, p_gt, f"sbgt_g_{p_idx}") if act is not None else p_gt
                     )
                     enforce_rank(pr.producer, pr.consumer, l_lt, f"sb_rlt_{p_idx}")
                     enforce_rank(pr.consumer, pr.producer, l_gt, f"sb_rgt_{p_idx}")
@@ -181,14 +173,10 @@ def add_precedences(
                         else both_z
                     )
                     l_lt = (
-                        bool_and(model, act, p_lt, f"bltg_{p_idx}_{s}")
-                        if act is not None
-                        else p_lt
+                        bool_and(model, act, p_lt, f"bltg_{p_idx}_{s}") if act is not None else p_lt
                     )
                     l_gt = (
-                        bool_and(model, act, p_gt, f"bgtg_{p_idx}_{s}")
-                        if act is not None
-                        else p_gt
+                        bool_and(model, act, p_gt, f"bgtg_{p_idx}_{s}") if act is not None else p_gt
                     )
                     enforce_if(model.add(p_en <= c_st), l_bz)
                     if s == 0:
@@ -267,9 +255,7 @@ def add_precedences(
                     enforce_if(model.add(sh_p == sh_c), same)
                     enforce_if(model.add(sh_p != sh_c), same.negated())
                     l_eq = (
-                        bool_and(model, act, same, f"peq_{p_idx}_{s}")
-                        if act is not None
-                        else same
+                        bool_and(model, act, same, f"peq_{p_idx}_{s}") if act is not None else same
                     )
                     enforce_if(model.add(p_en <= c_st), l_eq)
                     if s == 0:
@@ -298,9 +284,7 @@ def add_precedences(
                     enforce_if(model.add(ds == k), fl)
                     enforce_if(model.add(ds != k), fl.negated())
                     l_k = (
-                        bool_and(model, act, fl, f"pak_{p_idx}_{s}_{k}")
-                        if act is not None
-                        else fl
+                        bool_and(model, act, fl, f"pak_{p_idx}_{s}_{k}") if act is not None else fl
                     )
                     enforce_if(model.add(p_en - c_st <= (k + pr.distance) * per_s), l_k)
                     if s == 0 and k + pr.distance == 0:
@@ -360,9 +344,7 @@ def add_edge_transfers(
         if u is not None and e_seg is not None and mv.seg_of.get(u) == e_seg:
             model.add_implication(act, item_before_lit(model, (False, u), (True, eid), mv))
         same_ew_seg = e_seg is not None and mv.seg_of.get(w) == e_seg
-        same_ew_h = (
-            item_same_hoist_lit(model, (True, eid), (False, w), mv) if same_ew_seg else None
-        )
+        same_ew_h = item_same_hoist_lit(model, (True, eid), (False, w), mv) if same_ew_seg else None
         for s in range(mv.num_shapes):
             t_durs = [(t, e_map[(t, lu, lw, plan_idx)][s].duration_ticks) for t in avail_tiles]
             if len({d for _, d in t_durs}) == 1:

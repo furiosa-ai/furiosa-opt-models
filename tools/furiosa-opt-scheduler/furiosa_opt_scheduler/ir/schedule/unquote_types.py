@@ -18,13 +18,15 @@ __all__ = [
     "pack_tuple",
 ]
 
-TYPED_METHOD_OPS = frozenset({
-    "Transfer",
-    "Contract",
-    "Peer",
-    "transfer::Gather",
-    "transfer::Scatter",
-})
+TYPED_METHOD_OPS = frozenset(
+    {
+        "Transfer",
+        "Contract",
+        "Peer",
+        "transfer::Gather",
+        "transfer::Scatter",
+    }
+)
 METHOD_ONLY_OPS = frozenset({"Add", "SwiGlu", "Normalize"})
 
 
@@ -202,9 +204,7 @@ class InputTyping:
             param_bounds.append(f"{pname}: {trait}")
 
         generic_set = frozenset(type_params)
-        val_type = {
-            v: root_param.get(find(v), f"mapping::{val_alias[v]}") for v in schedule.values
-        }
+        val_type = {v: root_param.get(find(v), f"mapping::{val_alias[v]}") for v in schedule.values}
         bounds: list[str] = []
         seen_bounds: set[str] = set()
         for cv in count_vals:

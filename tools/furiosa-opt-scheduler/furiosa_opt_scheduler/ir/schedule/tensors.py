@@ -313,14 +313,9 @@ class DeviceTensor(StrictModel):
                 if isinstance(el, Pair) and axis not in el.left.axes():
                     rt_new, capped = cap_stride(el.right)
                     if capped:
-                        upd["element"] = Pair(
-                            left=over, right=Pair(left=el.left, right=rt_new)
-                        )
+                        upd["element"] = Pair(left=over, right=Pair(left=el.left, right=rt_new))
         elif new < old and old % new == 0:
-            was_full = (
-                isinstance(self, Dm | Vrf)
-                and self.slice.allocated() == CLUSTER_SLICE_LIMIT
-            )
+            was_full = isinstance(self, Dm | Vrf) and self.slice.allocated() == CLUSTER_SLICE_LIMIT
             upd = {
                 k: m if (isinstance(self, Trf) and k == "element") else collapse(m)
                 for k, m in upd.items()

@@ -561,10 +561,10 @@ def test_check7_exp8_fold_boundary_rf_carry_fails_inside_and_passes_outside() ->
             TensorVars({sc.OpId(0): lc, sc.OpId(1): lc, sc.OpId(2): lc}, ()),
             MethodVars({sc.OpId(0): mc, sc.OpId(1): mc, sc.OpId(2): mc}),
         )
+
         def t_k(oid):
-            return (
-                    (64, 0, 0, False) if fold_of[sc.OpId(oid)] is not None else (0, 0, 0, False)
-                )
+            return (64, 0, 0, False) if fold_of[sc.OpId(oid)] is not None else (0, 0, 0, False)
+
         params = Parameters(
             (Shape((("R", 256),)),),
             {

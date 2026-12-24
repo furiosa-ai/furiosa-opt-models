@@ -53,9 +53,7 @@ def solve(
             pruned=pruned,
         ):
             if dual > primal + 1e-6:
-                return ModelInvalid(
-                    f"bound inversion: dual_lower {dual} > primal_upper {primal}"
-                )
+                return ModelInvalid(f"bound inversion: dual_lower {dual} > primal_upper {primal}")
             cert = Certificate(proof=proof, dual_lower=dual, primal_upper=primal, pruned=pruned)
             if is_opt:
                 return Optimal(schedule=sched, objective=primal, certificate=cert)

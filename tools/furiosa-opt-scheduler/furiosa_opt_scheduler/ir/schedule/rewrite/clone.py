@@ -102,6 +102,7 @@ def clone_stmts(
     stmts: tuple[Stmt, ...], pool: IdPool, subs: PyMapping[ValId, ValId]
 ) -> tuple[tuple[Stmt, ...], dict[ValId, ValId]]:
     """Clones `stmts` with fresh `OpId`s and `ValId`s, returning `(cloned, mapping)`."""
+
     def remap_idx(idx: LoopIndex, mapping: PyMapping[ValId, ValId]) -> LoopIndex:
         if isinstance(idx, Count):
             nv = mapping.get(idx.value, idx.value)

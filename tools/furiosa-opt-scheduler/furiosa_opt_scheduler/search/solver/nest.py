@@ -447,9 +447,7 @@ def solve_nests(source: sc.ScheduleIr, visa: VisaIr, query: NestQuery) -> Region
                 sub_cfg = BuildConfig(compiler=compiler, targets=targets, layout_overrides=ov)
                 prog = build_program(node.deriv.value, visa, query.envelope, machine, sub_cfg)
             else:
-                cfg = BuildConfig(
-                    compiler=compiler, targets=targets, page_budget=query.page_budget
-                )
+                cfg = BuildConfig(compiler=compiler, targets=targets, page_budget=query.page_budget)
                 prog = build_program(node.deriv.value, visa, query.envelope, machine, cfg)
                 if any(pg.residual for pg in prog.frontier_pages.values()):
                     node.pages = dict(prog.frontier_pages)
@@ -623,9 +621,7 @@ def solve_nests(source: sc.ScheduleIr, visa: VisaIr, query: NestQuery) -> Region
             open_lbs.append(0.0)
             pruned.append(PrunedCandidate(f"nest_{idx}", "budget_exhausted", "unvisited"))
             continue
-        cfg = BuildConfig(
-            compiler=compiler, targets=targets, page_budget=query.page_budget
-        )
+        cfg = BuildConfig(compiler=compiler, targets=targets, page_budget=query.page_budget)
         t_b0 = time.monotonic()
         prog = build_program(sk.value, visa, query.envelope, machine, cfg)
         last_build_s = time.monotonic() - t_b0
@@ -742,15 +738,9 @@ def solve_nests(source: sc.ScheduleIr, visa: VisaIr, query: NestQuery) -> Region
     if best is not None:
         l_global = min(all_lbs) if all_lbs else 0.0
         if l_global > best_primal + 1e-6:
-            return ModelInvalid(
-                f"bound inversion: global dual {l_global} > primal {best_primal}"
-            )
+            return ModelInvalid(f"bound inversion: global dual {l_global} > primal {best_primal}")
         unresolved_open = [lb for lb in open_lbs if lb <= best_primal + 1e-4]
-        is_opt = (
-            best.optimal
-            and not unresolved_open
-            and abs(best_primal - l_global) <= 1e-4
-        )
+        is_opt = best.optimal and not unresolved_open and abs(best_primal - l_global) <= 1e-4
         return replace(
             best,
             dual_lower=l_global,

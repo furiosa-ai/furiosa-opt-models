@@ -129,23 +129,35 @@ def build_trf_blocked_span_fixture() -> tuple[sc.ScheduleIr, VisaIr]:
     body: tuple[sc.Stmt, ...] = (
         sc.Op(id=o(0), op=sc.OpName.TRANSFER, method=sub_m, args=(sc.Val(val=v(3)),), outs=(v(4),)),
         sc.Op(
-            id=o(1), op=sc.OpName.CONTRACT, method=main_m,
-            args=(sc.Val(val=v(0)), sc.Val(val=v(3)), sc.Val(val=v(4))), outs=(v(5),),
+            id=o(1),
+            op=sc.OpName.CONTRACT,
+            method=main_m,
+            args=(sc.Val(val=v(0)), sc.Val(val=v(3)), sc.Val(val=v(4))),
+            outs=(v(5),),
         ),
         sc.Op(id=o(2), op=sc.OpName.TRANSFER, method=sub_m, args=(sc.Val(val=v(1)),), outs=(v(6),)),
         sc.Op(
-            id=o(3), op=sc.OpName.CONTRACT, method=main_m,
-            args=(sc.Val(val=v(0)), sc.Val(val=v(1)), sc.Val(val=v(6))), outs=(v(7),),
+            id=o(3),
+            op=sc.OpName.CONTRACT,
+            method=main_m,
+            args=(sc.Val(val=v(0)), sc.Val(val=v(1)), sc.Val(val=v(6))),
+            outs=(v(7),),
         ),
         sc.Op(id=o(4), op=sc.OpName.TRANSFER, method=sub_m, args=(sc.Val(val=v(7)),), outs=(v(8),)),
         sc.Op(id=o(5), op=sc.OpName.TRANSFER, method=sub_m, args=(sc.Val(val=v(2)),), outs=(v(9),)),
         sc.Op(
-            id=o(6), op=sc.OpName.CONTRACT, method=main_m,
-            args=(sc.Val(val=v(8)), sc.Val(val=v(2)), sc.Val(val=v(9))), outs=(v(10),),
+            id=o(6),
+            op=sc.OpName.CONTRACT,
+            method=main_m,
+            args=(sc.Val(val=v(8)), sc.Val(val=v(2)), sc.Val(val=v(9))),
+            outs=(v(10),),
         ),
         sc.Op(
-            id=o(7), op=sc.OpName.ADD, method=main_m,
-            args=(sc.Val(val=v(5)), sc.Val(val=v(10))), outs=(v(11),),
+            id=o(7),
+            op=sc.OpName.ADD,
+            method=main_m,
+            args=(sc.Val(val=v(5)), sc.Val(val=v(10))),
+            outs=(v(11),),
         ),
     )
     sched = sc.ScheduleIr(
@@ -184,7 +196,10 @@ def build_sym_scale_fixture() -> tuple[sc.ScheduleIr, VisaIr]:
     act_sc = mp.Pair(left=hid_sc, right=s_row)
 
     act_bf16 = sc.Dm(
-        scalar=mp.Scalar.BF16, chip=b1, cluster=b2, slice=src_sl,
+        scalar=mp.Scalar.BF16,
+        chip=b1,
+        cluster=b2,
+        slice=src_sl,
         element=mp.Pair(left=s_row, right=hid_el),
     )
     act_src = sc.Scaled(
@@ -199,7 +214,10 @@ def build_sym_scale_fixture() -> tuple[sc.ScheduleIr, VisaIr]:
     )
     act_trf = sc.Scaled(
         data=sc.Trf(
-            scalar=mp.Scalar.F8E4M3, chip=b1, cluster=b2, slice=act_sl,
+            scalar=mp.Scalar.F8E4M3,
+            chip=b1,
+            cluster=b2,
+            slice=act_sl,
             lane=mp.Modulo(inner=s_row, modulo=8),
             element=mp.Pair(left=mp.Stride(inner=s_row, stride=8), right=hid_el),
         ),
@@ -213,12 +231,15 @@ def build_sym_scale_fixture() -> tuple[sc.ScheduleIr, VisaIr]:
     )
     wt_vrf = sc.Vrf(scalar=mp.Scalar.F32, chip=b1, cluster=b2, slice=act_sl, element=w_sc)
     out_dm = sc.Dm(
-        scalar=mp.Scalar.BF16, chip=b1, cluster=w_cl,
+        scalar=mp.Scalar.BF16,
+        chip=b1,
+        cluster=w_cl,
         slice=mp.Stride(inner=mp.Modulo(inner=s_out, modulo=2048), stride=8),
         element=mp.Pair(left=s_row, right=mp.Modulo(inner=s_out, modulo=8)),
     )
     out_hbm = sc.Hbm(
-        scalar=mp.Scalar.BF16, chip=b1,
+        scalar=mp.Scalar.BF16,
+        chip=b1,
         element=mp.Pair(left=mp.Symbol(symbol="Row", size=256), right=s_out),
     )
 
@@ -243,23 +264,37 @@ def build_sym_scale_fixture() -> tuple[sc.ScheduleIr, VisaIr]:
         sc.Op(id=o(1), op=sc.OpName.TRANSFER, method=sub_m, args=(sc.Val(val=v(4)),), outs=(v(5),)),
         sc.Op(id=o(2), op=sc.OpName.TRANSFER, method=sub_m, args=(sc.Val(val=v(1)),), outs=(v(6),)),
         sc.Op(
-            id=o(3), op=sc.OpName.CONTRACT, method=main_m,
-            args=(sc.Val(val=v(5)), sc.Val(val=v(1)), sc.Val(val=v(6))), outs=(v(7),),
+            id=o(3),
+            op=sc.OpName.CONTRACT,
+            method=main_m,
+            args=(sc.Val(val=v(5)), sc.Val(val=v(1)), sc.Val(val=v(6))),
+            outs=(v(7),),
         ),
         sc.Op(
-            id=o(4), op=sc.OpName.TRANSFER, method=tdma_m,
+            id=o(4),
+            op=sc.OpName.TRANSFER,
+            method=tdma_m,
             args=(sc.Val(val=v(3)), sc.Idx(index=sc.Loop(var="t")), sc.Val(val=v(7))),
-            outs=(v(8),), aliases=((0, 0),),
+            outs=(v(8),),
+            aliases=((0, 0),),
         ),
     )
     fold = sc.Fold(
-        axis="Row", tile=128, start=sc.Start(axis="Row"), end=sc.End(axis="Row"), var="t",
+        axis="Row",
+        tile=128,
+        start=sc.Start(axis="Row"),
+        end=sc.End(axis="Row"),
+        var="t",
         carries=(sc.Carry(init=v(2), param=v(3), result=v(8), out=v(9)),),
         body=loop_body,
     )
     sched = sc.ScheduleIr(
-        family="synthetic", chips=1, inputs=(v(0), v(1), v(2)), outputs=(v(9),),
-        values=values, body=(fold,),
+        family="synthetic",
+        chips=1,
+        inputs=(v(0), v(1), v(2)),
+        outputs=(v(9),),
+        values=values,
+        body=(fold,),
     )
     s5 = work.Ve("op:5", 128 * 4096, 8, ComputeUnit.SUB)
     s0 = work.Sram("op:0", 65536, 8, False, 512)
@@ -356,9 +391,7 @@ def test_sym_scale_direct_and_switch_lock_and_lower() -> None:
     assert len(c_choices) >= 2
     assert len(s_choices) == len(c_choices)
     for cc in c_choices:
-        assert not any(
-            getattr(it, "unit", None) is ComputeUnit.SUB for it in (cc.work or ())
-        )
+        assert not any(getattr(it, "unit", None) is ComputeUnit.SUB for it in (cc.work or ()))
     for sc_c in s_choices:
         assert sc_c.source == sc.ValId(5)
         assert isinstance(sc_c.out_layout, sc.Vrf)
@@ -367,9 +400,7 @@ def test_sym_scale_direct_and_switch_lock_and_lower() -> None:
 
     env = Envelope((AxisRange("Row", range(256, 257)),))
     prog = build_program(sched, visa, env, machine)
-    assert all(
-        not key[3] for key in prog.parameters.op_costs[sc.OpId(2)] if key[1] > 0
-    )
+    assert all(not key[3] for key in prog.parameters.op_costs[sc.OpId(2)] if key[1] > 0)
 
     def has_fetch_sw(items: tuple[work.Item, ...] | None) -> bool:
         return any(
@@ -379,14 +410,18 @@ def test_sym_scale_direct_and_switch_lock_and_lower() -> None:
 
     c_layouts = prog.variables.tensor.layouts[sc.OpId(3)]
     wt_direct_lu = next(
-        i for i, lc in enumerate(c_layouts)
-        if i > 0 and isinstance(wt := lc.in_layouts.get(sc.ValId(1)), sc.Scaled)
+        i
+        for i, lc in enumerate(c_layouts)
+        if i > 0
+        and isinstance(wt := lc.in_layouts.get(sc.ValId(1)), sc.Scaled)
         and isinstance(wt.data, sc.Trf)
         and not has_fetch_sw(lc.work)
     )
     wt_switch_lu = next(
-        i for i, lc in enumerate(c_layouts)
-        if i > 0 and isinstance(wt := lc.in_layouts.get(sc.ValId(1)), sc.Scaled)
+        i
+        for i, lc in enumerate(c_layouts)
+        if i > 0
+        and isinstance(wt := lc.in_layouts.get(sc.ValId(1)), sc.Scaled)
         and isinstance(wt.data, sc.Trf)
         and has_fetch_sw(lc.work)
     )
@@ -440,12 +475,16 @@ def test_scaled_ppn_dma_tail_and_certify_combined() -> None:
     s_row = mp.Symbol(symbol="RowTile", size=128)
     s_col = mp.Symbol(symbol="Col", size=32)
     src_dm = sc.Dm(
-        scalar=mp.Scalar.F32, chip=b1, cluster=b2,
+        scalar=mp.Scalar.F32,
+        chip=b1,
+        cluster=b2,
         slice=mp.Pair(left=mp.Broadcast(size=4), right=s_col),
         element=s_row,
     )
     bad_dst = sc.Dm(
-        scalar=mp.Scalar.F32, chip=b1, cluster=b2,
+        scalar=mp.Scalar.F32,
+        chip=b1,
+        cluster=b2,
         slice=mp.Pair(left=mp.Modulo(inner=s_row, modulo=4), right=s_col),
         element=mp.Stride(inner=s_row, stride=4),
     )

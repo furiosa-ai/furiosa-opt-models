@@ -74,12 +74,8 @@ class SequenceVars:
     inner_shift: frozenset[OpId] = frozenset()
     deferred: frozenset[OpId] = frozenset()
     segments: tuple[SegmentSpec, ...] = ()
-    fold_enclosing: PyMapping[int, tuple[int, ...]] = field(
-        default_factory=lambda: EMPTY_ENCLOSING
-    )
-    fold_min_trips: PyMapping[tuple[int, int], int] = field(
-        default_factory=lambda: EMPTY_MIN_TRIPS
-    )
+    fold_enclosing: PyMapping[int, tuple[int, ...]] = field(default_factory=lambda: EMPTY_ENCLOSING)
+    fold_min_trips: PyMapping[tuple[int, int], int] = field(default_factory=lambda: EMPTY_MIN_TRIPS)
 
 
 @dataclass(frozen=True, slots=True)

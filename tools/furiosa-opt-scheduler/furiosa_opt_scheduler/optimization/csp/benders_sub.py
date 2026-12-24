@@ -114,9 +114,7 @@ def solve_fixed_timing(
             op_durs[(oid, s)] = tbl[key][s].duration_ticks
 
     # Collect ONLY active edges selected by `choice`.
-    active_edges: list[
-        tuple[int, int | None, tuple[int, ...], int, str, int, int, int, int]
-    ] = []
+    active_edges: list[tuple[int, int | None, tuple[int, ...], int, str, int, int, int, int]] = []
     edge_durs: dict[tuple[int, int], int] = {}
     edge_demands: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {}
     edge_war: dict[int, bool] = {}
@@ -495,12 +493,8 @@ def solve_fixed_timing(
                         model.add_implication(
                             both_z, before_lit(model, pr.producer, pr.consumer, mv)
                         )
-                        model.add_implication(
-                            p_lt, before_lit(model, pr.producer, pr.consumer, mv)
-                        )
-                        model.add_implication(
-                            p_gt, before_lit(model, pr.consumer, pr.producer, mv)
-                        )
+                        model.add_implication(p_lt, before_lit(model, pr.producer, pr.consumer, mv))
+                        model.add_implication(p_gt, before_lit(model, pr.consumer, pr.producer, mv))
             continue
         for s in range(n_shapes):
             p_en, p_st = ends[(pr.producer, s)], starts[(pr.producer, s)]
@@ -805,12 +799,8 @@ def solve_fixed_timing(
                                         )
                                     )
                 else:
-                    max_wk_hi = max(
-                        (wk_i for _, _, ms in c_list for _, wk_i in ms), default=0
-                    )
-                    min_wk_lo = min(
-                        (wk_i for _, _, ms in c_list for _, wk_i in ms), default=0
-                    )
+                    max_wk_hi = max((wk_i for _, _, ms in c_list for _, wk_i in ms), default=0)
+                    min_wk_lo = min((wk_i for _, _, ms in c_list for _, wk_i in ms), default=0)
                     c_abs_ends: list[cp_model.IntVar] = []
                     lo_b = min(0, min_wk_lo * cur_hor)
                     hi_b = max(cur_hor, (max_wk_hi + 1) * cur_hor)
@@ -833,9 +823,7 @@ def solve_fixed_timing(
                         ld = model.new_int_var(0, cur_hor, f"etld_{cur_eid}_{cur_s}")
                         model.add(ld == b_clip - cur_st)
                         out_ivs.append(
-                            model.new_interval_var(
-                                cur_st, ld, b_clip, f"etlv_{cur_eid}_{cur_s}"
-                            )
+                            model.new_interval_var(cur_st, ld, b_clip, f"etlv_{cur_eid}_{cur_s}")
                         )
                     else:
                         b_lits: list[cp_model.IntVar] = []
@@ -1244,9 +1232,7 @@ def solve_fixed_timing(
             adj_t[pr.consumer].append(pr.producer)
             indeg_t[pr.producer] += 1
     pos_map = {o: i for i, o in enumerate(op_ids)}
-    first_cons_pos = {
-        o: min((pos_map[v] for v in adj_t[o]), default=pos_map[o]) for o in op_ids
-    }
+    first_cons_pos = {o: min((pos_map[v] for v in adj_t[o]), default=pos_map[o]) for o in op_ids}
 
     def topo_key(o: int) -> tuple[int, int, int]:
         pri_p = first_cons_pos[o] if o in root_tdma else pos_map[o]
@@ -1309,7 +1295,8 @@ def solve_fixed_timing(
             if not cap.enforce_zero_duration:
                 continue
             st_l = sum(
-                d.amount for d in cap.demands
+                d.amount
+                for d in cap.demands
                 if d.amount > 0 and d.span.is_static and guard_active(d.owner, d.guard)
             )
             rem_l = cap.limit - st_l
@@ -1494,9 +1481,7 @@ def solve_fixed_timing(
     elif not is_primary_opt and op_ids and budget >= 1.0:
         model.add(z <= z_val)
         seed_from(cur)
-        st_sum = sum(
-            start_weight(o) * starts[(o, s_i)] for s_i in range(n_shapes) for o in op_ids
-        )
+        st_sum = sum(start_weight(o) * starts[(o, s_i)] for s_i in range(n_shapes) for o in op_ids)
         model.minimize(st_sum)
         s3 = configure_solver(len(op_ids), 1.5)
         st3 = s3.solve(model)
@@ -1511,9 +1496,7 @@ def solve_fixed_timing(
     ):
         model.add(z <= z_val)
         seed_from(cur)
-        st_pol = sum(
-            start_weight(o) * starts[(o, s_i)] for s_i in range(n_shapes) for o in op_ids
-        )
+        st_pol = sum(start_weight(o) * starts[(o, s_i)] for s_i in range(n_shapes) for o in op_ids)
         model.minimize(st_pol)
         sp_sol = configure_solver(len(op_ids), min(rem_t * 0.12, 0.15))
         if sp_sol.solve(model) in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -1526,10 +1509,7 @@ def solve_fixed_timing(
             int(cur.value(periods[s])),
             {op: int(cur.value(starts[(op, s)])) for op in op_ids},
             {op: int(cur.value(ends[(op, s)])) for op in op_ids},
-            {
-                eid: int(cur.value(edge_start_vars[(eid, s)]))
-                for eid, *_ in active_edges
-            },
+            {eid: int(cur.value(edge_start_vars[(eid, s)])) for eid, *_ in active_edges},
         )
         for s in range(n_shapes)
     )
@@ -1562,12 +1542,8 @@ def solve_fixed_timing(
             if not items_0:
                 continue
             item_set = set(items_0)
-            st_of: dict[RankItem, int] = {
-                (False, o): tm0.starts[o] for o in seg_ops
-            }
-            dur_of: dict[RankItem, int] = {
-                (False, o): op_durs[(o, 0)] for o in seg_ops
-            }
+            st_of: dict[RankItem, int] = {(False, o): tm0.starts[o] for o in seg_ops}
+            dur_of: dict[RankItem, int] = {(False, o): op_durs[(o, 0)] for o in seg_ops}
             for eid in seg_eids:
                 st_of[(True, eid)] = tm0.edge_starts[eid]
                 dur_of[(True, eid)] = edge_durs[(eid, 0)]
@@ -1702,8 +1678,7 @@ def solve_fixed_timing(
                 if it[0]:
                     edge_ranks[it[1]] = pos
     edge_shifts = {
-        eid: (0 if u_int is None else sol_shifts[u_int])
-        for eid, u_int, *_ in active_edges
+        eid: (0 if u_int is None else sol_shifts[u_int]) for eid, u_int, *_ in active_edges
     }
     witness = SolvedWitness(
         tiles=dict(choice.tiles),

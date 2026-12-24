@@ -430,9 +430,7 @@ def build_master(
                             lim = params.resource_limits.get(rid)
                             for t in avail_t:
                                 sc_row = e_map[(t, rep_lu, rep_lw, k)][s]
-                                amt_t = next(
-                                    (a for r, a in sc_row.resource_demands if r == rid), 0
-                                )
+                                amt_t = next((a for r, a in sc_row.resource_demands if r == rid), 0)
                                 if lim is not None and amt_t > lim:
                                     if fid is not None and (fid, t) in tile_lits:
                                         model.add(plit + tile_lits[(fid, t)] <= 1)
@@ -489,9 +487,7 @@ def build_master(
                     model.add(p_lb[s] >= lo_d)
             else:
                 dv = model.new_int_var(lo_d, hi_d, f"mod_{oid}_{s}")
-                model.add(
-                    dv == sum(v * rlit for (_, rlit), v in zip(rows, vals, strict=True) if v)
-                )
+                model.add(dv == sum(v * rlit for (_, rlit), v in zip(rows, vals, strict=True) if v))
                 op_dur[(oid, s)] = dv
                 model.add(p_lb[s] >= dv)
 
@@ -568,9 +564,7 @@ def build_master(
                 if dur_k > 0:
                     if lim == 1 and not ez:
                         own_amt = (
-                            1
-                            if any(st_o and guard_matches(g, key) for _, g, st_o in d_list)
-                            else 0
+                            1 if any(st_o and guard_matches(g, key) for _, g, st_o in d_list) else 0
                         )
                     else:
                         own_amt = sum(
@@ -766,11 +760,7 @@ def build_master(
                 after_ops = tuple(m2 for m2 in f_ops_map[f2] if m2 in vis_n)
                 if after_ops:
                     fold_seq_ops[(f1, f2)] = after_ops
-        fold_seq_edges = [
-            (f1, f2)
-            for (f1, f2) in fold_seq_ops
-            if (f2, f1) not in fold_seq_ops
-        ]
+        fold_seq_edges = [(f1, f2) for (f1, f2) in fold_seq_ops if (f2, f1) not in fold_seq_ops]
         # Every op in `seq_core[f]` starts after every op of every predecessor fold finishes.
         seq_core: dict[int, tuple[int, ...]] = {}
         for fid in inner_fids:
@@ -1015,9 +1005,7 @@ def build_master(
         )
         for oid in op_ids
         for s in range(n_shapes)
-    ) + sum(
-        max((md for _, md in terms_e), default=0) for terms_e in edge_dur_by_eid.values()
-    )
+    ) + sum(max((md for _, md in terms_e), default=0) for terms_e in edge_dur_by_eid.values())
     tick_unit = max(1, raw_max_work // 100_000)
     tie_terms: list[cp_model.LinearExpr] = []
     max_tie = 0

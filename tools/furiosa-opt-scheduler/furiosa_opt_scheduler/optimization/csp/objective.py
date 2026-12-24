@@ -259,11 +259,7 @@ def compact_and_extract(
             if is_e:
                 edge_ranks[item_id] = pos
     edge_shifts = {
-        eid: (
-            0
-            if (u := mv.edge_producer.get(eid)) is None
-            else int(cur.value(mv.shifts[u]))
-        )
+        eid: (0 if (u := mv.edge_producer.get(eid)) is None else int(cur.value(mv.shifts[u])))
         for eid in edge_sol
     }
     witness = SolvedWitness(

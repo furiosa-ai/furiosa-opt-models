@@ -147,8 +147,12 @@ def bf_oracle_opt(program: Program, max_period: int) -> int | None:
 
             for shs in itertools.product(*sh_domains):
                 sh_m = dict(zip(op_ids, shs, strict=True))
-                if finite and layers <= 1 and any(
-                    sh_m[o] > 0 for o in op_ids if sc.OpId(o) not in vars_p.sequence.inner_shift
+                if (
+                    finite
+                    and layers <= 1
+                    and any(
+                        sh_m[o] > 0 for o in op_ids if sc.OpId(o) not in vars_p.sequence.inner_shift
+                    )
                 ):
                     continue
                 for per in range(1, max_period + 1):

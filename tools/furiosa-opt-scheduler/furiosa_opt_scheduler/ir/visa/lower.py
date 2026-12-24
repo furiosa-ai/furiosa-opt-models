@@ -136,15 +136,18 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
                 if p is not None:
                     return (
                         wk.Switch(
-                            origin, tot, p.ring_size, p.label, p.slice0, sl or None, fu,
-                            axes=ax, slice1=p.slice1,
+                            origin,
+                            tot,
+                            p.ring_size,
+                            p.label,
+                            p.slice0,
+                            sl or None,
+                            fu,
+                            axes=ax,
+                            slice1=p.slice1,
                         ),
                     )
-                return (
-                    wk.Sram(
-                        origin, tot, 8, False, slice_bytes=sl, unit=fu, axes=ax
-                    ),
-                )
+                return (wk.Sram(origin, tot, 8, False, slice_bytes=sl, unit=fu, axes=ax),)
             case VisaOpKind.TU:
                 return lower_tu(op, origin)
             case VisaOpKind.PCIE_DMA | VisaOpKind.ALL_REDUCE | VisaOpKind.COLLECTIVE:

@@ -217,14 +217,17 @@ def synth_transfer_items(
         if isinstance(src, sc.Scaled) and isinstance(dst, sc.Scaled):
             if isinstance(cur_method, mt.SwitchMethod):
                 d_sz: PyMapping[str, int] = {
-                    **src.data.axis_sizes(), **dst.data.axis_sizes(), **extents
+                    **src.data.axis_sizes(),
+                    **dst.data.axis_sizes(),
+                    **extents,
                 }
                 s_sz: PyMapping[str, int] = {
-                    **src.scale.axis_sizes(), **dst.scale.axis_sizes(), **extents
+                    **src.scale.axis_sizes(),
+                    **dst.scale.axis_sizes(),
+                    **extents,
                 }
                 d_cfg = (
-                    component_switch_config(src.data, dst.data, d_sz, machine)
-                    or cur_method.switch
+                    component_switch_config(src.data, dst.data, d_sz, machine) or cur_method.switch
                 )
                 s_cfg = (
                     component_switch_config(src.scale, dst.scale, s_sz, machine)
@@ -316,9 +319,7 @@ def synth_transfer_items(
                     else max(1, src.slice_size(sizes))
                 )
                 return (
-                    work.Switch(
-                        origin, total_b, ring, cfg.kind, s0, sw_sl, u, slice1=s1, time0=t0
-                    ),
+                    work.Switch(origin, total_b, ring, cfg.kind, s0, sw_sl, u, slice1=s1, time0=t0),
                 )
             case mt.DirectMethod(tu=u):
                 if d_sp is MemorySpace.DM and s_sp is MemorySpace.DM and (src != dst or force_eq):
@@ -363,9 +364,7 @@ def synth_transfer_items(
 
                         cl_ax = dst.cluster.axes()
                         cl_uniq = (
-                            1
-                            if cl_ax and not (cl_ax & src_axes)
-                            else dst.cluster.allocated(sizes)
+                            1 if cl_ax and not (cl_ax & src_axes) else dst.cluster.allocated(sizes)
                         )
                         dst_uniq = max(
                             1,
@@ -382,14 +381,21 @@ def synth_transfer_items(
                     b = hbm_burst(dst, src, sizes)
                     row_st = hbm_row_stride(dst, src, b, sizes)
                     rd_cliff = (
-                        hbm_read_cliff(src, dst, sizes)
-                        if isinstance(dst, sc.Dm)
-                        else HbmCliff.NONE
+                        hbm_read_cliff(src, dst, sizes) if isinstance(dst, sc.Dm) else HbmCliff.NONE
                     )
                     return (
                         work.Hbm(
-                            origin, read_b, b, HbmDirection.READ, Engine.TDMA,
-                            act_cl, act_pe, act_sl, reps, stride=row_st, cliff=rd_cliff,
+                            origin,
+                            read_b,
+                            b,
+                            HbmDirection.READ,
+                            Engine.TDMA,
+                            act_cl,
+                            act_pe,
+                            act_sl,
+                            reps,
+                            stride=row_st,
+                            cliff=rd_cliff,
                         ),  # fmt: skip
                     )
                 if isinstance(dst, sc.Hbm):
@@ -398,8 +404,15 @@ def synth_transfer_items(
                     row_st = hbm_row_stride(src, dst, b, sizes)
                     return (
                         work.Hbm(
-                            origin, min(src_b, dst_b), b, HbmDirection.WRITE, Engine.TDMA,
-                            act_cl, act_pe, act_sl, stride=row_st,
+                            origin,
+                            min(src_b, dst_b),
+                            b,
+                            HbmDirection.WRITE,
+                            Engine.TDMA,
+                            act_cl,
+                            act_pe,
+                            act_sl,
+                            stride=row_st,
                         ),  # fmt: skip
                     )
                 loc_cl = isinstance(s_cl, Broadcast) and s_cl.size >= d_cl_sz
@@ -457,9 +470,7 @@ def synth_component_copy(
             ring, s0 = switch_params(cfg, pes)
             s1 = cfg.slice1 if isinstance(cfg, mt.SliceSwitch) else None
             t0 = cfg.time0 if isinstance(cfg, mt.InterTranspose | mt.Broadcast01) else 1
-            return (
-                work.Switch(origin, tot_b, ring, cfg.kind, s0, sl_b, u, slice1=s1, time0=t0),
-            )
+            return (work.Switch(origin, tot_b, ring, cfg.kind, s0, sl_b, u, slice1=s1, time0=t0),)
         case mt.DirectMethod(tu=u):
             return (work.Sram(origin, tot_b, act_pe, False, act_sl, slice_bytes=sl_b * 2, unit=u),)
         case mt.ClusterSwapMethod():
@@ -488,6 +499,7 @@ def synth_op_items(
         (a for i, a in enumerate(op.args) if isinstance(a, sc.Val) and i not in aliased_i),
         op.args[0] if op.args else None,
     )
+
     def equal_copy(vt: sc.ValueType) -> tuple[work.Item, ...]:
         if isinstance(vt, sc.Scaled):
             return (*equal_copy(vt.data), *equal_copy(vt.scale))
@@ -530,8 +542,16 @@ def synth_op_items(
         reqs = max(1, unique_b // max(1, min(burst, machine.chip.hbm.read_sector)))
         return (
             work.Hbm(
-                op.tag, unique_b, burst, HbmDirection.GATHER, Engine.TDMA,
-                act_cl, act_pe, act_sl, replicas=reps, requests=reqs,
+                op.tag,
+                unique_b,
+                burst,
+                HbmDirection.GATHER,
+                Engine.TDMA,
+                act_cl,
+                act_pe,
+                act_sl,
+                replicas=reps,
+                requests=reqs,
             ),
         )
     if op.op not in (sc.OpName.ZERO, sc.OpName.ADD) or not isinstance(out_layout, sc.Dm):

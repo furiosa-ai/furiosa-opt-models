@@ -121,7 +121,7 @@ def eval_body(
                             return or_
                         base = rr.value * cnt
                         if base < 0 or base + cnt > len(words):
-                            return Err(BindingError(tid, f"prefix slice [{base}:{base+cnt}] oob"))
+                            return Err(BindingError(tid, f"prefix slice [{base}:{base + cnt}] oob"))
                         active = sum(
                             min(cap, max(0, words[base + i] - or_.value)) for i in range(cnt)
                         )

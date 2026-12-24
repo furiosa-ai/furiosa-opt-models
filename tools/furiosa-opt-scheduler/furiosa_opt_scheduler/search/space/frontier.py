@@ -187,6 +187,7 @@ def page_domain(
             FrontierStats(len(choices), len(ded), 0, len(subs), substitutes=tuple(subs)),
             bound=bound,
         )
+
     def demand_score(items: tuple[work.Item, ...]) -> int:
         tot = 0
         for i in items:

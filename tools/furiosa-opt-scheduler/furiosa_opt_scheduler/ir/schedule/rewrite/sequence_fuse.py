@@ -192,9 +192,7 @@ def apply_reorder(ir: sc.ScheduleIr, rule: Reorder) -> Result[sc.ScheduleIr, sc.
             op = by_id[oid]
             op_in = {a.val for a in op.args if isinstance(a, sc.Val)}
             tgt_ci = op_slot[pos_i]
-            while ci < n_c and (
-                any(op_in & c_defs[j] for j in range(ci, n_c)) or ci < tgt_ci
-            ):
+            while ci < n_c and (any(op_in & c_defs[j] for j in range(ci, n_c)) or ci < tgt_ci):
                 out.append(ctrls[ci])
                 ci += 1
             out.append(op)
@@ -220,8 +218,10 @@ def apply_reorder(ir: sc.ScheduleIr, rule: Reorder) -> Result[sc.ScheduleIr, sc.
     )
     if not done:
         return Err(sc.Violation("Reorder", f"scope {rule.scope!r} did not match order"))
-    return ir.model_copy(update={"body": body}).check().map_err(
-        lambda v: sc.Violation("Reorder", v.reason)
+    return (
+        ir.model_copy(update={"body": body})
+        .check()
+        .map_err(lambda v: sc.Violation("Reorder", v.reason))
     )
 
 
@@ -246,9 +246,7 @@ def apply_hoist(ir: sc.ScheduleIr, rule: Hoist) -> Result[sc.ScheduleIr, sc.Viol
                 isinstance(a, sc.Idx) and isinstance(a.index, sc.Loop) and a.index.var == st.var
                 for a in target_op.args
             )
-            uses_local = any(
-                isinstance(a, sc.Val) and a.val in loop_local for a in target_op.args
-            )
+            uses_local = any(isinstance(a, sc.Val) and a.val in loop_local for a in target_op.args)
             if uses_idx or uses_local:
                 msg = f"{sc.op_tag(rule.op_id)} depends on loop {st.axis!r}"
                 return Err(sc.Violation("Hoist", msg))

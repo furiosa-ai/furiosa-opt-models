@@ -93,9 +93,7 @@ def non_tiled_row_scale(
         for sym, sz in vt.axis_sizes().items()
         if sym in ROW_CAPS and sz > row_ext
     ]
-    if not caps or not any(
-        k in a.lower() for it in items for a in it.axes for k in ROW_ITEM_KEYS
-    ):
+    if not caps or not any(k in a.lower() for it in items for a in it.axes for k in ROW_ITEM_KEYS):
         return 1.0
     max_cap = max(caps)
     ctx_ext = extents.get("Context", 0)

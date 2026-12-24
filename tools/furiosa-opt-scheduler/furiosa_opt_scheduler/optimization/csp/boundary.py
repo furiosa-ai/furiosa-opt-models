@@ -93,10 +93,7 @@ def solve_boundary_cpsat(
         model.add(sv == (1 if i in sh_fixed else 0))
     for i in range(n_tot):
         model.add_hint(sts[i], int(solver.value(sts[i])))
-    model.minimize(
-        sum(sts[i] for i in range(n_tot) if i not in alap)
-        - sum(sts[i] for i in alap)
-    )
+    model.minimize(sum(sts[i] for i in range(n_tot) if i not in alap) - sum(sts[i] for i in alap))
     s2 = configure_solver(n_tot, min(1.5, budget_s * 0.4))
     if s2.solve(model) in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         solver = s2

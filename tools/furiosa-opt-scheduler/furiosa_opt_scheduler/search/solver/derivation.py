@@ -319,9 +319,9 @@ def lower_derivation(
     )
     raw_segs: list[SegmentSpec] = list(seq_v.segments) if seq_v.segments else default_segs
     edge_by_id = {int(ed.id): ed for ed in ten_v.edges}
-    if any(
-        edge_by_id[eid].producer is None for eid in ins_edge.values()
-    ) and not any(sg.path == () for sg in raw_segs):
+    if any(edge_by_id[eid].producer is None for eid in ins_edge.values()) and not any(
+        sg.path == () for sg in raw_segs
+    ):
         raw_segs.insert(0, SegmentSpec((), "", (), None))
     top_seg = next((i for i, sg in enumerate(raw_segs) if sg.path == ()), 0)
     seg_of: dict[int, int] = {o: i for i, sg in enumerate(raw_segs) for o in sg.op_ids}
@@ -457,10 +457,7 @@ def lower_derivation(
 
         indeg = {oid: len(ps) for oid, ps in preds.items()}
         dur_of = {op.id: max(0, op_end_tick(op.id) - op_start_tick(op.id)) for op in seg}
-        feeds_dep = {
-            op.id: any(is_dep_tdma(by_id[v]) for v in succs[op.id])
-            for op in seg
-        }
+        feeds_dep = {op.id: any(is_dep_tdma(by_id[v]) for v in succs[op.id]) for op in seg}
         key_of = {
             op.id: (
                 op_start_tick(op.id),

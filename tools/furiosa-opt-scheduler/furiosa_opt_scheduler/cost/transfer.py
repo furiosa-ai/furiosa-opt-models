@@ -53,7 +53,8 @@ def resolve_op_items(
         if burst > leaf.burst:
             reps = (
                 (act_cl if isinstance(dm.cluster, Broadcast) else 1)
-                if leaf.direction is HbmDirection.READ else 1
+                if leaf.direction is HbmDirection.READ
+                else 1
             )
             return replace(
                 leaf, burst=burst, replicas=reps,
@@ -80,7 +81,8 @@ def resolve_op_items(
             isinstance(leaf, work.Sram)
             and leaf.slice_bytes is None
             and isinstance(st.method, mt.TdmaMethod)
-            and args and outs
+            and args
+            and outs
         ):
             s_dm = args[0].data if isinstance(args[0], sc.Scaled) else args[0]
             d_dm = outs[0].data if isinstance(outs[0], sc.Scaled) else outs[0]
