@@ -346,6 +346,53 @@ where
     }
 }
 
+impl<'a, const N: usize, const KIND: PaddingKind, X, C, KeepS, E>
+    Module<&'a DmTensor<f32, X, C, Pair<KeepS, Padding<Identity, Broadcast<N>, KIND>>, E>>
+    for Transfer<DmTensor<f32, X, C, Pair<KeepS, Broadcast<N>>, E>, Direct<Main>>
+where
+    X: M,
+    C: M,
+    KeepS: M,
+    E: M + 'static,
+{
+    type Output = DmTensor<f32, X, C, Pair<KeepS, Broadcast<N>>, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'a DmTensor<f32, X, C, Pair<KeepS, Padding<Identity, Broadcast<N>, KIND>>, E>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                N >= 2 && E::SIZE > 0 && E::SIZE.is_multiple_of(8) && E::SIZE <= 384,
+                "Direct<Main> slice broadcast requires N >= 2 and 8-aligned E::SIZE <= 384"
+            );
+        }
+        type FlatE<T> = Symbol<SizeOf<T>>;
+        check_dm_bounds::<C, Pair<KeepS, Broadcast<N>>>();
+        // SAFETY: `FlatE<E>` preserves exact 8-aligned element count without tail padding.
+        let view = unsafe {
+            input
+                .view()
+                .reshape::<X, C, Pair<KeepS, Padding<Identity, Broadcast<N>, KIND>>, FlatE<E>>()
+        };
+        let out: DmTensor<f32, X, C, Pair<KeepS, Broadcast<N>>, FlatE<E>> = device
+            .main
+            .begin(view)
+            .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+            .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+            .vector_init()
+            .vector_inter_slice_reduce::<Pair<KeepS, Broadcast<N>>, m![{ FlatE<E> } / 8]>(
+                InterSliceReduceOpF32::Add,
+            )
+            .vector_final()
+            .commit_trim::<m![{ FlatE<E> } % 8]>()
+            .commit();
+        // SAFETY: restores the caller's element mapping over the identical physical elements.
+        unsafe { out.reshape() }
+    }
+}
+
 impl<D: RuntimeScalar> Module<&HbmScalar<D>> for Transfer<D, Tdma> {
     type Output = D;
 

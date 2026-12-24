@@ -256,6 +256,42 @@ impl ConstMap {
         self.find_disjoint(other, cap)
     }
 
+    /// Resolves `(ident, full_size, local_half, chunk, rest)` when `hbm`'s leading factor is a
+    /// strided outer split of an axis whose local half lives in `self` (`chips * local == full`).
+    pub const fn split_outer_join(
+        self,
+        hbm: Self,
+        chips: usize,
+    ) -> Option<(Ident, usize, usize, usize, usize)> {
+        if hbm.len < 2 {
+            return None;
+        }
+        let lead = hbm.atoms[0];
+        if lead.axis.is_empty()
+            || lead.stride <= 1
+            || !lead.extent.is_multiple_of(chips)
+            || !lead.full_size.is_multiple_of(chips)
+        {
+            return None;
+        }
+        if self.axis_extent(lead.axis) * chips != hbm.axis_extent(lead.axis) {
+            return None;
+        }
+        let mut rest = 1;
+        let mut i = 1;
+        while i < hbm.len {
+            rest *= hbm.atoms[i].extent;
+            i += 1;
+        }
+        Some((
+            lead.ident,
+            lead.full_size,
+            lead.full_size / chips,
+            lead.stride,
+            rest,
+        ))
+    }
+
     /// Resolves `(ident, full_size, local_half, inner_after)` for gathering `chips` copies of one
     /// axis in `self` into a contiguous axis inside `hbm`, preserving any leading outer prefix.
     pub const fn join_axis(self, hbm: Self, chips: usize) -> Option<(Ident, usize, usize, usize)> {

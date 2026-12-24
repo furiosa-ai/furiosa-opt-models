@@ -3316,7 +3316,7 @@ impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, CCoeff: M, S: M, SCoeff: M, Row
                 .view()
                 .reshape::<Chips, C, S, m![{ RowElem }, Head]>()
         };
-        rotate_dm(device, input, low, high)
+        rotate_dm::<false, _, _, _, _, _>(device, input, low, high)
     }
 }
 
@@ -3861,7 +3861,44 @@ fn rotate_intra<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: Axi
     unsafe { output.reshape() }
 }
 
-fn rotate_dm<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis>(
+impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, CCoeff: M, S: M, SCoeff: M, RowElem: RowAxis>
+    crate::Module<(
+        &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+        &'b DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+        &'c DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+    )>
+    for Target<
+        Rotary<Head, Head, bf16, Chips>,
+        DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+        Direct<Sub>,
+    >
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, low, high): (
+            &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+            &'b DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+            &'c DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                C::SIZE == CCoeff::SIZE && S::SIZE == SCoeff::SIZE,
+                "preloaded Rotary coefficient cluster/slice counts must match input"
+            );
+        }
+        // SAFETY: validated equal physical cluster and slice counts.
+        let low = unsafe { low.view().reshape::<Chips, C, S, m![{ RowElem }, Head]>() };
+        // SAFETY: as above.
+        let high = unsafe { high.view().reshape::<Chips, C, S, m![{ RowElem }, Head]>() };
+        rotate_dm::<true, _, _, _, _, _>(device, input, low, high)
+    }
+}
+
+fn rotate_dm<const ON_SUB: bool, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis>(
     device: &mut Device,
     input: &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
     low_dm: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
@@ -3979,43 +4016,27 @@ fn rotate_dm<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis>(
                 { Symbol<Row<Head>> }
             ]>(sub)
             .unpad::<m![{ Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }]>();
-        device
-            .main
-            .begin_interleaved::<OutputHalf, _, _, _, _, _>(in_tile.clone(), in_tile)
-            .fetch::<
-                m![{ Chunk<RowElem, Head> }, OutputHalf, Half, { Symbol<Row<Head>> } / 16],
-                m![{ Symbol<Row<Head>> } % 16],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Chunk<RowElem, Head> }, OutputHalf, Half, { Symbol<Row<Head>> } / 8],
-                m![{ Symbol<Row<Head>> } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_unzip::<
-                Half,
-                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8],
-            >()
-            .vector_narrow_split::<
-                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 4],
-                m![{ Symbol<Row<Head>> } % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &low, ())
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), &high)
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<
-                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8],
-                m![{ Symbol<Row<Head>> } % 8],
-            >()
-            .vector_final()
-            .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
-            .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
-            .commit_view(output.view_mut().tile::<Tiles<RowElem, Head>, 1, m![
-                { Tiles<RowElem, Head> } = 1 #{!} ({ Tiles<RowElem, Head> }),
-                { Chunk<RowElem, Head> },
-                OutputHalf,
-                { Symbol<Row<Head>> }
-            ]>(sub));
+        let target = output.view_mut().tile::<Tiles<RowElem, Head>, 1, m![
+            { Tiles<RowElem, Head> } = 1 #{!} ({ Tiles<RowElem, Head> }),
+            { Chunk<RowElem, Head> },
+            OutputHalf,
+            { Symbol<Row<Head>> }
+        ]>(sub);
+        if ON_SUB {
+            rotate_chunk::<{ Tu::Sub }, Head, _, _, _, Chunk<RowElem, Head>, _>(
+                &mut device.sub,
+                in_tile,
+                (&low, &high),
+                target,
+            );
+        } else {
+            rotate_chunk::<{ Tu::Main }, Head, _, _, _, Chunk<RowElem, Head>, _>(
+                &mut device.main,
+                in_tile,
+                (&low, &high),
+                target,
+            );
+        }
     };
     if const { RowElem::SIZE / RotaryVrf::<RowElem, m![Head]>::SIZE <= 4 } {
         #[unroll]
@@ -4029,6 +4050,48 @@ fn rotate_dm<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis>(
     }
     // SAFETY: inverse of the row flattening and half split above.
     unsafe { output.reshape() }
+}
+
+/// Rotates one register's worth of rows on either unit.
+fn rotate_chunk<const T: Tu, Head: AxisName, Chips: M, C: M, S: M, Rows: M, Out: M>(
+    tu: &mut TuContext<T>,
+    rows: DmTensorView<'_, bf16, Chips, C, S, m![{ Rows }, Half, { Symbol<Row<Head>> }]>,
+    (low, high): (
+        &VrfTensor<f32, Chips, C, S, m![{ Rows }, OutputHalf, { Symbol<Row<Head>> }]>,
+        &VrfTensor<f32, Chips, C, S, m![{ Rows }, OutputHalf, { Symbol<Row<Head>> }]>,
+    ),
+    output: DmTensorViewMut<'_, bf16, Chips, C, S, Out>,
+) {
+    tu.begin_interleaved::<OutputHalf, _, _, _, _, _>(rows.clone(), rows)
+            .fetch::<
+                m![{ Rows }, OutputHalf, Half, { Symbol<Row<Head>> } / 16],
+                m![{ Symbol<Row<Head>> } % 16],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![{ Rows }, OutputHalf, Half, { Symbol<Row<Head>> } / 8],
+                m![{ Symbol<Row<Head>> } % 8],
+            >()
+            .vector_init()
+            .vector_intra_slice_unzip::<
+                Half,
+                m![{ Rows }, OutputHalf, { Symbol<Row<Head>> } / 8],
+            >()
+            .vector_narrow_split::<
+                m![{ Rows }, OutputHalf, { Symbol<Row<Head>> } / 4],
+                m![{ Symbol<Row<Head>> } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), low, ())
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), high)
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<
+                m![{ Rows }, OutputHalf, { Symbol<Row<Head>> } / 8],
+                m![{ Symbol<Row<Head>> } % 8],
+            >()
+            .vector_final()
+            .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
+            .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
+            .commit_view(output);
 }
 
 fn check_vrf<Head: AxisName, Rotated: AxisName, RowElem: ConstMapping, VrfE: ConstMapping>() {

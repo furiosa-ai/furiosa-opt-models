@@ -22,15 +22,22 @@ use std::marker::PhantomData;
 use crate::ops::index::gather::Gather;
 use crate::ops::index::table::FIELDS;
 use crate::tensor::cache::{Blocks, Layer};
+pub use causal_chunk::{CausalChunkAttend, CausalChunkMasks, CausalChunkPages, ChunkTiles};
 use gqa::items::SINKS;
 use gqa::items::Shape;
 use gqa::items::{GroupTile, Tiled};
-pub use gqa::items::{Items, Plan, Tiling, Waves};
+pub use gqa::items::{
+    ItemKvScalar, Items, ItemsShape, PagedItems, Plan, ReachRows, ReadItemsShape, Records, Tiling,
+    Waves, WideTime64, WideTime128,
+};
+pub use key_stationary::CausalAttend;
 
 pub(crate) use {Physical as OPhysical, Slot as OSlot};
 
 mod append;
+pub mod causal_chunk;
 pub mod chunks;
+pub mod key_stationary;
 mod gqa {
     use super::*;
     use crate::ops::index::gather::{Gather, Prefix, Read};
@@ -397,6 +404,12 @@ impl<
         let attended: TileMajor<R, Heads, Groups, Head> = unsafe { attended.reshape() };
         query.with(attended.to_dm(&mut context.tdma))
     }
+}
+
+/// Multi-layer paged KV cache pool carrying a per-layer block stride.
+pub struct LayerPool<'a, Heads: AxisName, Head: AxisName, D: Scalar = bf16, Chips: M = Chip> {
+    pub blocks: &'a mut Blocks<Heads, Head, D, Chips>,
+    pub stride: usize,
 }
 
 /// Multi-layer paged KV cache handle threaded by value through scheduled `Scatter` and attention.

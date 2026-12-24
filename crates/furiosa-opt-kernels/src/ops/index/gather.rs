@@ -334,8 +334,9 @@ pub struct Read<
     E: M,
     I: M,
     Chips: M + 'static = Chip,
+    D: MaterializableScalar = bf16,
 > {
-    pub pool: Layer<&'a Blocks<Heads, Head, bf16, Chips>>,
+    pub pool: Layer<&'a Blocks<Heads, Head, D, Chips>>,
     pub indices: &'a HbmTensor<i32, Chips, I>,
     pub output: PhantomData<(C, S, E)>,
 }
@@ -358,15 +359,23 @@ pub struct PrefixZeroed<Read, Sparse: M, Lengths> {
     pub sparse: PhantomData<Sparse>,
 }
 
-impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Chips: M + 'static>
-    Module<Read<'_, Heads, Head, C, S, E, I, Chips>> for Gather
+impl<
+    Heads: AxisName,
+    Head: AxisName,
+    C: M,
+    S: M,
+    E: M,
+    I: M,
+    Chips: M + 'static,
+    D: MaterializableScalar,
+> Module<Read<'_, Heads, Head, C, S, E, I, Chips, D>> for Gather
 {
-    type Output = DmTensor<bf16, Chips, C, S, E>;
+    type Output = DmTensor<D, Chips, C, S, E>;
 
     fn forward(
         &self,
         context: &mut Device,
-        Read { pool, indices, .. }: Read<'_, Heads, Head, C, S, E, I, Chips>,
+        Read { pool, indices, .. }: Read<'_, Heads, Head, C, S, E, I, Chips, D>,
     ) -> Self::Output {
         // SAFETY: the caller supplies offsets in range of this layer's blocks.
         unsafe {
@@ -381,11 +390,21 @@ impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Chips: M + 'static
     }
 }
 
-impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, Chips: M + 'static>
-    Module<Prefix<Read<'_, Heads, Head, C, S, E, I, Chips>, Sparse, &HbmTensor<i32, Chips, L>>>
+impl<
+    Heads: AxisName,
+    Head: AxisName,
+    C: M,
+    S: M,
+    E: M,
+    I: M,
+    Sparse: M,
+    L: M,
+    Chips: M + 'static,
+    D: MaterializableScalar,
+> Module<Prefix<Read<'_, Heads, Head, C, S, E, I, Chips, D>, Sparse, &HbmTensor<i32, Chips, L>>>
     for Gather
 {
-    type Output = DmTensor<bf16, Chips, C, S, E>;
+    type Output = DmTensor<D, Chips, C, S, E>;
 
     fn forward(
         &self,
@@ -396,7 +415,7 @@ impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, C
             offset,
             ..
         }: Prefix<
-            Read<'_, Heads, Head, C, S, E, I, Chips>,
+            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
             Sparse,
             &HbmTensor<i32, Chips, L>,
         >,
@@ -428,16 +447,17 @@ impl<
     IdxPe: M,
     L: M,
     Chips: M + 'static,
+    D: MaterializableScalar,
 >
     Module<
         Prefix<
-            Read<'_, Heads, Head, C, S, E, I, Chips>,
+            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
             Sparse,
             &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
         >,
     > for Gather
 {
-    type Output = DmTensor<bf16, Chips, C, S, E>;
+    type Output = DmTensor<D, Chips, C, S, E>;
 
     fn forward(
         &self,
@@ -448,7 +468,7 @@ impl<
             offset,
             ..
         }: Prefix<
-            Read<'_, Heads, Head, C, S, E, I, Chips>,
+            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
             Sparse,
             &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
         >,
@@ -468,12 +488,27 @@ impl<
     }
 }
 
-impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, Chips: M + 'static>
+impl<
+    Heads: AxisName,
+    Head: AxisName,
+    C: M,
+    S: M,
+    E: M,
+    I: M,
+    Sparse: M,
+    L: M,
+    Chips: M + 'static,
+    D: MaterializableScalar + Default,
+>
     Module<
-        PrefixZeroed<Read<'_, Heads, Head, C, S, E, I, Chips>, Sparse, &HbmTensor<i32, Chips, L>>,
+        PrefixZeroed<
+            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
+            Sparse,
+            &HbmTensor<i32, Chips, L>,
+        >,
     > for Gather
 {
-    type Output = DmTensor<bf16, Chips, C, S, E>;
+    type Output = DmTensor<D, Chips, C, S, E>;
 
     fn forward(
         &self,
@@ -484,15 +519,13 @@ impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, C
             offset,
             ..
         }: PrefixZeroed<
-            Read<'_, Heads, Head, C, S, E, I, Chips>,
+            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
             Sparse,
             &HbmTensor<i32, Chips, L>,
         >,
     ) -> Self::Output {
-        let mut output: DmTensor<bf16, Chips, C, S, E> = DmTensor::new();
-        output
-            .view_mut()
-            .memset(const { bf16::from_f32(0.0) }, &mut context.sub);
+        let mut output: DmTensor<D, Chips, C, S, E> = DmTensor::new();
+        output.view_mut().memset(D::default(), &mut context.sub);
         // SAFETY: the caller bounds every index up to the longest prefix by this layer's blocks.
         unsafe {
             pool.blocks

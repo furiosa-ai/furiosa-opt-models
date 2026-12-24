@@ -6,7 +6,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::tile::{DisjointTileAxis, DisjointTileRows};
+use super::tile::{ChipShard, DisjointTileAxis, DisjointTileRows};
 use super::{Transfer, check_dm_bounds};
 use crate::Module;
 use crate::ops::method::{self, Pdma, Tdma, TransferMethod};
@@ -440,6 +440,126 @@ where
     }
 }
 
+const fn resolve_split_outer<
+    X: ConstMapping,
+    C: ConstMapping,
+    S: ConstMapping,
+    E: ConstMapping,
+    H: ConstMapping,
+>() -> (Ident, usize, usize, usize, usize) {
+    let all = E::MAP.concat(S::MAP).concat(C::MAP);
+    match all.split_outer_join(H::MAP, X::SIZE) {
+        Some(found) => found,
+        None => (Ident::new("SplitOuter"), 1, 1, 1, 1),
+    }
+}
+
+const fn is_split_outer_join<
+    X: ConstMapping,
+    C: ConstMapping,
+    S: ConstMapping,
+    E: ConstMapping,
+    H: ConstMapping,
+>() -> bool {
+    E::MAP
+        .concat(S::MAP)
+        .concat(C::MAP)
+        .split_outer_join(H::MAP, X::SIZE)
+        .is_some()
+}
+
+struct OuterAxis<X, C, S, E, H>(AxisMarker<X, C, S, E, H>);
+impl<X, C, S, E, H> Clone for OuterAxis<X, C, S, E, H> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+impl<X, C, S, E, H> core::fmt::Debug for OuterAxis<X, C, S, E, H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("OuterAxis")
+    }
+}
+impl<
+    X: ConstMapping + 'static,
+    C: ConstMapping + 'static,
+    S: ConstMapping + 'static,
+    E: ConstMapping + 'static,
+    H: ConstMapping + 'static,
+> AxisName for OuterAxis<X, C, S, E, H>
+{
+    const NAME: Ident = resolve_split_outer::<X, C, S, E, H>().0;
+    const SIZE: usize = resolve_split_outer::<X, C, S, E, H>().1;
+}
+
+struct OuterHalf<X, C, S, E, H>(AxisMarker<X, C, S, E, H>);
+impl<X, C, S, E, H> Clone for OuterHalf<X, C, S, E, H> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+impl<X, C, S, E, H> core::fmt::Debug for OuterHalf<X, C, S, E, H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("OuterHalf")
+    }
+}
+impl<
+    X: ConstMapping + 'static,
+    C: ConstMapping + 'static,
+    S: ConstMapping + 'static,
+    E: ConstMapping + 'static,
+    H: ConstMapping + 'static,
+> AxisName for OuterHalf<X, C, S, E, H>
+{
+    const NAME: Ident = Ident::new("OuterHalf");
+    const SIZE: usize = resolve_split_outer::<X, C, S, E, H>().2;
+}
+
+struct OuterChunk<X, C, S, E, H>(AxisMarker<X, C, S, E, H>);
+impl<X, C, S, E, H> Clone for OuterChunk<X, C, S, E, H> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+impl<X, C, S, E, H> core::fmt::Debug for OuterChunk<X, C, S, E, H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("OuterChunk")
+    }
+}
+impl<
+    X: ConstMapping + 'static,
+    C: ConstMapping + 'static,
+    S: ConstMapping + 'static,
+    E: ConstMapping + 'static,
+    H: ConstMapping + 'static,
+> AxisName for OuterChunk<X, C, S, E, H>
+{
+    const NAME: Ident = Ident::new("OuterChunk");
+    const SIZE: usize = resolve_split_outer::<X, C, S, E, H>().3;
+}
+
+struct OuterRest<X, C, S, E, H>(AxisMarker<X, C, S, E, H>);
+impl<X, C, S, E, H> Clone for OuterRest<X, C, S, E, H> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+impl<X, C, S, E, H> core::fmt::Debug for OuterRest<X, C, S, E, H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("OuterRest")
+    }
+}
+impl<
+    X: ConstMapping + 'static,
+    C: ConstMapping + 'static,
+    S: ConstMapping + 'static,
+    E: ConstMapping + 'static,
+    H: ConstMapping + 'static,
+> AxisName for OuterRest<X, C, S, E, H>
+{
+    const NAME: Ident = Ident::new("OuterRest");
+    const SIZE: usize = resolve_split_outer::<X, C, S, E, H>().4;
+}
+
 impl<D, SrcChips, Cluster, Slice, Elem, DstChips, HbmElem>
     Module<&DmTensor<D, SrcChips, Cluster, Slice, Elem>>
     for Transfer<HbmTensor<D, DstChips, HbmElem>, AllGather<Tdma>>
@@ -468,6 +588,17 @@ where
         let mut dst = HbmTensor::new();
         if const { HbmElem::MAP.contains_map(SrcChips::MAP) } {
             gather_hbm::<_, _, _, _, _, _, _, HbmElem>(device, input, &mut dst);
+        } else if const { is_split_outer_join::<SrcChips, Cluster, Slice, Elem, HbmElem>() } {
+            type SplitJoined<X, C, S, E, H> = m![
+                { X },
+                ({ Symbol<OuterAxis<X, C, S, E, H>> })
+                    % ({ Symbol<OuterHalf<X, C, S, E, H>> })
+                    / ({ Symbol<OuterChunk<X, C, S, E, H>> }),
+                { H } % ({ Symbol<OuterRest<X, C, S, E, H>> })
+            ];
+            gather_hbm::<_, _, _, _, _, _, _, SplitJoined<SrcChips, Cluster, Slice, Elem, HbmElem>>(
+                device, input, &mut dst,
+            );
         } else {
             type Joined<X, C, S, E, H> = m![
                 { H } / ({ Symbol<JoinTail<X, C, S, E, H>> }),
@@ -520,6 +651,96 @@ where
         ),
     ) -> Self::Output {
         gather_tile(device, &mut dst, index, src);
+        dst
+    }
+}
+
+impl<'a, D, SrcChips, DstChips, Cap, Inner, Cluster, Slice, Elem>
+    Module<(
+        HbmTensor<D, DstChips, Pair<Symbol<Cap>, Inner>>,
+        usize,
+        &'a DmTensor<D, SrcChips, Cluster, Slice, Elem>,
+    )> for Transfer<HbmTensor<D, DstChips, Pair<Symbol<Cap>, Inner>>, AllGather<Pdma>>
+where
+    D: MaterializableScalar,
+    SrcChips: ConstMapping + 'static,
+    DstChips: ConstMapping,
+    Cap: AxisName,
+    Inner: ConstMapping + 'static,
+    Cluster: ConstMapping + 'static,
+    Slice: ConstMapping + 'static,
+    Elem: ConstMapping + 'static,
+{
+    type Output = HbmTensor<D, DstChips, Pair<Symbol<Cap>, Inner>>;
+
+    /// Stages each chip's half of tile `.1` in its own HBM, then copies it to every chip.
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, index, src): (
+            HbmTensor<D, DstChips, Pair<Symbol<Cap>, Inner>>,
+            usize,
+            &'a DmTensor<D, SrcChips, Cluster, Slice, Elem>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                SrcChips::SIZE >= 2 && DstChips::SIZE == SrcChips::SIZE,
+                "tiled AllGather requires >= 2 chips with matching destination chip count"
+            );
+        }
+        let tile = index % Cap::SIZE;
+        if const { is_split_outer_join::<SrcChips, Cluster, Slice, Elem, Inner>() } {
+            type Half<X, C, S, E, H> = m![
+                ({ Symbol<OuterAxis<X, C, S, E, H>> })
+                    % ({ Symbol<OuterHalf<X, C, S, E, H>> })
+                    / ({ Symbol<OuterChunk<X, C, S, E, H>> }),
+                { H } % ({ Symbol<OuterRest<X, C, S, E, H>> })
+            ];
+            type Full<X, C, S, E, H> = m![{ X }, { Half<X, C, S, E, H> }];
+            let mut half: HbmTensor<D, SrcChips, Half<SrcChips, Cluster, Slice, Elem, Inner>> =
+                HbmTensor::new();
+            src.view().to_hbm_view(&mut device.tdma, half.view_mut());
+            // SAFETY: every chip receives all halves; `Cap` tiles are disjoint.
+            let view = unsafe {
+                dst.view_mut().reshape::<
+                    EveryChip<SrcChips>,
+                    m![Cap, { Full<SrcChips, Cluster, Slice, Elem, Inner> }],
+                >()
+            }
+            .tile::<m![Cap], 1, m![
+                Cap = 1 #{!} Cap,
+                { Full<SrcChips, Cluster, Slice, Elem, Inner> }
+            ]>(tile);
+            half.view().to_hbm_view(&mut device.pdma, view);
+        } else {
+            type Half<X, C, S, E, H> = m![
+                { H } / ({ Symbol<JoinTail<X, C, S, E, H>> }),
+                ({ Symbol<JoinAxis<X, C, S, E, H>> }) % ({ Symbol<JoinHalf<X, C, S, E, H>> }),
+                { H } % ({ Symbol<JoinInner<X, C, S, E, H>> })
+            ];
+            type Full<X, C, S, E, H> = m![
+                { H } / ({ Symbol<JoinTail<X, C, S, E, H>> }),
+                { X },
+                ({ Symbol<JoinAxis<X, C, S, E, H>> }) % ({ Symbol<JoinHalf<X, C, S, E, H>> }),
+                { H } % ({ Symbol<JoinInner<X, C, S, E, H>> })
+            ];
+            let mut half: HbmTensor<D, SrcChips, Half<SrcChips, Cluster, Slice, Elem, Inner>> =
+                HbmTensor::new();
+            src.view().to_hbm_view(&mut device.tdma, half.view_mut());
+            // SAFETY: every chip receives all halves; `Cap` tiles are disjoint.
+            let view = unsafe {
+                dst.view_mut().reshape::<
+                    EveryChip<SrcChips>,
+                    m![Cap, { Full<SrcChips, Cluster, Slice, Elem, Inner> }],
+                >()
+            }
+            .tile::<m![Cap], 1, m![
+                Cap = 1 #{!} Cap,
+                { Full<SrcChips, Cluster, Slice, Elem, Inner> }
+            ]>(tile);
+            half.view().to_hbm_view(&mut device.pdma, view);
+        }
         dst
     }
 }
@@ -811,6 +1032,178 @@ where
                 .reshape::<EveryChip<SrcChips>, m![{ SrcChips }, Tile, { Inner }]>()
         };
         E::copy(device, from, to);
+        dst
+    }
+}
+
+impl<'a, D, Chips, PeerAxisOut, PanelAxis, Rest, Cluster, Slice, Elem>
+    Module<(
+        HbmTensor<D, Chips, Pair<PeerAxisOut, Pair<PanelAxis, Rest>>>,
+        usize,
+        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+    )> for Transfer<HbmTensor<D, Chips, Pair<PeerAxisOut, Pair<PanelAxis, Rest>>>, AllToAll<Tdma>>
+where
+    D: MaterializableScalar,
+    Chips: M + 'static,
+    PeerAxisOut: M + 'static,
+    PanelAxis: M + 'static,
+    Rest: M + 'static,
+    Cluster: M,
+    Slice: M,
+    Elem: M,
+{
+    type Output = HbmTensor<D, Chips, Pair<PeerAxisOut, Pair<PanelAxis, Rest>>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, panel, src): (
+            HbmTensor<D, Chips, Pair<PeerAxisOut, Pair<PanelAxis, Rest>>>,
+            usize,
+            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+        ),
+    ) -> Self::Output {
+        type PeerSym<X> = Symbol<PeerAxis<X>>;
+        const {
+            assert!(
+                matches!(Chips::SIZE, 2 | 4 | 8)
+                    && PeerAxisOut::SIZE == Chips::SIZE
+                    && Cluster::SIZE == Chips::SIZE
+                    && PanelAxis::SIZE > 0,
+                "DM->HBM panel AllToAll requires matching chip/cluster/peer counts"
+            );
+        }
+        let panel = panel % PanelAxis::SIZE;
+        // SAFETY: Cluster::SIZE == Chips::SIZE; relabels destination chip axis to PeerSym<Chips>
+        // so each cluster c on chip x writes directly into chip c's slot x at panel.
+        let src_view = unsafe { src.view().reshape::<Chips, PeerSym<Chips>, Slice, Elem>() };
+        let dst_view = unsafe {
+            dst.view_mut()
+                .reshape::<PeerSym<Chips>, m![{ Chips }, { PanelAxis }, { Rest }]>()
+        }
+        .tile::<
+            PanelAxis,
+            1,
+            m![{ Chips }, { PanelAxis } = 1 #{!} ({ Symbol<SizeOf<PanelAxis>> }), { Rest }],
+        >(panel);
+        src_view.to_hbm_view(&mut device.tdma, dst_view);
+        dst
+    }
+}
+
+impl<'a, D, Chips, PeerAxisOut, Rest, Cluster, Slice, Elem>
+    Module<(ChipShard<()>, &'a DmTensor<D, Chips, Cluster, Slice, Elem>)>
+    for Transfer<HbmTensor<D, Chips, Pair<PeerAxisOut, Rest>>, AllGather<Tdma>>
+where
+    D: MaterializableScalar,
+    Chips: M + 'static,
+    PeerAxisOut: M + 'static,
+    Rest: M + 'static,
+    Cluster: M + 'static,
+    Slice: M,
+    Elem: M,
+{
+    type Output = HbmTensor<D, Chips, Pair<PeerAxisOut, Rest>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (ChipShard(()), src): (ChipShard<()>, &'a DmTensor<D, Chips, Cluster, Slice, Elem>),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Chips::SIZE == 2 && PeerAxisOut::SIZE == 2 && Cluster::SIZE == 2,
+                "ChipShard peer AllGather requires 2 chips and 2 clusters"
+            );
+        }
+        let mut dst = Self::Output::new();
+        let mut send: DmTensor<D, Chips, m![1 # 2], Slice, Elem> = DmTensor::new();
+        src.view()
+            .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>>>(0)
+            .cluster_tile::<Cluster, 1, Padding<Identity, Symbol<SizeOf<Cluster>>>>(1)
+            .to_dm_view(
+                &mut device.tdma,
+                send.view_mut()
+                    .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>, { PaddingKind::Bottom }>>(0),
+            );
+        src.view()
+            .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>>>(1)
+            .cluster_tile::<Cluster, 1, Padding<Identity, Symbol<SizeOf<Cluster>>>>(0)
+            .to_dm_view(
+                &mut device.tdma,
+                send.view_mut()
+                    .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>, { PaddingKind::Bottom }>>(1),
+            );
+        // SAFETY: `Broadcast<2>` writes sender chip's peer half into `PeerAxisOut = sender` with zero pre-barrier.
+        let every = unsafe {
+            dst.view_mut()
+                .reshape::<Broadcast<2>, m![{ Chips }, { Rest }]>()
+        };
+        send.view().to_hbm_view(&mut device.tdma, every);
+        dst
+    }
+}
+
+impl<'a, D, Chips, PeerAxisOut, Outer, Rest, Cluster, Slice, Elem>
+    Module<(
+        HbmTensor<D, Chips, Pair<PeerAxisOut, Pair<Outer, Rest>>>,
+        ChipShard<usize>,
+        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+    )> for Transfer<HbmTensor<D, Chips, Pair<PeerAxisOut, Pair<Outer, Rest>>>, AllGather<Tdma>>
+where
+    D: MaterializableScalar,
+    Chips: M + 'static,
+    PeerAxisOut: M + 'static,
+    Outer: M + 'static,
+    Rest: M + 'static,
+    Cluster: M + 'static,
+    Slice: M,
+    Elem: M,
+{
+    type Output = HbmTensor<D, Chips, Pair<PeerAxisOut, Pair<Outer, Rest>>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, ChipShard(outer_idx), src): (
+            HbmTensor<D, Chips, Pair<PeerAxisOut, Pair<Outer, Rest>>>,
+            ChipShard<usize>,
+            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Chips::SIZE == 2 && PeerAxisOut::SIZE == 2 && Cluster::SIZE == 2 && Outer::SIZE > 0,
+                "tiled ChipShard peer AllGather requires 2 chips, 2 clusters, and Outer > 0"
+            );
+        }
+        let outer = outer_idx % Outer::SIZE;
+        let mut send: DmTensor<D, Chips, m![1 # 2], Slice, Elem> = DmTensor::new();
+        src.view()
+            .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>>>(0)
+            .cluster_tile::<Cluster, 1, Padding<Identity, Symbol<SizeOf<Cluster>>>>(1)
+            .to_dm_view(
+                &mut device.tdma,
+                send.view_mut()
+                    .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>, { PaddingKind::Bottom }>>(0),
+            );
+        src.view()
+            .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>>>(1)
+            .cluster_tile::<Cluster, 1, Padding<Identity, Symbol<SizeOf<Cluster>>>>(0)
+            .to_dm_view(
+                &mut device.tdma,
+                send.view_mut()
+                    .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>, { PaddingKind::Bottom }>>(1),
+            );
+        // SAFETY: `Broadcast<2>` writes sender chip's peer half into `PeerAxisOut = sender` with zero pre-barrier.
+        let every = unsafe {
+            dst.view_mut()
+                .reshape::<Broadcast<2>, m![{ Chips }, { Outer }, { Rest }]>()
+        }
+        .tile::<Outer, 1, m![{ Chips }, { Outer } = 1 #{!} ({ Symbol<SizeOf<Outer>> }), { Rest }]>(
+            outer,
+        );
+        send.view().to_hbm_view(&mut device.tdma, every);
         dst
     }
 }
@@ -1704,6 +2097,86 @@ fn gather_tile_n<D, SrcChips, DstChips, Cap, Inner, Cluster, Slice, Elem>(
     src.view().to_hbm_view(&mut device.tdma, view);
 }
 
+fn gather_tile_split_outer_n<
+    const N: usize,
+    D,
+    SrcChips,
+    DstChips,
+    Cap,
+    Inner,
+    Cluster,
+    Slice,
+    Elem,
+>(
+    device: &mut Device,
+    dst: &mut HbmTensor<D, DstChips, Pair<Symbol<Cap>, Inner>>,
+    tile: usize,
+    src: &DmTensor<D, SrcChips, Cluster, Slice, Elem>,
+) where
+    D: MaterializableScalar,
+    SrcChips: ConstMapping + 'static,
+    DstChips: ConstMapping,
+    Cap: AxisName,
+    Inner: ConstMapping + 'static,
+    Cluster: ConstMapping + 'static,
+    Slice: ConstMapping + 'static,
+    Elem: ConstMapping + 'static,
+{
+    type SplitJoined<X, C, S, E, H> = m![
+        { X },
+        ({ Symbol<OuterAxis<X, C, S, E, H>> })
+            % ({ Symbol<OuterHalf<X, C, S, E, H>> })
+            / ({ Symbol<OuterChunk<X, C, S, E, H>> }),
+        { H } % ({ Symbol<OuterRest<X, C, S, E, H>> })
+    ];
+    // SAFETY: Cap tiles disjoint slots while Broadcast<N> writes contiguous split-outer halves.
+    let view = unsafe {
+        dst.view_mut().reshape::<
+            Broadcast<N>,
+            m![Cap, { SplitJoined<SrcChips, Cluster, Slice, Elem, Inner> }],
+        >()
+    }
+    .tile::<
+        m![Cap],
+        1,
+        m![Cap = 1 #{!} Cap, { SplitJoined<SrcChips, Cluster, Slice, Elem, Inner> }],
+    >(tile);
+    src.view().to_hbm_view(&mut device.tdma, view);
+}
+
+fn gather_tile_inner_n<const N: usize, D, SrcChips, DstChips, Cap, Inner, Cluster, Slice, Elem>(
+    device: &mut Device,
+    dst: &mut HbmTensor<D, DstChips, Pair<Symbol<Cap>, Inner>>,
+    tile: usize,
+    src: &DmTensor<D, SrcChips, Cluster, Slice, Elem>,
+) where
+    D: MaterializableScalar,
+    SrcChips: ConstMapping + 'static,
+    DstChips: ConstMapping,
+    Cap: AxisName,
+    Inner: ConstMapping + 'static,
+    Cluster: ConstMapping + 'static,
+    Slice: ConstMapping + 'static,
+    Elem: ConstMapping + 'static,
+{
+    type Joined<X, C, S, E, H> = m![
+        { H } / ({ Symbol<JoinTail<X, C, S, E, H>> }),
+        { X },
+        ({ Symbol<JoinAxis<X, C, S, E, H>> }) % ({ Symbol<JoinHalf<X, C, S, E, H>> }),
+        { H } % ({ Symbol<JoinInner<X, C, S, E, H>> })
+    ];
+    // SAFETY: SrcChips::SIZE == DstChips::SIZE == N; Cap tiles disjoint slots while Broadcast<N>
+    // gathers each chip's feature half into Joined<Inner>.
+    let view = unsafe {
+        dst.view_mut()
+            .reshape::<Broadcast<N>, m![Cap, { Joined<SrcChips, Cluster, Slice, Elem, Inner> }]>()
+    }
+    .tile::<m![Cap], 1, m![Cap = 1 #{!} Cap, { Joined<SrcChips, Cluster, Slice, Elem, Inner> }]>(
+        tile,
+    );
+    src.view().to_hbm_view(&mut device.tdma, view);
+}
+
 fn gather_tile<D, SrcChips, DstChips, Cap, Inner, Cluster, Slice, Elem>(
     device: &mut Device,
     dst: &mut HbmTensor<D, DstChips, Pair<Symbol<Cap>, Inner>>,
@@ -1724,6 +2197,44 @@ fn gather_tile<D, SrcChips, DstChips, Cap, Inner, Cluster, Slice, Elem>(
             SrcChips::SIZE >= 2 && DstChips::SIZE == SrcChips::SIZE,
             "tiled AllGather requires >= 2 chips with matching destination chip count"
         );
+    }
+    if const { is_split_outer_join::<SrcChips, Cluster, Slice, Elem, Inner>() } {
+        let tile = index % Cap::SIZE;
+        match const { SrcChips::SIZE } {
+            2 => gather_tile_split_outer_n::<2, _, _, _, _, _, _, _, _>(device, dst, tile, src),
+            4 => gather_tile_split_outer_n::<4, _, _, _, _, _, _, _, _>(device, dst, tile, src),
+            8 => gather_tile_split_outer_n::<8, _, _, _, _, _, _, _, _>(device, dst, tile, src),
+            _ => panic!("AllGather supports 2, 4, or 8 chips"),
+        }
+        return;
+    }
+    if const {
+        Elem::MAP
+            .concat(Slice::MAP)
+            .concat(Cluster::MAP)
+            .join_axis(Inner::MAP, SrcChips::SIZE)
+            .is_some()
+    } {
+        const {
+            let tail = JoinTail::<SrcChips, Cluster, Slice, Elem, Inner>::SIZE;
+            assert!(
+                Cap::SIZE > 0
+                    && tail > 0
+                    && Inner::SIZE.is_multiple_of(tail)
+                    && JoinHalf::<SrcChips, Cluster, Slice, Elem, Inner>::SIZE > 0,
+                "tiled feature AllGather must preserve HBM element volume"
+            );
+        }
+        let tile = index % Cap::SIZE;
+        match const { SrcChips::SIZE } {
+            2 => gather_tile_inner_n::<2, _, _, _, _, _, _, _, _>(device, dst, tile, src),
+            4 => gather_tile_inner_n::<4, _, _, _, _, _, _, _, _>(device, dst, tile, src),
+            8 => gather_tile_inner_n::<8, _, _, _, _, _, _, _, _>(device, dst, tile, src),
+            _ => panic!("AllGather supports 2, 4, or 8 chips"),
+        }
+        return;
+    }
+    const {
         let full = GatherFullRows::<SrcChips, Cluster, Slice, Elem, Inner>::SIZE;
         assert!(
             full > 0 && Cap::SIZE.is_multiple_of(full),

@@ -18,6 +18,7 @@ use crate::tensor::map::{AxisFactor, ConstMapping};
 mod batched;
 mod fp8_block;
 mod fp8_channel;
+mod fp8_tensor;
 mod layout;
 mod native;
 pub mod rows;

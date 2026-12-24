@@ -533,6 +533,49 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
     }
 }
 
+impl<'a, 'b, 'c, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
+    Module<(
+        &'a DmTensor<bf16, Chips, Cluster, Slice, Elem>,
+        &'b DmTensor<bf16, Chips, Cluster, Slice, Elem>,
+        &'c VrfTensor<f32, Chips, Cluster, Slice, Y>,
+    )> for Target<Add, DmTensor<bf16, Chips, Cluster, Slice, Elem>, Direct<Main>>
+{
+    type Output = DmTensor<bf16, Chips, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (lhs, rhs, third): (
+            &'a DmTensor<bf16, Chips, Cluster, Slice, Elem>,
+            &'b DmTensor<bf16, Chips, Cluster, Slice, Elem>,
+            &'c VrfTensor<f32, Chips, Cluster, Slice, Y>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
+                "3-operand Add requires a positive multiple of 8 elements per slice"
+            );
+        }
+        device
+            .main
+            .begin_interleaved::<Term, _, _, _, _, _>(lhs.view(), rhs.view())
+            .fetch::<m![{ Elem } / 8, Term], m![{ Elem } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Elem } / 8, Term], m![{ Elem } % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<Term, m![{ Elem } / 8]>()
+            .vector_narrow_split::<m![{ Elem } / 4], m![{ Elem } % 4]>()
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<m![{ Elem } / 8], m![{ Elem } % 8]>()
+            .vector_clip(ClipBinaryOpF32::Add, third)
+            .vector_final()
+            .cast::<bf16, m![{ Elem } % 8 # 16]>()
+            .commit_trim::<m![{ Elem } % 8]>()
+            .commit()
+    }
+}
+
 /// Both terms are the same rows of one launch, all of them or one span; the sum keeps their live
 /// rows.
 impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>

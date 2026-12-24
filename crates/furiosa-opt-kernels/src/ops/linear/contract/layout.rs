@@ -74,8 +74,11 @@ impl<W: WeightDmElem, T: ActTrfElem, const ELEM_BYTES: usize> Packet<W, T, ELEM_
                 "Act-in-TRF weight K axis must match TRF K axis"
             );
             assert!(
-                W::PACKED_PK == 0 || T::SPLIT_PK == 0 || T::SPLIT_PK == W::PACKED_PK,
-                "packet-packed weight Pk must match split-K TRF Pk"
+                W::PACKED_PK == 0
+                    || T::SPLIT_PK == 0
+                    || T::SPLIT_PK == W::PACKED_PK
+                    || T::SPLIT_PK.is_multiple_of(W::PACKED_PK),
+                "packet-packed weight Pk must divide split-K TRF Pk"
             );
             assert!(
                 W::PACKED_PK > 0 || po == 1 || pk == flit,

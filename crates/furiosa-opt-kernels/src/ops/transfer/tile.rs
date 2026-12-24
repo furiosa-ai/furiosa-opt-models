@@ -1371,6 +1371,85 @@ where
     }
 }
 
+impl<'a, D, Chips, SrcCluster, SrcSlice, Cap, Inner, DstCluster, DstSlice, DstElem>
+    Module<(
+        &'a DmTensor<D, Chips, SrcCluster, SrcSlice, Pair<Symbol<Cap>, Inner>>,
+        usize,
+    )> for Transfer<DmTensor<D, Chips, DstCluster, DstSlice, DstElem>, Tdma>
+where
+    D: MaterializableScalar,
+    Chips: M,
+    SrcCluster: M,
+    SrcSlice: NonTripleDmSlice,
+    Cap: AxisName,
+    Inner: M,
+    DstCluster: M,
+    DstSlice: M,
+    DstElem: M,
+{
+    type Output = DmTensor<D, Chips, DstCluster, DstSlice, DstElem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (src, index): (
+            &'a DmTensor<D, Chips, SrcCluster, SrcSlice, Pair<Symbol<Cap>, Inner>>,
+            usize,
+        ),
+    ) -> Self::Output {
+        check_dm_bounds::<DstCluster, DstSlice>();
+        const {
+            assert!(Cap::SIZE > 0, "DM Elem tile axis must have non-zero size");
+        }
+        let mut dst = DmTensor::new();
+        src.view()
+            .tile::<m![Cap], 1, m![Cap = 1 # Cap, { Inner }]>(index % Cap::SIZE)
+            .to_dm_view(&mut device.tdma, dst.view_mut());
+        dst
+    }
+}
+
+impl<'a, D, Chips, Cluster, Slice, Cap, Inner, SrcCluster, SrcSlice, SrcElem>
+    Module<(
+        DmTensor<D, Chips, Cluster, Slice, Pair<Symbol<Cap>, Inner>>,
+        usize,
+        &'a DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>,
+    )> for Transfer<DmTensor<D, Chips, Cluster, Slice, Pair<Symbol<Cap>, Inner>>, Tdma>
+where
+    D: MaterializableScalar,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    Cap: AxisName,
+    Inner: M,
+    SrcCluster: M,
+    SrcSlice: M,
+    SrcElem: M,
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, Pair<Symbol<Cap>, Inner>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, index, src): (
+            DmTensor<D, Chips, Cluster, Slice, Pair<Symbol<Cap>, Inner>>,
+            usize,
+            &'a DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>,
+        ),
+    ) -> Self::Output {
+        check_dm_bounds::<Cluster, Slice>();
+        const {
+            assert!(Cap::SIZE > 0, "DM Elem tile axis must have non-zero size");
+        }
+        src.view().to_dm_view(
+            &mut device.tdma,
+            dst.view_mut()
+                .tile::<m![Cap], 1, m![Cap = 1 #{!} Cap, { Inner }]>(index % Cap::SIZE),
+        );
+        dst
+    }
+}
+
 impl<'a, D, Chips, Cluster, Slice, Cap, Inner, SrcElem>
     Module<(
         DmTensor<D, Chips, Cluster, Slice, Pair<Symbol<Cap>, Inner>>,
@@ -1733,6 +1812,208 @@ where
                 .to_dm_view(&mut device.tdma, dst_view);
         });
         out
+    }
+}
+
+impl<'a, D, Chips, ShardAxis, Inner, Cluster, Slice, Elem>
+    Module<(
+        &'a HbmTensor<D, Chips, Pair<ShardAxis, Inner>>,
+        ((), ChipShard<()>),
+    )> for Transfer<DmTensor<D, Chips, Cluster, Slice, Elem>, Tdma>
+where
+    D: MaterializableScalar,
+    Chips: M + 'static,
+    ShardAxis: M + 'static,
+    Inner: M + 'static,
+    Cluster: M,
+    Slice: M,
+    Elem: M,
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (src, ((), ChipShard(()))): (
+            &'a HbmTensor<D, Chips, Pair<ShardAxis, Inner>>,
+            ((), ChipShard<()>),
+        ),
+    ) -> Self::Output {
+        check_dm_bounds::<Cluster, Slice>();
+        const {
+            assert!(
+                Chips::SIZE == 2 && ShardAxis::SIZE == 2,
+                "peer ChipShard DM load requires 2 chips and ShardAxis::SIZE == 2"
+            );
+        }
+        let mut out = Self::Output::new();
+        each_chip::<Chips, _>(&mut out, |chip, dst| {
+            let dst_view = dst.view_mut().chip_tile::<Chips, 1, Padding<
+                Identity,
+                Symbol<SizeOf<Chips>>,
+                { PaddingKind::Bottom },
+            >>(chip);
+            src.view()
+                .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>>>(chip)
+                .tile::<ShardAxis, 1, m![
+                    { ShardAxis } = 1 # ({ Symbol<SizeOf<ShardAxis>> }),
+                    { Inner }
+                ]>(1 - chip)
+                .to_dm_view(&mut device.tdma, dst_view);
+        });
+        out
+    }
+}
+
+impl<'a, D, Chips, ShardAxis, Outer, Inner, Cluster, Slice, Elem>
+    Module<(
+        &'a HbmTensor<D, Chips, Pair<ShardAxis, Pair<Outer, Inner>>>,
+        ((), ChipShard<usize>),
+    )> for Transfer<DmTensor<D, Chips, Cluster, Slice, Elem>, Tdma>
+where
+    D: MaterializableScalar,
+    Chips: M + 'static,
+    ShardAxis: M + 'static,
+    Outer: M + 'static,
+    Inner: M + 'static,
+    Cluster: M,
+    Slice: M,
+    Elem: M,
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (src, ((), ChipShard(outer_idx))): (
+            &'a HbmTensor<D, Chips, Pair<ShardAxis, Pair<Outer, Inner>>>,
+            ((), ChipShard<usize>),
+        ),
+    ) -> Self::Output {
+        check_dm_bounds::<Cluster, Slice>();
+        const {
+            assert!(
+                Chips::SIZE == 2 && ShardAxis::SIZE == 2 && Outer::SIZE > 0,
+                "tiled peer ChipShard DM load requires 2 chips, ShardAxis::SIZE == 2, and Outer > 0"
+            );
+        }
+        let mut out = Self::Output::new();
+        let outer = outer_idx % Outer::SIZE;
+        each_chip::<Chips, _>(&mut out, |chip, dst| {
+            let dst_view = dst.view_mut().chip_tile::<Chips, 1, Padding<
+                Identity,
+                Symbol<SizeOf<Chips>>,
+                { PaddingKind::Bottom },
+            >>(chip);
+            src.view()
+                .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>>>(chip)
+                .tile::<ShardAxis, 1, m![
+                    { ShardAxis } = 1 # ({ Symbol<SizeOf<ShardAxis>> }),
+                    { Outer },
+                    { Inner }
+                ]>(1 - chip)
+                .tile::<Outer, 1, m![
+                    { ShardAxis } = 1 # ({ Symbol<SizeOf<ShardAxis>> }),
+                    { Outer } = 1 # ({ Symbol<SizeOf<Outer>> }),
+                    { Inner }
+                ]>(outer)
+                .to_dm_view(&mut device.tdma, dst_view);
+        });
+        out
+    }
+}
+
+impl<'a, D, Chips, HbmElem, Cluster, Slice, Elem>
+    Module<(ChipShard<()>, &'a DmTensor<D, Chips, Cluster, Slice, Elem>)>
+    for Transfer<HbmTensor<D, Chips, HbmElem>, Tdma>
+where
+    D: MaterializableScalar,
+    Chips: M + 'static,
+    HbmElem: M + 'static,
+    Cluster: M + 'static,
+    Slice: M,
+    Elem: M,
+{
+    type Output = HbmTensor<D, Chips, HbmElem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (ChipShard(()), src): (ChipShard<()>, &'a DmTensor<D, Chips, Cluster, Slice, Elem>),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Chips::SIZE == 2 && Cluster::SIZE == 2,
+                "ChipShard DM->HBM write requires 2 chips and 2 clusters"
+            );
+        }
+        let mut dst = Self::Output::new();
+        each_chip::<Chips, _>(&mut dst, |chip, out| {
+            let dst_view = out.view_mut().chip_tile::<Chips, 1, Padding<
+                Identity,
+                Symbol<SizeOf<Chips>>,
+                { PaddingKind::Bottom },
+            >>(chip);
+            src.view()
+                .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>>>(chip)
+                .cluster_tile::<Cluster, 1, Padding<Identity, Symbol<SizeOf<Cluster>>>>(chip)
+                .to_hbm_view(&mut device.tdma, dst_view);
+        });
+        dst
+    }
+}
+
+impl<'a, D, Chips, Outer, Inner, Cluster, Slice, Elem>
+    Module<(
+        HbmTensor<D, Chips, Pair<Outer, Inner>>,
+        ChipShard<usize>,
+        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+    )> for Transfer<HbmTensor<D, Chips, Pair<Outer, Inner>>, Tdma>
+where
+    D: MaterializableScalar,
+    Chips: M + 'static,
+    Outer: M + 'static,
+    Inner: M + 'static,
+    Cluster: M + 'static,
+    Slice: M,
+    Elem: M,
+{
+    type Output = HbmTensor<D, Chips, Pair<Outer, Inner>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, ChipShard(outer_idx), src): (
+            HbmTensor<D, Chips, Pair<Outer, Inner>>,
+            ChipShard<usize>,
+            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Chips::SIZE == 2 && Cluster::SIZE == 2 && Outer::SIZE > 0,
+                "tiled ChipShard DM->HBM write requires 2 chips, 2 clusters, and Outer > 0"
+            );
+        }
+        let outer = outer_idx % Outer::SIZE;
+        each_chip::<Chips, _>(&mut dst, |chip, out| {
+            let dst_view = out
+                .view_mut()
+                .chip_tile::<Chips, 1, Padding<
+                    Identity,
+                    Symbol<SizeOf<Chips>>,
+                    { PaddingKind::Bottom },
+                >>(chip)
+                .tile::<Outer, 1, m![
+                    { Outer } = 1 #{!} ({ Symbol<SizeOf<Outer>> }),
+                    { Inner }
+                ]>(outer);
+            src.view()
+                .chip_tile::<Chips, 1, Padding<Identity, Symbol<SizeOf<Chips>>>>(chip)
+                .cluster_tile::<Cluster, 1, Padding<Identity, Symbol<SizeOf<Cluster>>>>(chip)
+                .to_hbm_view(&mut device.tdma, dst_view);
+        });
+        dst
     }
 }
 
@@ -2280,12 +2561,12 @@ impl<'a, const COUNT: usize, D, Chips, Outer, TileAxis, Inner, Cluster, Slice, E
 where
     D: MaterializableScalar,
     Chips: M,
-    Outer: M + 'static,
-    TileAxis: M + 'static,
-    Inner: M + 'static,
-    Cluster: M,
-    Slice: M,
-    Elem: M,
+    Outer: ConstMapping + 'static,
+    TileAxis: ConstMapping + 'static,
+    Inner: ConstMapping + 'static,
+    Cluster: ConstMapping + 'static,
+    Slice: ConstMapping + 'static,
+    Elem: ConstMapping + 'static,
 {
     type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
 
@@ -2297,6 +2578,8 @@ where
             ((), SubRange<COUNT>),
         ),
     ) -> Self::Output {
+        type MatchedTile<C, S, E, O, I, const N: usize> =
+            Symbol<SubRangeAxis<C, S, E, Pair<O, I>, N>>;
         check_dm_bounds::<Cluster, Slice>();
         const {
             assert!(
@@ -2306,13 +2589,28 @@ where
         }
         let start = start % const { TileAxis::SIZE - COUNT + 1 };
         let mut out = Self::Output::new();
-        src.view()
-            .tile::<TileAxis, COUNT, m![
-                { Outer },
-                { TileAxis } = { COUNT } # ({ Symbol<SizeOf<TileAxis>> }),
-                { Inner }
-            ]>(start)
-            .to_dm_view(&mut device.tdma, out.view_mut());
+        let src_tile = src.view().tile::<TileAxis, COUNT, m![
+            { Outer },
+            { TileAxis } = { COUNT } # ({ Symbol<SizeOf<TileAxis>> }),
+            { Inner }
+        ]>(start);
+        if const {
+            let all = Elem::MAP.concat(Slice::MAP).concat(Cluster::MAP);
+            all.disjoint_axis_dividing(Pair::<Outer, Inner>::MAP, COUNT)
+                .is_some()
+        } {
+            // SAFETY: relabels COUNT sub-range axis to match destination DM axis name.
+            let relabeled = unsafe {
+                src_tile.reshape::<Chips, m![
+                    { Outer },
+                    { MatchedTile<Cluster, Slice, Elem, Outer, Inner, COUNT> } # ({ Symbol<SizeOf<TileAxis>> }),
+                    { Inner }
+                ]>()
+            };
+            relabeled.to_dm_view(&mut device.tdma, out.view_mut());
+        } else {
+            src_tile.to_dm_view(&mut device.tdma, out.view_mut());
+        }
         out
     }
 }
@@ -2860,6 +3158,11 @@ impl<L: M, F: Count> NonTripleSlice for Modulo<L, F> {}
 impl<L: M, F: Count> NonTripleSlice for Stride<L, F> {}
 impl<L: M, F: Count> NonTripleSlice for Resize<L, F> {}
 impl<L: M, F: Count, const K: PaddingKind> NonTripleSlice for Padding<L, F, K> {}
+
+trait NonTripleDmSlice: M {}
+
+impl<T: NonTripleSlice> NonTripleDmSlice for T {}
+impl<L: M, R: NonTripleSlice> NonTripleDmSlice for Pair<L, R> {}
 
 trait ElemTileFallback: ConstMapping {
     fn write_elem<D, Chips, Cluster, Slice, SrcElem>(
