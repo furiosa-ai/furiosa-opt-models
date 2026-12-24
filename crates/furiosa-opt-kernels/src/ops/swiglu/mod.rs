@@ -10,12 +10,10 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Begin;
 use crate::Module;
-use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, UnitTag};
 use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::{Flat, Float, SwiGlu, add::Term as PairAxis};
 use crate::ops::vector::{Silu as _, Zip as _};
-use crate::tensor::describe::TensorDesc;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
 
@@ -234,24 +232,6 @@ impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
         ),
     ) -> Self::Output {
         swiglu_stream(&mut device.sub, gate, up)
-    }
-}
-
-impl<A> Describe<A> for SwiGlu {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "SwiGlu",
-            params: Vec::new(),
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<SwiGlu, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("SwiGlu", Vec::new())
     }
 }
 

@@ -1,8 +1,6 @@
 //! Convert tensor elements while preserving their logical row and feature axes.
 
 use crate::Module;
-use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, Param};
-use crate::tensor::describe::ScalarTag;
 use crate::tensor::mapping;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -190,18 +188,6 @@ impl<'a, In: CastIn, Out: CastOut, X: M, C: M, S: M, E: M + 'static>
         );
         // SAFETY: inverse of the local flattening above.
         unsafe { out.reshape() }
-    }
-}
-
-impl<Out: ScalarTag, A> Describe<A> for Convert<Out> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Convert",
-            params: vec![Param::Scalar { scalar: Out::TAG }],
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
     }
 }
 

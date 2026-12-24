@@ -2,7 +2,6 @@
 
 use crate::Module;
 use crate::ops::attention;
-use crate::ops::describe::{Describe, MethodSpec, OpDesc, Param};
 use crate::ops::index::gather::{PosDomain, RowStorage, check_dm, check_indexed};
 use crate::ops::index::table::{self, Access, Length, Offsets};
 use crate::ops::method::{Target, Tdma};
@@ -12,7 +11,6 @@ use crate::ops::reduction::Selected;
 use crate::specialize::index::store;
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
-use crate::tensor::describe::TensorDesc;
 use crate::tensor::map::SizeOf;
 use crate::tensor::{
     axis::{self, Lanes, Single, Tile},
@@ -1510,28 +1508,6 @@ impl<
             },
         );
         cache
-    }
-}
-
-impl<A> Describe<A> for Scatter {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Scatter",
-            params: Vec::new(),
-            method: MethodSpec::Tdma,
-        }
-    }
-}
-
-impl<Dst: TensorDesc, A> Describe<A> for Target<Scatter, Dst, Tdma> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Scatter",
-            params: vec![Param::Tensor {
-                tensor: Dst::describe(),
-            }],
-            method: MethodSpec::Tdma,
-        }
     }
 }
 

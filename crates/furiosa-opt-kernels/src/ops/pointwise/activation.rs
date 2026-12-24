@@ -2,12 +2,10 @@
 
 use super::{Flat, Float, Registers, Rows, Segment, SpreadPacket, SpreadTime, Width, Window};
 use crate::Module;
-use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, UnitTag};
 use crate::ops::index::packed::Timestep;
 use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector::Silu as _;
-use crate::tensor::describe::TensorDesc;
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
@@ -63,24 +61,6 @@ impl<'a, D: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTe
 
     fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
         relu_fp(&mut device.sub, input)
-    }
-}
-
-impl<A> Describe<A> for Relu {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Relu",
-            params: Vec::new(),
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Relu, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Relu", Vec::new())
     }
 }
 
@@ -342,60 +322,6 @@ impl<'a, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<f32, X, C, S, E>>
 
     fn forward(&self, device: &mut Device, input: &'a DmTensor<f32, X, C, S, E>) -> Self::Output {
         unary_fp(&mut device.main, input, FpUnaryOp::Exp)
-    }
-}
-
-impl<A> Describe<A> for Silu {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Silu",
-            params: Vec::new(),
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Silu, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Silu", Vec::new())
-    }
-}
-
-impl<A> Describe<A> for Sigmoid {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Sigmoid",
-            params: Vec::new(),
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Sigmoid, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Sigmoid", Vec::new())
-    }
-}
-
-impl<A> Describe<A> for Exp {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Exp",
-            params: Vec::new(),
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Exp, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Exp", Vec::new())
     }
 }
 

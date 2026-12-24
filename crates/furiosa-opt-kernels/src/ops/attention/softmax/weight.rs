@@ -5,10 +5,8 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::describe::{Describe, OpDesc, UnitTag};
 use crate::ops::method::{Direct, Main};
 use crate::ops::pointwise::{Float, add::Term};
-use crate::tensor::describe::TensorDesc;
 
 const BIT0_ZERO: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
@@ -192,18 +190,6 @@ impl<'a, 'b, X: M, C: M, S: M, V: AxisName + 'static, Tail: AxisName + 'static>
         let bits: DmTensor<i32, X, C, S, Pair<Symbol<V>, Symbol<Tail>>> =
             unsafe { bits3.reshape() };
         apply_mask(&mut device.main, partials.view(), &bits)
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for ShiftExp<Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("ShiftExp", Vec::new())
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for ClearEmpty<Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("ClearEmpty", Vec::new())
     }
 }
 

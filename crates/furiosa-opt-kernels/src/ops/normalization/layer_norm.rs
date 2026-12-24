@@ -2,7 +2,6 @@
 
 use super::{Lines, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
-use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, Param};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
@@ -27,18 +26,6 @@ impl<Weight, Epsilon, const EPSILON: usize> LayerNorm<Weight, Epsilon, EPSILON> 
             weight,
             bias,
             epsilon,
-        }
-    }
-}
-
-impl<Weight, Epsilon, const EPSILON: usize, A> Describe<A> for LayerNorm<Weight, Epsilon, EPSILON> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "LayerNorm",
-            params: vec![Param::Int { value: EPSILON }],
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
         }
     }
 }

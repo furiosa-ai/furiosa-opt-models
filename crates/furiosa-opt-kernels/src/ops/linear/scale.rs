@@ -5,10 +5,8 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::describe::{Describe, OpDesc, Param, UnitTag};
 use crate::ops::method::{Direct, Main, Sub};
 use crate::ops::pointwise::{Flat, cast::Finite};
-use crate::tensor::describe::TensorDesc;
 use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::scaled::{Fp8Block, Fp8Channel, NvFp4, ScaleFormat};
 
@@ -56,14 +54,6 @@ impl<A, Dst, Exec> Magnitude<A, Dst, Exec> {
     }
 }
 
-impl<Ax: AxisName, Dst: TensorDesc, U: UnitTag, Args> Describe<Args>
-    for Magnitude<Ax, Dst, Direct<U>>
-{
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Magnitude", vec![Param::axis::<Ax>()])
-    }
-}
-
 /// Applies format `F`'s explicit scale law `max(amax * RECIPROCAL, FLOOR)` in FP32.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Scale<F: ScaleFormat, Dst, Exec = Direct<Main>>(Marker<F, Dst, Exec>);
@@ -74,14 +64,6 @@ impl<F: ScaleFormat, Dst, Exec> Scale<F, Dst, Exec> {
     }
 }
 
-impl<F: ScaleFormat, Dst: TensorDesc, U: UnitTag, Args> Describe<Args>
-    for Scale<F, Dst, Direct<U>>
-{
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Scale", vec![Param::Format { format: F::KIND }])
-    }
-}
-
 /// Divides BF16 inputs by a caller-supplied VRF scale and casts to `F::Code`.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Encode<F: ScaleFormat, Dst, Exec = Direct<Main>>(Marker<F, Dst, Exec>);
@@ -89,14 +71,6 @@ pub struct Encode<F: ScaleFormat, Dst, Exec = Direct<Main>>(Marker<F, Dst, Exec>
 impl<F: ScaleFormat, Dst, Exec> Encode<F, Dst, Exec> {
     pub const fn new() -> Self {
         Self(PhantomData)
-    }
-}
-
-impl<F: ScaleFormat, Dst: TensorDesc, U: UnitTag, Args> Describe<Args>
-    for Encode<F, Dst, Direct<U>>
-{
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Encode", vec![Param::Format { format: F::KIND }])
     }
 }
 

@@ -3122,7 +3122,6 @@ fn read_pair<
 mod tests {
     use super::*;
     use crate::ops::method::{Direct, Main};
-    use crate::tensor::describe::Alloc;
     use crate::tensor::scaled::Fp8Block;
 
     axes![
@@ -3182,7 +3181,7 @@ mod tests {
             >,
             Fp8Block,
         >;
-        let buf = SpillHbm::alloc();
+        let buf = SpillHbm::new(HbmTensor::new(), HbmTensor::new());
         let written = Transfer::<SpillHbm, Tdma>::new().forward(device, (buf, 0, src_256));
         let _: Bcast64 = Transfer::<Bcast64, Tdma>::new().forward(device, (&written, 0));
     }

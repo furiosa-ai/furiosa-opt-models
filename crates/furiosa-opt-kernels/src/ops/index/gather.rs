@@ -1,12 +1,10 @@
 //! Rows gathered by byte offset or by position.
 
 use crate::Module;
-use crate::ops::describe::{Describe, MethodSpec, OpDesc, Param};
 use crate::ops::index::table::{self, Access, Offsets};
 use crate::ops::method::{Target, Tdma};
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
-use crate::tensor::describe::TensorDesc;
 use crate::tensor::map::SizeOf;
 use crate::tensor::{
     axis::Tile, live::Live, mapping::Rows as Layout, parallel::Chip, scalar::Value,
@@ -786,28 +784,6 @@ where
             .prefix::<Sparse, _>(&row_lengths, 0)
             .overfetch()
             .to_dm(&mut device.tdma)
-    }
-}
-
-impl<A> Describe<A> for Gather {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Gather",
-            params: Vec::new(),
-            method: MethodSpec::Tdma,
-        }
-    }
-}
-
-impl<Dst: TensorDesc, A> Describe<A> for Target<Gather, Dst, Tdma> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Gather",
-            params: vec![Param::Tensor {
-                tensor: Dst::describe(),
-            }],
-            method: MethodSpec::Tdma,
-        }
     }
 }
 

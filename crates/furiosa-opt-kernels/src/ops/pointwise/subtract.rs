@@ -5,9 +5,7 @@ use super::arithmetic::{fp_dm, fp_vrf, widen};
 use super::sum::Windowed;
 use super::{Float, Registers, Rows, Segment, Width};
 use crate::Module;
-use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, UnitTag};
 use crate::ops::method::{Direct, Main, Target};
-use crate::tensor::describe::TensorDesc;
 use furiosa_opt_std::prelude::*;
 
 /// `left - right` in the operands' common layout and precision.
@@ -192,24 +190,6 @@ impl<'a, 'b, X: M, C: M, S: M, E: M + 'static, Y: M>
             .vector_final()
             .commit_trim::<m![{ E } % 8]>()
             .commit()
-    }
-}
-
-impl<A> Describe<A> for Subtract {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Subtract",
-            params: Vec::new(),
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Subtract, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Subtract", Vec::new())
     }
 }
 

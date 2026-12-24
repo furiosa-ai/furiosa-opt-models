@@ -1,10 +1,9 @@
-//! Compile-time and serialized structural reflection of `furiosa_mapping::M` expressions.
+//! Compile-time structural reflection of `furiosa_mapping::M` expressions.
 
 use core::any::type_name;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
-use serde::{Deserialize, Serialize};
 
 const MAX_ATOMS: usize = 32;
 
@@ -703,119 +702,6 @@ impl<E: M + 'static> AxisName for SizeOf<E> {
     const SIZE: usize = E::SIZE;
 }
 
-/// Padding kind in a serialized mapping node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PadKind {
-    Top,
-    Bottom,
-    Zero,
-}
-
-/// Mapping AST node serialized in canonical schedule IR.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
-pub enum MappingSpec {
-    Symbol {
-        symbol: String,
-        size: usize,
-    },
-    Broadcast {
-        size: usize,
-    },
-    Stride {
-        inner: Box<MappingSpec>,
-        stride: usize,
-    },
-    Modulo {
-        inner: Box<MappingSpec>,
-        modulo: usize,
-    },
-    Resize {
-        inner: Box<MappingSpec>,
-        resize: usize,
-    },
-    Padding {
-        inner: Box<MappingSpec>,
-        padding: usize,
-        padding_kind: PadKind,
-    },
-    Pair {
-        left: Box<MappingSpec>,
-        right: Box<MappingSpec>,
-    },
-}
-
-/// Runtime structural reflection of any `furiosa_mapping::M` expression into [`MappingSpec`].
-pub trait ToMapping: M {
-    fn mapping() -> MappingSpec;
-}
-
-impl<const SIZE: usize> ToMapping for Broadcast<SIZE> {
-    fn mapping() -> MappingSpec {
-        MappingSpec::Broadcast { size: SIZE }
-    }
-}
-
-impl<A: AxisName> ToMapping for Symbol<A> {
-    fn mapping() -> MappingSpec {
-        MappingSpec::Symbol {
-            symbol: A::NAME.as_str().to_owned(),
-            size: A::SIZE,
-        }
-    }
-}
-
-impl<L: ToMapping, R: ToMapping> ToMapping for Pair<L, R> {
-    fn mapping() -> MappingSpec {
-        MappingSpec::Pair {
-            left: Box::new(L::mapping()),
-            right: Box::new(R::mapping()),
-        }
-    }
-}
-
-impl<L: ToMapping, F: Count> ToMapping for Stride<L, F> {
-    fn mapping() -> MappingSpec {
-        MappingSpec::Stride {
-            inner: Box::new(L::mapping()),
-            stride: F::SIZE,
-        }
-    }
-}
-
-impl<L: ToMapping, F: Count> ToMapping for Modulo<L, F> {
-    fn mapping() -> MappingSpec {
-        MappingSpec::Modulo {
-            inner: Box::new(L::mapping()),
-            modulo: F::SIZE,
-        }
-    }
-}
-
-impl<L: ToMapping, F: Count> ToMapping for Resize<L, F> {
-    fn mapping() -> MappingSpec {
-        MappingSpec::Resize {
-            inner: Box::new(L::mapping()),
-            resize: F::SIZE,
-        }
-    }
-}
-
-impl<L: ToMapping, F: Count, const KIND: PaddingKind> ToMapping for Padding<L, F, KIND> {
-    fn mapping() -> MappingSpec {
-        let padding_kind = match KIND {
-            PaddingKind::Top => PadKind::Top,
-            PaddingKind::Bottom => PadKind::Bottom,
-            PaddingKind::Zero => PadKind::Zero,
-        };
-        MappingSpec::Padding {
-            inner: Box::new(L::mapping()),
-            padding: F::SIZE,
-            padding_kind,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,24 +733,5 @@ mod tests {
             <m![Rows / 8] as AxisFactor>::Axis::NAME.as_str(),
             Rows::NAME.as_str()
         );
-    }
-
-    /// `ToMapping` serializes to the canonical `kind`-tagged wire schema accepted by the scheduler.
-    #[test]
-    fn mapping_spec_serializes_canonical_wire_json() {
-        let spec = <m![Rows / 8 # 16, Width % 16]>::mapping();
-        let value = serde_json::to_value(&spec).expect("serialize MappingSpec");
-        assert_eq!(value["kind"], "Pair");
-        assert_eq!(value["left"]["kind"], "Padding");
-        assert_eq!(value["left"]["padding"], 16);
-        assert_eq!(value["left"]["padding_kind"], "Top");
-        assert_eq!(value["left"]["inner"]["kind"], "Stride");
-        assert_eq!(value["left"]["inner"]["stride"], 8);
-        assert_eq!(value["right"]["kind"], "Modulo");
-        assert_eq!(value["right"]["modulo"], 16);
-        assert_eq!(value["right"]["inner"]["symbol"], "Width");
-
-        let roundtrip: MappingSpec = serde_json::from_value(value).expect("deserialize");
-        assert_eq!(roundtrip, spec);
     }
 }

@@ -5,14 +5,12 @@ use core::marker::PhantomData;
 use super::arithmetic::{fp_dm, fp_vrf, widen};
 use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
 use crate::Module;
-use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, Param, UnitTag};
 use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::normalization::span::{self, Owned};
 use crate::ops::normalization::{
     Chunk, Cluster, Element, FeatureSlices, Offset, Spread, Tile, TilePart, TileRows,
 };
 use crate::ops::pointwise::gated;
-use crate::tensor::describe::TensorDesc;
 use crate::tensor::{axis::Single, live::Live};
 use furiosa_opt_std::prelude::*;
 
@@ -35,20 +33,6 @@ impl<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M> Module<()>
         let mut out: DmTensor<D, Chips, Cluster, Slice, Elem> = DmTensor::new();
         out.view_mut().memset(D::ZERO, &mut device.sub);
         out
-    }
-}
-
-impl<Dst: TensorDesc, A> Describe<A> for Zero<Dst> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Zero",
-            params: vec![Param::Tensor {
-                tensor: Dst::describe(),
-            }],
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Sub,
-            },
-        }
     }
 }
 
@@ -530,24 +514,6 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
         ),
     ) -> Self::Output {
         add_int_vrf(&mut device.sub, lhs, rhs)
-    }
-}
-
-impl<A> Describe<A> for Add {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Add",
-            params: Vec::new(),
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Add, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Add", Vec::new())
     }
 }
 

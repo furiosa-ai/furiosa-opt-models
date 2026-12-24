@@ -7,10 +7,8 @@ use super::prefix::windows;
 use super::subtract::Subtract;
 use super::sum::Windowed;
 use crate::Module;
-use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, UnitTag};
 use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::vector::Zip;
-use crate::tensor::describe::TensorDesc;
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::map::{ConstMap, ConstMapping};
 use furiosa_opt_std::prelude::*;
@@ -60,24 +58,6 @@ impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static, Y: M>
             .vector_final()
             .commit_trim::<m![{ E } % 8]>()
             .commit()
-    }
-}
-
-impl<A> Describe<A> for Divide {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Divide",
-            params: Vec::new(),
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Divide, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Divide", Vec::new())
     }
 }
 
@@ -148,24 +128,6 @@ impl<'a, 'b, 'c, InD: Float, DstD: Float, X: M, C: M, S: M, E: ConstMapping + 's
         ),
     ) -> Self::Output {
         scale_add(&mut device.sub, a, scale, b)
-    }
-}
-
-impl<A> Describe<A> for ScaleAdd {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "ScaleAdd",
-            params: Vec::new(),
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<ScaleAdd, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("ScaleAdd", Vec::new())
     }
 }
 

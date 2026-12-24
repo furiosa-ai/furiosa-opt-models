@@ -2,11 +2,9 @@
 //! position.
 
 use crate::Module;
-use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, Param};
 use crate::ops::pointwise::cast::Convert;
 use crate::ops::pointwise::{Flat, add::Term};
-use crate::tensor::describe::{ScalarKind, ScalarTag};
-use crate::tensor::map::{ConstMap, ConstMapping, ToMapping};
+use crate::tensor::map::{ConstMap, ConstMapping};
 use crate::tensor::mapping::Packet;
 use core::borrow::Borrow;
 use core::f32::consts::FRAC_PI_2;
@@ -3427,27 +3425,6 @@ impl<
         );
         // SAFETY: inverse of the `[Rows, Head]` re-association above.
         unsafe { out.reshape() }
-    }
-}
-
-impl<H: AxisName, R: AxisName, D: ScalarTag, X: ToMapping, A> Describe<A> for Rotary<H, R, D, X> {
-    fn describe(&self) -> OpDesc {
-        let mut params = vec![Param::axis::<H>(), Param::axis::<R>()];
-        if X::SIZE > 1 {
-            params.push(Param::Scalar { scalar: D::TAG });
-            params.push(Param::Mapping {
-                mapping: X::mapping(),
-            });
-        } else if D::TAG != ScalarKind::Bf16 {
-            params.push(Param::Scalar { scalar: D::TAG });
-        }
-        OpDesc {
-            op: "Rotary",
-            params,
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
     }
 }
 

@@ -2,8 +2,7 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
-// Execution methods and structural reflection.
-pub mod describe;
+// Execution methods.
 pub mod method;
 
 // Elementwise functions.

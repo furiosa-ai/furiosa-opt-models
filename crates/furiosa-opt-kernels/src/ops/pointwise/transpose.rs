@@ -5,9 +5,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::describe::{Describe, OpDesc, UnitTag};
 use crate::ops::method::{Direct, Main};
-use crate::tensor::describe::TensorDesc;
 
 /// Scalar types supported by intra-slice 2D transpose (`f32`, `i32`, `bf16`).
 pub trait TransposeScalar: MaterializableScalar {}
@@ -23,12 +21,6 @@ pub struct Transpose2d<Dst, Exec = Direct<Main>>(PhantomData<fn() -> (Dst, Exec)
 impl<Dst, Exec> Transpose2d<Dst, Exec> {
     pub const fn new() -> Self {
         Self(PhantomData)
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Transpose2d<Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Transpose2d", Vec::new())
     }
 }
 

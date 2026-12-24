@@ -3,16 +3,14 @@
 use furiosa_opt_std::prelude::*;
 
 use super::Transfer;
-use super::route::{AlignSlice, SwitchOf, route};
+use super::route::AlignSlice;
 use crate::Module;
-use crate::ops::describe::SwitchSpec;
 use crate::ops::method::{Direct, Main, Sub, Switch};
 use crate::ops::pointwise::cast::Finite;
 use crate::specialize::{SLICES, VRF};
 use crate::tensor::form::fp8::{GROUP, Group};
 use crate::tensor::map::{AxisFactor, ConstMapping};
-use crate::tensor::mapping::Packet;
-use crate::tensor::scaled::{Fp8Block, Fp8Channel, ScaleFormat, Scaled};
+use crate::tensor::scaled::{Fp8Block, Fp8Channel, Scaled};
 
 /// Reciprocal of E4M3 max finite value, matching reference quantizer rounding.
 const RECIPROCAL: f32 = 1.0 / <f8e4m3 as Finite>::LARGEST;
@@ -63,27 +61,6 @@ type GroupedElem<C> = m![
 type GroupedView<'a, X, C, S, Codes> = DmTensorView<'a, bf16, X, C, S, GroupedElem<Codes>>;
 type SwitchedDm<X, C, S, E> =
     DmTensor<bf16, X, C, S, m![{ <E as QuantCodes>::Rows }, { <E as QuantCodes>::K }]>;
-
-impl<
-    X: M,
-    C: M,
-    SrcS: ConstMapping,
-    SrcE: ConstMapping,
-    DstS: ConstMapping,
-    CodesE: QuantCodes,
-    ScaleE: M,
-    F: ScaleFormat,
-> SwitchOf<&DmTensor<bf16, X, C, SrcS, SrcE>>
-    for Transfer<
-        Scaled<DmTensor<f8e4m3, X, C, DstS, CodesE>, DmTensor<f32, X, C, DstS, ScaleE>, F>,
-        Switch<Main>,
-    >
-{
-    fn switch_spec() -> SwitchSpec {
-        route::<SrcS, SrcE, DstS, m![{ CodesE::Rows }, { CodesE::K }], Symbol<Packet<bf16>>>()
-            .into()
-    }
-}
 
 /// Direct slice-local FP8 block-scaled (`GROUP = 128`) quantization on `Main`.
 impl<Chips, Cluster, Slice, SrcElem, CodesElem, ScaleOuter, ScaleInner>

@@ -9,13 +9,11 @@ use furiosa_opt_std::prelude::*;
 use super::tile::{DisjointTileAxis, DisjointTileRows};
 use super::{Transfer, check_dm_bounds};
 use crate::Module;
-use crate::ops::describe::{AxisSpec, Describe, MethodSpec, OpDesc, Param};
 use crate::ops::method::{
     AllGather, AllToAll, ChipSlice, ClusterSwap, HbmMulticast, Pdma, ReduceScatter, Tdma,
     TransferMethod,
 };
 use crate::ops::pointwise::{Flat, Float, add::Term};
-use crate::tensor::describe::TensorDesc;
 use crate::tensor::map::{ConstMapping, SizeOf};
 
 const MAX_SLICE_CHIPS: usize = 8;
@@ -29,33 +27,10 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Validated static permutation metadata (`order[dst_chip] = src_chip`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PermutationSpec {
-    pub name: &'static str,
-    pub chips: usize,
-    pub order: &'static [usize],
-}
-
 /// Compile-time validated static chip permutation (`order[dst_chip] = src_chip`).
 pub trait ChipPermutation: sealed::Sealed + Copy + Default + 'static {
     const CHIPS: usize;
-    const NAME: &'static str;
     const ORDER: &'static [usize];
-
-    fn spec() -> PermutationSpec {
-        const {
-            assert!(
-                valid_permutation(Self::ORDER, Self::CHIPS),
-                "Peer permutation must be a valid bijection over 0..CHIPS"
-            );
-        }
-        PermutationSpec {
-            name: Self::NAME,
-            chips: Self::CHIPS,
-            order: Self::ORDER,
-        }
-    }
 
     fn hbm_shuffle<D, Chips, Elem, const DMA: Dma>(
         input: &HbmTensor<D, Chips, Elem>,
@@ -120,7 +95,6 @@ impl sealed::Sealed for Swap4 {}
 
 impl ChipPermutation for Cross4 {
     const CHIPS: usize = 4;
-    const NAME: &'static str = "Cross4";
     const ORDER: &'static [usize] = &[2, 3, 0, 1];
 
     fn hbm_shuffle<D: MaterializableScalar, Chips: M, Elem: M, const DMA: Dma>(
@@ -162,7 +136,6 @@ impl ChipPermutation for Cross4 {
 
 impl ChipPermutation for Ring4 {
     const CHIPS: usize = 4;
-    const NAME: &'static str = "Ring4";
     const ORDER: &'static [usize] = &[1, 2, 3, 0];
 
     fn hbm_shuffle<D: MaterializableScalar, Chips: M, Elem: M, const DMA: Dma>(
@@ -204,7 +177,6 @@ impl ChipPermutation for Ring4 {
 
 impl ChipPermutation for RevRing4 {
     const CHIPS: usize = 4;
-    const NAME: &'static str = "RevRing4";
     const ORDER: &'static [usize] = &[3, 0, 1, 2];
 
     fn hbm_shuffle<D: MaterializableScalar, Chips: M, Elem: M, const DMA: Dma>(
@@ -246,7 +218,6 @@ impl ChipPermutation for RevRing4 {
 
 impl ChipPermutation for Swap2 {
     const CHIPS: usize = 2;
-    const NAME: &'static str = "Swap2";
     const ORDER: &'static [usize] = &[1, 0];
 
     fn hbm_shuffle<D: MaterializableScalar, Chips: M, Elem: M, const DMA: Dma>(
@@ -288,7 +259,6 @@ impl ChipPermutation for Swap2 {
 
 impl ChipPermutation for Swap4 {
     const CHIPS: usize = 4;
-    const NAME: &'static str = "Swap4";
     const ORDER: &'static [usize] = &[1, 0, 3, 2];
 
     fn hbm_shuffle<D: MaterializableScalar, Chips: M, Elem: M, const DMA: Dma>(
@@ -347,114 +317,6 @@ impl<Permutation: ChipPermutation, Dst, Method: TransferMethod> Peer<Permutation
             );
         }
         Self(PhantomData)
-    }
-}
-
-impl<Dst, A> Describe<A> for Transfer<Dst, HbmMulticast> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::HbmMulticast,
-        }
-    }
-}
-
-impl<Dst, A> Describe<A> for Transfer<Dst, ClusterSwap> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::ClusterSwap,
-        }
-    }
-}
-
-impl<Dst, A> Describe<A> for Transfer<Dst, ChipSlice> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::Tdma,
-        }
-    }
-}
-
-impl<Dst, A> Describe<A> for Transfer<Dst, AllGather<Tdma>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::Tdma,
-        }
-    }
-}
-
-impl<Dst, A> Describe<A> for Transfer<Dst, AllGather<Pdma>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::Pdma,
-        }
-    }
-}
-
-impl<Dst, A> Describe<A> for Transfer<Dst, AllToAll<Tdma>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::Tdma,
-        }
-    }
-}
-
-impl<Dst, A> Describe<A> for Transfer<Dst, AllToAll<Pdma>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::Pdma,
-        }
-    }
-}
-
-impl<Dst, A> Describe<A> for Transfer<Dst, ReduceScatter<Tdma>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::Tdma,
-        }
-    }
-}
-
-impl<Dst, A> Describe<A> for Transfer<Dst, ReduceScatter<Pdma>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::Pdma,
-        }
-    }
-}
-
-impl<P: ChipPermutation, Dst: TensorDesc, A> Describe<A> for Peer<P, Dst, Tdma> {
-    fn describe(&self) -> OpDesc {
-        peer_desc::<P, Dst>(MethodSpec::Tdma)
-    }
-}
-
-impl<P: ChipPermutation, Dst: TensorDesc, A> Describe<A> for Peer<P, Dst, Pdma> {
-    fn describe(&self) -> OpDesc {
-        peer_desc::<P, Dst>(MethodSpec::Pdma)
-    }
-}
-
-impl<P: ChipPermutation, Dst: TensorDesc, A> Describe<A> for Peer<P, Dst, ChipSlice> {
-    fn describe(&self) -> OpDesc {
-        peer_desc::<P, Dst>(MethodSpec::Tdma)
     }
 }
 
@@ -1553,25 +1415,6 @@ pub const fn valid_permutation(order: &[usize], chips: usize) -> bool {
     true
 }
 
-fn peer_desc<P: ChipPermutation, Dst: TensorDesc>(method: MethodSpec) -> OpDesc {
-    let spec = P::spec();
-    OpDesc {
-        op: "Peer",
-        params: vec![
-            Param::Axis {
-                axis: AxisSpec {
-                    symbol: spec.name.to_owned(),
-                    size: spec.chips,
-                },
-            },
-            Param::Tensor {
-                tensor: Dst::describe(),
-            },
-        ],
-        method,
-    }
-}
-
 const fn slice_indices<const N: usize>(axis: usize) -> [usize; N] {
     let mut out = [0; N];
     let mut c = 0;
@@ -2196,50 +2039,9 @@ mod tests {
         let _: RsDst = Transfer::<RsDst, ReduceScatter<Pdma>>::new().forward(device, rs_in);
     }
 
-    /// Collective `Describe` impls report `Tdma` or `Pdma` matching their transport parameter.
+    /// Every collective type-checks over both `Tdma` and `Pdma` where it supports them.
     #[test]
-    fn describes_collective_transports() {
-        type Buf = HbmTensor<bf16, m![Chips], m![Rows, Width]>;
-        assert_eq!(
-            <Transfer<Buf, AllGather<Pdma>> as Describe<&Buf>>::describe(&Transfer::<
-                Buf,
-                AllGather<Pdma>,
-            >::new())
-            .method,
-            MethodSpec::Pdma
-        );
-        assert_eq!(
-            <Transfer<Buf, AllToAll<Tdma>> as Describe<&Buf>>::describe(&Transfer::<
-                Buf,
-                AllToAll<Tdma>,
-            >::new())
-            .method,
-            MethodSpec::Tdma
-        );
-        assert_eq!(
-            <Transfer<Buf, AllToAll<Pdma>> as Describe<&Buf>>::describe(&Transfer::<
-                Buf,
-                AllToAll<Pdma>,
-            >::new())
-            .method,
-            MethodSpec::Pdma
-        );
-        assert_eq!(
-            <Transfer<Buf, ReduceScatter<Tdma>> as Describe<&Buf>>::describe(&Transfer::<
-                Buf,
-                ReduceScatter<Tdma>,
-            >::new())
-            .method,
-            MethodSpec::Tdma
-        );
-        assert_eq!(
-            <Transfer<Buf, ReduceScatter<Pdma>> as Describe<&Buf>>::describe(&Transfer::<
-                Buf,
-                ReduceScatter<Pdma>,
-            >::new())
-            .method,
-            MethodSpec::Pdma
-        );
+    fn collectives_type_check() {
         let _ = verify_collectives;
     }
 }

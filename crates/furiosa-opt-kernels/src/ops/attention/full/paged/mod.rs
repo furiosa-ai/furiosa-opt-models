@@ -407,60 +407,6 @@ pub struct Cache<'a, Heads: AxisName, Head: AxisName, Reach: AxisName, Cap: Axis
     pub stride: usize,
 }
 
-impl<Heads: AxisName, Head: AxisName, Reach: AxisName, Cap: AxisName>
-    crate::tensor::describe::TensorDesc for Cache<'_, Heads, Head, Reach, Cap>
-{
-    fn describe() -> crate::tensor::describe::ValueType {
-        crate::tensor::describe::ValueType::Opaque {
-            rust_type: format!(
-                "paged::Cache<{}, {}, {}>",
-                Heads::NAME.as_str(),
-                Head::NAME.as_str(),
-                Reach::NAME.as_str(),
-            ),
-        }
-    }
-}
-
-impl<Heads: AxisName, Head: AxisName, Reach: AxisName, Cap: AxisName>
-    crate::tensor::describe::SingleTensor for Cache<'_, Heads, Head, Reach, Cap>
-{
-}
-
-impl<
-    Sequences: AxisName,
-    KvHeads: AxisName,
-    G: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    W: AxisName,
-    R: AxisName,
-> crate::tensor::describe::TensorDesc for Context<'_, Sequences, KvHeads, G, Head, Waves, W, R>
-{
-    fn describe() -> crate::tensor::describe::ValueType {
-        crate::tensor::describe::ValueType::Opaque {
-            rust_type: format!(
-                "paged::Context<{}, {}, {}>",
-                KvHeads::NAME.as_str(),
-                G::NAME.as_str(),
-                Head::NAME.as_str(),
-            ),
-        }
-    }
-}
-
-impl<
-    Sequences: AxisName,
-    KvHeads: AxisName,
-    G: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    W: AxisName,
-    R: AxisName,
-> crate::tensor::describe::SingleTensor for Context<'_, Sequences, KvHeads, G, Head, Waves, W, R>
-{
-}
-
 impl<
     'a,
     's,
@@ -517,51 +463,6 @@ impl<
             read: &Gather,
         };
         self.forward(context, (query, history, work))
-    }
-}
-
-impl<A> crate::ops::describe::Describe<A> for append::Attend {
-    fn describe(&self) -> crate::ops::describe::OpDesc {
-        crate::ops::describe::OpDesc {
-            op: "PagedAttend",
-            params: Vec::new(),
-            method: crate::ops::describe::MethodSpec::Direct {
-                tu: crate::ops::describe::ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<
-    Heads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-    const STRATEGY: crate::specialize::attention::Strategy,
-    const FLASH: crate::specialize::attention::Flash,
-    A,
-> crate::ops::describe::Describe<A>
-    for attention::Attention<
-        PhantomData<(Heads, Groups, Head)>,
-        crate::tensor::scalar::F32<SCALE>,
-        STRATEGY,
-        FLASH,
-    >
-{
-    fn describe(&self) -> crate::ops::describe::OpDesc {
-        use crate::ops::describe::{ComputeUnit, MethodSpec, OpDesc, Param};
-        OpDesc {
-            op: "PagedAttend",
-            params: vec![
-                Param::axis::<Heads>(),
-                Param::axis::<Groups>(),
-                Param::axis::<Head>(),
-                Param::Int { value: SCALE },
-            ],
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
     }
 }
 

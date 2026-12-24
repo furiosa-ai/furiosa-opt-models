@@ -5,10 +5,8 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::describe::{Describe, OpDesc, Param, UnitTag};
 use crate::ops::method::{Direct, Main};
 use crate::ops::pointwise::add::Term;
-use crate::tensor::describe::TensorDesc;
 
 const BIT0_ZERO: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
@@ -94,14 +92,6 @@ impl<'a, 'b, 'c, 'd, const DIVISOR: usize, X: M, C: M, S: M, Q: AxisName, K: Axi
         unsafe {
             causal_nd::<DIVISOR, X, C, S, m![1], Q, K>(&mut device.main, d, q, k, v).reshape()
         }
-    }
-}
-
-impl<const DIVISOR: usize, Dst: TensorDesc, U: UnitTag, A> Describe<A>
-    for Causal<DIVISOR, Dst, Direct<U>>
-{
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Causal", vec![Param::Int { value: DIVISOR }])
     }
 }
 

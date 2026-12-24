@@ -6,17 +6,15 @@ use furiosa_opt_std::prelude::*;
 
 pub use chunk::{TrfElemSplit, trf_chunk_valid};
 pub use collective::{
-    ChipPermutation, Cross4, Peer, PermutationSpec, RevRing4, Ring4, SlicePrefix, Swap2, Swap4,
-    valid_permutation,
+    ChipPermutation, Cross4, Peer, RevRing4, Ring4, SlicePrefix, Swap2, Swap4, valid_permutation,
 };
 pub use quantize::QuantCodes;
-pub use route::{AlignSlice, Route, SwitchOf, route, switch_config};
+pub use route::{AlignSlice, Route, route, switch_config};
 pub use tile::{
     ChipShard, ClusterSlice, LeadingAxis, LocalFirst, NoInnerAxis, OptionalAxis, SubRange,
 };
 
 use crate::Module;
-use crate::ops::describe::{Describe, MethodSpec, OpDesc, UnitTag};
 use crate::ops::method::{Direct, Main, Pdma, Sub, Tdma, TensorUnit, TransferMethod};
 use crate::specialize::{SLICES, TRF, VRF};
 use crate::tensor::map::{ConstMapping, SizeOf};
@@ -37,36 +35,6 @@ pub struct Transfer<Dst, Method: TransferMethod>(PhantomData<fn() -> (Dst, Metho
 impl<Dst, Method: TransferMethod> Transfer<Dst, Method> {
     pub const fn new() -> Self {
         Self(PhantomData)
-    }
-}
-
-impl<Dst, U: UnitTag, A> Describe<A> for Transfer<Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::Direct { tu: U::UNIT },
-        }
-    }
-}
-
-impl<Dst, A> Describe<A> for Transfer<Dst, Tdma> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::Tdma,
-        }
-    }
-}
-
-impl<Dst, A> Describe<A> for Transfer<Dst, Pdma> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Transfer",
-            params: Vec::new(),
-            method: MethodSpec::Pdma,
-        }
     }
 }
 

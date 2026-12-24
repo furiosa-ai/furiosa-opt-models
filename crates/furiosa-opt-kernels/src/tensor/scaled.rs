@@ -3,7 +3,6 @@
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
-use serde::{Deserialize, Serialize};
 
 use crate::tensor::parallel::Chip;
 
@@ -12,7 +11,7 @@ mod sealed {
 }
 
 /// Quantization format tag identifying `F` in [`Scaled<Codes, Scales, F>`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormatKind {
     Fp8Block,
     Fp8Channel,
@@ -27,7 +26,7 @@ pub trait ScaleFormat: sealed::Sealed + Copy + Default + 'static {
     type Scale: MaterializableScalar;
     /// Elements per scale group (`0` denotes per-channel scaling across the full reduction axis).
     const GROUP: usize;
-    /// Canonical serialization tag preserved across schedule quoting and unquoting.
+    /// Value-level tag for exhaustive matches over the sealed formats.
     const KIND: FormatKind;
 }
 

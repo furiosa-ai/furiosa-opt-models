@@ -6,13 +6,11 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::describe::{Describe, OpDesc, Param, UnitTag};
 use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::pointwise::{
     Flat, Float,
     add::{Add, Term},
 };
-use crate::tensor::describe::TensorDesc;
 use crate::tensor::map::ConstMapping;
 
 const INTER_SLICE_VRF_MAX: usize = 48;
@@ -490,24 +488,6 @@ impl<'a, T: ScanScalar, A: AxisName, X: M, C: M, S: M, Lead: M>
         x: &'a Dm<T, X, C, S, Pair<Lead, Symbol<A>>>,
     ) -> Self::Output {
         prefix_nd::<T, A, X, C, S, Lead>(&mut device.main, x.view())
-    }
-}
-
-impl<Ax: AxisName, Dst: TensorDesc, U: UnitTag, A> Describe<A> for Sum<Ax, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Sum", vec![Param::axis::<Ax>()])
-    }
-}
-
-impl<Ax: AxisName, Dst: TensorDesc, U: UnitTag, A> Describe<A> for Max<Ax, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Max", vec![Param::axis::<Ax>()])
-    }
-}
-
-impl<Ax: AxisName, Dst: TensorDesc, U: UnitTag, A> Describe<A> for PrefixSum<Ax, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("PrefixSum", vec![Param::axis::<Ax>()])
     }
 }
 

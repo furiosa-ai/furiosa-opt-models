@@ -5,10 +5,8 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::describe::{Describe, OpDesc, Param, UnitTag};
 use crate::ops::method::{Direct, Main};
 use crate::ops::pointwise::Flat;
-use crate::tensor::describe::TensorDesc;
 
 /// Sum of squares over axis `A` in FP32 without dividing by width or adding epsilon.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
@@ -161,21 +159,6 @@ impl<'a, const DIVISOR: usize, const EPS: usize, X: M, C: M, S: M, E: M + 'stati
         };
         // SAFETY: inverse of the local flattening above.
         unsafe { out.reshape() }
-    }
-}
-
-impl<Ax: AxisName, Dst: TensorDesc, U: UnitTag, A> Describe<A> for SquareSum<Ax, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("SquareSum", vec![Param::axis::<Ax>()])
-    }
-}
-
-impl<const DIVISOR: usize, const EPS: usize, Dst: TensorDesc, U: UnitTag, A> Describe<A>
-    for InvNorm<DIVISOR, EPS, Dst, Direct<U>>
-{
-    fn describe(&self) -> OpDesc {
-        let params = vec![Param::Int { value: DIVISOR }, Param::Int { value: EPS }];
-        OpDesc::direct::<Dst, U>("InvNorm", params)
     }
 }
 

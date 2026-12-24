@@ -4,10 +4,8 @@ use super::activation::unary_fp;
 use super::add::Term;
 use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
 use crate::Module;
-use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, UnitTag};
 use crate::ops::method::{Direct, Main, Target};
 use crate::ops::vector::Zip;
-use crate::tensor::describe::TensorDesc;
 use furiosa_opt_std::prelude::*;
 
 /// Above it torch's `softplus` returns its argument.
@@ -119,24 +117,6 @@ impl<'a, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<f32, X, C, S, E>>
         let out = bit_zip(main, hi.view(), lo.view(), LogicBinaryOpF32::BitOr);
         // SAFETY: inverse of the local flattening above.
         unsafe { out.reshape() }
-    }
-}
-
-impl<A> Describe<A> for Softplus {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Softplus",
-            params: Vec::new(),
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Softplus, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Softplus", Vec::new())
     }
 }
 

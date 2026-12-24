@@ -5,11 +5,9 @@ use super::{
     Batch, BatchMut, Extent, Float, Rows, Segment, Slices, SpreadPacket, SpreadTime, Width, Window,
 };
 use crate::Module;
-use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, UnitTag};
 use crate::ops::method::{Direct, Main, Target};
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector::Zip;
-use crate::tensor::describe::TensorDesc;
 use crate::tensor::{axis::Single, live::Live, scalar};
 use furiosa_opt_std::prelude::*;
 use std::num::NonZeroUsize;
@@ -123,24 +121,6 @@ impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static, Y: M>
         (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>),
     ) -> Self::Output {
         fp_vrf(&mut device.main, lhs, rhs, FpBinaryOp::MulF(FpMulAlu::Mul0))
-    }
-}
-
-impl<A> Describe<A> for Multiply {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "Multiply",
-            params: Vec::new(),
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Multiply, Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("Multiply", Vec::new())
     }
 }
 

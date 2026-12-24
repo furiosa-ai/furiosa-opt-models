@@ -6,10 +6,8 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Centered, IntraGain, Learned, RmsNorm, SliceReduce};
 use crate::Module;
-use crate::ops::describe::{Describe, OpDesc, UnitTag};
 use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::pointwise::Float;
-use crate::tensor::describe::TensorDesc;
 
 /// Pure-TU centered RMS scaling `Out(f32(x) * inv_rms * gain)` with FP32 VRF `inv_rms` and gain.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
@@ -18,12 +16,6 @@ pub struct CenteredRmsNorm<Dst, Exec = Direct<Main>>(PhantomData<fn() -> (Dst, E
 impl<Dst, Exec> CenteredRmsNorm<Dst, Exec> {
     pub const fn new() -> Self {
         Self(PhantomData)
-    }
-}
-
-impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for CenteredRmsNorm<Dst, Direct<U>> {
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>("CenteredRmsNorm", Vec::new())
     }
 }
 

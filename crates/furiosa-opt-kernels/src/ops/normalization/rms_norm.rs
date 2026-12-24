@@ -2,10 +2,8 @@
 
 use super::{Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
-use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, Param, UnitTag};
 use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::pointwise::{Flat, add::Add};
-use crate::tensor::describe::TensorDesc;
 use crate::tensor::form::Weight;
 use crate::tensor::{axis::Single, live::Live, scalar};
 use core::borrow::Borrow;
@@ -1013,29 +1011,6 @@ impl<'x, 'w, C: M, S: M, RowTile: M + 'static, Width: AxisName, const EPSILON: u
         }
         // SAFETY: inverse of the row flattening above.
         unsafe { output.reshape() }
-    }
-}
-
-impl<W: AxisName, const EPS: usize, X: M, P, A> Describe<A> for RmsNorm<W, EPS, X, P> {
-    fn describe(&self) -> OpDesc {
-        OpDesc {
-            op: "RmsNorm",
-            params: vec![Param::axis::<W>(), Param::Int { value: EPS }],
-            method: MethodSpec::Direct {
-                tu: ComputeUnit::Main,
-            },
-        }
-    }
-}
-
-impl<W: AxisName, const EPS: usize, X: M, P, Dst: TensorDesc, U: UnitTag, A> Describe<A>
-    for Target<RmsNorm<W, EPS, X, P>, Dst, Direct<U>>
-{
-    fn describe(&self) -> OpDesc {
-        OpDesc::direct::<Dst, U>(
-            "RmsNorm",
-            vec![Param::axis::<W>(), Param::Int { value: EPS }],
-        )
     }
 }
 
