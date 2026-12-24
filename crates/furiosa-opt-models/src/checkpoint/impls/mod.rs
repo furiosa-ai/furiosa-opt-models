@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for kernel trees.
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for kernel trees.
 //!
 //! - Every implementation is plain Rust with zero macros.
 //! - [`Target`] adapts single-layer checkpoint parsers across `Storage`, `Delta`,
@@ -14,7 +14,7 @@ use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 
-use super::{Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp, lay_out};
+use super::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer, lay_out};
 use crate::tensor::Source;
 
 mod decoder;
@@ -434,7 +434,7 @@ impl<const BITS: usize> Load for F32<BITS> {
     }
 }
 
-impl<const BITS: usize> Tree for F32<BITS> {
+impl<const BITS: usize> Transfer for F32<BITS> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -445,16 +445,7 @@ impl<const BITS: usize> Tree for F32<BITS> {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self::In<Base>,
-        _: &'a Self::In<Patch>,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self::In<Target>,
         _: &'a Self::In<Patch>,
         _: &mut O,

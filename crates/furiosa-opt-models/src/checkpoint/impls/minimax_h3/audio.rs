@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for MiniMax H3 audio
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for MiniMax H3 audio
 //! decoder and BigVGAN structs.
 
 use furiosa_opt_kernels::Named;
@@ -13,9 +13,7 @@ use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
 use super::super::{HostReader, Target, load_host, ready_vec};
-use crate::checkpoint::{
-    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
-};
+use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
 
 const PROJECTED: usize = 2048;
 
@@ -59,8 +57,15 @@ impl<S0: Load, S1: Load, S2: Load, S3: Load, S4: Load, S5: Load, S6: Load> Load
     }
 }
 
-impl<S0: Tree, S1: Tree, S2: Tree, S3: Tree, S4: Tree, S5: Tree, S6: Tree> Tree
-    for StageChain<S0, S1, S2, S3, S4, S5, S6>
+impl<
+    S0: Transfer,
+    S1: Transfer,
+    S2: Transfer,
+    S3: Transfer,
+    S4: Transfer,
+    S5: Transfer,
+    S6: Transfer,
+> Transfer for StageChain<S0, S1, S2, S3, S4, S5, S6>
 {
     type In<X: Memory> =
         StageChain<S0::In<X>, S1::In<X>, S2::In<X>, S3::In<X>, S4::In<X>, S5::In<X>, S6::In<X>>;
@@ -88,70 +93,32 @@ impl<S0: Tree, S1: Tree, S2: Tree, S3: Tree, S4: Tree, S5: Tree, S6: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let stage0 = path.push("stage0", |p| {
-            S0::zip::<Base, Patch, Out, O>(&base.stage0, &patch.stage0, op, p)
-        })?;
-        let stage1 = path.push("stage1", |p| {
-            S1::zip::<Base, Patch, Out, O>(&base.stage1, &patch.stage1, op, p)
-        })?;
-        let stage2 = path.push("stage2", |p| {
-            S2::zip::<Base, Patch, Out, O>(&base.stage2, &patch.stage2, op, p)
-        })?;
-        let stage3 = path.push("stage3", |p| {
-            S3::zip::<Base, Patch, Out, O>(&base.stage3, &patch.stage3, op, p)
-        })?;
-        let stage4 = path.push("stage4", |p| {
-            S4::zip::<Base, Patch, Out, O>(&base.stage4, &patch.stage4, op, p)
-        })?;
-        let stage5 = path.push("stage5", |p| {
-            S5::zip::<Base, Patch, Out, O>(&base.stage5, &patch.stage5, op, p)
-        })?;
-        let stage6 = path.push("stage6", |p| {
-            S6::zip::<Base, Patch, Out, O>(&base.stage6, &patch.stage6, op, p)
-        })?;
-        Ok(StageChain {
-            stage0,
-            stage1,
-            stage2,
-            stage3,
-            stage4,
-            stage5,
-            stage6,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("stage0", |p| {
-            S0::overwrite::<Target, Patch, O>(&mut target.stage0, &patch.stage0, op, p)
+            S0::patch::<Target, Patch, O>(&mut target.stage0, &patch.stage0, op, p)
         })?;
         path.push("stage1", |p| {
-            S1::overwrite::<Target, Patch, O>(&mut target.stage1, &patch.stage1, op, p)
+            S1::patch::<Target, Patch, O>(&mut target.stage1, &patch.stage1, op, p)
         })?;
         path.push("stage2", |p| {
-            S2::overwrite::<Target, Patch, O>(&mut target.stage2, &patch.stage2, op, p)
+            S2::patch::<Target, Patch, O>(&mut target.stage2, &patch.stage2, op, p)
         })?;
         path.push("stage3", |p| {
-            S3::overwrite::<Target, Patch, O>(&mut target.stage3, &patch.stage3, op, p)
+            S3::patch::<Target, Patch, O>(&mut target.stage3, &patch.stage3, op, p)
         })?;
         path.push("stage4", |p| {
-            S4::overwrite::<Target, Patch, O>(&mut target.stage4, &patch.stage4, op, p)
+            S4::patch::<Target, Patch, O>(&mut target.stage4, &patch.stage4, op, p)
         })?;
         path.push("stage5", |p| {
-            S5::overwrite::<Target, Patch, O>(&mut target.stage5, &patch.stage5, op, p)
+            S5::patch::<Target, Patch, O>(&mut target.stage5, &patch.stage5, op, p)
         })?;
         path.push("stage6", |p| {
-            S6::overwrite::<Target, Patch, O>(&mut target.stage6, &patch.stage6, op, p)
+            S6::patch::<Target, Patch, O>(&mut target.stage6, &patch.stage6, op, p)
         })
     }
 }
@@ -174,7 +141,7 @@ impl<Activation: Load, Waveform: Load> Load for WaveformHead<Activation, Wavefor
     }
 }
 
-impl<Activation: Tree, Waveform: Tree> Tree for WaveformHead<Activation, Waveform> {
+impl<Activation: Transfer, Waveform: Transfer> Transfer for WaveformHead<Activation, Waveform> {
     type In<X: Memory> = WaveformHead<Activation::In<X>, Waveform::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -194,37 +161,14 @@ impl<Activation: Tree, Waveform: Tree> Tree for WaveformHead<Activation, Wavefor
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let activation_post = path.push("activation_post", |p| {
-            Activation::zip::<Base, Patch, Out, O>(
-                &base.activation_post,
-                &patch.activation_post,
-                op,
-                p,
-            )
-        })?;
-        let conv_post = path.push("conv_post", |p| {
-            Waveform::zip::<Base, Patch, Out, O>(&base.conv_post, &patch.conv_post, op, p)
-        })?;
-        Ok(WaveformHead {
-            activation_post,
-            conv_post,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("activation_post", |p| {
-            Activation::overwrite::<Target, Patch, O>(
+            Activation::patch::<Target, Patch, O>(
                 &mut target.activation_post,
                 &patch.activation_post,
                 op,
@@ -232,7 +176,7 @@ impl<Activation: Tree, Waveform: Tree> Tree for WaveformHead<Activation, Wavefor
             )
         })?;
         path.push("conv_post", |p| {
-            Waveform::overwrite::<Target, Patch, O>(&mut target.conv_post, &patch.conv_post, op, p)
+            Waveform::patch::<Target, Patch, O>(&mut target.conv_post, &patch.conv_post, op, p)
         })
     }
 }
@@ -258,7 +202,7 @@ where
     }
 }
 
-impl<C: M, T: Tree, B: Tree> Tree for Folded<C, T, B> {
+impl<C: M, T: Transfer, B: Transfer> Transfer for Folded<C, T, B> {
     type In<X: Memory> = Folded<C, T::In<X>, B::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -273,34 +217,14 @@ impl<C: M, T: Tree, B: Tree> Tree for Folded<C, T, B> {
         Ok(Folded { weight, bias })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Coefficients::<Lifted, C1024, K7, C, T>::zip::<Base, Patch, Out, O>(
-                &base.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })?;
-        let bias = path.push("bias", |p| {
-            B::zip::<Base, Patch, Out, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(Folded { weight, bias })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            Coefficients::<Lifted, C1024, K7, C, T>::overwrite::<Target, Patch, O>(
+            Coefficients::<Lifted, C1024, K7, C, T>::patch::<Target, Patch, O>(
                 &mut target.weight,
                 &patch.weight,
                 op,
@@ -308,7 +232,7 @@ impl<C: M, T: Tree, B: Tree> Tree for Folded<C, T, B> {
             )
         })?;
         path.push("bias", |p| {
-            B::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
+            B::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
         })
     }
 }
@@ -425,7 +349,7 @@ impl<Normalization: Load, Convolution: Load, Stages: Load, Waveform: Load> Load
     }
 }
 
-impl<Normalization: Tree, Convolution: Tree, Stages: Tree, Waveform: Tree> Tree
+impl<Normalization: Transfer, Convolution: Transfer, Stages: Transfer, Waveform: Transfer> Transfer
     for BigVGAN<Normalization, Convolution, Stages, Waveform>
 {
     type In<X: Memory> =
@@ -456,45 +380,14 @@ impl<Normalization: Tree, Convolution: Tree, Stages: Tree, Waveform: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let normalization = path.push("normalization", |p| {
-            Normalization::zip::<Base, Patch, Out, O>(
-                &base.normalization,
-                &patch.normalization,
-                op,
-                p,
-            )
-        })?;
-        let convolution = path.push("convolution", |p| {
-            Convolution::zip::<Base, Patch, Out, O>(&base.convolution, &patch.convolution, op, p)
-        })?;
-        let stages = path.push("stages", |p| {
-            Stages::zip::<Base, Patch, Out, O>(&base.stages, &patch.stages, op, p)
-        })?;
-        let waveform = path.push("waveform", |p| {
-            Waveform::zip::<Base, Patch, Out, O>(&base.waveform, &patch.waveform, op, p)
-        })?;
-        Ok(BigVGAN {
-            normalization,
-            convolution,
-            stages,
-            waveform,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("normalization", |p| {
-            Normalization::overwrite::<Target, Patch, O>(
+            Normalization::patch::<Target, Patch, O>(
                 &mut target.normalization,
                 &patch.normalization,
                 op,
@@ -502,7 +395,7 @@ impl<Normalization: Tree, Convolution: Tree, Stages: Tree, Waveform: Tree> Tree
             )
         })?;
         path.push("convolution", |p| {
-            Convolution::overwrite::<Target, Patch, O>(
+            Convolution::patch::<Target, Patch, O>(
                 &mut target.convolution,
                 &patch.convolution,
                 op,
@@ -510,10 +403,10 @@ impl<Normalization: Tree, Convolution: Tree, Stages: Tree, Waveform: Tree> Tree
             )
         })?;
         path.push("stages", |p| {
-            Stages::overwrite::<Target, Patch, O>(&mut target.stages, &patch.stages, op, p)
+            Stages::patch::<Target, Patch, O>(&mut target.stages, &patch.stages, op, p)
         })?;
         path.push("waveform", |p| {
-            Waveform::overwrite::<Target, Patch, O>(&mut target.waveform, &patch.waveform, op, p)
+            Waveform::patch::<Target, Patch, O>(&mut target.waveform, &patch.waveform, op, p)
         })
     }
 }
@@ -548,8 +441,8 @@ impl<Upsample: Load, Narrow: Load, Medium: Load, Wide: Load, Average: Load> Load
     }
 }
 
-impl<Upsample: Tree, Narrow: Tree, Medium: Tree, Wide: Tree, Average: Tree> Tree
-    for BigVganStage<Upsample, Narrow, Medium, Wide, Average>
+impl<Upsample: Transfer, Narrow: Transfer, Medium: Transfer, Wide: Transfer, Average: Transfer>
+    Transfer for BigVganStage<Upsample, Narrow, Medium, Wide, Average>
 {
     type In<X: Memory> =
         BigVganStage<Upsample::In<X>, Narrow::In<X>, Medium::In<X>, Wide::In<X>, Average::In<X>>;
@@ -581,56 +474,26 @@ impl<Upsample: Tree, Narrow: Tree, Medium: Tree, Wide: Tree, Average: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let upsample = path.push("upsample", |p| {
-            Upsample::zip::<Base, Patch, Out, O>(&base.upsample, &patch.upsample, op, p)
-        })?;
-        let narrow = path.push("narrow", |p| {
-            Narrow::zip::<Base, Patch, Out, O>(&base.narrow, &patch.narrow, op, p)
-        })?;
-        let medium = path.push("medium", |p| {
-            Medium::zip::<Base, Patch, Out, O>(&base.medium, &patch.medium, op, p)
-        })?;
-        let wide = path.push("wide", |p| {
-            Wide::zip::<Base, Patch, Out, O>(&base.wide, &patch.wide, op, p)
-        })?;
-        let average = path.push("average", |p| {
-            Average::zip::<Base, Patch, Out, O>(&base.average, &patch.average, op, p)
-        })?;
-        Ok(BigVganStage {
-            upsample,
-            narrow,
-            medium,
-            wide,
-            average,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("upsample", |p| {
-            Upsample::overwrite::<Target, Patch, O>(&mut target.upsample, &patch.upsample, op, p)
+            Upsample::patch::<Target, Patch, O>(&mut target.upsample, &patch.upsample, op, p)
         })?;
         path.push("narrow", |p| {
-            Narrow::overwrite::<Target, Patch, O>(&mut target.narrow, &patch.narrow, op, p)
+            Narrow::patch::<Target, Patch, O>(&mut target.narrow, &patch.narrow, op, p)
         })?;
         path.push("medium", |p| {
-            Medium::overwrite::<Target, Patch, O>(&mut target.medium, &patch.medium, op, p)
+            Medium::patch::<Target, Patch, O>(&mut target.medium, &patch.medium, op, p)
         })?;
         path.push("wide", |p| {
-            Wide::overwrite::<Target, Patch, O>(&mut target.wide, &patch.wide, op, p)
+            Wide::patch::<Target, Patch, O>(&mut target.wide, &patch.wide, op, p)
         })?;
         path.push("average", |p| {
-            Average::overwrite::<Target, Patch, O>(&mut target.average, &patch.average, op, p)
+            Average::patch::<Target, Patch, O>(&mut target.average, &patch.average, op, p)
         })
     }
 }
@@ -659,8 +522,14 @@ impl<Activation: Load, First: Load, Second: Load, Third: Load, Undilated: Load, 
     }
 }
 
-impl<Activation: Tree, First: Tree, Second: Tree, Third: Tree, Undilated: Tree, Add: Tree> Tree
-    for AmpBlock<Activation, First, Second, Third, Undilated, Add>
+impl<
+    Activation: Transfer,
+    First: Transfer,
+    Second: Transfer,
+    Third: Transfer,
+    Undilated: Transfer,
+    Add: Transfer,
+> Transfer for AmpBlock<Activation, First, Second, Third, Undilated, Add>
 {
     type In<X: Memory> = AmpBlock<
         Activation::In<X>,
@@ -710,47 +579,7 @@ impl<Activation: Tree, First: Tree, Second: Tree, Third: Tree, Undilated: Tree, 
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let first = path.push("first", |p| {
-            AmpUnit::<
-                Named<"activations.0", Activation>,
-                Named<"convs1.0", First>,
-                Named<"activations.1", Activation>,
-                Named<"convs2.0", Undilated>,
-                Add,
-            >::zip::<Base, Patch, Out, O>(&base.first, &patch.first, op, p)
-        })?;
-        let second = path.push("second", |p| {
-            AmpUnit::<
-                Named<"activations.2", Activation>,
-                Named<"convs1.1", Second>,
-                Named<"activations.3", Activation>,
-                Named<"convs2.1", Undilated>,
-                Add,
-            >::zip::<Base, Patch, Out, O>(&base.second, &patch.second, op, p)
-        })?;
-        let third = path.push("third", |p| {
-            AmpUnit::<
-                Named<"activations.4", Activation>,
-                Named<"convs1.2", Third>,
-                Named<"activations.5", Activation>,
-                Named<"convs2.2", Undilated>,
-                Add,
-            >::zip::<Base, Patch, Out, O>(&base.third, &patch.third, op, p)
-        })?;
-        Ok(AmpBlock {
-            first,
-            second,
-            third,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
@@ -763,7 +592,7 @@ impl<Activation: Tree, First: Tree, Second: Tree, Third: Tree, Undilated: Tree, 
                 Named<"activations.1", Activation>,
                 Named<"convs2.0", Undilated>,
                 Add,
-            >::overwrite::<Target, Patch, O>(&mut target.first, &patch.first, op, p)
+            >::patch::<Target, Patch, O>(&mut target.first, &patch.first, op, p)
         })?;
         path.push("second", |p| {
             AmpUnit::<
@@ -772,7 +601,7 @@ impl<Activation: Tree, First: Tree, Second: Tree, Third: Tree, Undilated: Tree, 
                 Named<"activations.3", Activation>,
                 Named<"convs2.1", Undilated>,
                 Add,
-            >::overwrite::<Target, Patch, O>(&mut target.second, &patch.second, op, p)
+            >::patch::<Target, Patch, O>(&mut target.second, &patch.second, op, p)
         })?;
         path.push("third", |p| {
             AmpUnit::<
@@ -781,7 +610,7 @@ impl<Activation: Tree, First: Tree, Second: Tree, Third: Tree, Undilated: Tree, 
                 Named<"activations.5", Activation>,
                 Named<"convs2.2", Undilated>,
                 Add,
-            >::overwrite::<Target, Patch, O>(&mut target.third, &patch.third, op, p)
+            >::patch::<Target, Patch, O>(&mut target.third, &patch.third, op, p)
         })
     }
 }
@@ -816,8 +645,8 @@ impl<Activation: Load, Dilated: Load, Next: Load, Undilated: Load, Add: Load> Lo
     }
 }
 
-impl<Activation: Tree, Dilated: Tree, Next: Tree, Undilated: Tree, Add: Tree> Tree
-    for AmpUnit<Activation, Dilated, Next, Undilated, Add>
+impl<Activation: Transfer, Dilated: Transfer, Next: Transfer, Undilated: Transfer, Add: Transfer>
+    Transfer for AmpUnit<Activation, Dilated, Next, Undilated, Add>
 {
     type In<X: Memory> =
         AmpUnit<Activation::In<X>, Dilated::In<X>, Next::In<X>, Undilated::In<X>, Add::In<X>>;
@@ -847,61 +676,26 @@ impl<Activation: Tree, Dilated: Tree, Next: Tree, Undilated: Tree, Add: Tree> Tr
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let activation = path.push("activation", |p| {
-            Activation::zip::<Base, Patch, Out, O>(&base.activation, &patch.activation, op, p)
-        })?;
-        let dilated = path.push("dilated", |p| {
-            Dilated::zip::<Base, Patch, Out, O>(&base.dilated, &patch.dilated, op, p)
-        })?;
-        let next = path.push("next", |p| {
-            Next::zip::<Base, Patch, Out, O>(&base.next, &patch.next, op, p)
-        })?;
-        let undilated = path.push("undilated", |p| {
-            Undilated::zip::<Base, Patch, Out, O>(&base.undilated, &patch.undilated, op, p)
-        })?;
-        let add = path.push("add", |p| {
-            Add::zip::<Base, Patch, Out, O>(&base.add, &patch.add, op, p)
-        })?;
-        Ok(AmpUnit {
-            activation,
-            dilated,
-            next,
-            undilated,
-            add,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("activation", |p| {
-            Activation::overwrite::<Target, Patch, O>(
-                &mut target.activation,
-                &patch.activation,
-                op,
-                p,
-            )
+            Activation::patch::<Target, Patch, O>(&mut target.activation, &patch.activation, op, p)
         })?;
         path.push("dilated", |p| {
-            Dilated::overwrite::<Target, Patch, O>(&mut target.dilated, &patch.dilated, op, p)
+            Dilated::patch::<Target, Patch, O>(&mut target.dilated, &patch.dilated, op, p)
         })?;
         path.push("next", |p| {
-            Next::overwrite::<Target, Patch, O>(&mut target.next, &patch.next, op, p)
+            Next::patch::<Target, Patch, O>(&mut target.next, &patch.next, op, p)
         })?;
         path.push("undilated", |p| {
-            Undilated::overwrite::<Target, Patch, O>(&mut target.undilated, &patch.undilated, op, p)
+            Undilated::patch::<Target, Patch, O>(&mut target.undilated, &patch.undilated, op, p)
         })?;
         path.push("add", |p| {
-            Add::overwrite::<Target, Patch, O>(&mut target.add, &patch.add, op, p)
+            Add::patch::<Target, Patch, O>(&mut target.add, &patch.add, op, p)
         })
     }
 }

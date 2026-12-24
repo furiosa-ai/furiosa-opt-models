@@ -8,11 +8,13 @@
 //!   matching entry whose scope serves a checkpoint, from its config and names alone.
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
+pub(crate) mod erased;
 mod implements;
 
+pub(crate) use erased::{Decoder as ErasedDecoder, Encoder as ErasedEncoder};
 pub use implements::Class;
 
-use crate::checkpoint::{Checkpoint, Load, LoadError, Tree};
+use crate::checkpoint::{Checkpoint, Load, LoadError, Transfer};
 use crate::decoder;
 use crate::diffusion::minimax_h3;
 use crate::encoder;
@@ -871,12 +873,12 @@ enum Entry {
     Decoder {
         kind: Kind,
         adapters: usize,
-        serve: fn(Tiling) -> Box<dyn decoder::Backend>,
+        serve: fn(Tiling) -> Box<dyn ErasedDecoder>,
     },
     Encoder {
         kind: Kind,
-        vision: Option<fn() -> Box<dyn encoder::Backend<encoder::Image>>>,
-        audio: Option<fn() -> Box<dyn encoder::Backend<encoder::Clip>>>,
+        vision: Option<fn() -> Box<dyn ErasedEncoder<encoder::Image>>>,
+        audio: Option<fn() -> Box<dyn ErasedEncoder<encoder::Clip>>>,
     },
     Pipeline {
         kind: Kind,
@@ -921,7 +923,7 @@ impl Implementation {
     /// The decoder implementation for canonical HBM type `D`.
     const fn of<D>(descriptor: implements::Descriptor) -> Self
     where
-        D: Tree<In<Hbm> = D> + decoder::Model + 'static,
+        D: Transfer<In<Hbm> = D> + decoder::Model + 'static,
         D::In<Storage>: Load,
         D::In<Delta>: Load,
         D::In<Host>: Send + Sync + 'static,
@@ -932,11 +934,11 @@ impl Implementation {
     /// The decoder implementation backed by `A` under adaptive tiling and `F` under fixed tiling.
     const fn tiled<A, F>(descriptor: implements::Descriptor) -> Self
     where
-        A: Tree<In<Hbm> = A> + decoder::Model + 'static,
+        A: Transfer<In<Hbm> = A> + decoder::Model + 'static,
         A::In<Storage>: Load,
         A::In<Delta>: Load,
         A::In<Host>: Send + Sync + 'static,
-        F: Tree<In<Hbm> = F> + decoder::Model + 'static,
+        F: Transfer<In<Hbm> = F> + decoder::Model + 'static,
         F::In<Storage>: Load,
         F::In<Delta>: Load,
         F::In<Host>: Send + Sync + 'static,
@@ -967,8 +969,8 @@ impl Implementation {
     /// A media encoder implementation for the modalities `vision` and `audio` provide.
     const fn encoder(
         descriptor: implements::Descriptor,
-        vision: Option<fn() -> Box<dyn encoder::Backend<encoder::Image>>>,
-        audio: Option<fn() -> Box<dyn encoder::Backend<encoder::Clip>>>,
+        vision: Option<fn() -> Box<dyn ErasedEncoder<encoder::Image>>>,
+        audio: Option<fn() -> Box<dyn ErasedEncoder<encoder::Clip>>>,
     ) -> Self {
         Self {
             size: descriptor.size,
@@ -1122,21 +1124,21 @@ impl Implementation {
         }
     }
 
-    pub(crate) fn serve_decoder(&self, tiling: Tiling) -> Box<dyn decoder::Backend> {
+    pub(crate) fn serve_decoder(&self, tiling: Tiling) -> Box<dyn ErasedDecoder> {
         match self.entry {
             Entry::Decoder { serve, .. } => serve(tiling),
             _ => unreachable!("choose_decoder selects a decoder implementation"),
         }
     }
 
-    pub(crate) fn serve_vision(&self) -> Option<Box<dyn encoder::Backend<encoder::Image>>> {
+    pub(crate) fn serve_vision(&self) -> Option<Box<dyn ErasedEncoder<encoder::Image>>> {
         match self.entry {
             Entry::Encoder { vision, .. } => vision.map(|serve| serve()),
             _ => unreachable!("choose_encoder selects an encoder implementation"),
         }
     }
 
-    pub(crate) fn serve_audio(&self) -> Option<Box<dyn encoder::Backend<encoder::Clip>>> {
+    pub(crate) fn serve_audio(&self) -> Option<Box<dyn ErasedEncoder<encoder::Clip>>> {
         match self.entry {
             Entry::Encoder { audio, .. } => audio.map(|serve| serve()),
             _ => unreachable!("choose_encoder selects an encoder implementation"),
@@ -1190,9 +1192,7 @@ impl Implementation {
 #[cfg(test)]
 mod tests {
     use super::{ARCHITECTURES, Class, Implementation, Kind, Tiling, implements::Descriptor};
-    use crate::checkpoint::{
-        Checkpoint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
-    };
+    use crate::checkpoint::{Checkpoint, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
     use crate::decoder::{Limits, Model, Output, Plan, Rows};
     use furiosa_opt_kernels::tensor::memory::Memory;
     use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, m};
@@ -1235,7 +1235,7 @@ mod tests {
         }
     }
 
-    impl<const LARGE: bool> Tree for Fixture<LARGE> {
+    impl<const LARGE: bool> Transfer for Fixture<LARGE> {
         type In<X: Memory> = Self;
 
         fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1246,16 +1246,7 @@ mod tests {
             Ok(Self)
         }
 
-        fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-            _: &'a Self,
-            _: &'a Self,
-            _: &mut O,
-            _: &mut Path,
-        ) -> Result<Self, LoadError> {
-            Ok(Self)
-        }
-
-        fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+        fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
             _: &mut Self,
             _: &'a Self,
             _: &mut O,

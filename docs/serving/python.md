@@ -135,9 +135,7 @@ sequence = furiosa_opt_models.decoder.Sequence(
     furiosa_opt_models.decoder.History(0, [furiosa_opt_models.decoder.Slot.paged([0])]),
     adapter=adapter,
 )  # (2)!
-batch = furiosa_opt_models.decoder.Batch(
-    furiosa_opt_models.decoder.Input.ids(prompt), [sequence]
-)
+batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(prompt), [sequence])
 token = decoder.forward(cache, batch)
 ```
 

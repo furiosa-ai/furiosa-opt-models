@@ -1,7 +1,8 @@
 use super::plan::{PackedLaunch, launches, validate_positions};
-use super::{Backend, Clip, Image};
-use crate::checkpoint::{self, Checkpoint, Load, LoadError, Tree};
+use super::{Clip, Image};
+use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
 use crate::decoder::Rows;
+use crate::registry::ErasedEncoder;
 use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias};
 use crate::{Hbm, entry};
 use furiosa_opt_kernels::Module;
@@ -42,10 +43,15 @@ type AudioInput<'x, 's, E, R> = (
     &'s mut <E as encoder_model::Audio>::AudioState,
 );
 
-/// Construct a stateless vision backend for canonical HBM encoder `E`.
-pub(crate) fn serve_vision<E>() -> Box<dyn Backend<Image>>
+/// Construct a stateless vision encoder entry for canonical HBM encoder `E`.
+pub(crate) fn serve_vision<E>() -> Box<dyn ErasedEncoder<Image>>
 where
-    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Send + Sync + 'static,
+    E: encoder_model::Encoder
+        + encoder_model::Vision
+        + Transfer<In<Hbm> = E>
+        + Send
+        + Sync
+        + 'static,
     E::In<Storage>: Load,
     E::In<Delta>: Load,
     E::In<Host>: Send + Sync + 'static,
@@ -76,10 +82,15 @@ where
     })
 }
 
-/// Construct a stateless audio backend for canonical HBM encoder `E`.
-pub(crate) fn serve_audio<E>() -> Box<dyn Backend<Clip>>
+/// Construct a stateless audio encoder entry for canonical HBM encoder `E`.
+pub(crate) fn serve_audio<E>() -> Box<dyn ErasedEncoder<Clip>>
 where
-    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Send + Sync + 'static,
+    E: encoder_model::Encoder
+        + encoder_model::Audio
+        + Transfer<In<Hbm> = E>
+        + Send
+        + Sync
+        + 'static,
     E::In<Storage>: Load,
     E::In<Delta>: Load,
     E::In<Host>: Send + Sync + 'static,
@@ -110,20 +121,20 @@ where
     })
 }
 
-enum EncoderState<E: Tree> {
+enum EncoderState<E: Transfer> {
     Storage,
     Host(E::In<Host>),
     Hbm(E),
 }
 
-struct TypedEncoder<E: Tree, I> {
+struct TypedEncoder<E: Transfer, I> {
     state: EncoderState<E>,
     scope: &'static str,
     input_width: usize,
     embed: EmbedFn<E, I>,
 }
 
-impl<E: Tree, I> TypedEncoder<E, I> {
+impl<E: Transfer, I> TypedEncoder<E, I> {
     fn with(&self, state: EncoderState<E>, scope: &'static str) -> Self {
         Self {
             state,
@@ -134,9 +145,9 @@ impl<E: Tree, I> TypedEncoder<E, I> {
     }
 }
 
-impl<E, I> Backend<I> for TypedEncoder<E, I>
+impl<E, I> ErasedEncoder<I> for TypedEncoder<E, I>
 where
-    E: encoder_model::Encoder + Tree<In<Hbm> = E> + Send + Sync + 'static,
+    E: encoder_model::Encoder + Transfer<In<Hbm> = E> + Send + Sync + 'static,
     E::In<Storage>: Load,
     E::In<Delta>: Load,
     E::In<Host>: Send + Sync + 'static,
@@ -154,7 +165,7 @@ where
         &self,
         checkpoint: &Checkpoint,
         scope: &'static str,
-    ) -> Result<Box<dyn Backend<I>>, LoadError> {
+    ) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
         let EncoderState::Storage = &self.state else {
             unreachable!("storage memory holds no loaded weights");
         };
@@ -168,7 +179,7 @@ where
         device: &mut Device,
         checkpoint: &Checkpoint,
         scope: &'static str,
-    ) -> Result<Box<dyn Backend<I>>, LoadError> {
+    ) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
         let EncoderState::Storage = &self.state else {
             unreachable!("storage memory holds no loaded weights");
         };
@@ -177,7 +188,7 @@ where
         Ok(Box::new(self.with(EncoderState::Hbm(encoder), scope)))
     }
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Backend<I>>, LoadError> {
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
         let EncoderState::Host(encoder) = &self.state else {
             unreachable!("host memory holds host weights");
         };
@@ -185,7 +196,7 @@ where
         Ok(Box::new(self.with(EncoderState::Hbm(encoder), self.scope)))
     }
 
-    fn to_host(&self, device: &mut Device) -> Result<Box<dyn Backend<I>>, LoadError> {
+    fn to_host(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
         let EncoderState::Hbm(encoder) = &self.state else {
             unreachable!("HBM memory holds device weights");
         };
@@ -193,7 +204,7 @@ where
         Ok(Box::new(self.with(EncoderState::Host(encoder), self.scope)))
     }
 
-    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn Backend<I>>, LoadError> {
+    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
         let EncoderState::Host(encoder) = &self.state else {
             unreachable!("host memory holds host weights");
         };
@@ -206,7 +217,7 @@ where
         &self,
         device: &mut Device,
         delta: &Checkpoint,
-    ) -> Result<Box<dyn Backend<I>>, LoadError> {
+    ) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
         let EncoderState::Hbm(encoder) = &self.state else {
             unreachable!("HBM memory holds device weights");
         };
@@ -252,7 +263,7 @@ fn embed_vision<'a, E>(
     images: &'a [Image],
 ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>
 where
-    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Sync + 'static,
+    E: encoder_model::Encoder + encoder_model::Vision + Transfer<In<Hbm> = E> + Sync + 'static,
     for<'b> E::In<&'b Hbm>: DeviceSend + Send + Sync,
     for<'b, 'x, 's> E::In<&'b Hbm>: Module<VisionInput<'x, 's, E, <E as encoder_model::Vision>::SmallRows>, Output = ()>
         + Module<VisionInput<'x, 's, E, <E as encoder_model::Vision>::LargeRows>, Output = ()>,
@@ -300,7 +311,7 @@ fn embed_audio<'a, E>(
     clips: &'a [Clip],
 ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>
 where
-    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Sync + 'static,
+    E: encoder_model::Encoder + encoder_model::Audio + Transfer<In<Hbm> = E> + Sync + 'static,
     for<'b> E::In<&'b Hbm>: DeviceSend + Send + Sync,
     for<'b, 'x, 's> E::In<&'b Hbm>: Module<AudioInput<'x, 's, E, <E as encoder_model::Audio>::SmallRows>, Output = ()>
         + Module<AudioInput<'x, 's, E, <E as encoder_model::Audio>::LargeRows>, Output = ()>,
@@ -342,7 +353,7 @@ async fn embed_patches<E, R>(
     )],
 ) -> io::Result<Vec<Rows<bf16, Symbol<<E as encoder_model::Encoder>::Text>>>>
 where
-    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Sync,
+    E: encoder_model::Encoder + encoder_model::Vision + Transfer<In<Hbm> = E> + Sync,
     R: AxisName + Send + Sync,
     for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
     for<'a, 'x, 's> E::In<&'a Hbm>: Module<VisionInput<'x, 's, E, R>, Output = ()>,
@@ -386,7 +397,7 @@ async fn embed_frames<E, R>(
     items: &[&Rows<bf16, Symbol<<E as encoder_model::Audio>::Samples>>],
 ) -> io::Result<Vec<Rows<bf16, Symbol<<E as encoder_model::Encoder>::Text>>>>
 where
-    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Sync,
+    E: encoder_model::Encoder + encoder_model::Audio + Transfer<In<Hbm> = E> + Sync,
     R: AxisName + Send + Sync,
     for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
     for<'a, 'x, 's> E::In<&'a Hbm>: Module<AudioInput<'x, 's, E, R>, Output = ()>,

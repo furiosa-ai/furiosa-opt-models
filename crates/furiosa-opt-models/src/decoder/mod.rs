@@ -27,10 +27,10 @@ pub use batch::{Plan, Rows, Staged, Table};
 pub use cache::{Cache, Group, Kind, Pool, Spec};
 pub use kinds::{CausalLM, Classifier, classifier};
 
-use crate::checkpoint::{self, Checkpoint, Load, LoadError, Tree};
+use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
 use crate::forward;
 use crate::load::{self, Quantization};
-use crate::registry::{Class, Implementation};
+use crate::registry::{Class, ErasedDecoder, Implementation};
 use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias, dtype};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::Decode;
@@ -285,55 +285,9 @@ impl<D: Model> Instance<D> {
     }
 }
 
-pub(crate) trait Backend: Send + Sync {
-    fn limits(&self) -> Limits;
-
-    fn output(&self) -> Output;
-
-    fn adapters(&self) -> Option<adapters::Loader>;
-
-    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError>;
-
-    fn load_host(
-        &self,
-        checkpoint: &Checkpoint,
-        scope: &'static str,
-        quantization: Option<Quantization>,
-    ) -> Result<Box<dyn Backend>, LoadError>;
-
-    fn load_hbm(
-        &self,
-        device: &mut Device,
-        checkpoint: &Checkpoint,
-        scope: &'static str,
-        quantization: Option<Quantization>,
-    ) -> Result<Box<dyn Backend>, LoadError>;
-
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Backend>, LoadError>;
-
-    fn to_host(&self, device: &mut Device) -> Result<Box<dyn Backend>, LoadError>;
-
-    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn Backend>, LoadError>;
-
-    fn replace_hbm(
-        &self,
-        device: &mut Device,
-        delta: &Checkpoint,
-    ) -> Result<Box<dyn Backend>, LoadError>;
-
-    fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError>;
-
-    fn forward<'a>(
-        &'a self,
-        device: &'a mut Device,
-        cache: &'a Cache,
-        batch: &'a Batch,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Tensor<Hbm>>> + Send + 'a>>;
-}
-
-pub(crate) fn serve<D>(tiling: Tiling) -> Box<dyn Backend>
+pub(crate) fn serve<D>(tiling: Tiling) -> Box<dyn ErasedDecoder>
 where
-    D: Model + Tree<In<Hbm> = D> + 'static,
+    D: Model + Transfer<In<Hbm> = D> + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
@@ -346,22 +300,22 @@ where
     })
 }
 
-enum DecoderState<D: Tree> {
+enum DecoderState<D: Transfer> {
     Storage,
     Host(D::In<Host>),
     Hbm(D),
 }
 
-struct TypedDecoder<D: Tree> {
+struct TypedDecoder<D: Transfer> {
     state: DecoderState<D>,
     tiling: Tiling,
     scope: &'static str,
     quantization: Option<Quantization>,
 }
 
-impl<D> Backend for TypedDecoder<D>
+impl<D> ErasedDecoder for TypedDecoder<D>
 where
-    D: Model + Tree<In<Hbm> = D> + 'static,
+    D: Model + Transfer<In<Hbm> = D> + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
@@ -387,7 +341,7 @@ where
         checkpoint: &Checkpoint,
         scope: &'static str,
         quantization: Option<Quantization>,
-    ) -> Result<Box<dyn Backend>, LoadError> {
+    ) -> Result<Box<dyn ErasedDecoder>, LoadError> {
         let DecoderState::Storage = &self.state else {
             unreachable!("storage memory holds no loaded weights");
         };
@@ -399,7 +353,7 @@ where
                 tiling: self.tiling,
                 scope,
                 quantization,
-            }) as Box<dyn Backend>)
+            }) as Box<dyn ErasedDecoder>)
         })
     }
 
@@ -409,7 +363,7 @@ where
         checkpoint: &Checkpoint,
         scope: &'static str,
         quantization: Option<Quantization>,
-    ) -> Result<Box<dyn Backend>, LoadError> {
+    ) -> Result<Box<dyn ErasedDecoder>, LoadError> {
         let DecoderState::Storage = &self.state else {
             unreachable!("storage memory holds no loaded weights");
         };
@@ -421,11 +375,11 @@ where
                 tiling: self.tiling,
                 scope,
                 quantization,
-            }) as Box<dyn Backend>)
+            }) as Box<dyn ErasedDecoder>)
         })
     }
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Backend>, LoadError> {
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedDecoder>, LoadError> {
         let DecoderState::Host(decoder) = &self.state else {
             unreachable!("host memory holds host weights");
         };
@@ -438,7 +392,7 @@ where
         }))
     }
 
-    fn to_host(&self, device: &mut Device) -> Result<Box<dyn Backend>, LoadError> {
+    fn to_host(&self, device: &mut Device) -> Result<Box<dyn ErasedDecoder>, LoadError> {
         let DecoderState::Hbm(decoder) = &self.state else {
             unreachable!("HBM memory holds loaded weights");
         };
@@ -451,7 +405,7 @@ where
         }))
     }
 
-    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn Backend>, LoadError> {
+    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn ErasedDecoder>, LoadError> {
         let DecoderState::Host(decoder) = &self.state else {
             unreachable!("host memory holds host weights");
         };
@@ -463,7 +417,7 @@ where
                 tiling: self.tiling,
                 scope: self.scope,
                 quantization: self.quantization,
-            }) as Box<dyn Backend>)
+            }) as Box<dyn ErasedDecoder>)
         })
     }
 
@@ -471,7 +425,7 @@ where
         &self,
         device: &mut Device,
         delta: &Checkpoint,
-    ) -> Result<Box<dyn Backend>, LoadError> {
+    ) -> Result<Box<dyn ErasedDecoder>, LoadError> {
         let DecoderState::Hbm(decoder) = &self.state else {
             unreachable!("HBM memory holds loaded weights");
         };
@@ -483,7 +437,7 @@ where
                 tiling: self.tiling,
                 scope: self.scope,
                 quantization: self.quantization,
-            }) as Box<dyn Backend>)
+            }) as Box<dyn ErasedDecoder>)
         })
     }
 
@@ -596,15 +550,15 @@ impl Options {
 
 enum Backing {
     Storage {
-        backend: Box<dyn Backend>,
+        backend: Box<dyn ErasedDecoder>,
         checkpoint: Checkpoint,
     },
-    Host(Box<dyn Backend>),
-    Hbm(load::HbmWeights<Box<dyn Backend>>),
+    Host(Box<dyn ErasedDecoder>),
+    Hbm(load::HbmWeights<Box<dyn ErasedDecoder>>),
 }
 
 impl Backing {
-    fn backend(&self) -> &dyn Backend {
+    fn backend(&self) -> &dyn ErasedDecoder {
         match self {
             Self::Storage { backend, .. } => backend.as_ref(),
             Self::Host(loaded) => loaded.as_ref(),
@@ -612,7 +566,7 @@ impl Backing {
         }
     }
 
-    fn storage(&self) -> (&dyn Backend, &Checkpoint) {
+    fn storage(&self) -> (&dyn ErasedDecoder, &Checkpoint) {
         match self {
             Self::Storage {
                 backend,
@@ -622,21 +576,21 @@ impl Backing {
         }
     }
 
-    fn host(&self) -> &dyn Backend {
+    fn host(&self) -> &dyn ErasedDecoder {
         match self {
             Self::Host(loaded) => loaded.as_ref(),
             Self::Storage { .. } | Self::Hbm(_) => unreachable!("host memory holds host weights"),
         }
     }
 
-    fn hbm(&self) -> &load::HbmWeights<Box<dyn Backend>> {
+    fn hbm(&self) -> &load::HbmWeights<Box<dyn ErasedDecoder>> {
         match self {
             Self::Hbm(loaded) => loaded,
             Self::Storage { .. } | Self::Host(_) => unreachable!("HBM memory holds loaded weights"),
         }
     }
 
-    fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn Backend>> {
+    fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn ErasedDecoder>> {
         match self {
             Self::Hbm(loaded) => loaded,
             Self::Storage { .. } | Self::Host(_) => unreachable!("HBM memory holds loaded weights"),
@@ -1100,9 +1054,9 @@ pub trait Adapting<S: Geometry + Decode + 'static> {
 /// Dense BF16 projections add each adapter's update of the rows it selects.
 impl<S: Geometry + Decode + 'static> Adapting<S> for form::Affine
 where
-    launch::Adapter<S, Hbm>: Tree<In<Hbm> = launch::Adapter<S, Hbm>> + Send + Sync + 'static,
-    <launch::Adapter<S, Hbm> as Tree>::In<Storage>: Load,
-    <launch::Adapter<S, Hbm> as Tree>::In<Host>: Send + Sync + 'static,
+    launch::Adapter<S, Hbm>: Transfer<In<Hbm> = launch::Adapter<S, Hbm>> + Send + Sync + 'static,
+    <launch::Adapter<S, Hbm> as Transfer>::In<Storage>: Load,
+    <launch::Adapter<S, Hbm> as Transfer>::In<Host>: Send + Sync + 'static,
     <S as Geometry>::Layers<launch::Terms<S, Hbm>>: AsRef<[launch::Terms<S, Hbm>]>,
 {
     type Adapter = launch::Adapter<S, Hbm>;

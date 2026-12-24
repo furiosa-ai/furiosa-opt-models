@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for convolution,
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for convolution,
 //! reduction, index, pointwise, mapping, and collective ops.
 
 use std::f64::consts::PI;
@@ -40,7 +40,7 @@ use crate::checkpoint::impls::{
     HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, ready_vec,
 };
 use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
+    Checkpoint, Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer,
 };
 
 fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
@@ -273,7 +273,7 @@ impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Convoluti
     }
 }
 
-impl<W: Tree, B: Tree, const STRIDE: usize, const DILATION: usize, P> Tree
+impl<W: Transfer, B: Transfer, const STRIDE: usize, const DILATION: usize, P> Transfer
     for Convolution<W, B, STRIDE, DILATION, P>
 {
     type In<X: Memory> = Convolution<W::In<X>, B::In<X>, STRIDE, DILATION, P>;
@@ -292,36 +292,17 @@ impl<W: Tree, B: Tree, const STRIDE: usize, const DILATION: usize, P> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            W::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            B::zip::<Base, Patch, Out, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(Convolution {
-            weight,
-            bias,
-            pads: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            W::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            W::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
         path.push("bias", |p| {
-            B::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
+            B::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
         })
     }
 }
@@ -345,7 +326,9 @@ where
     }
 }
 
-impl<W: Tree, B: Tree, const STRIDE: usize, P> Tree for ConvolutionTranspose<W, B, STRIDE, P> {
+impl<W: Transfer, B: Transfer, const STRIDE: usize, P> Transfer
+    for ConvolutionTranspose<W, B, STRIDE, P>
+{
     type In<X: Memory> = ConvolutionTranspose<W::In<X>, B::In<X>, STRIDE, P>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -362,36 +345,17 @@ impl<W: Tree, B: Tree, const STRIDE: usize, P> Tree for ConvolutionTranspose<W, 
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            W::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            B::zip::<Base, Patch, Out, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(ConvolutionTranspose {
-            weight,
-            bias,
-            pads: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            W::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            W::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
         path.push("bias", |p| {
-            B::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
+            B::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
         })
     }
 }
@@ -419,7 +383,7 @@ where
     }
 }
 
-impl<C: AxisName, X: M, I: Tree, F: Tree> Tree for Snake<C, X, I, F> {
+impl<C: AxisName, X: M, I: Transfer, F: Transfer> Transfer for Snake<C, X, I, F> {
     type In<T: Memory> = Snake<C, X, I::In<T>, F::In<T>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -438,43 +402,20 @@ impl<C: AxisName, X: M, I: Tree, F: Tree> Tree for Snake<C, X, I, F> {
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let periods = path.push("periods", |p| {
-            I::zip::<Base, Patch, Out, O>(&base.periods, &patch.periods, op, p)
-        })?;
-        let offset = path.push("offset", |p| {
-            I::zip::<Base, Patch, Out, O>(&base.offset, &patch.offset, op, p)
-        })?;
-        let weight = path.push("weight", |p| {
-            F::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        Ok(Snake {
-            periods,
-            offset,
-            weight,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("periods", |p| {
-            I::overwrite::<Target, Patch, O>(&mut target.periods, &patch.periods, op, p)
+            I::patch::<Target, Patch, O>(&mut target.periods, &patch.periods, op, p)
         })?;
         path.push("offset", |p| {
-            I::overwrite::<Target, Patch, O>(&mut target.offset, &patch.offset, op, p)
+            I::patch::<Target, Patch, O>(&mut target.offset, &patch.offset, op, p)
         })?;
         path.push("weight", |p| {
-            F::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            F::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })
     }
 }
@@ -493,7 +434,7 @@ impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<
     }
 }
 
-impl<C: AxisName, X: M, T: Tree> Tree for Waveform<C, X, T> {
+impl<C: AxisName, X: M, T: Transfer> Transfer for Waveform<C, X, T> {
     type In<R: Memory> = Waveform<C, X, T::In<R>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -508,29 +449,14 @@ impl<C: AxisName, X: M, T: Tree> Tree for Waveform<C, X, T> {
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let band = path.push("band", |p| {
-            T::zip::<Base, Patch, Out, O>(&base.band, &patch.band, op, p)
-        })?;
-        Ok(Waveform {
-            band,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("band", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.band, &patch.band, op, p)
+            T::patch::<Target, Patch, O>(&mut target.band, &patch.band, op, p)
         })
     }
 }
@@ -543,7 +469,7 @@ impl Load for Lift {
     }
 }
 
-impl Tree for Lift {
+impl Transfer for Lift {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -554,16 +480,7 @@ impl Tree for Lift {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -581,7 +498,7 @@ impl Load for ResidualSum {
     }
 }
 
-impl Tree for ResidualSum {
+impl Transfer for ResidualSum {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -592,16 +509,7 @@ impl Tree for ResidualSum {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -619,7 +527,7 @@ impl<P> Load for ResidualMean<P> {
     }
 }
 
-impl<P> Tree for ResidualMean<P> {
+impl<P> Transfer for ResidualMean<P> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -630,16 +538,7 @@ impl<P> Tree for ResidualMean<P> {
         Ok(Self(PhantomData))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -670,7 +569,7 @@ impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, 
     }
 }
 
-impl<V: AxisName, Chips: M, Indices: Tree> Tree for Argmax<V, Chips, Indices> {
+impl<V: AxisName, Chips: M, Indices: Transfer> Transfer for Argmax<V, Chips, Indices> {
     type In<X: Memory> = Argmax<V, Chips, Indices::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -687,29 +586,14 @@ impl<V: AxisName, Chips: M, Indices: Tree> Tree for Argmax<V, Chips, Indices> {
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let indices = path.push("indices", |p| {
-            Indices::zip::<Base, Patch, Out, O>(&base.indices, &patch.indices, op, p)
-        })?;
-        Ok(Argmax {
-            indices,
-            vocabulary: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("indices", |p| {
-            Indices::overwrite::<Target, Patch, O>(&mut target.indices, &patch.indices, op, p)
+            Indices::patch::<Target, Patch, O>(&mut target.indices, &patch.indices, op, p)
         })
     }
 }
@@ -722,7 +606,7 @@ impl Load for Scatter {
     }
 }
 
-impl Tree for Scatter {
+impl Transfer for Scatter {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -733,16 +617,7 @@ impl Tree for Scatter {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -776,8 +651,14 @@ impl<
     }
 }
 
-impl<W: AxisName, const AT: usize, const N: usize, Chips: M, T: Tree, const SHAPE: RegisterShape>
-    Tree for Registers<W, AT, N, Chips, T, SHAPE>
+impl<
+    W: AxisName,
+    const AT: usize,
+    const N: usize,
+    Chips: M,
+    T: Transfer,
+    const SHAPE: RegisterShape,
+> Transfer for Registers<W, AT, N, Chips, T, SHAPE>
 {
     type In<X: Memory> = Registers<W, AT, N, Chips, T::In<X>, SHAPE>;
 
@@ -793,29 +674,14 @@ impl<W: AxisName, const AT: usize, const N: usize, Chips: M, T: Tree, const SHAP
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let rows = path.push("rows", |p| {
-            T::zip::<Base, Patch, Out, O>(&base.rows, &patch.rows, op, p)
-        })?;
-        Ok(Registers {
-            rows,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("rows", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.rows, &patch.rows, op, p)
+            T::patch::<Target, Patch, O>(&mut target.rows, &patch.rows, op, p)
         })
     }
 }
@@ -828,7 +694,7 @@ impl Load for Gather {
     }
 }
 
-impl Tree for Gather {
+impl Transfer for Gather {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -839,16 +705,7 @@ impl Tree for Gather {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -899,7 +756,7 @@ where
     }
 }
 
-impl<Rows: AxisName, Chips: M + 'static> Tree for Derive<Rows, Chips, Hbm> {
+impl<Rows: AxisName, Chips: M + 'static> Transfer for Derive<Rows, Chips, Hbm> {
     type In<X: Memory> = Derive<Rows, Chips, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -913,19 +770,7 @@ impl<Rows: AxisName, Chips: M + 'static> Tree for Derive<Rows, Chips, Hbm> {
         Ok(Derive { iota, grid, pairs })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let iota = path.push("iota", |p| op.leaf(&base.iota, &patch.iota, p))?;
-        let grid = path.push("grid", |p| op.leaf(&base.grid, &patch.grid, p))?;
-        let pairs = path.push("pairs", |p| op.leaf(&base.pairs, &patch.pairs, p))?;
-        Ok(Derive { iota, grid, pairs })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
@@ -945,7 +790,7 @@ impl Load for Add {
     }
 }
 
-impl Tree for Add {
+impl Transfer for Add {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -956,16 +801,7 @@ impl Tree for Add {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -983,7 +819,7 @@ impl Load for Relu {
     }
 }
 
-impl Tree for Relu {
+impl Transfer for Relu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -994,16 +830,7 @@ impl Tree for Relu {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1019,7 +846,7 @@ impl Load for QuickGelu {
     }
 }
 
-impl Tree for QuickGelu {
+impl Transfer for QuickGelu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1030,16 +857,7 @@ impl Tree for QuickGelu {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1055,7 +873,7 @@ impl Load for Gelu {
     }
 }
 
-impl Tree for Gelu {
+impl Transfer for Gelu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1066,16 +884,7 @@ impl Tree for Gelu {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1091,7 +900,7 @@ impl Load for NewGelu {
     }
 }
 
-impl Tree for NewGelu {
+impl Transfer for NewGelu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1102,16 +911,7 @@ impl Tree for NewGelu {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1127,7 +927,7 @@ impl Load for Silu {
     }
 }
 
-impl Tree for Silu {
+impl Transfer for Silu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1138,16 +938,7 @@ impl Tree for Silu {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1163,7 +954,7 @@ impl Load for Sigmoid {
     }
 }
 
-impl Tree for Sigmoid {
+impl Transfer for Sigmoid {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1174,16 +965,7 @@ impl Tree for Sigmoid {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1199,7 +981,7 @@ impl Load for Tanh {
     }
 }
 
-impl Tree for Tanh {
+impl Transfer for Tanh {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1210,16 +992,7 @@ impl Tree for Tanh {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1237,7 +1010,7 @@ impl<Factor: Load> Load for Scale<Factor> {
     }
 }
 
-impl<Factor: Tree> Tree for Scale<Factor> {
+impl<Factor: Transfer> Transfer for Scale<Factor> {
     type In<X: Memory> = Scale<Factor::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1249,26 +1022,14 @@ impl<Factor: Tree> Tree for Scale<Factor> {
             .map(Scale)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("0", |p| {
-            Factor::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, p)
-        })
-        .map(Scale)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("0", |p| {
-            Factor::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+            Factor::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })
     }
 }
@@ -1279,7 +1040,7 @@ impl Load for Multiply {
     }
 }
 
-impl Tree for Multiply {
+impl Transfer for Multiply {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1290,16 +1051,7 @@ impl Tree for Multiply {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1315,7 +1067,7 @@ impl Load for QueryScale {
     }
 }
 
-impl Tree for QueryScale {
+impl Transfer for QueryScale {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1326,16 +1078,7 @@ impl Tree for QueryScale {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1353,7 +1096,7 @@ impl Load for GatedAdd {
     }
 }
 
-impl Tree for GatedAdd {
+impl Transfer for GatedAdd {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1364,16 +1107,7 @@ impl Tree for GatedAdd {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1391,7 +1125,7 @@ impl Load for SwiGlu {
     }
 }
 
-impl Tree for SwiGlu {
+impl Transfer for SwiGlu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1402,16 +1136,7 @@ impl Tree for SwiGlu {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1429,7 +1154,7 @@ impl<D> Load for Convert<D> {
     }
 }
 
-impl<D> Tree for Convert<D> {
+impl<D> Transfer for Convert<D> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1440,16 +1165,7 @@ impl<D> Tree for Convert<D> {
         Ok(Self(PhantomData))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1467,7 +1183,7 @@ impl Load for Denormalize {
     }
 }
 
-impl Tree for Denormalize {
+impl Transfer for Denormalize {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1478,16 +1194,7 @@ impl Tree for Denormalize {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1505,7 +1212,7 @@ impl Load for Softplus {
     }
 }
 
-impl Tree for Softplus {
+impl Transfer for Softplus {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1516,16 +1223,7 @@ impl Tree for Softplus {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1543,7 +1241,7 @@ impl<Lower, Upper> Load for Clamp<Lower, Upper> {
     }
 }
 
-impl<Lower, Upper> Tree for Clamp<Lower, Upper> {
+impl<Lower, Upper> Transfer for Clamp<Lower, Upper> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1554,16 +1252,7 @@ impl<Lower, Upper> Tree for Clamp<Lower, Upper> {
         Ok(Self(PhantomData))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1581,7 +1270,7 @@ impl Load for Subtract {
     }
 }
 
-impl Tree for Subtract {
+impl Transfer for Subtract {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1592,16 +1281,7 @@ impl Tree for Subtract {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1619,7 +1299,7 @@ impl Load for Abs {
     }
 }
 
-impl Tree for Abs {
+impl Transfer for Abs {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1630,16 +1310,7 @@ impl Tree for Abs {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1657,7 +1328,7 @@ impl<F: Load> Load for PointwiseSum<F> {
     }
 }
 
-impl<F: Tree> Tree for PointwiseSum<F> {
+impl<F: Transfer> Transfer for PointwiseSum<F> {
     type In<X: Memory> = PointwiseSum<F::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1669,26 +1340,14 @@ impl<F: Tree> Tree for PointwiseSum<F> {
             .map(PointwiseSum)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("0", |p| {
-            F::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, p)
-        })
-        .map(PointwiseSum)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("0", |p| {
-            F::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+            F::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })
     }
 }
@@ -1701,7 +1360,7 @@ impl<Output> Load for Reshape<Output> {
     }
 }
 
-impl<Output> Tree for Reshape<Output> {
+impl<Output> Transfer for Reshape<Output> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1712,16 +1371,7 @@ impl<Output> Tree for Reshape<Output> {
         Ok(Self(PhantomData))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1739,7 +1389,7 @@ impl<Left, Right> Load for Split<Left, Right> {
     }
 }
 
-impl<Left, Right> Tree for Split<Left, Right> {
+impl<Left, Right> Transfer for Split<Left, Right> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1750,16 +1400,7 @@ impl<Left, Right> Tree for Split<Left, Right> {
         Ok(Self(PhantomData))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1777,7 +1418,7 @@ impl<P, Strategy> Load for AllGather<P, Strategy> {
     }
 }
 
-impl<P, Strategy> Tree for AllGather<P, Strategy> {
+impl<P, Strategy> Transfer for AllGather<P, Strategy> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1788,16 +1429,7 @@ impl<P, Strategy> Tree for AllGather<P, Strategy> {
         Ok(Self::default())
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::default())
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -1815,7 +1447,7 @@ impl<P> Load for AllReduce<P> {
     }
 }
 
-impl<P> Tree for AllReduce<P> {
+impl<P> Transfer for AllReduce<P> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1826,16 +1458,7 @@ impl<P> Tree for AllReduce<P> {
         Ok(Self::default())
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::default())
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,

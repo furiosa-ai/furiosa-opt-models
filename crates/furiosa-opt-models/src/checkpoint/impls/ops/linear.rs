@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for linear, split,
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for linear, split,
 //! modulation, tiled NVFP4, and SwiGLU ops.
 
 use std::marker::PhantomData;
@@ -29,7 +29,7 @@ use super::super::{
 };
 use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_scales};
 use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
+    Checkpoint, Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer,
 };
 use crate::tensor::{Dtype, Source};
 
@@ -47,7 +47,7 @@ impl<Matrix: Load, Offset: Load> Load for Affine<Matrix, Offset> {
     }
 }
 
-impl<Matrix: Tree, Offset: Tree> Tree for Affine<Matrix, Offset> {
+impl<Matrix: Transfer, Offset: Transfer> Transfer for Affine<Matrix, Offset> {
     type In<X: Memory> = Affine<Matrix::In<X>, Offset::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -62,32 +62,17 @@ impl<Matrix: Tree, Offset: Tree> Tree for Affine<Matrix, Offset> {
         Ok(Affine { weight, bias })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Matrix::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            Offset::zip::<Base, Patch, Out, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(Affine { weight, bias })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            Matrix::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
         path.push("bias", |p| {
-            Offset::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
+            Offset::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
         })
     }
 }
@@ -106,7 +91,7 @@ impl<In: AxisName, Out: AxisName, Chips: M, T: Load> Load for Linear<In, Out, Ch
     }
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M, T: Tree> Tree for Linear<In, Out, Chips, T> {
+impl<In: AxisName, Out: AxisName, Chips: M, T: Transfer> Transfer for Linear<In, Out, Chips, T> {
     type In<X: Memory> = Linear<In, Out, Chips, T::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -123,29 +108,14 @@ impl<In: AxisName, Out: AxisName, Chips: M, T: Tree> Tree for Linear<In, Out, Ch
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Dst>, LoadError> {
-        let affine = path.push("affine", |p| {
-            Affine::<T, ()>::zip::<Base, Patch, Dst, O>(&base.affine, &patch.affine, op, p)
-        })?;
-        Ok(Linear {
-            affine,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("affine", |p| {
-            Affine::<T, ()>::overwrite::<Target, Patch, O>(&mut target.affine, &patch.affine, op, p)
+            Affine::<T, ()>::patch::<Target, Patch, O>(&mut target.affine, &patch.affine, op, p)
         })
     }
 }
@@ -163,7 +133,7 @@ impl<In: AxisName, Out: AxisName, H: AxisName, Chips: M, W: Load, B: Load> Load
     }
 }
 
-impl<In: AxisName, Out: AxisName, H: AxisName, Chips: M, W: Tree, B: Tree> Tree
+impl<In: AxisName, Out: AxisName, H: AxisName, Chips: M, W: Transfer, B: Transfer> Transfer
     for PerHead<In, Out, H, Chips, W, B>
 {
     type In<X: Memory> = PerHead<In, Out, H, Chips, W::In<X>, B::In<X>>;
@@ -177,26 +147,14 @@ impl<In: AxisName, Out: AxisName, H: AxisName, Chips: M, W: Tree, B: Tree> Tree
         Ok(PerHead(affine, PhantomData))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Dst>, LoadError> {
-        let affine = path.push("0", |p| {
-            Affine::<W, B>::zip::<Base, Patch, Dst, O>(&base.0, &patch.0, op, p)
-        })?;
-        Ok(PerHead(affine, PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("0", |p| {
-            Affine::<W, B>::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+            Affine::<W, B>::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })
     }
 }
@@ -214,7 +172,7 @@ impl<L: Load, Block> Load for Blocked<L, Block> {
     }
 }
 
-impl<L: Tree, Block> Tree for Blocked<L, Block> {
+impl<L: Transfer, Block> Transfer for Blocked<L, Block> {
     type In<X: Memory> = Blocked<L::In<X>, Block>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -231,29 +189,14 @@ impl<L: Tree, Block> Tree for Blocked<L, Block> {
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let operation = path.push("operation", |p| {
-            L::zip::<Base, Patch, Out, O>(&base.operation, &patch.operation, op, p)
-        })?;
-        Ok(Blocked {
-            operation,
-            block: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("operation", |p| {
-            L::overwrite::<Target, Patch, O>(&mut target.operation, &patch.operation, op, p)
+            L::patch::<Target, Patch, O>(&mut target.operation, &patch.operation, op, p)
         })
     }
 }
@@ -324,7 +267,7 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Load, Offset: Load> Load
     }
 }
 
-impl<In: AxisName, Out: AxisName, X: M, Matrix: Tree, Offset: Tree> Tree
+impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Transfer
     for Biased<In, Out, X, Matrix, Offset>
 {
     type In<T: Memory> = Biased<In, Out, X, Matrix::In<T>, Offset::In<T>>;
@@ -345,36 +288,17 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Tree, Offset: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Dst>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Matrix::zip::<Base, Patch, Dst, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            Offset::zip::<Base, Patch, Dst, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(Biased {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            Matrix::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
         path.push("bias", |p| {
-            Offset::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
+            Offset::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
         })
     }
 }
@@ -406,7 +330,7 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, X: M, Matrix: Tree, Offset: Tree> Tree
+impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Transfer
     for Precise<In, Out, X, Matrix, Offset>
 {
     type In<T: Memory> = Precise<In, Out, X, Matrix::In<T>, Offset::In<T>>;
@@ -427,36 +351,17 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Tree, Offset: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Dst>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Matrix::zip::<Base, Patch, Dst, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            Offset::zip::<Base, Patch, Dst, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(Precise {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            Matrix::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
         path.push("bias", |p| {
-            Offset::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
+            Offset::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
         })
     }
 }
@@ -481,7 +386,7 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, X: M, Matrix: Tree, Offset: Tree> Tree
+impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Transfer
     for Embedding<In, Out, X, Matrix, Offset>
 {
     type In<T: Memory> = Embedding<In, Out, X, Matrix::In<T>, Offset::In<T>>;
@@ -502,36 +407,17 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Tree, Offset: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Dst>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Matrix::zip::<Base, Patch, Dst, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            Offset::zip::<Base, Patch, Dst, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(Embedding {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            Matrix::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
         path.push("bias", |p| {
-            Offset::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
+            Offset::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
         })
     }
 }
@@ -556,7 +442,7 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, X: M, Matrix: Tree, Offset: Tree> Tree
+impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Transfer
     for ResidentEmbedding<In, Out, X, Matrix, Offset>
 {
     type In<T: Memory> = ResidentEmbedding<In, Out, X, Matrix::In<T>, Offset::In<T>>;
@@ -577,36 +463,17 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Tree, Offset: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Dst>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Matrix::zip::<Base, Patch, Dst, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            Offset::zip::<Base, Patch, Dst, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(ResidentEmbedding {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            Matrix::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
         path.push("bias", |p| {
-            Offset::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
+            Offset::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
         })
     }
 }
@@ -644,8 +511,14 @@ where
     }
 }
 
-impl<Hidden: AxisName, Out: AxisName, X: M, First: Tree, Second: Tree, Frequencies: Tree> Tree
-    for TimeEmbedding<Hidden, Out, X, First, Second, Frequencies>
+impl<
+    Hidden: AxisName,
+    Out: AxisName,
+    X: M,
+    First: Transfer,
+    Second: Transfer,
+    Frequencies: Transfer,
+> Transfer for TimeEmbedding<Hidden, Out, X, First, Second, Frequencies>
 {
     type In<T: Memory> =
         TimeEmbedding<Hidden, Out, X, First::In<T>, Second::In<T>, Frequencies::In<T>>;
@@ -670,37 +543,14 @@ impl<Hidden: AxisName, Out: AxisName, X: M, First: Tree, Second: Tree, Frequenci
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Dst>, LoadError> {
-        let frequencies = path.push("frequencies", |p| {
-            Frequencies::zip::<Base, Patch, Dst, O>(&base.frequencies, &patch.frequencies, op, p)
-        })?;
-        let first = path.push("first", |p| {
-            First::zip::<Base, Patch, Dst, O>(&base.first, &patch.first, op, p)
-        })?;
-        let second = path.push("second", |p| {
-            Second::zip::<Base, Patch, Dst, O>(&base.second, &patch.second, op, p)
-        })?;
-        Ok(TimeEmbedding {
-            frequencies,
-            first,
-            second,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("frequencies", |p| {
-            Frequencies::overwrite::<Target, Patch, O>(
+            Frequencies::patch::<Target, Patch, O>(
                 &mut target.frequencies,
                 &patch.frequencies,
                 op,
@@ -708,10 +558,10 @@ impl<Hidden: AxisName, Out: AxisName, X: M, First: Tree, Second: Tree, Frequenci
             )
         })?;
         path.push("first", |p| {
-            First::overwrite::<Target, Patch, O>(&mut target.first, &patch.first, op, p)
+            First::patch::<Target, Patch, O>(&mut target.first, &patch.first, op, p)
         })?;
         path.push("second", |p| {
-            Second::overwrite::<Target, Patch, O>(&mut target.second, &patch.second, op, p)
+            Second::patch::<Target, Patch, O>(&mut target.second, &patch.second, op, p)
         })
     }
 }
@@ -815,7 +665,7 @@ where
     }
 }
 
-impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T: Tree, B: Tree> Tree
+impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T: Transfer, B: Transfer> Transfer
     for HeadModulation<In, W, TIMESTEP, Chips, T, B>
 {
     type In<X: Memory> = HeadModulation<In, W, TIMESTEP, Chips, T::In<X>, B::In<X>>;
@@ -834,36 +684,17 @@ impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T: Tree, B: Tre
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            T::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            B::zip::<Base, Patch, Out, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(HeadModulation {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            T::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
         path.push("bias", |p| {
-            B::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
+            B::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
         })
     }
 }
@@ -895,7 +726,7 @@ where
     }
 }
 
-impl<In: AxisName, W: AxisName, Chips: M, L: AxisName, T: Tree, B: Tree> Tree
+impl<In: AxisName, W: AxisName, Chips: M, L: AxisName, T: Transfer, B: Transfer> Transfer
     for modulation::Projection<In, W, Chips, L, T, B>
 {
     type In<X: Memory> = modulation::Projection<In, W, Chips, L, T::In<X>, B::In<X>>;
@@ -914,36 +745,17 @@ impl<In: AxisName, W: AxisName, Chips: M, L: AxisName, T: Tree, B: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            T::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            B::zip::<Base, Patch, Out, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(modulation::Projection {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            T::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
         path.push("bias", |p| {
-            B::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
+            B::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
         })
     }
 }
@@ -986,7 +798,7 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName, B: M + 'static> Tree for Blocks<I, O, B, Hbm> {
+impl<I: AxisName, O: AxisName, B: M + 'static> Transfer for Blocks<I, O, B, Hbm> {
     type In<X: Memory> = Blocks<I, O, B, X>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -995,7 +807,7 @@ impl<I: AxisName, O: AxisName, B: M + 'static> Tree for Blocks<I, O, B, Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let tensor = path.push("tensor", |p| {
-            <HbmTensor<f8e4m3, Chip, B> as Tree>::map::<From, To, Op>(&from.tensor, op, p)
+            <HbmTensor<f8e4m3, Chip, B> as Transfer>::map::<From, To, Op>(&from.tensor, op, p)
         })?;
         Ok(Blocks {
             tensor,
@@ -1003,34 +815,14 @@ impl<I: AxisName, O: AxisName, B: M + 'static> Tree for Blocks<I, O, B, Hbm> {
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let tensor = path.push("tensor", |p| {
-            <HbmTensor<f8e4m3, Chip, B> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.tensor,
-                &patch.tensor,
-                op,
-                p,
-            )
-        })?;
-        Ok(Blocks {
-            tensor,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("tensor", |p| {
-            <HbmTensor<f8e4m3, Chip, B> as Tree>::overwrite::<Target, Patch, Op>(
+            <HbmTensor<f8e4m3, Chip, B> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.tensor,
                 &patch.tensor,
                 op,
@@ -1040,7 +832,7 @@ impl<I: AxisName, O: AxisName, B: M + 'static> Tree for Blocks<I, O, B, Hbm> {
     }
 }
 
-impl<I: AxisName, O: AxisName, B: M + 'static, const N: usize> Tree
+impl<I: AxisName, O: AxisName, B: M + 'static, const N: usize> Transfer
     for Blocks<I, O, B, Layered<N, Hbm>>
 {
     type In<X: Memory> = Blocks<I, O, B, Layered<N, X>>;
@@ -1051,24 +843,8 @@ impl<I: AxisName, O: AxisName, B: M + 'static, const N: usize> Tree
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let tensor = path.push("tensor", |p| {
-            <StackedTensor<f8e4m3, Chip, B, N> as Tree>::map::<From, To, Op>(&from.tensor, op, p)
-        })?;
-        Ok(Blocks {
-            tensor,
-            shape: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let tensor = path.push("tensor", |p| {
-            <StackedTensor<f8e4m3, Chip, B, N> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.tensor,
-                &patch.tensor,
+            <StackedTensor<f8e4m3, Chip, B, N> as Transfer>::map::<From, To, Op>(
+                &from.tensor,
                 op,
                 p,
             )
@@ -1079,14 +855,14 @@ impl<I: AxisName, O: AxisName, B: M + 'static, const N: usize> Tree
         })
     }
 
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("tensor", |p| {
-            <StackedTensor<f8e4m3, Chip, B, N> as Tree>::overwrite::<Target, Patch, Op>(
+            <StackedTensor<f8e4m3, Chip, B, N> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.tensor,
                 &patch.tensor,
                 op,
@@ -1115,7 +891,7 @@ where
     }
 }
 
-impl Tree for Scales<Hbm> {
+impl Transfer for Scales<Hbm> {
     type In<X: Memory> = Scales<X>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1124,36 +900,19 @@ impl Tree for Scales<Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let output = path.push("output", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::map::<From, To, Op>(&from.output, op, p)
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, Op>(&from.output, op, p)
         })?;
         Ok(Scales { output })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let output = path.push("output", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.output,
-                &patch.output,
-                op,
-                p,
-            )
-        })?;
-        Ok(Scales { output })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("output", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::overwrite::<Target, Patch, Op>(
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.output,
                 &patch.output,
                 op,
@@ -1163,7 +922,7 @@ impl Tree for Scales<Hbm> {
     }
 }
 
-impl<const N: usize> Tree for Scales<Layered<N, Hbm>> {
+impl<const N: usize> Transfer for Scales<Layered<N, Hbm>> {
     type In<X: Memory> = Scales<Layered<N, X>>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1172,7 +931,7 @@ impl<const N: usize> Tree for Scales<Layered<N, Hbm>> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let output = path.push("output", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::map::<From, To, Op>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, Op>(
                 &from.output,
                 op,
                 p,
@@ -1181,31 +940,14 @@ impl<const N: usize> Tree for Scales<Layered<N, Hbm>> {
         Ok(Scales { output })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let output = path.push("output", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.output,
-                &patch.output,
-                op,
-                p,
-            )
-        })?;
-        Ok(Scales { output })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("output", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::overwrite::<Target, Patch, Op>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.output,
                 &patch.output,
                 op,
@@ -1276,7 +1018,7 @@ where
     }
 }
 
-impl<H: AxisName, O: AxisName> Tree for QkvProjection<H, O, Hbm> {
+impl<H: AxisName, O: AxisName> Transfer for QkvProjection<H, O, Hbm> {
     type In<X: Memory> = QkvProjection<H, O, X>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1285,7 +1027,7 @@ impl<H: AxisName, O: AxisName> Tree for QkvProjection<H, O, Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let weights = path.push("weights", |p| {
-            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Hbm> as Tree>::map::<
+            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Hbm> as Transfer>::map::<
                 From,
                 To,
                 Op,
@@ -1294,31 +1036,14 @@ impl<H: AxisName, O: AxisName> Tree for QkvProjection<H, O, Hbm> {
         Ok(QkvProjection { weights })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weights = path.push("weights", |p| {
-            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Hbm> as Tree>::zip::<
-                Base,
-                Patch,
-                Out,
-                Op,
-            >(&base.weights, &patch.weights, op, p)
-        })?;
-        Ok(QkvProjection { weights })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weights", |p| {
-            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Hbm> as Tree>::overwrite::<
+            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Hbm> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
@@ -1327,7 +1052,7 @@ impl<H: AxisName, O: AxisName> Tree for QkvProjection<H, O, Hbm> {
     }
 }
 
-impl<H: AxisName, O: AxisName, const N: usize> Tree for QkvProjection<H, O, Layered<N, Hbm>> {
+impl<H: AxisName, O: AxisName, const N: usize> Transfer for QkvProjection<H, O, Layered<N, Hbm>> {
     type In<X: Memory> = QkvProjection<H, O, Layered<N, X>>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1336,7 +1061,7 @@ impl<H: AxisName, O: AxisName, const N: usize> Tree for QkvProjection<H, O, Laye
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let weights = path.push("weights", |p| {
-            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Layered<N, Hbm>> as Tree>::map::<
+            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Layered<N, Hbm>> as Transfer>::map::<
                 From,
                 To,
                 Op,
@@ -1345,31 +1070,14 @@ impl<H: AxisName, O: AxisName, const N: usize> Tree for QkvProjection<H, O, Laye
         Ok(QkvProjection { weights })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weights = path.push("weights", |p| {
-            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Layered<N, Hbm>> as Tree>::zip::<
-                Base,
-                Patch,
-                Out,
-                Op,
-            >(&base.weights, &patch.weights, op, p)
-        })?;
-        Ok(QkvProjection { weights })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weights", |p| {
-            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Layered<N, Hbm>> as Tree>::overwrite::<
+            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Layered<N, Hbm>> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
@@ -1396,7 +1104,7 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName> Tree for Panels<I, O, Hbm> {
+impl<I: AxisName, O: AxisName> Transfer for Panels<I, O, Hbm> {
     type In<X: Memory> = Panels<I, O, X>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1405,7 +1113,7 @@ impl<I: AxisName, O: AxisName> Tree for Panels<I, O, Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let weights = path.push("weights", |p| {
-            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Hbm> as Tree>::map::<
+            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Hbm> as Transfer>::map::<
                 From,
                 To,
                 Op,
@@ -1414,31 +1122,14 @@ impl<I: AxisName, O: AxisName> Tree for Panels<I, O, Hbm> {
         Ok(Panels { weights })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weights = path.push("weights", |p| {
-            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Hbm> as Tree>::zip::<
-                Base,
-                Patch,
-                Out,
-                Op,
-            >(&base.weights, &patch.weights, op, p)
-        })?;
-        Ok(Panels { weights })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weights", |p| {
-            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Hbm> as Tree>::overwrite::<
+            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Hbm> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
@@ -1447,7 +1138,7 @@ impl<I: AxisName, O: AxisName> Tree for Panels<I, O, Hbm> {
     }
 }
 
-impl<I: AxisName, O: AxisName, const N: usize> Tree for Panels<I, O, Layered<N, Hbm>> {
+impl<I: AxisName, O: AxisName, const N: usize> Transfer for Panels<I, O, Layered<N, Hbm>> {
     type In<X: Memory> = Panels<I, O, Layered<N, X>>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1456,7 +1147,7 @@ impl<I: AxisName, O: AxisName, const N: usize> Tree for Panels<I, O, Layered<N, 
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let weights = path.push("weights", |p| {
-            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Layered<N, Hbm>> as Tree>::map::<
+            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::map::<
                 From,
                 To,
                 Op,
@@ -1465,31 +1156,14 @@ impl<I: AxisName, O: AxisName, const N: usize> Tree for Panels<I, O, Layered<N, 
         Ok(Panels { weights })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weights = path.push("weights", |p| {
-            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Layered<N, Hbm>> as Tree>::zip::<
-                Base,
-                Patch,
-                Out,
-                Op,
-            >(&base.weights, &patch.weights, op, p)
-        })?;
-        Ok(Panels { weights })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weights", |p| {
-            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Layered<N, Hbm>> as Tree>::overwrite::<
+            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
@@ -1516,7 +1190,7 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName> Tree for Output<I, O, Hbm> {
+impl<I: AxisName, O: AxisName> Transfer for Output<I, O, Hbm> {
     type In<X: Memory> = Output<I, O, X>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1525,7 +1199,7 @@ impl<I: AxisName, O: AxisName> Tree for Output<I, O, Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let weights = path.push("weights", |p| {
-            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Hbm> as Tree>::map::<
+            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Hbm> as Transfer>::map::<
                 From,
                 To,
                 Op,
@@ -1534,31 +1208,14 @@ impl<I: AxisName, O: AxisName> Tree for Output<I, O, Hbm> {
         Ok(Output { weights })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weights = path.push("weights", |p| {
-            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Hbm> as Tree>::zip::<
-                Base,
-                Patch,
-                Out,
-                Op,
-            >(&base.weights, &patch.weights, op, p)
-        })?;
-        Ok(Output { weights })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weights", |p| {
-            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Hbm> as Tree>::overwrite::<
+            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Hbm> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
@@ -1567,7 +1224,7 @@ impl<I: AxisName, O: AxisName> Tree for Output<I, O, Hbm> {
     }
 }
 
-impl<I: AxisName, O: AxisName, const N: usize> Tree for Output<I, O, Layered<N, Hbm>> {
+impl<I: AxisName, O: AxisName, const N: usize> Transfer for Output<I, O, Layered<N, Hbm>> {
     type In<X: Memory> = Output<I, O, Layered<N, X>>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1576,7 +1233,7 @@ impl<I: AxisName, O: AxisName, const N: usize> Tree for Output<I, O, Layered<N, 
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let weights = path.push("weights", |p| {
-            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Layered<N, Hbm>> as Tree>::map::<
+            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::map::<
                 From,
                 To,
                 Op,
@@ -1585,31 +1242,14 @@ impl<I: AxisName, O: AxisName, const N: usize> Tree for Output<I, O, Layered<N, 
         Ok(Output { weights })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weights = path.push("weights", |p| {
-            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Layered<N, Hbm>> as Tree>::zip::<
-                Base,
-                Patch,
-                Out,
-                Op,
-            >(&base.weights, &patch.weights, op, p)
-        })?;
-        Ok(Output { weights })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weights", |p| {
-            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Layered<N, Hbm>> as Tree>::overwrite::<
+            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
@@ -1636,7 +1276,7 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName> Tree for mlp::Down<I, O, Hbm> {
+impl<I: AxisName, O: AxisName> Transfer for mlp::Down<I, O, Hbm> {
     type In<X: Memory> = mlp::Down<I, O, X>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1645,7 +1285,7 @@ impl<I: AxisName, O: AxisName> Tree for mlp::Down<I, O, Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let weights = path.push("weights", |p| {
-            <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Hbm> as Tree>::map::<
+            <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Hbm> as Transfer>::map::<
                 From,
                 To,
                 Op,
@@ -1654,31 +1294,14 @@ impl<I: AxisName, O: AxisName> Tree for mlp::Down<I, O, Hbm> {
         Ok(mlp::Down { weights })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weights = path.push("weights", |p| {
-            <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Hbm> as Tree>::zip::<
-                Base,
-                Patch,
-                Out,
-                Op,
-            >(&base.weights, &patch.weights, op, p)
-        })?;
-        Ok(mlp::Down { weights })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weights", |p| {
-            <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Hbm> as Tree>::overwrite::<
+            <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Hbm> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
@@ -1687,7 +1310,7 @@ impl<I: AxisName, O: AxisName> Tree for mlp::Down<I, O, Hbm> {
     }
 }
 
-impl<I: AxisName, O: AxisName, const N: usize> Tree for mlp::Down<I, O, Layered<N, Hbm>> {
+impl<I: AxisName, O: AxisName, const N: usize> Transfer for mlp::Down<I, O, Layered<N, Hbm>> {
     type In<X: Memory> = mlp::Down<I, O, Layered<N, X>>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1702,39 +1325,19 @@ impl<I: AxisName, O: AxisName, const N: usize> Tree for mlp::Down<I, O, Layered<
                     mlp::down::Stored<I, O>,
                     mlp::down::StoredScales<I, O>,
                     Layered<N, Hbm>,
-                > as Tree>::map::<From, To, Op>(&from.weights, op, p)
+                > as Transfer>::map::<From, To, Op>(&from.weights, op, p)
         })?;
         Ok(mlp::Down { weights })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weights = path.push("weights", |p| {
-            <Weights<
-                    I,
-                    O,
-                    mlp::down::Stored<I, O>,
-                    mlp::down::StoredScales<I, O>,
-                    Layered<N, Hbm>,
-                > as Tree>::zip::<Base, Patch, Out, Op>(
-                    &base.weights, &patch.weights, op, p
-                )
-        })?;
-        Ok(mlp::Down { weights })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weights", |p| {
-            <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Layered<N, Hbm>> as Tree>::overwrite::<
+            <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
@@ -1767,7 +1370,7 @@ where
     }
 }
 
-impl<H: AxisName, I: AxisName> Tree for mlp::Mlp<H, I, Hbm> {
+impl<H: AxisName, I: AxisName> Transfer for mlp::Mlp<H, I, Hbm> {
     type In<X: Memory> = mlp::Mlp<H, I, X>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1776,13 +1379,13 @@ impl<H: AxisName, I: AxisName> Tree for mlp::Mlp<H, I, Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let gate_proj = path.push("gate_proj", |p| {
-            <Panels<H, I, Hbm> as Tree>::map::<From, To, Op>(&from.gate_proj, op, p)
+            <Panels<H, I, Hbm> as Transfer>::map::<From, To, Op>(&from.gate_proj, op, p)
         })?;
         let up_proj = path.push("up_proj", |p| {
-            <Panels<H, I, Hbm> as Tree>::map::<From, To, Op>(&from.up_proj, op, p)
+            <Panels<H, I, Hbm> as Transfer>::map::<From, To, Op>(&from.up_proj, op, p)
         })?;
         let down_proj = path.push("down_proj", |p| {
-            <mlp::Down<I, H, Hbm> as Tree>::map::<From, To, Op>(&from.down_proj, op, p)
+            <mlp::Down<I, H, Hbm> as Transfer>::map::<From, To, Op>(&from.down_proj, op, p)
         })?;
         Ok(mlp::Mlp {
             gate_proj,
@@ -1791,51 +1394,14 @@ impl<H: AxisName, I: AxisName> Tree for mlp::Mlp<H, I, Hbm> {
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let gate_proj = path.push("gate_proj", |p| {
-            <Panels<H, I, Hbm> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.gate_proj,
-                &patch.gate_proj,
-                op,
-                p,
-            )
-        })?;
-        let up_proj = path.push("up_proj", |p| {
-            <Panels<H, I, Hbm> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.up_proj,
-                &patch.up_proj,
-                op,
-                p,
-            )
-        })?;
-        let down_proj = path.push("down_proj", |p| {
-            <mlp::Down<I, H, Hbm> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.down_proj,
-                &patch.down_proj,
-                op,
-                p,
-            )
-        })?;
-        Ok(mlp::Mlp {
-            gate_proj,
-            up_proj,
-            down_proj,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("gate_proj", |p| {
-            <Panels<H, I, Hbm> as Tree>::overwrite::<Target, Patch, Op>(
+            <Panels<H, I, Hbm> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.gate_proj,
                 &patch.gate_proj,
                 op,
@@ -1843,7 +1409,7 @@ impl<H: AxisName, I: AxisName> Tree for mlp::Mlp<H, I, Hbm> {
             )
         })?;
         path.push("up_proj", |p| {
-            <Panels<H, I, Hbm> as Tree>::overwrite::<Target, Patch, Op>(
+            <Panels<H, I, Hbm> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.up_proj,
                 &patch.up_proj,
                 op,
@@ -1851,7 +1417,7 @@ impl<H: AxisName, I: AxisName> Tree for mlp::Mlp<H, I, Hbm> {
             )
         })?;
         path.push("down_proj", |p| {
-            <mlp::Down<I, H, Hbm> as Tree>::overwrite::<Target, Patch, Op>(
+            <mlp::Down<I, H, Hbm> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.down_proj,
                 &patch.down_proj,
                 op,
@@ -1861,7 +1427,7 @@ impl<H: AxisName, I: AxisName> Tree for mlp::Mlp<H, I, Hbm> {
     }
 }
 
-impl<H: AxisName, I: AxisName, const N: usize> Tree for mlp::Mlp<H, I, Layered<N, Hbm>> {
+impl<H: AxisName, I: AxisName, const N: usize> Transfer for mlp::Mlp<H, I, Layered<N, Hbm>> {
     type In<X: Memory> = mlp::Mlp<H, I, Layered<N, X>>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -1870,47 +1436,14 @@ impl<H: AxisName, I: AxisName, const N: usize> Tree for mlp::Mlp<H, I, Layered<N
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let gate_proj = path.push("gate_proj", |p| {
-            <Panels<H, I, Layered<N, Hbm>> as Tree>::map::<From, To, Op>(&from.gate_proj, op, p)
+            <Panels<H, I, Layered<N, Hbm>> as Transfer>::map::<From, To, Op>(&from.gate_proj, op, p)
         })?;
         let up_proj = path.push("up_proj", |p| {
-            <Panels<H, I, Layered<N, Hbm>> as Tree>::map::<From, To, Op>(&from.up_proj, op, p)
+            <Panels<H, I, Layered<N, Hbm>> as Transfer>::map::<From, To, Op>(&from.up_proj, op, p)
         })?;
         let down_proj = path.push("down_proj", |p| {
-            <mlp::Down<I, H, Layered<N, Hbm>> as Tree>::map::<From, To, Op>(&from.down_proj, op, p)
-        })?;
-        Ok(mlp::Mlp {
-            gate_proj,
-            up_proj,
-            down_proj,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let gate_proj = path.push("gate_proj", |p| {
-            <Panels<H, I, Layered<N, Hbm>> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.gate_proj,
-                &patch.gate_proj,
-                op,
-                p,
-            )
-        })?;
-        let up_proj = path.push("up_proj", |p| {
-            <Panels<H, I, Layered<N, Hbm>> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.up_proj,
-                &patch.up_proj,
-                op,
-                p,
-            )
-        })?;
-        let down_proj = path.push("down_proj", |p| {
-            <mlp::Down<I, H, Layered<N, Hbm>> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.down_proj,
-                &patch.down_proj,
+            <mlp::Down<I, H, Layered<N, Hbm>> as Transfer>::map::<From, To, Op>(
+                &from.down_proj,
                 op,
                 p,
             )
@@ -1922,14 +1455,14 @@ impl<H: AxisName, I: AxisName, const N: usize> Tree for mlp::Mlp<H, I, Layered<N
         })
     }
 
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("gate_proj", |p| {
-            <Panels<H, I, Layered<N, Hbm>> as Tree>::overwrite::<Target, Patch, Op>(
+            <Panels<H, I, Layered<N, Hbm>> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.gate_proj,
                 &patch.gate_proj,
                 op,
@@ -1937,7 +1470,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Tree for mlp::Mlp<H, I, Layered<N
             )
         })?;
         path.push("up_proj", |p| {
-            <Panels<H, I, Layered<N, Hbm>> as Tree>::overwrite::<Target, Patch, Op>(
+            <Panels<H, I, Layered<N, Hbm>> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.up_proj,
                 &patch.up_proj,
                 op,
@@ -1945,7 +1478,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Tree for mlp::Mlp<H, I, Layered<N
             )
         })?;
         path.push("down_proj", |p| {
-            <mlp::Down<I, H, Layered<N, Hbm>> as Tree>::overwrite::<Target, Patch, Op>(
+            <mlp::Down<I, H, Layered<N, Hbm>> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.down_proj,
                 &patch.down_proj,
                 op,
@@ -1955,14 +1488,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Tree for mlp::Mlp<H, I, Layered<N
     }
 }
 
-// swiglu projections
-
-trait LoadProjections<const N: usize>: Sized {
-    fn load_projections(
-        loader: &mut Loader<'_>,
-        names: [&'static str; N],
-    ) -> Result<Self, LoadError>;
-}
+// swiglu::Mlp
 
 fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
     loader: &mut Loader<'_>,
@@ -2012,119 +1538,201 @@ where
     })
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M + 'static, const N: usize>
-    LoadProjections<N> for Linear<In, Out, Chips, Source<bf16, Chips, S>>
+fn load_swiglu<H, I, F, D>(
+    loader: &mut Loader<'_>,
+    gate_up: impl FnOnce(&mut Loader<'_>) -> Result<F, LoadError>,
+    down: impl FnOnce(&mut Loader<'_>) -> Result<D, LoadError>,
+) -> Result<swiglu::Mlp<H, I, F, D>, LoadError>
+where
+    H: AxisName,
+    I: AxisName,
+    swiglu::Down<I>: AxisName,
 {
-    fn load_projections(
-        loader: &mut Loader<'_>,
-        names: [&'static str; N],
-    ) -> Result<Self, LoadError> {
-        load_bf16_projections(loader, names)
-    }
+    loader.strict(|l| {
+        let mut children = Children::default();
+        let gate_up = children.ask(l.field("gate_up", "", gate_up))?;
+        let down = children.ask(l.field("down", "", down))?;
+        let (gate_up, down) = children.node(gate_up.zip(down))?;
+        Ok(swiglu::Mlp::new(gate_up, down))
+    })
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M + 'static, const N: usize>
-    LoadProjections<N> for Linear<In, Out, Chips, Option<Source<bf16, Chips, S>>>
+fn load_bf16_mlp<H, I, G, DIn, Chips, TF, TD>(
+    loader: &mut Loader<'_>,
+) -> Result<swiglu::Mlp<H, I, Linear<H, G, Chips, TF>, Linear<DIn, H, Chips, TD>>, LoadError>
+where
+    H: AxisName,
+    I: AxisName,
+    G: AxisName,
+    DIn: AxisName,
+    Chips: M + 'static,
+    swiglu::Down<I>: AxisName,
+    TF: Target<HostReader<bf16, m![{ Chips }, { m![G, H] }]>>,
+    TD: Target<HostReader<bf16, m![{ Chips }, { m![H, DIn] }]>>,
 {
-    fn load_projections(
-        loader: &mut Loader<'_>,
-        names: [&'static str; N],
-    ) -> Result<Self, LoadError> {
-        load_bf16_projections(loader, names)
-    }
+    load_swiglu(
+        loader,
+        |l| load_bf16_projections(l, ["gate_proj", "up_proj"]),
+        |l| load_bf16_projections(l, ["down_proj"]),
+    )
 }
 
 impl<
-    In: AxisName,
-    Out: AxisName,
+    H: AxisName,
+    I: AxisName,
+    G: AxisName,
+    DIn: AxisName,
     Chips: M + 'static,
-    S: M + 'static,
-    const L: usize,
-    const N: usize,
-> LoadProjections<N> for Linear<In, Out, Chips, [Source<bf16, Chips, S>; L]>
-{
-    fn load_projections(
-        loader: &mut Loader<'_>,
-        names: [&'static str; N],
-    ) -> Result<Self, LoadError> {
-        load_bf16_projections(loader, names)
-    }
-}
-
-impl<
-    In: AxisName,
-    Out: AxisName,
-    Chips: M + 'static,
-    S: M + 'static,
-    const L: usize,
-    const N: usize,
-> LoadProjections<N> for Linear<In, Out, Chips, [Option<Source<bf16, Chips, S>>; L]>
-{
-    fn load_projections(
-        loader: &mut Loader<'_>,
-        names: [&'static str; N],
-    ) -> Result<Self, LoadError> {
-        load_bf16_projections(loader, names)
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M, T, const N: usize> LoadProjections<N>
-    for Linear<In, Out, Chips, Weight<S, Chips, T>>
-where
-    T: Target<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>>,
-{
-    fn load_projections(
-        loader: &mut Loader<'_>,
-        names: [&'static str; N],
-    ) -> Result<Self, LoadError> {
-        load_bf16_projections(loader, names)
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, W, T, const N: usize> LoadProjections<N>
-    for Linear<In, Out, Chips, BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>>
-where
-    (W, T): Target<(
-        HostReader<f8e4m3, m![{ Chips }, { m![Out, In] }]>,
-        HostReader<f32, m![{ Chips }, { m![Out, 1 # 8] }]>,
-    )>,
-{
-    fn load_projections(
-        loader: &mut Loader<'_>,
-        names: [&'static str; N],
-    ) -> Result<Self, LoadError> {
-        form::load_joined_block_scaled::<In, Out, Chips, W, T, N>(loader, names).map(|weight| {
-            Self {
-                affine: Affine::new(weight, ()),
-                shape: PhantomData,
-            }
-        })
-    }
-}
-
-// swiglu::Mlp
-
-impl<H: AxisName, I: AxisName, F, D> Load for swiglu::Mlp<H, I, F, D>
+    SF: M + 'static,
+    SD: M + 'static,
+> Load
+    for swiglu::Mlp<
+        H,
+        I,
+        Linear<H, G, Chips, Source<bf16, Chips, SF>>,
+        Linear<DIn, H, Chips, Source<bf16, Chips, SD>>,
+    >
 where
     swiglu::Down<I>: AxisName,
-    F: LoadProjections<2>,
-    D: LoadProjections<1>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let gate_up = children.ask(l.field("gate_up", "", |l| {
-                F::load_projections(l, ["gate_proj", "up_proj"])
-            }))?;
-            let down =
-                children.ask(l.field("down", "", |l| D::load_projections(l, ["down_proj"])))?;
-            let (gate_up, down) = children.node(gate_up.zip(down))?;
-            Ok(Self::new(gate_up, down))
-        })
+        load_bf16_mlp(loader)
     }
 }
 
-impl<H: AxisName, I: AxisName, F: Tree, D: Tree> Tree for swiglu::Mlp<H, I, F, D>
+impl<
+    H: AxisName,
+    I: AxisName,
+    G: AxisName,
+    DIn: AxisName,
+    Chips: M + 'static,
+    SF: M + 'static,
+    SD: M + 'static,
+> Load
+    for swiglu::Mlp<
+        H,
+        I,
+        Linear<H, G, Chips, Option<Source<bf16, Chips, SF>>>,
+        Linear<DIn, H, Chips, Option<Source<bf16, Chips, SD>>>,
+    >
+where
+    swiglu::Down<I>: AxisName,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        load_bf16_mlp(loader)
+    }
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    G: AxisName,
+    DIn: AxisName,
+    Chips: M + 'static,
+    SF: M + 'static,
+    SD: M + 'static,
+    const L: usize,
+> Load
+    for swiglu::Mlp<
+        H,
+        I,
+        Linear<H, G, Chips, [Source<bf16, Chips, SF>; L]>,
+        Linear<DIn, H, Chips, [Source<bf16, Chips, SD>; L]>,
+    >
+where
+    swiglu::Down<I>: AxisName,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        load_bf16_mlp(loader)
+    }
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    G: AxisName,
+    DIn: AxisName,
+    Chips: M + 'static,
+    SF: M + 'static,
+    SD: M + 'static,
+    const L: usize,
+> Load
+    for swiglu::Mlp<
+        H,
+        I,
+        Linear<H, G, Chips, [Option<Source<bf16, Chips, SF>>; L]>,
+        Linear<DIn, H, Chips, [Option<Source<bf16, Chips, SD>>; L]>,
+    >
+where
+    swiglu::Down<I>: AxisName,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        load_bf16_mlp(loader)
+    }
+}
+
+impl<H: AxisName, I: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, SF: M, SD: M, TF, TD>
+    Load
+    for swiglu::Mlp<
+        H,
+        I,
+        Linear<H, G, Chips, Weight<SF, Chips, TF>>,
+        Linear<DIn, H, Chips, Weight<SD, Chips, TD>>,
+    >
+where
+    swiglu::Down<I>: AxisName,
+    TF: Target<HostReader<bf16, m![{ Chips }, { m![G, H] }]>>,
+    TD: Target<HostReader<bf16, m![{ Chips }, { m![H, DIn] }]>>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        load_bf16_mlp(loader)
+    }
+}
+
+impl<H: AxisName, I: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, WF, TF, WD, TD> Load
+    for swiglu::Mlp<
+        H,
+        I,
+        Linear<H, G, Chips, BlockScaled<H, G, f8e4m3, f32, m![G, 1 # 8], (), Chips, WF, TF>>,
+        Linear<DIn, H, Chips, BlockScaled<DIn, H, f8e4m3, f32, m![H, 1 # 8], (), Chips, WD, TD>>,
+    >
+where
+    swiglu::Down<I>: AxisName,
+    (WF, TF): Target<(
+        HostReader<f8e4m3, m![{ Chips }, { m![G, H] }]>,
+        HostReader<f32, m![{ Chips }, { m![G, 1 # 8] }]>,
+    )>,
+    (WD, TD): Target<(
+        HostReader<f8e4m3, m![{ Chips }, { m![H, DIn] }]>,
+        HostReader<f32, m![{ Chips }, { m![H, 1 # 8] }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        load_swiglu(
+            loader,
+            |l| {
+                form::load_joined_block_scaled::<H, G, Chips, WF, TF, 2>(
+                    l,
+                    ["gate_proj", "up_proj"],
+                )
+                .map(|weight| Linear {
+                    affine: Affine::new(weight, ()),
+                    shape: PhantomData,
+                })
+            },
+            |l| {
+                form::load_joined_block_scaled::<DIn, H, Chips, WD, TD, 1>(l, ["down_proj"]).map(
+                    |weight| Linear {
+                        affine: Affine::new(weight, ()),
+                        shape: PhantomData,
+                    },
+                )
+            },
+        )
+    }
+}
+
+impl<H: AxisName, I: AxisName, F: Transfer, D: Transfer> Transfer for swiglu::Mlp<H, I, F, D>
 where
     swiglu::Down<I>: AxisName,
 {
@@ -2140,40 +1748,27 @@ where
         Ok(swiglu::Mlp::new(gate_up, down))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let gate_up = path.push("gate_up", |p| {
-            F::zip::<Base, Patch, Out, O>(&base.gate_up, &patch.gate_up, op, p)
-        })?;
-        let down = path.push("down", |p| {
-            D::zip::<Base, Patch, Out, O>(&base.down, &patch.down, op, p)
-        })?;
-        Ok(swiglu::Mlp::new(gate_up, down))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("gate_up", |p| {
-            F::overwrite::<Target, Patch, O>(&mut target.gate_up, &patch.gate_up, op, p)
+            F::patch::<Target, Patch, O>(&mut target.gate_up, &patch.gate_up, op, p)
         })?;
         path.push("down", |p| {
-            D::overwrite::<Target, Patch, O>(&mut target.down, &patch.down, op, p)
+            D::patch::<Target, Patch, O>(&mut target.down, &patch.down, op, p)
         })
     }
 }
 
-// swiglu::spans::fp8::GateUpWeights
+// swiglu::spans::fp8
 
-impl<H: AxisName, I: AxisName, X: Memory> LoadProjections<2> for spans::fp8::GateUpWeights<H, I, X>
+impl<H: AxisName, I: AxisName, X: Memory> Load
+    for swiglu::Mlp<H, I, spans::fp8::GateUpWeights<H, I, X>, spans::fp8::DownWeights<H, I, X>>
 where
+    swiglu::Down<I>: AxisName,
     (
         X::Tensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>,
         X::Tensor<f32, Chip, m![Term, I]>,
@@ -2181,34 +1776,55 @@ where
         HostReader<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>,
         HostReader<f32, m![{ Chip }, { m![Term, I] }]>,
     )>,
+    (
+        X::Tensor<f8e4m3, Chip, spans::fp8::Stored<H, I>>,
+        X::Tensor<f32, Chip, m![H]>,
+    ): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![H, I] }]>,
+        HostReader<f32, m![{ Chip }, { m![H] }]>,
+    )>,
 {
-    fn load_projections(
-        loader: &mut Loader<'_>,
-        names: [&'static str; 2],
-    ) -> Result<Self, LoadError> {
-        let (codes, scales) = load_pair(loader, |l| {
-            let mut children = Children::default();
-            let gate = children.ask(l.field(names[0], names[0], |l| {
-                l.field("weight", "weight", fp8_folded::<m![H], m![I]>)
-            }))?;
-            let up = children.ask(l.field(names[1], names[1], |l| {
-                l.field("weight", "weight", fp8_folded::<m![H], m![I]>)
-            }))?;
-            let ((gate, gates), (up, ups)) = children.node(gate.zip(up))?;
-            Ok((
-                ready_vec::<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>(
-                    [gate, up].concat().repeat(Chip::SIZE),
-                ),
-                ready_vec::<f32, m![{ Chip }, { m![Term, I] }]>(
-                    [gates, ups].concat().repeat(Chip::SIZE),
-                ),
-            ))
-        })?;
-        Ok(Self(codes, scales))
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        load_swiglu(
+            loader,
+            |l| {
+                let (codes, scales) = load_pair(l, |l| {
+                    let mut children = Children::default();
+                    let gate = children.ask(l.field("gate_proj", "gate_proj", |l| {
+                        l.field("weight", "weight", fp8_folded::<m![H], m![I]>)
+                    }))?;
+                    let up = children.ask(l.field("up_proj", "up_proj", |l| {
+                        l.field("weight", "weight", fp8_folded::<m![H], m![I]>)
+                    }))?;
+                    let ((gate, gates), (up, ups)) = children.node(gate.zip(up))?;
+                    Ok((
+                        ready_vec::<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>(
+                            [gate, up].concat().repeat(Chip::SIZE),
+                        ),
+                        ready_vec::<f32, m![{ Chip }, { m![Term, I] }]>(
+                            [gates, ups].concat().repeat(Chip::SIZE),
+                        ),
+                    ))
+                })?;
+                Ok(spans::fp8::GateUpWeights(codes, scales))
+            },
+            |l| {
+                let (codes, scales) = load_pair(l, |l| {
+                    let (codes, scales) = l.field("down_proj", "down_proj", |l| {
+                        l.field("weight", "weight", fp8_folded::<m![I], m![H]>)
+                    })?;
+                    Ok((
+                        ready_vec::<f8e4m3, m![{ Chip }, { m![H, I] }]>(codes.repeat(Chip::SIZE)),
+                        ready_vec::<f32, m![{ Chip }, { m![H] }]>(scales.repeat(Chip::SIZE)),
+                    ))
+                })?;
+                Ok(spans::fp8::DownWeights(codes, scales))
+            },
+        )
     }
 }
 
-impl<H: AxisName, I: AxisName> Tree for spans::fp8::GateUpWeights<H, I, Hbm> {
+impl<H: AxisName, I: AxisName> Transfer for spans::fp8::GateUpWeights<H, I, Hbm> {
     type In<X: Memory> = spans::fp8::GateUpWeights<H, I, X>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -2217,54 +1833,31 @@ impl<H: AxisName, I: AxisName> Tree for spans::fp8::GateUpWeights<H, I, Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let codes = path.push("0", |p| {
-            <HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>> as Tree>::map::<From, To, Op>(
+            <HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>> as Transfer>::map::<From, To, Op>(
                 &from.0, op, p,
             )
         })?;
         let scales = path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![Term, I]> as Tree>::map::<From, To, Op>(&from.1, op, p)
+            <HbmTensor<f32, Chip, m![Term, I]> as Transfer>::map::<From, To, Op>(&from.1, op, p)
         })?;
         Ok(spans::fp8::GateUpWeights(codes, scales))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let codes =
-            path.push("0", |p| {
-                <HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>> as Tree>::zip::<
-                    Base,
-                    Patch,
-                    Out,
-                    Op,
-                >(&base.0, &patch.0, op, p)
-            })?;
-        let scales = path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![Term, I]> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.1, &patch.1, op, p,
-            )
-        })?;
-        Ok(spans::fp8::GateUpWeights(codes, scales))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("0", |p| {
-            <HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>> as Tree>::overwrite::<
+            <HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
             >(&mut target.0, &patch.0, op, p)
         })?;
         path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![Term, I]> as Tree>::overwrite::<Target, Patch, Op>(
+            <HbmTensor<f32, Chip, m![Term, I]> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.1,
                 &patch.1,
                 op,
@@ -2274,7 +1867,7 @@ impl<H: AxisName, I: AxisName> Tree for spans::fp8::GateUpWeights<H, I, Hbm> {
     }
 }
 
-impl<H: AxisName, I: AxisName, const N: usize> Tree
+impl<H: AxisName, I: AxisName, const N: usize> Transfer
     for spans::fp8::GateUpWeights<H, I, Layered<N, Hbm>>
 {
     type In<X: Memory> = spans::fp8::GateUpWeights<H, I, Layered<N, X>>;
@@ -2284,57 +1877,36 @@ impl<H: AxisName, I: AxisName, const N: usize> Tree
         op: &mut Op,
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
-        let codes =
-            path.push("0", |p| {
-                <StackedTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>, N> as Tree>::map::<
-                    From,
-                    To,
-                    Op,
-                >(&from.0, op, p)
-            })?;
-        let scales = path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![Term, I], N> as Tree>::map::<From, To, Op>(&from.1, op, p)
-        })?;
-        Ok(spans::fp8::GateUpWeights(codes, scales))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
         let codes = path.push("0", |p| {
-            <StackedTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>, N> as Tree>::zip::<
-                Base,
-                Patch,
-                Out,
+            <StackedTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>, N> as Transfer>::map::<
+                From,
+                To,
                 Op,
-            >(&base.0, &patch.0, op, p)
+            >(&from.0, op, p)
         })?;
         let scales = path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![Term, I], N> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.1, &patch.1, op, p,
+            <StackedTensor<f32, Chip, m![Term, I], N> as Transfer>::map::<From, To, Op>(
+                &from.1, op, p,
             )
         })?;
         Ok(spans::fp8::GateUpWeights(codes, scales))
     }
 
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("0", |p| {
-            <StackedTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>, N> as Tree>::overwrite::<
+            <StackedTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>, N> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
             >(&mut target.0, &patch.0, op, p)
         })?;
         path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![Term, I], N> as Tree>::overwrite::<Target, Patch, Op>(
+            <StackedTensor<f32, Chip, m![Term, I], N> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.1,
                 &patch.1,
                 op,
@@ -2344,36 +1916,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Tree
     }
 }
 
-// swiglu::spans::fp8::DownWeights
-
-impl<H: AxisName, I: AxisName, X: Memory> LoadProjections<1> for spans::fp8::DownWeights<H, I, X>
-where
-    (
-        X::Tensor<f8e4m3, Chip, spans::fp8::Stored<H, I>>,
-        X::Tensor<f32, Chip, m![H]>,
-    ): Target<(
-        HostReader<f8e4m3, m![{ Chip }, { m![H, I] }]>,
-        HostReader<f32, m![{ Chip }, { m![H] }]>,
-    )>,
-{
-    fn load_projections(
-        loader: &mut Loader<'_>,
-        [name]: [&'static str; 1],
-    ) -> Result<Self, LoadError> {
-        let (codes, scales) = load_pair(loader, |l| {
-            let (codes, scales) = l.field(name, name, |l| {
-                l.field("weight", "weight", fp8_folded::<m![I], m![H]>)
-            })?;
-            Ok((
-                ready_vec::<f8e4m3, m![{ Chip }, { m![H, I] }]>(codes.repeat(Chip::SIZE)),
-                ready_vec::<f32, m![{ Chip }, { m![H] }]>(scales.repeat(Chip::SIZE)),
-            ))
-        })?;
-        Ok(Self(codes, scales))
-    }
-}
-
-impl<H: AxisName, I: AxisName> Tree for spans::fp8::DownWeights<H, I, Hbm> {
+impl<H: AxisName, I: AxisName> Transfer for spans::fp8::DownWeights<H, I, Hbm> {
     type In<X: Memory> = spans::fp8::DownWeights<H, I, X>;
 
     fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
@@ -2382,54 +1925,31 @@ impl<H: AxisName, I: AxisName> Tree for spans::fp8::DownWeights<H, I, Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let codes = path.push("0", |p| {
-            <HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>> as Tree>::map::<From, To, Op>(
+            <HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>> as Transfer>::map::<From, To, Op>(
                 &from.0, op, p,
             )
         })?;
         let scales = path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![H]> as Tree>::map::<From, To, Op>(&from.1, op, p)
+            <HbmTensor<f32, Chip, m![H]> as Transfer>::map::<From, To, Op>(&from.1, op, p)
         })?;
         Ok(spans::fp8::DownWeights(codes, scales))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let codes =
-            path.push("0", |p| {
-                <HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>> as Tree>::zip::<
-                    Base,
-                    Patch,
-                    Out,
-                    Op,
-                >(&base.0, &patch.0, op, p)
-            })?;
-        let scales = path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![H]> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.1, &patch.1, op, p,
-            )
-        })?;
-        Ok(spans::fp8::DownWeights(codes, scales))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("0", |p| {
-            <HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>> as Tree>::overwrite::<
+            <HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
             >(&mut target.0, &patch.0, op, p)
         })?;
         path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![H]> as Tree>::overwrite::<Target, Patch, Op>(
+            <HbmTensor<f32, Chip, m![H]> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.1,
                 &patch.1,
                 op,
@@ -2439,7 +1959,7 @@ impl<H: AxisName, I: AxisName> Tree for spans::fp8::DownWeights<H, I, Hbm> {
     }
 }
 
-impl<H: AxisName, I: AxisName, const N: usize> Tree
+impl<H: AxisName, I: AxisName, const N: usize> Transfer
     for spans::fp8::DownWeights<H, I, Layered<N, Hbm>>
 {
     type In<X: Memory> = spans::fp8::DownWeights<H, I, Layered<N, X>>;
@@ -2450,53 +1970,33 @@ impl<H: AxisName, I: AxisName, const N: usize> Tree
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let codes = path.push("0", |p| {
-            <StackedTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>, N> as Tree>::map::<From, To, Op>(
-                &from.0, op, p,
-            )
-        })?;
-        let scales = path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![H], N> as Tree>::map::<From, To, Op>(&from.1, op, p)
-        })?;
-        Ok(spans::fp8::DownWeights(codes, scales))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, Op: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let codes = path.push("0", |p| {
-            <StackedTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>, N> as Tree>::zip::<
-                Base,
-                Patch,
-                Out,
+            <StackedTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>, N> as Transfer>::map::<
+                From,
+                To,
                 Op,
-            >(&base.0, &patch.0, op, p)
+            >(&from.0, op, p)
         })?;
         let scales = path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![H], N> as Tree>::zip::<Base, Patch, Out, Op>(
-                &base.1, &patch.1, op, p,
-            )
+            <StackedTensor<f32, Chip, m![H], N> as Transfer>::map::<From, To, Op>(&from.1, op, p)
         })?;
         Ok(spans::fp8::DownWeights(codes, scales))
     }
 
-    fn overwrite<'a, Target: Memory, Patch: Memory, Op: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("0", |p| {
-            <StackedTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>, N> as Tree>::overwrite::<
+            <StackedTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>, N> as Transfer>::patch::<
                 Target,
                 Patch,
                 Op,
             >(&mut target.0, &patch.0, op, p)
         })?;
         path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![H], N> as Tree>::overwrite::<Target, Patch, Op>(
+            <StackedTensor<f32, Chip, m![H], N> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.1,
                 &patch.1,
                 op,
@@ -2534,67 +2034,66 @@ fn packed_down<H: AxisName, I: AxisName, const B: usize, const N: usize>(
     packed.repeat(Chip::SIZE)
 }
 
-impl<H: AxisName, I: AxisName, W, S> LoadProjections<2>
-    for fp8::Rows<m![H], m![Term, I], W, S, fp8::Channel>
+impl<H: AxisName, I: AxisName, WF, SF, WD0, WD1, SD> Load
+    for swiglu::Mlp<
+        H,
+        I,
+        fp8::Rows<m![H], m![Term, I], WF, SF, fp8::Channel>,
+        fp8::Rows<m![I], m![H], (WD0, WD1), SD, fp8::Channel>,
+    >
 where
-    (W, S): Target<(
+    swiglu::Down<I>: AxisName,
+    (WF, SF): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>,
         HostReader<bf16, m![{ Chip }, { m![Term, I] }]>,
     )>,
-{
-    fn load_projections(
-        loader: &mut Loader<'_>,
-        names: [&'static str; 2],
-    ) -> Result<Self, LoadError> {
-        let (codes, scales) = load_pair(loader, |l| {
-            let mut children = Children::default();
-            let gate = children.ask(l.field(names[0], names[0], |l| {
-                l.field("weight", "weight", fp8_channels_bf16::<m![H], m![I]>)
-            }))?;
-            let up = children.ask(l.field(names[1], names[1], |l| {
-                l.field("weight", "weight", fp8_channels_bf16::<m![H], m![I]>)
-            }))?;
-            let ((gate, gates), (up, ups)) = children.node(gate.zip(up))?;
-            Ok((
-                ready_vec::<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>(
-                    [gate, up].concat().repeat(Chip::SIZE),
-                ),
-                ready_vec::<bf16, m![{ Chip }, { m![Term, I] }]>(
-                    [gates, ups].concat().repeat(Chip::SIZE),
-                ),
-            ))
-        })?;
-        Ok(Self::new(codes, scales))
-    }
-}
-
-impl<H: AxisName, I: AxisName, W0, W1, S> LoadProjections<1>
-    for fp8::Rows<m![I], m![H], (W0, W1), S, fp8::Channel>
-where
-    (W0, W1, S): Target<(
+    (WD0, WD1, SD): Target<(
         HostReader<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 64, 3> }]>,
         HostReader<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 32, 1> }]>,
         HostReader<bf16, m![{ Chip }, H]>,
     )>,
 {
-    fn load_projections(
-        loader: &mut Loader<'_>,
-        [name]: [&'static str; 1],
-    ) -> Result<Self, LoadError> {
-        let (full, tail, scales) = load_triple(loader, |l| {
-            let (codes, scales) = l.field(name, name, |l| {
-                l.field("weight", "weight", fp8_channels_bf16::<m![I], m![H]>)
-            })?;
-            Ok((
-                ready_vec::<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 64, 3> }]>(
-                    packed_down::<H, I, 64, 3>(&codes, 0),
-                ),
-                ready_vec::<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 32, 1> }]>(
-                    packed_down::<H, I, 32, 1>(&codes, 192),
-                ),
-                ready_vec::<bf16, m![{ Chip }, H]>(scales.repeat(Chip::SIZE)),
-            ))
-        })?;
-        Ok(Self::new((full, tail), scales))
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        load_swiglu(
+            loader,
+            |l| {
+                let (codes, scales) = load_pair(l, |l| {
+                    let mut children = Children::default();
+                    let gate = children.ask(l.field("gate_proj", "gate_proj", |l| {
+                        l.field("weight", "weight", fp8_channels_bf16::<m![H], m![I]>)
+                    }))?;
+                    let up = children.ask(l.field("up_proj", "up_proj", |l| {
+                        l.field("weight", "weight", fp8_channels_bf16::<m![H], m![I]>)
+                    }))?;
+                    let ((gate, gates), (up, ups)) = children.node(gate.zip(up))?;
+                    Ok((
+                        ready_vec::<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>(
+                            [gate, up].concat().repeat(Chip::SIZE),
+                        ),
+                        ready_vec::<bf16, m![{ Chip }, { m![Term, I] }]>(
+                            [gates, ups].concat().repeat(Chip::SIZE),
+                        ),
+                    ))
+                })?;
+                Ok(fp8::Rows::new(codes, scales))
+            },
+            |l| {
+                let (full, tail, scales) = load_triple(l, |l| {
+                    let (codes, scales) = l.field("down_proj", "down_proj", |l| {
+                        l.field("weight", "weight", fp8_channels_bf16::<m![I], m![H]>)
+                    })?;
+                    Ok((
+                        ready_vec::<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 64, 3> }]>(
+                            packed_down::<H, I, 64, 3>(&codes, 0),
+                        ),
+                        ready_vec::<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 32, 1> }]>(
+                            packed_down::<H, I, 32, 1>(&codes, 192),
+                        ),
+                        ready_vec::<bf16, m![{ Chip }, H]>(scales.repeat(Chip::SIZE)),
+                    ))
+                })?;
+                Ok(fp8::Rows::new((full, tail), scales))
+            },
+        )
     }
 }

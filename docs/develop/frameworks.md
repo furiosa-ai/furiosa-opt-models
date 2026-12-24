@@ -16,7 +16,9 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
     blocks = [2, 5]  # the request's block IDs from vLLM's block table
     # 20 positions cached, in the cache's one group of layers
     history = furiosa_opt_models.decoder.History(20, [furiosa_opt_models.decoder.Slot.paged(blocks)])
-    sequence = furiosa_opt_models.decoder.Sequence(tokens.shape[0], history, furiosa_opt_models.decoder.Keep.LAST)
+    sequence = furiosa_opt_models.decoder.Sequence(
+        tokens.shape[0], history, furiosa_opt_models.decoder.Keep.LAST
+    )
     batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(tokens), [sequence])
     ```
 
@@ -30,7 +32,9 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
     pages = [32, 80]  # page-start locations from SGLang's request table
     blocks = [location // block for location in pages]  # [2, 5] for blocks of 16 tokens
     history = furiosa_opt_models.decoder.History(20, [furiosa_opt_models.decoder.Slot.paged(blocks)])
-    sequence = furiosa_opt_models.decoder.Sequence(tokens.shape[0], history, furiosa_opt_models.decoder.Keep.LAST)
+    sequence = furiosa_opt_models.decoder.Sequence(
+        tokens.shape[0], history, furiosa_opt_models.decoder.Keep.LAST
+    )
     batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(tokens), [sequence])
     ```
 

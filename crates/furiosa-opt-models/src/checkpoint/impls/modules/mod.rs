@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for structural modules.
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for structural modules.
 
 mod attention_ffn;
 mod core;

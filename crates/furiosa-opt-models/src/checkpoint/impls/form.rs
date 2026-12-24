@@ -1,4 +1,4 @@
-//! [`Load`] and [`Tree`] implementations for weight forms (`Weight`,
+//! [`Load`] and [`Transfer`] implementations for weight forms (`Weight`,
 //! `BlockScaled`, `fp8`, `nvfp4`, `grouped`, `rounded`, and `sharded`).
 
 use std::marker::PhantomData;
@@ -23,7 +23,7 @@ use crate::checkpoint::quantization::{
     fp8_channels, fp8_channels_bf16, fp8_folded, fp8_grid, nvfp4_codes, nvfp4_factor, nvfp4_scales,
 };
 use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
+    Checkpoint, Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer,
 };
 use crate::tensor::Source;
 
@@ -38,7 +38,7 @@ impl<S: M, Chips: M, T: Load> Load for Weight<S, Chips, T> {
     }
 }
 
-impl<S: M, Chips: M, T: Tree> Tree for Weight<S, Chips, T> {
+impl<S: M, Chips: M, T: Transfer> Transfer for Weight<S, Chips, T> {
     type In<X: Memory> = Weight<S, Chips, T::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -50,34 +50,31 @@ impl<S: M, Chips: M, T: Tree> Tree for Weight<S, Chips, T> {
             .map(Weight::new)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("tensor", |p| {
-            T::zip::<Base, Patch, Out, O>(&base.tensor, &patch.tensor, op, p)
-        })
-        .map(Weight::new)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("tensor", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.tensor, &patch.tensor, op, p)
+            T::patch::<Target, Patch, O>(&mut target.tensor, &patch.tensor, op, p)
         })
     }
 }
 
 // BlockScaled
 
-impl<In: AxisName, Out: AxisName, E: Scalar, S: Scalar, B: M, C: Tree, Chips: M, W: Tree, T: Tree>
-    Tree for BlockScaled<In, Out, E, S, B, C, Chips, W, T>
+impl<
+    In: AxisName,
+    Out: AxisName,
+    E: Scalar,
+    S: Scalar,
+    B: M,
+    C: Transfer,
+    Chips: M,
+    W: Transfer,
+    T: Transfer,
+> Transfer for BlockScaled<In, Out, E, S, B, C, Chips, W, T>
 {
     type In<X: Memory> = BlockScaled<In, Out, E, S, B, C::In<X>, Chips, W::In<X>, T::In<X>>;
 
@@ -99,43 +96,20 @@ impl<In: AxisName, Out: AxisName, E: Scalar, S: Scalar, B: M, C: Tree, Chips: M,
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Dst>, LoadError> {
-        let weight = path.push("weight", |p| {
-            W::zip::<Base, Patch, Dst, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let weight_scale = path.push("weight_scale", |p| {
-            T::zip::<Base, Patch, Dst, O>(&base.weight_scale, &patch.weight_scale, op, p)
-        })?;
-        let contract = path.push("contract", |p| {
-            C::zip::<Base, Patch, Dst, O>(&base.contract, &patch.contract, op, p)
-        })?;
-        Ok(BlockScaled {
-            weight,
-            weight_scale,
-            contract,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            W::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            W::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
         path.push("weight_scale", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.weight_scale, &patch.weight_scale, op, p)
+            T::patch::<Target, Patch, O>(&mut target.weight_scale, &patch.weight_scale, op, p)
         })?;
         path.push("contract", |p| {
-            C::overwrite::<Target, Patch, O>(&mut target.contract, &patch.contract, op, p)
+            C::patch::<Target, Patch, O>(&mut target.contract, &patch.contract, op, p)
         })
     }
 }
@@ -403,7 +377,7 @@ impl Load for fp8::Block {
     }
 }
 
-impl Tree for fp8::Block {
+impl Transfer for fp8::Block {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -414,16 +388,7 @@ impl Tree for fp8::Block {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -439,7 +404,7 @@ impl Load for fp8::Cancelled {
     }
 }
 
-impl Tree for fp8::Cancelled {
+impl Transfer for fp8::Cancelled {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -450,16 +415,7 @@ impl Tree for fp8::Cancelled {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -469,7 +425,7 @@ impl Tree for fp8::Cancelled {
     }
 }
 
-impl<In, Out, W: Tree, S: Tree, Format> Tree for fp8::Rows<In, Out, W, S, Format> {
+impl<In, Out, W: Transfer, S: Transfer, Format> Transfer for fp8::Rows<In, Out, W, S, Format> {
     type In<X: Memory> = fp8::Rows<In, Out, W::In<X>, S::In<X>, Format>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -482,32 +438,17 @@ impl<In, Out, W: Tree, S: Tree, Format> Tree for fp8::Rows<In, Out, W, S, Format
         Ok(fp8::Rows::new(codes, scales))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Dst>, LoadError> {
-        let codes = path.push("0", |p| {
-            W::zip::<Base, Patch, Dst, O>(&base.0, &patch.0, op, p)
-        })?;
-        let scales = path.push("1", |p| {
-            S::zip::<Base, Patch, Dst, O>(&base.1, &patch.1, op, p)
-        })?;
-        Ok(fp8::Rows::new(codes, scales))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("0", |p| {
-            W::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+            W::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;
         path.push("1", |p| {
-            S::overwrite::<Target, Patch, O>(&mut target.1, &patch.1, op, p)
+            S::patch::<Target, Patch, O>(&mut target.1, &patch.1, op, p)
         })
     }
 }
@@ -796,7 +737,7 @@ impl Load for W4A16 {
     }
 }
 
-impl Tree for W4A16 {
+impl Transfer for W4A16 {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -807,16 +748,7 @@ impl Tree for W4A16 {
         Ok(Self)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         _: &mut Self,
         _: &'a Self,
         _: &mut O,
@@ -826,7 +758,7 @@ impl Tree for W4A16 {
     }
 }
 
-impl Tree for W4A4<Hbm> {
+impl Transfer for W4A4<Hbm> {
     type In<X: Memory> = W4A4<X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -835,47 +767,22 @@ impl Tree for W4A4<Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let global = path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::map::<From, To, O>(&from.global, op, p)
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.global, op, p)
         })?;
         let restore = path.push("restore", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::map::<From, To, O>(&from.restore, op, p)
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.restore, op, p)
         })?;
         Ok(W4A4 { global, restore })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let global = path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })?;
-        let restore = path.push("restore", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.restore,
-                &patch.restore,
-                op,
-                p,
-            )
-        })?;
-        Ok(W4A4 { global, restore })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::overwrite::<Target, Patch, O>(
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, O>(
                 &mut target.global,
                 &patch.global,
                 op,
@@ -883,7 +790,7 @@ impl Tree for W4A4<Hbm> {
             )
         })?;
         path.push("restore", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::overwrite::<Target, Patch, O>(
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, O>(
                 &mut target.restore,
                 &patch.restore,
                 op,
@@ -893,7 +800,7 @@ impl Tree for W4A4<Hbm> {
     }
 }
 
-impl<const N: usize> Tree for W4A4<Layered<N, Hbm>> {
+impl<const N: usize> Transfer for W4A4<Layered<N, Hbm>> {
     type In<X: Memory> = W4A4<Layered<N, X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -902,14 +809,14 @@ impl<const N: usize> Tree for W4A4<Layered<N, Hbm>> {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let global = path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::map::<From, To, O>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, O>(
                 &from.global,
                 op,
                 p,
             )
         })?;
         let restore = path.push("restore", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::map::<From, To, O>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, O>(
                 &from.restore,
                 op,
                 p,
@@ -918,39 +825,14 @@ impl<const N: usize> Tree for W4A4<Layered<N, Hbm>> {
         Ok(W4A4 { global, restore })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let global = path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })?;
-        let restore = path.push("restore", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.restore,
-                &patch.restore,
-                op,
-                p,
-            )
-        })?;
-        Ok(W4A4 { global, restore })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::overwrite::<Target, Patch, O>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, O>(
                 &mut target.global,
                 &patch.global,
                 op,
@@ -958,7 +840,7 @@ impl<const N: usize> Tree for W4A4<Layered<N, Hbm>> {
             )
         })?;
         path.push("restore", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::overwrite::<Target, Patch, O>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, O>(
                 &mut target.restore,
                 &patch.restore,
                 op,
@@ -984,7 +866,7 @@ where
     }
 }
 
-impl<A: Tree> Tree for Early<A, Hbm> {
+impl<A: Transfer> Transfer for Early<A, Hbm> {
     type In<X: Memory> = Early<A::In<X>, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -994,42 +876,22 @@ impl<A: Tree> Tree for Early<A, Hbm> {
     ) -> Result<Self::In<To>, LoadError> {
         let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
         let global = path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::map::<From, To, O>(&from.global, op, p)
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.global, op, p)
         })?;
         Ok(Early { input, global })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let input = path.push("input", |p| {
-            A::zip::<Base, Patch, Out, O>(&base.input, &patch.input, op, p)
-        })?;
-        let global = path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })?;
-        Ok(Early { input, global })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("input", |p| {
-            A::overwrite::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
+            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
         })?;
         path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::overwrite::<Target, Patch, O>(
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, O>(
                 &mut target.global,
                 &patch.global,
                 op,
@@ -1039,7 +901,7 @@ impl<A: Tree> Tree for Early<A, Hbm> {
     }
 }
 
-impl<A: Tree, const N: usize> Tree for Early<A, Layered<N, Hbm>> {
+impl<A: Transfer, const N: usize> Transfer for Early<A, Layered<N, Hbm>> {
     type In<X: Memory> = Early<A::In<X>, Layered<N, X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1049,7 +911,7 @@ impl<A: Tree, const N: usize> Tree for Early<A, Layered<N, Hbm>> {
     ) -> Result<Self::In<To>, LoadError> {
         let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
         let global = path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::map::<From, To, O>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, O>(
                 &from.global,
                 op,
                 p,
@@ -1058,37 +920,17 @@ impl<A: Tree, const N: usize> Tree for Early<A, Layered<N, Hbm>> {
         Ok(Early { input, global })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let input = path.push("input", |p| {
-            A::zip::<Base, Patch, Out, O>(&base.input, &patch.input, op, p)
-        })?;
-        let global = path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })?;
-        Ok(Early { input, global })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("input", |p| {
-            A::overwrite::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
+            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
         })?;
         path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::overwrite::<Target, Patch, O>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, O>(
                 &mut target.global,
                 &patch.global,
                 op,
@@ -1114,7 +956,7 @@ where
     }
 }
 
-impl<A: Tree> Tree for Summed<A, Hbm> {
+impl<A: Transfer> Transfer for Summed<A, Hbm> {
     type In<X: Memory> = Summed<A::In<X>, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1124,42 +966,22 @@ impl<A: Tree> Tree for Summed<A, Hbm> {
     ) -> Result<Self::In<To>, LoadError> {
         let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
         let global = path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::map::<From, To, O>(&from.global, op, p)
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.global, op, p)
         })?;
         Ok(Summed { input, global })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let input = path.push("input", |p| {
-            A::zip::<Base, Patch, Out, O>(&base.input, &patch.input, op, p)
-        })?;
-        let global = path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })?;
-        Ok(Summed { input, global })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("input", |p| {
-            A::overwrite::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
+            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
         })?;
         path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::overwrite::<Target, Patch, O>(
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, O>(
                 &mut target.global,
                 &patch.global,
                 op,
@@ -1169,7 +991,7 @@ impl<A: Tree> Tree for Summed<A, Hbm> {
     }
 }
 
-impl<A: Tree, const N: usize> Tree for Summed<A, Layered<N, Hbm>> {
+impl<A: Transfer, const N: usize> Transfer for Summed<A, Layered<N, Hbm>> {
     type In<X: Memory> = Summed<A::In<X>, Layered<N, X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1179,7 +1001,7 @@ impl<A: Tree, const N: usize> Tree for Summed<A, Layered<N, Hbm>> {
     ) -> Result<Self::In<To>, LoadError> {
         let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
         let global = path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::map::<From, To, O>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, O>(
                 &from.global,
                 op,
                 p,
@@ -1188,37 +1010,17 @@ impl<A: Tree, const N: usize> Tree for Summed<A, Layered<N, Hbm>> {
         Ok(Summed { input, global })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let input = path.push("input", |p| {
-            A::zip::<Base, Patch, Out, O>(&base.input, &patch.input, op, p)
-        })?;
-        let global = path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })?;
-        Ok(Summed { input, global })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("input", |p| {
-            A::overwrite::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
+            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
         })?;
         path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::overwrite::<Target, Patch, O>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, O>(
                 &mut target.global,
                 &patch.global,
                 op,
@@ -1277,7 +1079,7 @@ where
     }
 }
 
-impl<A: Tree> Tree for Late<A, Hbm> {
+impl<A: Transfer> Transfer for Late<A, Hbm> {
     type In<X: Memory> = Late<A::In<X>, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1287,42 +1089,22 @@ impl<A: Tree> Tree for Late<A, Hbm> {
     ) -> Result<Self::In<To>, LoadError> {
         let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
         let output = path.push("output", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::map::<From, To, O>(&from.output, op, p)
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.output, op, p)
         })?;
         Ok(Late { input, output })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let input = path.push("input", |p| {
-            A::zip::<Base, Patch, Out, O>(&base.input, &patch.input, op, p)
-        })?;
-        let output = path.push("output", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.output,
-                &patch.output,
-                op,
-                p,
-            )
-        })?;
-        Ok(Late { input, output })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("input", |p| {
-            A::overwrite::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
+            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
         })?;
         path.push("output", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Tree>::overwrite::<Target, Patch, O>(
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, O>(
                 &mut target.output,
                 &patch.output,
                 op,
@@ -1332,7 +1114,7 @@ impl<A: Tree> Tree for Late<A, Hbm> {
     }
 }
 
-impl<A: Tree, const N: usize> Tree for Late<A, Layered<N, Hbm>> {
+impl<A: Transfer, const N: usize> Transfer for Late<A, Layered<N, Hbm>> {
     type In<X: Memory> = Late<A::In<X>, Layered<N, X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1342,7 +1124,7 @@ impl<A: Tree, const N: usize> Tree for Late<A, Layered<N, Hbm>> {
     ) -> Result<Self::In<To>, LoadError> {
         let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
         let output = path.push("output", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::map::<From, To, O>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, O>(
                 &from.output,
                 op,
                 p,
@@ -1351,37 +1133,17 @@ impl<A: Tree, const N: usize> Tree for Late<A, Layered<N, Hbm>> {
         Ok(Late { input, output })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let input = path.push("input", |p| {
-            A::zip::<Base, Patch, Out, O>(&base.input, &patch.input, op, p)
-        })?;
-        let output = path.push("output", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.output,
-                &patch.output,
-                op,
-                p,
-            )
-        })?;
-        Ok(Late { input, output })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("input", |p| {
-            A::overwrite::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
+            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
         })?;
         path.push("output", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Tree>::overwrite::<Target, Patch, O>(
+            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, O>(
                 &mut target.output,
                 &patch.output,
                 op,
@@ -1558,7 +1320,7 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M, T: Tree> Tree for Grouped<In, Out, Chips, T> {
+impl<In: AxisName, Out: AxisName, Chips: M, T: Transfer> Transfer for Grouped<In, Out, Chips, T> {
     type In<X: Memory> = Grouped<In, Out, Chips, T::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1573,29 +1335,14 @@ impl<In: AxisName, Out: AxisName, Chips: M, T: Tree> Tree for Grouped<In, Out, C
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Dst>, LoadError> {
-        let weight = path.push("weight", |p| {
-            T::zip::<Base, Patch, Dst, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        Ok(Grouped {
-            weight,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("weight", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            T::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })
     }
 }
@@ -1640,7 +1387,7 @@ where
     }
 }
 
-impl<C: M, S: M, E: M, T: Tree> Tree for Bf16Rounded<C, S, T, E> {
+impl<C: M, S: M, E: M, T: Transfer> Transfer for Bf16Rounded<C, S, T, E> {
     type In<X: Memory> = Bf16Rounded<C, S, T::In<X>, E>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1652,26 +1399,14 @@ impl<C: M, S: M, E: M, T: Tree> Tree for Bf16Rounded<C, S, T, E> {
         Ok(Bf16Rounded(tensor, PhantomData))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let tensor = path.push("0", |p| {
-            T::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, p)
-        })?;
-        Ok(Bf16Rounded(tensor, PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("0", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+            T::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })
     }
 }
@@ -1735,7 +1470,7 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M, T: Tree> Tree
+impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M, T: Transfer> Transfer
     for Sharded<In, Out, WI, WO, C, T>
 {
     type In<X: Memory> = Sharded<In, Out, WI, WO, C, T::In<X>>;
@@ -1752,29 +1487,14 @@ impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M, T: Tree> Tre
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Dst>, LoadError> {
-        let tensor = path.push("tensor", |p| {
-            T::zip::<Base, Patch, Dst, O>(&base.tensor, &patch.tensor, op, p)
-        })?;
-        Ok(Sharded {
-            tensor,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("tensor", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.tensor, &patch.tensor, op, p)
+            T::patch::<Target, Patch, O>(&mut target.tensor, &patch.tensor, op, p)
         })
     }
 }

@@ -11,7 +11,7 @@
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
 use crate::Hbm;
-use crate::checkpoint::{self, Checkpoint, Load, LoadError, Tree};
+use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
 use crate::tensor::{Dtype, Host, Storage, alias};
 use furiosa_opt_kernels::modules::lora::RANK;
 use furiosa_opt_std::prelude::*;
@@ -197,7 +197,7 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, LoadError> {
 
 pub(super) fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, LoadError>
 where
-    T: Tree<In<Hbm> = T>,
+    T: Transfer<In<Hbm> = T>,
     T::In<Storage>: Load,
 {
     let source = scaled(checkpoint)?;
@@ -219,19 +219,19 @@ trait ErasedAdapter: Send + Sync {
     fn as_any(&self) -> &(dyn Any + Send + Sync);
 }
 
-enum AdapterState<T: Tree> {
+enum AdapterState<T: Transfer> {
     Storage(Checkpoint),
     Host(T::In<Host>),
     Hbm(T),
 }
 
-struct TypedAdapter<T: Tree>(AdapterState<T>);
+struct TypedAdapter<T: Transfer>(AdapterState<T>);
 
 struct OpaqueHbm<A>(A);
 
 impl<T> ErasedAdapter for TypedAdapter<T>
 where
-    T: Tree<In<Hbm> = T> + Send + Sync + 'static,
+    T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
     T::In<Storage>: Load,
     T::In<Host>: Send + Sync + 'static,
 {
@@ -352,7 +352,7 @@ pub type Loader = fn(&Checkpoint, &mut Device) -> Result<Adapter<Hbm>, LoadError
 impl Adapter<Storage> {
     pub(super) fn open_typed<T>(checkpoint: &Checkpoint) -> Result<Self, LoadError>
     where
-        T: Tree<In<Hbm> = T> + Send + Sync + 'static,
+        T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
         T::In<Storage>: Load,
         T::In<Host>: Send + Sync + 'static,
     {
@@ -401,7 +401,7 @@ impl Adapter<Hbm> {
 
     pub(super) fn from_typed<T>(tree: T) -> Self
     where
-        T: Tree<In<Hbm> = T> + Send + Sync + 'static,
+        T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
         T::In<Storage>: Load,
         T::In<Host>: Send + Sync + 'static,
     {
@@ -491,7 +491,7 @@ pub(super) fn selected<R: AxisName, K: AxisName>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint::{LeafOp, Loader as CheckpointLoader, OverwriteOp, Path, ZipOp};
+    use crate::checkpoint::{LeafOp, Loader as CheckpointLoader, PatchOp, Path};
     use furiosa_opt_kernels::tensor::memory::Memory;
 
     struct MockTree(u32);
@@ -502,7 +502,7 @@ mod tests {
         }
     }
 
-    impl Tree for MockTree {
+    impl Transfer for MockTree {
         type In<X: Memory> = Self;
 
         fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -513,16 +513,7 @@ mod tests {
             Ok(Self(from.0))
         }
 
-        fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-            base: &'a Self,
-            _: &'a Self,
-            _: &mut O,
-            _: &mut Path,
-        ) -> Result<Self, LoadError> {
-            Ok(Self(base.0))
-        }
-
-        fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+        fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
             _: &mut Self,
             _: &'a Self,
             _: &mut O,

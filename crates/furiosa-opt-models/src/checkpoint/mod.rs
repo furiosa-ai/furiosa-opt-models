@@ -3,8 +3,8 @@
 //! - Public surface exports only [`Checkpoint`] and [`LoadError`] (zero public traits).
 //! - Stage 1 (`Load::load(&mut Loader<'_>)`) is host-only, 0-byte copy, and device-free, parsing a
 //!   [`Checkpoint`] into `Model<Storage>` (strict full load) or `Model<Delta>` (partial update).
-//! - Stage 2 (`Tree` via `LeafOp`, `ZipOp`, `OverwriteOp`) streams leaves between `Storage`,
-//!   `Host`, `Hbm`, and `&Hbm`, keeping peak host RAM to a single leaf during `Storage -> Hbm`.
+//! - Stage 2 (`Transfer` via `LeafOp`, `PatchOp`) streams leaves between `Storage`, `Host`, `Hbm`,
+//!   and `&Hbm`, keeping peak host RAM to a single leaf during `Storage -> Hbm`.
 
 pub use checkpoint::Checkpoint;
 pub use error::LoadError;
@@ -113,25 +113,8 @@ pub(crate) trait LeafOp<'a, From: Memory, To: Memory> {
     ) -> Result<To::Layered<N, D, C, S>, LoadError>;
 }
 
-/// Visitor zipping single and stacked leaves from `Base` and `Patch` into `Out`.
-pub(crate) trait ZipOp<'a, Base: Memory, Patch: Memory, Out: Memory> {
-    fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &mut self,
-        base: &'a Base::Tensor<D, C, S>,
-        patch: &'a Patch::Tensor<D, C, S>,
-        path: &Path,
-    ) -> Result<Out::Tensor<D, C, S>, LoadError>;
-
-    fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
-        &mut self,
-        base: &'a Base::Layered<N, D, C, S>,
-        patch: &'a Patch::Layered<N, D, C, S>,
-        path: &Path,
-    ) -> Result<Out::Layered<N, D, C, S>, LoadError>;
-}
-
-/// Visitor writing single and stacked leaves from `Patch` into `Target` in place.
-pub(crate) trait OverwriteOp<'a, Target: Memory, Patch: Memory> {
+/// Visitor patching single and stacked leaves from `Patch` into `Target` in place.
+pub(crate) trait PatchOp<'a, Target: Memory, Patch: Memory> {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         target: &mut Target::Tensor<D, C, S>,
@@ -148,7 +131,7 @@ pub(crate) trait OverwriteOp<'a, Target: Memory, Patch: Memory> {
 }
 
 /// Stage-2 structural leaf traversal on a canonical HBM weight tree type.
-pub(crate) trait Tree {
+pub(crate) trait Transfer {
     type In<X: Memory>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -157,14 +140,7 @@ pub(crate) trait Tree {
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError>;
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError>;
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
@@ -193,7 +169,7 @@ pub(crate) fn load_delta_at<T: Load>(delta: &Checkpoint, scope: &str) -> Result<
 }
 
 /// Applies a custom Stage-2 [`LeafOp`] across every leaf of `from`.
-pub(crate) fn map_leaves<'a, T: Tree, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+pub(crate) fn map_leaves<'a, T: Transfer, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
     from: &'a T::In<From>,
     op: &mut O,
 ) -> Result<T::In<To>, LoadError> {
@@ -201,7 +177,7 @@ pub(crate) fn map_leaves<'a, T: Tree, From: Memory, To: Memory, O: LeafOp<'a, Fr
 }
 
 /// Stage 2: materializes `Storage` leaves into shared `Host` tensors (`Arc<HostTensor>`).
-pub(crate) fn to_host<T: Tree>(source: &T::In<Storage>) -> Result<T::In<Host>, LoadError> {
+pub(crate) fn to_host<T: Transfer>(source: &T::In<Storage>) -> Result<T::In<Host>, LoadError> {
     T::map::<Storage, Host, _>(
         source,
         &mut leaf::StorageToHost::default(),
@@ -210,7 +186,7 @@ pub(crate) fn to_host<T: Tree>(source: &T::In<Storage>) -> Result<T::In<Host>, L
 }
 
 /// Stage 2: downloads `Hbm` leaves to shared `Host` tensors via PDMA.
-pub(crate) fn download<T: Tree>(
+pub(crate) fn download<T: Transfer>(
     source: &T::In<Hbm>,
     device: &mut Device,
 ) -> Result<T::In<Host>, LoadError> {
@@ -222,7 +198,7 @@ pub(crate) fn download<T: Tree>(
 }
 
 /// Stage 2: streams `Storage` leaves into `Hbm` one leaf at a time (peak host RAM = 1 leaf).
-pub(crate) fn to_hbm<T: Tree>(
+pub(crate) fn to_hbm<T: Transfer>(
     source: &T::In<Storage>,
     device: &mut Device,
 ) -> Result<T::In<Hbm>, LoadError> {
@@ -234,7 +210,7 @@ pub(crate) fn to_hbm<T: Tree>(
 }
 
 /// Stage 2: uploads already-packed `Host` leaves into `Hbm` via direct PDMA.
-pub(crate) fn upload<T: Tree>(
+pub(crate) fn upload<T: Transfer>(
     source: &T::In<Host>,
     device: &mut Device,
 ) -> Result<T::In<Hbm>, LoadError> {
@@ -246,63 +222,62 @@ pub(crate) fn upload<T: Tree>(
 }
 
 /// Stage 2: borrows every `Hbm` leaf in `tree` as `T<&Hbm>` with zero device work.
-pub(crate) fn borrow<'a, T: Tree>(tree: &'a T::In<Hbm>) -> T::In<&'a Hbm> {
+pub(crate) fn borrow<'a, T: Transfer>(tree: &'a T::In<Hbm>) -> T::In<&'a Hbm> {
     T::map::<Hbm, &'a Hbm, _>(tree, &mut leaf::BorrowOp, &mut Path::default())
         .expect("borrowing leaves is infallible")
 }
 
 /// Stage 2: borrows every `Host` leaf in `tree` as `T<&Host>`.
-pub(crate) fn borrow_host<'a, T: Tree>(tree: &'a T::In<Host>) -> T::In<&'a Host> {
+pub(crate) fn borrow_host<'a, T: Transfer>(tree: &'a T::In<Host>) -> T::In<&'a Host> {
     T::map::<Host, &'a Host, _>(tree, &mut leaf::BorrowHostOp, &mut Path::default())
         .expect("borrowing host leaves is infallible")
 }
 
 /// Stage 2: aliases every `Hbm` leaf in `tree` in O(1).
-pub(crate) fn clone_hbm<T: Tree>(tree: &T::In<Hbm>) -> T::In<Hbm> {
+pub(crate) fn clone_hbm<T: Transfer>(tree: &T::In<Hbm>) -> T::In<Hbm> {
     T::map::<Hbm, Hbm, _>(tree, &mut leaf::CloneHbmOp, &mut Path::default())
         .expect("aliasing HBM leaves is infallible")
 }
 
 /// Stage 2: clones every `Host` leaf's [`Arc`] in O(1).
-pub(crate) fn clone_host<T: Tree>(tree: &T::In<Host>) -> T::In<Host> {
+pub(crate) fn clone_host<T: Transfer>(tree: &T::In<Host>) -> T::In<Host> {
     T::map::<Host, Host, _>(tree, &mut leaf::CloneHostOp, &mut Path::default())
         .expect("cloning host leaves is infallible")
 }
 
-/// Stage 2: zips `Hbm` leaves with a parsed `Delta` (`Some` uploads, `None` aliases O(1)).
-pub(crate) fn replace<T: Tree>(
+/// Stage 2: builds a new `Hbm` tree from `base` and `delta` (`Some` uploads, `None` aliases O(1)).
+pub(crate) fn replace<T: Transfer>(
     base: &T::In<Hbm>,
     delta: &T::In<Delta>,
     device: &mut Device,
 ) -> Result<T::In<Hbm>, LoadError> {
-    T::zip::<Hbm, Delta, Hbm, _>(
-        base,
+    let mut out = clone_hbm::<T>(base);
+    T::patch::<Hbm, Delta, _>(
+        &mut out,
         delta,
         &mut leaf::ReplaceHbm::new(device),
         &mut Path::default(),
-    )
+    )?;
+    Ok(out)
 }
 
-/// Stage 2: zips `Host` leaves with a parsed `Delta` (`Some` materializes, `None` clones `Arc`).
-pub(crate) fn replace_host<T: Tree>(
+/// Stage 2: builds a new `Host` tree from `base` and `delta` (`Some` materializes, `None` clones).
+pub(crate) fn replace_host<T: Transfer>(
     base: &T::In<Host>,
     delta: &T::In<Delta>,
 ) -> Result<T::In<Host>, LoadError> {
-    T::zip::<Host, Delta, Host, _>(
-        base,
-        delta,
-        &mut leaf::ReplaceHost::default(),
-        &mut Path::default(),
-    )
+    let mut out = clone_host::<T>(base);
+    overwrite_host::<T>(&mut out, delta)?;
+    Ok(out)
 }
 
 /// Stage 2: writes `Some` leaves from `delta` into `target`'s existing `Hbm` storage in place.
-pub(crate) fn overwrite<T: Tree>(
+pub(crate) fn overwrite<T: Transfer>(
     target: &mut T::In<Hbm>,
     delta: &T::In<Delta>,
     device: &mut Device,
 ) -> Result<(), LoadError> {
-    T::overwrite::<Hbm, Delta, _>(
+    T::patch::<Hbm, Delta, _>(
         target,
         delta,
         &mut leaf::OverwriteHbm::new(device),
@@ -311,11 +286,11 @@ pub(crate) fn overwrite<T: Tree>(
 }
 
 /// Stage 2: replaces `Some` leaves from `delta` in `target`'s `Host` tree in place.
-pub(crate) fn overwrite_host<T: Tree>(
+pub(crate) fn overwrite_host<T: Transfer>(
     target: &mut T::In<Host>,
     delta: &T::In<Delta>,
 ) -> Result<(), LoadError> {
-    T::overwrite::<Host, Delta, _>(
+    T::patch::<Host, Delta, _>(
         target,
         delta,
         &mut leaf::OverwriteHost::default(),

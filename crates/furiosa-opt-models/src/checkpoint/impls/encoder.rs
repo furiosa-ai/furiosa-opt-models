@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for media encoder
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for media encoder
 //! root structs.
 
 use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
@@ -7,9 +7,7 @@ use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
 use furiosa_opt_kernels::ops::embedding::Factorized;
 use furiosa_opt_kernels::tensor::memory::Memory;
 
-use crate::checkpoint::{
-    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
-};
+use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
 
 // Embedders
 
@@ -36,7 +34,9 @@ impl<Vision: Load, Image: Load, Audio: Load> Load for Embedders<Vision, Image, A
     }
 }
 
-impl<Vision: Tree, Image: Tree, Audio: Tree> Tree for Embedders<Vision, Image, Audio> {
+impl<Vision: Transfer, Image: Transfer, Audio: Transfer> Transfer
+    for Embedders<Vision, Image, Audio>
+{
     type In<X: Memory> = Embedders<Vision::In<X>, Image::In<X>, Audio::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -60,36 +60,14 @@ impl<Vision: Tree, Image: Tree, Audio: Tree> Tree for Embedders<Vision, Image, A
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let vision_embedder = path.push("vision_embedder", |p| {
-            Vision::zip::<Base, Patch, Out, O>(&base.vision_embedder, &patch.vision_embedder, op, p)
-        })?;
-        let embed_vision = path.push("embed_vision", |p| {
-            Image::zip::<Base, Patch, Out, O>(&base.embed_vision, &patch.embed_vision, op, p)
-        })?;
-        let embed_audio = path.push("embed_audio", |p| {
-            Audio::zip::<Base, Patch, Out, O>(&base.embed_audio, &patch.embed_audio, op, p)
-        })?;
-        Ok(Embedders {
-            vision_embedder,
-            embed_vision,
-            embed_audio,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("vision_embedder", |p| {
-            Vision::overwrite::<Target, Patch, O>(
+            Vision::patch::<Target, Patch, O>(
                 &mut target.vision_embedder,
                 &patch.vision_embedder,
                 op,
@@ -97,15 +75,10 @@ impl<Vision: Tree, Image: Tree, Audio: Tree> Tree for Embedders<Vision, Image, A
             )
         })?;
         path.push("embed_vision", |p| {
-            Image::overwrite::<Target, Patch, O>(
-                &mut target.embed_vision,
-                &patch.embed_vision,
-                op,
-                p,
-            )
+            Image::patch::<Target, Patch, O>(&mut target.embed_vision, &patch.embed_vision, op, p)
         })?;
         path.push("embed_audio", |p| {
-            Audio::overwrite::<Target, Patch, O>(&mut target.embed_audio, &patch.embed_audio, op, p)
+            Audio::patch::<Target, Patch, O>(&mut target.embed_audio, &patch.embed_audio, op, p)
         })
     }
 }
@@ -147,7 +120,7 @@ impl<Wide: Load, Norm: Load, Dense: Load, Position: Load> Load
     }
 }
 
-impl<Wide: Tree, Norm: Tree, Dense: Tree, Position: Tree> Tree
+impl<Wide: Transfer, Norm: Transfer, Dense: Transfer, Position: Transfer> Transfer
     for VisionEmbedder<Wide, Norm, Dense, Position>
 {
     type In<X: Memory> = VisionEmbedder<Wide::In<X>, Norm::In<X>, Dense::In<X>, Position::In<X>>;
@@ -185,63 +158,24 @@ impl<Wide: Tree, Norm: Tree, Dense: Tree, Position: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let patch_ln1 = path.push("patch_ln1", |p| {
-            Wide::zip::<Base, Patch, Out, O>(&base.patch_ln1, &patch.patch_ln1, op, p)
-        })?;
-        let patch_dense = path.push("patch_dense", |p| {
-            Dense::zip::<Base, Patch, Out, O>(&base.patch_dense, &patch.patch_dense, op, p)
-        })?;
-        let patch_ln2 = path.push("patch_ln2", |p| {
-            Norm::zip::<Base, Patch, Out, O>(&base.patch_ln2, &patch.patch_ln2, op, p)
-        })?;
-        let pos_embedding = path
-            .push("pos_embedding", |p| {
-                p.push("table", |p| {
-                    Position::zip::<Base, Patch, Out, O>(
-                        &base.pos_embedding.table,
-                        &patch.pos_embedding.table,
-                        op,
-                        p,
-                    )
-                })
-            })
-            .map(|table| Factorized { table })?;
-        let pos_norm = path.push("pos_norm", |p| {
-            Norm::zip::<Base, Patch, Out, O>(&base.pos_norm, &patch.pos_norm, op, p)
-        })?;
-        Ok(VisionEmbedder {
-            patch_ln1,
-            patch_dense,
-            patch_ln2,
-            pos_embedding,
-            pos_norm,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("patch_ln1", |p| {
-            Wide::overwrite::<Target, Patch, O>(&mut target.patch_ln1, &patch.patch_ln1, op, p)
+            Wide::patch::<Target, Patch, O>(&mut target.patch_ln1, &patch.patch_ln1, op, p)
         })?;
         path.push("patch_dense", |p| {
-            Dense::overwrite::<Target, Patch, O>(&mut target.patch_dense, &patch.patch_dense, op, p)
+            Dense::patch::<Target, Patch, O>(&mut target.patch_dense, &patch.patch_dense, op, p)
         })?;
         path.push("patch_ln2", |p| {
-            Norm::overwrite::<Target, Patch, O>(&mut target.patch_ln2, &patch.patch_ln2, op, p)
+            Norm::patch::<Target, Patch, O>(&mut target.patch_ln2, &patch.patch_ln2, op, p)
         })?;
         path.push("pos_embedding", |p| {
             p.push("table", |p| {
-                Position::overwrite::<Target, Patch, O>(
+                Position::patch::<Target, Patch, O>(
                     &mut target.pos_embedding.table,
                     &patch.pos_embedding.table,
                     op,
@@ -250,7 +184,7 @@ impl<Wide: Tree, Norm: Tree, Dense: Tree, Position: Tree> Tree
             })
         })?;
         path.push("pos_norm", |p| {
-            Norm::overwrite::<Target, Patch, O>(&mut target.pos_norm, &patch.pos_norm, op, p)
+            Norm::patch::<Target, Patch, O>(&mut target.pos_norm, &patch.pos_norm, op, p)
         })
     }
 }
@@ -283,7 +217,7 @@ impl<Norm: Load, Projection: Load> Load for MultimodalEmbedder<Norm, Projection>
     }
 }
 
-impl<Norm: Tree, Projection: Tree> Tree for MultimodalEmbedder<Norm, Projection> {
+impl<Norm: Transfer, Projection: Transfer> Transfer for MultimodalEmbedder<Norm, Projection> {
     type In<X: Memory> = MultimodalEmbedder<Norm::In<X>, Projection::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -303,42 +237,14 @@ impl<Norm: Tree, Projection: Tree> Tree for MultimodalEmbedder<Norm, Projection>
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let embedding_pre_projection_norm = path.push("embedding_pre_projection_norm", |p| {
-            Norm::zip::<Base, Patch, Out, O>(
-                &base.embedding_pre_projection_norm,
-                &patch.embedding_pre_projection_norm,
-                op,
-                p,
-            )
-        })?;
-        let embedding_projection = path.push("embedding_projection", |p| {
-            Projection::zip::<Base, Patch, Out, O>(
-                &base.embedding_projection,
-                &patch.embedding_projection,
-                op,
-                p,
-            )
-        })?;
-        Ok(MultimodalEmbedder {
-            embedding_pre_projection_norm,
-            embedding_projection,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("embedding_pre_projection_norm", |p| {
-            Norm::overwrite::<Target, Patch, O>(
+            Norm::patch::<Target, Patch, O>(
                 &mut target.embedding_pre_projection_norm,
                 &patch.embedding_pre_projection_norm,
                 op,
@@ -346,7 +252,7 @@ impl<Norm: Tree, Projection: Tree> Tree for MultimodalEmbedder<Norm, Projection>
             )
         })?;
         path.push("embedding_projection", |p| {
-            Projection::overwrite::<Target, Patch, O>(
+            Projection::patch::<Target, Patch, O>(
                 &mut target.embedding_projection,
                 &patch.embedding_projection,
                 op,

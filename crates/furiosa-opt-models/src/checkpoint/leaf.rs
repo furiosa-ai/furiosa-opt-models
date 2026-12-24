@@ -17,7 +17,7 @@ use furiosa_opt_std::prelude::{
 };
 use tokio::task;
 
-use super::{LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp};
+use super::{LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
 use crate::tensor::{Delta, Host, Source, Storage};
 
 /// Stage 1: validates the tensor or config at `loader`'s current name and captures a lazy
@@ -69,7 +69,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Source<D, C, S> {
     }
 }
 
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Tree for HbmTensor<D, C, S> {
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Transfer for HbmTensor<D, C, S> {
     type In<X: Memory> = X::Tensor<D, C, S>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -80,16 +80,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Tree for HbmTensor
         op.leaf::<D, C, S>(from, path)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        op.leaf::<D, C, S>(base, patch, path)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
@@ -99,7 +90,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Tree for HbmTensor
     }
 }
 
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Tree
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Transfer
     for StackedTensor<D, C, S, N>
 {
     type In<X: Memory> = X::Layered<N, D, C, S>;
@@ -112,16 +103,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Tr
         op.stacked::<D, C, S, N>(from, path)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        op.stacked::<D, C, S, N>(base, patch, path)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
@@ -592,27 +574,27 @@ impl<'d> ReplaceHbm<'d> {
     }
 }
 
-impl<'a> ZipOp<'a, Hbm, Delta, Hbm> for ReplaceHbm<'_> {
+impl<'a> PatchOp<'a, Hbm, Delta> for ReplaceHbm<'_> {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
-        base: &'a HbmTensor<D, C, S>,
+        target: &mut HbmTensor<D, C, S>,
         patch: &'a Option<Source<D, C, S>>,
         path: &Path,
-    ) -> Result<HbmTensor<D, C, S>, LoadError> {
-        match patch {
-            Some(source) => self.upload.stream(source, &path.join()),
-            None => Ok(alias_hbm(base)),
+    ) -> Result<(), LoadError> {
+        if let Some(source) = patch {
+            *target = self.upload.stream(source, &path.join())?;
         }
+        Ok(())
     }
 
     fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
         &mut self,
-        base: &'a StackedTensor<D, C, S, N>,
+        target: &mut StackedTensor<D, C, S, N>,
         patch: &'a [Option<Source<D, C, S>>; N],
         path: &Path,
-    ) -> Result<StackedTensor<D, C, S, N>, LoadError> {
+    ) -> Result<(), LoadError> {
         if patch.iter().all(Option::is_none) {
-            return Ok(StackedTensor::from_backing(base.backing()));
+            return Ok(());
         }
         let (backing, bytes) = alloc_stacked::<D, C, S, N>(self.upload.device, &path.join())?;
         for (layer, delta) in patch.iter().enumerate() {
@@ -621,48 +603,13 @@ impl<'a> ZipOp<'a, Hbm, Delta, Hbm> for ReplaceHbm<'_> {
             match delta {
                 Some(source) => source.write_hbm(&mut dst, self.upload.device, &layer_path)?,
                 None => {
-                    let src = base.layer(layer);
+                    let src = target.layer(layer);
                     copy_hbm_into(&src, &mut dst, self.upload.device, &layer_path)?;
                 }
             }
         }
-        Ok(StackedTensor::from_backing(backing))
-    }
-}
-
-#[derive(Default)]
-pub(super) struct ReplaceHost {
-    stage: StorageToHost,
-}
-
-impl<'a> ZipOp<'a, Host, Delta, Host> for ReplaceHost {
-    fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &mut self,
-        base: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
-        patch: &'a Option<Source<D, C, S>>,
-        _: &Path,
-    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, LoadError> {
-        match patch {
-            Some(source) => self.stage.materialize(source),
-            None => Ok(Arc::clone(base)),
-        }
-    }
-
-    fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
-        &mut self,
-        base: &'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
-        patch: &'a [Option<Source<D, C, S>>; N],
-        _: &Path,
-    ) -> Result<[Arc<HostTensor<D, m![{ C }, { S }]>>; N], LoadError> {
-        let layers = base
-            .iter()
-            .zip(patch.iter())
-            .map(|(old, delta)| match delta {
-                Some(source) => self.stage.materialize(source),
-                None => Ok(Arc::clone(old)),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(layers.try_into().ok().expect("one host tensor per layer"))
+        *target = StackedTensor::from_backing(backing);
+        Ok(())
     }
 }
 
@@ -680,7 +627,7 @@ impl<'d> OverwriteHbm<'d> {
     }
 }
 
-impl<'a> OverwriteOp<'a, Hbm, Delta> for OverwriteHbm<'_> {
+impl<'a> PatchOp<'a, Hbm, Delta> for OverwriteHbm<'_> {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         target: &mut HbmTensor<D, C, S>,
@@ -730,7 +677,7 @@ pub(super) struct OverwriteHost {
     stage: StorageToHost,
 }
 
-impl<'a> OverwriteOp<'a, Host, Delta> for OverwriteHost {
+impl<'a> PatchOp<'a, Host, Delta> for OverwriteHost {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         target: &mut Arc<HostTensor<D, m![{ C }, { S }]>>,

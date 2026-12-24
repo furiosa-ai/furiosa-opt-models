@@ -19,13 +19,12 @@ pub(crate) use run::{serve_audio, serve_vision};
 use crate::checkpoint::{Checkpoint, LoadError};
 use crate::decoder::Rows;
 use crate::load;
-use crate::registry::Implementation;
+use crate::registry::{ErasedEncoder, Implementation};
 use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_std::prelude::*;
 use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
-use std::pin::Pin;
 
 /// Vision encoder root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
 pub struct Vision<M = Hbm> {
@@ -259,12 +258,12 @@ impl Clip {
 
 enum Backing<I> {
     Storage {
-        backend: Box<dyn Backend<I>>,
+        backend: Box<dyn ErasedEncoder<I>>,
         scope: &'static str,
         checkpoint: Checkpoint,
     },
-    Host(Box<dyn Backend<I>>),
-    Hbm(load::HbmWeights<Box<dyn Backend<I>>>),
+    Host(Box<dyn ErasedEncoder<I>>),
+    Hbm(load::HbmWeights<Box<dyn ErasedEncoder<I>>>),
 }
 
 impl<I> Backing<I> {
@@ -272,7 +271,7 @@ impl<I> Backing<I> {
         checkpoint: &Checkpoint,
         options: Options,
         modality: &'static str,
-        serve: fn(&Implementation) -> Option<Box<dyn Backend<I>>>,
+        serve: fn(&Implementation) -> Option<Box<dyn ErasedEncoder<I>>>,
     ) -> Result<(Config, Self), LoadError> {
         let (architecture, implementations) =
             load::resolve_architecture(checkpoint, options.architecture)?;
@@ -304,7 +303,7 @@ impl<I> Backing<I> {
         ))
     }
 
-    fn storage(&self) -> (&dyn Backend<I>, &'static str, &Checkpoint) {
+    fn storage(&self) -> (&dyn ErasedEncoder<I>, &'static str, &Checkpoint) {
         let Self::Storage {
             backend,
             scope,
@@ -316,21 +315,21 @@ impl<I> Backing<I> {
         (backend.as_ref(), scope, checkpoint)
     }
 
-    fn host(&self) -> &dyn Backend<I> {
+    fn host(&self) -> &dyn ErasedEncoder<I> {
         let Self::Host(loaded) = self else {
             unreachable!("host memory holds host weights");
         };
         loaded.as_ref()
     }
 
-    fn hbm(&self) -> &load::HbmWeights<Box<dyn Backend<I>>> {
+    fn hbm(&self) -> &load::HbmWeights<Box<dyn ErasedEncoder<I>>> {
         let Self::Hbm(loaded) = self else {
             unreachable!("HBM memory holds device weights");
         };
         loaded
     }
 
-    fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn Backend<I>>> {
+    fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn ErasedEncoder<I>>> {
         let Self::Hbm(loaded) = self else {
             unreachable!("HBM memory holds device weights");
         };
@@ -415,36 +414,6 @@ impl Options {
             ..self
         })
     }
-}
-
-pub(crate) trait Backend<I>: Send + Sync {
-    fn input_width(&self) -> usize;
-    fn output_width(&self) -> usize;
-    fn load_host(
-        &self,
-        checkpoint: &Checkpoint,
-        scope: &'static str,
-    ) -> Result<Box<dyn Backend<I>>, LoadError>;
-    fn load_hbm(
-        &self,
-        device: &mut Device,
-        checkpoint: &Checkpoint,
-        scope: &'static str,
-    ) -> Result<Box<dyn Backend<I>>, LoadError>;
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Backend<I>>, LoadError>;
-    fn to_host(&self, device: &mut Device) -> Result<Box<dyn Backend<I>>, LoadError>;
-    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn Backend<I>>, LoadError>;
-    fn replace_hbm(
-        &self,
-        device: &mut Device,
-        delta: &Checkpoint,
-    ) -> Result<Box<dyn Backend<I>>, LoadError>;
-    fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError>;
-    fn embed<'a>(
-        &'a self,
-        device: &'a mut Device,
-        inputs: &'a [I],
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>;
 }
 
 /// The first `count` rows of `buffer`, refused unless the buffer holds exactly them.

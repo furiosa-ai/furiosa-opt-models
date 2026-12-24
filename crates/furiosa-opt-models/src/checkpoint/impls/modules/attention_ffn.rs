@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for attention and
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for attention and
 //! feed-forward module structs.
 
 use furiosa_opt_kernels::modules::attention::{
@@ -8,9 +8,7 @@ use furiosa_opt_kernels::modules::feedforward::glu::Glu;
 use furiosa_opt_kernels::modules::feedforward::{ExpertMlp, Mlp, Moe, Routed};
 use furiosa_opt_kernels::tensor::memory::Memory;
 
-use crate::checkpoint::{
-    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
-};
+use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
 
 // Attention
 
@@ -38,7 +36,7 @@ impl<Qkv: Load, Cache: Load, Attend: Load, Project: Load> Load
     }
 }
 
-impl<Qkv: Tree, Cache: Tree, Attend: Tree, Project: Tree> Tree
+impl<Qkv: Transfer, Cache: Transfer, Attend: Transfer, Project: Transfer> Transfer
     for Attention<Qkv, Cache, Attend, Project>
 {
     type In<X: Memory> = Attention<Qkv::In<X>, Cache::In<X>, Attend::In<X>, Project::In<X>>;
@@ -64,49 +62,23 @@ impl<Qkv: Tree, Cache: Tree, Attend: Tree, Project: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let qkv = path.push("qkv", |p| {
-            Qkv::zip::<Base, Patch, Out, O>(&base.qkv, &patch.qkv, op, p)
-        })?;
-        let cache = path.push("cache", |p| {
-            Cache::zip::<Base, Patch, Out, O>(&base.cache, &patch.cache, op, p)
-        })?;
-        let attend = path.push("attend", |p| {
-            Attend::zip::<Base, Patch, Out, O>(&base.attend, &patch.attend, op, p)
-        })?;
-        let output = path.push("output", |p| {
-            Project::zip::<Base, Patch, Out, O>(&base.output, &patch.output, op, p)
-        })?;
-        Ok(Attention {
-            qkv,
-            cache,
-            attend,
-            output,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("qkv", |p| {
-            Qkv::overwrite::<Target, Patch, O>(&mut target.qkv, &patch.qkv, op, p)
+            Qkv::patch::<Target, Patch, O>(&mut target.qkv, &patch.qkv, op, p)
         })?;
         path.push("cache", |p| {
-            Cache::overwrite::<Target, Patch, O>(&mut target.cache, &patch.cache, op, p)
+            Cache::patch::<Target, Patch, O>(&mut target.cache, &patch.cache, op, p)
         })?;
         path.push("attend", |p| {
-            Attend::overwrite::<Target, Patch, O>(&mut target.attend, &patch.attend, op, p)
+            Attend::patch::<Target, Patch, O>(&mut target.attend, &patch.attend, op, p)
         })?;
         path.push("output", |p| {
-            Project::overwrite::<Target, Patch, O>(&mut target.output, &patch.output, op, p)
+            Project::patch::<Target, Patch, O>(&mut target.output, &patch.output, op, p)
         })
     }
 }
@@ -129,7 +101,7 @@ impl<Proj: Load, Position: Load> Load for Positioned<Proj, Position> {
     }
 }
 
-impl<Proj: Tree, Position: Tree> Tree for Positioned<Proj, Position> {
+impl<Proj: Transfer, Position: Transfer> Transfer for Positioned<Proj, Position> {
     type In<X: Memory> = Positioned<Proj::In<X>, Position::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -149,35 +121,17 @@ impl<Proj: Tree, Position: Tree> Tree for Positioned<Proj, Position> {
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let projection = path.push("projection", |p| {
-            Proj::zip::<Base, Patch, Out, O>(&base.projection, &patch.projection, op, p)
-        })?;
-        let positions = path.push("positions", |p| {
-            Position::zip::<Base, Patch, Out, O>(&base.positions, &patch.positions, op, p)
-        })?;
-        Ok(Positioned {
-            projection,
-            positions,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("projection", |p| {
-            Proj::overwrite::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
+            Proj::patch::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
         })?;
         path.push("positions", |p| {
-            Position::overwrite::<Target, Patch, O>(&mut target.positions, &patch.positions, op, p)
+            Position::patch::<Target, Patch, O>(&mut target.positions, &patch.positions, op, p)
         })
     }
 }
@@ -204,7 +158,9 @@ impl<Proj: Load, QueryNorm: Load, KeyNorm: Load> Load for NormalizedQkv<Proj, Qu
     }
 }
 
-impl<Proj: Tree, QueryNorm: Tree, KeyNorm: Tree> Tree for NormalizedQkv<Proj, QueryNorm, KeyNorm> {
+impl<Proj: Transfer, QueryNorm: Transfer, KeyNorm: Transfer> Transfer
+    for NormalizedQkv<Proj, QueryNorm, KeyNorm>
+{
     type In<X: Memory> = NormalizedQkv<Proj::In<X>, QueryNorm::In<X>, KeyNorm::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -228,47 +184,20 @@ impl<Proj: Tree, QueryNorm: Tree, KeyNorm: Tree> Tree for NormalizedQkv<Proj, Qu
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let projection = path.push("projection", |p| {
-            Proj::zip::<Base, Patch, Out, O>(&base.projection, &patch.projection, op, p)
-        })?;
-        let query_norm = path.push("query_norm", |p| {
-            QueryNorm::zip::<Base, Patch, Out, O>(&base.query_norm, &patch.query_norm, op, p)
-        })?;
-        let key_norm = path.push("key_norm", |p| {
-            KeyNorm::zip::<Base, Patch, Out, O>(&base.key_norm, &patch.key_norm, op, p)
-        })?;
-        Ok(NormalizedQkv {
-            projection,
-            query_norm,
-            key_norm,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("projection", |p| {
-            Proj::overwrite::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
+            Proj::patch::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
         })?;
         path.push("query_norm", |p| {
-            QueryNorm::overwrite::<Target, Patch, O>(
-                &mut target.query_norm,
-                &patch.query_norm,
-                op,
-                p,
-            )
+            QueryNorm::patch::<Target, Patch, O>(&mut target.query_norm, &patch.query_norm, op, p)
         })?;
         path.push("key_norm", |p| {
-            KeyNorm::overwrite::<Target, Patch, O>(&mut target.key_norm, &patch.key_norm, op, p)
+            KeyNorm::patch::<Target, Patch, O>(&mut target.key_norm, &patch.key_norm, op, p)
         })
     }
 }
@@ -291,7 +220,7 @@ impl<Query: Load, Key: Load, Value: Load> Load for Projection<Query, Key, Value>
     }
 }
 
-impl<Query: Tree, Key: Tree, Value: Tree> Tree for Projection<Query, Key, Value> {
+impl<Query: Transfer, Key: Transfer, Value: Transfer> Transfer for Projection<Query, Key, Value> {
     type In<X: Memory> = Projection<Query::In<X>, Key::In<X>, Value::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -305,38 +234,20 @@ impl<Query: Tree, Key: Tree, Value: Tree> Tree for Projection<Query, Key, Value>
         Ok(Projection { query, key, value })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let query = path.push("query", |p| {
-            Query::zip::<Base, Patch, Out, O>(&base.query, &patch.query, op, p)
-        })?;
-        let key = path.push("key", |p| {
-            Key::zip::<Base, Patch, Out, O>(&base.key, &patch.key, op, p)
-        })?;
-        let value = path.push("value", |p| {
-            Value::zip::<Base, Patch, Out, O>(&base.value, &patch.value, op, p)
-        })?;
-        Ok(Projection { query, key, value })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("query", |p| {
-            Query::overwrite::<Target, Patch, O>(&mut target.query, &patch.query, op, p)
+            Query::patch::<Target, Patch, O>(&mut target.query, &patch.query, op, p)
         })?;
         path.push("key", |p| {
-            Key::overwrite::<Target, Patch, O>(&mut target.key, &patch.key, op, p)
+            Key::patch::<Target, Patch, O>(&mut target.key, &patch.key, op, p)
         })?;
         path.push("value", |p| {
-            Value::overwrite::<Target, Patch, O>(&mut target.value, &patch.value, op, p)
+            Value::patch::<Target, Patch, O>(&mut target.value, &patch.value, op, p)
         })
     }
 }
@@ -356,7 +267,7 @@ impl<Write: Load, Read: Load> Load for KeyValue<Write, Read> {
     }
 }
 
-impl<Write: Tree, Read: Tree> Tree for KeyValue<Write, Read> {
+impl<Write: Transfer, Read: Transfer> Transfer for KeyValue<Write, Read> {
     type In<X: Memory> = KeyValue<Write::In<X>, Read::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -369,32 +280,17 @@ impl<Write: Tree, Read: Tree> Tree for KeyValue<Write, Read> {
         Ok(KeyValue { write, read })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let write = path.push("write", |p| {
-            Write::zip::<Base, Patch, Out, O>(&base.write, &patch.write, op, p)
-        })?;
-        let read = path.push("read", |p| {
-            Read::zip::<Base, Patch, Out, O>(&base.read, &patch.read, op, p)
-        })?;
-        Ok(KeyValue { write, read })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("write", |p| {
-            Write::overwrite::<Target, Patch, O>(&mut target.write, &patch.write, op, p)
+            Write::patch::<Target, Patch, O>(&mut target.write, &patch.write, op, p)
         })?;
         path.push("read", |p| {
-            Read::overwrite::<Target, Patch, O>(&mut target.read, &patch.read, op, p)
+            Read::patch::<Target, Patch, O>(&mut target.read, &patch.read, op, p)
         })
     }
 }
@@ -421,7 +317,7 @@ impl<Qkv: Load, Attend: Load, Project: Load> Load for Full<Qkv, Attend, Project>
     }
 }
 
-impl<Qkv: Tree, Attend: Tree, Project: Tree> Tree for Full<Qkv, Attend, Project> {
+impl<Qkv: Transfer, Attend: Transfer, Project: Transfer> Transfer for Full<Qkv, Attend, Project> {
     type In<X: Memory> = Full<Qkv::In<X>, Attend::In<X>, Project::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -443,42 +339,20 @@ impl<Qkv: Tree, Attend: Tree, Project: Tree> Tree for Full<Qkv, Attend, Project>
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let qkv = path.push("qkv", |p| {
-            Qkv::zip::<Base, Patch, Out, O>(&base.qkv, &patch.qkv, op, p)
-        })?;
-        let attend = path.push("attend", |p| {
-            Attend::zip::<Base, Patch, Out, O>(&base.attend, &patch.attend, op, p)
-        })?;
-        let output = path.push("output", |p| {
-            Project::zip::<Base, Patch, Out, O>(&base.output, &patch.output, op, p)
-        })?;
-        Ok(Full {
-            qkv,
-            attend,
-            output,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("qkv", |p| {
-            Qkv::overwrite::<Target, Patch, O>(&mut target.qkv, &patch.qkv, op, p)
+            Qkv::patch::<Target, Patch, O>(&mut target.qkv, &patch.qkv, op, p)
         })?;
         path.push("attend", |p| {
-            Attend::overwrite::<Target, Patch, O>(&mut target.attend, &patch.attend, op, p)
+            Attend::patch::<Target, Patch, O>(&mut target.attend, &patch.attend, op, p)
         })?;
         path.push("output", |p| {
-            Project::overwrite::<Target, Patch, O>(&mut target.output, &patch.output, op, p)
+            Project::patch::<Target, Patch, O>(&mut target.output, &patch.output, op, p)
         })
     }
 }
@@ -498,7 +372,7 @@ impl<Qkv: Load, Attend: Load> Load for Unprojected<Qkv, Attend> {
     }
 }
 
-impl<Qkv: Tree, Attend: Tree> Tree for Unprojected<Qkv, Attend> {
+impl<Qkv: Transfer, Attend: Transfer> Transfer for Unprojected<Qkv, Attend> {
     type In<X: Memory> = Unprojected<Qkv::In<X>, Attend::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -513,32 +387,17 @@ impl<Qkv: Tree, Attend: Tree> Tree for Unprojected<Qkv, Attend> {
         Ok(Unprojected { qkv, attend })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let qkv = path.push("qkv", |p| {
-            Qkv::zip::<Base, Patch, Out, O>(&base.qkv, &patch.qkv, op, p)
-        })?;
-        let attend = path.push("attend", |p| {
-            Attend::zip::<Base, Patch, Out, O>(&base.attend, &patch.attend, op, p)
-        })?;
-        Ok(Unprojected { qkv, attend })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("qkv", |p| {
-            Qkv::overwrite::<Target, Patch, O>(&mut target.qkv, &patch.qkv, op, p)
+            Qkv::patch::<Target, Patch, O>(&mut target.qkv, &patch.qkv, op, p)
         })?;
         path.push("attend", |p| {
-            Attend::overwrite::<Target, Patch, O>(&mut target.attend, &patch.attend, op, p)
+            Attend::patch::<Target, Patch, O>(&mut target.attend, &patch.attend, op, p)
         })
     }
 }
@@ -565,7 +424,7 @@ impl<Up: Load, Activation: Load, Down: Load> Load for Mlp<Up, Activation, Down> 
     }
 }
 
-impl<Up: Tree, Activation: Tree, Down: Tree> Tree for Mlp<Up, Activation, Down> {
+impl<Up: Transfer, Activation: Transfer, Down: Transfer> Transfer for Mlp<Up, Activation, Down> {
     type In<X: Memory> = Mlp<Up::In<X>, Activation::In<X>, Down::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -585,47 +444,20 @@ impl<Up: Tree, Activation: Tree, Down: Tree> Tree for Mlp<Up, Activation, Down> 
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let up = path.push("up", |p| {
-            Up::zip::<Base, Patch, Out, O>(&base.up, &patch.up, op, p)
-        })?;
-        let activation = path.push("activation", |p| {
-            Activation::zip::<Base, Patch, Out, O>(&base.activation, &patch.activation, op, p)
-        })?;
-        let down = path.push("down", |p| {
-            Down::zip::<Base, Patch, Out, O>(&base.down, &patch.down, op, p)
-        })?;
-        Ok(Mlp {
-            up,
-            activation,
-            down,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("up", |p| {
-            Up::overwrite::<Target, Patch, O>(&mut target.up, &patch.up, op, p)
+            Up::patch::<Target, Patch, O>(&mut target.up, &patch.up, op, p)
         })?;
         path.push("activation", |p| {
-            Activation::overwrite::<Target, Patch, O>(
-                &mut target.activation,
-                &patch.activation,
-                op,
-                p,
-            )
+            Activation::patch::<Target, Patch, O>(&mut target.activation, &patch.activation, op, p)
         })?;
         path.push("down", |p| {
-            Down::overwrite::<Target, Patch, O>(&mut target.down, &patch.down, op, p)
+            Down::patch::<Target, Patch, O>(&mut target.down, &patch.down, op, p)
         })
     }
 }
@@ -664,8 +496,8 @@ impl<Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load> Load
     }
 }
 
-impl<Gate: Tree, Activation: Tree, Up: Tree, Multiply: Tree, Down: Tree> Tree
-    for Glu<Gate, Activation, Up, Multiply, Down>
+impl<Gate: Transfer, Activation: Transfer, Up: Transfer, Multiply: Transfer, Down: Transfer>
+    Transfer for Glu<Gate, Activation, Up, Multiply, Down>
 {
     type In<X: Memory> =
         Glu<Gate::In<X>, Activation::In<X>, Up::In<X>, Multiply::In<X>, Down::In<X>>;
@@ -697,61 +529,26 @@ impl<Gate: Tree, Activation: Tree, Up: Tree, Multiply: Tree, Down: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let gate_proj = path.push("gate_proj", |p| {
-            Gate::zip::<Base, Patch, Out, O>(&base.gate_proj, &patch.gate_proj, op, p)
-        })?;
-        let activation = path.push("activation", |p| {
-            Activation::zip::<Base, Patch, Out, O>(&base.activation, &patch.activation, op, p)
-        })?;
-        let up_proj = path.push("up_proj", |p| {
-            Up::zip::<Base, Patch, Out, O>(&base.up_proj, &patch.up_proj, op, p)
-        })?;
-        let multiply = path.push("multiply", |p| {
-            Multiply::zip::<Base, Patch, Out, O>(&base.multiply, &patch.multiply, op, p)
-        })?;
-        let down_proj = path.push("down_proj", |p| {
-            Down::zip::<Base, Patch, Out, O>(&base.down_proj, &patch.down_proj, op, p)
-        })?;
-        Ok(Glu {
-            gate_proj,
-            activation,
-            up_proj,
-            multiply,
-            down_proj,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("gate_proj", |p| {
-            Gate::overwrite::<Target, Patch, O>(&mut target.gate_proj, &patch.gate_proj, op, p)
+            Gate::patch::<Target, Patch, O>(&mut target.gate_proj, &patch.gate_proj, op, p)
         })?;
         path.push("activation", |p| {
-            Activation::overwrite::<Target, Patch, O>(
-                &mut target.activation,
-                &patch.activation,
-                op,
-                p,
-            )
+            Activation::patch::<Target, Patch, O>(&mut target.activation, &patch.activation, op, p)
         })?;
         path.push("up_proj", |p| {
-            Up::overwrite::<Target, Patch, O>(&mut target.up_proj, &patch.up_proj, op, p)
+            Up::patch::<Target, Patch, O>(&mut target.up_proj, &patch.up_proj, op, p)
         })?;
         path.push("multiply", |p| {
-            Multiply::overwrite::<Target, Patch, O>(&mut target.multiply, &patch.multiply, op, p)
+            Multiply::patch::<Target, Patch, O>(&mut target.multiply, &patch.multiply, op, p)
         })?;
         path.push("down_proj", |p| {
-            Down::overwrite::<Target, Patch, O>(&mut target.down_proj, &patch.down_proj, op, p)
+            Down::patch::<Target, Patch, O>(&mut target.down_proj, &patch.down_proj, op, p)
         })
     }
 }
@@ -778,7 +575,7 @@ impl<R: Load, Shared: Load, Add: Load> Load for Moe<R, Shared, Add> {
     }
 }
 
-impl<R: Tree, Shared: Tree, Add: Tree> Tree for Moe<R, Shared, Add> {
+impl<R: Transfer, Shared: Transfer, Add: Transfer> Transfer for Moe<R, Shared, Add> {
     type In<X: Memory> = Moe<R::In<X>, Shared::In<X>, Add::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -798,42 +595,20 @@ impl<R: Tree, Shared: Tree, Add: Tree> Tree for Moe<R, Shared, Add> {
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let routed = path.push("routed", |p| {
-            R::zip::<Base, Patch, Out, O>(&base.routed, &patch.routed, op, p)
-        })?;
-        let shared = path.push("shared", |p| {
-            Shared::zip::<Base, Patch, Out, O>(&base.shared, &patch.shared, op, p)
-        })?;
-        let add = path.push("add", |p| {
-            Add::zip::<Base, Patch, Out, O>(&base.add, &patch.add, op, p)
-        })?;
-        Ok(Moe {
-            routed,
-            shared,
-            add,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("routed", |p| {
-            R::overwrite::<Target, Patch, O>(&mut target.routed, &patch.routed, op, p)
+            R::patch::<Target, Patch, O>(&mut target.routed, &patch.routed, op, p)
         })?;
         path.push("shared", |p| {
-            Shared::overwrite::<Target, Patch, O>(&mut target.shared, &patch.shared, op, p)
+            Shared::patch::<Target, Patch, O>(&mut target.shared, &patch.shared, op, p)
         })?;
         path.push("add", |p| {
-            Add::overwrite::<Target, Patch, O>(&mut target.add, &patch.add, op, p)
+            Add::patch::<Target, Patch, O>(&mut target.add, &patch.add, op, p)
         })
     }
 }
@@ -860,7 +635,9 @@ impl<Router: Load, Experts: Load, Weighting: Load> Load for Routed<Router, Exper
     }
 }
 
-impl<Router: Tree, Experts: Tree, Weighting: Tree> Tree for Routed<Router, Experts, Weighting> {
+impl<Router: Transfer, Experts: Transfer, Weighting: Transfer> Transfer
+    for Routed<Router, Experts, Weighting>
+{
     type In<X: Memory> = Routed<Router::In<X>, Experts::In<X>, Weighting::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -884,42 +661,20 @@ impl<Router: Tree, Experts: Tree, Weighting: Tree> Tree for Routed<Router, Exper
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let router = path.push("router", |p| {
-            Router::zip::<Base, Patch, Out, O>(&base.router, &patch.router, op, p)
-        })?;
-        let experts = path.push("experts", |p| {
-            Experts::zip::<Base, Patch, Out, O>(&base.experts, &patch.experts, op, p)
-        })?;
-        let weight = path.push("weight", |p| {
-            Weighting::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        Ok(Routed {
-            router,
-            experts,
-            weight,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("router", |p| {
-            Router::overwrite::<Target, Patch, O>(&mut target.router, &patch.router, op, p)
+            Router::patch::<Target, Patch, O>(&mut target.router, &patch.router, op, p)
         })?;
         path.push("experts", |p| {
-            Experts::overwrite::<Target, Patch, O>(&mut target.experts, &patch.experts, op, p)
+            Experts::patch::<Target, Patch, O>(&mut target.experts, &patch.experts, op, p)
         })?;
         path.push("weight", |p| {
-            Weighting::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
+            Weighting::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })
     }
 }
@@ -954,8 +709,8 @@ impl<Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load> Load
     }
 }
 
-impl<Gate: Tree, Activation: Tree, Up: Tree, Multiply: Tree, Down: Tree> Tree
-    for ExpertMlp<Gate, Activation, Up, Multiply, Down>
+impl<Gate: Transfer, Activation: Transfer, Up: Transfer, Multiply: Transfer, Down: Transfer>
+    Transfer for ExpertMlp<Gate, Activation, Up, Multiply, Down>
 {
     type In<X: Memory> =
         ExpertMlp<Gate::In<X>, Activation::In<X>, Up::In<X>, Multiply::In<X>, Down::In<X>>;
@@ -983,61 +738,26 @@ impl<Gate: Tree, Activation: Tree, Up: Tree, Multiply: Tree, Down: Tree> Tree
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let gate = path.push("gate", |p| {
-            Gate::zip::<Base, Patch, Out, O>(&base.gate, &patch.gate, op, p)
-        })?;
-        let activation = path.push("activation", |p| {
-            Activation::zip::<Base, Patch, Out, O>(&base.activation, &patch.activation, op, p)
-        })?;
-        let up = path.push("up", |p| {
-            Up::zip::<Base, Patch, Out, O>(&base.up, &patch.up, op, p)
-        })?;
-        let multiply = path.push("multiply", |p| {
-            Multiply::zip::<Base, Patch, Out, O>(&base.multiply, &patch.multiply, op, p)
-        })?;
-        let down = path.push("down", |p| {
-            Down::zip::<Base, Patch, Out, O>(&base.down, &patch.down, op, p)
-        })?;
-        Ok(ExpertMlp {
-            gate,
-            activation,
-            up,
-            multiply,
-            down,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("gate", |p| {
-            Gate::overwrite::<Target, Patch, O>(&mut target.gate, &patch.gate, op, p)
+            Gate::patch::<Target, Patch, O>(&mut target.gate, &patch.gate, op, p)
         })?;
         path.push("activation", |p| {
-            Activation::overwrite::<Target, Patch, O>(
-                &mut target.activation,
-                &patch.activation,
-                op,
-                p,
-            )
+            Activation::patch::<Target, Patch, O>(&mut target.activation, &patch.activation, op, p)
         })?;
         path.push("up", |p| {
-            Up::overwrite::<Target, Patch, O>(&mut target.up, &patch.up, op, p)
+            Up::patch::<Target, Patch, O>(&mut target.up, &patch.up, op, p)
         })?;
         path.push("multiply", |p| {
-            Multiply::overwrite::<Target, Patch, O>(&mut target.multiply, &patch.multiply, op, p)
+            Multiply::patch::<Target, Patch, O>(&mut target.multiply, &patch.multiply, op, p)
         })?;
         path.push("down", |p| {
-            Down::overwrite::<Target, Patch, O>(&mut target.down, &patch.down, op, p)
+            Down::patch::<Target, Patch, O>(&mut target.down, &patch.down, op, p)
         })
     }
 }
