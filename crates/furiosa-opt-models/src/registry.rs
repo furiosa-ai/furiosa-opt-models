@@ -97,7 +97,12 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Exaone4ForCausalLM", &[]),
     ("Exaone4_5_MTP", &[]),
     ("ExaoneForCausalLM", &[]),
-    ("ExaoneMoEForCausalLM", &[]),
+    (
+        "ExaoneMoEForCausalLM",
+        &[Implementation::of::<
+            furiosa_opt_kernels::models::decoder::exaone_moe::ForCausalLM,
+        >(implements::exaone())],
+    ),
     ("ExaoneMoEForCausalLMMTP", &[]),
     ("ExaoneMoeForCausalLM", &[]),
     ("ExaoneMoeMTP", &[]),
@@ -870,6 +875,8 @@ pub struct Implementation {
 enum Entry {
     Decoder {
         kind: Kind,
+        chips: usize,
+        batch_invariant: bool,
         adapters: usize,
         serve: fn(Tiling) -> Box<dyn ErasedDecoder>,
     },
@@ -918,6 +925,16 @@ pub trait Pipeline: 'static {
 }
 
 impl Implementation {
+    pub(crate) fn supports_fixed_tiling(&self) -> bool {
+        matches!(
+            self.entry,
+            Entry::Decoder {
+                batch_invariant: true,
+                ..
+            }
+        )
+    }
+
     /// The decoder implementation for canonical HBM type `D`.
     const fn of<D>(descriptor: implements::Descriptor) -> Self
     where
@@ -942,6 +959,7 @@ impl Implementation {
         F::In<Host>: Send + Sync + 'static,
     {
         const {
+            assert!(A::CHIPS == F::CHIPS);
             assert!(A::ADAPTERS == F::ADAPTERS);
         }
         let kind = match A::OUTPUT {
@@ -955,6 +973,8 @@ impl Implementation {
             scope: descriptor.scope,
             entry: Entry::Decoder {
                 kind,
+                chips: A::CHIPS,
+                batch_invariant: F::BATCH_INVARIANT,
                 adapters: A::ADAPTERS,
                 serve: |tiling| match tiling {
                     Tiling::Adaptive => decoder::serve::<A>(tiling),
@@ -1163,8 +1183,8 @@ impl Implementation {
     /// The chip count of this implementation; it is not a global parallelism choice.
     pub fn chips(&self) -> usize {
         match self.entry {
-            Entry::Decoder { .. } | Entry::Encoder { .. } => 1,
-            Entry::Pipeline { chips, .. } => chips,
+            Entry::Encoder { .. } => 1,
+            Entry::Decoder { chips, .. } | Entry::Pipeline { chips, .. } => chips,
         }
     }
 

@@ -2,6 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Final, Literal, TypedDict, get_args
 
+import huggingface_hub
 import pytest
 import torch
 from integrations.conftest import INVENTORY
@@ -18,6 +19,7 @@ from transformers import (
     XLMRobertaConfig,
 )
 from vllm.config import (
+    CacheConfig,
     DeviceConfig,
     ECTransferConfig,
     KVTransferConfig,
@@ -36,10 +38,11 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import offload
+from furiosa_opt_vllm import offload, paging
 from furiosa_opt_vllm.additional import Placement, Section
 from furiosa_opt_vllm.admission import Draft, Method, Refused, encoder_options, quantization
 from furiosa_opt_vllm.platform import FuriosaPlatform
+from furiosa_opt_vllm.worker import FuriosaWorker
 
 # Every speculative method vLLM names.
 UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
@@ -780,6 +783,71 @@ def test_keeps_quantization(named: QuantizationMethods | None, tmp_path: Path) -
         model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, quantization=named
     )
     assert arguments.create_engine_config().model_config.quantization == "fp8"
+
+
+def test_k_exaone_cache_budget() -> None:
+    """Resident K-EXAONE kernels still need space with an explicit KV budget."""
+    free, capacity = 14_272_644_096, 51_002_572_800
+    available = free - 1_280_000_000
+    automatic = CacheConfig(gpu_memory_utilization=1.0)
+    assert paging.budget(automatic, "exaone_moe", free, capacity) == available
+    assert paging.budget(automatic, "llama", free, capacity) == free
+    partial = CacheConfig(gpu_memory_utilization=0.875)
+    assert paging.budget(partial, "exaone_moe", free, capacity) == available - capacity // 8
+    assert paging.budget(partial, "llama", free, capacity) == free - capacity // 8
+
+    for size in (16_500 * 786_432, available):
+        explicit = CacheConfig(kv_cache_memory_bytes=size)
+        assert paging.budget(explicit, "exaone_moe", free, capacity) == size
+    excess = CacheConfig(kv_cache_memory_bytes=available + 1)
+    with pytest.raises(ValueError, match="exceeds available memory after workspace"):
+        _ = paging.budget(excess, "exaone_moe", free, capacity)
+    assert paging.budget(excess, "llama", free, capacity) == available + 1
+
+
+def test_k_exaone_cache_override() -> None:
+    """A manual block count cannot bypass the workspace reserve or explicit byte limit."""
+    free, capacity = 14_272_644_096, 51_002_572_800
+    for size in (None, 16_500 * 786_432):
+        config = CacheConfig(kv_cache_memory_bytes=size, gpu_memory_utilization=1.0)
+        blocks = paging.budget(config, "exaone_moe", free, capacity) // 786_432
+        for requested in (None, blocks - 1, blocks):
+            config.num_gpu_blocks_override = requested
+            paging.check_override(config, "exaone_moe", blocks)
+        config.num_gpu_blocks_override = blocks + 1
+        with pytest.raises(ValueError, match="num_gpu_blocks_override"):
+            paging.check_override(config, "exaone_moe", blocks)
+        paging.check_override(config, "llama", blocks)
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_admits_k_exaone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pinned K-EXAONE architecture spelling resolves on four chips without overrides."""
+    name = "furiosa-ai/K-EXAONE-236B-A23B-NVFP4A16"
+    fixture = huggingface_hub.hf_hub_download(
+        name, "config.json", revision=INVENTORY.revisions[name]
+    )
+    _ = (tmp_path / "config.json").write_bytes(Path(fixture).read_bytes())
+    config = EngineArgs(
+        model=str(tmp_path),
+        tensor_parallel_size=4,
+        skip_tokenizer_init=True,
+        enable_prefix_caching=False,
+    ).create_engine_config()
+    assert config.model_config.architectures == ["ExaoneMoEForCausalLM"]
+    assert config.model_config.hf_text_config.model_type == "exaone_moe"
+    assert config.model_config.max_model_len == 262144
+    assert config.model_config.quantization == "compressed-tensors"
+    assert config.model_config.dtype == torch.bfloat16
+
+    # A spawned engine receives the config but starts with a fresh model registry.
+    monkeypatch.delitem(ModelRegistry.models, "ExaoneMoEForCausalLM")
+    worker = FuriosaWorker(config, local_rank=0, rank=0, distributed_init_method="")
+    worker.init_device()
+    try:
+        assert worker.get_supported_tasks() == ("generate",)
+    finally:
+        worker.shutdown()
 
 
 @pytest.mark.usefixtures("platform_env")

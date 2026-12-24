@@ -75,6 +75,20 @@ pub(super) const fn qwen3_fp8() -> Descriptor {
     }
 }
 
+pub(super) const fn exaone() -> Descriptor {
+    Descriptor {
+        size: "236B-A23B",
+        class: Class {
+            model_type: "exaone_moe",
+            name: "ForCausalLM",
+        },
+        scope: |checkpoint| {
+            crate::decoder::exaone_moe::config::Size::admits(checkpoint)?;
+            Ok("")
+        },
+    }
+}
+
 pub(super) const fn llama_fp8() -> Descriptor {
     Descriptor {
         size: "8B",

@@ -155,6 +155,8 @@ where
                 let mut lse = shard::Local::<Partition<Heads, Groups, Head, SCALE, Chip>>::new();
                 <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::attend_precise::<
                     m![1],
+                    m![1],
+                    m![1, Groups],
                     _,
                     _,
                     _,

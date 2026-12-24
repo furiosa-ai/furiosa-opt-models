@@ -20,6 +20,7 @@
 mod adapters;
 mod batch;
 pub mod cache;
+pub(crate) mod exaone_moe;
 mod kinds;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
@@ -195,6 +196,10 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor<Hbm> {
 /// cache, the adapters its calls run with, and the launches of one call; an `Instance` of it
 /// serves requests on a cache, with adapters or without.
 pub trait Model: Send + Sync {
+    /// Chips used by the compiled entry.
+    const CHIPS: usize = 1;
+    /// Whether this implementation offers fixed tiling.
+    const BATCH_INVARIANT: bool = true;
     /// What a call returns of each kept row.
     const OUTPUT: Output;
     /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections
@@ -710,6 +715,16 @@ pub struct Decoder<M = Hbm> {
     _memory: PhantomData<M>,
 }
 
+fn chip_mismatch(chips: usize) -> LoadError {
+    LoadError::Unsupported {
+        name: "chips".into(),
+        reason: match chips {
+            1 => "every implementation runs on one chip".into(),
+            _ => format!("this implementation requires {chips} chips"),
+        },
+    }
+}
+
 impl Decoder<Storage> {
     /// Select and validate a decoder implementation from `checkpoint`'s config and `options`,
     /// reading no weights and requiring no device.
@@ -722,9 +737,12 @@ impl Decoder<Storage> {
                 Implementation::choose_decoder(architecture, implementations, source)?;
             let chips = implementation.chips();
             if options.chips.is_some_and(|chosen| chosen.get() != chips) {
+                return Err(chip_mismatch(chips));
+            }
+            if options.tiling == Tiling::Fixed && !implementation.supports_fixed_tiling() {
                 return Err(LoadError::Unsupported {
-                    name: "chips".into(),
-                    reason: "every implementation runs on one chip".into(),
+                    name: "batch_invariant".into(),
+                    reason: "this implementation only serves adaptive tiling".into(),
                 });
             }
             if options.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) {
@@ -795,6 +813,9 @@ impl Decoder<Storage> {
 
     /// Load this decoder's weights strictly from its checkpoint into HBM of `device`.
     pub fn to_hbm(&self, device: &mut Device) -> Result<Decoder<Hbm>, LoadError> {
+        if usize::from(device.topology().chips) != self.chips {
+            return Err(chip_mismatch(self.chips));
+        }
         let (backend, checkpoint) = self.backing.storage();
         let loaded = backend.load_hbm(device, checkpoint, self.scope, self.quantization)?;
         Ok(self.with_backing(Backing::Hbm(load::HbmWeights::new(loaded))))
@@ -889,6 +910,9 @@ impl<M> Decoder<M> {
 impl Decoder<Host> {
     /// Upload this decoder's host-staged weights into HBM of `device`.
     pub fn to_hbm(&self, device: &mut Device) -> Result<Decoder<Hbm>, LoadError> {
+        if usize::from(device.topology().chips) != self.chips {
+            return Err(chip_mismatch(self.chips));
+        }
         let loaded = self.backing.host().to_hbm(device)?;
         Ok(self.with_backing(Backing::Hbm(load::HbmWeights::new(loaded))))
     }

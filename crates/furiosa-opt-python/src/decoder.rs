@@ -761,7 +761,7 @@ impl Group {
     #[getter]
     fn kind(&self) -> Kind {
         match self.0.kind {
-            decoder::Kind::Paged => Kind::Paged {},
+            decoder::Kind::Paged | decoder::Kind::LayerPaged => Kind::Paged {},
             decoder::Kind::Recurrent => Kind::Recurrent {},
             decoder::Kind::Cross { length } => Kind::Cross { length },
         }

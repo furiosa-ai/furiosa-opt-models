@@ -143,6 +143,11 @@
       "revision": "f9f650fbab180c26498817718f0db5cae8f25136"
     },
     {
+      "id": "furiosa-ai/K-EXAONE-236B-A23B-NVFP4A16",
+      "revision": "46e15999ffc859fe8cbcfd790b25483472602b41",
+      "download": ["config.json"]
+    },
+    {
       "id": "MiniMaxAI/MiniMax-H3",
       "revision": "42ed227ee7df40d41602854ae760620d6eb651fe",
       "download": ["FL2VA/*.json"]

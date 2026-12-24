@@ -39,6 +39,7 @@ use std::{io, marker::PhantomData};
 pub mod bamba;
 pub mod catalog;
 pub mod deepseek_v2;
+pub mod exaone_moe;
 pub mod gemma4;
 pub mod launch;
 pub mod llama;

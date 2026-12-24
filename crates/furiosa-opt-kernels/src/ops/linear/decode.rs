@@ -182,7 +182,7 @@ where
 
 /// Rows of a tile one restoration scales: the most, up to twelve, dividing the tile's rows whose
 /// block scales fit the vector registers.
-struct Pass<T, In, Out>(PhantomData<fn() -> (T, In, Out)>);
+pub(super) struct Pass<T, In, Out>(PhantomData<fn() -> (T, In, Out)>);
 
 impl<T, In, Out> Clone for Pass<T, In, Out> {
     fn clone(&self) -> Self {
@@ -203,37 +203,37 @@ impl<In: AxisName, Out: AxisName, T: Tiling<In, Out>> AxisName for Pass<T, In, O
 
 /// A tile of E2M1 codes, `Rows` rows of `Inputs` inputs in each slice of partition `(C, S)`, and
 /// the E4M3 scale of each 16 inputs of a row.
-pub(super) type Coded<C, S, Rows, Inputs> = (
-    DmTensor<f4e2m1, Chip, C, S, m![{ Rows }, { Inputs }]>,
-    DmTensor<f8e4m3, Chip, C, S, m![{ Rows }, { Inputs } / 16]>,
+pub(super) type Coded<C, S, Rows, Inputs, X = Chip> = (
+    DmTensor<f4e2m1, X, C, S, m![{ Rows }, { Inputs }]>,
+    DmTensor<f8e4m3, X, C, S, m![{ Rows }, { Inputs } / 16]>,
 );
 
 /// A [`Coded`] tile's `Rows` rows decoded to FP32 four lanes wide, times their block scales, at
 /// stage `Stage`.
-type Placed<'l, I, C, S, Rows, Inputs, Stage> =
-    Scaled<'l, { Tu::Main }, Stage, Chip, C, S, m![{ Rows }, { Inputs } / 4], m![I % 4]>;
+type Placed<'l, I, X, C, S, Rows, Inputs, Stage> =
+    Scaled<'l, { Tu::Main }, Stage, X, C, S, m![{ Rows }, { Inputs } / 4], m![I % 4]>;
 
-impl<In: AxisName, Out: AxisName, Contract, X: Memory>
-    BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Contract, Chip, X>
+impl<In: AxisName, Out: AxisName, Contract, X: M, Mem: Memory>
+    BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Contract, X, Mem>
 {
     /// A coded tile as BF16 code times block scale, through the tensor scale's `placement`: one
     /// pass over each of its `Parts`, `Part` rows whose block scales fit the vector registers.
     pub(super) fn restore<C: M, S: M, Rows: M, Inputs: M, Parts: Count, Part: M, Stage, P>(
         device: &mut Device,
-        (codes, scale): Coded<C, S, Rows, Inputs>,
+        (codes, scale): Coded<C, S, Rows, Inputs, X>,
         placement: P,
-    ) -> DmTensor<bf16, Chip, C, S, m![{ Rows }, { Inputs }]>
+    ) -> DmTensor<bf16, X, C, S, m![{ Rows }, { Inputs }]>
     where
         Stage: stage::Stage + stage::CanTransitionTo<stage::Widen>,
         P: Copy
             + for<'l> Fn(
-                Placed<'l, In, C, S, Part, Inputs, stage::Fp>,
-            ) -> Placed<'l, In, C, S, Part, Inputs, Stage>,
+                Placed<'l, In, X, C, S, Part, Inputs, stage::Fp>,
+            ) -> Placed<'l, In, X, C, S, Part, Inputs, Stage>,
     {
         let mut restored = DmTensor::new();
         #[unroll]
         for part in 0..<Parts as M>::SIZE {
-            let scale: VrfTensor<f32, Chip, C, S, m![{ Part }, { Inputs } / 16]> = device
+            let scale: VrfTensor<f32, X, C, S, m![{ Part }, { Inputs } / 16]> = device
                 .sub
                 .begin(scale.view().tile::<Parts, 1, m![
                     { Parts } = 1 # ({ Parts }), { Part }, { Inputs } / 16

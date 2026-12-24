@@ -1652,16 +1652,20 @@ where
                 let stored = l.source().tensor(&name).expect("header found this tensor");
                 Ok(Arc::new(move || {
                     let view = stored.view(&name);
+                    let matrix = Checkpoint::value::<bf16, m![WO, WI], m![WO, WI]>(&view, &name)?
+                        .into_buffer();
                     let bytes = if const { WI::SIZE == In::SIZE } {
-                        type ByOutput<WO, Out, WI> =
-                            m![WO / ({ Symbol<Out> }), WO % ({ Symbol<Out> }), WI];
-                        Checkpoint::value::<bf16, m![WO, WI], ByOutput<WO, Out, WI>>(&view, &name)?
-                            .into_buffer()
+                        matrix
                     } else {
-                        type ByInput<WI, In, WO> =
-                            m![WI / ({ Symbol<In> }), WO, WI % ({ Symbol<In> })];
-                        Checkpoint::value::<bf16, m![WO, WI], ByInput<WI, In, WO>>(&view, &name)?
-                            .into_buffer()
+                        let width = In::SIZE * size_of::<bf16>();
+                        let mut image = vec![0; matrix.len()];
+                        for (chip, part) in image.chunks_exact_mut(Out::SIZE * width).enumerate() {
+                            let rows = matrix.chunks_exact(C::SIZE * width);
+                            for (to, row) in part.chunks_exact_mut(width).zip(rows) {
+                                to.copy_from_slice(&row[chip * width..][..width]);
+                            }
+                        }
+                        HostBuffer::from_vec(image)
                     };
                     HostTensor::try_from(bytes).map_err(|error| LoadError::InvalidData {
                         name: name.clone(),

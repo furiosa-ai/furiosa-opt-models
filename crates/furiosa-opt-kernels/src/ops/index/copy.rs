@@ -2,7 +2,10 @@
 //! launches of fixed-length pieces rather than one copy a word.
 
 use crate::Module;
-use crate::tensor::{memory::alias, parallel::Chip};
+use crate::tensor::{
+    memory::alias,
+    parallel::{Chip, Parallel, Parallelism},
+};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
 use std::io;
@@ -29,10 +32,10 @@ const _: () = assert!(
 );
 
 /// Consecutive words, as many as `L` maps.
-type Piece<L> = HbmTensor<i32, Chip, L>;
+type Piece<L, C = Chip> = HbmTensor<i32, C, L>;
 
 /// One length's pieces.
-type Pieces<L> = Slice<Piece<L>>;
+type Pieces<L, C = Chip> = Slice<Piece<L, C>>;
 
 /// The pieces one launch copies from, by length, longest first: piece `i` of a length in the
 /// source is copied into piece `i` of that length in the destination.
@@ -58,10 +61,12 @@ type Targets = (
 #[derive(DeviceSend)]
 struct Copies<const N: usize>;
 
-impl<'a, L: M, const N: usize> Module<(&'a Pieces<L>, &'a mut Pieces<L>)> for Copies<N> {
+impl<'a, L: M, C: M, const N: usize> Module<(&'a Pieces<L, C>, &'a mut Pieces<L, C>)>
+    for Copies<N>
+{
     type Output = ();
 
-    fn forward(&self, context: &mut Device, (from, to): (&'a Pieces<L>, &'a mut Pieces<L>)) {
+    fn forward(&self, context: &mut Device, (from, to): (&'a Pieces<L, C>, &'a mut Pieces<L, C>)) {
         // A read of the length waits until every copy issued before it ends, so it is read once.
         let len = from.len();
         #[unroll]
@@ -93,6 +98,131 @@ impl<'a> Module<(&'a Pieces<m![1]>, &'a mut [Piece<m![1]>; PIECES])> for Copies<
                     .to_hbm_view(&mut context.tdma, to[piece].view_mut());
             }
         }
+    }
+}
+
+type Four = <Parallel<4> as Parallelism>::Chip;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::DEVICE;
+
+    /// `len` words of `buffer` from word `at`, another owner of them.
+    fn words(buffer: &HbmBuffer, at: usize, len: usize) -> HbmBuffer {
+        let word = size_of::<i32>();
+        buffer.alias(at * word..(at + len) * word).unwrap()
+    }
+
+    /// Copied runs of words land at their rows, rows outside them keep their values: a run of
+    /// pieces of every length, more than `FEW` of one, and a short run.
+    #[tokio::test(flavor = "current_thread")]
+    async fn places_runs_at_their_rows() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        axes![Source = 3072, Target = 4096];
+        let tokens: Vec<i32> = (0..3072).map(|at| 9_000 + 7 * at).collect();
+        let source: HbmTensor<i32, Chip, m![Source]> =
+            HostTensor::<i32, m![Source]>::from_vec(tokens.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let source = source.into_buffer();
+        let target: HbmTensor<i32, Chip, m![Target]> =
+            HostTensor::<i32, m![Target]>::from_vec(vec![-1; 4096])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let target = target.into_buffer();
+        // Words 3.. at row 10, 2 * 1024 + 9 * 64 + 3 * 16 + 3 * 4 + 3 of them; words 3000.. at
+        // row 3500.
+        let sources = [words(&source, 3, 2687), words(&source, 3000, 5)];
+        let mut targets = [words(&target, 10, 2687), words(&target, 3500, 5)];
+        copy(&mut device, sources.iter().zip(&mut targets)).unwrap();
+        let target: HbmTensor<i32, Chip, m![Target]> = alias(&target, ..).unwrap();
+        let rows = target
+            .to_host::<m![Target]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let expected: Vec<i32> = (0..4096)
+            .map(|row| match row {
+                10..2697 => tokens[row - 7],
+                3500..3505 => tokens[row - 500],
+                _ => -1,
+            })
+            .collect();
+        assert_eq!(rows, expected);
+    }
+
+    /// Single words read from buffers of their own, more than one launch carries, land at their
+    /// rows through the copy a batch's decode rows take; rows past them keep their values.
+    #[tokio::test(flavor = "current_thread")]
+    async fn places_words_of_their_own_buffers() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        axes![Target = 1024];
+        let count = PIECES + 6;
+        let mut sources = Vec::new();
+        for row in 0..count {
+            let word: HbmTensor<i32, Chip, m![1]> =
+                HostTensor::<i32, m![1]>::from_vec(vec![5_000 + row as i32])
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap();
+            sources.push(word.into_buffer());
+        }
+        let target: HbmTensor<i32, Chip, m![Target]> =
+            HostTensor::<i32, m![Target]>::from_vec(vec![-1; 1024])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let target = target.into_buffer();
+        let mut targets: Vec<HbmBuffer> = (0..count).map(|row| words(&target, row, 1)).collect();
+        copy(&mut device, sources.iter().zip(&mut targets)).unwrap();
+        let target: HbmTensor<i32, Chip, m![Target]> = alias(&target, ..).unwrap();
+        let rows = target
+            .to_host::<m![Target]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let expected: Vec<i32> = (0..1024)
+            .map(|row| match row < count {
+                true => 5_000 + row as i32,
+                false => -1,
+            })
+            .collect();
+        assert_eq!(rows, expected);
+    }
+
+    /// Decode usually appends one token for each request. Each token can be a separate
+    /// view of the previous call's output. Check the same gather order on all four chips.
+    #[tokio::test(flavor = "current_thread")]
+    async fn copies_noncontiguous_tokens_on_each_chip() -> Result<(), Box<dyn std::error::Error>> {
+        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
+        for n in [4, 16, 128] {
+            let ids = (0..n * 4).map(|i| i as i32).collect::<Vec<_>>();
+            let bytes = i32::to_buf(&ids);
+            let source = HostBufferSlice::from(&bytes[..])
+                .to_hbm(&mut device.pdma)
+                .await?;
+            let target = HbmBuffer::alloc(&device, n * 4)?;
+            let words = |buffer: &HbmBuffer| {
+                (0..n)
+                    .map(|i| buffer.alias(i * 4..(i + 1) * 4))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let from = words(&source)?;
+            let mut to = words(&target)?;
+            copy_four(&mut device, from.iter().rev().zip(&mut to))?;
+            let got = target.to_host(&mut device.pdma).await?;
+            let expected: Vec<_> = ids
+                .chunks_exact(n)
+                .flat_map(|chunk| chunk.iter().rev().copied())
+                .collect();
+            assert_eq!(&got[..], &i32::to_buf(&expected));
+        }
+        Ok(())
     }
 }
 
@@ -210,95 +340,42 @@ fn place<const N: usize>(
     Copies::<PIECES>.forward(context, (&from.4, &mut to.4));
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tests::DEVICE;
-
-    /// `len` words of `buffer` from word `at`, another owner of them.
-    fn words(buffer: &HbmBuffer, at: usize, len: usize) -> HbmBuffer {
-        let word = size_of::<i32>();
-        buffer.alias(at * word..(at + len) * word).unwrap()
-    }
-
-    /// Copied runs of words land at their rows, rows outside them keep their values: a run of
-    /// pieces of every length, more than `FEW` of one, and a short run.
-    #[tokio::test(flavor = "current_thread")]
-    async fn places_runs_at_their_rows() {
-        let _lease = DEVICE.lock().await;
-        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        axes![Source = 3072, Target = 4096];
-        let tokens: Vec<i32> = (0..3072).map(|at| 9_000 + 7 * at).collect();
-        let source: HbmTensor<i32, Chip, m![Source]> =
-            HostTensor::<i32, m![Source]>::from_vec(tokens.clone())
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-        let source = source.into_buffer();
-        let target: HbmTensor<i32, Chip, m![Target]> =
-            HostTensor::<i32, m![Target]>::from_vec(vec![-1; 4096])
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-        let target = target.into_buffer();
-        // Words 3.. at row 10, 2 * 1024 + 9 * 64 + 3 * 16 + 3 * 4 + 3 of them; words 3000.. at
-        // row 3500.
-        let sources = [words(&source, 3, 2687), words(&source, 3000, 5)];
-        let mut targets = [words(&target, 10, 2687), words(&target, 3500, 5)];
-        copy(&mut device, sources.iter().zip(&mut targets)).unwrap();
-        let target: HbmTensor<i32, Chip, m![Target]> = alias(&target, ..).unwrap();
-        let rows = target
-            .to_host::<m![Target]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        let expected: Vec<i32> = (0..4096)
-            .map(|row| match row {
-                10..2697 => tokens[row - 7],
-                3500..3505 => tokens[row - 500],
-                _ => -1,
-            })
-            .collect();
-        assert_eq!(rows, expected);
-    }
-
-    /// Single words read from buffers of their own, more than one launch carries, land at their
-    /// rows through the copy a batch's decode rows take; rows past them keep their values.
-    #[tokio::test(flavor = "current_thread")]
-    async fn places_words_of_their_own_buffers() {
-        let _lease = DEVICE.lock().await;
-        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        axes![Target = 1024];
-        let count = PIECES + 6;
-        let mut sources = Vec::new();
-        for row in 0..count {
-            let word: HbmTensor<i32, Chip, m![1]> =
-                HostTensor::<i32, m![1]>::from_vec(vec![5_000 + row as i32])
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
-            sources.push(word.into_buffer());
+/// Assemble replicated token IDs on four chips. A word is copied only on its local chip.
+/// Full-length prefill inputs normally alias their source and skip this copy.
+pub fn copy_four<'a>(
+    device: &mut Device,
+    pairs: impl IntoIterator<Item = (&'a HbmBuffer, &'a mut HbmBuffer)>,
+) -> io::Result<()> {
+    let mut words = Vec::new();
+    for (source, target) in pairs {
+        let bytes = size_of::<i32>();
+        if source.size() != target.size() || !source.size().is_multiple_of(bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "token copy needs equal whole words",
+            ));
         }
-        let target: HbmTensor<i32, Chip, m![Target]> =
-            HostTensor::<i32, m![Target]>::from_vec(vec![-1; 1024])
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-        let target = target.into_buffer();
-        let mut targets: Vec<HbmBuffer> = (0..count).map(|row| words(&target, row, 1)).collect();
-        copy(&mut device, sources.iter().zip(&mut targets)).unwrap();
-        let target: HbmTensor<i32, Chip, m![Target]> = alias(&target, ..).unwrap();
-        let rows = target
-            .to_host::<m![Target]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        let expected: Vec<i32> = (0..1024)
-            .map(|row| match row < count {
-                true => 5_000 + row as i32,
-                false => -1,
-            })
-            .collect();
-        assert_eq!(rows, expected);
+        for at in (0..source.size()).step_by(bytes) {
+            words.push((
+                alias(source, at..at + bytes)?,
+                alias(target, at..at + bytes)?,
+            ));
+        }
     }
+    while !words.is_empty() {
+        let (from, to): (Vec<_>, Vec<_>) = words.drain(..words.len().min(PIECES)).unzip();
+        let from = from.into();
+        let mut to = to.into();
+        launch(place_four, (&mut *device, &from, &mut to))
+            .submit()
+            .accepted()
+            .map(drop)
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+#[device(chip = 4)]
+fn place_four(device: &mut Device, from: &Pieces<m![1], Four>, to: &mut Pieces<m![1], Four>) {
+    Copies::<PIECES>.forward(device, (from, to));
 }

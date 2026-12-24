@@ -104,6 +104,9 @@ pub(crate) fn precision(checkpoint: &Checkpoint, is_encoder: bool) -> Result<Dty
     if declaration.is_none() && checkpoint.quantization().is_none() {
         return Ok(Dtype::BF16);
     }
+    if declaration.is_some_and(|q| q["format"] == "nvfp4-pack-quantized") {
+        return Ok(Dtype::U8);
+    }
     let algo = declaration
         .and_then(|declared| declared.get("quant_algo"))
         .and_then(Value::as_str);
