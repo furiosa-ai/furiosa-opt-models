@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import ClassVar, Literal
 
+from ...machine import Chip
 from ..mapping import DpePrecision, Scalar
 from .enums import (
     Allocation,
@@ -49,6 +50,14 @@ class Dpe:
     uses_ve: bool | None = None
     fetch_packets: int = 0
     read_bytes: int | None = None
+
+    def mapped(self, chip: Chip, rows: int) -> Dpe:
+        fetch, packets = self.fetch, 0
+        if fetch and fetch.slice_bytes and fetch.slice0 and fetch.slice1:
+            width = chip.cluster.switch.packet_bytes
+            packets = (fetch.slice_bytes + width - 1) // width * fetch.slice0 * fetch.slice1
+        reads = self.dtype.byte_size((self.macs + rows - 1) // rows)
+        return replace(self, fetch_packets=packets, read_bytes=reads)
 
     @property
     def engine(self) -> Engine:

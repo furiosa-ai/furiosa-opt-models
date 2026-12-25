@@ -185,12 +185,7 @@ class Choices:
                                 continue
                             prefix = before
                             method = Method(f"Switch<{unit.value}>")
-                        packets = 0
-                        if fetch and fetch.slice_bytes and fetch.slice1 and fetch.slice0:
-                            width = machine.chip.cluster.switch.packet_bytes
-                            packets = fetch.slice_bytes // width * fetch.slice1 * fetch.slice0
                         rows = machine.chip.cluster.pe.tu.dpe.mac_rows
-                        reads = inputs[0].tensor.dtype.byte_size((count + rows - 1) // rows)
                         body = work.Dpe(
                             op.id,
                             count,
@@ -199,9 +194,7 @@ class Choices:
                             active_slices=slices,
                             inter_slice=inter,
                             fetch=fetch,
-                            fetch_packets=packets,
-                            read_bytes=reads,
-                        )
+                        ).mapped(machine.chip, rows)
                         if not regs:
                             reg = inputs[0]
                             if any(
@@ -228,8 +221,7 @@ class Choices:
                                 unit,
                                 active_slices=slices,
                                 inter_slice=inter,
-                                read_bytes=reads // parts,
-                            )
+                            ).mapped(machine.chip, rows)
                             prefix += (fill, body) * (parts - 1) + (fill,)
                         elif op.strip:
                             continue

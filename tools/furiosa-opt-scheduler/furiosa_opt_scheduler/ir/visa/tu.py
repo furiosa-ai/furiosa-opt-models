@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from ...machine import Chip
 from .. import work as wk
 from ..mapping import Scalar
 from .broadcast import parse_broadcast
-from .schema import RawTensorOp, RawVisaShape, VisaBroadcast, VisaRegion
+from .schema import RawTensorOp, RawVisaShape, VisaAxisLevel, VisaBroadcast, VisaRegion
 
 __all__ = ["lower_tu", "shape_axes"]
 
@@ -62,20 +63,21 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
         has_p = bool(c_sh and ("Partitioning" in c_sh.mappings or "Slice" in c_sh.mappings))
         act_sl = c_sh.slice_counts()[0] if has_p and c_sh is not None else 0
         fused = sw[0] if len(sw) == 1 and sw[0].unit is unit else None
-        dpe: tuple[wk.Item, ...] = (
-            wk.Dpe(
-                origin,
-                elems_of(c_sh),
-                c_dt,
-                unit,
-                active_slices=act_sl if 0 < act_sl < 512 else None,
-                axes=shape_axes(ca.computation_shape, ca.input_shape, args.output_shape),
-                inter_slice=bool(va and va.is_inter_slice()),
-                fetch=fused,
-                uses_ve=bool(va and (va.vau is not None or va.is_inter_slice())),
-            ),
+        chip = Chip()
+        dpe = wk.Dpe(
+            origin,
+            elems_of(c_sh),
+            c_dt,
+            unit,
+            active_slices=act_sl if 0 < act_sl < chip.slices else None,
+            axes=shape_axes(ca.computation_shape, ca.input_shape, args.output_shape),
+            inter_slice=bool(va and va.is_inter_slice()),
+            fetch=fused,
+            uses_ve=bool(va and (va.vau is not None or va.is_inter_slice())),
         )
-        return dpe if fused is not None else (*sw, *dpe)
+        if c_sh and (rows := c_sh.mappings.get(VisaAxisLevel.TRF_MAC_ROWS)) and rows.active_size():
+            dpe = dpe.mapped(chip, rows.active_size())
+        return (dpe,) if fused is not None else (*sw, dpe)
     vrf_raw = op.inputs.get("vrf_inputs") if isinstance(op.inputs, dict) else None
     vrf_slots = len(vrf_raw) if isinstance(vrf_raw, tuple) else 0
     ve_active = va is not None and (
