@@ -7,14 +7,16 @@ import time
 import pytest
 
 from furiosa_opt_scheduler.cost.fabric import simulate_fluid
-from furiosa_opt_scheduler.cost.visa_events import build_event_graph
+from furiosa_opt_scheduler.cost.visa_events import Unroller, build_event_graph, takes_then
 from furiosa_opt_scheduler.cost.visa_fold import (
     FoldedCost,
+    Folder,
     FoldGraph,
     FoldSpan,
     price_resolved_stmts,
     simulate_folded,
 )
+from furiosa_opt_scheduler.cost.visa_fold_graph import Composer
 from furiosa_opt_scheduler.ir import work as wk
 from furiosa_opt_scheduler.ir.mapping import Scalar
 from furiosa_opt_scheduler.ir.visa.program import (
@@ -214,6 +216,42 @@ def test_small_loops_preserve_exact_unrolled_cost(trips: int) -> None:
     got = price_resolved_stmts(stmts, MACHINE, COMPILER)
     assert isinstance(got, Ok), got
     assert_cost_matches(got.value, reference_cost(stmts), rel=1e-12)
+
+
+@pytest.mark.parametrize("width", [2, 3])
+@pytest.mark.parametrize("trips", range(7))
+@pytest.mark.parametrize("initial", [10, 20])
+def test_exit_rotation(width: int, trips: int, initial: int) -> None:
+    """A rotation preserves each input's identity, including across consecutive runs."""
+    phis = tuple((20 + i, initial + i, 20 + (i + 1) % width) for i in range(width))
+    stmts = (ProgFor(0, trips, (), phis),)
+    exact, folded = Unroller({}), Composer(takes_then)
+    inputs = range(initial, initial + width)
+    exact.slots(inputs)
+    folded.slots(inputs)
+
+    exact.walk(stmts, ())
+    blocks = Folder(MACHINE, COMPILER, {}).fold_stmts(stmts)
+    assert isinstance(blocks, Ok), blocks
+    folded.walk(blocks.value)
+
+    for lhs, _, _ in phis:
+        assert folded.bound[lhs] == exact.bound[lhs]
+
+
+def test_exit_sources() -> None:
+    """A carried selection keeps both external inputs and distinct generations of a fresh result."""
+    body = (ProgCmd(1, "load", (), (read(MIB),), defs=(30,)),)
+    phis = ((20, 10, 21), (21, 11, 22), (22, 12, 23), (23, 13, 30), (20, 10, 10))
+    stmts = (ProgFor(0, 5, body, phis),)
+    blocks = Folder(MACHINE, COMPILER, {}).fold_stmts(stmts)
+    assert isinstance(blocks, Ok), blocks
+    folded = Composer(takes_then)
+    folded.walk(blocks.value)
+    assert set(folded.bound[10]) <= set(folded.bound[20])
+    assert set(folded.bound[20]).isdisjoint(folded.slots((11, 12, 13)))
+    assert len(folded.slots((20, 21, 22, 23))) == 5
+    assert folded.bound[23] == folded.bound[30]
 
 
 def test_parallel_sibling_engine_overlaps_folded_loop() -> None:

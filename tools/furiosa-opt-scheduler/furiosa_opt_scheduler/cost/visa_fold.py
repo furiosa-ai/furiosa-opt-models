@@ -161,6 +161,7 @@ class Folder:
             lo = min(extrap(r2l, r3l, dt_lo), cap_lo)
             hi = min(extrap(r2h, r3h, dt_hi), cap_hi)
             reads.append(ReadUse(var, eng, lo, hi))
+        c3.advance(FoldCtrl(e3_n, raw_body, loop.phis))
         return Ok(c3.to_block(wins, tuple(reads)))
 
     @staticmethod

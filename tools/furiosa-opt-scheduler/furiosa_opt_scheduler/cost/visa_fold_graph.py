@@ -34,6 +34,7 @@ class ExitDef:
     var: int
     slot: int
     engine: Engine | None
+    position: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,8 +159,27 @@ class Composer:
                 self.edges.update(((src, dst), None) for src in prior_rw[sid] for dst in dsts)
                 self.writers[sid], self.readers[sid] = dsts, set()
                 self.slot_eng[sid] = engs[0] if len(engs) == 1 else None
-        for var, ext_refs in blk.aliases:
-            self.bound[var] = self.slots(ext_refs)
+        self.bind_exits(blk, eng_node)
+
+    def advance(self, loop: FoldCtrl) -> None:
+        """Raise the simultaneous body and back-edge assignment to the remaining trip count."""
+        if not loop.phis:
+            return
+        step = Composer(self.takes_then)
+        step.walk(loop.body)
+        step.bind(loop.phis, 2)
+        trips = loop.trips
+        while trips > 0:
+            block = step.to_block({}, ())
+            if trips & 1:
+                self.bind_exits(block, {})
+            trips >>= 1
+            if trips:
+                step.bind_exits(block, {})
+
+    def bind_exits(self, blk: FoldBlock, eng_node: PyMapping[Engine, int]) -> None:
+        # A later run can reuse its own inputs as phi destinations, so commit all exits together.
+        exits = {v: [self.slots((ref,)) for ref in refs] for v, refs in blk.aliases}
         inner_map: dict[int, int] = {}
         for ex in blk.defs:
             if ex.slot not in inner_map:
@@ -169,7 +189,9 @@ class Composer:
                     (eng_node[ex_eng],) if ex_eng is not None and ex_eng in eng_node else ()
                 )
                 self.slot_eng[sid] = ex_eng
-            self.bound[ex.var] = (inner_map[ex.slot],)
+            exits.setdefault(ex.var, []).insert(ex.position, (inner_map[ex.slot],))
+        for var, groups in exits.items():
+            self.bound[var] = tuple(dict.fromkeys(s for group in groups for s in group))
 
     def walk(self, stmts: tuple[FoldStmt, ...]) -> None:
         for st in stmts:
@@ -223,10 +245,10 @@ class Composer:
         for var, sids in self.bound.items():
             if len(sids) == 1 and self.ext_vars.get(sids[0]) == var:
                 continue
-            if all(s in self.ext_vars for s in sids):
-                aliases.append((var, tuple(self.ext_vars[s] for s in sids)))
-            else:
-                first = next(s for s in sids if s not in self.ext_vars)
-                defs.append(ExitDef(var, first, self.slot_eng.get(first)))
+            if refs := tuple(self.ext_vars[s] for s in sids if s in self.ext_vars):
+                aliases.append((var, refs))
+            for i, sid in enumerate(sids):
+                if sid not in self.ext_vars:
+                    defs.append(ExitDef(var, sid, self.slot_eng.get(sid), i))
         muts = tuple((v, tuple(es)) for v, es in self.mut_engs.items())
         return FoldBlock(tuple(wins.items()), reads, muts, tuple(aliases), tuple(defs))
