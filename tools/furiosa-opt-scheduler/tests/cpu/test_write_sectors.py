@@ -4,10 +4,11 @@ import pytest
 
 from furiosa_opt_scheduler.cost.duration import duration
 from furiosa_opt_scheduler.cost.fabric_profile import ItemProfile
-from furiosa_opt_scheduler.ir.mapping import Modulo, Pair, Stride, Symbol, contiguous_run
+from furiosa_opt_scheduler.ir.mapping import Broadcast, Modulo, Pair, Stride, Symbol, contiguous_run
 from furiosa_opt_scheduler.ir.visa.arms import write_burst
-from furiosa_opt_scheduler.ir.visa.schema import RawVisaShape
-from furiosa_opt_scheduler.ir.work import Engine, Hbm, HbmDirection
+from furiosa_opt_scheduler.ir.visa.dma import lower_dma
+from furiosa_opt_scheduler.ir.visa.schema import RawTensorOp, RawVisaShape
+from furiosa_opt_scheduler.ir.work import Engine, Hbm, HbmDirection, Link
 from furiosa_opt_scheduler.machine import Machine, MemoryContention
 
 
@@ -47,3 +48,37 @@ def test_split_burst() -> None:
     assert contiguous_run(lane, Modulo(inner=packed, modulo=40)) == 40
     assert contiguous_run(block, Pair(left=lane, right=row)) == 1
     assert contiguous_run(Stride(inner=packed, stride=80), row) == 256
+
+
+@pytest.mark.parametrize("source, channel", [("Sram", Engine.TDMA), ("Dram", Engine.PDMA)])
+def test_gather_egress(source: str, channel: Engine) -> None:
+    """Replicating shards sends only remote bytes and does not perform a peer swap."""
+    chip = Symbol(symbol="C", size=2)
+    lane = Symbol(symbol="X", size=655360)
+    src = RawVisaShape(mappings={"Chip": chip, "InSlice": lane})
+    dst = RawVisaShape(mappings={"Chip": Broadcast(size=2), "InSlice": Pair(left=chip, right=lane)})
+    op = RawTensorOp.model_validate(
+        {
+            "dma_engine_type": channel.value,
+            "args": {
+                "input_buffer_type": source,
+                "output_buffer_type": "Dram",
+                "input_shape": src,
+                "output_shape": dst,
+                "input_element_type": "Int8",
+            },
+        }
+    )
+    items = lower_dma(op, "gather", 2)
+    assert sum(isinstance(it, Hbm) for it in items) == int(source == "Sram")
+    (link,) = [it for it in items if isinstance(it, Link)]
+    assert (link.bytes_count, link.channel) == (lane.size, channel)
+    if channel is Engine.TDMA:
+        local = ItemProfile.of(items[0], Machine(chips=2))
+        assert ItemProfile.of(link, Machine(chips=2)).locks & local.locks
+    if channel is Engine.PDMA:
+        machine = Machine(chips=2)
+        bus = machine.interconnect
+        assert duration(link, MemoryContention.UNCONTENDED, machine) == (
+            lane.size / bus.rate.capped(bus.peak) + bus.sync.interval
+        )

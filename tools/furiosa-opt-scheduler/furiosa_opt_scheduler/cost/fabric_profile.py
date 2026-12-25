@@ -95,6 +95,8 @@ class ItemProfile:
                 )
             case work.Link():
                 mask |= ENG_BIT[Engine.MAIN] if item.channel is Engine.TDMA else 0
+                if item.kind is work.LinkKind.ALL_GATHER:
+                    mask |= ENG_BIT[item.channel]
                 if item.bytes_count > 0:
                     hbm_b, is_rd, is_wr = float(item.bytes_count), True, True
                     dm_b = float(item.bytes_count) if item.channel is Engine.TDMA else 0.0

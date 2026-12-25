@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 
 from .. import work as wk
-from ..mapping import Mapping, Scalar
+from ..mapping import Broadcast, Mapping, Resize, Scalar
 from . import schema as vs
 from .arms import write_burst
 from .broadcast import Placement, RemapLayout
@@ -55,13 +55,27 @@ def lower_dma(op: RawTensorOp, origin: str, chips: int) -> tuple[wk.Item, ...]:
     o_et = args.output_element_type or args.input_element_type
     out_b, out_sl = bytes_of(args.output_shape, o_et)
     hbm_ch = resolve_dma_engine(eng, wk.Engine.TDMA)
+    ic, oc = chip_of(args.input_shape), chip_of(args.output_shape)
+    gather = (
+        chips > 1
+        and ic is not None
+        and bool(ic.axes())
+        and isinstance(oc, Broadcast | Resize)
+        and not oc.axes()
+        and oc.active_size() > 1
+        and out_b == total_b * oc.active_size()
+    )
     match (args.input_buffer_type, args.output_buffer_type):
         case (VisaRegion.DRAM, VisaRegion.DRAM):
-            ic, oc = chip_of(args.input_shape), chip_of(args.output_shape)
             if chips > 1 and ic is not None and oc is not None and ic != oc:
                 egress = out_b - total_b if out_b > total_b else total_b
                 link_ch = resolve_dma_engine(eng, wk.Engine.PDMA)
-                return (wk.Link(origin, egress, chips, wk.LinkKind.PCIE, link_ch, ax),)
+                kind = (
+                    wk.LinkKind.ALL_GATHER
+                    if gather and link_ch is wk.Engine.PDMA
+                    else wk.LinkKind.PCIE
+                )
+                return (wk.Link(origin, egress, chips, kind, link_ch, ax),)
             return (wk.Hbm(origin, total_b, max(slice_b, 1), wk.HbmDirection.RW, hbm_ch, axes=ax),)
         case (VisaRegion.DRAM, _):
             pl = Placement.of(args.output_shape)
@@ -84,10 +98,15 @@ def lower_dma(op: RawTensorOp, origin: str, chips: int) -> tuple[wk.Item, ...]:
             burst = write_burst(
                 args.input_shape, args.output_shape, args.input_element_type, slice_b
             )
-            return (wk.Hbm(
+            local = wk.Hbm(
                 origin, total_b, burst, wk.HbmDirection.WRITE, hbm_ch,
                 pl.clusters, pl.pes, pl.slices, reps, axes=ax,
-            ),)  # fmt: skip
+            )  # fmt: skip
+            if gather:
+                return local, wk.Link(
+                    origin, out_b - total_b, chips, wk.LinkKind.ALL_GATHER, hbm_ch, ax
+                )
+            return (local,)
         case _:
             rm = RemapLayout.between(args.input_shape, args.output_shape)
             fanout = max(1, out_b // total_b) if total_b > 0 and out_b > total_b else 1
