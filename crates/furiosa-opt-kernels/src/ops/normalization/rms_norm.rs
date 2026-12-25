@@ -5,7 +5,7 @@ use crate::Module;
 use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::pointwise::{Flat, add::Add};
 use crate::tensor::form::Weight;
-use crate::tensor::map::SizeOf;
+use crate::tensor::map::{ConstMapping, SizeOf};
 use crate::tensor::{axis::Single, live::Live, scalar};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -223,11 +223,17 @@ impl<Width: AxisName, Half: Count, Part: Count> SliceReduce<Width, Part>
     const CROSS_CLUSTER: bool = Half::SIZE < Width::SIZE;
 }
 
-impl<Width: AxisName, Part: Count, Outer: M, Inner: SliceReduce<Width, Part>>
+impl<Width: AxisName, Part: Count, Outer: ConstMapping, Inner: SliceReduce<Width, Part>>
     SliceReduce<Width, Part> for Pair<Outer, Inner>
 {
     type Reduced = Pair<Outer, Inner::Reduced>;
-    const CROSS_CLUSTER: bool = Inner::CROSS_CLUSTER;
+    const CROSS_CLUSTER: bool = {
+        assert!(
+            !Outer::MAP.has_copies(),
+            "a slice reduction also adds the copies of a row, so pad its slices instead"
+        );
+        Inner::CROSS_CLUSTER
+    };
 }
 
 #[derive(Clone, Debug)]
