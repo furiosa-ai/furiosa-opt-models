@@ -2890,33 +2890,34 @@ pub mod group {
             }
             for wave in 0..live {
                 type Halves = m![Tile / (Tile / 2)];
-                type Copies = m![Tile % (Tile / 2), 512 / Tile];
+                type Copies = m![Tile % (Tile / 2) / 2, 1024 / Tile];
                 let (rotation, start) = (&mut *coefficients, wave * Tile::SIZE);
                 let positions = positions
                     .view()
                     .tile::<m![All], { Tile::SIZE }, m![All = { Tile::SIZE } # All]>(start);
-                // SAFETY: the window's rows are the wave's, in order.
-                let positions: DmTensor<i32, Chip, Halves, Copies, m![1 # 2]> =
+                // Two positions a slice fill a DMA word. SAFETY: the window's rows are the wave's,
+                // in order.
+                let positions: DmTensor<i32, Chip, Halves, Copies, m![Tile % 2]> =
                     unsafe { positions.reshape::<Chip, m![Tile # All]>() }.to_dm(&mut context.tdma);
                 let coefficients: DmTensor<
                     bf16,
                     Chip,
                     Halves,
                     Copies,
-                    m![Half, OutputHalf, InputHalf],
+                    m![Tile % 2, Half, OutputHalf, InputHalf],
                 > = self.frequency.table().dma_gather_unscaled(&positions);
                 let coefficients: DmTensor<
                     bf16,
                     Chip,
                     Halves,
                     Copies,
-                    m![OutputHalf, InputHalf, Half],
+                    m![Tile % 2, OutputHalf, InputHalf, Half],
                 > = context
                     .main
                     .begin(coefficients.view())
-                    .fetch::<m![Half], m![OutputHalf, InputHalf]>()
-                    .collect::<m![Half], m![(OutputHalf, InputHalf) # 16]>()
-                    .transpose::<m![Half / 4, OutputHalf, InputHalf], m![Half % 4 # 16]>()
+                    .fetch::<m![Tile % 2, Half], m![OutputHalf, InputHalf]>()
+                    .collect::<m![Tile % 2, Half], m![(OutputHalf, InputHalf) # 16]>()
+                    .transpose::<m![Tile % 2, Half / 4, OutputHalf, InputHalf], m![Half % 4 # 16]>()
                     .commit_trim::<m![Half % 4]>()
                     .commit();
                 coefficients.view().to_hbm_view(
