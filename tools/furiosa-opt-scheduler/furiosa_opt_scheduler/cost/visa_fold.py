@@ -7,7 +7,7 @@ from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass, replace
 
 from ..ir.visa.program import ProgBranch, ProgCmd, ProgFor, ProgStmt, VisaProgram
-from ..ir.work import Engine, Link, LinkKind
+from ..ir.work import Engine, Hbm, HbmDirection, Link, LinkKind
 from ..machine import Compiler, Interval, Machine
 from ..result import Err, Ok, Result
 from .fabric import simulate_fluid
@@ -18,6 +18,7 @@ from .visa_fold_sim import EngineWindow, FoldGraph, FoldSpan, simulate_folded
 __all__ = ["FoldGraph", "FoldSpan", "FoldedCost", "price_resolved_stmts", "simulate_folded"]
 
 FOLD_THRESHOLD = 3
+MAX_REPLAY_EVENTS = 65_536
 FlatOut = tuple[Interval, dict[Engine, EngineWindow], dict[int, tuple[float, float]], int]
 ReadMap = dict[tuple[int, Engine | None], tuple[float, float]]
 
@@ -91,7 +92,8 @@ class Folder:
 
     def fold_loop(self, loop: ProgFor) -> Result[FoldBlock, str]:
         # Separate engine windows lose simultaneous channel and link ownership.
-        flat_body = not self.has_large(loop.body) or self.coupled(loop.body)
+        coupled = self.coupled(loop.body)
+        flat_body = coupled or not self.has_large(loop.body)
         if flat_body:
             raw_body: tuple[FoldStmt, ...] = loop.body
         else:
@@ -102,27 +104,40 @@ class Folder:
         def eval_k(
             k: int,
         ) -> Result[tuple[Interval, dict[Engine, EngineWindow], ReadMap, Composer], str]:
+            probe = (replace(loop, trips=k),)
             if flat_body:
-                probe = (ProgFor(loop.axis_var, k, loop.body, loop.phis),)
                 if isinstance(ran := self.run_flat(probe), Err):
                     return ran
                 tot, wins, st_ends, _ = ran.value
                 comp = Composer(takes_then, st_ends)
-                comp.bind(loop.phis, 1)
-                for _ in range(k):
-                    comp.walk(raw_body)
-                    comp.bind(loop.phis, 2)
+                comp.walk(probe)
                 return Ok((tot, wins, comp.resolved_reads(None), comp))
             comp = Composer(takes_then)
-            comp.bind(loop.phis, 1)
-            for _ in range(k):
-                comp.walk(raw_body)
-                comp.bind(loop.phis, 2)
+            comp.walk((FoldCtrl(k, raw_body, loop.phis),))
             g = FoldGraph(tuple(comp.nodes), tuple(comp.edges), tuple(comp.delayed), 0)
             if isinstance(sim := simulate_folded(g), Err):
                 return sim
             tot, wins, ends = sim.value
             return Ok((tot, wins, comp.resolved_reads(ends), comp))
+
+        if coupled and loop.trips <= MAX_REPLAY_EVENTS:
+            probe = VisaProgram("", self.machine.chips, (), (replace(loop, trips=2),))
+            if isinstance(pair := build_event_graph(probe, {}, self.runtime), Err):
+                return pair
+            events = pair.value.events
+            # Gather reuse can shift channel contention between trips, invalidating a fixed slope.
+            if len(events) * loop.trips <= 2 * MAX_REPLAY_EVENTS and any(
+                events[a].coord[0] != events[b].coord[0]
+                and isinstance(src := events[a].item, Hbm)
+                and src.direction is HbmDirection.GATHER
+                and isinstance(dst := events[b].item, Hbm)
+                and dst.direction is HbmDirection.WRITE
+                for a, b in pair.value.edges
+            ):
+                if isinstance(full := eval_k(loop.trips), Err):
+                    return full
+                _, windows, done, comp = full.value
+                return Ok(comp.to_block(windows, tuple(ReadUse(*k, *v) for k, v in done.items())))
 
         if isinstance(r2 := eval_k(2), Err):
             return r2
@@ -200,9 +215,7 @@ class Folder:
             _, wins, st_ends, _ = ran.value
             comp = Composer(takes_then, st_ends)
             comp.walk(seg)
-            reads = tuple(
-                ReadUse(v, e, lo, hi) for (v, e), (lo, hi) in comp.resolved_reads(None).items()
-            )
+            reads = tuple(ReadUse(*k, *v) for k, v in comp.resolved_reads(None).items())
             out.append(comp.to_block(wins, reads))
             return Ok(None)
 

@@ -254,6 +254,25 @@ def test_exit_sources() -> None:
     assert folded.bound[23] == folded.bound[30]
 
 
+def test_gather_reuse() -> None:
+    """The next table write waits for Gather while the previous result crosses the link."""
+    store = wk.Hbm("store", 655360, 1280, HbmDirection.WRITE, Engine.TDMA)
+    gather = wk.Hbm("gather", 655360, 1280, HbmDirection.GATHER, Engine.TDMA)
+    send = wk.Link("peer", 655360, 2, wk.LinkKind.ALL_GATHER, Engine.PDMA)
+    body = (
+        ProgCmd(0, "store", (), (store,), mutates=(20,)),
+        ProgCmd(1, "gather", (), (gather,), uses=(20,), defs=(30,)),
+        ProgCmd(2, "mac", (), (dpe(500_000_000),), uses=(30,), defs=(31,)),
+        ProgCmd(3, "send", (), (send,), uses=(31,)),
+    )
+    loop = (ProgFor(0, 8, body, ((20, 10, 20),)),)
+    folder = Folder(Machine(chips=2), Compiler.implicit_zero(), {})
+    folded = folder.price(loop)
+    exact = folder.run_flat(loop)
+    assert isinstance(folded, Ok) and isinstance(exact, Ok)
+    assert folded.value.total == exact.value[0]
+
+
 def test_parallel_sibling_engine_overlaps_folded_loop() -> None:
     """An independent PDMA command runs concurrently with a folded MAIN-only loop."""
     loop_body = (
