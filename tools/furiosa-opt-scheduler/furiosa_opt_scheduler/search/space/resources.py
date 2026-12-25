@@ -1,0 +1,77 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import NamedTuple
+
+from ...cost.duration import duration
+from ...cost.fabric_profile import BIT_SWITCH, BIT_VE, ENG_BIT, ItemProfile
+from ...ir import work
+from ...ir.plan import Decided, Op
+from ...machine import Machine, MemoryContention
+from .legality import Placement
+
+__all__ = ["Resources", "Candidate"]
+
+
+class Resources(NamedTuple):
+    main: float
+    sub: float
+    tdma: float
+    pdma: float
+    pcie: float
+    cp: float
+    hbm: float
+    dm_port: float
+    switch: float
+    ve: float
+    dm_peak: int
+
+    @classmethod
+    def measure(cls, items: tuple[work.Item, ...], machine: Machine, peak: int) -> Resources:
+        busy = dict.fromkeys(work.Engine, 0.0)
+        cp = hbm = dm = switch = ve = 0.0
+        for item in items:
+            profile = ItemProfile.of(item, machine)
+            solo = duration(item, MemoryContention.UNCONTENDED, machine).lower.microseconds
+            for engine, bit in ENG_BIT.items():
+                if profile.locks & bit:
+                    busy[engine] += solo
+            cp += min(solo, profile.hold.lower.microseconds)
+            hbm += profile.hbm_bytes
+            dm += (
+                profile.dm_bytes
+                + profile.dpe_slices
+                * machine.chip.cluster.pe.sram.slice_bw_bytes_per_cycle
+                * machine.chip.tcp_clock
+                * 1e-6
+                * max(0, solo - profile.launch.lower.microseconds)
+            )
+            if profile.locks & BIT_SWITCH:
+                switch += solo
+            if profile.locks & BIT_VE:
+                ve += solo
+        return cls(
+            busy[work.Engine.MAIN],
+            busy[work.Engine.SUB],
+            busy[work.Engine.TDMA],
+            busy[work.Engine.PDMA],
+            busy[work.Engine.PCIE],
+            cp,
+            hbm,
+            dm,
+            switch,
+            ve,
+            peak,
+        )
+
+    def dominates(self, other: Resources) -> bool:
+        return all(a <= b for a, b in zip(self, other, strict=True)) and self != other
+
+
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    op: Op[Decided]
+    inputs: tuple[Placement, ...]
+    outputs: tuple[Placement, ...]
+    items: tuple[work.Item, ...]
+    resources: Resources
