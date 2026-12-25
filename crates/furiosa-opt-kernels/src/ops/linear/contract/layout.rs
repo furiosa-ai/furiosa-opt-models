@@ -160,6 +160,23 @@ impl<W: WeightDmElem, T: ActTrfElem, const ELEM_BYTES: usize> AxisName
     };
 }
 
+/// Inputs of an unsplit packet: a DPE chunk, or a flit where a slice's `K` is not whole chunks
+/// and only split packets run.
+#[derive(Clone, Debug)]
+pub(super) struct Unsplit<K, const ELEM_BYTES: usize>(PhantomData<fn() -> K>);
+
+impl<K: M + 'static, const ELEM_BYTES: usize> AxisName for Unsplit<K, ELEM_BYTES> {
+    const NAME: Ident = Ident::new("Unsplit");
+    const SIZE: usize = {
+        let chunk = DPE_CHUNK_BYTES / ELEM_BYTES;
+        if K::SIZE.is_multiple_of(chunk) {
+            chunk
+        } else {
+            chunk / 2
+        }
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DstOrder {
     RowMajor,
