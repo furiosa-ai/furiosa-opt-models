@@ -267,13 +267,14 @@ impl<
     X: M,
     C: M,
     S: M,
+    E: M,
     KBlk: AxisName,
     Head: AxisName,
     Pad: Count + 'static,
     const KIND: PaddingKind,
 >
     Module<(
-        &'a DmTensor<bf16, X, C, S, m![KBlk, Head]>,
+        &'a DmTensor<bf16, X, C, S, E>,
         DmTensorViewMut<'b, bf16, X, C, S, Pair<Padding<Symbol<Head>, Pad, KIND>, Symbol<KBlk>>>,
     )>
     for Transpose2d<
@@ -283,11 +284,12 @@ impl<
 {
     type Output = ();
 
+    /// `input` may hold its rows and columns in any order of eight-byte pieces.
     fn forward(
         &self,
         device: &mut Device,
         (input, dst): (
-            &'a DmTensor<bf16, X, C, S, m![KBlk, Head]>,
+            &'a DmTensor<bf16, X, C, S, E>,
             DmTensorViewMut<
                 'b,
                 bf16,
@@ -316,5 +318,63 @@ impl<
             .transpose::<m![Head / 16, KBlk / 4, Head % 16], m![KBlk % 4 # 16]>()
             .commit_trim::<m![KBlk % 4]>()
             .commit_view(dst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Transpose2d;
+    use crate::Module;
+    use crate::ops::{
+        method::{Direct, Sub},
+        normalization::tests::random,
+    };
+    use crate::tests::DEVICE;
+    use furiosa_opt_std::{prelude::*, runtime::launch};
+
+    axes![Lane = 128, Padded = 136, Key = 80];
+    type Squares = m![Key / 8, Lane / 8, Key % 8, Lane % 8];
+    type Columns =
+        Pair<Padding<Symbol<Lane>, Symbol<Padded>, { PaddingKind::Bottom }>, Symbol<Key>>;
+    type Turned = DmTensor<bf16, m![1], m![1 # 2], m![1 # 256], Columns>;
+
+    #[device(chip = 1)]
+    fn turn(
+        device: &mut Device,
+        squares: &HbmTensor<bf16, m![1], Squares>,
+    ) -> HbmTensor<bf16, m![1], Columns> {
+        let squares: DmTensor<bf16, m![1], m![1 # 2], m![1 # 256], Squares> =
+            squares.to_dm(&mut device.tdma);
+        let mut turned = Turned::new();
+        Transpose2d::<Turned, Direct<Sub>>::new()
+            .forward(&mut *device, (&squares, turned.view_mut()));
+        turned.to_hbm(&mut device.tdma)
+    }
+
+    /// Rows stored in eight-by-eight squares come out as whole columns.
+    #[tokio::test(flavor = "current_thread")]
+    async fn turns_squares_into_columns() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(turn.topology());
+        let rows = random(80 * 128, 7);
+        let squares = HostTensor::<bf16, m![Key, Lane]>::from_vec(rows.iter().copied())
+            .to_hbm::<m![1], Squares>(&mut device.pdma)
+            .await
+            .unwrap();
+        let columns = launch(turn, (&mut device, &squares))
+            .await
+            .unwrap()
+            .to_host::<m![Lane, Key]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (at, value) in columns.iter().enumerate() {
+            let (lane, key) = (at / 80, at % 80);
+            assert_eq!(
+                value.to_bits(),
+                rows[key * 128 + lane].to_bits(),
+                "lane {lane}, key {key}"
+            );
+        }
     }
 }
