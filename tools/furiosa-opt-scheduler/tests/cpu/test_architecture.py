@@ -28,6 +28,12 @@ FORBIDDEN_TERMS: tuple[str, ...] = tuple(
     )
 )
 LEGACY_PATHS: tuple[str, ...] = (
+    "furiosa_opt_scheduler/ir/schedule",
+    "furiosa_opt_scheduler/ir/rl",
+    "furiosa_opt_scheduler/cost/timeline.py",
+    "furiosa_opt_scheduler/search/solver",
+    "furiosa_opt_scheduler/search/program",
+    "schema/schedule-ir.schema.json",
     "furiosa_opt_scheduler/command",
     "furiosa_opt_scheduler/diagnose",
     "furiosa_opt_scheduler/schedule",
@@ -229,6 +235,28 @@ def test_layer_isolation() -> None:
         top = rel.parts[0]
         tree = parse_ast(path)
         imports = imported_targets(path, tree)
+        layers = ("machine", "ir", "cost", "search", "cli")
+        if top in layers and imports.intersection(layers[layers.index(top) + 1 :]):
+            violations.append(f"{rel}: imports an upper layer")
+        for term in (
+            "ScheduleIr",
+            "Quote",
+            "RlIr",
+            "RLIR",
+            "JoinArms",
+            "JoinPath",
+            "AltOrigin",
+            "branch_page_split",
+            "Compiler.rngd",
+            "extra_sync",
+            "sub_ve_scale",
+            "ir.schedule",
+            "ir.rl",
+            "--schedule",
+            "MAX_FIXED_POINT_ITERS",
+        ):
+            if term in path.read_text():
+                violations.append(f"{rel}: retired {term}")
         if top in ("structures", "optimization", "result.py", "space.py"):
             bad = sorted(imports & DOMAIN_LAYERS)
             if bad:
@@ -418,18 +446,7 @@ def test_zero_legacy_or_temporary_naming() -> None:
 
 def test_tcb_isolation_and_pipeline_result_discipline() -> None:
     """Independent TCB never imports solver/csp/ortools; pipeline has zero `raise ValueError`."""
-    tcb_files = (
-        "search/certify.py",
-        "search/certify_bind.py",
-        "search/check.py",
-        "search/check_edges.py",
-        "search/certificate.py",
-        "search/branch.py",
-        "search/program/law.py",
-        "search/program/model.py",
-        "search/program/records.py",
-        "search/program/solution.py",
-    )
+    tcb_files = ("search/certificate.py",)
     tcb_bad: list[str] = []
     banned_tcb_subs = ("solver", "csp", "ortools", "frontier", "tensor", "transfer", "method")
     for rel_cert in tcb_files:
@@ -459,14 +476,6 @@ def test_tcb_isolation_and_pipeline_result_discipline() -> None:
                     tcb_bad.append(f"{rel_cert}: forbidden import from {mod!r}")
     assert not tcb_bad, f"TCB isolation violations: {tcb_bad}"
 
-    rw_tree = parse_ast(PKG_DIR / "ir/schedule/rewrite/__init__.py")
-    wildcards = [
-        node.lineno
-        for node in ast.walk(rw_tree)
-        if isinstance(node, ast.MatchAs) and node.name is None and node.pattern is None
-    ]
-    assert not wildcards, f"rewrite/__init__.py must match all Rewrite variants: {wildcards}"
-
     val_err_hits: list[str] = []
     for path in package_files():
         rel = path.relative_to(PKG_DIR)
@@ -491,7 +500,7 @@ def test_checker_transitive_solver_free_isolation() -> None:
     blocked = (
         "ortools",
         "furiosa_opt_scheduler.optimization",
-        "furiosa_opt_scheduler.search.solver",
+        "furiosa_opt_scheduler.search.solve",
         "furiosa_opt_scheduler.search.program.build",
         "furiosa_opt_scheduler.search.space.frontier",
         "furiosa_opt_scheduler.search.space.tensor",
@@ -511,22 +520,16 @@ def test_checker_transitive_solver_free_isolation() -> None:
             "sys.meta_path.insert(0, BlockSolverAndCatalog())",
             "import furiosa_opt_scheduler",
             "import furiosa_opt_scheduler.search",
-            "import furiosa_opt_scheduler.search.certify",
-            "import furiosa_opt_scheduler.search.certify_bind",
-            "import furiosa_opt_scheduler.search.check",
-            "import furiosa_opt_scheduler.search.check_edges",
-            "import furiosa_opt_scheduler.search.program",
+            "import furiosa_opt_scheduler.search.certificate",
             "for mod in list(sys.modules):",
             "    for pref in BLOCKED:",
             "        assert not (mod == pref or mod.startswith(pref + '.')), f'leaked {mod}'",
-            "assert callable(furiosa_opt_scheduler.solve)",
-            "assert callable(furiosa_opt_scheduler.search.solve)",
         )
     )
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT)
     proc = subprocess.run(
-        [sys.executable, "-c", probe],
+        [sys.executable, "-P", "-c", probe],
         capture_output=True,
         text=True,
         env=env,
@@ -535,3 +538,17 @@ def test_checker_transitive_solver_free_isolation() -> None:
     assert proc.returncode == 0, (
         f"checker imported solver transitively:\n{proc.stderr}\n{proc.stdout}"
     )
+
+
+def test_production_laws() -> None:
+    probe = "import sys,furiosa_opt_scheduler.cli; print(*sys.modules,sep='\\n')"
+    loaded = subprocess.check_output(
+        [sys.executable, "-P", "-c", probe], text=True, env={**os.environ, "PYTHONPATH": str(ROOT)}
+    ).splitlines()
+    for path in package_files():
+        rel = path.relative_to(PKG_DIR)
+        if (
+            rel.parts[0] in {"machine", "cost", "optimization", "search"}
+            and path.name != "__init__.py"
+        ):
+            assert ".".join(path.relative_to(ROOT).with_suffix("").parts) in loaded

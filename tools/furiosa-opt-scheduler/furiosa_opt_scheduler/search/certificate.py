@@ -1,60 +1,13 @@
-"""Neutral inductive `Proof`, `Certificate`, and `Outcome` ADTs shared by solver and certify."""
-
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import NamedTuple
+from itertools import product
+from typing import Literal, NamedTuple
 
-from ..cost.events import Shape
-from ..ir.schedule import ir as sc
-from ..ir.schedule import rewrite as rw
-from ..machine import Compiler, Duration, Machine
-from .program.law import ObjectiveMetric
-from .program.model import Program, Solution
-from .space.proof import AxisRange, Envelope
+from ..ir.plan import Decided, Plan, PlanError, Undecided
+from ..ir.schema import StrictModel
+from .space.domain import Choice, Domain, Timing, ticks
 
-__all__ = [
-    "Bounded", "Certificate", "LeafProof", "ModelInvalid", "Optimal", "Outcome",
-    "PartitionOutcome", "PartitionSolved", "Proof", "ProvenInfeasible", "PrunedCandidate",
-    "RegionOutcome", "RegionSolved", "RegretBound", "SplitProof", "Target", "Violations",
-    "envelope_bounds", "resolve_target", "slice_envelope",
-]  # fmt: skip
-
-
-@dataclass(frozen=True, slots=True)
-class Target:
-    """Target `Machine` hardware paired with explicit `Compiler` debt assumptions."""
-
-    machine: Machine
-    compiler: Compiler = field(default_factory=Compiler)
-    tolerance: float = 0.01
-
-
-def resolve_target(target: Machine | Target) -> Target:
-    """Normalizes a bare `Machine` or `Target` into `Target(machine, compiler)`."""
-    return target if isinstance(target, Target) else Target(target)
-
-
-@dataclass(frozen=True, slots=True)
-class Violations:
-    """`Monoid` collecting one or more verification or rewrite `Violation`s."""
-
-    items: tuple[sc.Violation, ...] = ()
-
-    @classmethod
-    def one(cls, rule: str, reason: str) -> Violations:
-        return cls((sc.Violation(rule, reason),))
-
-    def combine(self, other: Violations) -> Violations:
-        return Violations((*self.items, *other.items))
-
-
-@dataclass(frozen=True, slots=True)
-class RegretBound:
-    """Dimensionless minimax regret interval `[lower, upper]` (`0 <= lower <= upper`)."""
-
-    lower: float
-    upper: float
+__all__ = ["PrunedCandidate", "Proof", "Certificate", "certify"]
 
 
 class PrunedCandidate(NamedTuple):
@@ -65,130 +18,66 @@ class PrunedCandidate(NamedTuple):
     witness: str
 
 
-@dataclass(frozen=True, slots=True)
-class LeafProof:
-    """Inductive proof leaf: one single-regime envelope, replayable `derivation`, and `solution`."""
-
-    envelope: Envelope
-    derivation: tuple[rw.Rewrite, ...]
-    solution: Solution
-    corner_targets: tuple[tuple[Shape, Duration], ...] = ()
-    dual_lower: float = 0.0
-    primal_upper: float | None = None
-    metric: ObjectiveMetric = ObjectiveMetric.STEADY_STATE_PERIOD
-    layers: int = 1
-    scale: int = 1000
+class Stage(StrictModel):
+    lower_us: float
+    upper_us: float
 
 
-@dataclass(frozen=True, slots=True)
-class SplitProof:
-    """Inductive proof split: disjoint partition at `axis <= threshold` vs `> threshold`."""
-
-    axis: str
-    threshold: int
-    then_proof: Proof
-    else_proof: Proof
-
-
-Proof = LeafProof | SplitProof
+class Proof(Timing):
+    objective: Literal["fluid_midpoint_ps"] = "fluid_midpoint_ps"
+    domain: Literal["capture", "generated"]
+    lower_us: float
+    upper_us: float
+    breakdown: dict[str, Stage]
+    choice: Choice
+    feasible: int
+    pruned: tuple[PrunedCandidate, ...]
 
 
-@dataclass(frozen=True, slots=True)
-class Certificate:
-    """Unverified solver proof tree carrying global dual/primal bounds and pruned candidates."""
-
+class Certificate(StrictModel):
+    plan: Plan[Decided]
     proof: Proof
-    dual_lower: float
-    primal_upper: float
-    pruned: tuple[PrunedCandidate, ...] = ()
+
+    def verify(self, source: Plan[Undecided]) -> None:
+        if self != certify(source, self.proof.choice):
+            raise PlanError("certificate differs from independent replay")
 
 
-@dataclass(frozen=True, slots=True)
-class Optimal:
-    """Solver proved `dual_lower == primal_upper` across the modeled search space."""
-
-    schedule: sc.ScheduleIr
-    objective: float
-    certificate: Certificate
-
-
-@dataclass(frozen=True, slots=True)
-class Bounded:
-    """Budget exhausted with a legal schedule and sound `[dual_lower, primal_upper]` bound."""
-
-    schedule: sc.ScheduleIr
-    objective: RegretBound
-    certificate: Certificate
-
-
-@dataclass(frozen=True, slots=True)
-class ProvenInfeasible:
-    """Proven-unsatisfiable scheduling problem carrying conflict reasons."""
-
-    reasons: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class Unknown:
-    """Budget exhausted before finding a feasible schedule, preserving global dual bound."""
-
-    lower_bound: float
-
-
-@dataclass(frozen=True, slots=True)
-class ModelInvalid:
-    """Malformed scheduling problem rejected before or during solving."""
-
-    reason: str
-
-
-Outcome = Optimal | Bounded | ProvenInfeasible | Unknown | ModelInvalid
-
-
-@dataclass(frozen=True, slots=True)
-class RegionSolved:
-    """Solved single-regime loop-nest winner with combined derivation and bounds."""
-
-    schedule: sc.ScheduleIr
-    nest_schedule: sc.ScheduleIr
-    derivation: tuple[rw.Rewrite, ...]
-    program: Program
-    solution: Solution
-    dual_lower: float
-    primal_upper: float
-    optimal: bool
-    corner_targets: tuple[tuple[Shape, Duration], ...] = ()
-    pruned: tuple[PrunedCandidate, ...] = ()
-
-
-RegionOutcome = RegionSolved | ProvenInfeasible | Unknown | ModelInvalid
-
-
-@dataclass(frozen=True, slots=True)
-class PartitionSolved:
-    """Solved single- or multi-regime schedule paired with its inductive `Proof` tree."""
-
-    schedule: sc.ScheduleIr
-    proof: Proof
-    dual_lower: float
-    primal_upper: float
-    optimal: bool
-    pruned: tuple[PrunedCandidate, ...] = ()
-
-
-PartitionOutcome = PartitionSolved | ProvenInfeasible | Unknown | ModelInvalid
-
-
-def envelope_bounds(envelope: Envelope) -> dict[str, int]:
-    """Extracts per-axis maximum inclusive extents from `envelope`."""
-    return {entry.axis: entry.span.stop - 1 for entry in envelope.axes if len(entry.span) > 0}
-
-
-def slice_envelope(envelope: Envelope, axis_idx: int, span: range | int) -> Envelope:
-    """Replaces axis `axis_idx` in `envelope` with `span` (or singleton `[span, span + 1)`)."""
-    rng = range(span, span + 1) if isinstance(span, int) else span
-    axes = tuple(
-        AxisRange(entry.axis, rng) if idx == axis_idx else entry
-        for idx, entry in enumerate(envelope.axes)
+def certify(source: Plan[Undecided], choice: Choice) -> Certificate:
+    domain = Domain.of(source)
+    best: int | None = None
+    selected = None
+    feasible = 0
+    minima: dict[str, float] = {}
+    pruned: list[PrunedCandidate] = []
+    for key in product(*(range(len(row)) for row in domain.bounds)):
+        evaluated = domain.evaluate(key)
+        if evaluated is None:
+            pruned.append(
+                PrunedCandidate(str(key), "infeasible", "storage, dependency or layout conflict")
+            )
+            continue
+        timing = evaluated.timing
+        feasible += 1
+        cost = ticks(timing.us)
+        best = cost if best is None else min(best, cost)
+        for stage, us in timing.stages.items():
+            minima[stage] = min(us, minima.get(stage, us))
+        if choice == key:
+            selected = evaluated
+        else:
+            pruned.append(PrunedCandidate(str(key), "replayed", f"{cost} ps"))
+    if selected is None or best is None or ticks(selected.timing.us) != best:
+        raise PlanError("selected assignment is infeasible or not optimal")
+    win = selected.timing
+    proof = Proof(
+        **win.model_dump(),
+        domain="capture" if domain.replay else "generated",
+        lower_us=best / 1e6,
+        upper_us=ticks(win.us) / 1e6,
+        breakdown={s: Stage(lower_us=minima[s], upper_us=u) for s, u in win.stages.items()},
+        choice=choice,
+        feasible=feasible,
+        pruned=tuple(pruned),
     )
-    return Envelope(axes, envelope.launches)
+    return Certificate(plan=selected.plan, proof=proof)
