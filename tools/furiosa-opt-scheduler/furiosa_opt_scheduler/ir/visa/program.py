@@ -57,6 +57,7 @@ class Parser:
     params: PyMapping[int, int] = field(default_factory=dict[int, int])
     inputs: set[int] = field(default_factory=set)
     tensors: set[int] = field(default_factory=set)
+    extents: dict[int, int] = field(default_factory=dict)
     loops: set[int] = field(default_factory=set)
     enclosing: set[int] = field(default_factory=set)
     roots: Roots = field(default_factory=dict)
@@ -100,6 +101,7 @@ class Parser:
             case vs.RawScalarFromTensor(var=var, tensor=src, limit=limit):
                 if var is not None and src is not None:
                     self.bind(var, src)
+                    self.extents[var] = src
                     if limit is not None and not 0 <= self.scalars.get(var, 0) <= limit:
                         return Err(f"scalar {var}: value {self.scalars[var]} outside [0, {limit}]")
                 return Ok((replace(cmd, uses=rooted(self.roots, (src,))),))
@@ -219,6 +221,7 @@ class Parser:
         cond = parse_expr(raw.condition)
         var = cond.id if isinstance(cond, Var) else None
         choice = self.choice_of(meta) or (self.choice_vars.get(var) if var is not None else None)
+        used = frozenset[int]()
         if choice is None and isinstance(raw.condition, vs.RawForBound):
             used = scalar_vars(raw.condition.model_dump(mode="json", by_alias=True))
             self.inputs.update(used)
@@ -230,7 +233,8 @@ class Parser:
             return no
         if isinstance(phis := self.phis(raw.phi_functions), Err):
             return phis
-        return Ok((ProgBranch(choice, var, yes.value, no.value, phis.value, cond),))
+        params = tuple((v, self.extents[v]) for v in sorted(used & self.extents.keys()))
+        return Ok((ProgBranch(choice, var, yes.value, no.value, phis.value, cond, params),))
 
 
 def parse_visa_program(

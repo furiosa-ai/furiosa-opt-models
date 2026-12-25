@@ -21,6 +21,7 @@ from ..ir.visa.program import (
     VisaProgram,
     resolve_program,
 )
+from ..ir.visa.program_tree import MissingParameter
 from ..result import Err, Ok, Result
 from ..structures.interval import DemandSpan, peak_load
 from .events import Coord, Event, EventGraph
@@ -132,6 +133,9 @@ def bind_control(
                             st = replace(st, condition=Const(value))
                         case Err(error) if error.site < 0:
                             return Err(error.reason)
+                        case Err(error) if error.site in dict(st.parameters):
+                            src = dict(st.parameters)[error.site]
+                            return Err(MissingParameter(f"branch requires parameter tensor {src}"))
                         case Err():
                             pass
                 taken = takes_then(st)

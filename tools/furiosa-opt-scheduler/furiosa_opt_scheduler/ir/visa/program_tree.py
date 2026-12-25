@@ -11,8 +11,8 @@ from .. import work
 from .control import Binary, Const, Expr, Select, Var, Widen
 
 __all__ = [
-    "Extent", "Phi", "ProgBranch", "ProgCmd", "ProgFor", "ProgStmt", "Roots", "VisaProgram",
-    "resolve_program", "rooted", "rooted_phis",
+    "Extent", "MissingParameter", "Phi", "ProgBranch", "ProgCmd", "ProgFor", "ProgStmt",
+    "Roots", "VisaProgram", "resolve_program", "rooted", "rooted_phis",
 ]  # fmt: skip
 
 Phi = tuple[int, int, int]
@@ -88,6 +88,10 @@ class ProgFor:
         return any(map(depends, self.body))
 
 
+class MissingParameter(str):
+    """A reachable predicate needs a tensor value, not just a trip count."""
+
+
 @dataclass(frozen=True, slots=True)
 class ProgBranch:
     """Two exclusive arms; `choice` is `None` when a launch-time value decides."""
@@ -98,6 +102,7 @@ class ProgBranch:
     else_body: tuple[ProgStmt, ...]
     phis: tuple[Phi, ...] = ()
     condition: Expr | None = None
+    parameters: tuple[tuple[int, int], ...] = ()
 
 
 ProgStmt = ProgCmd | ProgFor | ProgBranch

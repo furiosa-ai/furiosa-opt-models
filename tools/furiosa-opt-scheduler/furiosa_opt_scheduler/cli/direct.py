@@ -12,6 +12,7 @@ from pydantic import JsonValue, ValidationError
 
 from ..ir.schema import InputModel
 from ..ir.visa.program import VisaProgram, parse_visa_program
+from ..ir.visa.program_tree import MissingParameter
 from ..machine import Machine
 from ..result import Err, Ok, Result
 from ..search.direct import (
@@ -158,8 +159,9 @@ def optimize_visa(
     prog, runtime = loaded.value
     if prog.chips < 1:
         return Err(input_error("chips must be positive"))
-    return (
-        optimize_visa_program(prog, Machine(chips=prog.chips), runtime=runtime)
-        .map_err(lambda e: CliError(ExitCode.INFEASIBLE, e))
-        .bind(outputs.write)
-    )
+    result = optimize_visa_program(prog, Machine(chips=prog.chips), runtime=runtime)
+    if isinstance(result, Err):
+        if isinstance(result.error, MissingParameter):
+            return Err(input_error(f"{result.error}; supply --param ID=value"))
+        return Err(CliError(ExitCode.INFEASIBLE, result.error))
+    return outputs.write(result.value)
