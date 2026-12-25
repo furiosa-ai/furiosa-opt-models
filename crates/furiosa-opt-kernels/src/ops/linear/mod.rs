@@ -30,6 +30,7 @@ pub mod modulation;
 pub mod nvfp4;
 mod projection;
 mod quantize;
+pub mod restore;
 pub(crate) mod rows;
 pub mod scale;
 pub mod split;
