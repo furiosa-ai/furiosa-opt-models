@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+
+from ...cost.events import Event, EventGraph
+from ...ir import OpId, work
+from ...ir import mapping as mp
+from ...ir.plan import Decided, Kind, Op, Plan, Tensor, Undecided
+from ...ir.work import MemorySpace as Mem
+from .legality import Limits, Placement
+from .resources import Candidate
+
+__all__ = ["Pipeline", "realize"]
+
+
+@dataclass(frozen=True, slots=True)
+class Pipeline:
+    rows: tuple[Candidate, ...]
+    trips: int
+    limits: Limits
+    batch: int = 1
+
+    def memory(self) -> work.Memory | None:
+        slots: dict[str, int] = {}
+        places: dict[str, Placement] = {}
+        dm = local = trf = vrf = scratch = 0
+        for row in self.rows:
+            op = row.op
+            count = self.buffers(op)
+            for p in (*row.inputs, *row.outputs):
+                if places.setdefault(p.tensor.id, p) != p:
+                    return None
+                if p in row.outputs:
+                    slots[p.tensor.id] = count
+                if p.memory == Mem.HBM and op.kind != Kind.TRANSFER and not op.windows:
+                    dm += p.volume * count
+                    local += (
+                        (p.volume + self.limits.machine.chip.slices - 1)
+                        // (self.limits.machine.chip.slices)
+                        * count
+                    )
+            if op.kind == Kind.CONTRACT and all(p.memory != Mem.TRF for p in row.inputs):
+                scratch = max(
+                    scratch,
+                    *(item.slice_bytes or 0 for item in row.items if isinstance(item, work.Sram)),
+                )
+        for row in self.rows:
+            for initial, update in row.op.carry.items():
+                a, b = places[initial], places[update]
+                if a.space != b.space or a.memory != b.memory:
+                    return None
+        for name, p in places.items():
+            copies = slots.get(name, 1)
+            dm += copies * p.dm
+            local += copies * p.per_slice if p.memory == Mem.DM else 0
+            trf += copies * p.per_slice if p.memory == Mem.TRF else 0
+            vrf += copies * p.per_slice if p.memory == Mem.VRF else 0
+        trf += scratch
+        machine = self.limits.machine
+        sram = machine.chip.cluster.pe.sram
+        if (
+            not self.limits.fits(dm)
+            or local > self.limits.compiler.slice_dm_limit(machine)
+            or trf > sram.trf
+            or vrf > sram.vrf
+        ):
+            return None
+        return work.Memory(dm, local, trf, vrf)
+
+    def buffers(self, op: Op[Decided]) -> int:
+        if op.phase in ("body", "window") and isinstance(op.sequence, mp.Shift):
+            return min(self.trips, 1 + abs(op.sequence.offset))
+        return 1
+
+    def graph(self, memory: work.Memory) -> tuple[EventGraph, tuple[int, ...]]:
+        events: list[Event] = []
+        edges: list[tuple[int, int]] = []
+        priority: list[int] = []
+        writers: dict[str, tuple[int, ...]] = {}
+        readers: dict[tuple[str, int], set[int]] = defaultdict(set)
+        last: dict[str, tuple[str, int]] = {}
+        count = len(self.rows)
+        for trip in range(-1, self.trips + 1):
+            phase = "before" if trip < 0 else "after" if trip == self.trips else "body"
+            previous = writers.copy()
+            old_slots = last.copy()
+            for i, row in enumerate(self.rows):
+                op = row.op
+                window = op.phase == "window" and phase == "body" and trip % self.batch == 0
+                if op.phase != phase and not window:
+                    continue
+                seq = op.sequence
+                if isinstance(seq, mp.Shift):
+                    assert isinstance(seq.axis, mp.At)
+                    rank = (
+                        trip + seq.offset * (self.batch if window else 1)
+                    ) * count + seq.axis.index
+                else:
+                    assert isinstance(seq, mp.At)
+                    rank = trip * count + seq.index
+                deps: set[int] = set()
+                used: set[tuple[str, int]] = set()
+                for name in op.inputs:
+                    carry = trip > 0 and name in op.carry
+                    source = op.carry[name] if carry else name
+                    deps.update((previous if carry else writers).get(source, ()))
+                    slot = (old_slots if carry else last).get(source)
+                    if slot is not None:
+                        used.add(slot)
+                slot_index = (trip // self.batch if window else trip) % self.buffers(op)
+                for name in op.outputs:
+                    output = (name, slot_index)
+                    deps.update(readers.pop(output, ()))
+                for item in row.items:
+                    idx = len(events)
+                    edges.extend((j, idx) for j in deps)
+                    events.append(Event(OpId(i), (("trip", trip),), item, (op.stage or op.id,)))
+                    priority.append(rank)
+                    deps = {idx}
+                for slot in used:
+                    readers[slot].update(deps)
+                for name in op.outputs:
+                    writers[name] = tuple(deps)
+                    last[name] = (name, slot_index)
+                    readers[last[name]].update(deps)
+        return EventGraph(tuple(events), tuple(edges), memory), tuple(priority)
+
+
+def realize(
+    source: Plan[Undecided], rows: tuple[Candidate, ...], limits: Limits
+) -> tuple[Plan[Decided], EventGraph, tuple[int, ...]] | None:
+    pipeline = Pipeline(rows, 1, limits)
+    memory = pipeline.memory()
+    if memory is None:
+        return None
+    places = {p.tensor.id: p for row in rows for p in (*row.inputs, *row.outputs)}
+    tensors = tuple(
+        Tensor[Decided](
+            id=t.id,
+            axes=t.axes,
+            dtype=t.dtype,
+            memory=places[t.id].memory,
+            space=places[t.id].space,
+        )
+        for t in source.tensors
+    )
+    plan = Plan[Decided](chips=source.chips, tensors=tensors, ops=tuple(r.op for r in rows))
+    return plan, *pipeline.graph(memory)

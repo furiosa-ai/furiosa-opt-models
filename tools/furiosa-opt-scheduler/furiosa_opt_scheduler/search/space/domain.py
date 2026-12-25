@@ -10,8 +10,9 @@ from ...ir.work import Engine
 from ...machine import Machine
 from ...result import Err
 from .capture import Replay
-from .choices import Choices, realize
+from .choices import Choices
 from .legality import Limits
+from .pipeline import realize
 from .resources import Candidate
 
 __all__ = ["Domain", "Evaluation", "Timing", "Choice", "ticks"]
@@ -79,7 +80,7 @@ class Domain:
             built = realize(self.source, picked, self.limits)
             if built is None:
                 return None
-            plan, graph = built
+            plan, graph, priorities = built
         if not self.limits.fits(graph.memory.dm):
             return None
         result = simulate_fluid(graph, self.limits.machine, priorities)
