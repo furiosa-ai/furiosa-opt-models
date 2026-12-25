@@ -1,15 +1,30 @@
 from ..ir.plan import Plan, Undecided
 from ..optimization.csp import solve_benders
+from ..optimization.csp.benders import solve_serial
 from .certificate import Certificate, certify
 from .space.domain import Choice, Domain, ticks
-from .space.frontier import frontier
+from .space.frontier import frontier, serial
 from .space.legality import Placement
 from .space.resources import Candidate
+from .space.tiles import Table
 
 __all__ = ["solve"]
 
 
 def solve(source: Plan[Undecided]) -> Certificate:
+    if source.loops:
+        table = Table.of(source)
+        reduced_table = serial(table)
+        selected = solve_serial(
+            tuple(tuple(b.bound for b in group) for group in reduced_table.groups),
+            tuple(tuple(b.cost for b in group) for group in reduced_table.groups),
+            reduced_table.bindings,
+        )
+        winner = tuple(
+            group.index(kept[j])
+            for group, kept, j in zip(table.groups, reduced_table.groups, selected, strict=True)
+        )
+        return certify(source, winner)
     domain = Domain.of(source)
     bounds = domain.bounds
     indices = [list(range(len(row))) for row in bounds]

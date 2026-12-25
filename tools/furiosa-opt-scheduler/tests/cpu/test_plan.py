@@ -7,10 +7,12 @@ from pydantic import ValidationError
 from furiosa_opt_scheduler.cli import ExitCode, run_cli
 from furiosa_opt_scheduler.cost.transfer_synth import Boundary
 from furiosa_opt_scheduler.ir import mapping as mp
+from furiosa_opt_scheduler.ir import work
 from furiosa_opt_scheduler.ir.plan import (
     Decided,
     Layout,
     Method,
+    Partition,
     Plan,
     PlanError,
     Tensor,
@@ -19,8 +21,10 @@ from furiosa_opt_scheduler.ir.plan import (
 from furiosa_opt_scheduler.ir.work import MemorySpace
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.optimization.csp import solve_benders
+from furiosa_opt_scheduler.optimization.csp.benders import solve_serial
 from furiosa_opt_scheduler.result import Ok
 from furiosa_opt_scheduler.search.certificate import Certificate, certify
+from furiosa_opt_scheduler.search.solve import solve
 from furiosa_opt_scheduler.search.space.legality import Limits
 from furiosa_opt_scheduler.search.space.resources import Resources
 
@@ -93,6 +97,13 @@ def test_coupled_layout() -> None:
     assert solve_benders(((1, 2), (3, 4)), price, bindings) == (0, 1)
 
 
+def test_serial_bound() -> None:
+    bindings = (({"x": 0}, {"x": 1}), ({"x": 1}, {"x": 0}))
+    bounds = ((1, 4), (3, 1))
+    prices = ((2, 7), (4, 12))
+    assert solve_serial(bounds, prices, bindings) == (1, 0)
+
+
 @pytest.mark.parametrize("field", Resources._fields)
 def test_resource_tradeoff(field: str) -> None:
     baseline = Resources(3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3)
@@ -151,9 +162,90 @@ def test_peer_routes() -> None:
     assert edge.routes(at(0), at(0), Machine()) == {Method.IDENTITY: ()}
 
 
+def test_remote_payload() -> None:
+    axes = {"a": 4, "b": 4, "k": 128}
+    limits = Limits(Machine(chips=4))
+    src = limits.partition(axes, Partition(chip={"a": 4}))
+    dst = limits.partition(axes, Partition(chip={"b": 4}))
+    assert src and dst
+    (link,) = Boundary("x", mp.Scalar.BF16, axes, 4096).routes(src, dst, limits.machine)[
+        Method.PDMA
+    ]
+    assert isinstance(link, work.Link) and link.bytes_count == 768
+
+
 def test_alignment() -> None:
     t = Tensor[Undecided](
         id="x", axes={"k": 3}, dtype=mp.Scalar.BF16, memory=MemorySpace.DM, space=None
     )
     with pytest.raises(PlanError):
         Limits(Machine()).places(t)
+
+
+def test_distributed_axes() -> None:
+    t = Tensor[Undecided](
+        id="x", axes={"m": 16, "n": 1024}, dtype=mp.Scalar.BF16, memory=MemorySpace.DM, space=None
+    )
+    places = Limits(Machine()).places(t)
+    assert any(p.space.slice.axes() == {"m", "n"} and p.slices == 512 for p in places)
+    assert {p.space.slice.allocated(t.axes) for p in places} == {64, 128, 256}
+
+
+def test_lane_order() -> None:
+    axes = {"k": 2560, "d": 128}
+    layout = Limits(Machine()).partition(axes, Partition(slice={"_": 8, "k": 32}, lane={"k": 8}))
+    assert layout and mp.to_factors(layout.lane, axes) == (mp.Factor("k", 1, 8),)
+    assert mp.to_factors(layout.element, axes) == (mp.Factor("k", 8, 10), mp.Factor("d", 1, 128))
+
+
+def test_pipeline_optimum() -> None:
+    """A shared tile is chosen globally, with a second buffer only for a shifted writer."""
+    graph = {
+        "chips": 1,
+        "capture": None,
+        "loops": [{"id": "stream", "sizes": {"m": [512, 1024]}, "tile": {"m": None}, "axis": "m"}],
+        "tensors": [
+            {
+                "id": name,
+                "axes": {"m": 4096, "k": 128},
+                "dtype": "bf16",
+                "memory": mem,
+                "space": None,
+                "partitions": [parts],
+            }
+            for name, mem, parts in [
+                ("x", "Hbm", {}),
+                ("a", "Dm", {"cluster": {"m": 2}, "slice": {"m": 256}}),
+                ("y", "Hbm", {}),
+            ]
+        ],
+        "ops": [
+            {
+                "id": name,
+                "kind": kind,
+                "inputs": [src],
+                "outputs": [dst],
+                "dtype": "bf16",
+                "reduce_axes": [],
+                "loop": "stream",
+                "stage": "one",
+                "method": None,
+                "sequence": seq,
+            }
+            for name, kind, src, dst, seq in [
+                ("load", "Transfer", "x", "a", None),
+                ("scale", "Pointwise", "a", "y", {"kind": "At", "index": 1}),
+            ]
+        ],
+    }
+    plan = Plan[Undecided].model_validate_json(json.dumps(graph))
+    best = solve(plan)
+    best.verify(plan)
+    fixed = Plan[Undecided].model_validate_json(best.plan.model_dump_json())
+    assert solve(fixed).proof.upper_us == best.proof.lower_us
+    assert best.proof.feasible == 8
+    assert best.proof.events in (12, 24)
+    assert best.proof.peak_dm >= 2 * 512 * 128 * 2
+    fake = best.proof.model_copy(update={"lower_us": 0.0})
+    with pytest.raises(PlanError):
+        best.model_copy(update={"proof": fake}).verify(plan)

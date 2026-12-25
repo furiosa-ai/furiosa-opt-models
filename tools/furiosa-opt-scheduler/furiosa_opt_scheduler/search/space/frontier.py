@@ -4,8 +4,32 @@ from ...ir.plan import PlanError
 from ...machine import Interval, Machine
 from ...result import Err
 from .resources import Candidate
+from .tiles import Block, Table
 
-__all__ = ["frontier"]
+__all__ = ["frontier", "serial"]
+
+
+def serial(table: Table) -> Table:
+    groups: list[tuple[Block, ...]] = []
+    bindings: list[tuple[dict[str, int], ...]] = []
+    for group, labels in zip(table.groups, table.bindings, strict=True):
+        inputs = {n for row in group[0].rows for n in row.op.inputs}
+        outputs = {n for row in group[0].rows for n in row.op.outputs}
+        boundary = inputs ^ outputs
+        indices = [
+            i
+            for i, b in enumerate(group)
+            if not any(
+                labels[i] == labels[j]
+                and a.cost <= b.cost
+                and a.resources.dominates(b.resources)
+                and all(a.tensors[k] == b.tensors[k] for k in boundary)
+                for j, a in enumerate(group)
+            )
+        ]
+        groups.append(tuple(group[i] for i in indices))
+        bindings.append(tuple(labels[i] for i in indices))
+    return Table(tuple(groups), tuple(bindings))
 
 
 def frontier(row: tuple[Candidate, ...], machine: Machine) -> list[int]:
