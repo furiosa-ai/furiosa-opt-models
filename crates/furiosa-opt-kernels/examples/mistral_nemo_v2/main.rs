@@ -4,9 +4,11 @@
 //! `NEMO_REFERENCE_DIR` holds the reference of one 2048-token text: `input.f32` (embedded rows) and
 //! `hidden_<cache>.f64` (rows after the last layer). Causal rows do not depend on later rows, so it
 //! serves every prefix.
+//!
+//! APPROX: the step keeps FP8 keys and values; `hidden_fp8` rounds them alike, `hidden_bf16` does not.
 
 #![feature(register_tool)]
-#![feature(proc_macro_hygiene)]
+#![feature(proc_macro_hygiene, stmt_expr_attributes)]
 #![register_tool(furiosa_opt)]
 
 #[path = "../minimax_h3_v2_choice/trace.rs"]
@@ -48,13 +50,12 @@ const CHECKPOINT: &str = "/root/.cache/huggingface/hub/models--RedHatAI--Mistral
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arm {
     Selected,
-    Tdma,
-    SubVe,
-    TdmaSubVe,
+    /// Leaves the chunk's keys and values out of the cache, as a step that only times prefill may.
+    WithoutCache,
+    SubActivation,
 }
-const ARMS: [Arm; 4] = [Arm::Selected, Arm::Tdma, Arm::SubVe, Arm::TdmaSubVe];
+const ARMS: [Arm; 3] = [Arm::Selected, Arm::WithoutCache, Arm::SubActivation];
 
-/// One launch of the selected plan: a prompt chunk when `pages` has rows, else decoded rows.
 #[device(chip = 2)]
 #[allow(clippy::too_many_arguments)]
 fn nemo_v2_prod(
@@ -73,10 +74,9 @@ fn nemo_v2_prod(
     launched(device, PLAN, stack, cache, request)
 }
 
-/// The selected plan with its gathers on `Tdma`.
 #[device(chip = 2)]
 #[allow(clippy::too_many_arguments)]
-fn nemo_v2_tdma(
+fn nemo_v2_without_cache(
     device: &mut Device,
     stack: &Layers<Hbm, DEPTH>,
     live: &Value<Chips>,
@@ -92,7 +92,7 @@ fn nemo_v2_tdma(
     launched(
         device,
         StepPlan {
-            gather_pdma: false,
+            cache_write: false,
             ..PLAN
         },
         stack,
@@ -101,7 +101,6 @@ fn nemo_v2_tdma(
     )
 }
 
-/// The selected plan with its vector work on `Sub`.
 #[device(chip = 2)]
 #[allow(clippy::too_many_arguments)]
 fn nemo_v2_sub(
@@ -120,82 +119,13 @@ fn nemo_v2_sub(
     launched(
         device,
         StepPlan {
-            ve_sub: true,
+            sub_activation: true,
             ..PLAN
         },
         stack,
         cache,
         request,
     )
-}
-
-/// The selected plan with its gathers on `Tdma` and its vector work on `Sub`.
-#[device(chip = 2)]
-#[allow(clippy::too_many_arguments)]
-fn nemo_v2_tdma_sub(
-    device: &mut Device,
-    stack: &Layers<Hbm, DEPTH>,
-    live: &Value<Chips>,
-    input: &HalfRows,
-    rot_low: &RotRows,
-    rot_high: &RotRows,
-    cache: &mut AttnBlocks,
-    slots: &SlotTable,
-    items: &DecodeItems,
-    pages: &AttnPages,
-) -> HalfRows {
-    let request = (live, input, (rot_low, rot_high), slots, items, pages);
-    launched(
-        device,
-        StepPlan {
-            gather_pdma: false,
-            ve_sub: true,
-        },
-        stack,
-        cache,
-        request,
-    )
-}
-
-/// The prefill step with its plan read at launch, for `optimize-visa` to price both choices.
-#[device(chip = 2)]
-#[allow(clippy::too_many_arguments)]
-fn nemo_v2_capture(
-    device: &mut Device,
-    stack: &Layers<Hbm, DEPTH>,
-    live: &Value<Chips>,
-    input: &HalfRows,
-    rot_low: &RotRows,
-    rot_high: &RotRows,
-    cache: &mut AttnBlocks,
-    slots: &SlotTable,
-    items: &DecodeItems,
-    pages: &AttnPages,
-    sel_gather_pdma: &HbmScalar<bool>,
-    sel_ve_sub: &HbmScalar<bool>,
-) -> HalfRows {
-    let gather_pdma = device.scope("choice:gather_pdma", |d| {
-        sel_gather_pdma.to_spm(&mut d.tdma)
-    });
-    let ve_sub = device.scope("choice:ve_sub", |d| sel_ve_sub.to_spm(&mut d.tdma));
-    let plan = StepPlan {
-        gather_pdma,
-        ve_sub,
-    };
-    // Only prefill reads the plan, so the capture holds no decode tile.
-    let _ = items;
-    let rows = live.extent::<m![MaxRows]>();
-    let stride = cache.tokens.len() / DEPTH;
-    // SAFETY: the step only reads its input rows.
-    let input = unsafe { input.view().alias() };
-    let cache = CachePool {
-        blocks: cache,
-        stride,
-    };
-    let (out, _) = nemo::run_prefill::<DEPTH>(
-        device, plan, rows, stack, input, rot_low, rot_high, cache, slots, pages,
-    );
-    out
 }
 
 type Launched<'a> = (
@@ -573,9 +503,8 @@ async fn step(
     );
     match arm {
         Arm::Selected => launch(nemo_v2_prod, args).await,
-        Arm::Tdma => launch(nemo_v2_tdma, args).await,
-        Arm::SubVe => launch(nemo_v2_sub, args).await,
-        Arm::TdmaSubVe => launch(nemo_v2_tdma_sub, args).await,
+        Arm::WithoutCache => launch(nemo_v2_without_cache, args).await,
+        Arm::SubActivation => launch(nemo_v2_sub, args).await,
     }
 }
 
@@ -678,6 +607,10 @@ async fn run() -> Result<(), Failure> {
             Work::Prefill {
                 rows: 1024,
                 history: 0,
+            },
+            Work::Prefill {
+                rows: 1024,
+                history: 1024,
             },
         ] {
             let request = Request::new(&mut device, &masks, work).await?;

@@ -22,7 +22,7 @@ use std::marker::PhantomData;
 use crate::ops::index::gather::Gather;
 use crate::ops::index::table::FIELDS;
 use crate::tensor::cache::{Blocks, Layer};
-pub use causal_chunk::{CausalChunkAttend, CausalChunkMasks, CausalChunkPages, ChunkTiles};
+pub use causal::{CausalChunkMasks, CausalChunkPages};
 use gqa::items::SINKS;
 use gqa::items::Shape;
 use gqa::items::{GroupTile, Tiled};
@@ -30,14 +30,12 @@ pub use gqa::items::{
     ItemKvScalar, Items, ItemsShape, PagedItems, Plan, ReachRows, ReadItemsShape, Records, Tiling,
     Waves, WideTime64, WideTime128,
 };
-pub use key_stationary::CausalAttend;
 
 pub(crate) use {Physical as OPhysical, Slot as OSlot};
 
 mod append;
-pub mod causal_chunk;
+pub mod causal;
 pub mod chunks;
-pub mod key_stationary;
 mod gqa {
     use super::*;
     use crate::ops::index::gather::{Gather, Prefix, Read};

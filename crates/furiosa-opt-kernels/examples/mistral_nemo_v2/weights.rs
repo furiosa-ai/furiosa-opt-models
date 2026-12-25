@@ -8,7 +8,7 @@ use furiosa_opt_kernels::models::decoder::attention::mistral::{
     Head, Hidden, Intermediate,
     nemo::{
         Chips, DEPTH, DownSlabs, HalfHidden, Layers, MlpSlabs, OSlabs, QkvScaleElem, QkvSlabs,
-        ScaleScalar, pack_slab,
+        ScaleScalar, fused_head, pack_slab,
     },
 };
 use furiosa_opt_kernels::tensor::memory::{Depth, Hbm, StackedTensor};
@@ -164,14 +164,18 @@ pub async fn upload(device: &mut Device, c: &Checkpoint) -> Result<Layers<Hbm, D
                 .zip(LOCAL_QKV)
                 .flat_map(|(p, out)| rows(attn(l, p), x, out, HIDDEN))
                 .collect();
+            let head = Head::SIZE * HIDDEN;
+            let fused: Vec<_> = (0..24)
+                .flat_map(|at| fused[fused_head(at) * head..][..head].iter().copied())
+                .collect();
             pack_slab(&fused, 1, fused.len() / HIDDEN, HIDDEN, 4, 64)
         })
         .await?,
         qkv_scale: stacked::<_, QkvScaleElem>(device, |_, l| {
-            ["q", "k", "v"]
-                .into_iter()
-                .zip(LOCAL_QKV)
-                .flat_map(|(p, out)| std::iter::repeat_n(c.combined(&attn(l, p)), out))
+            let scales = ["q", "k", "v"].map(|p| c.combined(&attn(l, p)));
+            (0..24)
+                .map(|at| scales[fused_head(at).saturating_sub(12) / 4])
+                .flat_map(|scale| std::iter::repeat_n(scale, Head::SIZE))
                 .collect()
         })
         .await?,
