@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeAlias, assert_never
@@ -101,6 +102,17 @@ class Runner:
         self.requests: dict[str, CachedRequestState] = {}
         # req_id -> the logprobs of fixed token IDs the request asks for at its prompt rows.
         self.prompt_scores: dict[str, TokenScores] = {}
+        # req_id -> each media item's first placeholder position and its rows, which replace the
+        # embeddings of its placeholders.
+        self.media: dict[str, list[tuple[int, engine.HbmTensor]]] = {}
+        self.media_ids: dict[str, list[str]] = {}
+        # A media item's identifier -> its rows, which a later request of the item reads: vLLM
+        # sends an item it sent before without its inputs. Unreferenced rows follow the scheduler's
+        # free-hash signal and a bounded LRU; active request rows are pinned until retirement.
+        self.embedded: OrderedDict[str, engine.HbmTensor] = OrderedDict()
+        self.embedded_bytes = 0
+        self.embedded_references: dict[str, int] = {}
+        self.embedded_pending_free: set[str] = set()
         self.draws: dict[str, dict[int, torch.Tensor]] = {}
         self.pending: tuple[SchedulerOutput, Argmax | Logits] | None = None
         # Greedy steps whose output vLLM has not collected, oldest first.

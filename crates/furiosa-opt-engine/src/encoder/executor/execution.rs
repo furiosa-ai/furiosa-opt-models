@@ -117,6 +117,7 @@ pub(super) fn output_tensors<Text: M>(
                 buffer: rows.into_buffer(),
                 shape: vec![count, Text::SIZE],
                 dtype: Dtype::BF16,
+                opaque: None,
             })
         })
         .collect()

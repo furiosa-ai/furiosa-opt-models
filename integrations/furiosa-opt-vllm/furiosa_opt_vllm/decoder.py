@@ -49,6 +49,8 @@ class Decoder:
     checkpoint: Location
     device: engine.Device
     vocabulary: int
+    media: engine.Encoder | None = None
+    media_weights: engine.Weights | None = None
     # A call allocates its buffers as it runs, from the memory the cache leaves free.
     workspace: ClassVar[int] = 0
 
@@ -67,8 +69,20 @@ class Decoder:
         chips = [current_platform.device_id_to_physical_device_id(rank) for rank in range(tensor)]
         device = engine.Device(engine.Placement(chips, PES))
         copy = mapped.read() if settings.enable_sleep_mode else None
-        weights = model.load(mapped if copy is None else copy, device)
-        return cls(model, weights, copy, located, device, settings.get_vocab_size())
+        source = mapped if copy is None else copy
+        weights = model.load(source, device)
+        media_pair = encoder(source, device, chips=tensor)
+        media, media_weights = media_pair if media_pair is not None else (None, None)
+        return cls(
+            model,
+            weights,
+            copy,
+            located,
+            device,
+            settings.get_vocab_size(),
+            media,
+            media_weights,
+        )
 
     @property
     def rows(self) -> int:
@@ -81,3 +95,16 @@ class Decoder:
         if self.weights is None:
             raise RuntimeError(RELEASED)
         return self.model.num_labels(self.weights)
+
+
+def encoder(
+    checkpoint: engine.Checkpoint, device: engine.Device, *, chips: int = 1
+) -> tuple[engine.Encoder, engine.Weights] | None:
+    """The checkpoint's media encoder and weights on `device`, or None if unlisted."""
+    try:
+        media = engine.Encoder(checkpoint, chips=chips)
+    except NotImplementedError as error:
+        if "holds no media encoder" in str(error):
+            return None
+        raise
+    return media, media.load(checkpoint, device)

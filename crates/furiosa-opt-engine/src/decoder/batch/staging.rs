@@ -107,6 +107,70 @@ impl<A> Batch<'_, A> {
         };
         Ok((staged, views))
     }
+
+    /// Stages only the live row count, token IDs, and `reads` (skipping the unused compact history
+    /// block table) in one transfer.
+    pub async fn stage_reads<R: AxisName, Chips: M>(
+        &self,
+        device: &mut Device,
+        reads: &[(Vec<i32>, usize)],
+        group: usize,
+    ) -> io::Result<(Value<Chips>, HbmBuffer, Vec<HbmBuffer>)> {
+        let compact = &self.compact[group];
+        if compact.rows() > R::SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "live rows exceed the compiled envelope",
+            ));
+        }
+        let live = [i32::try_from(compact.rows()).map_err(io::Error::other)?];
+        let staging = Staging::new(
+            [(&live[..], 1)],
+            reads.iter().map(|(values, words)| (&values[..], *words)),
+        );
+        let bytes = R::SIZE * Rows::<i32, m![1]>::bytes();
+        let lone = match &self.tokens[..] {
+            [(tokens, _)] if tokens.buffer().size() == bytes => {
+                Some(tokens.buffer().alias(..).map_err(io::Error::other)?)
+            }
+            _ => None,
+        };
+        if lone.is_none() && Chips::SIZE > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a call on several chips reads one request of the compiled rows in place",
+            ));
+        }
+        let mut target = match lone {
+            Some(_) => None,
+            None => Some(HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?),
+        };
+        let buffer = staging.to_hbm::<Chips>(device, target.as_mut()).await?;
+        let mut ranges = staging.ranges.into_iter();
+        let count_range = ranges
+            .next()
+            .unwrap_or_else(|| unreachable!("live count staged"));
+        let count = alias(&buffer, count_range)?;
+        let views = ranges
+            .map(|range| buffer.alias(range).map_err(io::Error::other))
+            .collect::<io::Result<_>>()?;
+        let tokens = match target {
+            Some(target) => {
+                let bytes = Rows::<i32, m![1]>::bytes();
+                let mut targets = (self.tokens.iter())
+                    .map(|(_, rows)| target.alias(rows.start * bytes..rows.end * bytes))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(io::Error::other)?;
+                let sources = self.tokens.iter().map(|(tokens, _)| tokens.buffer());
+                copy(&mut *device, sources.zip(&mut targets))?;
+                target
+            }
+            None => {
+                lone.unwrap_or_else(|| unreachable!("a call without a copy target reads in place"))
+            }
+        };
+        Ok((count, tokens, views))
+    }
 }
 
 /// Bytes every array of a call's staging buffer starts at: a transfer from an array starting
@@ -264,6 +328,7 @@ mod tests {
                     }],
                 },
                 adapters: 0,
+                overrides: 0,
             };
             let cache = Cache::new(&device, &limits.cache, 4)?;
             let mut requests = Vec::new();

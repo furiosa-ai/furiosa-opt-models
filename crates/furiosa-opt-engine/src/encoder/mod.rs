@@ -66,7 +66,7 @@ impl Audio {
     }
 
     /// The clip's frames, of the width `Row` maps.
-    fn frames<Row: M>(&self) -> io::Result<Rows<bf16, Row>> {
+    pub(crate) fn frames<Row: M>(&self) -> io::Result<Rows<bf16, Row>> {
         rows(&self.frames, self.count)
     }
 }

@@ -19,10 +19,12 @@
 mod adapters;
 mod batch;
 mod cache;
+mod qwen3_tts;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
-pub use batch::{Batch, Rows, Staged, Table};
+pub use batch::{Batch, RowBytes, Rows, Staged, Table, TablePlacement, TableRow};
 pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
+pub use qwen3_tts::{CodePredictor, PreparedFrames, Sampling, Speaking};
 
 use crate::load::{self, Quantization};
 use crate::registry::Implementation;
@@ -30,13 +32,13 @@ use crate::weights::Weights;
 use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
 use furiosa_opt_models::Module;
 use furiosa_opt_models::load::Context;
-use furiosa_opt_models::models::Class;
 use furiosa_opt_models::models::decoder::attention::qwen3::{LmHead, fp8};
 use furiosa_opt_models::models::decoder::attention::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, llama,
 };
 use furiosa_opt_models::models::decoder::form;
 use furiosa_opt_models::models::decoder::launch;
+use furiosa_opt_models::models::{Class, Implements};
 use furiosa_opt_models::modules::attention::key_value;
 use furiosa_opt_models::modules::language::{Classifier, Input, Selected};
 use furiosa_opt_models::modules::lora::{self, Rank, States};
@@ -49,12 +51,14 @@ use furiosa_opt_models::tensor::memory::{Dtype, Hbm, alias, dtype};
 use furiosa_opt_models::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
+use std::any::Any;
 use std::convert::Infallible;
 use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::pin::Pin;
+use std::sync::Arc;
 
 /// One sequence chunk: `tokens` appended after the `cached` positions already in the cache.
 pub struct Request {
@@ -126,6 +130,9 @@ pub struct Limits {
     pub cache: CacheSpec,
     /// Adapters a call runs at most; none for a decoder whose projections take no adapter terms.
     pub adapters: usize,
+    /// Features of the BF16 rows a request's overrides replace its rows' embeddings with; zero for
+    /// a decoder that takes none.
+    pub overrides: usize,
 }
 
 /// What a call returns of each kept row.
@@ -145,6 +152,8 @@ pub struct HbmTensor {
     pub buffer: HbmBuffer,
     pub shape: Vec<usize>,
     pub dtype: Dtype,
+    /// Optional per-call state whose lifetime follows the returned tensor.
+    pub opaque: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 /// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
@@ -160,6 +169,7 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
             buffer: rows.into_buffer(),
             shape,
             dtype: dtype::<T>()?,
+            opaque: None,
         })
     }
 }
@@ -216,6 +226,92 @@ pub trait Model: Send + Sync {
 pub struct Instance<D> {
     decoder: D,
     tiling: Tiling,
+}
+
+/// Configuration for a decoder whose requests may replace token embeddings with rows placed into
+/// the unused suffix of its token table.
+pub(crate) trait OverrideConfig:
+    Implements + for<'a> Load<&'a Checkpoint> + 'static
+{
+    type Decoder: Model;
+    const FIRST: usize;
+    const WIDTH: usize;
+    const SLOTS: usize;
+
+    fn into_decoder(self) -> (Self::Decoder, HbmBuffer);
+}
+
+/// A decoder whose requests may replace token embeddings with rows in the unused end of its table.
+pub(crate) struct Overriding<C: OverrideConfig> {
+    decoder: C::Decoder,
+    table: HbmBuffer,
+}
+
+impl<C: OverrideConfig> Implements for Overriding<C> {
+    const SIZE: &'static str = C::SIZE;
+    const CLASS: Class = C::CLASS;
+
+    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
+        C::scope(source)
+    }
+}
+
+impl<'a, C: OverrideConfig> Load<&'a Checkpoint> for Overriding<C> {
+    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        let (decoder, table) = C::load(context, from)?.into_decoder();
+        Ok(Self { decoder, table })
+    }
+}
+
+impl<C: OverrideConfig> Model for Overriding<C> {
+    const OUTPUT: Output = <C::Decoder as Model>::OUTPUT;
+    const ADAPTERS: usize = <C::Decoder as Model>::ADAPTERS;
+    type Output = <C::Decoder as Model>::Output;
+    type Layers = <C::Decoder as Model>::Layers;
+    type Adapter = <C::Decoder as Model>::Adapter;
+
+    fn num_labels(&self) -> Option<usize> {
+        self.decoder.num_labels()
+    }
+
+    fn limits(tiling: Tiling) -> Limits {
+        let mut limits = C::Decoder::limits(tiling);
+        limits.overrides = C::WIDTH;
+        limits.rows = limits.rows.min(C::SLOTS);
+        limits
+    }
+
+    fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers> {
+        C::Decoder::layers(storage)
+    }
+
+    fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError> {
+        C::Decoder::adapter(checkpoint, device)
+    }
+
+    fn call(
+        &self,
+        device: &mut Device,
+        layers: &mut Self::Layers,
+        batch: Batch<'_, Self::Adapter>,
+        tiling: Tiling,
+    ) -> impl Future<Output = io::Result<Self::Output>> + Send {
+        let decoder = &self.decoder;
+        let table = &self.table;
+        async move {
+            let batch = batch
+                .place(
+                    device,
+                    table,
+                    TablePlacement {
+                        first: TableRow(C::FIRST),
+                        row_bytes: RowBytes(Rows::<bf16, m![1]>::bytes() * C::WIDTH),
+                    },
+                )
+                .await?;
+            decoder.call(device, layers, batch, tiling).await
+        }
+    }
 }
 
 impl<D> Instance<D> {
@@ -361,19 +457,21 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
         requests: &'a [Request],
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>> {
-        Box::pin(async move {
-            let decoder = weights.of::<D>()?;
-            let adapters = (adapters.iter())
-                .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
-                .collect::<io::Result<Vec<_>>>()?;
-            let limits = D::limits(self.tiling);
-            let batch = Batch::new(requests, &limits, cache, &adapters)?;
-            let mut layers = cache.lend(D::layers)?;
-            let rows = decoder
-                .call(device, &mut layers, batch, self.tiling)
-                .await?;
-            rows.try_into()
-        })
+        let future: Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a> =
+            Box::new(async move {
+                let decoder = weights.of::<D>()?;
+                let adapters = (adapters.iter())
+                    .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
+                    .collect::<io::Result<Vec<_>>>()?;
+                let limits = D::limits(self.tiling);
+                let batch = Batch::new(requests, &limits, cache, &adapters)?;
+                let mut layers = cache.lend(D::layers)?;
+                let rows = decoder
+                    .call(device, &mut layers, batch, self.tiling)
+                    .await?;
+                rows.try_into()
+            });
+        Box::into_pin(future)
     }
 }
 
@@ -939,6 +1037,109 @@ where
 /// What each layer's projections of the root `R` run with in a call of adapters.
 type Held<'t, R> = <<R as Root>::Adapting as Adapting<<R as Root>::Size>>::States<'t>;
 
+/// Runs one launch of `root` using caller-owned attention `masks`, avoiding per-call mask uploads.
+pub(crate) fn call_with_masks<'a, R>(
+    root: &'a R,
+    device: &'a mut Device,
+    layers: &'a mut Blocks<KvHeads, Head>,
+    batch: Batch<'a, <R::Adapting as Adapting<R::Size>>::Adapter>,
+    tiling: Tiling,
+    masks: &'a Masks<<R::Size as Decode>::Windows>,
+) -> impl Future<Output = io::Result<Rows<<R::Place as Place>::Scalar, R::Row>>> + Send + 'a
+where
+    R: Root + DeviceSend + Sync,
+    <R::Size as Geometry>::Layers<launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
+    for<'t> <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>:
+        TryFrom<Vec<launch::Layer<Held<'t, R>>>> + DeviceSend,
+    for<'i, 'b, 's, 'c> R: Module<
+            &'i mut launch::Input<'b, R::Size>,
+            (),
+            launch::State<
+                's,
+                R::Size,
+                launch::Stack<'c, <R::Size as Geometry>::Layers<launch::Layer>>,
+                R::Place,
+            >,
+            Output = (),
+        >,
+    for<'i, 'b, 's, 'c, 't> R: Module<
+            &'i mut launch::Input<'b, R::Size>,
+            (),
+            launch::State<
+                's,
+                R::Size,
+                launch::Stack<'c, <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>>,
+                R::Place,
+            >,
+            Output = (),
+        >,
+{
+    async move {
+        let mut reads = batch.operands::<
+            launch::Capacity<R::Size>,
+            <R::Size as Decode>::Reach,
+            <R::Size as Decode>::Sequences,
+            KvHeads,
+            <R::Size as Geometry>::Groups,
+            Head,
+            launch::Waves<R::Size>,
+            <R::Size as Decode>::Windows,
+        >(0, tiling)?;
+        if let Some(binding) = batch.adapters() {
+            reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
+            reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
+        }
+        let (staged, views) = batch
+            .stage::<
+                launch::Capacity<R::Size>,
+                Tables<launch::Capacity<R::Size>, <R::Size as Decode>::Windows>,
+                Chip,
+            >(device, &reads, (0, Table::Blocks))
+            .await?;
+        let mut views = views.into_iter();
+        let mut next = || (views.next()).ok_or_else(|| io::Error::other("a read array is missing"));
+        let operands: launch::Operands<R::Size> = key_value::Operands {
+            batch: key_value::Batch {
+                positions: alias(&next()?, ..)?,
+                slot: alias(&next()?, ..)?,
+            },
+            work: launch::Work::<R::Size>::bind(&mut next, masks)?,
+            selected: Selected {
+                live: alias(&next()?, ..)?,
+                rows: alias(&next()?, ..)?,
+            },
+            slots: PhantomData,
+        };
+        let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
+        let mut input: launch::Input<'_, R::Size> = Input::new(tokens, staged.count, &operands);
+        let place = DeviceOutput::alloc(device).map_err(io::Error::other)?;
+        let place = match batch.adapters() {
+            None => {
+                let slots = (0..<R::Size as Geometry>::LAYERS)
+                    .map(|_| <launch::Layer>::default())
+                    .collect();
+                submit(device, root, &mut input, (layers, slots), place)?
+            }
+            Some(binding) => {
+                let selections = (
+                    adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
+                    adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
+                );
+                let held = binding.held();
+                let slots = (0..<R::Size as Geometry>::LAYERS)
+                    .map(|at| -> launch::Layer<Held<'_, R>> {
+                        let states =
+                            <R::Adapting as Adapting<R::Size>>::states(held, at, &selections);
+                        (Default::default(), states)
+                    })
+                    .collect();
+                submit(device, root, &mut input, (layers, slots), place)?
+            }
+        };
+        Rows::new(&place.into_buffer(), 0..batch.kept().len())
+    }
+}
+
 /// What a launch of the size `S` holds, its rows tiled as `tiling` says: the context its size is
 /// compiled for, one paged group of every layer's blocks, `adapters` adapters, and the launch's
 /// rows; a fixed tiling attends every row as a work item, so it holds the size's call rows, which
@@ -968,6 +1169,7 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             }],
         },
         adapters,
+        overrides: 0,
     }
 }
 

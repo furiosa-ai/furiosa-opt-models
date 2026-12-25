@@ -23,6 +23,7 @@ from furiosa_opt_sglang.platform import Ngram, Refused, Speculations, Standalone
 from furiosa_opt_sglang.speculative import Speculative
 from furiosa_opt_sglang.speculative.ngram import Corpus
 from furiosa_opt_sglang.speculative.standalone import Draft
+from furiosa_opt_sglang.tts import RequestState, Speech
 
 if TYPE_CHECKING:
     from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
@@ -60,9 +61,14 @@ class Module(torch.nn.Module):
     """SGLang's model object; the worker runs scheduled batches on the loaded model, of which
     SGLang's memory saver releases and restores the weights and cache storage."""
 
-    def __init__(self, loaded: Model) -> None:
+    def __init__(
+        self,
+        loaded: Model,
+        audio: dict[int, list[tuple[list[tuple[int, int]], engine.HbmTensor]]] | None = None,
+    ) -> None:
         super().__init__()
         self.loaded = loaded
+        self.audio = audio if audio is not None else {}
         # The released memory, by its tag, and what resuming restores it from.
         self.asleep: dict[Tag, Weights | Storage] = {}
 
@@ -79,6 +85,11 @@ class Runner(ModelRunner):
     # Each request row's next token while a greedy step holds it on the device, until SGLang
     # releases the row; SGLang's own relay holds a placeholder for these rows.
     selected: dict[int, Token]
+    # Encoded audio rows by the request-table slot, held until SGLang frees that slot.
+    audio: dict[int, list[tuple[list[tuple[int, int]], engine.HbmTensor]]]
+    # Qwen3-TTS stages and state, owned by this runner's model worker.
+    speech: Speech | None
+    speech_requests: dict[int, RequestState]
     # The steps issued since the last one SGLang has certainly processed, oldest first.
     issued: deque[Sampled]
     canary_manager: CanaryManager | None = None
@@ -103,8 +114,14 @@ class Runner(ModelRunner):
     def initialize(self) -> None:
         from furiosa_opt_sglang.paging import initialize
 
-        self.selected, self.issued = {}, deque()
+        self.selected, self.issued, self.audio, self.speech_requests = {}, deque(), {}, {}
         loaded = load.bind(self.model_config, self.gpu_id)
+        architectures = cast("list[str]", self.model_config.hf_config.architectures or [])
+        self.speech = (
+            Speech.load(loaded.core, self.model_config.hf_config)
+            if "Qwen3TTSForConditionalGeneration" in architectures
+            else None
+        )
         options = Speculations.parse(get_server_args())
         if options is not None:
             # Verification selects each draft position's token on the device, which only a causal
@@ -130,7 +147,7 @@ class Runner(ModelRunner):
                 case _:
                     assert_never(options)
             self.speculative = Speculative(target.pool.block, proposer, width)
-        self.model = Module(initialize(self, loaded))
+        self.model = Module(initialize(self, loaded), self.audio)
         from sglang.srt.layers.sampler import create_sampler
 
         self.sampler = create_sampler()

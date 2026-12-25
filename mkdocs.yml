@@ -134,6 +134,7 @@ nav:
   - User guide:
       - serving/index.md
       - serving/diffusion.md
+      - serving/qwen3-speech.md
       - engine/python.md
       - concepts.md
       - reference/troubleshooting.md

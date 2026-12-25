@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
@@ -155,6 +156,8 @@ class Fixture(TypedDict):
     revision: str
     type: NotRequired[Literal["model", "dataset"]]
     download: NotRequired[list[str]]
+    sha256: NotRequired[str]
+    expected_text: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -166,12 +169,14 @@ class Inventory:
     tasks: Mapping[str, Task]
     models: tuple[Row, ...]
     fixtures: tuple[Fixture, ...]
+    test_checkpoints: tuple[Fixture, ...]
 
     @classmethod
     def load(cls, path: Path = PATH) -> Inventory:
         raw = cast("dict[str, object]", json.loads(path.read_text()))
         fixtures = tuple(cast("list[Fixture]", raw.get("fixtures", [])))
-        for fixture in fixtures:
+        test_checkpoints = tuple(cast("list[Fixture]", raw.get("test_checkpoints", [])))
+        for fixture in (*fixtures, *test_checkpoints):
             kind = fixture.get("type", "model")
             if kind not in ("model", "dataset"):
                 raise ValueError(f"unsupported inventory type {kind!r} for {fixture['id']}")
@@ -179,15 +184,19 @@ class Inventory:
             tasks=cast("Mapping[str, Task]", raw.get("tasks", {})),
             models=tuple(cast("list[Row]", raw.get("models", []))),
             fixtures=fixtures,
+            test_checkpoints=test_checkpoints,
         )
 
     @cached_property
     def revisions(self) -> Mapping[str, str]:
-        """The commit SHA pinned for each checkpoint, a model or a fixture."""
-        return {entry["id"]: entry["revision"] for entry in (*self.models, *self.fixtures)}
+        """The commit SHA pinned for models, fixtures and feature-only test checkpoints."""
+        return {
+            entry["id"]: entry["revision"]
+            for entry in (*self.models, *self.fixtures, *self.test_checkpoints)
+        }
 
     def snapshot(self, checkpoint: str) -> str:
-        """The cached snapshot directory of `checkpoint` at its pinned revision and patterns."""
+        """The cached snapshot directory of a pinned model, fixture or test checkpoint."""
         repo_type: Literal["model", "dataset"]
         entry: Row | Fixture
         for row in self.models:
@@ -200,7 +209,12 @@ class Inventory:
                     repo_type, entry = fixture.get("type", "model"), fixture
                     break
             else:
-                raise KeyError(checkpoint)
+                for fixture in self.test_checkpoints:
+                    if fixture["id"] == checkpoint:
+                        repo_type, entry = fixture.get("type", "model"), fixture
+                        break
+                else:
+                    raise KeyError(checkpoint)
         import huggingface_hub
 
         patterns = entry.get("download")
@@ -218,6 +232,50 @@ class Inventory:
             if row["id"] == checkpoint:
                 return row
         raise KeyError(checkpoint)
+
+    def test_checkpoint(self, checkpoint: str) -> Fixture:
+        """A pinned checkpoint downloaded only by its feature-specific tests."""
+        for fixture in self.test_checkpoints:
+            if fixture["id"] == checkpoint:
+                return fixture
+        raise KeyError(checkpoint)
+
+    def test_snapshot(self, checkpoint: str) -> str:
+        """Fetch one feature-only checkpoint, reusing HF_HOME and failing if it cannot resolve."""
+        entry = self.test_checkpoint(checkpoint)
+        environment = os.environ.copy()
+        # The Pod runs ordinary tests offline. Only this explicit feature-test fetch may access HF.
+        environment.pop("HF_HUB_OFFLINE", None)
+        environment.pop("TRANSFORMERS_OFFLINE", None)
+        try:
+            downloaded = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import json, sys; from huggingface_hub import snapshot_download; "
+                    "patterns = json.loads(sys.argv[4]); "
+                    "print(snapshot_download(sys.argv[1], revision=sys.argv[2], "
+                    "repo_type=sys.argv[3], allow_patterns=patterns or None))",
+                    entry["id"],
+                    entry["revision"],
+                    entry.get("type", "model"),
+                    json.dumps(entry.get("download", [])),
+                ],
+                capture_output=True,
+                check=True,
+                env=environment,
+                text=True,
+            )
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                f"could not fetch {entry['id']}@{entry['revision']}: {error.stderr.strip()}"
+            ) from error
+        snapshot = downloaded.stdout.strip()
+        if not snapshot or not Path(snapshot).is_dir():
+            raise RuntimeError(
+                f"Hugging Face returned no snapshot for {entry['id']}@{entry['revision']}"
+            )
+        return snapshot
 
     def task(self, name: str) -> list[Row]:
         """The model rows of task `name`."""
