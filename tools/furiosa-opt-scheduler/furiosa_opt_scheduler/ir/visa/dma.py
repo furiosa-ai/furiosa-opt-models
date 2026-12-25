@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 
 from .. import work as wk
-from ..mapping import Broadcast, Mapping, Resize, Scalar
+from ..mapping import Broadcast, Mapping, Pair, Resize, Scalar, Symbol
 from . import schema as vs
 from .arms import write_burst
 from .broadcast import Placement, RemapLayout
@@ -68,8 +68,29 @@ def lower_dma(op: RawTensorOp, origin: str, chips: int) -> tuple[wk.Item, ...]:
     match (args.input_buffer_type, args.output_buffer_type):
         case (VisaRegion.DRAM, VisaRegion.DRAM):
             if chips > 1 and ic is not None and oc is not None and ic != oc:
-                egress = out_b - total_b if out_b > total_b else total_b
                 link_ch = resolve_dma_engine(eng, wk.Engine.PDMA)
+                if (
+                    isinstance(ic, Symbol)
+                    and isinstance(oc, Symbol)
+                    and ic.symbol != oc.symbol
+                    and ic.size == oc.size == chips
+                    and total_b == out_b > 0
+                    and total_b % chips == 0
+                    and args.input_shape
+                    and args.output_shape
+                ):
+                    src = args.input_shape.mappings.get(vs.VisaAxisLevel.IN_SLICE)
+                    dst = args.output_shape.mappings.get(vs.VisaAxisLevel.IN_SLICE)
+                    if (
+                        isinstance(src, Pair)
+                        and src.left == oc
+                        and dst == Pair(left=ic, right=src.right)
+                    ):
+                        remote = total_b // chips * (chips - 1)
+                        return (
+                            wk.Link(origin, remote, chips, wk.LinkKind.ALL_TO_ALL, link_ch, ax),
+                        )
+                egress = out_b - total_b if out_b > total_b else total_b
                 kind = (
                     wk.LinkKind.ALL_GATHER
                     if gather and link_ch is wk.Engine.PDMA
