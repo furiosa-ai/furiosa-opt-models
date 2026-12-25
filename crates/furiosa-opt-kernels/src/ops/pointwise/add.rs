@@ -23,6 +23,10 @@ impl<const BITS: u32> FillValue<BITS> for f32 {
     const VALUE: Self = f32::from_bits(BITS);
 }
 
+impl<const BITS: u32> FillValue<BITS> for i32 {
+    const VALUE: Self = BITS as i32;
+}
+
 impl<const BITS: u32> FillValue<BITS> for bf16 {
     const VALUE: Self = bf16::from_bits(BITS as u16);
 }

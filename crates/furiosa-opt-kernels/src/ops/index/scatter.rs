@@ -1344,13 +1344,14 @@ impl KvScatter {
         values: &KvRows<Chips, R, Heads, Head>,
         row: usize,
     ) {
-        type RowsPerSlice<T, Heads> = Symbol<KvPerSlice<T, Heads>>;
         const {
-            assert!(T::SIZE == N);
+            assert!(T::SIZE == N && N <= 256);
             assert!(SlotsCap::SIZE >= R::SIZE);
             assert!(Head::SIZE > 0 && Head::SIZE.is_multiple_of(16));
         };
-        let mut token: KvToken<Chips, T, Heads, Head> = DmTensor::new();
+        // A slice holds one row, whose heads are one run of the cache.
+        let mut token: DmTensor<bf16, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]> =
+            DmTensor::new();
         // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
         unsafe {
             keys.view()
@@ -1359,11 +1360,9 @@ impl KvScatter {
         }
         .to_dm_view(
             &mut device.tdma,
-            token.view_mut().tile::<
-                m![KeyValue],
-                1,
-                m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
-            >(0),
+            token
+                .view_mut()
+                .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(0),
         );
         // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
         unsafe {
@@ -1374,27 +1373,20 @@ impl KvScatter {
         }
         .to_dm_view(
             &mut device.tdma,
-            token.view_mut().tile::<
-                m![KeyValue],
-                1,
-                m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
-            >(1),
+            token
+                .view_mut()
+                .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(1),
         );
-        let cast: DmTensor<
-            f8e4m3,
-            Chips,
-            m![1 # 2],
-            m![Heads, T / ({ RowsPerSlice<T, Heads> }) # (256 / Heads)],
-            m![T % ({ RowsPerSlice<T, Heads> }), KeyValue, Head],
-        > = device
-            .main
-            .begin(token.view())
-            .fetch::<m![T % ({ RowsPerSlice<T, Heads> }), KeyValue, Head / 16], m![Head % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![T % ({ RowsPerSlice<T, Heads> }), KeyValue, Head / 8], m![Head % 8]>()
-            .cast::<f8e4m3, m![Head % 8 # 32]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit();
+        let cast: DmTensor<f8e4m3, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]> =
+            device
+                .main
+                .begin(token.view())
+                .fetch::<m![KeyValue, Heads, Head / 16], m![Head % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![KeyValue, Heads, Head / 8], m![Head % 8]>()
+                .cast::<f8e4m3, m![Head % 8 # 32]>()
+                .commit_trim::<m![Head % 8]>()
+                .commit();
         // SAFETY: the immutable window contains the chunk's slots in row order.
         let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
             slots

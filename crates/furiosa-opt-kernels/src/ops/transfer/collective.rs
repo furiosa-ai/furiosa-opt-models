@@ -2669,6 +2669,8 @@ fn cast_dm_f32<In: Float, X: M, C: M, S: M, E: M>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::DEVICE;
+    use furiosa_opt_std::runtime::{HbmBuffer, launch};
 
     axes![Chips = 4, Peers = 4, Rows = 64, Passes = 4, Width = 128];
 
@@ -2702,6 +2704,129 @@ mod tests {
                 .forward(device, (a2a_win_dst, a2a_win_in, SlicePrefix::<0, 32>, 16));
         let _: RsDst = Transfer::<RsDst, ReduceScatter<Tdma>>::new().forward(device, rs_in);
         let _: RsDst = Transfer::<RsDst, ReduceScatter<Pdma>>::new().forward(device, rs_in);
+    }
+
+    axes![Source = 2, Target = 2, Lines = 8, Channels = 32];
+
+    type Sent = HbmTensor<bf16, m![Source], m![Target, Lines, Channels]>;
+    type Received = HbmTensor<bf16, m![Target], m![Source, Lines, Channels]>;
+
+    #[device(chip = 2)]
+    fn exchange_line<E>(device: &mut Device, input: &Sent, _: &PhantomData<E>) -> Received
+    where
+        AllToAll<E>: TransferMethod,
+        Transfer<Received, AllToAll<E>>:
+            for<'a> Module<(Received, &'a Sent, SlicePrefix<5, 1>), Output = Received>,
+    {
+        Transfer::<Received, AllToAll<E>>::new()
+            .forward(device, (HbmTensor::new(), input, SlicePrefix))
+    }
+
+    #[device(chip = 2)]
+    fn exchange_prefix<E>(
+        device: &mut Device,
+        input: &Sent,
+        count: &crate::tensor::scalar::Value<m![Source]>,
+        _: &PhantomData<E>,
+    ) -> Received
+    where
+        AllToAll<E>: TransferMethod,
+        Transfer<Received, AllToAll<E>>:
+            for<'a> Module<(Received, &'a Sent, SlicePrefix<2, 4>, usize), Output = Received>,
+    {
+        let count = count.extent::<m![Lines]>();
+        Transfer::<Received, AllToAll<E>>::new()
+            .forward(device, (HbmTensor::new(), input, SlicePrefix, count))
+    }
+
+    fn sent(index: usize) -> bf16 {
+        bf16::from_bits(0x3c00 + index as u16)
+    }
+
+    async fn buffers(device: &mut Device) -> (Sent, Received) {
+        let size = 4 * Lines::SIZE * Channels::SIZE;
+        let input =
+            HostTensor::<bf16, m![Source, Target, Lines, Channels]>::from_vec((0..size).map(sent))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        // The other chip writes the output, so its buffer is shared.
+        let mut output: Received = HbmBuffer::alloc_shared(device, size / 2 * size_of::<bf16>())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        HostTensor::<bf16, m![Target, Source, Lines, Channels]>::from_vec(std::iter::repeat_n(
+            bf16::from_f32(-3.0),
+            size,
+        ))
+        .to_hbm(&mut device.pdma)
+        .output(&mut output)
+        .await
+        .unwrap();
+        (input, output)
+    }
+
+    async fn assert_exchanged(
+        device: &mut Device,
+        output: &Received,
+        lines: std::ops::Range<usize>,
+    ) {
+        let output = output
+            .to_host::<m![Target, Source, Lines, Channels]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let block = Lines::SIZE * Channels::SIZE;
+        for (at, got) in output.iter().enumerate() {
+            let (target, source, rest) = (at / (2 * block), at / block % 2, at % block);
+            let want = if lines.contains(&(rest / Channels::SIZE)) {
+                sent((2 * source + target) * block + rest)
+            } else {
+                bf16::from_f32(-3.0)
+            };
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "lines {lines:?}: target {target} source {source} element {rest}"
+            );
+        }
+    }
+
+    async fn exchanges_selected_lines<E>(device: &mut Device)
+    where
+        E: DeviceSend,
+        AllToAll<E>: TransferMethod,
+        Transfer<Received, AllToAll<E>>: for<'a> Module<(Received, &'a Sent, SlicePrefix<5, 1>), Output = Received>
+            + for<'a> Module<(Received, &'a Sent, SlicePrefix<2, 4>, usize), Output = Received>,
+    {
+        let method = PhantomData::<E>;
+        let (input, mut output) = buffers(device).await;
+        launch(exchange_line, (&mut *device, &input, &method))
+            .output(&mut output)
+            .await
+            .unwrap();
+        assert_exchanged(device, &output, 5..6).await;
+        for count in [0, 1, 3, 4, 8] {
+            let (input, mut output) = buffers(device).await;
+            let rows = HostTensor::<i32, m![Source]>::from_vec([count as i32; 2])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            launch(exchange_prefix, (&mut *device, &input, &rows, &method))
+                .output(&mut output)
+                .await
+                .unwrap();
+            assert_exchanged(device, &output, 2..2 + count.min(4)).await;
+        }
+    }
+
+    /// A sliced exchange sends each chip its lines of the slice and leaves every other line alone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn all_to_all_exchanges_only_selected_lines() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 2, pes: 8 });
+        exchanges_selected_lines::<Tdma>(&mut device).await;
+        exchanges_selected_lines::<Pdma>(&mut device).await;
     }
 
     /// Every collective type-checks over both `Tdma` and `Pdma` where it supports them.

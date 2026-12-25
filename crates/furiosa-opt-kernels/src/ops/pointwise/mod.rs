@@ -6,6 +6,7 @@ use crate::specialize::pointwise;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
+pub use accumulate::AccumulateTile;
 pub use activation::{Exp, Relu, Sigmoid, Silu};
 pub use add::{Add, Fill, Zero};
 pub use arithmetic::{Divide, ScaleAdd};
@@ -17,6 +18,7 @@ pub use subtract::Subtract;
 pub use transpose::Transpose2d;
 
 pub mod abs;
+pub mod accumulate;
 pub mod activation;
 pub mod add;
 pub mod arithmetic;
