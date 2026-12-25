@@ -341,6 +341,33 @@ def test_every_tensor_operand_role_is_a_use() -> None:
     assert (cmd.defs, cmd.mutates) == ((20,), ())
 
 
+def test_gather_dependency() -> None:
+    """Gather waits for Scatter through the table carried out of a loop."""
+    scatter: Json = {
+        "args": {"updates_shape": MAIN, "element_type": "RawInt32"},
+        "table": 10,
+        "indices": 1,
+        "updates": 2,
+        "result": 11,
+    }
+    gather: Json = {
+        "args": {"values_shape": MAIN, "element_type": "RawInt32"},
+        "table": 20,
+        "indices": 3,
+        "output": fresh(21),
+    }
+    raw = document(
+        [
+            loop(0, const(1), [stmt({"TensorOp": {"DmaScatter": scatter}})], phi(20, 9, 11)),
+            stmt({"TensorOp": {"DmaGather": gather}}),
+        ]
+    )
+    writer, reader = flat_cmds(parsed(raw).body)
+    assert writer.mutates == (10,) and 10 not in writer.uses
+    assert graph_of(raw).edges == ((0, 1),)
+    assert set(reader.uses) == {3, 20}
+
+
 def test_mutable_alias_orders_raw_war_and_waw() -> None:
     """Views share their root: a write waits for earlier readers and writers, reads for writes."""
     body = [

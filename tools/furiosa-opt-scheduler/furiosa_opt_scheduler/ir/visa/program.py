@@ -153,7 +153,7 @@ class Parser:
             return Ok(())
         if not items.value:
             return Err(f"{tag} at statement {cmd.stmt_id} lowers to no work")
-        cmd = replace(cmd, items=items.value, uses=rooted(self.roots, op.read_vars()))
+        cmd = replace(cmd, items=items.value, uses=rooted(self.roots, op.read_vars(tag)))
         target = op.table if tag is vs.VisaOpKind.DMA_SCATTER else op.write_view_target()
         if target is None:
             return Ok((self.create(cmd, out, lower_op(tag, op, cmd.origin, self.chips).alloc),))

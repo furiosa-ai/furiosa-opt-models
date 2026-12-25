@@ -164,7 +164,7 @@ class RawTensorOp(InputModel):
         out = self.output if self.output is not None else self.result
         return out.write_view_target() if isinstance(out, RawOutputSpec) else None
 
-    def read_vars(self) -> tuple[int, ...]:
+    def read_vars(self, kind: VisaOpKind | str | None = None) -> tuple[int, ...]:
         """Lists the tensors read; scalar operands and the written target are not reads."""
         slots = self.inputs.items() if isinstance(self.inputs, dict) else (("", self.inputs),)
         listed = (
@@ -172,7 +172,8 @@ class RawTensorOp(InputModel):
             for v in (slot if isinstance(slot, tuple) else (slot,))
         )  # fmt: skip
         lengths = self.prefix.lengths if self.prefix is not None else None
-        found = (self.input, self.updates, self.indices, lengths, self.extent, *listed)
+        table = None if kind is VisaOpKind.DMA_SCATTER else self.table
+        found = (self.input, self.updates, self.indices, table, lengths, self.extent, *listed)
         ids = (v.cluster if isinstance(v, RawExtent) else v for v in found)
         return tuple(v for v in ids if isinstance(v, int))
 
