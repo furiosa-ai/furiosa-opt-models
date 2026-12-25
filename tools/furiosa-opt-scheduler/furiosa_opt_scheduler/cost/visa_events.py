@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable
 from collections.abc import Mapping as PyMapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from itertools import count
 
 from ..ir import work
 from ..ir.schedule.values import OpId
+from ..ir.visa.control import Const, Var
+from ..ir.visa.control_eval import eval_expr
 from ..ir.visa.program import (
     Phi,
     ProgBranch,
@@ -25,7 +27,7 @@ from ..result import Err, Ok, Result
 from ..structures.interval import DemandSpan, peak_load
 from .events import Coord, Event, EventGraph
 
-__all__ = ["build_event_graph", "check_acyclic"]
+__all__ = ["bind_control", "build_event_graph", "check_acyclic", "takes_then"]
 
 
 def weight(stmts: tuple[ProgStmt, ...]) -> int:
@@ -40,6 +42,71 @@ def weight(stmts: tuple[ProgStmt, ...]) -> int:
             case ProgBranch(then_body=yes, else_body=no):
                 total += max(weight(yes), weight(no))
     return total
+
+
+def takes_then(st: ProgBranch) -> bool:
+    if isinstance(st.condition, Const):
+        return bool(st.condition.value)
+    return weight(st.then_body) >= weight(st.else_body)
+
+
+def bind_control(
+    stmts: tuple[ProgStmt, ...], runtime: PyMapping[int, int]
+) -> Result[tuple[ProgStmt, ...], str]:
+    """Split loops into runs with identical control flow before steady-state extrapolation."""
+    out: list[ProgStmt] = []
+    for st in stmts:
+        if isinstance(st, ProgFor) and st.extent is not None:
+            if isinstance(counted := eval_expr(st.extent.expr, runtime), Err):
+                return Err(f"loop variable {st.axis_var}: {counted.error.reason}")
+            if st.extent.limit is not None and not 0 <= counted.value <= st.extent.limit:
+                return Err(f"loop variable {st.axis_var}: extent {counted.value} outside range")
+            st = replace(st, trips=max(0, counted.value), extent=None)
+        match st:
+            case ProgCmd():
+                out.append(st)
+            case ProgBranch(then_body=yes, else_body=no, cond_var=var):
+                expr = st.condition or (Var(var) if var is not None else None)
+                if expr is not None:
+                    match eval_expr(expr, runtime):
+                        case Ok(value):
+                            st = replace(st, condition=Const(value))
+                        case Err(error) if error.site < 0:
+                            return Err(error.reason)
+                        case Err():
+                            pass
+                taken = takes_then(st)
+                if isinstance(arm := bind_control(yes if taken else no, runtime), Err):
+                    return arm
+                out.append(
+                    replace(
+                        st,
+                        condition=Const(int(taken)),
+                        then_body=arm.value if taken else (),
+                        else_body=() if taken else arm.value,
+                    )
+                )
+            case ProgFor(trips=0):
+                out.append(st)
+            case ProgFor(axis_var=axis, body=body, begin=begin, trips=n):
+                if axis is None or not st.varies:
+                    if isinstance(inner := bind_control(body, runtime), Err):
+                        return inner
+                    out.append(replace(st, body=inner.value))
+                    continue
+                run: ProgFor | None = None
+                for i in range(begin, begin + n):
+                    if isinstance(inner := bind_control(body, {**runtime, axis: i}), Err):
+                        return inner
+                    if run is not None and inner.value == run.body:
+                        run = replace(run, trips=run.trips + 1)
+                        out[-1] = run
+                        continue
+                    # A later run starts from the preceding exit phi, not the loop initializer.
+                    phis = st.phis if run is None else tuple((v, v, r) for v, _, r in st.phis)
+                    run = ProgFor(axis, 1, inner.value, phis, i)
+                    out.append(run)
+    return Ok(tuple(out))
 
 
 @dataclass(slots=True)
@@ -57,14 +124,13 @@ class Storage:
 class Unroller:
     """Executes a resolved tree in program order, binding each tensor to its storage."""
 
-    runtime: PyMapping[int, bool]
+    runtime: PyMapping[int, int]
     events: list[Event] = field(default_factory=list)
     edges: dict[tuple[int, int], None] = field(default_factory=dict)
     bound: dict[int, tuple[int, ...]] = field(default_factory=dict)
     storage: dict[int, Storage] = field(default_factory=lambda: defaultdict(Storage))
     fresh: count[int] = field(default_factory=count)
     clock: count[int] = field(default_factory=count)
-    heavier: dict[int, bool] = field(default_factory=dict)
 
     def slots(self, tensors: Iterable[int]) -> tuple[int, ...]:
         """Returns the storage of `tensors`, giving a parameter its own on first use."""
@@ -103,14 +169,6 @@ class Unroller:
             self.bound[v] = (slot := next(self.fresh),)
             self.storage[slot] = Storage(done, size=cmd.dm_bytes, born=now, last=now)
 
-    def takes_then(self, st: ProgBranch) -> bool:
-        """Returns the caller's arm for the condition scalar, else whether then is the heavier."""
-        if st.cond_var is not None and st.cond_var in self.runtime:
-            return self.runtime[st.cond_var]
-        if id(st) not in self.heavier:
-            self.heavier[id(st)] = weight(st.then_body) >= weight(st.else_body)
-        return self.heavier[id(st)]
-
     def walk(self, stmts: tuple[ProgStmt, ...], coord: Coord) -> None:
         for st in stmts:
             match st:
@@ -118,11 +176,11 @@ class Unroller:
                     self.emit(st, coord)
                 case ProgFor(axis_var=axis, trips=trips, body=body, phis=phis):
                     self.bind(phis, 1)
-                    for trip in range(trips):
+                    for trip in range(st.begin, st.begin + trips):
                         self.walk(body, (*coord, (f"v{axis}", trip)))
                         self.bind(phis, 2)
                 case ProgBranch(then_body=yes, else_body=no, phis=phis):
-                    taken = self.takes_then(st)
+                    taken = takes_then(st)
                     self.walk(yes if taken else no, coord)
                     self.bind(phis, 1 if taken else 2)
 
@@ -144,13 +202,15 @@ def check_acyclic(graph: EventGraph) -> Result[EventGraph, str]:
 
 
 def build_event_graph(
-    prog: VisaProgram, picks: PyMapping[str, bool], runtime: PyMapping[int, bool] | None = None
+    prog: VisaProgram, picks: PyMapping[str, bool], runtime: PyMapping[int, int] | None = None
 ) -> Result[EventGraph, str]:
     """Unrolls `prog` under `picks`; an unlisted runtime branch takes its heavier arm."""
 
     def unroll(body: tuple[ProgStmt, ...]) -> Result[EventGraph, str]:
-        unroller = Unroller(runtime or {})
-        unroller.walk(body, ())
+        unroller = Unroller({**dict(prog.scalars), **(runtime or {})})
+        if isinstance(bound := bind_control(body, unroller.runtime), Err):
+            return bound
+        unroller.walk(bound.value, ())
         return check_acyclic(unroller.graph())
 
     return resolve_program(prog, picks).bind(unroll)

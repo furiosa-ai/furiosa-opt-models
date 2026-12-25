@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping as PyMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..ir.visa.program import ProgBranch, ProgCmd, ProgFor, ProgStmt, VisaProgram
-from ..ir.visa.walk import WalkState
-from ..ir.work import Engine
+from ..ir.work import Engine, Link, LinkKind
 from ..machine import Compiler, Interval, Machine
 from ..result import Err, Ok, Result
 from .fabric import simulate_fluid
-from .visa_events import build_event_graph
+from .visa_events import bind_control, build_event_graph, takes_then
 from .visa_fold_graph import Composer, FoldBlock, FoldCtrl, FoldStmt, ReadUse
 from .visa_fold_sim import EngineWindow, FoldGraph, FoldSpan, simulate_folded
 
@@ -43,29 +42,14 @@ class Folder:
 
     machine: Machine
     compiler: Compiler
-    runtime: PyMapping[int, bool]
-
-    def weight(self, stmts: tuple[ProgStmt, ...]) -> int:
-        return sum(
-            sum(map(WalkState.item_weight, st.items))
-            if isinstance(st, ProgCmd)
-            else st.trips * self.weight(st.body)
-            if isinstance(st, ProgFor)
-            else max(self.weight(st.then_body), self.weight(st.else_body))
-            for st in stmts
-        )
-
-    def takes_then(self, st: ProgBranch) -> bool:
-        if st.cond_var is not None and st.cond_var in self.runtime:
-            return self.runtime[st.cond_var]
-        return self.weight(st.then_body) >= self.weight(st.else_body)
+    runtime: PyMapping[int, int]
 
     def has_large(self, stmts: tuple[ProgStmt, ...]) -> bool:
         for st in stmts:
             if isinstance(st, ProgFor) and (st.trips > FOLD_THRESHOLD or self.has_large(st.body)):
                 return True
             if isinstance(st, ProgBranch):
-                arm = st.then_body if self.takes_then(st) else st.else_body
+                arm = st.then_body if takes_then(st) else st.else_body
                 if self.has_large(arm):
                     return True
         return False
@@ -76,11 +60,11 @@ class Folder:
         for st in stmts:
             if isinstance(st, ProgFor):
                 body = self.cap_trips(st.body, depth + 1)
-                out.append(ProgFor(st.axis_var, min(st.trips, lim), body, st.phis))
+                out.append(replace(st, trips=min(st.trips, lim), body=body))
             elif isinstance(st, ProgBranch):
                 yes = self.cap_trips(st.then_body, depth)
                 no = self.cap_trips(st.else_body, depth)
-                out.append(ProgBranch(None, st.cond_var, yes, no, st.phis))
+                out.append(replace(st, then_body=yes, else_body=no))
             else:
                 out.append(st)
         return tuple(out)
@@ -106,7 +90,8 @@ class Folder:
         return Ok((total, wins, st_ends, built.value.memory.dm))
 
     def fold_loop(self, loop: ProgFor) -> Result[FoldBlock, str]:
-        flat_body = not self.has_large(loop.body)
+        # Separate engine windows lose simultaneous channel and link ownership.
+        flat_body = not self.has_large(loop.body) or self.coupled(loop.body)
         if flat_body:
             raw_body: tuple[FoldStmt, ...] = loop.body
         else:
@@ -122,13 +107,13 @@ class Folder:
                 if isinstance(ran := self.run_flat(probe), Err):
                     return ran
                 tot, wins, st_ends, _ = ran.value
-                comp = Composer(self.takes_then, st_ends)
+                comp = Composer(takes_then, st_ends)
                 comp.bind(loop.phis, 1)
                 for _ in range(k):
                     comp.walk(raw_body)
                     comp.bind(loop.phis, 2)
                 return Ok((tot, wins, comp.resolved_reads(None), comp))
-            comp = Composer(self.takes_then)
+            comp = Composer(takes_then)
             comp.bind(loop.phis, 1)
             for _ in range(k):
                 comp.walk(raw_body)
@@ -178,6 +163,29 @@ class Folder:
             reads.append(ReadUse(var, eng, lo, hi))
         return Ok(c3.to_block(wins, tuple(reads)))
 
+    @staticmethod
+    def coupled(stmts: tuple[ProgStmt, ...]) -> bool:
+        static = expanded = 0
+        shared = False
+
+        def visit(body: tuple[ProgStmt, ...], repeats: int) -> None:
+            nonlocal static, expanded, shared
+            for st in body:
+                match st:
+                    case ProgCmd(items=items):
+                        static += 1
+                        expanded += repeats
+                        shared |= any(
+                            isinstance(t, Link) and t.kind is LinkKind.ALL_GATHER for t in items
+                        )
+                    case ProgFor():
+                        visit(st.body, repeats * st.trips)
+                    case ProgBranch():
+                        visit(st.then_body if takes_then(st) else st.else_body, repeats)
+
+        visit(stmts, 1)
+        return shared and expanded <= FOLD_THRESHOLD * static
+
     def fold_stmts(self, stmts: tuple[ProgStmt, ...]) -> Result[tuple[FoldStmt, ...], str]:
         out, flat_buf = list[FoldStmt](), list[ProgStmt]()
 
@@ -189,7 +197,7 @@ class Folder:
             if isinstance(ran := self.run_flat(seg), Err):
                 return ran
             _, wins, st_ends, _ = ran.value
-            comp = Composer(self.takes_then, st_ends)
+            comp = Composer(takes_then, st_ends)
             comp.walk(seg)
             reads = tuple(
                 ReadUse(v, e, lo, hi) for (v, e), (lo, hi) in comp.resolved_reads(None).items()
@@ -204,6 +212,8 @@ class Folder:
             if isinstance(fl := flush(), Err):
                 return fl
             match st:
+                case ProgFor(trips=0, phis=phis):
+                    out.append(FoldCtrl(0, (), phis))
                 case ProgFor(trips=t) if t > FOLD_THRESHOLD:
                     if isinstance(blk := self.fold_loop(st), Err):
                         return blk
@@ -213,7 +223,7 @@ class Folder:
                         return fb
                     out.append(FoldCtrl(t, fb.value, phis))
                 case ProgBranch(phis=phis):
-                    t = self.takes_then(st)
+                    t = takes_then(st)
                     if isinstance(fa := self.fold_stmts(st.then_body if t else st.else_body), Err):
                         return fa
                     out.append(FoldCtrl(-1, fa.value, phis, 1 if t else 2))
@@ -233,7 +243,7 @@ class Folder:
             return dm_graph
         if isinstance(folded := self.fold_stmts(stmts), Err):
             return folded
-        comp = Composer(self.takes_then)
+        comp = Composer(takes_then)
         comp.walk(folded.value)
         g = FoldGraph(
             tuple(comp.nodes), tuple(comp.edges), tuple(comp.delayed), dm_graph.value.memory.dm
@@ -249,7 +259,8 @@ def price_resolved_stmts(
     stmts: tuple[ProgStmt, ...],
     machine: Machine,
     compiler: Compiler | None = None,
-    runtime: PyMapping[int, bool] | None = None,
+    runtime: PyMapping[int, int] | None = None,
 ) -> Result[FoldedCost, str]:
     """Prices resolved VISA statements via O(1) bottom-up folding of loops with `trips > 3`."""
-    return Folder(machine, compiler or Compiler(), runtime or {}).price(stmts)
+    folder = Folder(machine, compiler or Compiler(), runtime or {})
+    return bind_control(stmts, folder.runtime).bind(folder.price)

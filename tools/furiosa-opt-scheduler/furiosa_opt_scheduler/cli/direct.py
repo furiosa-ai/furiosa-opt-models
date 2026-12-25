@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, TypeVar
@@ -11,14 +11,7 @@ from cyclopts import Parameter
 from pydantic import JsonValue, ValidationError
 
 from ..ir.schema import InputModel
-from ..ir.visa.program import (
-    ProgBranch,
-    ProgCmd,
-    ProgFor,
-    ProgStmt,
-    VisaProgram,
-    parse_visa_program,
-)
+from ..ir.visa.program import VisaProgram, parse_visa_program
 from ..machine import Compiler
 from ..result import Err, Ok, Result
 from ..search.direct import (
@@ -79,6 +72,8 @@ class DirectOpts:
     trip: Bindings = ()
     runtime: Bindings = ()
     compiler: Literal["implicit-zero", "rngd", "ideal"] = "implicit-zero"
+    scalar: Bindings = ()
+    param: Bindings = ()
 
     def load(self, visa: Path) -> Result[tuple[VisaProgram, dict[int, bool]], CliError]:
         """Parses the dump, lowered for `chips` when given, and the runtime branch values."""
@@ -87,6 +82,10 @@ class DirectOpts:
         arms = {"true": True, "false": False}
         if isinstance(runtime := parse_bindings("runtime", self.runtime, arms.__getitem__), Err):
             return runtime
+        if isinstance(scalars := parse_bindings("scalar", self.scalar, int), Err):
+            return scalars
+        if isinstance(params := parse_bindings("param", self.param, int), Err):
+            return params
         if self.chips is not None and isinstance(bad := parse_target(self.chips, 0.0), Err):
             return bad
         try:
@@ -95,28 +94,12 @@ class DirectOpts:
                 raw = LaunchDocument.model_validate_json(raw).on_chips(self.chips)
         except (OSError, UnicodeDecodeError, ValidationError) as exc:
             return Err(input_error(f"visa error ({visa}): {exc}"))
-        if isinstance(prog := parse_visa_program(raw, trips.value), Err):
+        prog = parse_visa_program(
+            raw, trips.value, scalars={**scalars.value, **runtime.value}, params=params.value
+        )
+        if isinstance(prog, Err):
             return Err(input_error(f"visa error ({visa}): {prog.error}"))
-        known = set(self.variables(prog.value.body))
-        given = [*(("trip", v) for v in trips.value), *(("runtime", v) for v in runtime.value)]
-        if unknown := [f"--{flag} {var}" for flag, var in given if (flag, var) not in known]:
-            return Err(input_error(f"no such variable in {prog.value.function}: {unknown}"))
         return Ok((prog.value, runtime.value))
-
-    @classmethod
-    def variables(cls, stmts: tuple[ProgStmt, ...]) -> Iterator[tuple[str, int | None]]:
-        """Yields the flag and variable of every loop and runtime branch."""
-        for st in stmts:
-            match st:
-                case ProgCmd():
-                    pass
-                case ProgFor(axis_var=var, body=body):
-                    yield "trip", var
-                    yield from cls.variables(body)
-                case ProgBranch(choice=choice, cond_var=var, then_body=yes, else_body=no):
-                    if choice is None:
-                        yield "runtime", var
-                    yield from cls.variables((*yes, *no))
 
 
 @Parameter(name="*")

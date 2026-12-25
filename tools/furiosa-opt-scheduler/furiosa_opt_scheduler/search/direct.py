@@ -92,7 +92,7 @@ class Pricer:
     prog: VisaProgram
     machine: Machine
     compiler: Compiler
-    runtime: PyMapping[int, bool]
+    runtime: PyMapping[int, int]
     seen: dict[Picks, Score] = field(default_factory=dict)
 
     @property
@@ -191,7 +191,7 @@ def optimize_visa_program(
             return Err(f"choices {owners[const]!r} and {choice!r} share Rust constant {const}")
         owners[const] = choice
     comp = compiler or Compiler.implicit_zero()
-    pricer = Pricer(prog, machine, comp, runtime or {})
+    pricer = Pricer(prog, machine, comp, {**dict(prog.scalars), **(runtime or {})})
     if isinstance(found := pricer.search(), Err):
         return found
     win = found.value
