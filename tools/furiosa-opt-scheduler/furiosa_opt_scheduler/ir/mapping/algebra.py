@@ -161,6 +161,7 @@ def rescale(node: MappingNode, axis: str, old: int, new: int) -> Mapping:
 
 def contiguous_run(src: Mapping, dst: Mapping | None = None) -> int:
     """Returns innermost contiguous element count of `src` within `dst`'s linear layout."""
+    from .factors import factor_to_mapping, to_factors
     from .nodes import Modulo, Padding, Pair, Resize, Shift, Stride, Symbol
 
     def flatten(node: Mapping) -> list[Mapping]:
@@ -168,6 +169,10 @@ def contiguous_run(src: Mapping, dst: Mapping | None = None) -> int:
             return [*flatten(node.left), *flatten(node.right)]
         if isinstance(node, Padding):
             return flatten(node.inner)
+        if isinstance(node, Modulo | Stride | Resize) and radix(node) is None:
+            sizes = node.axis_sizes()
+            if (parts := to_factors(node, sizes)) is not None:
+                return [factor_to_mapping(f, sizes) for f in parts]
         return [node]
 
     def radix(node: Mapping) -> tuple[str, int, int] | None:
