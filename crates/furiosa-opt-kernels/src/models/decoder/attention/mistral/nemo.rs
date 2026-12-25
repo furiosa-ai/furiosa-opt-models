@@ -22,7 +22,7 @@ use crate::ops::{
     rotary::turn::{LoadFirstTurns, LoadTurns, StoreCluster, StoreQueries, Turn},
     transfer::{
         AllGather, ChipShard, Halves, InnerTile, LandHalves, LandTile, LeadingAxis, LoadTile, Peer,
-        SplitHalves, StageTile, StoreTile, Swap2, Transfer,
+        SendHalves, SplitHalves, StageTile, StoreTile, Swap2, Transfer,
     },
 };
 use crate::tensor::{
@@ -749,7 +749,7 @@ type SharedSpill = causal::SharedSpill<Chips, MaxRows, LocalKvHeads, Groups, Hea
 fn send_coded(device: &mut Device, coded: &RowsAllDm<f8e4m3, Wide>, fill: usize) -> Coded {
     let mut own = HbmTensor::new();
     StageTile.forward(device, (coded, fill, &mut own));
-    Halves::send(device, own, None)
+    SendHalves.forward(device, (own, None))
 }
 
 fn land_hidden<C: M, B: M>(
@@ -771,7 +771,7 @@ fn land_hidden<C: M, B: M>(
 fn send_sums(device: &mut Device, y: &DownOutDm<Wide>) -> Sums {
     let (mut own, mut away) = (HbmTensor::new(), HbmTensor::new());
     SplitHalves.forward(device, (y, &mut own, &mut away));
-    Halves::send(device, own, Some(away))
+    SendHalves.forward(device, (own, Some(away)))
 }
 
 /// The query, key and value rows of a launch.

@@ -9,7 +9,7 @@ pub use collective::{
     AllGather, AllToAll, ChipPermutation, ChipSlice, ClusterSwap, Cross4, HbmMulticast, Peer,
     ReduceScatter, RevRing4, Ring4, SlicePrefix, Swap2, Swap4, TileWindow, valid_permutation,
 };
-pub use halves::{Halves, LandHalves, SplitHalves};
+pub use halves::{Halves, LandHalves, SendHalves, SplitHalves};
 pub use place::{LandTile, LoadTile, StageTile, StoreTile};
 pub use quantize::QuantCodes;
 pub use route::{AlignSlice, Route, route, switch_config};

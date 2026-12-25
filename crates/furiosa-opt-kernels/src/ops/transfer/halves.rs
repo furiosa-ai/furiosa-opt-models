@@ -16,19 +16,26 @@ pub struct Halves<D: Scalar, Chips: M, E: M> {
     pub peer: HbmTensor<D, Chips, E>,
 }
 
-impl<D: MaterializableScalar, Chips: M, E: M> Halves<D, Chips, E> {
-    /// Keeps `own` and receives what the other chip sent of `away`.
-    pub fn send(
+/// Keeps `.0` and receives what the other chip sent: its `.1`, or its `.0` when there is none.
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct SendHalves;
+
+impl<D: MaterializableScalar, Chips: M, E: M>
+    Module<(HbmTensor<D, Chips, E>, Option<HbmTensor<D, Chips, E>>)> for SendHalves
+{
+    type Output = Halves<D, Chips, E>;
+
+    fn forward(
+        &self,
         device: &mut Device,
-        own: HbmTensor<D, Chips, E>,
-        away: Option<HbmTensor<D, Chips, E>>,
-    ) -> Self {
+        (own, away): (HbmTensor<D, Chips, E>, Option<HbmTensor<D, Chips, E>>),
+    ) -> Self::Output {
         let swap = Peer::<Swap2, HbmTensor<D, Chips, E>, Pdma>::new();
         let peer = match away {
             Some(away) => swap.forward(device, &away),
             None => swap.forward(device, &own),
         };
-        Self { own, peer }
+        Halves { own, peer }
     }
 }
 

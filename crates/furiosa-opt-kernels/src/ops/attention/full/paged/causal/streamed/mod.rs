@@ -108,8 +108,3 @@ impl<Head: AxisName> AxisName for Channels<Head> {
     const NAME: Ident = Ident::new("ChunkChannels");
     const SIZE: usize = Head::SIZE + 32;
 }
-
-/// `1` when `value < bound`, else `0`, as a loop count.
-pub fn below(value: usize, bound: usize) -> usize {
-    (bound - value.min(bound)).min(1)
-}
