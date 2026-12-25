@@ -2829,6 +2829,76 @@ mod tests {
         exchanges_selected_lines::<Pdma>(&mut device).await;
     }
 
+    axes![Panels = 4];
+
+    type Paneled = HbmTensor<bf16, m![Target], m![Source, Panels, Lines, Channels]>;
+
+    #[device(chip = 2)]
+    fn exchange_panel(
+        device: &mut Device,
+        input: &Sent,
+        panel: &crate::tensor::scalar::Value<m![Source]>,
+    ) -> Paneled {
+        let panel = panel.extent::<m![Panels]>();
+        let input: DmTensor<bf16, m![Source], m![Target], m![Lines # 256], m![Channels]> =
+            input.to_dm(&mut device.tdma);
+        // SAFETY: both names number the two chips.
+        let output: HbmTensor<bf16, m![Source], m![Target, Panels, Lines, Channels]> =
+            Transfer::<_, AllToAll<Tdma>>::new().forward(device, (HbmTensor::new(), panel, &input));
+        unsafe { output.reshape() }
+    }
+
+    /// A panel exchange sends each cluster's rows to its chip and leaves the other panels alone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn all_to_all_writes_only_its_panel() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 2, pes: 8 });
+        let block = Lines::SIZE * Channels::SIZE;
+        let size = 4 * Panels::SIZE * block;
+        for panel in 0..Panels::SIZE {
+            let (input, _) = buffers(&mut device).await;
+            let mut output: Paneled =
+                HbmBuffer::alloc_shared(&mut device, size / 2 * size_of::<bf16>())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            HostTensor::<bf16, m![Target, Source, Panels, Lines, Channels]>::from_vec(
+                std::iter::repeat_n(bf16::from_f32(-3.0), size),
+            )
+            .to_hbm(&mut device.pdma)
+            .output(&mut output)
+            .await
+            .unwrap();
+            let at = HostTensor::<i32, m![Source]>::from_vec([panel as i32; 2])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            launch(exchange_panel, (&mut device, &input, &at))
+                .output(&mut output)
+                .await
+                .unwrap();
+            let output = output
+                .to_host::<m![Target, Source, Panels, Lines, Channels]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            for (index, got) in output.iter().enumerate() {
+                let (slot, rest) = (index / block, index % block);
+                let (target, source) = (slot / (2 * Panels::SIZE), slot / Panels::SIZE % 2);
+                let want = if slot % Panels::SIZE == panel {
+                    sent((2 * source + target) * block + rest)
+                } else {
+                    bf16::from_f32(-3.0)
+                };
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "panel {panel}: target {target} source {source} slot {slot} element {rest}"
+                );
+            }
+        }
+    }
+
     /// Every collective type-checks over both `Tdma` and `Pdma` where it supports them.
     #[test]
     fn collectives_type_check() {
