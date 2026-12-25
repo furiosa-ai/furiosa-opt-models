@@ -4,8 +4,8 @@
 //!   zero-bloat SEANet weights, hoisted single-TRF causal convolutions, zero-bias transformer
 //!   projections (`0.5` baked into `fc2` for fused 1-pass `Gelu2x`), pre-zeroed framed scratch
 //!   buffers, and packed 16-codebook RVQ tables.
-//! - [`SeanetLaunchPe4`]: all 14 SEANet convolutions with fused 1-pass in-DM ELU and single-TRF
-//!   DM-sliding taps in ONE 4-PE launch.
+//! - [`SeanetWeightsPe4`] / [`SlidingConvPe4`] / [`StageUnitExpandPe4`]: all 14 SEANet
+//!   convolutions with fused 1-pass in-DM ELU and single-TRF DM-sliding taps in ONE 4-PE launch.
 //! - [`MimiTransformerPe4`]: all 8 transformer layers in ONE 4-PE launch (256-slice `Chunk64`
 //!   zero-HBM all-reduce `LayerNorm`, zero-bias hoisted `Q/K/V/O/FC1/FC2`, 256-slice SplitHalf
 //!   RoPE, and 256-slice `Chunk64` causal online-softmax attention skipping the upper triangle).

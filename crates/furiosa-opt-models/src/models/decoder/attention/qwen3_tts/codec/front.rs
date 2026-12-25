@@ -7,7 +7,7 @@
 //! - `pre_conv` is three tap projections of a framed buffer, as the waveform's convolutions are.
 //! - All 8 `pre_transformer` layers run as ONE DM-resident [`PreTransformer`] launch over
 //!   `Live<Spread<Narrow, Frames>, Frames>`: Q/K/V write zero-stride block-major `Projected`
-//!   buffers, [`HeadRope16`] applies SplitHalf RoPE directly in DM across all 256 slices (no
+//!   buffers, `HeadRope16` applies SplitHalf RoPE directly in DM across all 256 slices (no
 //!   redundant rotated-weight projections or HBM pointwise ops), [`SlidingAttention`] attends the
 //!   72-frame sliding window with contiguous DM output transpose, and O/MLP/residual stay in DM.
 
@@ -117,7 +117,7 @@ pub struct PreTransformerWeights {
     /// Rotary angles for two independent 32-frame clips packed into `[0..32)` and `[32..64)`.
     pub rope_cos_2x32: HbmTensor<bf16, Chip, m![Frames64, HalfHead32]>,
     pub rope_sin_2x32: HbmTensor<bf16, Chip, m![Frames64, HalfHead32]>,
-    /// Zero where query `row` sees `key` (`key <= row && row - key < SLIDING`), [`MASKED`] else.
+    /// Zero where query `row` sees `key` (`key <= row && row - key < SLIDING`), `MASKED` else.
     pub mask: HbmTensor<bf16, Chip, m![Frames, KeyFrames]>,
     /// Causal attention mask for 32-frame solo chunks (`32 < SLIDING`, full causal triangle).
     pub mask_32: HbmTensor<bf16, Chip, m![Frames32, KeyFrames32]>,

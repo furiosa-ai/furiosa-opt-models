@@ -230,7 +230,7 @@ pub struct Attending<S: Span> {
     pub values: HeadsKeyed<S>,
     /// Each head's sum of a row's weights, in every feature of the head.
     pub masses: Linear<S::Keyed, Heads, Chip>,
-    /// Zero where a row sees a key of a head, its frame's or an earlier one's, [`MASKED`] else.
+    /// Zero where a row sees a key of a head, its frame's or an earlier one's, `MASKED` else.
     pub causal: FrameKeys<S>,
     /// Every head's masked rotated keys of a launch, one block a head, then a copy for every
     /// head of its normed rows.

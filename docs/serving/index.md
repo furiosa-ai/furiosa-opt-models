@@ -3,7 +3,7 @@
 # Serving
 
 The vLLM and SGLang plugins serve decoder and pooling models through each framework's Python and HTTP APIs, with model computation on RNGD.
-Both plugins serve the model-specific [Qwen3-ASR transcription and Qwen3-TTS speech routes](qwen3-speech.md); vLLM-Omni also serves the [MiniMax H3 video profile](minimax-h3.md).
+Both plugins serve the model-specific [Qwen3-ASR transcription and Qwen3-TTS speech routes](qwen3-speech.md); vLLM-Omni also serves the [MiniMax H3 video profile](diffusion.md#example-minimax-h3-fl2va).
 This page covers the generic decoder and pooling options shared by vLLM and SGLang; the tabs switch together.
 Install a plugin first ([Installation](../getting-started/installation.md)); [Quickstart](../getting-started/quickstart.md) shows text generation.
 

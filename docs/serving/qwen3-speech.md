@@ -5,7 +5,7 @@ hide: [toc]
 # Qwen3 speech
 
 This guide contains the model-specific serving profiles for Qwen3-ASR transcription and Qwen3-TTS
-Base speech generation through the engine, vLLM and SGLang. Like the [MiniMax H3 profile](minimax-h3.md),
+Base speech generation through the engine, vLLM and SGLang. Like the [MiniMax H3 profile](diffusion.md#example-minimax-h3-fl2va),
 it documents model routes and constraints that do not fit the generic decoder and pooling API
 matrix. The [serving overview](index.md#feature-support) lists speech as a capability and links here
 for the Qwen3 models that provide it.
