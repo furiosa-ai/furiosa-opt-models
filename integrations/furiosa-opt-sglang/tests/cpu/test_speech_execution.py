@@ -129,6 +129,7 @@ def test_speech_endpoint_runs_prefill_decode_and_codec_eos(
 
     model.speech_encoder = SimpleNamespace(encode=codes)
     model.vocoder = SimpleNamespace(decode=decode, samples=2)
+    model.vocoder_weights = None
     manager = native.TokenizerManager.__new__(native.TokenizerManager)
     manager.model_config = SimpleNamespace(
         vocab_size=3072,

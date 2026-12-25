@@ -57,6 +57,8 @@ class RequestState:
 class Speech:
     """The Qwen3-TTS speaker, speech encoders and vocoder owned by one SGLang runner."""
 
+    vocoder_weights: engine.Weights | None = None
+
     def __init__(
         self,
         speaker: engine.qwen3_tts.Speaker,
