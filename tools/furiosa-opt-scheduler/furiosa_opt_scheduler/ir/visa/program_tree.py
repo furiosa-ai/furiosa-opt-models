@@ -8,9 +8,10 @@ from dataclasses import dataclass, replace
 
 from ...result import Err, Ok, Result
 from .. import work
+from .control import Binary, Const, Expr, Select, Var, Widen
 
 __all__ = [
-    "Phi", "ProgBranch", "ProgCmd", "ProgFor", "ProgStmt", "Roots", "VisaProgram",
+    "Extent", "Phi", "ProgBranch", "ProgCmd", "ProgFor", "ProgStmt", "Roots", "VisaProgram",
     "resolve_program", "rooted", "rooted_phis",
 ]  # fmt: skip
 
@@ -35,14 +36,56 @@ class ProgCmd:
     dm_bytes: int = 0
 
 
+def references(expr: Expr | None, axis: int | None) -> bool:
+    match expr:
+        case Var(v):
+            return v == axis
+        case Const() | None:
+            return False
+        case Widen(inner):
+            return references(inner, axis)
+        case Binary(_, left, right):
+            return references(left, axis) or references(right, axis)
+        case Select(test, yes, no):
+            return any(references(sub, axis) for sub in (test, yes, no))
+
+
+@dataclass(frozen=True, slots=True)
+class Extent:
+    expr: Expr
+    limit: int | None
+
+
 @dataclass(frozen=True, slots=True)
 class ProgFor:
-    """A loop of exact `trips`; a phi `(lhs, init, carried)` binds `lhs` on entry and exit."""
+    """A loop with fixed trips or an extent depending on an enclosing index."""
 
     axis_var: int | None
     trips: int
     body: tuple[ProgStmt, ...]
     phis: tuple[Phi, ...] = ()
+    begin: int = 0
+    extent: Extent | None = None
+
+    @property
+    def varies(self) -> bool:
+        def depends(st: ProgStmt) -> bool:
+            match st:
+                case ProgCmd():
+                    return False
+                case ProgFor():
+                    if st.extent is not None and references(st.extent.expr, self.axis_var):
+                        return True
+                    return any(map(depends, st.body))
+                case ProgBranch():
+                    return (
+                        references(st.condition, self.axis_var)
+                        or (st.condition is None and self.axis_var == st.cond_var)
+                        or any(map(depends, st.then_body))
+                        or any(map(depends, st.else_body))
+                    )
+
+        return any(map(depends, self.body))
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +97,7 @@ class ProgBranch:
     then_body: tuple[ProgStmt, ...]
     else_body: tuple[ProgStmt, ...]
     phis: tuple[Phi, ...] = ()
+    condition: Expr | None = None
 
 
 ProgStmt = ProgCmd | ProgFor | ProgBranch
@@ -65,6 +109,7 @@ class VisaProgram:
     chips: int
     choices: tuple[str, ...]
     body: tuple[ProgStmt, ...]
+    scalars: tuple[tuple[int, int], ...] = ()
 
 
 def rooted(roots: Roots, tensors: Iterable[int | None]) -> tuple[int, ...]:
@@ -102,8 +147,9 @@ def resolve_program(
                     out.append(replace(st, body=walk(body), phis=merge(phis)))
                 case ProgBranch(choice=choice, then_body=yes, else_body=no, phis=phis):
                     if choice is None:
-                        arms = walk(yes), walk(no)
-                        out.append(ProgBranch(None, st.cond_var, *arms, merge(phis)))
+                        out.append(
+                            replace(st, then_body=walk(yes), else_body=walk(no), phis=merge(phis))
+                        )
                         continue
                     out.extend(walk(yes if picks[choice] else no))
                     side = 1 if picks[choice] else 2
