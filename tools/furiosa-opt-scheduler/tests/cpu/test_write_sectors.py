@@ -8,7 +8,8 @@ from furiosa_opt_scheduler.ir.mapping import Broadcast, Modulo, Pair, Stride, Sy
 from furiosa_opt_scheduler.ir.visa.arms import write_burst
 from furiosa_opt_scheduler.ir.visa.dma import lower_dma
 from furiosa_opt_scheduler.ir.visa.schema import RawTensorOp, RawVisaShape
-from furiosa_opt_scheduler.ir.work import Engine, Hbm, HbmDirection, Link
+from furiosa_opt_scheduler.ir.visa.tu import lower_tu
+from furiosa_opt_scheduler.ir.work import Engine, Hbm, HbmDirection, Link, Ve
 from furiosa_opt_scheduler.machine import Machine, MemoryContention
 
 
@@ -82,3 +83,23 @@ def test_gather_egress(source: str, channel: Engine) -> None:
         assert duration(link, MemoryContention.UNCONTENDED, machine) == (
             lane.size / bus.rate.capped(bus.peak) + bus.sync.interval
         )
+
+
+def test_commit_bandwidth() -> None:
+    """A Sub pass cannot commit more than eight bytes per slice per TCP cycle."""
+    shape = RawVisaShape(region="Sram", mappings={"InSlice": Symbol(symbol="X", size=8192)})
+    op = RawTensorOp.model_validate(
+        {
+            "args": {
+                "output_element_type": "Float32",
+                "output_shape": shape,
+                "is_main_context": False,
+                "ve_args": {"vau": {}},
+            }
+        }
+    )
+    (item,) = lower_tu(op, "store")
+    assert isinstance(item, Ve)
+    machine = Machine()
+    cost = duration(item, MemoryContention.UNCONTENDED, machine)
+    assert cost.lower.microseconds >= 8192 * 4 / (8 * machine.chip.tcp_clock) * 1e6

@@ -96,14 +96,21 @@ class Ve:
     reduce_stages: int = 0
     linear_stages: int = 1
     axes: tuple[str, ...] = field(default=(), compare=False)
+    commit_bytes: int = 0
 
     @property
     def engine(self) -> Engine:
         return self.unit.engine
 
     def scale(self, factor: float) -> Ve:
-        o, so = scale_count(self.ops, factor), scale_opt(self.slice_ops, factor)
-        return self if factor == 1 else replace(self, ops=o, slice_ops=so)
+        if factor == 1:
+            return self
+        return replace(
+            self,
+            ops=scale_count(self.ops, factor),
+            slice_ops=scale_opt(self.slice_ops, factor),
+            commit_bytes=scale_count(self.commit_bytes, factor),
+        )
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from .. import work as wk
 from ..mapping import Scalar
 from .broadcast import parse_broadcast
-from .schema import RawTensorOp, RawVisaShape, VisaBroadcast
+from .schema import RawTensorOp, RawVisaShape, VisaBroadcast, VisaRegion
 
 __all__ = ["lower_tu", "shape_axes"]
 
@@ -102,6 +102,12 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                 reduce_stages=red_n,
                 linear_stages=lin_n,
                 axes=shape_axes(sig_sh, args.output_shape),
+                commit_bytes=(
+                    bytes_of(args.output_shape, ve_dt)[1]
+                    if args.output_shape
+                    and args.output_shape.region in (VisaRegion.SRAM, VisaRegion.DM)
+                    else 0
+                ),
             ),
         )
     else:

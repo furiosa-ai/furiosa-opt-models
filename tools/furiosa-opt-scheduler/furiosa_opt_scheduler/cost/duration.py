@@ -217,7 +217,12 @@ class Pricing:
             case work.Dpe():
                 return self.dpe(item)
             case work.Ve():
-                return self.ve(item)
+                compute = self.ve(item)
+                if item.unit is work.ComputeUnit.SUB and item.commit_bytes:
+                    chip = self.machine.chip
+                    rate = chip.cluster.pe.sram.sub_commit_bytes_per_cycle * chip.tcp_clock
+                    return compute.max(item.commit_bytes / Rate(rate, chip.clock_tolerance, rate))
+                return compute
             case work.Te():
                 return self.te(item)
             case work.Hbm():
