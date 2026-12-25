@@ -7,12 +7,12 @@ import math
 from dataclasses import dataclass
 
 from ..ir import OpId
-from ..ir.work import Engine
+from ..ir.work import Dpe, Engine
 from ..machine import Duration, Interval, Machine, MemoryContention
 from ..result import Err, Ok, Result
 from .duration import duration
 from .events import Coord, EventGraph
-from .fabric_profile import Fabric, FabricRates, ItemProfile
+from .fabric_profile import BIT_SWITCH, Fabric, FabricRates, ItemProfile
 
 __all__ = ["CycleError", "Fabric", "TimelineSpan", "simulate_fluid"]
 
@@ -62,13 +62,20 @@ def simulate_fluid(
         stuck = tuple(i for i in range(count) if deg[i] > 0)
         return Err(CycleError(stuck, f"cyclic dependency across {len(stuck)} events"))
 
-    solos = [duration(ev.item, MemoryContention.UNCONTENDED, machine) for ev in events]
-    profs = [ItemProfile.of(ev.item, machine) for ev in events]
+    items = dict.fromkeys(ev.item for ev in events)
+    times = {item: duration(item, MemoryContention.UNCONTENDED, machine) for item in items}
+    profiles = {item: ItemProfile.of(item, machine) for item in items}
+    solos = [times[ev.item] for ev in events]
+    profs = [profiles[ev.item] for ev in events]
 
     def run_bound(*, upper: bool) -> tuple[list[float], list[float], float]:
         caps = FabricRates.of(machine, upper=upper)
+        sram = machine.chip.cluster.pe.sram
+        banks = caps.dm_port * sram.banks * sram.bank_bytes / sram.slice_bw_bytes_per_cycle
         launch_t, hold_t, body_t = [0.0] * count, [0.0] * count, [0.0] * count
         hbm_r, dm_r = [0.0] * count, [0.0] * count
+        switch = [0.0] * count
+        streamed = False
         for i, pf in enumerate(profs):
             solo = caps.pick(solos[i])
             ln = min(solo, caps.pick(pf.launch))
@@ -76,6 +83,15 @@ def simulate_fluid(
             hold_t[i] = min(solo, max(ln, caps.pick(pf.hold)))
             body_t[i] = max(0.0, solo - ln)
             if (body := body_t[i]) > 0.0:
+                item = events[i].item
+                if isinstance(item, Dpe) and item.fetch_packets:
+                    streamed = True
+                    clock = (
+                        caps.slice_dm_rate / machine.chip.cluster.pe.sram.slice_bw_bytes_per_cycle
+                    )
+                    switch[i] = item.fetch_packets / (body * 1e-6 * clock)
+                elif pf.locks & BIT_SWITCH:
+                    switch[i] = 1.0
                 hbm_r[i] = pf.hbm_bytes / (body * 1e-6) if pf.hbm_bytes > 0.0 else 0.0
                 if pf.dpe_slices > 0:
                     dm_r[i] = pf.dpe_slices * caps.slice_dm_rate
@@ -155,8 +171,16 @@ def simulate_fluid(
             has_w = any(profs[i].is_write for i, _ in hbm_d)
             h_sc = caps.water_fill(hbm_d, caps.hbm_rw if (has_r and has_w) else caps.hbm_seq)
             dm_d = [(i, dm_r[i]) for i in active if dm_r[i] > 0.0]
-            d_sc = caps.water_fill(dm_d, caps.dm_port)
+            mapped = any(
+                isinstance(item := events[i].item, Dpe) and item.read_bytes is not None
+                for i in active
+            )
+            d_sc = caps.water_fill(dm_d, banks if mapped else caps.dm_port)
             rates = {i: min(h_sc.get(i, 1.0), d_sc.get(i, 1.0)) for i in active}
+            if streamed:
+                demands = [(i, switch[i]) for i in active if switch[i]]
+                for i, scale in caps.water_fill(demands, 1.0).items():
+                    rates[i] = min(rates[i], scale)
 
             # Compute delta directly to avoid catastrophic cancellation at large clocks.
             dt, eps = math.inf, max(1e-15, 1e-12 * max(1.0, t))

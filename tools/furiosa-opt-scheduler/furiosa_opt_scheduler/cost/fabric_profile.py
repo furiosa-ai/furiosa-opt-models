@@ -46,9 +46,11 @@ class ItemProfile:
         match item:
             case work.Dpe():
                 mask |= BIT_DPE | (BIT_VE if item.occupies_ve else 0)
-                mask |= BIT_SWITCH if item.fetch is not None else 0
+                mask |= BIT_SWITCH if item.fetch is not None and not item.fetch_packets else 0
                 ln_iv = hd_iv = tu.dpe.launch.interval
-                if item.macs > 0:
+                if item.read_bytes is not None:
+                    dm_b = float(item.read_bytes)
+                elif item.macs > 0:
                     dpe_sl = min(chip.slices, max(1, item.active_slices or chip.slices))
             case work.Ve():
                 mask |= BIT_VE | (BIT_SWITCH if item.inter_slice else 0)
@@ -95,7 +97,7 @@ class ItemProfile:
                 )
             case work.Link():
                 mask |= ENG_BIT[Engine.MAIN] if item.channel is Engine.TDMA else 0
-                if item.kind is work.LinkKind.ALL_GATHER:
+                if item.kind in (work.LinkKind.ALL_GATHER, work.LinkKind.ALL_TO_ALL):
                     mask |= ENG_BIT[item.channel]
                 if item.bytes_count > 0:
                     hbm_b, is_rd, is_wr = float(item.bytes_count), True, True

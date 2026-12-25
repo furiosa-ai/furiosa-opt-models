@@ -273,6 +273,17 @@ def test_dm_port_fluid_contention_and_slice_headroom() -> None:
     assert res_te.value[1].midpoint > solo_full.midpoint * 1.05
 
 
+def test_parallel_ports() -> None:
+    machine = Machine()
+    product = work.Dpe(
+        "product", 2_852_126_720, BF16, ComputeUnit.MAIN, inter_slice=True, read_bytes=713_031_680
+    )
+    load = work.Hbm("load", 1_310_720, 20_480, HbmDirection.READ, Engine.TDMA, replicas=8)
+    result = simulate_fluid(make_graph((product, load)), machine)
+    assert isinstance(result, Ok)
+    assert_interval_close(result.value[1], duration(product, MemoryContention.UNCONTENDED, machine))
+
+
 def test_exclusive_switch_ve_dpe_and_tdma_link_occupancy() -> None:
     """`SWITCH`, `VE`, `DPE`, and TDMA-link `MAIN` enforce strict non-overlap."""
     mach = Machine(chips=2)

@@ -154,6 +154,8 @@ class Sram:
     vrf_cache: int = 1024
     page: int = 32 * 1024
     slice_bw_bytes_per_cycle: int = 32
+    banks: int = 16
+    bank_bytes: int = 8
     sub_commit_bytes_per_cycle: int = 8
 
     @property

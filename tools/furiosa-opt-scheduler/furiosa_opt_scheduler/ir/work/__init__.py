@@ -47,6 +47,8 @@ class Dpe:
     inter_slice: bool = False
     fetch: Switch | None = None
     uses_ve: bool | None = None
+    fetch_packets: int = 0
+    read_bytes: int | None = None
 
     @property
     def engine(self) -> Engine:
