@@ -32,6 +32,7 @@ class ComputeUnit(StrEnum):
 class LinkKind(StrEnum):
     PCIE, SWITCH, CHIP_SYNC = "Pcie", "Switch", "ChipSync"
     ALL_GATHER = "AllGather"
+    ALL_TO_ALL = "AllToAll"
 
 
 class MemorySpace(StrEnum):

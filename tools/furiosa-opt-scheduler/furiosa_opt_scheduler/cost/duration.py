@@ -177,6 +177,8 @@ class Pricing:
                 dma.tdma_peer_small_burst_floor.interval
             )
             return body + dma.sync.interval * max(0, item.chips - 2)
+        if item.kind is work.LinkKind.ALL_TO_ALL:
+            return item.bytes_count / link.rate.capped(link.peak) + link.sync.interval
         extra = dma.pdma_hop_overhead_us * max(0, item.chips - 2)
         if (
             item.kind is not work.LinkKind.ALL_GATHER

@@ -29,12 +29,35 @@ class Boundary:
             return out
         chip = machine.chip
         if src.chip != dst.chip:
-            if machine.chips < 2 or burst < min(self.volume, chip.hbm.write_sector):
+            count = machine.chips
+            if count < 2 or any(
+                mp.to_factors(m, self.axes) is None for m in (src.element, dst.element)
+            ):
+                return out
+            gather = bool(src.chip.axes()) and dst.chip == mp.Broadcast(size=count)
+            exchange = bool(src.chip.axes() and dst.chip.axes())
+            volume = self.volume
+            if src.chip.axes():
+                if src.chip.allocated(self.axes) != count or volume % count:
+                    return out
+                volume = volume // count * (count - 1 if gather else 1)
+            if exchange:
+                if (
+                    dst.chip.allocated(self.axes) != count
+                    or volume % count
+                    or src.chip.axes() & dst.chip.axes()
+                ):
+                    return out
+                volume = volume // count * (count - 1)
+            if not volume or volume % 8:
                 return out
             for channel in (work.Engine.TDMA, work.Engine.PDMA):
-                out[Method(channel.value)] = (
-                    work.Link(self.name, self.volume, machine.chips, work.LinkKind.PCIE, channel),
-                )
+                if channel == work.Engine.PDMA and burst < min(volume, chip.hbm.write_sector):
+                    continue
+                kind = work.LinkKind.ALL_GATHER if gather else work.LinkKind.PCIE
+                if exchange:
+                    kind = work.LinkKind.ALL_TO_ALL
+                out[Method(channel.value)] = (work.Link(self.name, volume, count, kind, channel),)
             return out
         if src.cluster != dst.cluster or src.lane != dst.lane:
             return out
