@@ -1,97 +1,38 @@
-"""Cyclopts CLI wiring and top-level dispatcher over `ScheduleCommands` and `RefineCommands`."""
-
 from __future__ import annotations
 
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Annotated
 
-from cyclopts import App
+from cyclopts import App, Parameter
 from cyclopts.exceptions import CycloptsError
 
-from ..result import Err, Ok, Result
-from .commands import (
-    DEFAULT_OUTS,
-    DEFAULT_RUN,
-    CliResult,
-    OptOutputs,
-    RefineCommands,
-    RunOpts,
-    ScheduleCommands,
-)
+from ..ir.plan import Plan, Undecided
+from ..optimization.csp.benders import SearchError
+from ..result import Err, Ok
+from ..search.solve import solve
 from .direct import optimize_visa
-from .io import CliError, ExitCode
+from .io import CliError, CliResult, ExitCode
 
-__all__ = [
-    "CliResult",
-    "OptOutputs",
-    "RefineCommands",
-    "RunOpts",
-    "ScheduleCommands",
-    "analyze",
-    "app",
-    "certify",
-    "compare",
-    "diagnose",
-    "diff",
-    "optimize",
-    "optimize_visa",
-    "run_cli",
-]
-
-app = App(
-    name="furiosa-opt-scheduler",
-    help="Global schedule search, inductive certification, floor analysis, and trace diff.",
-)
-
-
-@app.command
-def optimize(
-    *, schedule: Path, visa: Path, opts: RunOpts = DEFAULT_RUN, outputs: OptOutputs = DEFAULT_OUTS
-) -> Result[CliResult, CliError]:
-    """Runs `solve -> certify -> emit_rust`, optionally writing `--rust-out` and `--ir-out`."""
-    return ScheduleCommands.optimize(schedule=schedule, visa=visa, opts=opts, outputs=outputs)
-
-
+__all__ = ["app", "run_cli", "solve_plan"]
+app = App(name="furiosa-opt-scheduler")
 app.command(optimize_visa)
 
 
 @app.command
-def certify(
-    *, schedule: Path, visa: Path, candidate: Path | None = None, opts: RunOpts = DEFAULT_RUN
-) -> Result[CliResult, CliError]:
-    """Independently certifies solved schedule (or `--candidate`) via TCB `certify`."""
-    return ScheduleCommands.certify(schedule=schedule, visa=visa, candidate=candidate, opts=opts)
-
-
-@app.command
-def analyze(
-    *, schedule: Path, visa: Path, dm_scale: float = 1.0, opts: RunOpts = DEFAULT_RUN
-) -> Result[CliResult, CliError]:
-    """Computes `F0..F4` floor hierarchy and optional counterfactual DM relaxation."""
-    return ScheduleCommands.analyze(schedule=schedule, visa=visa, dm_scale=dm_scale, opts=opts)
-
-
-@app.command
-def compare(
-    *, schedule: Path, visa: Path, trace: Path, opts: RunOpts = DEFAULT_RUN
-) -> Result[CliResult, CliError]:
-    """Joins predicted `Timeline` spans against a silicon `Trace` TSV by `OpId`."""
-    return RefineCommands.compare(schedule=schedule, visa=visa, trace=trace, opts=opts)
-
-
-@app.command
-def diff(*, upper: Path, lower: Path, chips: int = 1) -> Result[CliResult, CliError]:
-    """Runs `OpId`-keyed physical conservation diff across adjacent IR stages."""
-    return RefineCommands.diff(upper=upper, lower=lower, chips=chips)
-
-
-@app.command
-def diagnose(
-    *, trace: Path, floor_us: float = 0.0, cluster: int = 0
-) -> Result[CliResult, CliError]:
-    """Emits 100%-conserved critical-path errors and lock-step witnesses from a silicon trace."""
-    return RefineCommands.diagnose(trace=trace, floor_us=floor_us, cluster=cluster)
+def solve_plan(
+    *, source: Annotated[Path, Parameter(name="--in")], out: Path
+) -> Ok[CliResult] | Err[CliError]:
+    try:
+        plan = Plan[Undecided].model_validate_json(source.read_bytes())
+        result = solve(plan)
+        out.write_text(result.model_dump_json(indent=2) + "\n")
+    except (OSError, ValueError) as exc:
+        return Err(CliError(ExitCode.INPUT_ERROR, str(exc)))
+    except SearchError as exc:
+        return Err(CliError(ExitCode.INFEASIBLE, str(exc)))
+    return Ok(CliResult(f"{result.proof.lower_us} <= OPT <= {result.proof.upper_us} us\n"))
 
 
 def run_cli(argv: Sequence[str] | None = None) -> ExitCode:
