@@ -19,13 +19,13 @@ pub const ANGLES: usize = 48;
 pub const REAL_HEADS: usize = 56;
 pub const TIME_DIM: usize = 2688;
 /// The time features, a one that carries the modulation bias, and padding.
-const TIME_PAD: usize = 2816;
+const TIME_PAD: usize = 3072;
 pub const INTER_DIM: usize = 14336;
-pub const PATTERN_ROWS: usize = 256;
+pub const PATTERN_ROWS: usize = 251;
 pub const LOCAL_CAP: usize = 10240;
 const JOINED_CAP: usize = CHIPS * LOCAL_CAP;
-const KEY_CAP: usize = 47104;
-const SPAN: usize = 2048;
+const KEY_CAP: usize = 48640;
+const SPAN: usize = 2560;
 const ZERO: bf16 = bf16::from_bits(0);
 const ONE: bf16 = bf16::from_bits(0x3f80);
 
@@ -104,7 +104,8 @@ pub fn load_block_weights(
     })
 }
 
-/// Deterministic rows in `[-0.75, 0.75)`; every joined row repeats one of them.
+/// Deterministic rows in `[-0.75, 0.75)`; every joined row repeats one of them, at a period that
+/// no row tile divides, so a misplaced tile shows in the output.
 pub fn make_pattern_bank() -> Vec<bf16> {
     (0..PATTERN_ROWS)
         .flat_map(|r| {
@@ -221,8 +222,9 @@ pub async fn upload_inputs(device: &mut Device, local_rows: usize) -> Result<Inp
     let joined = CHIPS * local_rows;
     let visible: Vec<bf16> = (0..KEY_CAP * 8)
         .map(|at| {
-            let (span, slice, key) = (at / (SPAN * 8), at / 512 % 32, at % 64);
-            let row = span * SPAN + slice * 64 + key;
+            let block = SPAN / 32;
+            let (span, slice, key) = (at / (SPAN * 8), at / (block * 8) % 32, at % block);
+            let row = span * SPAN + slice * block + key;
             let spans = joined.div_ceil(SPAN) / 2 * 2 + 1;
             if row < joined || span >= spans {
                 ONE
@@ -274,30 +276,32 @@ fn image<const N: usize>(
 
 pub async fn upload_model(device: &mut Device, w: &Checkpoint) -> Result<BlockWeights, Error> {
     let adaln = image(
-        [CHIPS, 3, 2, 8, 4, 168, TIME_PAD / 4],
+        [CHIPS, 3, 2, 8, 32, 168, TIME_PAD / 32],
         |[chip, tile, cl, sl, k, row, e]| {
             let output = chip * 8064 + tile * 2688 + cl * 1344 + sl * 168 + row;
-            match k * (TIME_PAD / 4) + e {
+            match k * (TIME_PAD / 32) + e {
                 feature @ 0..TIME_DIM => w.adaln_weight[output * TIME_DIM + feature],
                 TIME_DIM => w.adaln_bias[output],
                 _ => ZERO,
             }
         },
     );
-    // Padded head `8 * c + s` is local head `2 * s + c`, and slot 7 is zero.
-    let head_projection = |part: usize| {
-        image([CHIPS, 8, 32, 256, 168], move |[chip, sl, k, lane, e]| {
-            let lane = sl * 256 + lane;
-            let (cluster, slot, lane) = (lane / HEAD / 8, lane / HEAD % 8, lane % HEAD);
-            if slot == 7 {
-                return ZERO;
+    // Padded head `8 * c + s` is local head `2 * s + c`. A slice's 168 lanes are a whole head and
+    // 40 lanes of the value heads that split; parts 7, 15, 23 and 31 hold a whole value head.
+    let qkv_proj = image([CHIPS, 8, 32, 672, 168], |[chip, sl, k, lane, e]| {
+        let (part, lane) = (sl * 4 + lane / 168, lane % 168);
+        let (half, slot) = (part / 16, part % 16);
+        let (kind, head, channel) = match lane {
+            HEAD.. => {
+                let split = slot * 40 + lane - HEAD;
+                (2, 8 * half + split / HEAD, split % HEAD)
             }
-            let channel = if part == 2 { lane } else { head_channel(lane) };
-            let head = chip * 14 + 2 * slot + cluster;
-            w.qkv[((head * 3 + part) * HEAD + channel) * WIDTH + k * 168 + e]
-        })
-    };
-    let (q_proj, k_proj, v_proj) = (head_projection(0), head_projection(1), head_projection(2));
+            _ if slot % 8 == 7 => (2, 8 * half + 5 + slot / 8, lane),
+            _ => (half, slot, head_channel(lane)),
+        };
+        let head = chip * 14 + 2 * (head % 8) + head / 8;
+        w.qkv[((head * 3 + kind) * HEAD + channel) * WIDTH + k * 168 + e]
+    });
     let head_norm =
         |norm: &[bf16]| -> Vec<bf16> { (0..HEAD).map(|lane| norm[head_channel(lane)]).collect() };
     let out_proj = image([8, 32, 672, 224], |[sl, k, row, e]| {
@@ -305,10 +309,11 @@ pub async fn upload_model(device: &mut Device, w: &Checkpoint) -> Result<BlockWe
     });
     let mut gate_proj = Vec::new();
     let mut up_proj = Vec::new();
-    for tile in 0..4 {
+    for half in 0..2 {
         for (up, tiles) in [(0, &mut gate_proj), (1, &mut up_proj)] {
-            let packed = image([8, 32, 448, 168], |[sl, k, row, e]| {
-                w.fc1[(up * INTER_DIM + tile * 3584 + sl * 448 + row) * WIDTH + k * 168 + e]
+            let packed = image([2, 8, 32, 448, 168], |[pair, sl, k, row, e]| {
+                let output = (2 * half + pair) * 3584 + sl * 448 + row;
+                w.fc1[(up * INTER_DIM + output) * WIDTH + k * 168 + e]
             });
             tiles.push(replicate(device, &packed).await?);
         }
@@ -323,19 +328,20 @@ pub async fn upload_model(device: &mut Device, w: &Checkpoint) -> Result<BlockWe
     Ok(BlockWeights {
         adaln: upload(device, adaln).await?,
         norm1: replicate(device, &w.norm1).await?,
-        q_proj: upload(device, q_proj).await?,
-        k_proj: upload(device, k_proj).await?,
-        v_proj: upload(device, v_proj).await?,
-        q_norm: replicate(device, &head_norm(&w.q_norm)).await?,
-        k_norm: replicate(device, &head_norm(&w.k_norm)).await?,
+        qkv_proj: upload(device, qkv_proj).await?,
+        qk_norm: replicate(
+            device,
+            &[head_norm(&w.q_norm), head_norm(&w.k_norm)].concat(),
+        )
+        .await?,
         out_proj: replicate(device, &out_proj).await?,
         norm2: replicate(device, &w.norm2).await?,
         gate_proj: gate_proj
             .try_into()
-            .unwrap_or_else(|_| unreachable!("four tiles")),
+            .unwrap_or_else(|_| unreachable!("two halves")),
         up_proj: up_proj
             .try_into()
-            .unwrap_or_else(|_| unreachable!("four tiles")),
+            .unwrap_or_else(|_| unreachable!("two halves")),
         down_proj: down_proj
             .try_into()
             .unwrap_or_else(|_| unreachable!("two halves")),
