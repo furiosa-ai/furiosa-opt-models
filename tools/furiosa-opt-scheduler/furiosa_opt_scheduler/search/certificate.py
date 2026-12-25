@@ -6,8 +6,9 @@ from typing import Literal, NamedTuple
 from ..ir.plan import Decided, Plan, PlanError, Undecided
 from ..ir.schema import StrictModel
 from .space.domain import Choice, Domain, Timing, ticks
+from .space.tiles import Table
 
-__all__ = ["PrunedCandidate", "Proof", "Certificate", "certify"]
+__all__ = ["PrunedCandidate", "Proof", "Certificate", "certify", "serial"]
 
 
 class PrunedCandidate(NamedTuple):
@@ -24,7 +25,7 @@ class Stage(StrictModel):
 
 
 class Proof(Timing):
-    objective: Literal["fluid_midpoint_ps"] = "fluid_midpoint_ps"
+    objective: Literal["fluid_midpoint_ps", "sum_loop_midpoint_ps"] = "fluid_midpoint_ps"
     domain: Literal["capture", "generated"]
     lower_us: float
     upper_us: float
@@ -44,6 +45,8 @@ class Certificate(StrictModel):
 
 
 def certify(source: Plan[Undecided], choice: Choice) -> Certificate:
+    if source.loops:
+        return serial(source, choice)
     domain = Domain.of(source)
     best: int | None = None
     selected = None
@@ -81,3 +84,77 @@ def certify(source: Plan[Undecided], choice: Choice) -> Certificate:
         pruned=tuple(pruned),
     )
     return Certificate(plan=selected.plan, proof=proof)
+
+
+class Paths(NamedTuple):
+    cost: int
+    feasible: int
+    minima: dict[str, float]
+
+
+def serial(source: Plan[Undecided], choice: Choice) -> Certificate:
+    table = Table.of(source)
+    if len(choice) != len(table.groups):
+        raise PlanError("wrong number of loop choices")
+    states: dict[tuple[tuple[str, int], ...], Paths] = {(): Paths(0, 1, {})}
+    selected: dict[str, int] = {}
+    stages: dict[str, float] = {}
+    for i, (group, labels, pick) in enumerate(
+        zip(table.groups, table.bindings, choice, strict=True)
+    ):
+        future = {key for row in table.bindings[i + 1 :] for key in row[0]}
+        if not 0 <= pick < len(group) or any(
+            selected.setdefault(k, v) != v for k, v in labels[pick].items()
+        ):
+            raise PlanError("inconsistent loop decision")
+        stage = next(iter(group[pick].timing.stages))
+        stages[stage] = stages.get(stage, 0.0) + group[pick].timing.us
+        following: dict[tuple[tuple[str, int], ...], Paths] = {}
+        for state, paths in states.items():
+            previous = dict(state)
+            for block, label in zip(group, labels, strict=True):
+                if any(previous.get(k, v) != v for k, v in label.items()):
+                    continue
+                key = tuple(sorted((k, v) for k, v in (previous | label).items() if k in future))
+                cost = paths.cost + block.cost
+                minima = paths.minima.copy()
+                minima[stage] = minima.get(stage, 0.0) + block.timing.us
+                count = paths.feasible
+                if other := following.get(key):
+                    cost = min(cost, other.cost)
+                    count += other.feasible
+                    minima = {s: min(v, other.minima[s]) for s, v in minima.items()}
+                following[key] = Paths(cost, count, minima)
+        states = following
+
+    best = states[()]
+    blocks = [group[j] for group, j in zip(table.groups, choice, strict=True)]
+    if sum(b.cost for b in blocks) != best.cost:
+        raise PlanError("nonoptimal loop decision")
+    tensors = {k: t for b in blocks for k, t in b.tensors.items()}
+    plan = Plan[Decided](
+        chips=source.chips,
+        tensors=tuple(tensors[t.id] for t in source.tensors),
+        ops=tuple(r.op for b in blocks for r in b.rows),
+        loops=tuple(b.loop for b in blocks),
+    )
+    timing = [b.timing for b in blocks]
+    proof = Proof(
+        objective="sum_loop_midpoint_ps",
+        domain="generated",
+        choice=choice,
+        feasible=best.feasible,
+        lower_us=best.cost / 1e6,
+        upper_us=best.cost / 1e6,
+        us=sum(stages.values()),
+        fast_us=sum(t.fast_us for t in timing),
+        slow_us=sum(t.slow_us for t in timing),
+        peak_dm=max(t.peak_dm for t in timing),
+        peak_ppn=max(t.peak_ppn for t in timing),
+        events=sum(t.events for t in timing),
+        bottleneck=max(timing, key=lambda t: t.us).bottleneck,
+        stages=stages,
+        breakdown={s: Stage(lower_us=best.minima[s], upper_us=v) for s, v in stages.items()},
+        pruned=(),
+    )
+    return Certificate(plan=plan, proof=proof)
