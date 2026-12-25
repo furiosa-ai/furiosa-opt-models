@@ -115,6 +115,23 @@ def test_1d_compute_bound_phase_beating_loop_stays_within_half_percent() -> None
     assert fixed.value.total == reference_cost(stmts).total
 
 
+def test_switch_overlap() -> None:
+    """Choices must preserve contention between a streamed fetch and concurrent reductions."""
+    fetch = wk.Switch("fetch", 512 * 4096, 32, "Broadcast01", 1, 4096, slice1=32)
+    score = wk.Dpe("score", 2_684_354_560, Scalar.BF16, ComputeUnit.MAIN, fetch=fetch)
+    reduce = wk.Ve("reduce", 655360, 1, ComputeUnit.SUB, inter_slice=True)
+    body = (
+        ProgCmd(0, "load", (), (read(4 * MIB),), defs=(1,)),
+        ProgCmd(1, "score", (), (score.mapped(MACHINE.chip, 8),), uses=(1,), defs=(2,)),
+        ProgCmd(2, "reduce", (), (reduce,), uses=(2,)),
+    )
+    stmts = (ProgFor(0, 20, body),)
+    choice = ProgBranch("pipeline", None, stmts, stmts)
+    selected = optimize_visa_program(VisaProgram("select", 1, ("pipeline",), (choice,)), MACHINE)
+    assert isinstance(selected, Ok)
+    assert selected.value.total == reference_cost(stmts).total
+
+
 def test_1d_serialized_war_loop_preserves_makespan_and_engine_busy() -> None:
     """Given a 20-trip WAR-serialized loop, makespan and non-inflated TDMA busy match unrolled."""
     body = (

@@ -25,7 +25,14 @@ from ..result import Err, Ok, Result
 from ..structures.interval import DemandSpan, peak_load
 from .events import Coord, Event, EventGraph
 
-__all__ = ["bind_control", "build_event_graph", "check_acyclic", "takes_then", "replay_size"]
+__all__ = [
+    "bind_control",
+    "build_event_graph",
+    "check_acyclic",
+    "takes_then",
+    "replay_size",
+    "shares_switch",
+]
 
 
 def weight(stmts: tuple[ProgStmt, ...]) -> int:
@@ -53,6 +60,32 @@ def takes_then(st: ProgBranch) -> bool:
     if isinstance(st.condition, Const):
         return bool(st.condition.value)
     return weight(st.then_body) >= weight(st.else_body)
+
+
+def shares_switch(stmts: tuple[ProgStmt, ...]) -> bool:
+    """Independent engine windows cannot represent a streamed fetch sharing Switch bandwidth."""
+    streams: set[work.Engine] = set()
+    users: set[work.Engine] = set()
+
+    def visit(body: tuple[ProgStmt, ...]) -> None:
+        for st in body:
+            match st:
+                case ProgCmd(items=items):
+                    for item in items:
+                        if isinstance(item, work.Dpe) and item.fetch_packets:
+                            streams.add(item.engine)
+                        if isinstance(item, work.Switch) or (
+                            isinstance(item, work.Ve) and item.inter_slice
+                        ):
+                            users.add(item.engine)
+                case ProgFor(trips=n):
+                    if n:
+                        visit(st.body)
+                case ProgBranch():
+                    visit(st.then_body if takes_then(st) else st.else_body)
+
+    visit(stmts)
+    return any(users - {engine} for engine in streams)
 
 
 def replay_size(stmts: tuple[ProgStmt, ...], threshold: int) -> int:
