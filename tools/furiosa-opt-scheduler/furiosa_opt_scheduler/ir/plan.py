@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from enum import StrEnum
-from typing import Annotated, Generic, Self, TypeAlias, TypeVar
+from typing import Annotated, Generic, Literal, Self, TypeAlias, TypeVar
 
 from pydantic import AfterValidator, Field, PositiveInt, model_validator
 
@@ -17,6 +17,8 @@ __all__ = [
     "Tensor",
     "Op",
     "Layout",
+    "Partition",
+    "Loop",
     "Kind",
     "Method",
     "Capture",
@@ -70,6 +72,37 @@ State = TypeVar("State")
 T = TypeVar("T")
 Slot = T | State
 Name = Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_]*$")]
+Factors = dict[Name, PositiveInt]
+
+
+class Partition(StrictModel):
+    chip: Factors = Field(default_factory=dict)
+    cluster: Factors = Field(default_factory=dict)
+    slice: Factors = Field(default_factory=dict)
+    lane: Factors = Field(default_factory=dict)
+    order: tuple[Name, ...] = ()
+
+
+class Loop(StrictModel, Generic[State]):
+    id: Name
+    axis: Name
+    sizes: dict[Name, tuple[PositiveInt, ...]]
+    tile: dict[Name, Slot[PositiveInt, State]]
+    pack: tuple[Name, ...] = ()
+    step: Factors = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def choices(self) -> Self:
+        if self.axis not in self.sizes or self.tile.keys() != self.sizes.keys():
+            raise PlanError(f"{self.id}: missing tile axis")
+        if not set(self.pack) <= self.sizes.keys() - {self.axis} or len(set(self.pack)) != len(
+            self.pack
+        ):
+            raise PlanError(f"{self.id}: invalid packed outer axes")
+        for axis, sizes in self.sizes.items():
+            if not sizes or len(set(sizes)) != len(sizes) or self.tile[axis] not in (None, *sizes):
+                raise PlanError(f"{self.id}: invalid tile domain for {axis}")
+        return self
 
 
 class Tensor(StrictModel, Generic[State]):
@@ -78,6 +111,7 @@ class Tensor(StrictModel, Generic[State]):
     axes: dict[Name, PositiveInt] = Field(min_length=1)
     memory: Slot[MemorySpace, State]
     space: Slot[Layout, State]
+    partitions: tuple[Partition, ...] = ()
 
     @property
     def elements(self) -> int:
@@ -100,6 +134,15 @@ class Op(StrictModel, Generic[State]):
     stage: Name | None = None
     ports: dict[Name, Layout] = Field(default_factory=dict)
     routes: dict[Name, Method] = Field(default_factory=dict)
+    loop: Name | None = None
+    phase: Literal["before", "window", "body", "after"] = "body"
+    shifts: tuple[int, ...] = (0, -1)
+    linear: PositiveInt = 1
+    sfu: int = Field(default=0, ge=0)
+    carry: dict[Name, Name] = Field(default_factory=dict)
+    port_partitions: dict[Name, Partition] = Field(default_factory=dict)
+    strip: Factors = Field(default_factory=dict)
+    windows: dict[Name, Name] = Field(default_factory=dict)
 
 
 class Capture(StrictModel):
@@ -114,6 +157,7 @@ class Plan(StrictModel, Generic[State]):
     tensors: tuple[Tensor[State], ...] = Field(min_length=1)
     ops: tuple[Op[State], ...] = Field(min_length=1)
     capture: Capture | None = None
+    loops: tuple[Loop[State], ...] = ()
 
     @model_validator(mode="after")
     def graph(self) -> Self:
@@ -135,6 +179,16 @@ class Plan(StrictModel, Generic[State]):
                 raise PlanError(f"{op.id}: unknown or forward reference")
             if not (op.ports.keys() | op.routes.keys()) <= set(op.inputs):
                 raise PlanError(f"{op.id}: unknown port")
+            for storage, view in op.windows.items():
+                if (
+                    op.kind != Kind.INDEX
+                    or storage not in (*op.inputs, *op.outputs)
+                    or view not in (op.outputs if storage in op.inputs else op.inputs)
+                    or tensors[storage].memory != MemorySpace.HBM
+                    or tensors[view].memory != MemorySpace.DM
+                    or tensors[storage].dtype != tensors[view].dtype
+                ):
+                    raise PlanError(f"{op.id}: incompatible indexed window")
             pending.difference_update(op.outputs)
             if any(tensors[name].dtype != op.dtype for name in op.outputs):
                 raise PlanError(f"{op.id}: output type mismatch")
@@ -145,4 +199,38 @@ class Plan(StrictModel, Generic[State]):
                 raise PlanError(f"{op.id}: incompatible reduction")
         if used != tensors.keys():
             raise PlanError("unused tensor")
+        if self.loops:
+            ids = [loop.id for loop in self.loops]
+            if (
+                self.capture
+                or len(set(ids)) != len(ids)
+                or ids != list(dict.fromkeys(op.loop for op in self.ops))
+            ):
+                raise PlanError("expected ordered logical loops")
+            groups = [ids.index(op.loop) for op in self.ops if op.loop is not None]
+            if groups != sorted(groups):
+                raise PlanError("interleaved loops")
+            for loop in self.loops:
+                body = [op for op in self.ops if op.loop == loop.id]
+                phases = [("before", "window", "body", "after").index(op.phase) for op in body]
+                if phases != sorted(phases) or 2 not in phases:
+                    raise PlanError(f"{loop.id}: invalid loop phases")
+                for op in body:
+                    if not op.port_partitions.keys() <= set(op.inputs) or not op.shifts:
+                        raise PlanError(f"{op.id}: invalid input port or shift domain")
+                    for initial, update in op.carry.items():
+                        if (
+                            initial not in op.inputs
+                            or update not in tensors
+                            or not any(
+                                update in writer.outputs and writer.phase == "body"
+                                for writer in body
+                            )
+                        ):
+                            raise PlanError(f"{op.id}: invalid loop recurrence")
+                        a, b = tensors[initial], tensors[update]
+                        if op.phase != "body" or a.axes != b.axes or a.dtype != b.dtype:
+                            raise PlanError(f"{op.id}: incompatible loop recurrence")
+        elif any(o.loop or o.carry or o.phase != "body" for o in self.ops):
+            raise PlanError("missing loop domain")
         return self
