@@ -33,6 +33,8 @@ use crate::tensor::{
     scaled::Fp8Tensor,
 };
 
+mod selected;
+
 axes![
     MaxRows = 2048,
     Wide = 256,
@@ -426,7 +428,7 @@ pub struct StepPlan {
 
 /// The plan [`run`] is built with.
 pub const PLAN: StepPlan = StepPlan {
-    sub_activation: false,
+    sub_activation: selected::SUB_ACTIVATION,
     cache_write: true,
 };
 

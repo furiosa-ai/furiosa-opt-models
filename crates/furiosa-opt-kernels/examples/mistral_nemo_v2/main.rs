@@ -1,9 +1,9 @@
 //! Two-chip Mistral-NeMo 12B FP8 on the real checkpoint: parity against an FP64 reference, then the
 //! latency of decode and prefill cells as device `Task` time.
 //!
-//! `NEMO_REFERENCE_DIR` holds the reference of one 2048-token text: `input.f32` (embedded rows) and
-//! `hidden_<cache>.f64` (rows after the last layer). Causal rows do not depend on later rows, so it
-//! serves every prefix.
+//! `NEMO_REFERENCE_DIR` holds the reference of one text of at least 2048 tokens: `input.f32`
+//! (embedded rows) and `hidden_<cache>.f64` (rows after the last layer). Causal rows do not depend
+//! on later rows, so it serves every prefix.
 //!
 //! APPROX: the step keeps FP8 keys and values; `hidden_fp8` rounds them alike, `hidden_bf16` does not.
 
@@ -612,7 +612,20 @@ async fn run() -> Result<(), Failure> {
                 rows: 1024,
                 history: 1024,
             },
+            Work::Prefill {
+                rows: 2048,
+                history: 2048,
+            },
+            Work::Prefill {
+                rows: 2048,
+                history: 4096,
+            },
         ] {
+            if matches!(work, Work::Prefill { rows, history } if (rows + history) * HIDDEN > text.len())
+            {
+                println!("PARITY work={work:?} skipped: the reference text is shorter");
+                continue;
+            }
             let request = Request::new(&mut device, &masks, work).await?;
             let rows = Rows::new(&mut device, &text, &request.positions).await?;
             for arm in ARMS {
