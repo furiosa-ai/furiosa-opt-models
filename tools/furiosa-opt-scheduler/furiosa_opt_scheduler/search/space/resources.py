@@ -48,6 +48,8 @@ class Resources(NamedTuple):
             )
             if profile.locks & BIT_SWITCH:
                 switch += solo
+            if isinstance(item, work.Dpe):
+                switch += item.fetch_packets * 1e6 / machine.chip.tcp_clock
             if profile.locks & BIT_VE:
                 ve += solo
         return cls(
@@ -66,6 +68,9 @@ class Resources(NamedTuple):
 
     def dominates(self, other: Resources) -> bool:
         return all(a <= b for a, b in zip(self, other, strict=True)) and self != other
+
+    def repeat(self, count: int) -> Resources:
+        return Resources._make([*(v * count for v in self[:-1]), self.dm_peak])
 
 
 @dataclass(frozen=True, slots=True)

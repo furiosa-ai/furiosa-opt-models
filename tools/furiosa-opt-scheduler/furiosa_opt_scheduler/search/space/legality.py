@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from math import prod
+from itertools import product
+from math import gcd, prod
 
+from ...cost.atoms import divisors
 from ...ir import mapping as mp
-from ...ir.plan import Layout, PlanError, Tensor, Undecided
+from ...ir import work
+from ...ir.plan import Layout, Partition, PlanError, Tensor, Undecided
 from ...ir.work import MemorySpace
 from ...machine import Compiler, Machine
 
@@ -34,6 +37,35 @@ class Placement:
     def dm(self) -> int:
         return self.per_slice * self.slices if self.memory == MemorySpace.DM else 0
 
+    @property
+    def volume(self) -> int:
+        chip = self.space.chip
+        return self.tensor.volume // (chip.allocated(self.tensor.axes) if chip.axes() else 1)
+
+    def moves(self, out: Placement, machine: Machine, origin: str) -> Iterator[work.Sram | work.Te]:
+        if self.memory != MemorySpace.DM or self.space.levels[:3] != out.space.levels[:3]:
+            return
+        if out.memory in (MemorySpace.TRF, MemorySpace.VRF):
+            for unit in work.ComputeUnit:
+                yield work.Sram(
+                    origin,
+                    self.dm,
+                    max(1, self.slices // machine.chip.cluster.pe.slices),
+                    False,
+                    slice_bytes=self.per_slice,
+                    unit=unit,
+                )
+        elif (
+            out.memory == MemorySpace.DM
+            and self.space.lane == out.space.lane
+            and self.space.element != out.space.element
+            and self.space.element.axes() == out.space.element.axes()
+        ):
+            for unit in work.ComputeUnit:
+                yield work.Te(
+                    origin, self.dm, 1, self.tensor.dtype, slice_bytes=self.per_slice, unit=unit
+                )
+
 
 @dataclass(frozen=True, slots=True)
 class Limits:
@@ -52,23 +84,79 @@ class Limits:
 
     def layouts(self, tensor: Tensor[Undecided]) -> Iterator[Layout]:
         axes = tensor.axes
-        factors = tuple(mp.Factor(a, 1, n) for a, n in axes.items())
-        one = mp.Broadcast(size=1)
         chip = self.machine.chip
-        for count in (chip.slices, chip.cluster.pe.slices * chip.cluster.pes, 1):
-            clusters = min(chip.clusters, count)
-            if (split := mp.split_factor(factors[0], count)) is None:
+        if tensor.partitions:
+            for part in tensor.partitions:
+                if layout := self.partition(axes, part):
+                    yield layout
+            return
+        if tensor.memory in (None, MemorySpace.HBM) and (
+            layout := self.partition(axes, Partition())
+        ):
+            yield layout
+        if tensor.memory == MemorySpace.HBM:
+            return
+        pe = chip.cluster.pe
+        for clusters in (1, chip.clusters):
+            for axis in axes if clusters > 1 else ("",):
+                if axis and axes[axis] % clusters:
+                    continue
+                cl = {axis: clusters} if axis else {}
+                for pes in divisors(chip.cluster.pes):
+                    count = pes * pe.slices
+                    ranges = [divisors(gcd(n // cl.get(a, 1), count)) for a, n in axes.items()]
+                    for split in product(*ranges):
+                        if prod(split) == count:
+                            sl = {a: n for a, n in zip(axes, split, strict=True) if n > 1}
+                            if layout := self.partition(axes, Partition(cluster=cl, slice=sl)):
+                                yield layout
+
+    def partition(self, axes: dict[str, int], part: Partition) -> Layout | None:
+        left = dict(axes)
+        levels: list[mp.Mapping] = []
+        for index, level in enumerate((part.chip, part.cluster, part.slice, part.lane)):
+            factors: list[mp.Factor] = []
+            for axis, count in level.items():
+                if axis == "_":
+                    factors.append(mp.Factor("", 0, count, mp.FactorKind.BROADCAST))
+                    continue
+                if axis not in left or left[axis] % count:
+                    return None
+                left[axis] //= count
+                factors.append(mp.Factor(axis, 1 if index == 3 else left[axis], count))
+            levels.append(mp.factors_to_mapping(factors, axes))
+        order = part.order or tuple(axes)
+        if set(order) != axes.keys() or len(order) != len(axes):
+            return None
+        return Layout(
+            chip=levels[0],
+            cluster=levels[1],
+            slice=levels[2],
+            lane=levels[3],
+            element=mp.factors_to_mapping(
+                [mp.Factor(a, part.lane.get(a, 1), left[a]) for a in order], axes
+            ),
+        )
+
+    def reduces(self, src: Placement, dst: Placement, axes: tuple[str, ...]) -> bool:
+        kept = dst.tensor.axes.keys()
+        if (src.space.chip.axes() | src.space.cluster.axes()).intersection(axes):
+            return False
+        for a, b in zip(src.space.levels[:3], dst.space.levels[:3], strict=True):
+            if a == b:
                 continue
-            outer, inner = split
-            if (parts := mp.split_factor(inner, count // clusters)) is None:
-                continue
-            yield Layout(
-                chip=one,
-                cluster=mp.factor_to_mapping(parts[0], axes),
-                slice=mp.factor_to_mapping(parts[1], axes),
-                lane=one,
-                element=mp.factors_to_mapping((outer, *factors[1:]), axes),
-            )
+            left = mp.to_factors(a, src.tensor.axes)
+            right = mp.to_factors(b, dst.tensor.axes)
+            if left is None or right is None:
+                return False
+            for axis in kept:
+                old = prod(f.extent for f in left if f.axis == axis)
+                new = prod(f.extent for f in right if f.axis == axis)
+                if new % old:
+                    return False
+                if new != old and any(f.kind == mp.FactorKind.BROADCAST for f in right):
+                    return False
+        return True
 
     def is_legal(self, p: Placement) -> bool:
         chip = self.machine.chip
@@ -98,15 +186,18 @@ class Limits:
                 stride *= part.extent
             if stride != t.axes[axis]:
                 return False
+        slices = g.slice.allocated(t.axes)
         if (
             g.chip.allocated(t.axes) > self.machine.chips
-            or g.cluster.allocated(t.axes) > chip.clusters
-            or g.slice.allocated(t.axes) > chip.slices // chip.clusters
+            or g.cluster.allocated(t.axes) not in (1, chip.clusters)
+            or slices not in (1, *(chip.cluster.pe.slices * n for n in divisors(chip.cluster.pes)))
+            or slices == 1
+            and g.slice.axes()
         ):
             return False
         match p.memory:
             case MemorySpace.HBM:
-                return True
+                return p.per_slice % 8 == 0
             case MemorySpace.DM:
                 return (
                     p.per_slice % 8 == 0
@@ -121,9 +212,23 @@ class Limits:
                 return False
 
     def places(self, t: Tensor[Undecided]) -> tuple[Placement, ...]:
-        spaces = (t.space,) if t.space else tuple(self.layouts(t))
-        memories = (t.memory,) if t.memory else (MemorySpace.HBM, MemorySpace.DM)
-        legal = tuple(p for g in spaces for m in memories if self.is_legal(p := Placement(t, m, g)))
+        legal = self.options(t)
         if not legal:
             raise PlanError(f"{t.id}: no legal storage or mapping")
+        return legal
+
+    def options(self, t: Tensor[Undecided]) -> tuple[Placement, ...]:
+        spaces = (t.space,) if t.space else tuple(self.layouts(t))
+        memories = (t.memory,) if t.memory else (MemorySpace.HBM, MemorySpace.DM)
+        legal = tuple(
+            p
+            for g in spaces
+            for m in memories
+            if (
+                t.space
+                or t.partitions
+                or (m == MemorySpace.HBM) == (g.slice.allocated(t.axes) == 1)
+            )
+            and self.is_legal(p := Placement(t, m, g))
+        )
         return legal
