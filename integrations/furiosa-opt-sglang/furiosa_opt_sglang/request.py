@@ -9,6 +9,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import Field
 from sglang.srt.entrypoints.openai.protocol import RerankContent
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 from furiosa_opt_engine.batch import admit
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 GREEDY: Final = "serves only greedy decoding, without logprobs or logit changes"
 EMBEDS: Final = "takes token IDs, not input embeddings"
 OVERRIDES: Final = "takes token IDs, without embedding overrides"
+TTS: Final = "furiosa_tts"
 
 
 class Generation(Served):
@@ -92,7 +94,33 @@ def validate_request(
             # preferred ones, which it declares a string and parses from JSON, as tokenization does.
             sampling = cast("Callable[..., SamplingParams]", SamplingParams)
             preferred = cast("dict[str, object] | None", manager.preferred_sampling_params) or {}
-            _ = Greedy.parse(sampling(**(preferred | generation.sampling_params)))
+            params = sampling(**(preferred | generation.sampling_params))
+            custom = cast("dict[str, object] | None", params.custom_params) or {}
+            speech = custom.get(TTS)
+            architectures = (
+                cast("PretrainedConfig", manager.model_config.hf_config).architectures or []
+            )
+            is_tts = "Qwen3TTSForConditionalGeneration" in architectures
+            health = is_tts and is_health_check_generate_req(obj)
+            if is_tts and speech is None and not health:
+                raise ValueError("Qwen3-TTS requires the /v1/audio/speech request contract")
+            if health:
+                # Native health probes carry no reference voice. The scheduler responds with
+                # its heartbeat signal rather than executing the model's codec-frame path.
+                _ = Greedy.parse(sampling(**generation.sampling_params))
+            elif speech is None:
+                if audio and "Qwen3ASRForConditionalGeneration" in architectures:
+                    # SGLang's Qwen3-ASR adapter uses temperature 0.01 by default. The engine
+                    # returns device argmax rather than scores, so express that near-greedy
+                    # adapter choice as the equivalent top-1 request before SGLang reparses it.
+                    chosen = cast("dict[str, object]", obj.sampling_params or {})
+                    obj.sampling_params = chosen | {"temperature": 0, "top_k": 1}
+                    params = sampling(
+                        **(preferred | cast("dict[str, object]", obj.sampling_params))
+                    )
+                _ = Greedy.parse(params)
+            else:
+                _validate_tts(manager, params, speech)
         case EmbeddingReqInput():
             audio = None
             _ = Embedding.parse(obj)
@@ -105,19 +133,62 @@ def validate_request(
                     raise ValueError("a score head does not return pooled hidden states")
         case _:
             assert_never(obj)
-    acoustic = manager.model_config.is_encoder_decoder and hasattr(
-        # SGLang leaves the checkpoint's Transformers config untyped.
-        cast("PretrainedConfig", manager.model_config.hf_config),
-        "num_mel_bins",
-    )
-    if audio and not acoustic:
-        raise ValueError("audio inputs require an acoustic encoder-decoder model")
+    # SGLang leaves the checkpoint's Transformers config untyped. This plugin only loads the
+    # Qwen3-ASR audio tower; the framework's other audio processors use different encoders.
+    architectures = cast("PretrainedConfig", manager.model_config.hf_config).architectures or []
+    if audio and "Qwen3ASRForConditionalGeneration" not in architectures:
+        raise ValueError("audio inputs require Qwen3ASRForConditionalGeneration")
     if not input_ids and not audio:
         raise ValueError("furiosa-opt-sglang requires token IDs or audio")
     # SGLang admits any token ID, and the engine's own refusal would stop the scheduler while it
     # runs a step; audio requests carry SGLang's placeholder IDs instead.
     if input_ids and not audio:
         admit(input_ids, manager.model_config.vocab_size)
+
+
+def _validate_tts(manager: TokenizerManager, params: SamplingParams, speech: object) -> None:
+    """Admit only this plugin's bounded Base voice-clone request and sampling fields."""
+    architectures = cast("PretrainedConfig", manager.model_config.hf_config).architectures or []
+    if "Qwen3TTSForConditionalGeneration" not in architectures:
+        raise ValueError("furiosa_tts requests require Qwen3TTSForConditionalGeneration")
+    if not isinstance(speech, dict):
+        raise ValueError("furiosa_tts parameters must be an object")
+    if speech.get("task_type", "Base") != "Base" or speech.get("voice", "Base") != "Base":
+        raise ValueError(
+            "Qwen3-TTS supports only Base; CustomVoice and VoiceDesign are unsupported"
+        )
+    text = speech.get("text")
+    reference = speech.get("ref_audio")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Qwen3-TTS requires nonempty text")
+    if not isinstance(reference, str) or not reference:
+        raise ValueError("Qwen3-TTS Base requires ref_audio")
+    if speech.get("ref_text") is not None and not isinstance(speech.get("ref_text"), str):
+        raise ValueError("ref_text must be a string or null")
+    language = speech.get("language", "Auto")
+    if not isinstance(language, str) or (
+        language.lower() != "auto"
+        and language.lower() not in manager.model_config.hf_config.talker_config.codec_language_id
+    ):
+        raise ValueError(f"unsupported language: {language}")
+    x_vector = speech.get("x_vector_only_mode")
+    if x_vector is not None and not isinstance(x_vector, bool):
+        raise ValueError("x_vector_only_mode must be a boolean or null")
+    if x_vector is False and (
+        not isinstance(speech.get("ref_text"), str) or not speech["ref_text"].strip()
+    ):
+        raise ValueError("in-context cloning requires nonempty ref_text")
+    if params.temperature < 0 or params.temperature > 2 or params.top_p <= 0 or params.top_p > 1:
+        raise ValueError("Qwen3-TTS temperature and top_p are outside their supported range")
+    if (
+        params.top_k < -1
+        or params.top_k > 3072
+        or params.repetition_penalty <= 0
+        or params.repetition_penalty > 2
+    ):
+        raise ValueError("Qwen3-TTS top_k or repetition_penalty is outside its supported range")
+    if params.max_new_tokens is not None and not 3 <= params.max_new_tokens <= 2048:
+        raise ValueError("Qwen3-TTS needs a budget of 3 to 2048 tokens including codec EOS")
 
 
 def render(

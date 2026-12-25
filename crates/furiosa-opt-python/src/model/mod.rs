@@ -15,9 +15,10 @@ use pyo3::types::{PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 pub(super) mod minimax_h3;
+pub(super) mod qwen3_tts;
 
 /// The tensors of a checkpoint directory, mapped or read into host memory, and the config of its
 /// model.
@@ -68,7 +69,7 @@ impl Checkpoint {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 pub(crate) struct Weights {
-    pub(crate) inner: engine::Weights,
+    pub(crate) inner: Arc<engine::Weights>,
     pub(crate) context: Shared,
 }
 
@@ -77,7 +78,7 @@ pub(crate) struct Weights {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 pub(super) struct Decoder {
-    inner: engine::Decoder,
+    pub(crate) inner: Arc<engine::Decoder>,
 }
 
 #[gen_stub_pymethods]
@@ -138,7 +139,7 @@ impl Decoder {
         if adapters {
             opts = opts.adapters();
         }
-        let inner = engine::Decoder::new(&checkpoint.0, opts)?;
+        let inner = Arc::new(engine::Decoder::new(&checkpoint.0, opts)?);
         Ok(Self { inner })
     }
 
@@ -233,7 +234,7 @@ impl Decoder {
             self.inner.load(&mut context.device, &checkpoint.0)
         })?;
         Ok(Weights {
-            inner,
+            inner: Arc::new(inner),
             context: device.shared.clone(),
         })
     }
@@ -344,7 +345,7 @@ impl Encoder {
             self.inner.load(&mut context.device, &checkpoint.0)
         })?;
         Ok(Weights {
-            inner,
+            inner: Arc::new(inner),
             context: device.shared.clone(),
         })
     }
@@ -418,6 +419,7 @@ impl Encoder {
                 shape: rows.shape,
                 dtype: rows.dtype,
                 context: context.clone(),
+                opaque: rows.opaque,
             })
             .collect()
     }
@@ -498,5 +500,176 @@ else:
 ";
             py.run(code, Some(&scope), None).unwrap();
         });
+    }
+}
+
+/// A stateless speech decoder executable selected from a checkpoint's config: `load` for HBM
+/// `Weights`, and `decode`/`decode_batch` turning codec frames into 24 kHz FP32 waveform samples.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine")]
+pub(super) struct Vocoder {
+    inner: engine::Vocoder,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Vocoder {
+    /// Select and validate a speech decoder implementation from `checkpoint`'s config and options,
+    /// reading no weights and opening no device.
+    #[new]
+    #[pyo3(signature = (checkpoint, *, chips=None, architecture=None))]
+    fn new(
+        checkpoint: &Checkpoint,
+        chips: Option<usize>,
+        architecture: Option<String>,
+    ) -> Result<Self, Error> {
+        let mut opts = engine::speech::Options::new();
+        if let Some(chips) = chips {
+            opts = opts.chips(chips)?;
+        }
+        if let Some(name) = architecture {
+            opts = opts.architecture(&name)?;
+        }
+        let inner = engine::Vocoder::new(&checkpoint.0, opts)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn architecture(&self) -> &'static str {
+        self.inner.architecture()
+    }
+
+    #[getter]
+    fn size(&self) -> &'static str {
+        self.inner.size()
+    }
+
+    #[getter]
+    fn precision(&self) -> Element {
+        Element(self.inner.precision())
+    }
+
+    #[getter]
+    fn chips(&self) -> usize {
+        self.inner.chips()
+    }
+
+    /// The codebooks of a frame.
+    #[getter]
+    fn groups(&self) -> usize {
+        self.inner.groups()
+    }
+
+    /// The entries of each codebook.
+    #[getter]
+    fn entries(&self) -> usize {
+        self.inner.entries()
+    }
+
+    /// The samples a frame decodes into.
+    #[getter]
+    fn samples(&self) -> usize {
+        self.inner.samples()
+    }
+
+    /// The samples a second holds.
+    #[getter]
+    fn rate(&self) -> usize {
+        self.inner.rate()
+    }
+
+    /// Load this vocoder's weights strictly from `checkpoint` into HBM of `device`.
+    fn load(
+        &self,
+        py: Python<'_>,
+        checkpoint: &Checkpoint,
+        device: &Device,
+    ) -> Result<Weights, Error> {
+        let inner = py.detach(|| {
+            let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            self.inner.load(&mut context.device, &checkpoint.0)
+        })?;
+        Ok(Weights {
+            inner: Arc::new(inner),
+            context: device.shared.clone(),
+        })
+    }
+
+    /// The samples of `codes`, one row of `groups` codebook entries a frame, as FP32 at `rate`:
+    /// `samples` a frame, returned on the host once the device decoded them.
+    #[pyo3(signature = (weights, codes, *, context = 0))]
+    #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.float32]", imports = ("numpy", "numpy.typing")))]
+    fn decode(
+        &self,
+        py: Python<'_>,
+        weights: &Weights,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[collections.abc.Sequence[int]]", imports = ("collections.abc",)))]
+        codes: Vec<Vec<i32>>,
+        context: usize,
+    ) -> Result<Py<PyAny>, Error> {
+        let groups = self.inner.groups();
+        if codes.iter().any(|frame| frame.len() != groups) {
+            return Err(
+                PyValueError::new_err(format!("a frame holds {groups} codebook entries")).into(),
+            );
+        }
+        let flat: Vec<i32> = codes.into_iter().flatten().collect();
+        let samples = py.detach(|| {
+            let mut shared = weights
+                .context
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            runtime.block_on(
+                self.inner
+                    .decode_context(device, &weights.inner, &flat, context),
+            )
+        })?;
+        Ok(numpy::IntoPyArray::into_pyarray(samples, py)
+            .into_any()
+            .unbind())
+    }
+
+    /// Decodes a batch of `(codes, context)` clips, packing eligible <=64-frame pairs into shared
+    /// `PreTransformer2x64` + upsample passes to halve front-end overhead per clip.
+    #[gen_stub(override_return_type(type_repr = "list[numpy.typing.NDArray[numpy.float32]]", imports = ("numpy", "numpy.typing")))]
+    fn decode_batch(
+        &self,
+        py: Python<'_>,
+        weights: &Weights,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[tuple[collections.abc.Sequence[collections.abc.Sequence[int]], int]]", imports = ("collections.abc",)))]
+        items: Vec<(Vec<Vec<i32>>, usize)>,
+    ) -> Result<Vec<Py<PyAny>>, Error> {
+        let groups = self.inner.groups();
+        let mut flats: Vec<(Vec<i32>, usize)> = Vec::with_capacity(items.len());
+        for (codes, context) in items {
+            if codes.iter().any(|frame| frame.len() != groups) {
+                return Err(PyValueError::new_err(format!(
+                    "a frame holds {groups} codebook entries"
+                ))
+                .into());
+            }
+            flats.push((codes.into_iter().flatten().collect(), context));
+        }
+        let waves = py.detach(|| {
+            let refs: Vec<(&[i32], usize)> = flats
+                .iter()
+                .map(|(flat, ctx)| (flat.as_slice(), *ctx))
+                .collect();
+            let mut shared = weights
+                .context
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            runtime.block_on(self.inner.decode_batch(device, &weights.inner, &refs))
+        })?;
+        Ok(waves
+            .into_iter()
+            .map(|samples| {
+                numpy::IntoPyArray::into_pyarray(samples, py)
+                    .into_any()
+                    .unbind()
+            })
+            .collect())
     }
 }

@@ -50,7 +50,12 @@ fn main() -> pyo3_stub_gen::Result<()> {
             .flat_map(|line| [line.trim_end(), "\n"])
             .collect();
         // Native classes that permit subclasses are disjoint bases for type checkers.
-        for class in module.class.values().filter(|class| class.subclass) {
+        // Python exceptions permit multiple inheritance; native PyO3 classes are disjoint bases.
+        for class in module
+            .class
+            .values()
+            .filter(|class| class.subclass && class.name != "NoMediaEncoderError")
+        {
             if !text.lines().any(|line| line == "import typing_extensions") {
                 text = patch(
                     text,

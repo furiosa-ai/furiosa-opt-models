@@ -8,8 +8,8 @@
 {%- endmacro -%}
 # Models
 
-These checkpoints run on RNGD at the speed CI measures for them.
-A model is listed only while it runs in CI, so a listed model runs at its measured speed, not merely runs.
+This performance inventory lists checkpoints CI measures on RNGD.
+A model appears only while it runs in CI, so the inventory does not enumerate every architecture the engine can load.
 
 ## Available models
 
@@ -44,7 +44,9 @@ A model is listed only while it runs in CI, so a listed model runs at its measur
 {% endfor %}
 
 A cell names the checkpoint a row takes a level from when the two share layers.
-The [model inventory](inventory.json) feeds these tables, the checkpoints CI downloads and the tests it measures.
+The [model inventory](inventory.json) feeds these tables and pins model test assets. CI prefetches
+`models` and `fixtures`; feature-specific `test_checkpoints` are downloaded by their tests only,
+so speech cases reuse the normal Hugging Face cache without adding 1.7B checkpoints to every job.
 
 {% if nightly_run -%}
 ## Latest nightly

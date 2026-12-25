@@ -47,6 +47,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<model::Weights>()?;
     module.add_class::<model::Decoder>()?;
     module.add_class::<model::Encoder>()?;
+    module.add_class::<model::Vocoder>()?;
     module.add_class::<tensor::Placement>()?;
     // Memory
     module.add_class::<tensor::Device>()?;
@@ -59,6 +60,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     submodule(module, "decoder", decoder::register)?;
     submodule(module, "encoder", encoder::register)?;
     submodule(module, "minimax_h3", model::minimax_h3::register)?;
+    submodule(module, "qwen3_tts", model::qwen3_tts::register)?;
     Ok(())
 }
 

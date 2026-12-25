@@ -13,6 +13,7 @@ use serde::Deserialize;
 
 use super::qwen3::{self, Front};
 use super::{Geometry, Head, KvHeads};
+use crate::load::Named;
 use crate::models::{Family, config};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::ops::normalization::RmsNorm;
@@ -97,6 +98,11 @@ impl Decode for Size<"Mistral-7B"> {
 /// Llama projects each row's query, key and value heads and rotates them unnormalized.
 impl<const N: &'static str> Front for Size<N> {
     type HeadNorm<Norm> = ();
+    type Table<Table> = Named<"embed_tokens", Table>;
+    fn token_table<Table>(table: &Self::Table<Table>) -> &Table {
+        &table.0
+    }
+    type Tokens<Vocabulary: AxisName> = Vocabulary;
 }
 
 /// What a Llama checkpoint's config declares that its size fixes, and the features the sizes do

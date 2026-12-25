@@ -12,12 +12,14 @@ from sglang.srt.runtime_context import get_memory, get_schedule
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from typing_extensions import override
 
+import furiosa_opt_engine as engine
 from furiosa_opt_engine.speculative import cache_memory_budget
 from furiosa_opt_sglang.cache import Allocator, Cache, Pages
 from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.generation.model import Model
 from furiosa_opt_sglang.speculative import Speculative
 from furiosa_opt_sglang.speculative.standalone import Draft
+from furiosa_opt_sglang.tts import RequestState
 
 if TYPE_CHECKING:
     from furiosa_opt_sglang.generation import Token
@@ -80,19 +82,32 @@ class Requests(ReqToTokenPool):
 
     A released row's request runs no further step from that row, so its token has no reader."""
 
-    def __init__(self, size: int, context: int, selected: dict[int, Token]) -> None:
+    def __init__(
+        self,
+        size: int,
+        context: int,
+        selected: dict[int, Token],
+        audio: dict[int, list[tuple[list[tuple[int, int]], engine.HbmTensor]]],
+        speech: dict[int, RequestState],
+    ) -> None:
         super().__init__(size, context, "cpu", enable_memory_saver=False)
         self.selected = selected
+        self.audio = audio
+        self.speech = speech
 
     @override
     def free_rows(self, indices: list[int]) -> None:
         for index in indices:
             _ = self.selected.pop(index, None)
+            _ = self.audio.pop(index, None)
+            _ = self.speech.pop(index, None)
         super().free_rows(indices)
 
     @override
     def clear(self) -> None:
         self.selected.clear()
+        self.audio.clear()
+        self.speech.clear()
         super().clear()
 
 
@@ -120,6 +135,8 @@ def requests(runner: Runner) -> None:
         runner.max_running_requests,
         runner.model_config.context_len + get_req_to_token_extra_context_len(),
         runner.selected,
+        runner.audio,
+        runner.speech_requests,
     )
 
 

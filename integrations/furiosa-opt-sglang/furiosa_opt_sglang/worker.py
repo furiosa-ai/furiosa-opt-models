@@ -16,6 +16,7 @@ from sglang.srt.runtime_context import get_schedule
 from typing_extensions import override
 
 from furiosa_opt_sglang import embedding, generation
+from furiosa_opt_sglang.generation import speech as speech_generation
 from furiosa_opt_sglang.runner import Runner
 
 if TYPE_CHECKING:
@@ -75,6 +76,8 @@ class Worker(TpModelWorker):
         ):
             raise ValueError("furiosa-opt-sglang requires ordinary scheduled generation")
         runner = self.runner
+        if runner.speech is not None:
+            return speech_generation.issue(runner, batch)
         return generation.issue(runner, runner.model.loaded, batch, overlap=self.enable_overlap)
 
     @property

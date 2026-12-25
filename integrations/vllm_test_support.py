@@ -257,9 +257,9 @@ def leased_llm(*args: Any, **kwargs: Any) -> Generator[LLM]:
 
 
 @contextmanager
-def serve(arguments: list[str]) -> Generator[str]:
+def serve(arguments: list[str], *, chips: int | None = None) -> Generator[str]:
     """The URL of `vllm serve` with `arguments`, on leased chips until its process tree exits."""
-    with Device.open(chips_for_flags(arguments)) as device:
+    with Device.open(chips if chips is not None else chips_for_flags(arguments)) as device:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port: int = probe.getsockname()[1]

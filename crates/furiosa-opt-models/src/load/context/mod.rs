@@ -98,6 +98,13 @@ impl<'d> Context<'d> {
         (self.device.as_deref_mut()).expect("an HBM leaf loads through a context with a device")
     }
 
+    /// Whether the target device is a 4-PE half-chip (1 cluster = 256 slices).
+    pub fn is_pe4(&self) -> bool {
+        self.device
+            .as_deref()
+            .is_some_and(|device| device.topology().pes == 4)
+    }
+
     /// Marks `name` read: a strict traversal does not report it, and the current rule requires it.
     pub fn read(&mut self, name: &str) {
         self.read.push(name.into());
@@ -146,6 +153,26 @@ impl<'d> Context<'d> {
         match value {
             Some(value) => Ok((name, value)),
             None => Err(LoadError::Missing(vec![name])),
+        }
+    }
+
+    /// The config the current scope names, a subtree such as `text_config`'s, or the whole config
+    /// outside every scope; `Missing` under the scope's config name when the config lacks it.
+    pub fn scoped_config<'s>(
+        &mut self,
+        source: &'s Checkpoint,
+    ) -> Result<&'s serde_json::Value, LoadError> {
+        let path = Self::join(&self.cursor.scope);
+        if path.is_empty() {
+            return Ok(source.config());
+        }
+        let (_, value) = self.config_value(source, "")?;
+        match value.is_object() {
+            true => Ok(value),
+            false => Err(LoadError::InvalidData {
+                name: format!("config.json:{path}"),
+                reason: format!("{value} is not an object"),
+            }),
         }
     }
 

@@ -66,6 +66,7 @@ pub type LmHead<S, X> = Greedy<
 
 type Hidden<S> = <S as Geometry>::Hidden;
 type Vocabulary<S> = <S as Geometry>::Vocabulary;
+type Tokens<S> = <S as Front>::Tokens<Vocabulary<S>>;
 type Groups<S> = <S as Geometry>::Groups;
 type Norm<S, W, X> = <S as Geometry>::Norm<W, X>;
 
@@ -74,10 +75,23 @@ type Norm<S, W, X> = <S as Geometry>::Norm<W, X>;
 pub trait Front {
     /// The norm of each query or key head of the catalog's layer: `Norm`, or none, `()`.
     type HeadNorm<Norm>;
+    /// The token table `Table` under the name its checkpoints store it at, `embed_tokens` for the
+    /// text families.
+    type Table<Table>;
+    /// The embedding inside this front's named token table.
+    fn token_table<Table>(table: &Self::Table<Table>) -> &Table;
+    /// The rows of the token table of a size whose vocabulary is `Vocabulary`: the vocabulary's,
+    /// or those of a model whose calls read rows it holds past the checkpoint's tokens.
+    type Tokens<Vocabulary: AxisName>: AxisName;
 }
 
 impl<const N: &'static str> Front for Size<N> {
     type HeadNorm<Norm> = Norm;
+    type Table<Table> = Named<"embed_tokens", Table>;
+    fn token_table<Table>(table: &Self::Table<Table>) -> &Table {
+        &table.0
+    }
+    type Tokens<Vocabulary: AxisName> = Vocabulary;
 }
 
 type Intermediate<S> = <S as Geometry>::Intermediate;
@@ -477,16 +491,15 @@ type HeadNorm<S, X> = full::HeadNorm<
     F32<EPSILON>,
 >;
 
-type Embed<S, X> = Named<
-    "embed_tokens",
+type Embed<S, X> = <S as Front>::Table<
     Embedding<
-        Vocabulary<S>,
+        Tokens<S>,
         Hidden<S>,
         Chip,
         Weight<
-            m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }],
+            m![{ Symbol<Tokens<S>> }, { Symbol<Hidden<S>> }],
             Chip,
-            <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
+            <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Tokens<S>> }, { Symbol<Hidden<S>> }]>,
         >,
     >,
 >;

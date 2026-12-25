@@ -138,7 +138,94 @@ def test_refuses_multimodal(
     assert error.value.option == option
 
 
+@pytest.mark.feature("Speech transcription")
+def test_admits_qwen3_asr_audio_request(manager: TokenizerManager) -> None:
+    """SGLang's transcription route may admit audio only for the loaded Qwen3-ASR model."""
+    manager.model_config.hf_config.architectures = ["Qwen3ASRForConditionalGeneration"]
+    request = GenerateReqInput(audio_data=b"clip", sampling_params=GREEDY)
+
+    validate_request(manager, request, None)
+
+
+@pytest.mark.feature("Speech transcription")
+def test_refuses_audio_for_other_architectures(manager: TokenizerManager) -> None:
+    """The plugin must not pass SGLang audio features to a model without the Qwen3-ASR tower."""
+    request = GenerateReqInput(audio_data=b"clip", sampling_params=GREEDY)
+
+    with pytest.raises(ValueError, match="Qwen3ASRForConditionalGeneration"):
+        validate_request(manager, request, None)
+
+
+@pytest.mark.feature("Speech generation")
+@pytest.mark.parametrize("ref_text", [None, "", "   ", "reference words"])
+def test_admits_qwen3_tts_base_request(manager: TokenizerManager, ref_text: str | None) -> None:
+    """The speech route admits Base voice cloning only for the Qwen3-TTS architecture."""
+    manager.model_config.hf_config.architectures = ["Qwen3TTSForConditionalGeneration"]
+    request = GenerateReqInput(
+        input_ids=[0] * 9,
+        sampling_params={
+            "temperature": 0,
+            "top_k": 0,
+            "custom_params": {
+                "furiosa_tts": {
+                    "text": "A test sentence.",
+                    "ref_audio": "data:audio/wav;base64,AAAA",
+                    "ref_text": ref_text,
+                    "language": "Auto",
+                }
+            },
+        },
+    )
+
+    validate_request(manager, request, [0] * 9)
+
+
+@pytest.mark.feature("Speech generation")
+@pytest.mark.parametrize("ref_text", [17, {}, []])
+def test_refuses_qwen3_tts_invalid_reference_text(
+    manager: TokenizerManager, ref_text: object
+) -> None:
+    """A reference transcript is a string or null in the public Base contract."""
+    manager.model_config.hf_config.architectures = ["Qwen3TTSForConditionalGeneration"]
+    request = GenerateReqInput(
+        input_ids=[0] * 9,
+        sampling_params={
+            "temperature": 0,
+            "top_k": 0,
+            "custom_params": {
+                "furiosa_tts": {
+                    "text": "A test sentence.",
+                    "ref_audio": "data:audio/wav;base64,AAAA",
+                    "ref_text": ref_text,
+                }
+            },
+        },
+    )
+
+    with pytest.raises(ValueError, match="ref_text must be a string or null"):
+        validate_request(manager, request, [0] * 9)
+
+
 REFUSED = "serves only greedy decoding, without logprobs or logit changes"
+
+
+@pytest.mark.parametrize("task", ["CustomVoice", "VoiceDesign"])
+def test_native_speech_request_refuses_unsupported_tasks(
+    manager: TokenizerManager, task: str
+) -> None:
+    """Direct custom speech parameters obey the same Base-only task contract as HTTP."""
+    manager.model_config.hf_config.architectures = ["Qwen3TTSForConditionalGeneration"]
+    request = GenerateReqInput(
+        input_ids=[0] * 9,
+        sampling_params={
+            "temperature": 0,
+            "custom_params": {
+                "furiosa_tts": {"task_type": task, "text": "hello", "ref_audio": "clip"}
+            },
+        },
+    )
+    with pytest.raises(ValueError, match="supports only Base"):
+        validate_request(manager, request, [0] * 9)
 
 
 @pytest.mark.parametrize(

@@ -189,13 +189,22 @@ pub fn copy<'a>(
             Ok(((a, b, c, d, e), (f, g, h, i, j)))
         })
         .collect::<io::Result<Vec<(Sources, Targets)>>>()?;
+    let is_pe4 = device.topology().pes == 4;
     for (from, mut to) in launches {
         let few = [from.0.len(), from.1.len(), from.2.len(), from.3.len()]
             .into_iter()
             .all(|len| len <= FEW);
-        match few {
-            true => launch(place, (&mut *device, &Copies::<FEW>, &from, &mut to)).submit(),
-            false => launch(place, (&mut *device, &Copies::<PIECES>, &from, &mut to)).submit(),
+        match (is_pe4, few) {
+            (false, true) => launch(place, (&mut *device, &Copies::<FEW>, &from, &mut to)).submit(),
+            (false, false) => {
+                launch(place, (&mut *device, &Copies::<PIECES>, &from, &mut to)).submit()
+            }
+            (true, true) => {
+                launch(place_pe4, (&mut *device, &Copies::<FEW>, &from, &mut to)).submit()
+            }
+            (true, false) => {
+                launch(place_pe4, (&mut *device, &Copies::<PIECES>, &from, &mut to)).submit()
+            }
         }
         .accepted()
         .map(drop)
@@ -208,6 +217,21 @@ pub fn copy<'a>(
 /// word.
 #[device(chip = 1)]
 fn place<const N: usize>(
+    context: &mut Device,
+    copies: &Copies<N>,
+    from: &Sources,
+    to: &mut Targets,
+) {
+    copies.forward(&mut *context, (), &mut (), (&from.0, &mut to.0));
+    copies.forward(&mut *context, (), &mut (), (&from.1, &mut to.1));
+    copies.forward(&mut *context, (), &mut (), (&from.2, &mut to.2));
+    copies.forward(&mut *context, (), &mut (), (&from.3, &mut to.3));
+    Copies::<PIECES>.forward(context, (), &mut (), (&from.4, &mut to.4));
+}
+
+/// Same as [`place`], compiled for a 4-PE half-chip placement.
+#[device(chip = 1, pe = 4)]
+fn place_pe4<const N: usize>(
     context: &mut Device,
     copies: &Copies<N>,
     from: &Sources,

@@ -67,10 +67,36 @@ impl<M, F> Function<M, F> {
         Ok((output, work))
     }
 
-    /// Submit into the caller's retained output, returning only its accepted-work completion.
-    /// The caller retains inputs and output until completion, including on failure/cancellation.
-    /// Explicit local allocations support ordered workspace/ring reuse for entries whose output
-    /// writes stay on each chip; the ordinary return path keeps its shared allocation policy.
+    /// Submit into caller-held storage and return once the runtime accepts the launch. The
+    /// runtime binds each direct tensor argument to a memory lease held through hardware
+    /// completion, so dropping a temporary input owner after acceptance cannot free its storage;
+    /// operands reached indirectly through table contents use the runtime's `launch_holding`
+    /// lease as well. The output may still be written after this returns.
+    pub fn forward_into<I, E, S, O>(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: S,
+        input: I,
+        output: &mut O,
+    ) -> io::Result<()>
+    where
+        M: DeviceSend + Module<I, E, S, Output = O> + Sync,
+        I: DeviceSend + Send,
+        E: DeviceSend + Send,
+        S: DeviceSend + Send,
+        O: DeviceOutput,
+        F: Copy + Sync + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
+    {
+        launch(self.entry, (device, &self.module, env, state, input))
+            .output(output)
+            .submit()
+            .accepted()
+            .map(drop)
+            .map_err(io::Error::other)
+    }
+
+    /// Submit into the caller's retained output, returning its accepted-work completion.
     pub fn forward_into_tracked<I, E, S, O>(
         &self,
         device: &mut Device,
@@ -111,12 +137,7 @@ where
         // The output takes new memory before the launch, as a launch into returned storage does,
         // so the call returns it at acceptance instead of at completion.
         let mut output = O::alloc(device).map_err(io::Error::other)?;
-        launch(self.entry, (device, &self.module, env, state, input))
-            .output(&mut output)
-            .submit()
-            .accepted()
-            .map(drop)
-            .map_err(io::Error::other)?;
+        self.forward_into(device, env, state, input, &mut output)?;
         Ok(output)
     }
 }
@@ -135,6 +156,19 @@ where
     module.forward(device, env, state, input)
 }
 // --8<-- [end:entry]
+
+/// Runs a module on one 4-PE half (1 cluster = 256 slices) of a chip.
+#[device(chip = 1, pe = 4)]
+pub fn forward_pe4<M, I, E, S, O>(device: &mut Device, module: &M, env: E, state: S, input: I) -> O
+where
+    M: DeviceSend + Module<I, E, S, Output = O>,
+    I: DeviceSend,
+    E: DeviceSend,
+    S: DeviceSend,
+    O: DeviceOutput,
+{
+    module.forward(device, env, state, input)
+}
 
 /// Runs a module on four chips, on the env, state and input its launch passes.
 #[device(chip = 4)]

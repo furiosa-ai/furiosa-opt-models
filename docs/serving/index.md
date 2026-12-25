@@ -2,14 +2,16 @@
 {%- set embedding = inventory.models | selectattr("id", "equalto", "Qwen/Qwen3-Embedding-0.6B") | first -%}
 # Serving
 
-The vLLM and SGLang plugins serve model functions through each framework's own Python and HTTP APIs, and the model computation runs on RNGD.
-This page shows each serving task for both frameworks; the tabs switch together.
+The vLLM and SGLang plugins serve decoder and pooling models through each framework's Python and HTTP APIs, with model computation on RNGD.
+Both plugins serve the model-specific [Qwen3-ASR transcription and Qwen3-TTS speech routes](qwen3-speech.md); vLLM-Omni also serves the [MiniMax H3 video profile](minimax-h3.md).
+This page covers the generic decoder and pooling options shared by vLLM and SGLang; the tabs switch together.
 Install a plugin first ([Installation](../getting-started/installation.md)); [Quickstart](../getting-started/quickstart.md) shows text generation.
 
 ## Feature support
 
 This table describes decoder and pooling servers.
 Diffusion serving uses separate framework APIs; see [Diffusion serving](diffusion.md).
+For model-specific speech routes, see [Qwen3-ASR and Qwen3-TTS](qwen3-speech.md).
 
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
@@ -18,7 +20,9 @@ Diffusion serving uses separate framework APIs; see [Diffusion serving](diffusio
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-yes">Supported</span> (Qwen3 sequence score-head checkpoint only) | <span class="support support-yes">Supported</span> (Qwen3 sequence score-head checkpoint only) | [Qwen3 sequence score head](../models/qwen3-reranker.md) |
 | Classification and rewards from a score head | <span class="support support-yes">Supported</span> (Qwen3 sequence score-head checkpoint only) | <span class="support support-yes">Supported</span> (raw scores from `/encode` for this checkpoint) | [Qwen3 sequence score head](../models/qwen3-reranker.md) |
-| Multimodal inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Multimodal inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | Qwen3 speech inputs are model-specific; see [Qwen3-ASR and Qwen3-TTS](qwen3-speech.md) |
+| Speech transcription | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | Qwen3-ASR: [transcribe speech](qwen3-speech.md#qwen3-asr-transcription) |
+| Speech generation | <span class="support support-yes">Supported</span> (vLLM-Omni) | <span class="support support-yes">Supported</span> | Qwen3-TTS: [generate speech](qwen3-speech.md#qwen3-tts-base-voice-cloning) |
 | Structured outputs | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Tool calling and reasoning outputs | <span class="support support-no">Not yet</span> | <span class="support support-yes">Supported</span> | SGLang supports `tool_choice=auto`. [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
 | Prompt embeddings | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |

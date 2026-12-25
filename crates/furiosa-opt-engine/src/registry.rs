@@ -8,19 +8,26 @@
 //!   matching entry whose scope serves a checkpoint, from its config and names alone.
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
-use crate::decoder;
+use crate::decoder::{self, OverrideConfig, Overriding};
 use crate::diffusion::minimax_h3;
 use crate::encoder;
+use crate::speech;
+use crate::vision_language;
+use furiosa_opt_models::Then;
 use furiosa_opt_models::encoder as encoder_model;
-use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
-use furiosa_opt_models::models::decoder::attention::{llama, qwen3};
+use furiosa_opt_models::load::{Checkpoint, Load, LoadError, Named};
+use furiosa_opt_models::models::decoder::attention::{
+    self as attention, Geometry, llama, qwen3, qwen3_tts,
+};
 use furiosa_opt_models::models::decoder::form;
 use furiosa_opt_models::models::decoder::launch;
-use furiosa_opt_models::models::vision_language::gemma4_unified;
+use furiosa_opt_models::models::vision_language::{gemma4_unified, qwen3_asr};
 use furiosa_opt_models::models::{Class, Implements};
+use furiosa_opt_models::modules::language::Backbone;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
+use furiosa_opt_models::specialize::attention::Decode;
 use furiosa_opt_models::tensor::memory::Hbm;
-use furiosa_opt_std::prelude::Placement;
+use furiosa_opt_std::prelude::{AxisName, HbmBuffer, Placement};
 use std::any::TypeId;
 
 /// Every upstream architecture name, by family level, with the decoders that implement it; a
@@ -329,8 +336,18 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Qwen3NextMTP", &[]),
     ("Qwen3OmniDSparkModel", &[]),
     ("Qwen3OmniMoeTalkerForConditionalGeneration", &[]),
-    ("Qwen3TTSForConditionalGeneration", &[]),
-    ("Qwen3TTSTalkerForConditionalGeneration", &[]),
+    (
+        "Qwen3TTSForConditionalGeneration",
+        &[Implementation::of::<
+            Overriding<
+                qwen3_tts::ForConditionalGeneration<qwen3_tts::Talker<"1.7B">, form::Affine>,
+            >,
+        >()],
+    ),
+    (
+        "Qwen3TTSTalkerForConditionalGeneration",
+        &[Implementation::of::<decoder::Speaking>()],
+    ),
     ("Qwen3_5ForCausalLM", &[]),
     ("Qwen3_5ForCausalLMMTP", &[]),
     ("Qwen3_5MTP", &[]),
@@ -596,7 +613,17 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     // Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/qwen2_5_omni/qwen2_5_omni_thinker.py>.
     ("Qwen2_5OmniThinkerModel", &[]),
     ("Qwen2_5_VLForConditionalGeneration", &[]),
-    ("Qwen3ASRForConditionalGeneration", &[]),
+    (
+        "Qwen3ASRForConditionalGeneration",
+        &[
+            Implementation::of::<
+                Overriding<qwen3_asr::ForConditionalGeneration<qwen3::Size<"1.7B">, form::Affine>>,
+            >(),
+            Implementation::served_encoder::<qwen3_asr::audio::Tower>(|| {
+                Box::new(vision_language::qwen3_asr::ServedTower)
+            }),
+        ],
+    ),
     ("Qwen3ASRForcedAlignerForTokenClassification", &[]),
     ("Qwen3ASRRealtimeGeneration", &[]),
     ("Qwen3OmniMoeForConditionalGeneration", &[]),
@@ -758,7 +785,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     // Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/qwen3_omni/qwen3_omni_code2wav.py>.
     ("Qwen3OmniMoeCode2Wav", &[]),
     ("Qwen3OmniPipeline", &[]),
-    ("Qwen3TTSCode2Wav", &[]),
+    (
+        "Qwen3TTSCode2Wav",
+        &[Implementation::vocoder::<qwen3_tts::codec::Code2Wav>()],
+    ),
     ("QwenImage21Transformer2DModel", &[]),
     ("QwenImageDMD2Pipeline", &[]),
     ("QwenImageEditPipeline", &[]),
@@ -822,6 +852,9 @@ enum Entry {
     Encoder {
         serve: fn() -> Box<dyn encoder::Served>,
     },
+    Vocoder {
+        serve: fn() -> Box<dyn speech::Served>,
+    },
     Pipeline {
         chips: usize,
         check: fn(&Checkpoint) -> Result<(), LoadError>,
@@ -849,6 +882,129 @@ pub trait Pipeline: Implements + 'static {
 
     /// Refuse a device placement before preparing any host weight or device allocation.
     fn check_placement(placement: &Placement) -> Result<(), LoadError>;
+}
+
+/// Share Qwen3-1.7B's token table with a caller that places rows in its unused suffix.
+fn shared_asr_table(
+    model: launch::Base<qwen3::Size<"1.7B">, form::Affine>,
+) -> (launch::Base<qwen3::Size<"1.7B">, form::Affine>, HbmBuffer) {
+    let attention::Model {
+        size,
+        form,
+        body:
+            Then(
+                Backbone {
+                    embedding: Named(table),
+                    body,
+                },
+                norm,
+            ),
+        rotary_emb,
+    } = model;
+    let (table, storage) = table
+        .shared()
+        .unwrap_or_else(|_| unreachable!("a buffer aliases itself"));
+    let model = attention::Model {
+        size,
+        form,
+        body: Then(
+            Backbone {
+                embedding: Named(table),
+                body,
+            },
+            norm,
+        ),
+        rotary_emb,
+    };
+    (model, storage)
+}
+
+/// Share the Qwen3-TTS talker's codec table with its request overrides.
+fn shared_tts_table(
+    model: launch::Base<qwen3_tts::Talker<"1.7B">, form::Affine>,
+) -> (
+    launch::Base<qwen3_tts::Talker<"1.7B">, form::Affine>,
+    HbmBuffer,
+) {
+    let attention::Model {
+        size,
+        form,
+        body:
+            Then(
+                Backbone {
+                    embedding: Named(table),
+                    body,
+                },
+                norm,
+            ),
+        rotary_emb,
+    } = model;
+    let (table, storage) = table
+        .shared()
+        .unwrap_or_else(|_| unreachable!("a buffer aliases itself"));
+    let model = attention::Model {
+        size,
+        form,
+        body: Then(
+            Backbone {
+                embedding: Named(table),
+                body,
+            },
+            norm,
+        ),
+        rotary_emb,
+    };
+    (model, storage)
+}
+
+impl OverrideConfig for qwen3_asr::ForConditionalGeneration<qwen3::Size<"1.7B">, form::Affine> {
+    type Decoder = launch::Model<qwen3::Size<"1.7B">, form::Affine>;
+    const FIRST: usize = <qwen3::Size<"1.7B"> as Geometry>::Vocabulary::SIZE
+        - <qwen3::Size<"1.7B"> as Decode>::Rows::SIZE;
+    const WIDTH: usize = <qwen3::Size<"1.7B"> as Geometry>::Hidden::SIZE;
+    const SLOTS: usize = <qwen3::Size<"1.7B"> as Decode>::Rows::SIZE;
+
+    fn into_decoder(self) -> (Self::Decoder, HbmBuffer) {
+        let qwen3_asr::Conditional {
+            language_model,
+            lm_head,
+            ..
+        } = self;
+        let (model, table) = shared_asr_table(language_model);
+        let decoder = launch::Model {
+            size: std::marker::PhantomData,
+            form: std::marker::PhantomData,
+            model,
+            lm_head,
+        };
+        (decoder, table)
+    }
+}
+
+impl OverrideConfig
+    for qwen3_tts::ForConditionalGeneration<qwen3_tts::Talker<"1.7B">, form::Affine>
+{
+    type Decoder = launch::Model<qwen3_tts::Talker<"1.7B">, form::Affine>;
+    const FIRST: usize = <qwen3_tts::Talker<"1.7B"> as Geometry>::Vocabulary::SIZE
+        - <qwen3_tts::Talker<"1.7B"> as Decode>::Rows::SIZE;
+    const WIDTH: usize = <qwen3_tts::Talker<"1.7B"> as Geometry>::Hidden::SIZE;
+    const SLOTS: usize = <qwen3_tts::Talker<"1.7B"> as Decode>::Rows::SIZE;
+
+    fn into_decoder(self) -> (Self::Decoder, HbmBuffer) {
+        let qwen3_tts::Conditional {
+            model: language_model,
+            codec_head,
+            ..
+        } = self;
+        let (model, table) = shared_tts_table(language_model);
+        let decoder = launch::Model {
+            size: std::marker::PhantomData,
+            form: std::marker::PhantomData,
+            model,
+            lm_head: codec_head,
+        };
+        (decoder, table)
+    }
 }
 
 impl Implementation {
@@ -910,6 +1066,34 @@ impl Implementation {
         }
     }
 
+    /// A media encoder implementation backed by a custom [`encoder::Served`] executor.
+    #[allow(private_bounds)]
+    pub(crate) const fn served_encoder<E: Implements + 'static>(
+        serve: fn() -> Box<dyn encoder::Served>,
+    ) -> Self {
+        Self {
+            size: E::SIZE,
+            class: E::CLASS,
+            scope: E::scope,
+            entry: Entry::Encoder { serve },
+        }
+    }
+
+    /// A speech decoder implementation that turns codec frames into waveform samples.
+    pub const fn vocoder<V>() -> Self
+    where
+        V: Implements + for<'a> Load<&'a Checkpoint> + speech::Model + 'static,
+    {
+        Self {
+            size: V::SIZE,
+            class: V::CLASS,
+            scope: V::scope,
+            entry: Entry::Vocoder {
+                serve: || Box::new(speech::Stateless::<V>::new()),
+            },
+        }
+    }
+
     /// A pipeline implementation whose family owns its prepared type and placement.
     pub const fn pipeline<P: Pipeline>() -> Self {
         Self {
@@ -958,6 +1142,11 @@ impl Implementation {
                 .any(|entry| matches!(entry.entry, Entry::Pipeline { .. }))
             {
                 ("pipeline", "a pipeline loads through its family")
+            } else if implementations
+                .iter()
+                .any(|entry| matches!(entry.entry, Entry::Vocoder { .. }))
+            {
+                ("vocoder", "a speech decoder loads through Vocoder")
             } else {
                 ("encoder", "a media encoder loads alone; use Encoder")
             };
@@ -986,6 +1175,25 @@ impl Implementation {
             });
         }
         Self::choose_from(name, &encoders, source)
+    }
+
+    /// Select the speech decoder implementation among `implementations` whose scope serves `source`.
+    pub(crate) fn choose_vocoder(
+        name: &str,
+        implementations: &'static [Self],
+        source: &Checkpoint,
+    ) -> Result<(&'static Self, &'static str), LoadError> {
+        let vocoders: Vec<&'static Self> = implementations
+            .iter()
+            .filter(|entry| matches!(entry.entry, Entry::Vocoder { .. }))
+            .collect();
+        if vocoders.is_empty() {
+            return Err(LoadError::Unsupported {
+                name: "vocoder".into(),
+                reason: "this architecture holds no speech decoder".into(),
+            });
+        }
+        Self::choose_from(name, &vocoders, source)
     }
 
     /// Select the pipeline implementation of type `P` among `implementations` whose scope serves
@@ -1053,6 +1261,13 @@ impl Implementation {
         }
     }
 
+    pub(crate) fn serve_vocoder(&self) -> Box<dyn speech::Served> {
+        match self.entry {
+            Entry::Vocoder { serve } => serve(),
+            _ => unreachable!("only a vocoder entry serves a speech decoder"),
+        }
+    }
+
     pub(crate) fn serve_encoder(&self) -> Box<dyn encoder::Served> {
         match self.entry {
             Entry::Encoder { serve } => serve(),
@@ -1064,14 +1279,14 @@ impl Implementation {
     pub(crate) fn check(&self, source: &Checkpoint) -> Result<(), LoadError> {
         match self.entry {
             Entry::Pipeline { check, .. } => check(source),
-            Entry::Decoder { .. } | Entry::Encoder { .. } => Ok(()),
+            Entry::Decoder { .. } | Entry::Encoder { .. } | Entry::Vocoder { .. } => Ok(()),
         }
     }
 
     /// The chip count of this implementation; it is not a global parallelism choice.
     pub fn chips(&self) -> usize {
         match self.entry {
-            Entry::Decoder { .. } | Entry::Encoder { .. } => 1,
+            Entry::Decoder { .. } | Entry::Encoder { .. } | Entry::Vocoder { .. } => 1,
             Entry::Pipeline { chips, .. } => chips,
         }
     }
@@ -1090,7 +1305,7 @@ impl Implementation {
     pub fn adapters(&self) -> usize {
         match self.entry {
             Entry::Decoder { adapters, .. } => adapters,
-            Entry::Encoder { .. } | Entry::Pipeline { .. } => 0,
+            Entry::Encoder { .. } | Entry::Vocoder { .. } | Entry::Pipeline { .. } => 0,
         }
     }
 }
