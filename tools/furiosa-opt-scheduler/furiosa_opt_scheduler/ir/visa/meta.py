@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
 
-from ..schedule.values import extract_op_tag
+from .. import extract_op_tag
 from ..schema import InputModel
 
 __all__ = [
-    "CallerSpan", "OriginKey", "RawOperatorMeta", "RawSpan", "RawStatementMeta", "SpanPos",
-    "extract_origin", "lookup_axis_size", "lookup_origin",
+    "CallerSpan",  "RawOperatorMeta", "RawSpan", "RawStatementMeta", "SpanPos",
+    "extract_origin",
 ]  # fmt: skip
-
-OriginKey = tuple[str, int] | str
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,15 +20,6 @@ class CallerSpan:
     file: str
     line: int
     character: int = 0
-
-    def matches(self, file: str, line: int) -> bool:
-        """Matches `(file, line)` accepting exact paths or suffix paths."""
-        return self.line == line and (
-            self.file == file
-            or self.file.endswith(f"/{file}")
-            or file.endswith(f"/{self.file}")
-            or Path(self.file).name == file
-        )
 
     @classmethod
     def parse(cls, raw: str | RawSpan | None) -> CallerSpan | None:
@@ -91,73 +78,16 @@ class RawStatementMeta(InputModel):
 def extract_origin(
     meta: RawStatementMeta | None,
     fallback: str,
-    origin_map: Mapping[OriginKey, str] | None = None,
 ) -> tuple[str, tuple[CallerSpan, ...]]:
     """Extracts `(origin, caller_spans)` prioritizing `scopes` `"op:{id}"` then `meta.origin`."""
     if meta is None:
         return (fallback, ())
     spans = meta.spans()
     if (scoped := meta.scope_origin()) is not None:
-        return (origin_map.get(scoped, scoped) if origin_map else scoped, spans)
+        return (scoped, spans)
     if meta.origin:
-        mapped = lookup_origin(meta.origin, spans, origin_map) if origin_map else None
-        return (mapped or meta.origin, spans)
-    if origin_map and spans and (mapped := lookup_origin("", spans, origin_map)) is not None:
-        return (mapped, spans)
+        return (meta.origin, spans)
     src = meta.operator.source if meta.operator is not None else None
-    if (src_sp := CallerSpan.parse(src)) is not None:
-        label = f"{src_sp.file}:{src_sp.line}" if src_sp.line > 0 else src_sp.file
-        mapped = lookup_origin(label, (src_sp,), origin_map) if origin_map else None
-        return (mapped or label, spans)
+    if (sp := CallerSpan.parse(src)) is not None:
+        return (f"{sp.file}:{sp.line}" if sp.line > 0 else sp.file, spans)
     return (fallback, spans)
-
-
-def lookup_axis_size(ax_map: Mapping[str, int] | None, tile_axis: str | None) -> int | None:
-    """Resolves dumped extent of `tile_axis` (exact, case-insensitive, or numeric-suffix stem)."""
-    if not tile_axis or not ax_map:
-        return None
-    if (exact := ax_map.get(tile_axis)) is not None and exact > 0:
-        return exact
-    low = tile_axis.lower()
-    if (
-        ci := next((sz for k, sz in ax_map.items() if k.lower() == low and sz > 0), None)
-    ) is not None:
-        return ci
-    stem = low.rstrip("0123456789")
-    if stem and stem != low:
-        return next(
-            (
-                sz
-                for k, sz in ax_map.items()
-                if sz > 0 and k.lower().startswith(stem) and k[len(stem) :].isdigit()
-            ),
-            None,
-        )
-    return None
-
-
-def lookup_origin(
-    origin: str,
-    spans: tuple[CallerSpan, ...],
-    origin_map: Mapping[OriginKey, str],
-) -> str | None:
-    """Resolves a canonical origin via explicit string key or `(file, line)` span."""
-    if origin in origin_map:
-        return origin_map[origin]
-    for sp in reversed(spans):
-        for key in (
-            (sp.file, sp.line),
-            (Path(sp.file).name, sp.line),
-            f"{sp.file}:{sp.line}",
-            f"{Path(sp.file).name}:{sp.line}",
-        ):
-            if key in origin_map:
-                return origin_map[key]
-        for key, target in origin_map.items():
-            if isinstance(key, tuple) and sp.matches(key[0], key[1]):
-                return target
-    if (orig_sp := CallerSpan.parse(origin)) is not None and orig_sp.line > 0:
-        for key, target in origin_map.items():
-            if isinstance(key, tuple) and orig_sp.matches(key[0], key[1]):
-                return target
-    return None

@@ -1,32 +1,25 @@
-"""Shared hardware-block work graph projected from schedule and compiler IRs."""
-
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import ClassVar, Literal
 
 from ..mapping import DpePrecision, Scalar
 from .enums import (
     Allocation,
     ComputeUnit,
-    Edge,
     Engine,
     HbmCliff,
     HbmDirection,
     LinkKind,
     Memory,
     MemorySpace,
-    scale_count,
-    scale_opt,
 )
 
 __all__ = [
     "Allocation",
     "ComputeUnit",
     "Dpe",
-    "Edge",
     "Engine",
-    "Graph",
     "Hbm",
     "HbmCliff",
     "HbmDirection",
@@ -39,17 +32,7 @@ __all__ = [
     "Switch",
     "Te",
     "Ve",
-    "scale_count",
 ]
-
-
-@dataclass(frozen=True, slots=True)
-class Graph:
-    """Common hardware-block work graph consumed by `cost` and `refine.diff`."""
-
-    items: tuple[Item, ...]
-    edges: tuple[Edge, ...]
-    allocations: tuple[Allocation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,13 +58,6 @@ class Dpe:
             return self.uses_ve or self.inter_slice
         return self.inter_slice or self.dtype.dpe_precision is DpePrecision.FP8
 
-    def scale(self, factor: float) -> Dpe:
-        if factor == 1:
-            return self
-        m, r = scale_count(self.macs, factor), scale_opt(self.rows, factor)
-        ft = self.fetch.scale(factor) if self.fetch is not None else None
-        return replace(self, macs=m, rows=r, fetch=ft)
-
 
 @dataclass(frozen=True, slots=True)
 class Ve:
@@ -102,16 +78,6 @@ class Ve:
     def engine(self) -> Engine:
         return self.unit.engine
 
-    def scale(self, factor: float) -> Ve:
-        if factor == 1:
-            return self
-        return replace(
-            self,
-            ops=scale_count(self.ops, factor),
-            slice_ops=scale_opt(self.slice_ops, factor),
-            commit_bytes=scale_count(self.commit_bytes, factor),
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class Te:
@@ -126,11 +92,6 @@ class Te:
     @property
     def engine(self) -> Engine:
         return self.unit.engine
-
-    def scale(self, factor: float) -> Te:
-        b, r = scale_count(self.bytes_count, factor), scale_count(self.in_rows, factor)
-        sb = scale_opt(self.slice_bytes, factor)
-        return self if factor == 1 else replace(self, bytes_count=b, in_rows=r, slice_bytes=sb)
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,10 +116,6 @@ class Hbm:
     @property
     def engine(self) -> Engine:
         return self.channel
-
-    def scale(self, factor: float) -> Hbm:
-        b, r = scale_count(self.bytes_count, factor), scale_opt(self.requests, factor)
-        return self if factor == 1 else replace(self, bytes_count=b, requests=r)
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,10 +144,6 @@ class Sram:
                 return Engine.SUB
         return Engine.TDMA
 
-    def scale(self, factor: float) -> Sram:
-        b, s = scale_count(self.bytes_count, factor), scale_opt(self.slice_bytes, factor)
-        return self if factor == 1 else replace(self, bytes_count=b, slice_bytes=s)
-
 
 @dataclass(frozen=True, slots=True)
 class Switch:
@@ -212,10 +165,6 @@ class Switch:
     def engine(self) -> Engine:
         return self.unit.engine if self.unit is not None else Engine.TDMA
 
-    def scale(self, factor: float) -> Switch:
-        b, s = scale_count(self.bytes_count, factor), scale_opt(self.slice_bytes, factor)
-        return self if factor == 1 else replace(self, bytes_count=b, slice_bytes=s)
-
 
 @dataclass(frozen=True, slots=True)
 class Link:
@@ -229,10 +178,6 @@ class Link:
 
     def __post_init__(self) -> None:
         assert self.chips >= 1 and self.channel in (Engine.TDMA, Engine.PDMA)
-
-    def scale(self, factor: float) -> Link:
-        b = scale_count(self.bytes_count, factor)
-        return self if factor == 1 else replace(self, bytes_count=b)
 
 
 Item = Dpe | Ve | Te | Hbm | Sram | Switch | Link

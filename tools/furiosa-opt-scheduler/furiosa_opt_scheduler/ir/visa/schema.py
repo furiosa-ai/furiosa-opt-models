@@ -8,9 +8,8 @@ from typing import Annotated, Literal
 
 from pydantic import AliasChoices, BeforeValidator, Field
 
-from ..mapping import Mapping, Scalar
+from ..mapping import Mapping, MappingNode, Scalar
 from ..mapping.nodes import RawDict
-from ..schedule.tensors import unwrap_tagged
 from ..schema import InputModel
 from .broadcast import RawBroadcastSpec as BcastSpec
 from .broadcast import RawContractionArgs, RawTransposeArgs, RawVeArgs, RawVeSignature
@@ -232,7 +231,7 @@ class RawBranch(InputModel):
 
 def unwrap_stmt(value: object) -> object:
     """Normalizes externally-tagged VISA statements for discriminated-union dispatch."""
-    unwrapped = unwrap_tagged(value, freeze_lists=False)
+    unwrapped = MappingNode.unwrap(value)
     if not isinstance(unwrapped, RawDict):
         return {"kind": "Other", "tag": unwrapped} if isinstance(unwrapped, str) else unwrapped
     pairs = tuple((str(k), v) for k, v in unwrapped.items())

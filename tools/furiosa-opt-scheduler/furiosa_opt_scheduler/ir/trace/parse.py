@@ -9,7 +9,7 @@ from enum import StrEnum
 from ...machine import Duration
 from ...result import Err, Ok, Result
 from ...structures.interval import union_length
-from ..schedule.ir import OpId, extract_op_tag, parse_op_id
+from .. import OpId, extract_op_tag, parse_op_id
 
 __all__ = ["Span", "Trace", "TraceError", "TraceKind", "WindowSample", "parse_trace"]
 

@@ -7,30 +7,21 @@ from typing import Literal
 
 from pydantic import Field, JsonValue
 
-from .. import work
 from ..mapping import Mapping
 from ..schema import InputModel
 
 __all__ = [
     "Binary",
     "BindingError",
-    "Body",
-    "Branch",
     "Code",
     "Const",
-    "ControlNode",
     "Expr",
-    "Input",
-    "Launch",
-    "Loop",
-    "PrefixScale",
     "RawCast",
     "RawExpr",
     "RawGatherPrefix",
     "RawIntConst",
     "RawTernary",
     "RawTile",
-    "Read",
     "Select",
     "Var",
     "Widen",
@@ -122,62 +113,8 @@ Expr = Const | Var | Widen | Binary | Select
 
 
 @dataclass(frozen=True, slots=True)
-class Read:
-    var: int
-    tensor: int
-    index: Expr
-    limit: int
-
-
-@dataclass(frozen=True, slots=True)
-class Loop:
-    var: int
-    begin: int
-    end: int
-    extent: Expr | None
-    body: Body
-
-
-@dataclass(frozen=True, slots=True)
-class Branch:
-    test: Expr
-    yes: Body
-    no: Body
-
-
-@dataclass(frozen=True, slots=True)
-class PrefixScale:
-    item: work.Hbm
-    tensor: int
-    row: Expr
-    count: int
-    sparse_cap: int
-    offset: Expr
-
-
-ControlNode = work.Item | Read | Loop | Branch | PrefixScale
-Body = tuple[ControlNode, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class Input:
-    """One staged integer tensor snapshot bound by parameter tensor ID."""
-
-    tensor: int
-    words: tuple[int, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class Launch:
-    """Staged launch-time scalar/table inputs bound to a VISA dump digest."""
-
-    inputs: tuple[Input, ...]
-    digest: str = ""
-
-
-@dataclass(frozen=True, slots=True)
 class BindingError:
-    """Typed failure when evaluating dynamic VISA control against a `Launch`."""
+    """Typed failure when evaluating dynamic VISA control expressions."""
 
     site: int
     reason: str

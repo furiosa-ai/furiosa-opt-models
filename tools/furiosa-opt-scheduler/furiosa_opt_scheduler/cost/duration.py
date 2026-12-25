@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from ..ir import work
 from ..ir.mapping import DpePrecision
-from ..machine import Compiler, Interval, Machine, MemoryContention, Rate
+from ..machine import Interval, Machine, MemoryContention, Rate
 from . import hbm
 
 __all__ = ["Pricing", "duration"]
@@ -19,24 +19,10 @@ class Pricing:
 
     machine: Machine
     contention: MemoryContention
-    compiler: Compiler | None = None
 
     @staticmethod
     def pad(size: int, quantum: int) -> float:
         return (((size + quantum - 1) // quantum) * quantum) / size
-
-    def stretch(self) -> float:
-        if self.contention != MemoryContention.CONTENDED:
-            return 1.0
-        chip = self.machine.chip
-        dm_bw = chip.slices * chip.cluster.pe.sram.slice_bw_bytes_per_cycle * chip.tcp_clock
-        return 1.0 / max(0.5, 1.0 - chip.hbm.sequential.nominal / dm_bw)
-
-    def fabric(self) -> float:
-        if self.contention != MemoryContention.CONTENDED:
-            return 1.0
-        chip = self.machine.chip
-        return 1.0 + chip.hbm.read_write.nominal / (2.0 * chip.cluster.switch.rate.nominal)
 
     def dpe(self, item: work.Dpe) -> Interval:
         chip, dpe = self.machine.chip, self.machine.chip.cluster.pe.tu.dpe
@@ -52,20 +38,18 @@ class Pricing:
             ring = ft.slice1 * ft.slice0 if ft.slice1 is not None else ft.ring_size
             clk = Rate(chip.tcp_clock, chip.clock_tolerance, chip.tcp_clock)
             body = body.max((max(1, (per_sl + pkt_b - 1) // pkt_b) * max(1, ring)) / clk)
-            return (body + dpe.launch.interval) * self.stretch()
+            return body + dpe.launch.interval
         comp = body + dpe.launch.interval
         return comp.max(self.switch(ft)) if ft is not None else comp
 
     def ve(self, item: work.Ve) -> Interval:
         chip, clk = self.machine.chip, self.machine.chip.tcp_clock
         ve, tol = chip.cluster.pe.tu.ve, chip.clock_tolerance
-        sub_s = (self.compiler or Compiler()).sub_ve_scale
-        sc_u = sub_s if item.unit is work.ComputeUnit.SUB else 1.0
         passes = max(1, (item.vrf_slots + ve.vrf_slots - 1) // ve.vrf_slots)
         inter = ve.inter_slice_overhead.interval if item.inter_slice else Interval.ZERO
         if item.slice_ops is None and item.sfu_ops == 0 and item.reduce_stages == 0:
             peak = chip.slices * ve.ways_for(item.dtype.bits) * clk
-            return (item.ops / Rate(peak, tol, peak) + ve.reduction_latency * passes + inter) * sc_u
+            return item.ops / Rate(peak, tol, peak) + ve.reduction_latency * passes + inter
         sl_ops = item.slice_ops if item.slice_ops is not None else max(1, item.ops // chip.slices)
         sr, sf = ve.ways_for(item.dtype.bits) * clk, ve.sfu_ops_per_cycle * clk
         rr = ve.reduce_ops_per_cycle * clk
@@ -77,7 +61,7 @@ class Pricing:
         if item.reduce_stages > 0:
             comp = comp.max((sl_ops * item.reduce_stages) / Rate(rr, 0.05, rr))
             oh = oh + ve.local_reduce_overhead * item.reduce_stages
-        return (comp + oh) * sc_u
+        return comp + oh
 
     def te(self, item: work.Te) -> Interval:
         chip, tu = self.machine.chip, self.machine.chip.cluster.pe.tu
@@ -109,11 +93,9 @@ class Pricing:
         )
         if item.slice_bytes is not None and not single_fanout:
             # Local DM->TRF/VRF fills stream per slice in parallel at `te.bytes_per_cycle`.
-            comp = self.compiler or Compiler()
-            scale = comp.sub_trf_scale if item.unit is work.ComputeUnit.SUB else 1.0
-            slice_rate = (pe.tu.te.bytes_per_cycle / scale) * chip.tcp_clock
+            slice_rate = (pe.tu.te.bytes_per_cycle) * chip.tcp_clock
             transfer = item.slice_bytes / Rate(slice_rate, chip.clock_tolerance, slice_rate)
-            return (transfer + pe.tu.te.fill_overhead.interval) * self.stretch()
+            return transfer + pe.tu.te.fill_overhead.interval
         source_slices = min(
             chip.slices,
             max(1, item.active_slices)
@@ -126,7 +108,7 @@ class Pricing:
         bank_pen = 1.0 + switch.fanout_bank_contention * max(0.0, math.log2(item.fanout) - 2.0)
         if single_fanout or (source_slices == 1 and item.bytes_count > max(1, item.burst)):
             rate = switch.single_slice_fanout_rate * (1.0 / bank_pen)
-            return (volume / rate + oh) * self.fabric()
+            return volume / rate + oh
         cross_pe = item.cross_pe and not item.cross_cluster
         base_rate = switch.cross_pe_remap_rate if cross_pe else switch.rate
         lim = 0.5 if item.cross_cluster else 1.0
@@ -141,7 +123,7 @@ class Pricing:
                 scale = min(scale, 1.0 / per_cl) / bank_pen
             else:
                 scale = min(scale, 1.0 / item.fanout) / bank_pen
-        return (volume / (base_rate * scale) + oh) * self.fabric()
+        return volume / (base_rate * scale) + oh
 
     def switch(self, item: work.Switch) -> Interval:
         chip, switch = self.machine.chip, self.machine.chip.cluster.switch
@@ -186,15 +168,7 @@ class Pricing:
                 + switch.hop_latency * hops
                 + chip.dma.sync.interval
             )
-        comp = self.compiler or Compiler()
-        if item.config == "TransposedBroadcast1" and item.unit is work.ComputeUnit.MAIN:
-            return base * comp.main_transposed_bcast_scale
-        sub_dm = item.unit is work.ComputeUnit.SUB and (
-            item.config == "TransposedBroadcast1"
-            or (item.config == "Broadcast1" and item.slice0 == 1)
-        )
-        scaled = base * comp.sub_switch_scale if sub_dm else base
-        return scaled * self.stretch()
+        return base
 
     def link(self, item: work.Link) -> Interval:
         dma, link = self.machine.chip.dma, self.machine.interconnect
@@ -237,7 +211,7 @@ class Pricing:
 
 def duration(
     item: work.Item, contention: MemoryContention,
-    machine: Machine, compiler: Compiler | None = None,
+    machine: Machine,
 ) -> Interval:  # fmt: skip
     """Computes the physical `[lower, upper]` duration of one hardware-block `item`."""
-    return Pricing(machine, contention, compiler).price(item)
+    return Pricing(machine, contention).price(item)

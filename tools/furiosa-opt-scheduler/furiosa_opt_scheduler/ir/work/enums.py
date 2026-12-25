@@ -1,8 +1,5 @@
-"""Hardware engine/memory enums, work-graph edges, allocations, and volume scaling."""
-
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -11,15 +8,12 @@ from ...result import Err, Ok, Result
 __all__ = [
     "Allocation",
     "ComputeUnit",
-    "Edge",
     "Engine",
     "HbmCliff",
     "HbmDirection",
     "LinkKind",
     "Memory",
     "MemorySpace",
-    "scale_count",
-    "scale_opt",
 ]
 
 
@@ -84,28 +78,6 @@ class HbmDirection(StrEnum):
         if hit := alt.get(k) or next((m for m in cls if m.value.lower() == k), None):
             return Ok(hit)
         return Err(f"unknown HBM direction: {text!r}")
-
-
-def scale_count(value: int, factor: float) -> int:
-    """Scales an integer work volume by `factor`, preserving exact integer multiplication."""
-    if value <= 0 or factor <= 0.0:
-        return 0
-    if isinstance(factor, int) or (factor >= 1.0 and factor.is_integer()):
-        return value * int(factor)
-    raw, near = value * factor, round(value * factor)
-    return max(1, near if abs(raw - near) <= 1e-9 * max(1.0, abs(raw)) else math.ceil(raw))
-
-
-def scale_opt(value: int | None, factor: float) -> int | None:
-    """Scales an optional integer work volume by `factor`."""
-    return None if value is None else scale_count(value, factor)
-
-
-@dataclass(frozen=True, slots=True)
-class Edge:
-    source: str
-    target: str
-    reason: str
 
 
 @dataclass(frozen=True, slots=True)

@@ -8,28 +8,17 @@ from dataclasses import replace
 import pytest
 
 from furiosa_opt_scheduler.cost import (
-    Convergence,
     CycleError,
     Event,
     EventGraph,
     Fabric,
-    Shape,
     duration,
-    estimate_fluid,
-    expand,
-    floor,
     simulate_fluid,
 )
+from furiosa_opt_scheduler.ir import OpId, work
 from furiosa_opt_scheduler.ir import mapping as mp
-from furiosa_opt_scheduler.ir import work
-from furiosa_opt_scheduler.ir.rl import RlIr
-from furiosa_opt_scheduler.ir.rl.schema import RlSchema
-from furiosa_opt_scheduler.ir.schedule import ir as sc
-from furiosa_opt_scheduler.ir.schedule import method as mt
-from furiosa_opt_scheduler.ir.visa.ir import OpWork, VisaIr
 from furiosa_opt_scheduler.ir.work import ComputeUnit, Engine, HbmDirection, LinkKind
 from furiosa_opt_scheduler.machine import (
-    Compiler,
     Duration,
     Interconnect,
     Interval,
@@ -51,7 +40,7 @@ def make_graph(
     edges: tuple[tuple[int, int], ...] = (),
 ) -> EventGraph:
     """Builds an `EventGraph` from a tuple of hardware items and directed edges."""
-    events = tuple(Event(sc.OpId(i), (), it) for i, it in enumerate(items))
+    events = tuple(Event(OpId(i), (), it) for i, it in enumerate(items))
     return EventGraph(events=events, edges=edges, memory=work.Memory())
 
 
@@ -91,12 +80,11 @@ def test_engine_enum_unchanged_and_four_fabrics_exposed() -> None:
 
 def test_empty_graph_returns_zero_converged() -> None:
     """Empty `EventGraph` simulates cleanly to empty spans and zero total."""
-    res = simulate_fluid(EventGraph((), ()), Machine(), Interval.ZERO)
+    res = simulate_fluid(EventGraph((), ()), Machine())
     assert isinstance(res, Ok)
-    spans, total, conv = res.value
+    spans, total = res.value
     assert spans == ()
     assert total == Interval.ZERO
-    assert conv is Convergence.CONVERGED
 
 
 @pytest.mark.parametrize(
@@ -135,34 +123,26 @@ def test_empty_graph_returns_zero_converged() -> None:
 )
 def test_lone_item_matches_exact_uncontended_solo_duration(item: work.Item) -> None:
     """Invariant (a): every lone non-RW item matches exact uncontended solo duration."""
-    mach, comp = Machine(chips=4), Compiler.ideal()
-    res = simulate_fluid(make_graph((item,)), mach, Interval.ZERO, comp)
+    mach = Machine(chips=4)
+    res = simulate_fluid(make_graph((item,)), mach)
     assert isinstance(res, Ok)
-    spans, total, conv = res.value
-    solo = duration(item, MemoryContention.UNCONTENDED, mach, comp)
-    assert conv is Convergence.CONVERGED
+    spans, total = res.value
+    solo = duration(item, MemoryContention.UNCONTENDED, mach)
+
     assert len(spans) == 1
     assert spans[0].start == Interval.ZERO
     assert_interval_close(spans[0].end, solo)
     assert_interval_close(total, solo)
 
 
-def test_lone_hbm_rw_item_uses_read_write_cap_and_extra_sync_adds_linearly() -> None:
-    """Lone DRAM->DRAM `RW` item runs at `hbm.read_write`; `extra_sync` adds without scaling."""
+def test_rw_cap() -> None:
     mach = Machine()
     rw_item = work.Hbm("rw", 33_554_432, 256, HbmDirection.RW, Engine.TDMA)
-    res = simulate_fluid(make_graph((rw_item,)), mach, Interval.ZERO)
+    res = simulate_fluid(make_graph((rw_item,)), mach)
     assert isinstance(res, Ok)
-    _, total, _ = res.value
+    _, total = res.value
     want_rw = duration(rw_item, MemoryContention.CONTENDED, mach)
     assert_interval_close(total, want_rw, tol_us=1e-4)
-
-    rd_item = work.Hbm("rd", 16_777_216, 256, HbmDirection.READ, Engine.TDMA)
-    sync = Interval(Duration(2.0), Duration(3.0))
-    res_sync = simulate_fluid(make_graph((rd_item,)), mach, sync)
-    assert isinstance(res_sync, Ok)
-    want_sync = duration(rd_item, MemoryContention.UNCONTENDED, mach) + sync
-    assert_interval_close(res_sync.value[1], want_sync)
 
 
 def test_cp_issue_cursor_serializes_launch_and_gather_hold() -> None:
@@ -170,17 +150,17 @@ def test_cp_issue_cursor_serializes_launch_and_gather_hold() -> None:
     mach = Machine()
     hbm_a = work.Hbm("a", 67_108_864, 256, HbmDirection.READ, Engine.TDMA)
     ve_b = work.Ve("b", 50_000_000, 2, ComputeUnit.SUB, dtype=BF16)
-    res = simulate_fluid(make_graph((hbm_a, ve_b)), mach, Interval.ZERO)
+    res = simulate_fluid(make_graph((hbm_a, ve_b)), mach)
     assert isinstance(res, Ok)
-    spans, _, _ = res.value
+    spans, _ = res.value
     assert spans[0].start == Interval.ZERO
     assert_interval_close(spans[1].start, mach.chip.dma.launch.interval)
 
     big_gather = work.Hbm("g", 65_536, 256, HbmDirection.GATHER, Engine.TDMA, requests=20_000)
     dpe_c = work.Dpe("c", 64_000_000, BF16, ComputeUnit.MAIN, rows=64, uses_ve=False)
-    res_g = simulate_fluid(make_graph((big_gather, dpe_c)), mach, Interval.ZERO)
+    res_g = simulate_fluid(make_graph((big_gather, dpe_c)), mach)
     assert isinstance(res_g, Ok)
-    g_spans, _, _ = res_g.value
+    g_spans, _ = res_g.value
     reqs_per_cl = 20_000 / mach.chip.clusters
     want_hold = mach.chip.dma.gather_base.interval + mach.chip.dma.gather_per_req * reqs_per_cl
     assert_interval_close(g_spans[1].start, want_hold, tol_us=1e-4)
@@ -188,16 +168,16 @@ def test_cp_issue_cursor_serializes_launch_and_gather_hold() -> None:
 
 def test_disjoint_engines_and_fabrics_overlap_fully() -> None:
     """Invariant (b): disjoint items run at full solo rate and hide the shorter item 100%."""
-    mach, comp = Machine(), Compiler.ideal()
+    mach = Machine()
     long_hbm = work.Hbm("h", 128 * 1024 * 1024, 256, HbmDirection.READ, Engine.TDMA)
     short_ve = work.Ve("v", 200_000_000, 2, ComputeUnit.SUB, dtype=BF16)
-    solo_h = duration(long_hbm, MemoryContention.UNCONTENDED, mach, comp)
-    solo_v = duration(short_ve, MemoryContention.UNCONTENDED, mach, comp)
+    solo_h = duration(long_hbm, MemoryContention.UNCONTENDED, mach)
+    solo_v = duration(short_ve, MemoryContention.UNCONTENDED, mach)
     assert solo_h.lower > solo_v.upper + mach.chip.dma.launch.interval.upper
 
-    res = simulate_fluid(make_graph((long_hbm, short_ve)), mach, Interval.ZERO, comp)
+    res = simulate_fluid(make_graph((long_hbm, short_ve)), mach)
     assert isinstance(res, Ok)
-    spans, total, _ = res.value
+    spans, total = res.value
     assert_interval_close(total, solo_h)
     assert_interval_close(spans[0].end - spans[0].start, solo_h)
     assert_interval_close(
@@ -210,8 +190,8 @@ def test_disjoint_engines_and_fabrics_overlap_fully() -> None:
 
     dpe = work.Dpe("d", 10_000_000_000, BF16, ComputeUnit.MAIN, rows=64, uses_ve=False)
     ve = work.Ve("v2", 100_000_000, 2, ComputeUnit.SUB, dtype=BF16)
-    solo_d = duration(dpe, MemoryContention.UNCONTENDED, mach, comp)
-    res_dv = simulate_fluid(make_graph((dpe, ve)), mach, Interval.ZERO, comp)
+    solo_d = duration(dpe, MemoryContention.UNCONTENDED, mach)
+    res_dv = simulate_fluid(make_graph((dpe, ve)), mach)
     assert isinstance(res_dv, Ok)
     assert_interval_close(res_dv.value[1], solo_d)
 
@@ -224,8 +204,8 @@ def test_hbm3_fluid_sharing_conserves_work_same_dir_and_rw_mix() -> None:
     pdma_rd = work.Hbm("pd_r", size_b, 256, HbmDirection.READ, Engine.PDMA)
     pdma_wr = work.Hbm("pd_w", size_b, 256, HbmDirection.WRITE, Engine.PDMA)
 
-    res_rr = simulate_fluid(make_graph((tdma_rd, pdma_rd)), mach, Interval.ZERO)
-    res_rw = simulate_fluid(make_graph((tdma_rd, pdma_wr)), mach, Interval.ZERO)
+    res_rr = simulate_fluid(make_graph((tdma_rd, pdma_rd)), mach)
+    res_rw = simulate_fluid(make_graph((tdma_rd, pdma_wr)), mach)
     assert isinstance(res_rr, Ok) and isinstance(res_rw, Ok)
     tot_rr = res_rr.value[1]
     tot_rw = res_rw.value[1]
@@ -253,9 +233,9 @@ def test_hbm3_time_localized_overlap_with_pcie_link() -> None:
     solo_rd = duration(long_rd, MemoryContention.UNCONTENDED, mach)
     full_contended = duration(long_rd, MemoryContention.CONTENDED, mach)
 
-    res = simulate_fluid(make_graph((long_rd, short_link)), mach, Interval.ZERO)
+    res = simulate_fluid(make_graph((long_rd, short_link)), mach)
     assert isinstance(res, Ok)
-    _, total, _ = res.value
+    _, total = res.value
     assert solo_rd.midpoint < total.midpoint < full_contended.midpoint
 
     hbm = mach.chip.hbm
@@ -270,35 +250,9 @@ def test_hbm3_time_localized_overlap_with_pcie_link() -> None:
     assert abs(total.lower.microseconds - want_lo) < 0.05
 
 
-def test_estimate_fluid_supports_visa_rl_and_compiler_debt() -> None:
-    """`estimate_fluid` evaluates `VisaIr`, `RlIr`, and `Compiler.rngd()` debt cleanly."""
-    mach, comp = Machine(), Compiler.rngd()
-    ve_sub = work.Ve("op:0", 50_000_000, 2, ComputeUnit.SUB, dtype=BF16)
-    visa = VisaIr(function="test::visa", chips=1, ops={sc.OpId(0): OpWork(items=(ve_sub,))})
-    res_ideal = estimate_fluid(visa, Shape(()), mach, compiler=Compiler.ideal())
-    res_rngd = estimate_fluid(visa, Shape(()), mach, compiler=comp)
-    assert isinstance(res_ideal, Ok) and isinstance(res_rngd, Ok)
-    assert res_rngd.value.total.midpoint > res_ideal.value.total.midpoint
-    assert res_rngd.value.compiler_gap > Duration.ZERO
-
-    cyc_graph = work.Graph(
-        items=(
-            work.Hbm("op:0", 65_536, 256, HbmDirection.READ, Engine.TDMA),
-            work.Hbm("op:1", 65_536, 256, HbmDirection.WRITE, Engine.TDMA),
-        ),
-        edges=(work.Edge("op:0", "op:1", "raw"), work.Edge("op:1", "op:0", "war")),
-    )
-    rl = RlIr(
-        schema=RlSchema.V1, function="test::cyc", chips=1, graph=cyc_graph, pe_text=(0,), tasks=1
-    )
-    res_cyc = estimate_fluid(rl, Shape(()), mach)
-    assert isinstance(res_cyc, Err)
-    assert isinstance(res_cyc.error, CycleError)
-
-
 def test_dm_port_fluid_contention_and_slice_headroom() -> None:
     """Full-chip `Dpe` + `Hbm`/`Te` contend on `DM_PORT`; half-chip `Dpe` + `Hbm` has headroom."""
-    mach, comp = Machine(), Compiler.ideal()
+    mach = Machine()
     full_dpe = work.Dpe("d_full", 256_000_000_000, FP8, ComputeUnit.MAIN, rows=64, uses_ve=False)
     half_dpe = work.Dpe(
         "d_half", 128_000_000_000, FP8, ComputeUnit.MAIN, rows=64, active_slices=256, uses_ve=False
@@ -306,12 +260,12 @@ def test_dm_port_fluid_contention_and_slice_headroom() -> None:
     hbm_rd = work.Hbm("h_rd", 512 * 1024 * 1024, 256, HbmDirection.READ, Engine.TDMA)
     sub_te = work.Te("t_sub", 1024 * 1024 * 1024, 8, BF16, unit=ComputeUnit.SUB)
 
-    solo_full = duration(full_dpe, MemoryContention.UNCONTENDED, mach, comp)
-    solo_half = duration(half_dpe, MemoryContention.UNCONTENDED, mach, comp)
+    solo_full = duration(full_dpe, MemoryContention.UNCONTENDED, mach)
+    solo_half = duration(half_dpe, MemoryContention.UNCONTENDED, mach)
 
-    res_full = simulate_fluid(make_graph((full_dpe, hbm_rd)), mach, Interval.ZERO, comp)
-    res_half = simulate_fluid(make_graph((half_dpe, hbm_rd)), mach, Interval.ZERO, comp)
-    res_te = simulate_fluid(make_graph((full_dpe, sub_te)), mach, Interval.ZERO, comp)
+    res_full = simulate_fluid(make_graph((full_dpe, hbm_rd)), mach)
+    res_half = simulate_fluid(make_graph((half_dpe, hbm_rd)), mach)
+    res_te = simulate_fluid(make_graph((full_dpe, sub_te)), mach)
     assert isinstance(res_full, Ok) and isinstance(res_half, Ok) and isinstance(res_te, Ok)
 
     assert res_full.value[1].midpoint > solo_full.midpoint * 1.02
@@ -352,7 +306,7 @@ def test_exclusive_switch_ve_dpe_and_tdma_link_occupancy() -> None:
         ),
     )
     for first, second in pairs:
-        res = simulate_fluid(make_graph((first, second)), mach, Interval.ZERO)
+        res = simulate_fluid(make_graph((first, second)), mach)
         assert isinstance(res, Ok)
         s0, s1 = res.value[0]
         assert s1.start.lower >= s0.end.lower
@@ -366,7 +320,7 @@ def test_monotonicity_under_added_load() -> None:
         work.Hbm("a0", 32 * 1024 * 1024, 256, HbmDirection.READ, Engine.TDMA),
         work.Dpe("a1", 5_000_000_000, BF16, ComputeUnit.MAIN, rows=64, uses_ve=False),
     )
-    base_res = simulate_fluid(make_graph(base_items), mach, Interval.ZERO)
+    base_res = simulate_fluid(make_graph(base_items), mach)
     assert isinstance(base_res, Ok)
     base_tot = base_res.value[1]
 
@@ -379,7 +333,7 @@ def test_monotonicity_under_added_load() -> None:
         work.Link("b_link", 4 * 1024 * 1024, 2, LinkKind.PCIE, Engine.PDMA),
     )
     for extra in extras:
-        plus = simulate_fluid(make_graph((*base_items, extra)), mach, Interval.ZERO)
+        plus = simulate_fluid(make_graph((*base_items, extra)), mach)
         assert isinstance(plus, Ok)
         tot = plus.value[1]
         assert tot.lower >= base_tot.lower
@@ -390,69 +344,10 @@ def test_monotonicity_under_added_load() -> None:
         work.Hbm("a0", 64 * 1024 * 1024, 256, HbmDirection.READ, Engine.TDMA),
         base_items[1],
     )
-    heavy_res = simulate_fluid(make_graph(heavier), mach, Interval.ZERO)
+    heavy_res = simulate_fluid(make_graph(heavier), mach)
     assert isinstance(heavy_res, Ok)
     assert heavy_res.value[1].lower >= base_tot.lower
     assert heavy_res.value[1].upper >= base_tot.upper
-
-
-def test_total_always_at_least_physical_floor() -> None:
-    """Invariant (e): `simulate_fluid` and `estimate_fluid` always satisfy `total >= floor()`."""
-    mach, comp = Machine(chips=2), Compiler.ideal()
-    dm = sc.Dm(
-        scalar=BF16,
-        chip=ONE,
-        cluster=CL2,
-        slice=mp.Broadcast(size=8),
-        element=mp.Pair(
-            left=mp.Symbol(symbol="RowTile", size=64), right=mp.Symbol(symbol="H", size=128)
-        ),
-    )
-    hbm = sc.Hbm(
-        scalar=BF16,
-        chip=ONE,
-        element=mp.Pair(
-            left=mp.Symbol(symbol="Row", size=256), right=mp.Symbol(symbol="H", size=128)
-        ),
-    )
-    shape = Shape((("Row", 256),))
-    items_cases: tuple[tuple[work.Item, ...], ...] = (
-        (work.Hbm("op:0", 64 * 1024 * 1024, 256, HbmDirection.READ, Engine.TDMA),),
-        (work.Dpe("op:0", 50_000_000_000, FP8, ComputeUnit.MAIN, rows=64),),
-        (work.Ve("op:0", 2_000_000_000, 2, ComputeUnit.MAIN, dtype=BF16),),
-        (work.Te("op:0", 512 * 1024 * 1024, 8, BF16),),
-        (work.Link("op:0", 32 * 1024 * 1024, 2, LinkKind.PCIE, Engine.PDMA),),
-        (
-            work.Hbm("op:0", 32 * 1024 * 1024, 256, HbmDirection.READ, Engine.TDMA),
-            work.Dpe("op:0", 20_000_000_000, FP8, ComputeUnit.MAIN, rows=64),
-            work.Te("op:0", 64 * 1024 * 1024, 8, BF16, unit=ComputeUnit.SUB),
-        ),
-    )
-    for leaves in items_cases:
-        sched = sc.ScheduleIr(
-            family="test::floor",
-            chips=2,
-            inputs=(sc.ValId(0),),
-            outputs=(sc.ValId(1),),
-            values={sc.ValId(0): hbm, sc.ValId(1): dm},
-            body=(
-                sc.Op(
-                    id=sc.OpId(0),
-                    op="Contract",
-                    method=mt.DirectMethod(tu=ComputeUnit.MAIN),
-                    args=(sc.Val(val=sc.ValId(0)),),
-                    outs=(sc.ValId(1),),
-                ),
-            ),
-        )
-        visa = VisaIr(function="test::floor", chips=2, ops={sc.OpId(0): OpWork(items=leaves)})
-        fl = floor(sched, visa, shape, mach)
-        graph = expand(sched, visa, shape, machine=mach)
-        sim_res = simulate_fluid(graph, mach, Interval.ZERO, comp)
-        est_res = estimate_fluid(sched, shape, mach, visa=visa, compiler=comp)
-        assert isinstance(sim_res, Ok) and isinstance(est_res, Ok)
-        assert sim_res.value[1].lower >= fl.duration
-        assert est_res.value.total.lower >= fl.duration
 
 
 def test_dag_precedence_respected_and_cycles_rejected_with_err() -> None:
@@ -465,7 +360,7 @@ def test_dag_precedence_respected_and_cycles_rejected_with_err() -> None:
         work.Hbm("e3", 16 * 1024 * 1024, 256, HbmDirection.WRITE, Engine.TDMA),
     )
     diamond_edges = ((0, 1), (0, 2), (1, 3), (2, 3))
-    res = simulate_fluid(make_graph(items, diamond_edges), mach, Interval.ZERO)
+    res = simulate_fluid(make_graph(items, diamond_edges), mach)
     assert isinstance(res, Ok)
     spans = res.value[0]
     for src, dst in diamond_edges:
@@ -473,7 +368,7 @@ def test_dag_precedence_respected_and_cycles_rejected_with_err() -> None:
         assert spans[dst].start.upper >= spans[src].end.upper
 
     for bad_edges in (((0, 0),), ((0, 1), (1, 0)), ((0, 1), (1, 2), (2, 0))):
-        cyc = simulate_fluid(make_graph(items[:3], bad_edges), mach, Interval.ZERO)
+        cyc = simulate_fluid(make_graph(items[:3], bad_edges), mach)
         assert isinstance(cyc, Err)
         assert isinstance(cyc.error, CycleError)
         assert cyc.error.nodes
@@ -486,7 +381,7 @@ def test_scaling_2048_events_under_half_second() -> None:
     same_graph = make_graph(tuple(rd for _ in range(2048)))
 
     t0 = time.monotonic()
-    res_same = simulate_fluid(same_graph, mach, Interval.ZERO)
+    res_same = simulate_fluid(same_graph, mach)
     dt_same = time.monotonic() - t0
     assert isinstance(res_same, Ok)
     assert len(res_same.value[0]) == 2048
@@ -502,7 +397,7 @@ def test_scaling_2048_events_under_half_second() -> None:
         for edge in ((base, base + 1), (base + 1, base + 2), (base + 2, base + 3))
     )
     t1 = time.monotonic()
-    res_mixed = simulate_fluid(make_graph(mixed_items, mixed_edges), mach, Interval.ZERO)
+    res_mixed = simulate_fluid(make_graph(mixed_items, mixed_edges), mach)
     dt_mixed = time.monotonic() - t1
     assert isinstance(res_mixed, Ok)
     assert len(res_mixed.value[0]) == 2048

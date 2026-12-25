@@ -6,19 +6,26 @@ import heapq
 import math
 from dataclasses import dataclass
 
-from ..ir import work
-from ..ir.rl import RlIr
-from ..ir.schedule import ir as sc
-from ..ir.visa.ir import VisaIr
-from ..ir.work import Engine, HbmDirection
-from ..machine import Compiler, Duration, Interval, Machine, MemoryContention
+from ..ir import OpId
+from ..ir.work import Engine
+from ..machine import Duration, Interval, Machine, MemoryContention
 from ..result import Err, Ok, Result
 from .duration import duration
-from .events import EventGraph, Shape, expand
+from .events import Coord, EventGraph
 from .fabric_profile import Fabric, FabricRates, ItemProfile
-from .timeline import Convergence, S, Timeline, TimelineSpan, branch_levels
 
-__all__ = ["CycleError", "Fabric", "estimate_fluid", "simulate_fluid"]
+__all__ = ["CycleError", "Fabric", "TimelineSpan", "simulate_fluid"]
+
+
+@dataclass(frozen=True, slots=True)
+class TimelineSpan:
+    """One scheduled or lowered hardware operation on an engine queue, keyed by `OpId`."""
+
+    op_id: OpId | None
+    engine: Engine
+    start: Interval
+    end: Interval
+    coord: Coord = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,13 +39,12 @@ class CycleError:
 def simulate_fluid(
     graph: EventGraph,
     machine: Machine,
-    extra_sync: Interval,
-    compiler: Compiler | None = None,
-) -> Result[tuple[tuple[TimelineSpan, ...], Interval, Convergence], CycleError]:
+    priorities: tuple[int, ...] = (),
+) -> Result[tuple[tuple[TimelineSpan, ...], Interval], CycleError]:
     """Runs conserved-work fluid simulation across engines, CP cursor, and four fabrics."""
     events, count = graph.events, len(graph.events)
     if count == 0:
-        return Ok(((), Interval.ZERO, Convergence.CONVERGED))
+        return Ok(((), Interval.ZERO))
 
     succs: list[list[int]] = [[] for _ in range(count)]
     indeg = [0] * count
@@ -56,12 +62,11 @@ def simulate_fluid(
         stuck = tuple(i for i in range(count) if deg[i] > 0)
         return Err(CycleError(stuck, f"cyclic dependency across {len(stuck)} events"))
 
-    solos = [duration(ev.item, MemoryContention.UNCONTENDED, machine, compiler) for ev in events]
+    solos = [duration(ev.item, MemoryContention.UNCONTENDED, machine) for ev in events]
     profs = [ItemProfile.of(ev.item, machine) for ev in events]
 
     def run_bound(*, upper: bool) -> tuple[list[float], list[float], float]:
         caps = FabricRates.of(machine, upper=upper)
-        sync_us = caps.pick(extra_sync)
         launch_t, hold_t, body_t = [0.0] * count, [0.0] * count, [0.0] * count
         hbm_r, dm_r = [0.0] * count, [0.0] * count
         for i, pf in enumerate(profs):
@@ -78,10 +83,16 @@ def simulate_fluid(
                     dm_r[i] = pf.dm_bytes / (body * 1e-6)
 
         rem_p = list(indeg)
-        ready_m: dict[int, list[int]] = {}
+        ready_m: dict[int, list[tuple[int, int]]] = {}
+
+        def enqueue(i: int) -> None:
+            heapq.heappush(
+                ready_m.setdefault(profs[i].locks, []), (priorities[i] if priorities else i, i)
+            )
+
         for i in range(count):
             if rem_p[i] == 0:
-                heapq.heappush(ready_m.setdefault(profs[i].locks, []), i)
+                enqueue(i)
         launching: list[tuple[float, int]] = []
         finishing: list[tuple[float, int]] = []
         active: dict[int, float] = {}
@@ -98,12 +109,13 @@ def simulate_fluid(
             for dst in succs[idx]:
                 rem_p[dst] -= 1
                 if rem_p[dst] == 0:
-                    heapq.heappush(ready_m.setdefault(profs[dst].locks, []), dst)
+                    enqueue(dst)
 
         def next_mask() -> int | None:
-            best_i, best_m = count, None
+            best_i: tuple[int, int] | None = None
+            best_m: int | None = None
             for mask, heap in ready_m.items():
-                if heap and (busy & mask) == 0 and heap[0] < best_i:
+                if heap and (busy & mask) == 0 and (best_i is None or heap[0] < best_i):
                     best_i, best_m = heap[0], mask
             return best_m
 
@@ -119,7 +131,7 @@ def simulate_fluid(
                     active[li] = body_t[li]
                     progress = True
                 while t >= cp_end - eps and (mask := next_mask()) is not None:
-                    idx = heapq.heappop(ready_m[mask])
+                    _, idx = heapq.heappop(ready_m[mask])
                     starts[idx] = t
                     busy |= profs[idx].locks
                     cp_end = t + hold_t[idx]
@@ -129,7 +141,7 @@ def simulate_fluid(
                             heapq.heappush(launching, (t + launch_t[idx], idx))
                         else:
                             active[idx] = body_t[idx]
-                    elif (t_fin := cp_end + sync_us) <= t + eps:
+                    elif (t_fin := cp_end) <= t + eps:
                         complete(idx, t)
                     else:
                         heapq.heappush(finishing, (t_fin, idx))
@@ -162,7 +174,7 @@ def simulate_fluid(
                 rem_a = active[i] - rates[i] * dt
                 if rem_a <= max(1e-15, 1e-12 * body_t[i]):
                     del active[i]
-                    if (t_fin := max(t, cp_done[i]) + sync_us) <= t + eps_n:
+                    if (t_fin := max(t, cp_done[i])) <= t + eps_n:
                         complete(i, t)
                     else:
                         heapq.heappush(finishing, (t_fin, i))
@@ -183,70 +195,4 @@ def simulate_fluid(
         for i in range(count)
     )
     total_iv = Interval(Duration(min(tot_lo, tot_hi)), Duration(max(tot_lo, tot_hi)))
-    return Ok((spans, total_iv, Convergence.CONVERGED))
-
-
-def estimate_fluid(
-    ir: S,
-    shape: Shape,
-    machine: Machine,
-    *,
-    visa: VisaIr | None = None,
-    compiler: Compiler | None = None,
-) -> Result[Timeline[S], CycleError]:
-    """Evaluates `ScheduleIr`, `VisaIr`, or `RlIr` under conserved-work fluid contention."""
-    comp, ideal = compiler or Compiler(), Compiler.ideal()
-    match ir:
-        case sc.ScheduleIr():
-            leaf = visa if visa is not None else VisaIr(ir.family, ir.chips, {})
-            graph = expand(ir, leaf, shape, machine=machine)
-        case VisaIr():
-            graph = EventGraph.from_visa(ir)
-        case RlIr():
-            graph = EventGraph.from_rl(ir)
-    ideal_r = simulate_fluid(graph, machine, Interval.ZERO, ideal)
-    if isinstance(ideal_r, Err):
-        return ideal_r
-    i_spans, i_tot, i_conv = ideal_r.value
-    sync_iv, dm_live = comp.extra_sync.interval, graph.memory.dm
-    extra_dm = max(0, dm_live - comp.dm_limit(machine)) - max(0, dm_live - machine.chip.dm)
-    spill = (
-        duration(
-            work.Hbm("compiler_spill", 2 * extra_dm, 256, HbmDirection.WRITE, Engine.TDMA),
-            MemoryContention.UNCONTENDED,
-            machine,
-            comp,
-        )
-        if extra_dm > 0
-        else Interval.ZERO
-    )
-    disp = (
-        comp.branch_dispatch * branch_levels(ir, shape)
-        if isinstance(ir, sc.ScheduleIr)
-        else Interval.ZERO
-    )
-    scales = (
-        comp.sub_trf_scale,
-        comp.sub_switch_scale,
-        comp.sub_ve_scale,
-        comp.main_transposed_bcast_scale,
-    )
-    has_debt = scales != (1.0, 1.0, 1.0, 1.0)
-    if (
-        sync_iv == Interval.ZERO
-        and spill == Interval.ZERO
-        and disp == Interval.ZERO
-        and not has_debt
-    ):
-        return Ok(Timeline(spans=i_spans, total=i_tot, convergence=i_conv))
-    c_r = (
-        simulate_fluid(graph, machine, sync_iv, comp)
-        if (sync_iv != Interval.ZERO or has_debt)
-        else ideal_r
-    )
-    if isinstance(c_r, Err):
-        return c_r
-    c_spans, c_tot, c_conv = c_r.value
-    total = c_tot + spill + disp
-    gap = max(0.0, total.midpoint.microseconds - i_tot.midpoint.microseconds)
-    return Ok(Timeline(c_spans, total, Duration(gap), c_conv))
+    return Ok((spans, total_iv))

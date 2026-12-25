@@ -27,13 +27,12 @@ from furiosa_opt_scheduler.ir.visa.program import (
     VisaProgram,
 )
 from furiosa_opt_scheduler.ir.work import ComputeUnit, Engine, HbmDirection
-from furiosa_opt_scheduler.machine import Compiler, Machine
+from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.result import Err, Ok
 from furiosa_opt_scheduler.search.direct import optimize_visa_program
 
 MIB = 1 << 20
 MACHINE = Machine()
-COMPILER = Compiler()
 
 
 def dpe(macs: int = 2_000_000_000) -> wk.Dpe:
@@ -57,9 +56,9 @@ def reference_cost(
     prog = VisaProgram("ref", MACHINE.chips, (), stmts)
     built = build_event_graph(prog, {}, runtime)
     assert isinstance(built, Ok), built
-    sim = simulate_fluid(built.value, MACHINE, COMPILER.extra_sync.interval, COMPILER)
+    sim = simulate_fluid(built.value, MACHINE)
     assert isinstance(sim, Ok), sim
-    spans, total, _ = sim.value
+    spans, total = sim.value
     busy = dict.fromkeys(Engine, 0.0)
     for span in spans:
         busy[span.engine] += (span.end.midpoint - span.start.midpoint).microseconds
@@ -93,7 +92,7 @@ def test_1d_pipelined_loop_matches_unrolled_fluid() -> None:
         ProgCmd(0, "in", (), (), defs=(100,), dm_bytes=0),
         ProgFor(0, 20, body, ()),
     )
-    got = price_resolved_stmts(stmts, MACHINE, COMPILER)
+    got = price_resolved_stmts(stmts, MACHINE)
     assert isinstance(got, Ok), got
     assert_cost_matches(got.value, reference_cost(stmts))
 
@@ -108,9 +107,12 @@ def test_1d_compute_bound_phase_beating_loop_stays_within_half_percent() -> None
         ProgCmd(0, "in", (), (), defs=(100,), dm_bytes=0),
         ProgFor(0, 20, body, ()),
     )
-    got = price_resolved_stmts(stmts, MACHINE, COMPILER)
+    got = price_resolved_stmts(stmts, MACHINE)
     assert isinstance(got, Ok), got
     assert_cost_matches(got.value, reference_cost(stmts), rel=5e-3)
+    fixed = optimize_visa_program(VisaProgram("fixed", 1, (), stmts), MACHINE)
+    assert isinstance(fixed, Ok)
+    assert fixed.value.total == reference_cost(stmts).total
 
 
 def test_1d_serialized_war_loop_preserves_makespan_and_engine_busy() -> None:
@@ -124,7 +126,7 @@ def test_1d_serialized_war_loop_preserves_makespan_and_engine_busy() -> None:
         ProgCmd(1, "acc", (), (), defs=(11,), dm_bytes=2 * MIB),
         ProgFor(0, 20, body, ((10, 10, 10), (11, 11, 11))),
     )
-    got = price_resolved_stmts(stmts, MACHINE, COMPILER)
+    got = price_resolved_stmts(stmts, MACHINE)
     assert isinstance(got, Ok), got
     assert_cost_matches(got.value, reference_cost(stmts))
 
@@ -139,7 +141,7 @@ def test_2d_nested_pipelined_loop_matches_unrolled_fluid() -> None:
         ProgCmd(0, "in", (), (), defs=(100,), dm_bytes=0),
         ProgFor(0, 10, (ProgFor(1, 15, inner_body, ()),), ()),
     )
-    got = price_resolved_stmts(stmts, MACHINE, COMPILER)
+    got = price_resolved_stmts(stmts, MACHINE)
     assert isinstance(got, Ok), got
     assert_cost_matches(got.value, reference_cost(stmts), rel=1e-6, busy_rel=5e-3)
 
@@ -156,7 +158,7 @@ def test_2d_nested_ve_loop_matches_unrolled_makespan_and_busy_to_1e6() -> None:
         ProgCmd(0, "in", (), (), defs=(100,), dm_bytes=0),
         ProgFor(0, 10, (ProgFor(1, 15, inner_body, ()),), ()),
     )
-    got = price_resolved_stmts(stmts, MACHINE, COMPILER)
+    got = price_resolved_stmts(stmts, MACHINE)
     assert isinstance(got, Ok), got
     assert_cost_matches(got.value, reference_cost(stmts))
 
@@ -177,7 +179,7 @@ def test_2d_nested_loop_with_outer_pre_post_and_phi_matches_unrolled() -> None:
         ProgCmd(1, "out", (), (), defs=(12,), dm_bytes=4 * MIB),
         ProgFor(0, 10, outer_body, ((11, 11, 11), (12, 12, 12))),
     )
-    got = price_resolved_stmts(stmts, MACHINE, COMPILER)
+    got = price_resolved_stmts(stmts, MACHINE)
     assert isinstance(got, Ok), got
     assert_cost_matches(got.value, reference_cost(stmts), rel=1e-6, busy_rel=5e-3)
 
@@ -194,7 +196,7 @@ def test_peak_dm_conserves_outer_live_and_carried_phi_without_double_count() -> 
         ProgFor(0, 12, body, ((20, 10, 21),)),
         ProgCmd(4, "tail", (), (ve(),), uses=(100, 20), defs=(30,), dm_bytes=4 * MIB),
     )
-    got = price_resolved_stmts(stmts, MACHINE, COMPILER)
+    got = price_resolved_stmts(stmts, MACHINE)
     assert isinstance(got, Ok), got
     ref = reference_cost(stmts)
     assert_cost_matches(got.value, ref)
@@ -213,7 +215,7 @@ def test_small_loops_preserve_exact_unrolled_cost(trips: int) -> None:
         ProgFor(0, trips, body, ((5, 100, 2),)),
         ProgCmd(3, "out", (), (ve(),), uses=(5,), defs=(6,), dm_bytes=MIB),
     )
-    got = price_resolved_stmts(stmts, MACHINE, COMPILER)
+    got = price_resolved_stmts(stmts, MACHINE)
     assert isinstance(got, Ok), got
     assert_cost_matches(got.value, reference_cost(stmts), rel=1e-12)
 
@@ -231,7 +233,7 @@ def test_exit_rotation(width: int, trips: int, initial: int) -> None:
     folded.slots(inputs)
 
     exact.walk(stmts, ())
-    blocks = Folder(MACHINE, COMPILER, {}).fold_stmts(stmts)
+    blocks = Folder(MACHINE, {}).fold_stmts(stmts)
     assert isinstance(blocks, Ok), blocks
     folded.walk(blocks.value)
 
@@ -244,7 +246,7 @@ def test_exit_sources() -> None:
     body = (ProgCmd(1, "load", (), (read(MIB),), defs=(30,)),)
     phis = ((20, 10, 21), (21, 11, 22), (22, 12, 23), (23, 13, 30), (20, 10, 10))
     stmts = (ProgFor(0, 5, body, phis),)
-    blocks = Folder(MACHINE, COMPILER, {}).fold_stmts(stmts)
+    blocks = Folder(MACHINE, {}).fold_stmts(stmts)
     assert isinstance(blocks, Ok), blocks
     folded = Composer(takes_then)
     folded.walk(blocks.value)
@@ -266,7 +268,7 @@ def test_gather_reuse() -> None:
         ProgCmd(3, "send", (), (send,), uses=(31,)),
     )
     loop = (ProgFor(0, 8, body, ((20, 10, 20),)),)
-    folder = Folder(Machine(chips=2), Compiler.implicit_zero(), {})
+    folder = Folder(Machine(chips=2), {})
     folded = folder.price(loop)
     exact = folder.run_flat(loop)
     assert isinstance(folded, Ok) and isinstance(exact, Ok)
@@ -285,7 +287,7 @@ def test_parallel_sibling_engine_overlaps_folded_loop() -> None:
         ProgFor(0, 15, loop_body, ((2, 2, 2),)),
         ProgCmd(4, "join", (), (ve(ComputeUnit.MAIN),), uses=(2, 3), defs=(4,), dm_bytes=MIB),
     )
-    got = price_resolved_stmts(stmts, MACHINE, COMPILER)
+    got = price_resolved_stmts(stmts, MACHINE)
     assert isinstance(got, Ok), got
     assert_cost_matches(got.value, reference_cost(stmts))
 
@@ -301,7 +303,7 @@ def test_runtime_branch_honors_caller_binding_and_heavier_default() -> None:
         ProgFor(0, 10, (ProgBranch(None, 7, light, heavy, ((5, 4, 3),)),), ()),
     )
     for runtime in (None, {7: True}, {7: False}):
-        got = price_resolved_stmts(stmts, MACHINE, COMPILER, runtime)
+        got = price_resolved_stmts(stmts, MACHINE, runtime)
         assert isinstance(got, Ok), got
         assert_cost_matches(got.value, reference_cost(stmts, runtime))
 
@@ -329,7 +331,7 @@ def test_huge_2d_nested_loop_evaluates_under_100ms() -> None:
         ProgFor(0, 1000, (ProgFor(1, 500, inner_body, ()),), ()),
     )
     t0 = time.perf_counter()
-    got = price_resolved_stmts(stmts, MACHINE, COMPILER)
+    got = price_resolved_stmts(stmts, MACHINE)
     elapsed = time.perf_counter() - t0
     assert isinstance(got, Ok), got
     assert elapsed < 0.1, f"1000x500 folded pricing took {elapsed:.3f}s (>= 0.1s)"
@@ -337,8 +339,8 @@ def test_huge_2d_nested_loop_evaluates_under_100ms() -> None:
     s2: tuple[ProgStmt, ...] = (stmts[0], ProgFor(0, 2, (ProgFor(1, 500, inner_body, ()),), ()))
     s3: tuple[ProgStmt, ...] = (stmts[0], ProgFor(0, 3, (ProgFor(1, 500, inner_body, ()),), ()))
     c2, c3 = (
-        price_resolved_stmts(s2, MACHINE, COMPILER),
-        price_resolved_stmts(s3, MACHINE, COMPILER),
+        price_resolved_stmts(s2, MACHINE),
+        price_resolved_stmts(s3, MACHINE),
     )
     assert isinstance(c2, Ok) and isinstance(c3, Ok)
     expected = c2.value.total.midpoint.microseconds + 998 * (
@@ -357,7 +359,7 @@ def test_direct_optimizer_prices_large_loop_fast_and_picks_faster_arm() -> None:
     )
     prog = VisaProgram("big", 1, ("ve_sub",), (ProgFor(0, 2000, body, ()),))
     t0 = time.perf_counter()
-    got = optimize_visa_program(prog, MACHINE, COMPILER)
+    got = optimize_visa_program(prog, MACHINE)
     elapsed = time.perf_counter() - t0
     assert isinstance(got, Ok), got
     assert elapsed < 0.2, f"optimize_visa_program took {elapsed:.3f}s"

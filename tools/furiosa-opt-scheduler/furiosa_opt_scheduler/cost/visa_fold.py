@@ -8,14 +8,21 @@ from dataclasses import dataclass, replace
 
 from ..ir.visa.program import ProgBranch, ProgCmd, ProgFor, ProgStmt, VisaProgram
 from ..ir.work import Engine, Hbm, HbmDirection, Link, LinkKind
-from ..machine import Compiler, Interval, Machine
+from ..machine import Interval, Machine
 from ..result import Err, Ok, Result
 from .fabric import simulate_fluid
-from .visa_events import bind_control, build_event_graph, takes_then
+from .visa_events import bind_control, build_event_graph, replay_size, takes_then
 from .visa_fold_graph import Composer, FoldBlock, FoldCtrl, FoldStmt, ReadUse
 from .visa_fold_sim import EngineWindow, FoldGraph, FoldSpan, simulate_folded
 
-__all__ = ["FoldGraph", "FoldSpan", "FoldedCost", "price_resolved_stmts", "simulate_folded"]
+__all__ = [
+    "FoldGraph",
+    "FoldSpan",
+    "FoldedCost",
+    "price_resolved_stmts",
+    "simulate_folded",
+    "MAX_REPLAY_EVENTS",
+]
 
 FOLD_THRESHOLD = 3
 MAX_REPLAY_EVENTS = 65_536
@@ -39,21 +46,11 @@ class FoldedCost:
 
 @dataclass(slots=True)
 class Folder:
-    """Bottom-up steady-state loop folder bound to `(Machine, Compiler, runtime)`."""
+    """Bottom-up steady-state loop folder bound to `(Machine, runtime)`."""
 
     machine: Machine
-    compiler: Compiler
     runtime: PyMapping[int, int]
-
-    def has_large(self, stmts: tuple[ProgStmt, ...]) -> bool:
-        for st in stmts:
-            if isinstance(st, ProgFor) and (st.trips > FOLD_THRESHOLD or self.has_large(st.body)):
-                return True
-            if isinstance(st, ProgBranch):
-                arm = st.then_body if takes_then(st) else st.else_body
-                if self.has_large(arm):
-                    return True
-        return False
+    replay_limit: int = 0
 
     def cap_trips(self, stmts: tuple[ProgStmt, ...], depth: int = 0) -> tuple[ProgStmt, ...]:
         lim = FOLD_THRESHOLD if depth < 5 else 1
@@ -74,10 +71,9 @@ class Folder:
         prog = VisaProgram("", self.machine.chips, (), stmts)
         if isinstance(built := build_event_graph(prog, {}, self.runtime), Err):
             return built
-        sync = self.compiler.extra_sync.interval
-        if isinstance(sim := simulate_fluid(built.value, self.machine, sync, self.compiler), Err):
+        if isinstance(sim := simulate_fluid(built.value, self.machine), Err):
             return Err(sim.error.reason)
-        spans, total, _ = sim.value
+        spans, total = sim.value
         wins, st_ends = dict[Engine, EngineWindow](), dict[int, tuple[float, float]]()
         for sp in spans:
             sl, el = sp.start.lower.microseconds, sp.end.lower.microseconds
@@ -93,7 +89,7 @@ class Folder:
     def fold_loop(self, loop: ProgFor) -> Result[FoldBlock, str]:
         # Separate engine windows lose simultaneous channel and link ownership.
         coupled = self.coupled(loop.body)
-        flat_body = coupled or not self.has_large(loop.body)
+        flat_body = coupled or not replay_size(loop.body, FOLD_THRESHOLD)
         if flat_body:
             raw_body: tuple[FoldStmt, ...] = loop.body
         else:
@@ -220,7 +216,7 @@ class Folder:
             return Ok(None)
 
         for st in stmts:
-            if not self.has_large((st,)):
+            if not replay_size((st,), FOLD_THRESHOLD):
                 flat_buf.append(st)
                 continue
             if isinstance(fl := flush(), Err):
@@ -246,7 +242,7 @@ class Folder:
         return flush().map(lambda _: tuple(out))
 
     def price(self, stmts: tuple[ProgStmt, ...]) -> Result[FoldedCost, str]:
-        if not self.has_large(stmts):
+        if replay_size(stmts, FOLD_THRESHOLD) <= self.replay_limit:
             return self.run_flat(stmts).map(
                 lambda r: FoldedCost(
                     r[0], tuple((e, r[1][e].busy if e in r[1] else 0.0) for e in Engine), r[3]
@@ -272,9 +268,9 @@ class Folder:
 def price_resolved_stmts(
     stmts: tuple[ProgStmt, ...],
     machine: Machine,
-    compiler: Compiler | None = None,
     runtime: PyMapping[int, int] | None = None,
+    *,
+    replay_limit: int = 0,
 ) -> Result[FoldedCost, str]:
-    """Prices resolved VISA statements via O(1) bottom-up folding of loops with `trips > 3`."""
-    folder = Folder(machine, compiler or Compiler(), runtime or {})
+    folder = Folder(machine, runtime or {}, replay_limit)
     return bind_control(stmts, folder.runtime).bind(folder.price)

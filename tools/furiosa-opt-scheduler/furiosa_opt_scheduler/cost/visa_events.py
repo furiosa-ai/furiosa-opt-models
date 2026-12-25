@@ -9,8 +9,7 @@ from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from itertools import count
 
-from ..ir import work
-from ..ir.schedule.values import OpId
+from ..ir import OpId, work
 from ..ir.visa.control import Const, Var
 from ..ir.visa.control_eval import eval_expr
 from ..ir.visa.program import (
@@ -22,12 +21,11 @@ from ..ir.visa.program import (
     VisaProgram,
     resolve_program,
 )
-from ..ir.visa.walk import WalkState
 from ..result import Err, Ok, Result
 from ..structures.interval import DemandSpan, peak_load
 from .events import Coord, Event, EventGraph
 
-__all__ = ["bind_control", "build_event_graph", "check_acyclic", "takes_then"]
+__all__ = ["bind_control", "build_event_graph", "check_acyclic", "takes_then", "replay_size"]
 
 
 def weight(stmts: tuple[ProgStmt, ...]) -> int:
@@ -36,7 +34,14 @@ def weight(stmts: tuple[ProgStmt, ...]) -> int:
     for st in stmts:
         match st:
             case ProgCmd(items=items):
-                total += sum(map(WalkState.item_weight, items))
+                total += sum(
+                    it.macs
+                    if isinstance(it, work.Dpe)
+                    else it.ops
+                    if isinstance(it, work.Ve)
+                    else it.bytes_count
+                    for it in items
+                )
             case ProgFor(trips=trips, body=body):
                 total += trips * weight(body)
             case ProgBranch(then_body=yes, else_body=no):
@@ -48,6 +53,27 @@ def takes_then(st: ProgBranch) -> bool:
     if isinstance(st.condition, Const):
         return bool(st.condition.value)
     return weight(st.then_body) >= weight(st.else_body)
+
+
+def replay_size(stmts: tuple[ProgStmt, ...], threshold: int) -> int:
+    def count_body(body: tuple[ProgStmt, ...]) -> int:
+        nonlocal largest
+        size = 0
+        for stmt in body:
+            match stmt:
+                case ProgCmd(items=items):
+                    size += max(1, len(items))
+                case ProgFor(trips=n, body=inner):
+                    largest = max(largest, n)
+                    size += n * max(1, count_body(inner))
+                case ProgBranch(then_body=yes, else_body=no):
+                    size += count_body(yes if takes_then(stmt) else no)
+        return size
+
+    largest = 0
+    expanded = count_body(stmts)
+    # A zero-trip parent still separates fold segments when its body contains a long loop.
+    return max(1, expanded) if largest > threshold else 0
 
 
 def bind_control(
@@ -154,7 +180,7 @@ class Unroller:
         before = dict.fromkeys(e for st in (*read, *written) for e in st.writers)
         before.update((e, None) for st in written for e in st.readers)
         start = len(self.events)
-        self.events.extend(Event(OpId(cmd.stmt_id), coord, item) for item in cmd.items)
+        self.events.extend(Event(OpId(cmd.stmt_id), coord, item, cmd.scopes) for item in cmd.items)
         made = tuple(range(start, len(self.events)))
         self.edges.update(((src, dst), None) for src in before for dst in made)
         # A command without work forwards its predecessors, so order through it is kept.

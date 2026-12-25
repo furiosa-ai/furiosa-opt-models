@@ -5,14 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, TypeVar
 
 from cyclopts import Parameter
 from pydantic import JsonValue, ValidationError
 
 from ..ir.schema import InputModel
 from ..ir.visa.program import VisaProgram, parse_visa_program
-from ..machine import Compiler
+from ..machine import Machine
 from ..result import Err, Ok, Result
 from ..search.direct import (
     DirectDecision,
@@ -20,8 +20,7 @@ from ..search.direct import (
     format_decision_json,
     optimize_visa_program,
 )
-from .commands import CliResult
-from .io import CliError, ExitCode, parse_target
+from .io import CliError, CliResult, ExitCode
 
 __all__ = [
     "DEFAULT_DIRECT", "DEFAULT_PLAN", "DirectOpts", "PlanOutputs", "optimize_visa", "summarize",
@@ -71,7 +70,6 @@ class DirectOpts:
     chips: int | None = None
     trip: Bindings = ()
     runtime: Bindings = ()
-    compiler: Literal["implicit-zero", "rngd", "ideal"] = "implicit-zero"
     scalar: Bindings = ()
     param: Bindings = ()
 
@@ -86,8 +84,8 @@ class DirectOpts:
             return scalars
         if isinstance(params := parse_bindings("param", self.param, int), Err):
             return params
-        if self.chips is not None and isinstance(bad := parse_target(self.chips, 0.0), Err):
-            return bad
+        if self.chips is not None and self.chips < 1:
+            return Err(input_error("chips must be positive"))
         try:
             raw = visa.read_text(encoding="utf-8")
             if self.chips is not None:
@@ -158,15 +156,10 @@ def optimize_visa(
     if isinstance(loaded := opts.load(visa), Err):
         return loaded
     prog, runtime = loaded.value
-    compiler = {
-        "implicit-zero": Compiler.implicit_zero,
-        "rngd": Compiler.rngd,
-        "ideal": Compiler.ideal,
-    }[opts.compiler]()
-    return parse_target(prog.chips, compiler.sram_reserve).bind(
-        lambda target: (
-            optimize_visa_program(prog, target.machine, compiler, runtime)
-            .map_err(lambda e: CliError(ExitCode.INFEASIBLE, e))
-            .bind(outputs.write)
-        )
+    if prog.chips < 1:
+        return Err(input_error("chips must be positive"))
+    return (
+        optimize_visa_program(prog, Machine(chips=prog.chips), runtime=runtime)
+        .map_err(lambda e: CliError(ExitCode.INFEASIBLE, e))
+        .bind(outputs.write)
     )

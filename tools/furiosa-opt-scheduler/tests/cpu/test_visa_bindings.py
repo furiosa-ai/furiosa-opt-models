@@ -111,7 +111,7 @@ def test_nested_multicast() -> None:
     machine = Machine(chips=2)
     graph = build_event_graph(VisaProgram("kernel", 2, (), body), {})
     assert isinstance(graph, Ok)
-    reference = simulate_fluid(graph.value, machine, Interval.ZERO)
+    reference = simulate_fluid(graph.value, machine)
     folded = price_resolved_stmts(body, machine)
     assert isinstance(reference, Ok) and isinstance(folded, Ok)
     assert folded.value.total.midpoint.microseconds == pytest.approx(

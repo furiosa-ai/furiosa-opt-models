@@ -1,6 +1,6 @@
 """Choice-arm selection for a `VisaProgram`, priced directly on its fluid event timeline.
 
-- Every assignment is unrolled, checked against DM capacity, and simulated whole.
+- Fixed dumps within the replay budget are unrolled; larger programs use loop folding.
 - Few choices are searched exhaustively; many use multi-start coordinate descent, not a proof.
 """
 
@@ -14,7 +14,7 @@ from itertools import product
 
 from pydantic import TypeAdapter
 
-from ..cost.visa_fold import price_resolved_stmts
+from ..cost.visa_fold import MAX_REPLAY_EVENTS, price_resolved_stmts
 from ..ir.visa.program import VisaProgram, resolve_program
 from ..ir.work import Engine
 from ..machine import Compiler, Interval, Machine
@@ -105,7 +105,12 @@ class Pricer:
         named = dict(zip(self.prog.choices, picks, strict=True))
         if isinstance(resolved := resolve_program(self.prog, named), Err):
             return resolved
-        priced = price_resolved_stmts(resolved.value, self.machine, self.compiler, self.runtime)
+        priced = price_resolved_stmts(
+            resolved.value,
+            self.machine,
+            self.runtime,
+            replay_limit=0 if picks else MAX_REPLAY_EVENTS,
+        )
         if isinstance(priced, Err):
             return priced
         folded = priced.value
@@ -190,7 +195,7 @@ def optimize_visa_program(
         if const in owners:
             return Err(f"choices {owners[const]!r} and {choice!r} share Rust constant {const}")
         owners[const] = choice
-    comp = compiler or Compiler.implicit_zero()
+    comp = compiler or Compiler()
     pricer = Pricer(prog, machine, comp, {**dict(prog.scalars), **(runtime or {})})
     if isinstance(found := pricer.search(), Err):
         return found
