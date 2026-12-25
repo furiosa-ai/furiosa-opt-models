@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from ...result import Err, Ok, Result
 from .. import work
@@ -23,7 +23,7 @@ from .control import (
     Widen,
 )
 
-__all__ = ["eval_body"]
+__all__ = ["eval_body", "eval_expr"]
 
 BIN_OPS: dict[Code, Callable[[int, int], int]] = {
     "Add": lambda a, b: a + b,
@@ -40,6 +40,28 @@ BIN_OPS: dict[Code, Callable[[int, int], int]] = {
 }
 
 
+def eval_expr(expr: Expr, env: Mapping[int, int]) -> Result[int, BindingError]:
+    match expr:
+        case Const(value=v):
+            return Ok(v)
+        case Var(id=vid):
+            return Ok(env[vid]) if vid in env else Err(BindingError(vid, f"unbound var {vid}"))
+        case Widen(value=inner):
+            return eval_expr(inner, env)
+        case Binary(code=code, left=l, right=r):
+            if isinstance(lr := eval_expr(l, env), Err):
+                return lr
+            if isinstance(rr := eval_expr(r, env), Err):
+                return rr
+            if code in ("Div", "Rem") and rr.value == 0:
+                return Err(BindingError(-1, f"division by zero in {code}"))
+            return Ok(BIN_OPS[code](lr.value, rr.value))
+        case Select(test=t, yes=y, no=n):
+            if isinstance(tr := eval_expr(t, env), Err):
+                return tr
+            return eval_expr(y if tr.value != 0 else n, env)
+
+
 def eval_body(
     body: Body, launch: Launch, digest: str = ""
 ) -> Result[tuple[work.Item, ...], BindingError]:
@@ -51,27 +73,6 @@ def eval_body(
         if inp.tensor in tables:
             return Err(BindingError(inp.tensor, f"duplicate launch tensor {inp.tensor}"))
         tables[inp.tensor] = inp.words
-
-    def eval_expr(expr: Expr, env: dict[int, int]) -> Result[int, BindingError]:
-        match expr:
-            case Const(value=v):
-                return Ok(v)
-            case Var(id=vid):
-                return Ok(env[vid]) if vid in env else Err(BindingError(vid, f"unbound var {vid}"))
-            case Widen(value=inner):
-                return eval_expr(inner, env)
-            case Binary(code=code, left=l, right=r):
-                if isinstance(lr := eval_expr(l, env), Err):
-                    return lr
-                if isinstance(rr := eval_expr(r, env), Err):
-                    return rr
-                if code in ("Div", "Rem") and rr.value == 0:
-                    return Err(BindingError(-1, f"division by zero in {code}"))
-                return Ok(BIN_OPS[code](lr.value, rr.value))
-            case Select(test=t, yes=y, no=n):
-                if isinstance(tr := eval_expr(t, env), Err):
-                    return tr
-                return eval_expr(y if tr.value != 0 else n, env)
 
     items: list[work.Item] = []
 
