@@ -1,58 +1,111 @@
-//! Llama 3.1 8B with native E4M3 channel weights, dynamic token activations and BF16 KV.
-//! Checkpoint codes are preserved; the catalog reuses the decoder family's layer composition.
+//! Llama 3.1 8B FP8 (`W8A8`): the shared channel-scaled decoder over Llama's sizes, whose heads
+//! are rotated as projected.
+//!
+//! - The checkpoint's codes and channel scales load unchanged, and each token's activation is
+//!   scaled at launch, as the checkpoint declares.
 
-use crate::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
-use crate::models::decoder::{form::TokenScaled, launch};
-use crate::specialize::attention::Decode;
-use crate::tensor::memory::{Hbm, Memory};
+#[path = "../channel_fp8/mod.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "device code is compiled for one model's sizes at a time"
+)]
+mod channel;
+#[path = "../channel_fp8/entry.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "device code is compiled for one model's sizes at a time"
+)]
+pub mod entry;
+
+use core::marker::PhantomData;
+
 use furiosa_opt_std::prelude::*;
 
-/// Llama 3.1 with preserved E4M3 channel weights and dynamic per-token E4M3 activations.
-/// Source: <https://github.com/vllm-project/vllm/blob/dc1b4a6f1300003ae27f033afbdff5e2683721ce/vllm/model_executor/models/llama.py>
-#[derive(DeviceSend)]
-pub struct ForCausalLM<Model = launch::Model<Size, TokenScaled, Hbm>> {
-    pub model: Model,
-}
+use crate::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
+use crate::models::decoder::form::TokenScaled;
+use crate::specialize::attention;
+use crate::tensor::memory::{Hbm, Layered, Memory};
+
+pub use channel::*;
+
+type Form = TokenScaled;
+
+// A cluster's half of the feed-forward's hidden features, then their 16th, 32nd and 64th parts.
+axes![
+    InterHalf = 7168,
+    Inter16th = 896,
+    Inter32nd = 448,
+    Inter64th = 224
+];
+
+const SELECTED: schedule::Plan = schedule::Plan {
+    prefetch_weights: true,
+    split_down_input: false,
+    quantize_on_sub: false,
+};
 
 /// The 8B geometry with Llama 3.1's scaled rotary spectrum and position table.
 pub struct Size;
 type Original = super::Size<"8B">;
-pub type Hidden = <Original as Geometry>::Hidden;
-pub type Intermediate = <Original as Geometry>::Intermediate;
-pub type Vocabulary = <Original as Geometry>::Vocabulary;
-pub type Groups = <Original as Geometry>::Groups;
-pub type QWidth = <Original as Geometry>::Queries;
-pub const DEPTH: usize = 32;
-pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
 impl Geometry for Size {
     const SIZE: &'static str = "8B";
     const MODEL_TYPE: &'static str = "llama";
-    type Queries = QWidth;
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
+    type Queries = <Original as Geometry>::Queries;
+    type Hidden = <Original as Geometry>::Hidden;
+    type Intermediate = <Original as Geometry>::Intermediate;
+    type Vocabulary = <Original as Geometry>::Vocabulary;
     type KvHeads = KvHeads;
-    type Groups = Groups;
+    type Groups = <Original as Geometry>::Groups;
     type Head = Head;
-    type Layers<L> = [L; DEPTH];
+    type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
-    const LAYERS: usize = DEPTH;
-    const EPSILON: usize = EPSILON;
+    const LAYERS: usize = <Original as Geometry>::LAYERS;
+    const EPSILON: usize = <Original as Geometry>::EPSILON;
     const TIED_EMBEDDINGS: bool = false;
 }
 
-impl Decode for Size {
-    type Rows = <Original as Decode>::Rows;
-    type Windows = <Original as Decode>::Windows;
-    type Capacity = <Original as Decode>::Capacity;
-    type Reach = <Original as Decode>::Reach;
-    type Sequences = <Original as Decode>::Sequences;
-    type Slots = <Original as Decode>::Slots;
+impl attention::Decode for Size {
+    type Rows = <Original as attention::Decode>::Rows;
+    type Windows = <Original as attention::Decode>::Windows;
+    type Capacity = <Original as attention::Decode>::Capacity;
+    type Reach = <Original as attention::Decode>::Reach;
+    type Sequences = <Original as attention::Decode>::Sequences;
+    type Slots = <Original as attention::Decode>::Slots;
 }
 
 impl qwen3::Front for Size {
     type HeadNorm<Norm> = ();
 
     fn slice_head_norm<T, U>(_: &(), _: impl FnOnce(&T) -> U) {}
+}
+
+pub type Qkv<X = Hbm> = Projections<X>;
+
+/// Down-projection inputs of the `R` rows a register holds: 224 features are seven flits, which
+/// pair across two outputs, so eight row groups share each flit.
+type DownRegister<R> = m![
+    R / 64,
+    Intermediate % Inter64th / 32,
+    R / 8 % 8,
+    Intermediate % 32
+];
+
+/// Llama's heads have no norm.
+type HeadGain<S> = PhantomData<S>;
+
+fn projections<const L: usize>(qkv: &Qkv<Layered<L, Hbm>>) -> &Projections<Layered<L, Hbm>> {
+    qkv
+}
+
+fn head_gains<Q, K, const L: usize>(
+    _: &mut Device,
+    _: &Qkv<Layered<L, Hbm>>,
+    _: usize,
+) -> (HeadGain<Q>, HeadGain<K>) {
+    (PhantomData, PhantomData)
+}
+
+fn normalize_head<T, G>(_: &mut Device, rows: T, _: &G) -> T {
+    rows
 }

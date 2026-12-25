@@ -4,7 +4,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use furiosa_opt_kernels::models::decoder::attention::{Head, KvHeads, qwen3};
+use furiosa_opt_kernels::models::decoder::attention::{Head, KvHeads, llama, qwen3};
 use furiosa_opt_kernels::tensor::form::fp8::{self, GROUP};
 use furiosa_opt_kernels::tensor::form::grouped::{self, Chunk, Grouped};
 use furiosa_opt_kernels::tensor::form::nvfp4::{self, Early, Held, Late, Summed, W4A4, W4A16};
@@ -20,8 +20,8 @@ use rayon::prelude::*;
 
 use super::{HostReader, HostTarget, PairTarget, TripleTarget, ready_bytes, ready_vec};
 use crate::checkpoint::quantization::{
-    Finite, fp8_channels, fp8_channels_bf16, fp8_folded, fp8_grid, nvfp4_codes, nvfp4_factor,
-    nvfp4_scales,
+    Finite, fp8_channels, fp8_channels_bf16, fp8_folded, fp8_grid, fp8_rows, nvfp4_codes,
+    nvfp4_factor, nvfp4_scales,
 };
 use crate::checkpoint::{
     Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
@@ -170,6 +170,17 @@ impl Fp8ChannelShape for qwen3::fp8::DownCodes {
     type Out = m![{ Symbol<qwen3::fp8::Hidden> }];
 }
 
+impl Fp8ChannelShape for llama::fp8::MlpCodes {
+    type In = m![{ Symbol<llama::fp8::Hidden> }];
+    type Out = m![{ Symbol<llama::fp8::Intermediate> }];
+}
+
+impl Fp8ChannelShape for llama::fp8::DownCodes {
+    type In = m![{ Symbol<llama::fp8::Intermediate> }];
+    type Out = m![{ Symbol<llama::fp8::Hidden> }];
+}
+
+/// A row's own scale loads as stored; a grid of block scales folds into one a row.
 impl<W, T> Load for Scaled<W, T, Fp8Channel>
 where
     W: CodeLayout,
@@ -188,7 +199,7 @@ where
             let (codes, scales) = l.field(
                 "weight",
                 "weight",
-                fp8_folded::<<W::Codes as Fp8ChannelShape>::In, <W::Codes as Fp8ChannelShape>::Out>,
+                fp8_rows::<<W::Codes as Fp8ChannelShape>::In, <W::Codes as Fp8ChannelShape>::Out>,
             )?;
             Ok((
                 ready_vec(codes.repeat(Chip::SIZE)),

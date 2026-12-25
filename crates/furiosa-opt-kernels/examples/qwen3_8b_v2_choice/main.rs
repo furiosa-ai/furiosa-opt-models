@@ -4,10 +4,14 @@
 //! `MODE=reference` writes the cells' FP64 rows to `REFERENCE_DIR` without a device; a run on the
 //! chip compares with them. `CELLS=D1@1K,P1024` keeps the named cells, `ITERS=n` sets the timed
 //! launches of an arm, and `TRACE_DIR=dir` writes each arm's last spans.
+//!
+//! `CHECKPOINT=dir IDS=ids.json OUTPUT_DIR=dir` runs prompts of the published checkpoint instead
+//! and writes the selected plan's rows after the last layer, to compare with the official model.
 
 #![feature(register_tool, proc_macro_hygiene, stmt_expr_attributes)]
 #![register_tool(furiosa_opt)]
 
+mod checkpoint;
 mod model;
 mod reference;
 #[path = "../minimax_h3_v2_choice/trace.rs"]
@@ -23,6 +27,7 @@ use furiosa_opt_kernels::models::decoder::attention::qwen3::fp8::{
 use furiosa_opt_kernels::ops::attention::full::paged::chunks;
 use furiosa_opt_std::prelude::*;
 
+use checkpoint::Checkpoint;
 use model::{
     CELLS, CellSpec, HIDDEN, SynthLayer, build_cell_state, build_stack, synth_inputs, upload_hbm,
 };
@@ -134,10 +139,41 @@ async fn measure(
     Ok(runs)
 }
 
+/// Runs each prompt cell of the checkpoint in `directory` and writes its selected plan's rows.
+async fn prompts(directory: PathBuf, spans: &SpanCollector) -> Result<(), Failure> {
+    let checkpoint = Checkpoint::open(&directory)?;
+    let inputs = checkpoint.rows(std::env::var("IDS")?.as_ref())?;
+    let output = PathBuf::from(std::env::var("OUTPUT_DIR")?);
+    let layers = std::thread::scope(|scope| {
+        let checkpoint = &checkpoint;
+        let read: Vec<_> = (0..DEPTH)
+            .map(|l| scope.spawn(move || checkpoint.layer(l).map_err(|e| e.to_string())))
+            .collect();
+        (read.into_iter())
+            .map(|r| r.join().expect("a layer reads"))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let mut device = Device::new(Topology { chips: 1, pes: 8 })?;
+    let runs = measure(&mut device, spans, &layers, &inputs, &checkpoint::CELLS).await?;
+    for mut run in runs.into_iter().filter(|r| r.arm == Arm::Selected) {
+        let rows = &run.output[..run.cell.live * HIDDEN];
+        let bytes: Vec<u8> = rows
+            .iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect();
+        std::fs::write(output.join(format!("device_{}.bf16", run.cell.name)), bytes)?;
+        println!("{}\t{:.3} ms", run.cell.name, median(&mut run.task_ms));
+    }
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Failure> {
     let spans = SpanCollector::default();
     tracing::subscriber::set_global_default(spans.clone())?;
+    if let Ok(directory) = std::env::var("CHECKPOINT") {
+        return prompts(directory.into(), &spans).await;
+    }
     let names = std::env::var("CELLS").ok();
     let cells: Vec<CellSpec> = CELLS
         .into_iter()

@@ -1,179 +1,30 @@
-//! Qwen3-8B FP8 (`W8A8`) catalog tree and its launch by the layer [`schedule`].
-
-pub mod entry;
-pub mod schedule;
-mod selected;
-
-use core::marker::PhantomData;
+//! A launch of the model: embedded rows, the layer stack, the final norm and the greedy head.
 
 use furiosa_opt_std::prelude::*;
 
-use super::{LmHead, QueryHeads};
-use crate::models::decoder::{
-    attention::{self, Geometry, Head, KvHeads, Qwen2Layer, extra_large::QWidth as ExtraQWidth},
-    form::BlockScaled,
-    launch,
+use super::{
+    Capacity, DEPTH, EPSILON, ForCausalLM, Hidden, Norm, Size, Slots,
+    schedule::{self, ActInDm, HiddenHbm, NormGainDm, RotHbm, RowTile128},
 };
-use crate::modules::{
-    attention::{NormalizedQkv, Projection},
-    feedforward::glu::Glu,
-    language::{self, Backbone, Normalized},
-};
+use crate::Module;
+use crate::models::decoder::{attention::Head, launch};
+use crate::modules::language::{Backbone, Normalized};
 use crate::ops::{
-    attention::{
-        full::{self, paged},
-        geometry,
-    },
-    embedding::{self, Embedding},
-    index::{gather::Gather, scatter::Scatter},
+    attention::full::paged,
+    embedding,
     normalization::{Blocked, Offset, Part, RmsNorm},
-    pointwise::{activation::Silu, add::Add, multiply::Multiply},
     rotary::{
-        self, Rotary,
+        self,
         group::{InputHalf, OutputHalf},
     },
 };
-use crate::specialize::attention::Decode;
-use crate::tensor::{
-    form::Weight,
-    live::Live,
-    memory::{Hbm, Layered, Memory},
-    parallel::Chip,
-    scalar::F32,
-    scaled::{Fp8Channel, Scaled},
-};
-use crate::{Module, Named};
-
-pub type Size = super::Size<"8B">;
-pub type Hidden = <Size as Geometry>::Hidden;
-pub type Intermediate = <Size as Geometry>::Intermediate;
-pub type Vocabulary = <Size as Geometry>::Vocabulary;
-pub type Groups = <Size as Geometry>::Groups;
-pub type QWidth = <Size as Geometry>::Queries;
-pub type Capacity = launch::Capacity<Size>;
-pub type Reach = <Size as Decode>::Reach;
-pub type Sequences = <Size as Decode>::Sequences;
-pub type Slots = <Size as Decode>::Slots;
-pub type Windows = <Size as Decode>::Windows;
-pub type Waves = launch::Waves<Size>;
-
-pub const DEPTH: usize = <Size as Geometry>::LAYERS;
-pub const EPSILON: usize = <Size as Geometry>::EPSILON;
-pub const SCALE: usize = geometry::scale(Head::SIZE);
-
-const _: () = assert!(QueryHeads::<Size>::SIZE * Head::SIZE == ExtraQWidth::SIZE);
-
-pub type ClQ = m![KvHeads / 4];
-pub type ClO = m![Hidden / 2048];
-pub type ClInter = m![Intermediate / 6144];
-pub type ClDown = m![Hidden / 2048];
-
-pub type QS = m![KvHeads % 4, Groups / 2, Hidden / 128];
-pub type QE = m![Groups % 2, Head, Hidden % 128];
-pub type KvS = m![KvHeads % 4, Hidden / 128];
-pub type OS = m![Hidden % 2048 / 256, QWidth / 128];
-pub type OE = m![Hidden % 256, QWidth % 128];
-pub type MlpS = m![Intermediate % 6144 / 768, Hidden / 128];
-pub type MlpE = m![Intermediate % 768, Hidden % 128];
-pub type DownS = m![Hidden % 2048 / 512, Intermediate / 192];
-pub type DownE = m![Hidden % 512, Intermediate % 192];
-
-pub type QCodes = m![{ ClQ }, { QS }, { QE }];
-pub type KvCodes = m![{ ClQ }, { KvS }, Head, Hidden % 128];
-pub type OCodes = m![{ ClO }, { OS }, { OE }];
-pub type MlpCodes = m![{ ClInter }, { MlpS }, { MlpE }];
-pub type DownCodes = m![{ ClDown }, { DownS }, { DownE }];
-
-pub type QWeight<X = Hbm> = Scaled<
-    <X as Memory>::Tensor<f8e4m3, Chip, QCodes>,
-    <X as Memory>::Tensor<f32, Chip, m![KvHeads, Groups, Head]>,
-    Fp8Channel,
->;
-pub type KvWeight<X = Hbm> = Scaled<
-    <X as Memory>::Tensor<f8e4m3, Chip, KvCodes>,
-    <X as Memory>::Tensor<f32, Chip, m![KvHeads, Head]>,
-    Fp8Channel,
->;
-pub type OWeight<X = Hbm> = Scaled<
-    <X as Memory>::Tensor<f8e4m3, Chip, OCodes>,
-    <X as Memory>::Tensor<f32, Chip, m![Hidden]>,
-    Fp8Channel,
->;
-pub type MlpWeight<X = Hbm> = Scaled<
-    <X as Memory>::Tensor<f8e4m3, Chip, MlpCodes>,
-    <X as Memory>::Tensor<f32, Chip, m![Intermediate]>,
-    Fp8Channel,
->;
-pub type DownWeight<X = Hbm> = Scaled<
-    <X as Memory>::Tensor<f8e4m3, Chip, DownCodes>,
-    <X as Memory>::Tensor<f32, Chip, m![Hidden]>,
-    Fp8Channel,
->;
-
-pub type Norm<W, X = Hbm> =
-    RmsNorm<W, EPSILON, Chip, Weight<m![W], Chip, <X as Memory>::Tensor<bf16, Chip, m![W]>>>;
-
-pub type Qkv<X = Hbm> = NormalizedQkv<
-    Projection<
-        Named<"q_proj", QWeight<X>>,
-        Named<"k_proj", KvWeight<X>>,
-        Named<"v_proj", KvWeight<X>>,
-    >,
-    Named<"q_norm", Norm<Head, X>>,
-    Named<"k_norm", Norm<Head, X>>,
->;
-
-pub type Ffn<X = Hbm> = Glu<MlpWeight<X>, Silu, MlpWeight<X>, Multiply, DownWeight<X>>;
-
-pub type Layer<X = Hbm> = Qwen2Layer<
-    Qkv<X>,
-    Rotary<Head, Head, bf16>,
-    Scatter,
-    Gather,
-    full::Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
-    Named<"o_proj", OWeight<X>>,
-    Ffn<X>,
-    Norm<Hidden, X>,
-    Add,
->;
-
-pub type Catalog<X = Hbm> = language::Decoder<
-    Named<
-        "embed_tokens",
-        Embedding<
-            Vocabulary,
-            Hidden,
-            Chip,
-            Weight<
-                m![Vocabulary, Hidden],
-                Chip,
-                <X as Memory>::Tensor<bf16, Chip, m![Vocabulary, Hidden]>,
-            >,
-        >,
-    >,
-    Layer<Layered<DEPTH, X>>,
-    Norm<Hidden, X>,
-    LmHead<Size, X>,
->;
-
-pub type Body<X = Hbm> = Catalog<X>::Body;
-
-/// HF `Qwen3ForCausalLM` of a block-scaled E4M3 Qwen3-8B checkpoint.
-#[derive(DeviceSend)]
-pub struct ForCausalLM<X: Memory = Hbm> {
-    pub model: attention::ForCausalLM<
-        Size,
-        launch::Over<Size, Body<X>, BlockScaled, X>,
-        LmHead<Size, X>,
-        BlockScaled,
-    >,
-}
+use crate::tensor::{live::Live, parallel::Chip};
 
 fn split_rotary(
     device: &mut Device,
     grouped: &rotary::group::Rotation<Slots, rotary::Row<Head>>,
     live: Live<(), Capacity>,
-) -> (schedule::RotHbm, schedule::RotHbm) {
+) -> (RotHbm, RotHbm) {
     type Half = rotary::Row<Head>;
     type Tile = crate::ops::linear::query::Tile;
     type StageDm =
@@ -214,8 +65,8 @@ fn blocked_to_rows(
     device: &mut Device,
     blocked: &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
     live: Live<(), Capacity>,
-) -> schedule::HiddenHbm {
-    type RowTile = schedule::RowTile128;
+) -> HiddenHbm {
+    type RowTile = RowTile128;
     type StageDm = DmTensor<
         bf16,
         Chip,
@@ -223,7 +74,7 @@ fn blocked_to_rows(
         Part<Hidden>,
         m![Capacity % RowTile % 64, { Offset<Hidden> }],
     >;
-    let mut rows: schedule::HiddenHbm = HbmTensor::new();
+    let mut rows: HiddenHbm = HbmTensor::new();
     for tile in 0..live.count::<RowTile>() {
         let dm: StageDm = blocked
             .view()
@@ -248,16 +99,15 @@ fn blocked_to_rows(
 fn normalize_to_blocked(
     device: &mut Device,
     norm: &Norm<Hidden>,
-    rows: &schedule::HiddenHbm,
+    rows: &HiddenHbm,
     live: Live<(), Capacity>,
 ) -> HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>> {
-    type RowTile = schedule::RowTile128;
-    let gain: schedule::NormGainDm = norm.weight.tensor.to_dm(&mut device.tdma);
+    type RowTile = RowTile128;
+    let gain: NormGainDm = norm.weight.tensor.to_dm(&mut device.tdma);
     let mut out: HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>> = HbmTensor::new();
     for tile in 0..live.count::<RowTile>() {
-        let x: schedule::ActInDm =
-            crate::ops::transfer::Transfer::<schedule::ActInDm, crate::ops::method::Tdma>::new()
-                .forward(device, (rows, tile));
+        let x: ActInDm = crate::ops::transfer::Transfer::<ActInDm, crate::ops::method::Tdma>::new()
+            .forward(device, (rows, tile));
         let y = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x, &gain));
         let dst = out.view_mut().tile::<
             m![Capacity / RowTile],

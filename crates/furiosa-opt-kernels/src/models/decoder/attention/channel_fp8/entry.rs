@@ -4,10 +4,10 @@
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    Capacity, DEPTH, Groups, KvHeads, Layer, Reach, Sequences, Waves, Windows,
+    Capacity, DEPTH, Groups, Layer, Reach, Sequences, Waves, Windows,
     schedule::{self, HiddenHbm, Plan},
 };
-use crate::models::decoder::attention::Head;
+use crate::models::decoder::attention::{Head, KvHeads};
 use crate::ops::{attention::full::paged, rotary::Rotation};
 use crate::tensor::{
     cache::Blocks,
