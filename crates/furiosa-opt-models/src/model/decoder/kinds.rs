@@ -2,7 +2,7 @@
 //! [`Classifier`] serves sequence scoring, each validating config in `Storage`, staging weights in
 //! `Host`, and serving `forward` calls in `Hbm`.
 
-use super::{Adapter, Batch, Cache, Config, Decoder, Loader, Options, Output};
+use super::{Adapter, AdapterLoader, Batch, Cache, Config, Decoder, Options, Output};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::{Hbm, Host, Storage, Tensor};
@@ -31,7 +31,7 @@ impl<M> CausalLM<M> {
 
     /// Loader of the LoRA adapters this model's calls run with, or `None` for a model that runs
     /// none.
-    pub fn adapters(&self) -> Option<Loader> {
+    pub fn adapters(&self) -> Option<AdapterLoader> {
         self.decoder.adapters()
     }
 
@@ -300,13 +300,13 @@ mod tests {
         let expected = Decoder::<Storage>::open(&causal, Options::new()).unwrap();
         assert_eq!(model.config(), expected.config());
         assert_eq!(model.config().chips, 1);
-        assert!(model.adapters().is_some());
         let peft = Checkpoint::open(
             empty.path(),
             Some(json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8})),
         )
         .unwrap();
         assert!(model.open_adapter(&peft).is_ok());
+        assert!(model.adapters().unwrap().load(&peft).is_ok());
         assert_eq!(model.model().config().architecture, "Qwen3ForCausalLM");
 
         for architecture in ["Qwen3Model", "Qwen3ForSequenceClassification"] {

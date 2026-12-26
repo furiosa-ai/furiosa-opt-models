@@ -50,11 +50,11 @@ impl Encoder {
         let mut host_layers = Vec::from(body.body.layers);
         device.with_device(|device| {
             Loadable::<(&mut Device, &Embed<'_, '_>, &Tokens)>::load(forward, device)
-                .map_err(io::Error::other)?;
+                .map_err(Error::device("text encoder"))?;
             Loadable::<(&mut Device, &Layer<'_, '_>, (HiddenChunk, &Tokens))>::load(
                 forward, device,
             )
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("text encoder"))?;
             Ok(())
         })?;
         let available = || device.with_device(|device| Ok(device.memory().usage().available));
@@ -62,12 +62,12 @@ impl Encoder {
         let mask = diagonal_mask::<ChunkRows>();
         let [low, high] = rotation_table(TextEncoder::ROPE_THETA);
         let (mask, rotation, embedding) = device.with_device(|device| {
-            let mask =
-                block_on(mask.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
-            let low =
-                block_on(low.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
-            let high =
-                block_on(high.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
+            let mask = block_on(mask.to_hbm(&mut device.pdma).into_future())
+                .map_err(Error::device("text encoder"))?;
+            let low = block_on(low.to_hbm(&mut device.pdma).into_future())
+                .map_err(Error::device("text encoder"))?;
+            let high = block_on(high.to_hbm(&mut device.pdma).into_future())
+                .map_err(Error::device("text encoder"))?;
             let embedding = upload::<text::Embedding<P>>(&host_embedding, device)?;
             Ok((mask, (low, high), embedding))
         })?;
@@ -219,13 +219,13 @@ impl Output {
         let Self { flight, rows } = self;
         let chunks = flight.finish().await?;
         let row_bytes = text::Hidden::SIZE * size_of::<bf16>();
-        Ok((0..rows)
+        (0..rows)
             .map(|at| {
                 let start = at * row_bytes;
                 chunks[0]
                     .alias(start..start + row_bytes)
-                    .map_err(io::Error::other)
+                    .map_err(Error::device("text encoder"))
             })
-            .collect::<io::Result<Vec<_>>>()?)
+            .collect()
     }
 }

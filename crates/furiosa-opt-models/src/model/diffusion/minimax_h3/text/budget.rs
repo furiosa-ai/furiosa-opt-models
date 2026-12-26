@@ -1,6 +1,7 @@
 //! HBM-resident prefix selection from measured per-chip allocations, with a three-layer streaming
 //! window and enough transient space for either encoding or another pipeline stage.
 
+use crate::Error;
 use std::io;
 
 /// A pipeline's encoder memory grant and other stages' maximum transient storage. Persistent
@@ -25,13 +26,8 @@ impl Fit {
         layer: usize,
         request: usize,
         layers: usize,
-    ) -> io::Result<Self> {
-        let invalid = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid encoder allocation measurements",
-            )
-        };
+    ) -> Result<Self, Error> {
+        let invalid = || Error::InvalidInput("invalid encoder allocation measurements".into());
         if layer == 0 || layers == 0 {
             return Err(invalid());
         }
@@ -101,6 +97,6 @@ mod tests {
             6,
         )
         .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert!(matches!(error, Error::Io(error) if error.kind() == io::ErrorKind::OutOfMemory));
     }
 }

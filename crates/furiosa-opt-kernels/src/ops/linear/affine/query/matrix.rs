@@ -149,15 +149,16 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
     }
 }
 
-/// The dense key or value projection lands nothing before its rows arrive.
+/// The dense key or value projection lands nothing before its rows arrive. It lands as a pair,
+/// which copies each run of heads over the slices, where a query projection spreads it.
 impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
-    Module<(Begin<()>, Live<(), All>)> for Affine<(Dense<Hidden, Heads, Head>, ()), ()>
+    Module<(Begin<()>, Live<(), All>)> for Affine<Dense<Hidden, Heads, Head>, ()>
 {
     type Output = Affine<(Flat<Hidden, Heads, Head>, ()), ()>;
 
     fn forward(&self, _: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
         // SAFETY: as for the queries.
-        Affine::new((unsafe { self.weight.0.view().alias() }, ()), ())
+        Affine::new((unsafe { self.weight.view().alias() }, ()), ())
     }
 }
 

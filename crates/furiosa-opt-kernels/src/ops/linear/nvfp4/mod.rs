@@ -124,7 +124,7 @@ where
             .fetch::<m![I % (I / 2) / 16], m![I % 16]>()
             .collect::<m![I % (I / 2) / 16], m![I % 16]>()
             .to_trf();
-        let output: &Scale = self.contract.output.borrow();
+        let output: &Scale = self.contract.scale.borrow();
         let scale: DmTensor<f32, Chip, Cluster, Reduced<O>, m![1 # 8]> =
             output.to_dm(&mut device.tdma);
         let scale = scalar::register(device, &scale);
@@ -269,10 +269,7 @@ pub(crate) mod tests {
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            Late {
-                input,
-                output: scalar(device, output).await,
-            },
+            Late::new(input, scalar(device, output).await),
         )
     }
 

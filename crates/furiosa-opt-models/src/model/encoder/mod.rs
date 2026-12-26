@@ -281,7 +281,7 @@ fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> Result<Rows<bf16, Row>, Err
             Row::SIZE
         )));
     }
-    Ok(Rows::new(buffer, 0..count)?)
+    Rows::new(buffer, 0..count)
 }
 
 #[cfg(test)]
@@ -352,11 +352,11 @@ mod tests {
 
         assert!(matches!(
             Options::new().chips(0),
-            Err(Error::InvalidData { name, .. }) if name == "chips"
+            Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
         ));
         assert!(matches!(
             Options::new().architecture("UnknownEncoder"),
-            Err(Error::InvalidData { name, .. }) if name == "UnknownEncoder"
+            Err(Error::InvalidInput(reason)) if reason.starts_with("UnknownEncoder: ")
         ));
         let two_chips = Options::new().chips(2).unwrap();
         let qwen = Options::new().architecture("Qwen3ForCausalLM").unwrap();

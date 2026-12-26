@@ -84,7 +84,7 @@ where
     /// The codes decode to BF16 straight into the contraction, and the scales apply to the block
     /// sums, so no tile is restored.
     fn forward(&self, device: &mut Device, input: &Vector<I>) -> Self::Output {
-        let global: &Scale = self.contract.global.borrow();
+        let global: &Scale = self.contract.scale.borrow();
         project(device, self.codes(), self.scales(), global, input.view())
     }
 }
@@ -289,13 +289,13 @@ mod tests {
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            Summed {
-                input: W4A16,
-                global: HostTensor::<f32, m![1 # 8]>::from_vec(iter::once(global).chain([0.0; 7]))
+            Summed::new(
+                W4A16,
+                HostTensor::<f32, m![1 # 8]>::from_vec(iter::once(global).chain([0.0; 7]))
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap(),
-            },
+            ),
         );
         let input = HostTensor::<bf16, m![I]>::from_vec(row)
             .to_hbm(&mut device.pdma)

@@ -15,7 +15,7 @@ pub(crate) trait Decoder: Send + Sync {
 
     fn output(&self) -> Output;
 
-    fn adapters(&self) -> Option<decoder::Loader>;
+    fn adapters(&self) -> Option<decoder::AdapterLoader>;
 
     fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error>;
 

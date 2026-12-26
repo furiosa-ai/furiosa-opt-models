@@ -12,8 +12,9 @@
 //!   launches on the views the decoder keeps of the cache.
 //! - Every load, transfer and call fails with [`Error`], so one `?` chains them.
 //!   [`Error::InvalidInput`] refuses a shape, index, range or option the caller passed, and
-//!   [`Error::Device`] is a failure of the device. [`Error::Io`] is a failed file, or a call that
-//!   its checks refuse or that fails, as its kind tells.
+//!   [`Error::Unsupported`] refuses a well-formed request that nothing implements.
+//!   [`Error::Device`] is a failure of the device, and [`Error::Io`] one of a file, of another
+//!   operating system call or of host memory.
 //! - [`Vision`] and [`Audio`] turn images, video frames, and audio clips into rows of their
 //!   language model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the

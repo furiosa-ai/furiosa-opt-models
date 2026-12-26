@@ -15,10 +15,11 @@ use super::{
     Adapter, Batch, Binding, Cache, Group, Input, Keep, Kind, Limits, Mask, Position, SLOTS,
     cache::Slot,
 };
+use crate::Error;
 use crate::tensor::{Dtype, share};
 use furiosa_opt_kernels::ops::index::copy;
 use furiosa_opt_std::prelude::*;
-use std::{collections::HashSet, io, marker::PhantomData, ops::Range};
+use std::{collections::HashSet, marker::PhantomData, ops::Range};
 
 /// Rotary positions are F32 values, exact below this.
 const POSITIONS: usize = 1 << 24;
@@ -48,8 +49,8 @@ impl<D: Scalar, Row: M> Rows<D, Row> {
 
     /// Rows `rows` of the rows stored from the start of `buffer`, sharing storage; a reversed
     /// range, or one past the buffer, is invalid input.
-    pub(crate) fn new(buffer: &HbmBuffer, rows: Range<usize>) -> io::Result<Self> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    pub(crate) fn new(buffer: &HbmBuffer, rows: Range<usize>) -> Result<Self, Error> {
+        let invalid = |message: &str| Error::InvalidInput(message.into());
         if rows.start > rows.end {
             return Err(invalid("rows end before they start"));
         }
@@ -59,7 +60,7 @@ impl<D: Scalar, Row: M> Rows<D, Row> {
         Ok(Self {
             buffer: buffer
                 .alias(rows.start * Self::bytes()..end)
-                .map_err(io::Error::other)?,
+                .map_err(Error::device("batch"))?,
             row: PhantomData,
         })
     }
@@ -101,12 +102,15 @@ impl<'a, A> Plan<'a, A> {
         batch: &'a Batch,
         limits: &Limits,
         cache: &Cache,
-    ) -> io::Result<Self>
+    ) -> Result<Self, Error>
     where
         A: 'static,
     {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        let unsupported = |message| io::Error::new(io::ErrorKind::Unsupported, message);
+        let invalid = |message: &str| Error::InvalidInput(message.into());
+        let unsupported = |reason: &str| Error::Unsupported {
+            name: "batch".into(),
+            reason: reason.into(),
+        };
         if cache.spec() != &limits.cache {
             return Err(invalid("cache was allocated for another model"));
         }
@@ -121,7 +125,7 @@ impl<'a, A> Plan<'a, A> {
                 } => Ok(limits.cache.pools[*pool].block),
                 _ => Err(unsupported("a call plans paged cache groups")),
             })
-            .collect::<io::Result<_>>()?;
+            .collect::<Result<_, Error>>()?;
         if blocks.is_empty() {
             return Err(unsupported("a call plans paged cache groups"));
         }
@@ -376,13 +380,16 @@ impl<'a, A> Plan<'a, A> {
                 appended,
             ))
         });
-        let (compact, appended) = groups.collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
+        let (compact, appended) = groups
+            .collect::<Result<Vec<_>, Error>>()?
+            .into_iter()
+            .unzip();
 
         let ids_buffer = if id_overrides.is_empty() {
-            ids.buffer().alias(..).map_err(io::Error::other)?
+            ids.buffer().alias(..).map_err(Error::device("batch"))?
         } else {
             let mut buffer =
-                HbmBuffer::alloc(device, ids.buffer().size()).map_err(io::Error::other)?;
+                HbmBuffer::alloc(device, ids.buffer().size()).map_err(Error::device("batch"))?;
             copy(device, [(ids.buffer(), &mut buffer)])?;
             let word = size_of::<i32>();
             let overlaps = id_overrides.iter().enumerate().any(|(i, (a, _))| {
@@ -394,7 +401,7 @@ impl<'a, A> Plan<'a, A> {
                 for (range, source) in &id_overrides {
                     let mut target = buffer
                         .alias(range.start * word..range.end * word)
-                        .map_err(io::Error::other)?;
+                        .map_err(Error::device("batch"))?;
                     copy(device, [(*source, &mut target)])?;
                 }
             } else {
@@ -403,9 +410,9 @@ impl<'a, A> Plan<'a, A> {
                     .map(|(range, _)| {
                         buffer
                             .alias(range.start * word..range.end * word)
-                            .map_err(io::Error::other)
+                            .map_err(Error::device("batch"))
                     })
-                    .collect::<io::Result<Vec<_>>>()?;
+                    .collect::<Result<Vec<_>, Error>>()?;
                 let sources = id_overrides.iter().map(|(_, source)| *source);
                 copy(device, sources.zip(&mut targets))?;
             }
@@ -415,7 +422,7 @@ impl<'a, A> Plan<'a, A> {
             .into_iter()
             .zip(spans)
             .map(|(input_span, call_span)| Ok((Rows::new(&ids_buffer, input_span)?, call_span)))
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, Error>>()?;
 
         Ok(Self {
             compact,
@@ -456,7 +463,7 @@ mod tests {
     use super::super::cache::Window;
     use super::super::{History, Override, Pool, Sequence, Spec};
     use super::*;
-    use crate::{Error, Hbm, Tensor};
+    use crate::{Hbm, Tensor};
 
     /// One paged group of one layer whose blocks hold `block` tokens, and no adapter.
     fn limits(block: usize) -> Limits {
@@ -477,7 +484,7 @@ mod tests {
         }
     }
 
-    fn device() -> io::Result<Device> {
+    fn device() -> Result<Device, Error> {
         Ok(furiosa_opt_kernels::tests::open(Topology {
             chips: 1,
             pes: 8,
@@ -487,9 +494,9 @@ mod tests {
     /// `count` token IDs on the device; a plan reads none of them.
     fn ids(device: &Device, count: usize) -> Result<Tensor<Hbm>, Error> {
         let bytes = count.max(1) * size_of::<i32>();
-        let buffer = HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?;
+        let buffer = HbmBuffer::alloc(device, bytes).map_err(Error::device("batch"))?;
         let buffer = if count == 0 {
-            buffer.alias(0..0).map_err(io::Error::other)?
+            buffer.alias(0..0).map_err(Error::device("batch"))?
         } else {
             buffer
         };
@@ -526,17 +533,17 @@ mod tests {
         batch: &'a Batch,
         limits: &Limits,
         cache: &Cache,
-    ) -> io::Result<Plan<'a, ()>> {
+    ) -> Result<Plan<'a, ()>, Error> {
         Plan::new(device, batch, limits, cache)
     }
 
     /// Rows view the storage they lie in: a range ending at its end is accepted; one past it, one
     /// whose bytes overflow and a reversed one are refused as invalid input.
     #[test]
-    fn refuses_rows_past_their_storage() -> io::Result<()> {
+    fn refuses_rows_past_their_storage() -> Result<(), Error> {
         let device = device()?;
         let bytes = 4 * Rows::<i32, m![1]>::bytes();
-        let buffer = HbmBuffer::alloc(&device, bytes).map_err(io::Error::other)?;
+        let buffer = HbmBuffer::alloc(&device, bytes).map_err(Error::device("batch"))?;
         assert_eq!(Rows::<i32, m![1]>::new(&buffer, 1..4)?.len(), 3);
         for (rows, reason) in [
             (2..5, "rows exceed device storage"),
@@ -546,8 +553,10 @@ mod tests {
             let error = Rows::<i32, m![1]>::new(&buffer, rows.clone())
                 .err()
                 .unwrap();
-            let refusal = (io::ErrorKind::InvalidInput, reason.to_owned());
-            assert_eq!((error.kind(), error.to_string()), refusal, "{rows:?}");
+            assert!(
+                matches!(&error, Error::InvalidInput(found) if found == reason),
+                "{rows:?}: {error}"
+            );
         }
         Ok(())
     }
@@ -580,10 +589,7 @@ mod tests {
         let mut seq = sequence(&[7, 5], 3, 2);
         let missing = batch(&device, vec![seq.clone()])?;
         let error = plan(&mut device, &missing, &limits, &cache).err();
-        assert_eq!(
-            error.map(|error| error.kind()),
-            Some(io::ErrorKind::InvalidInput)
-        );
+        assert!(matches!(error, Some(Error::InvalidInput(_))));
         seq.history.groups.push(Slot::Paged(vec![1, 6]));
         let call = batch(&device, vec![seq])?;
         let planned = plan(&mut device, &call, &limits, &cache)?;
@@ -742,8 +748,10 @@ mod tests {
             let error = plan(&mut device, &call, limits, cache)
                 .err()
                 .expect(message);
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{message}");
-            assert_eq!(error.to_string(), message);
+            assert!(
+                matches!(&error, Error::InvalidInput(reason) if reason == message),
+                "{message}: {error}"
+            );
         }
         let empty = Sequence {
             keep: Keep::Range(1, 1),
@@ -772,7 +780,7 @@ mod tests {
                    dtype: Dtype|
          -> Result<Tensor<Hbm>, Error> {
             Tensor::<Hbm>::new(
-                HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?,
+                HbmBuffer::alloc(device, bytes).map_err(Error::device("batch"))?,
                 shape,
                 dtype,
             )
@@ -817,8 +825,10 @@ mod tests {
             let error = plan(&mut device, &call, &limits, &cache)
                 .err()
                 .expect(message);
-            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{message}");
-            assert_eq!(error.to_string(), message);
+            assert!(
+                matches!(&error, Error::Unsupported { reason, .. } if reason == message),
+                "{message}: {error}"
+            );
         }
         let plain_call = batch(&device, vec![plain()])?;
         for (edit, case) in [
@@ -839,12 +849,12 @@ mod tests {
             let error = plan(&mut device, &plain_call, &layered, &cache)
                 .err()
                 .expect("a group");
-            let refusal = (error.kind(), error.to_string());
-            let expected = (
-                io::ErrorKind::Unsupported,
-                "a call plans paged cache groups".into(),
+            assert!(matches!(error, Error::Unsupported { .. }), "{case}");
+            assert_eq!(
+                error.to_string(),
+                "batch: unsupported, a call plans paged cache groups",
+                "{case}"
             );
-            assert_eq!(refusal, expected, "{case}");
         }
         Ok(())
     }
@@ -882,14 +892,14 @@ mod tests {
         let error = Plan::<u32>::new(&mut device, &too_many, &limits, &cache)
             .err()
             .expect("more adapters than compiled");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(error, Error::InvalidInput(_)));
         assert_eq!(error.to_string(), "call holds more adapters than compiled");
 
         let mismatched = batch(&device, vec![with(0, a1)])?;
         let error = Plan::<()>::new(&mut device, &mismatched, &limits, &cache)
             .err()
             .expect("adapter for another model");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(error, Error::InvalidInput(_)));
         assert_eq!(error.to_string(), "an adapter was loaded for another model");
         Ok(())
     }

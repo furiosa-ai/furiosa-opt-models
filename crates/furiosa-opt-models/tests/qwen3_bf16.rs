@@ -750,6 +750,10 @@ fn refusals_read_no_weight() {
 
     let refused = |result: Result<(), Error>| match result {
         Err(Error::InvalidData { name, reason }) => ("invalid", name, reason),
+        Err(Error::InvalidInput(message)) => {
+            let (name, reason) = message.split_once(": ").unwrap();
+            ("input", name.to_owned(), reason.to_owned())
+        }
         Err(Error::Unsupported { name, reason }) => ("unsupported", name, reason),
         other => panic!("{other:?} is no refusal of a choice"),
     };
@@ -779,7 +783,7 @@ fn refusals_read_no_weight() {
     let cases = [
         (
             named("NoSuchModel"),
-            ("invalid", "NoSuchModel", "unknown architecture".into()),
+            ("input", "NoSuchModel", "unknown architecture".into()),
         ),
         (
             named("ApertusForCausalLM"),
@@ -792,7 +796,7 @@ fn refusals_read_no_weight() {
         (
             decoder::Options::new().chips(0).map(drop),
             (
-                "invalid",
+                "input",
                 "chips",
                 "a model loads onto at least one chip".into(),
             ),

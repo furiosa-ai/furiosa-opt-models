@@ -39,7 +39,7 @@ impl Decoder {
                 kernel::decode,
                 device,
             )
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("audio decoder"))?;
             Ok(())
         })?;
         Ok(Self { model, device })
@@ -49,14 +49,16 @@ impl Decoder {
     /// or folding latent statistics. Allocate the same waveform workspace before admission.
     pub(super) async fn prepare(&self, input: Latents<'_>) -> Result<Prepared, Error> {
         let packed = input.pack();
-        let input: audio::Input =
-            self.device.with_device(|device| {
-                // Complete the replicated upload while its host source is still owned. There is
-                // no cancellation point between DMA submission and its completion.
-                Ok(block_on(packed.to_hbm(&mut device.pdma).into_future())
-                    .map_err(io::Error::other)?)
-            })?;
-        input.ready().await.map_err(io::Error::other)?;
+        let input: audio::Input = self.device.with_device(|device| {
+            // Complete the replicated upload while its host source is still owned. There is
+            // no cancellation point between DMA submission and its completion.
+            block_on(packed.to_hbm(&mut device.pdma).into_future())
+                .map_err(Error::device("audio decoder"))
+        })?;
+        input
+            .ready()
+            .await
+            .map_err(Error::device("audio decoder"))?;
         let workspace = self
             .device
             .with_device(|device| Workspace::allocate(device, input))?;
@@ -90,7 +92,8 @@ impl Decoder {
     pub(super) fn workspace_bytes(&self) -> Result<usize, Error> {
         self.device.with_device(|device| {
             super::memory::measure(device, |device| {
-                let input = audio::Input::<Chips>::alloc(device).map_err(io::Error::other)?;
+                let input =
+                    audio::Input::<Chips>::alloc(device).map_err(Error::device("audio decoder"))?;
                 Workspace::allocate(device, input)
             })
         })
@@ -113,17 +116,18 @@ impl Output {
             self.0.finish().await?.try_into().map_err(|_| {
                 io::Error::other("H3 audio decoder returned an invalid output count")
             })?;
-        let waveform = audio::Output::<Chips>::try_from(waveform).map_err(io::Error::other)?;
+        let waveform =
+            audio::Output::<Chips>::try_from(waveform).map_err(Error::device("audio decoder"))?;
         let samples = device.with_device(|device| {
             // Retain the waveform allocation until the download ends, including errors.
             // Download all four replicas, then consume only the first replica below.
-            Ok(block_on(
+            block_on(
                 waveform
                     .to_host::<m![{ Chips }, Stereo, { Symbol<audio::Samples> }]>(&mut device.pdma)
                     .into_future(),
             )
             .map(HostTensor::into_vec)
-            .map_err(io::Error::other)?)
+            .map_err(Error::device("audio decoder"))
         })?;
         let mut output = Vec::with_capacity(OUTPUT_SHAPE.into_iter().product());
         for channel in 0..Stereo::SIZE {
@@ -141,10 +145,10 @@ pub(super) struct Latents<'a> {
 }
 
 impl<'a> Latents<'a> {
-    pub(super) fn new(shape: &[usize], values: &'a [f32]) -> io::Result<Self> {
+    pub(super) fn new(shape: &[usize], values: &'a [f32]) -> Result<Self, Error> {
         if shape != INPUT_SHAPE || values.len() != INPUT_SHAPE.into_iter().product::<usize>() {
-            return Err(invalid(
-                "audio decode requires contiguous float32 [2,32,207]",
+            return Err(Error::InvalidInput(
+                "audio decode requires contiguous float32 [2,32,207]".into(),
             ));
         }
         Ok(Self { values })
@@ -176,14 +180,10 @@ impl Workspace {
         Ok(Self {
             input,
             waveform: audio::Output::<Chips>::alloc(device)
-                .map_err(io::Error::other)?
+                .map_err(Error::device("audio decoder"))?
                 .into_buffer(),
         })
     }
-}
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
 #[cfg(test)]
@@ -205,18 +205,15 @@ mod tests {
             [0., 207., 1., 0., 6624., 6831.]
         );
         for shape in [[2, 32, 208], [2, 207, 32]] {
-            assert_eq!(
-                Latents::new(&shape, &values).err().unwrap().kind(),
-                io::ErrorKind::InvalidInput
-            );
+            assert!(matches!(
+                Latents::new(&shape, &values),
+                Err(Error::InvalidInput(_))
+            ));
         }
-        assert_eq!(
-            Latents::new(&INPUT_SHAPE, &values[..values.len() - 1])
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert!(matches!(
+            Latents::new(&INPUT_SHAPE, &values[..values.len() - 1]),
+            Err(Error::InvalidInput(_))
+        ));
     }
 }
 

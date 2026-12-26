@@ -1,6 +1,7 @@
 //! CPU stitching of downloaded decoder tiles into channel-first video frames.
 
 use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
+use crate::Error;
 use furiosa_opt_std::prelude::{AxisName, M};
 use std::{io, ops::Range};
 use video::TOKENS;
@@ -21,13 +22,12 @@ impl FrameCount {
 }
 
 impl TryFrom<usize> for FrameCount {
-    type Error = io::Error;
+    type Error = Error;
 
-    fn try_from(frames: usize) -> io::Result<Self> {
+    fn try_from(frames: usize) -> Result<Self, Error> {
         if !(1..=OUTPUT_SHAPE[2]).contains(&frames) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "video frame_num must be in 1..=124",
+            return Err(Error::InvalidInput(
+                "video frame_num must be in 1..=124".into(),
             ));
         }
         Ok(Self(frames))
@@ -45,7 +45,7 @@ pub(super) struct Stitch {
 
 impl Stitch {
     /// Allocate stitching buffers that retain the checked number of tail frames.
-    pub(super) fn with_frames(frames: FrameCount) -> io::Result<Self> {
+    pub(super) fn with_frames(frames: FrameCount) -> Result<Self, Error> {
         let mut tiles = Vec::new();
         tiles.try_reserve_exact(TILES).map_err(allocation)?;
         for _ in 0..TILES {
@@ -73,25 +73,19 @@ impl Stitch {
     /// The source stride is 2,048 rows per chip; only the first 1,792 rows are unpacked.
     /// Both sequence and exact input length are checked before any retained buffer is mutated.
     /// The caller may reuse or release its group buffer once this method returns.
-    pub(super) fn accept(&mut self, group: GroupIndex, decoded: &[f32]) -> io::Result<()> {
+    pub(super) fn accept(&mut self, group: GroupIndex, decoded: &[f32]) -> Result<(), Error> {
         if group.index() != self.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "video stitch expects group {}, got {}",
-                    self.accepted,
-                    group.index()
-                ),
-            ));
+            return Err(Error::InvalidInput(format!(
+                "video stitch expects group {}, got {}",
+                self.accepted,
+                group.index()
+            )));
         }
         if decoded.len() != DECODED_VALUES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "decoded video group requires [4,2048,3072] ({DECODED_VALUES} FP32 values), got {} values",
-                    decoded.len()
-                ),
-            ));
+            return Err(Error::InvalidInput(format!(
+                "decoded video group requires [4,2048,3072] ({DECODED_VALUES} FP32 values), got {} values",
+                decoded.len()
+            )));
         }
         let first = group.spatial() * Chips::SIZE;
         std::thread::scope(|scope| {
@@ -111,15 +105,12 @@ impl Stitch {
 
     /// Require all 49 groups, then move contiguous FP32 `[1,3,frames,768,1344]` values out.
     /// The vector's order is channel, frame, row, column; there is no full-output copy.
-    pub(super) fn finish(self) -> io::Result<Vec<f32>> {
+    pub(super) fn finish(self) -> Result<Vec<f32>, Error> {
         if self.accepted != GROUPS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "video stitch requires {GROUPS} groups, accepted {}",
-                    self.accepted
-                ),
-            ));
+            return Err(Error::InvalidInput(format!(
+                "video stitch requires {GROUPS} groups, accepted {}",
+                self.accepted
+            )));
         }
         Ok(self.video.values)
     }
@@ -132,7 +123,7 @@ struct Pixels {
 }
 
 impl Pixels {
-    fn tile() -> io::Result<Self> {
+    fn tile() -> Result<Self, Error> {
         Ok(Self {
             values: zeroed_floats(TILE_SHAPE.iter().product())?,
             shape: TILE_SHAPE,
@@ -210,7 +201,7 @@ struct Video {
 }
 
 impl Video {
-    fn new(tiling: Tiling, clips: usize, frames: usize, tile: [usize; 4]) -> io::Result<Self> {
+    fn new(tiling: Tiling, clips: usize, frames: usize, tile: [usize; 4]) -> Result<Self, Error> {
         let [channels, _, side, _] = tile;
         let height = tiling.tops[tiling.tops.len() - 1] + side;
         let width = tiling.lefts[tiling.lefts.len() - 1] + side;
@@ -413,7 +404,7 @@ mod tests {
         }
         for frames in [0, OUTPUT_SHAPE[2] + 1] {
             let error = FrameCount::try_from(frames).err().unwrap();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(matches!(error, Error::InvalidInput(_)));
         }
     }
 }

@@ -12,7 +12,6 @@ use furiosa_opt_kernels::models::vision_language::media as encoder_model;
 use furiosa_opt_kernels::ops::index::copy;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
-use std::io;
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::pin::Pin;
@@ -257,7 +256,7 @@ where
 fn launch_chunks<Input: M>(
     inputs: &[Rows<bf16, Input>],
     launch: &PackedLaunch,
-) -> io::Result<Vec<Rows<bf16, Input>>> {
+) -> Result<Vec<Rows<bf16, Input>>, Error> {
     launch
         .items
         .iter()
@@ -359,7 +358,7 @@ async fn embed_patches<E, R>(
         &Rows<bf16, Symbol<<E as encoder_model::Vision>::Patch>>,
         &[[i32; 2]],
     )],
-) -> io::Result<Vec<Rows<bf16, Symbol<<E as encoder_model::Encoder>::Text>>>>
+) -> Result<Vec<Rows<bf16, Symbol<<E as encoder_model::Encoder>::Text>>>, Error>
 where
     E: encoder_model::Encoder + encoder_model::Vision + Transfer<In<Hbm> = E> + Sync,
     R: AxisName + Send + Sync,
@@ -383,8 +382,14 @@ where
     );
     let inputs: Vec<_> = items.iter().map(|(patches, _)| *patches).collect();
     let launch = Launch::new::<R, _>(device, &inputs)?;
-    let x: Offsets<R> = x.to_hbm(&mut device.pdma).await.map_err(io::Error::other)?;
-    let y: Offsets<R> = y.to_hbm(&mut device.pdma).await.map_err(io::Error::other)?;
+    let x: Offsets<R> = x
+        .to_hbm(&mut device.pdma)
+        .await
+        .map_err(Error::device("encoder"))?;
+    let y: Offsets<R> = y
+        .to_hbm(&mut device.pdma)
+        .await
+        .map_err(Error::device("encoder"))?;
     let patches: LaunchTensor<R, <E as encoder_model::Vision>::Patch> = alias(&launch.input, ..)?;
     let mut rows: LaunchTensor<R, <E as encoder_model::Encoder>::Text> = alias(&launch.output, ..)?;
     let model = checkpoint::borrow::<E>(encoder);
@@ -395,7 +400,7 @@ where
         .submit()
         .accepted()
         .map(drop)
-        .map_err(io::Error::other)?;
+        .map_err(Error::device("encoder"))?;
     launch.rows()
 }
 
@@ -403,7 +408,7 @@ async fn embed_frames<E, R>(
     encoder: &E,
     device: &mut Device,
     items: &[&Rows<bf16, Symbol<<E as encoder_model::Audio>::Samples>>],
-) -> io::Result<Vec<Rows<bf16, Symbol<<E as encoder_model::Encoder>::Text>>>>
+) -> Result<Vec<Rows<bf16, Symbol<<E as encoder_model::Encoder>::Text>>>, Error>
 where
     E: encoder_model::Encoder + encoder_model::Audio + Transfer<In<Hbm> = E> + Sync,
     R: AxisName + Send + Sync,
@@ -423,7 +428,7 @@ where
     .submit()
     .accepted()
     .map(drop)
-    .map_err(io::Error::other)?;
+    .map_err(Error::device("encoder"))?;
     launch.rows()
 }
 
@@ -438,7 +443,7 @@ impl<Text: M> Launch<Text> {
     fn new<R: AxisName, Input: M>(
         device: &mut Device,
         items: &[&Rows<bf16, Input>],
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         let row = Rows::<bf16, Input>::bytes();
         let ranges: Vec<Range<usize>> = (items.iter())
             .scan(0, |at, rows| {
@@ -447,15 +452,15 @@ impl<Text: M> Launch<Text> {
                 Some(start..*at)
             })
             .collect();
-        let input = HbmBuffer::alloc(device, R::SIZE * row).map_err(io::Error::other)?;
+        let input = HbmBuffer::alloc(device, R::SIZE * row).map_err(Error::device("encoder"))?;
         let mut targets = (ranges.iter())
             .map(|range| input.alias(range.start * row..range.end * row))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("encoder"))?;
         let sources = items.iter().map(|rows| rows.buffer());
         copy(&mut *device, sources.zip(&mut targets))?;
         let output = HbmBuffer::alloc(device, R::SIZE * Rows::<bf16, Text>::bytes())
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("encoder"))?;
         Ok(Self {
             input,
             output,
@@ -464,7 +469,7 @@ impl<Text: M> Launch<Text> {
         })
     }
 
-    fn rows(&self) -> io::Result<Vec<Rows<bf16, Text>>> {
+    fn rows(&self) -> Result<Vec<Rows<bf16, Text>>, Error> {
         (self.output_ranges.iter())
             .map(|range| Rows::new(&self.output, range.clone()))
             .collect()
@@ -480,7 +485,7 @@ fn output_buffers<Text: M>(
     device: &mut Device,
     counts: &[usize],
     launches: &[PackedLaunch],
-) -> io::Result<Vec<OutputSlot>> {
+) -> Result<Vec<OutputSlot>, Error> {
     let mut pieces = vec![0; counts.len()];
     for item in launches.iter().flat_map(|launch| &launch.items) {
         pieces[item.item] += 1;
@@ -492,20 +497,17 @@ fn output_buffers<Text: M>(
         .map(|(&count, pieces)| match (count, pieces) {
             (0, 0) => HbmBuffer::alloc(device, 0usize)
                 .map(|buffer| OutputSlot::Single(Some(buffer)))
-                .map_err(io::Error::other),
+                .map_err(Error::device("encoder")),
             (0, _) => panic!("zero-row encoder item must not have launch rows"),
             (_, 0) => panic!("non-empty encoder item has no launch rows"),
             (_, 1) => Ok(OutputSlot::Single(None)),
             (_, _) => {
                 let size = count.checked_mul(bytes).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "media output size overflows usize",
-                    )
+                    Error::InvalidInput("media output size overflows usize".into())
                 })?;
                 HbmBuffer::alloc(device, size)
                     .map(OutputSlot::Split)
-                    .map_err(io::Error::other)
+                    .map_err(Error::device("encoder"))
             }
         })
         .collect()
@@ -516,7 +518,7 @@ fn keep_rows<Text: M>(
     launch: &PackedLaunch,
     rows: Vec<Rows<bf16, Text>>,
     output: &mut [OutputSlot],
-) -> io::Result<()> {
+) -> Result<(), Error> {
     assert_eq!(
         launch.items.len(),
         rows.len(),
@@ -538,7 +540,7 @@ fn keep_rows<Text: M>(
                 // Split-item allocation checked count * row_bytes; launch ranges fit that count.
                 let start = item.rows.start * row_bytes;
                 let end = item.rows.end * row_bytes;
-                targets.push(buffer.alias(start..end).map_err(io::Error::other)?);
+                targets.push(buffer.alias(start..end).map_err(Error::device("encoder"))?);
                 sources.push(rows.into_buffer());
             }
         }
@@ -586,7 +588,6 @@ mod tests {
     use furiosa_opt_kernels::tensor::memory::Memory;
     use furiosa_opt_kernels::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
-    use std::io;
 
     axes![Width = 8];
     type Weight = HbmTensor<f32, Chip, m![Width]>;
@@ -678,7 +679,7 @@ mod tests {
 
         let mut slots = output_buffers::<m![4]>(&mut device, &counts, &packed)?;
         let output = HbmBuffer::alloc(&device, 5 * Rows::<bf16, m![4]>::bytes())
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("encoder"))?;
         let produced = vec![Rows::<bf16, m![4]>::new(&output, 0..5)?];
         keep_rows(&mut device, &packed[0], produced, &mut slots)?;
         let tensors = output_tensors::<m![4]>(slots, &counts)?;

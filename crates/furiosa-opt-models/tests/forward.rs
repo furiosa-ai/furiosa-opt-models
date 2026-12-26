@@ -8,7 +8,6 @@
 //! - A case's measured calls are `forward` spans of its `case` and `step`, in
 //!   `trace/<org>--<name>/forward.json`; kernel spans join them under `FURIOSA_OPT_PROFILE`.
 
-use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -131,7 +130,10 @@ fn measure((repo, revision): (&str, &str)) {
                     let _rows = model.forward(&mut device, &cache, &batch).await?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
-                    (device.synchronize().await).map_err(|error| Error::Io(io::Error::other(error)))
+                    (device.synchronize().await).map_err(|source| Error::Device {
+                        path: "device".into(),
+                        source,
+                    })
                 }
                 .instrument(span)
                 .await

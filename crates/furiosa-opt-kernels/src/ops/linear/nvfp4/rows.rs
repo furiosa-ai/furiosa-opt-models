@@ -365,7 +365,7 @@ where
         }
         // SAFETY: every slice holds the same broadcast value, so any partition names it.
         let scale: VrfTensor<f32, Chip, Clusters<O>, Reduced<I, O>, m![1 # 8]> =
-            unsafe { broadcast(device, self.contract.output.borrow()).reshape() };
+            unsafe { broadcast(device, self.contract.scale.borrow()).reshape() };
         let scaled = device
             .main
             .begin(sums.view())

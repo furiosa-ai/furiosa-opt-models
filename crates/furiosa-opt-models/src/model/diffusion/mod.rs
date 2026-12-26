@@ -19,9 +19,7 @@ pub use minimax_h3::runtime::{
     AudioOutput, Decoded, Encoded, HostOutput, Input as StepInput, Output as StepOutput,
     PreparedAudio, PreparedStep, PreparedText, PreparedVideo, VideoDecoding,
 };
-pub(crate) use work::Completion;
-#[doc(hidden)]
-pub use work::block_on;
+pub(crate) use work::{Completion, block_on};
 
 type Access = dyn for<'a> Fn(&'a mut (dyn FnMut(&mut Device) + 'a)) + Send + Sync;
 

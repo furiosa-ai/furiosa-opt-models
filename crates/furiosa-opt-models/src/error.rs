@@ -30,13 +30,21 @@ pub enum Error {
     },
     /// The caller passed an invalid shape, index, range, or option.
     InvalidInput(String),
-    /// A file, a transfer or a call failed; the kind tells a refused call from a failed one.
+    /// The operating system failed a file or another call, or memory ran out before any device
+    /// work. The kind `Other` is an inconsistency the engine found in its own work.
     Io(io::Error),
 }
 
+/// Unwraps a device failure that an `io::Error` carries.
 impl From<io::Error> for Error {
-    fn from(source: io::Error) -> Self {
-        Self::Io(source)
+    fn from(error: io::Error) -> Self {
+        match error.downcast() {
+            Ok(source) => Self::Device {
+                path: "kernel".into(),
+                source,
+            },
+            Err(error) => Self::Io(error),
+        }
     }
 }
 
@@ -62,6 +70,14 @@ impl From<furiosa_opt_kernels::Error> for Error {
 }
 
 impl Error {
+    /// Names `path` as the part whose device work failed, for `map_err`.
+    pub(crate) fn device(path: &'static str) -> impl FnOnce(furiosa_opt_std::Error) -> Self {
+        move |source| Self::Device {
+            path: path.into(),
+            source,
+        }
+    }
+
     /// `Missing` of `names`, each once, in the order they were first missed.
     pub fn missing(names: impl IntoIterator<Item = String>) -> Self {
         let mut seen = BTreeSet::new();
@@ -105,5 +121,27 @@ impl std::error::Error for Error {
             | Self::Unsupported { .. }
             | Self::InvalidInput(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+    use std::io;
+
+    /// `?` on an `io::Error` reports the device failure it carries as one, and keeps an
+    /// operating system failure.
+    #[test]
+    fn unwraps_a_carried_device_failure() {
+        let carried = io::Error::other(furiosa_opt_std::Error::Poisoned);
+        assert!(matches!(
+            Error::from(carried),
+            Error::Device {
+                source: furiosa_opt_std::Error::Poisoned,
+                ..
+            }
+        ));
+        let missing = Error::from(io::Error::from(io::ErrorKind::NotFound));
+        assert!(matches!(missing, Error::Io(error) if error.kind() == io::ErrorKind::NotFound));
     }
 }

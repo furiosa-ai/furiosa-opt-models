@@ -171,7 +171,7 @@ where
             T::to_dm(device, self.codes(), at),
             T::to_dm(device, self.scales(), at),
         );
-        let global: &Scale = self.contract.global.borrow();
+        let global: &Scale = self.contract.scale.borrow();
         let global: DmTensor<f32, m![1], T::Cluster, T::Slices, m![1 # 8]> =
             global.to_dm(&mut device.tdma);
         let global = scalar::register(device, &global);
@@ -336,13 +336,13 @@ mod tests {
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            Early {
-                input: W4A16,
-                global: HostTensor::<f32, m![1 # 8]>::from_vec(iter::once(global).chain([0.0; 7]))
+            Early::new(
+                W4A16,
+                HostTensor::<f32, m![1 # 8]>::from_vec(iter::once(global).chain([0.0; 7]))
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap(),
-            },
+            ),
         );
         let live = count(LIVE).to_hbm(&mut device.pdma).await.unwrap();
         let inputs = random(Sixteen::SIZE * I::SIZE, 0x0b5e_ed11);

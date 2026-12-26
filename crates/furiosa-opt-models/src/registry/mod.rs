@@ -6,7 +6,8 @@
 //! - `Implementation::listed` finds the first of some architecture names that the list holds, with
 //!   its implementations; `choose_decoder`, `choose_encoder` and `choose_diffusion` select the
 //!   entry of that kind that matches a checkpoint, from its config and names alone.
-//! - A refused name is `Unsupported`, an unknown one `InvalidData`.
+//! - A refused name is `Unsupported`; an unknown one is `InvalidData` from a config and
+//!   `InvalidInput` from a caller.
 
 pub(crate) mod erased;
 
@@ -19,9 +20,8 @@ use crate::model::diffusion::minimax_h3;
 use crate::model::encoder;
 use crate::tensor::{Delta, Lazy, Staged};
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
-use furiosa_opt_kernels::models::decoder::{Base, Classifier, Model, form, llama, qwen3};
+use furiosa_opt_kernels::models::decoder::{Base, Classifier, Model, Tiling, form, llama, qwen3};
 use furiosa_opt_kernels::models::vision_language::gemma4_unified;
-use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use serde_json::Value;
 use std::num::NonZeroUsize;
@@ -1169,14 +1169,12 @@ impl Implementation {
 }
 
 mod matchers {
-    use std::io;
-
     use crate::Error;
     use crate::checkpoint::Checkpoint;
     use crate::checkpoint::config::{
         Family,
         decoder::{self, Required},
-        kinds,
+        kinds, refusal_load,
     };
     use furiosa_opt_kernels::models::decoder::{form, llama};
     use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
@@ -1229,19 +1227,11 @@ mod matchers {
         }
         kinds::vision_language::gemma4_unified::parse_config(source.config())
             .map(|()| PREFIX)
-            .map_err(refusal)
+            .map_err(refusal_load)
     }
 
     fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
-        G::parse(config).map(drop).map_err(refusal)
-    }
-
-    fn refusal(error: io::Error) -> Error {
-        let (name, reason) = ("config.json".into(), error.to_string());
-        match error.kind() {
-            io::ErrorKind::Unsupported => Error::Unsupported { name, reason },
-            _ => Error::InvalidData { name, reason },
-        }
+        G::parse(config).map(drop).map_err(refusal_load)
     }
 }
 
@@ -1273,15 +1263,19 @@ pub(crate) fn resolve_architecture(
 
 /// Validate that `name` is a supported registry architecture and return its canonical spelling.
 pub(crate) fn listed_architecture(name: &str) -> Result<&'static str, Error> {
-    Implementation::listed(&[name]).map(|(listed, _)| listed)
+    match Implementation::listed(&[name]) {
+        Ok((listed, _)) => Ok(listed),
+        Err(Error::InvalidData { name, reason }) => {
+            Err(Error::InvalidInput(format!("{name}: {reason}")))
+        }
+        Err(error) => Err(error),
+    }
 }
 
-/// Parse a positive chip count, refusing zero as invalid data.
+/// Parse a positive chip count, refusing zero as invalid input.
 pub(crate) fn non_zero_chips(chips: usize) -> Result<NonZeroUsize, Error> {
-    NonZeroUsize::new(chips).ok_or_else(|| Error::InvalidData {
-        name: "chips".into(),
-        reason: "a model loads onto at least one chip".into(),
-    })
+    NonZeroUsize::new(chips)
+        .ok_or_else(|| Error::InvalidInput("chips: a model loads onto at least one chip".into()))
 }
 
 #[cfg(test)]
@@ -1301,7 +1295,6 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::HashSet;
     use std::convert::Infallible;
-    use std::io;
 
     /// A decoder that serves the checkpoints whose config's `size` is its size or `every`: a
     /// hidden-row decoder when large, a token decoder when small.
@@ -1368,7 +1361,7 @@ mod tests {
             _: &mut Blocks<KvHeads, Head>,
             _: Plan<'_, Infallible>,
             _: Tiling,
-        ) -> io::Result<Rows<i32, m![1]>> {
+        ) -> Result<Rows<i32, m![1]>, Error> {
             unreachable!("a registry test calls no decoder")
         }
     }

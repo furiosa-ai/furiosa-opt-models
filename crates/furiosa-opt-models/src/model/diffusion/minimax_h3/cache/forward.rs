@@ -14,7 +14,7 @@ use crate::model::{
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{denoiser::DEPTH, embeddings::Chips};
 use furiosa_opt_std::prelude::*;
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 impl<
     R: AxisName + Send + Sync,
@@ -38,10 +38,15 @@ impl<
         audio: Audio<A>,
         mut decide: F,
     ) -> Result<(Flight<Workspace<R, K, T, A, V>>, Arc<Retained<R>>), Error> {
-        times.ready().await.map_err(io::Error::other)?;
-        video.ready().await.map_err(io::Error::other)?;
-        audio.ready().await.map_err(io::Error::other)?;
-        state.text.rows.ready().await.map_err(io::Error::other)?;
+        times.ready().await.map_err(Error::device("denoiser"))?;
+        video.ready().await.map_err(Error::device("denoiser"))?;
+        audio.ready().await.map_err(Error::device("denoiser"))?;
+        state
+            .text
+            .rows
+            .ready()
+            .await
+            .map_err(Error::device("denoiser"))?;
 
         let has_previous = previous.is_some();
         let cache = match previous {
@@ -122,14 +127,14 @@ impl<
                     .submit()
                     .accepted()
                     .map(Completion::new)
-                    .map_err(io::Error::other)?,
+                    .map_err(Error::device("denoiser"))?,
                 );
                 flight.submitted(Arc::clone(&accepted));
                 Ok(accepted)
             })?;
             // End the device reader before either downloading totals or overwriting the
             // previous probe. The flight keeps the totals and both row owners throughout DMA.
-            totals_done.ended().await.map_err(io::Error::other)?;
+            totals_done.ended().await.map_err(flight::failed)?;
             Some(self.device().with_device(|device| {
                 let work = flight.held_mut();
                 let distance = block_on(
@@ -138,7 +143,7 @@ impl<
                         .to_host::<m![{ Chips }, 1 # 8]>(&mut device.pdma)
                         .into_future(),
                 )
-                .map_err(io::Error::other)?
+                .map_err(Error::device("denoiser"))?
                 .into_vec();
                 let norm = block_on(
                     work.totals
@@ -146,7 +151,7 @@ impl<
                         .to_host::<m![{ Chips }, 1 # 8]>(&mut device.pdma)
                         .into_future(),
                 )
-                .map_err(io::Error::other)?
+                .map_err(Error::device("denoiser"))?
                 .into_vec();
                 Ok(Statistics {
                     distance: std::array::from_fn(|chip| distance[chip * 8]),
@@ -155,7 +160,7 @@ impl<
             })?)
         } else {
             // Fresh retained storage has no readable probe or residual yet.
-            probe_done.ended().await.map_err(io::Error::other)?;
+            probe_done.ended().await.map_err(flight::failed)?;
             None
         };
         let requested_compute = decide(statistics)?;
@@ -196,7 +201,7 @@ impl<
                     .submit()
                     .accepted()
                     .map(Completion::new)
-                    .map_err(io::Error::other)?,
+                    .map_err(Error::device("denoiser"))?,
                 );
                 flight.submitted(accepted);
                 Ok(())
@@ -222,7 +227,7 @@ impl<
                     .submit()
                     .accepted()
                     .map(Completion::new)
-                    .map_err(io::Error::other)?,
+                    .map_err(Error::device("denoiser"))?,
                 );
                 flight.submitted(accepted);
                 Ok(())
@@ -247,7 +252,7 @@ impl<
                 .submit()
                 .accepted()
                 .map(Completion::new)
-                .map_err(io::Error::other)?,
+                .map_err(Error::device("denoiser"))?,
             );
             flight.submitted(accepted);
             Ok(())

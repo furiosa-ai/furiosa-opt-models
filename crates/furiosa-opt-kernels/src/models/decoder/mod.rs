@@ -7,16 +7,22 @@
 //! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and its state.
 
 use crate::Module;
+#[doc(inline)]
+pub use crate::modules::attention::key_value::History;
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::language::Greedy;
 #[doc(inline)]
-pub use crate::modules::lora::RANK;
+pub use crate::modules::lora::{RANK, Rank, States};
 use crate::modules::parallel::RowParallel;
 use crate::ops;
 use crate::ops::attention::Strategy;
 #[doc(inline)]
-pub use crate::ops::attention::full::paged::Tiling;
+pub use crate::ops::attention::full::paged::{Tiling, chunks::Masks};
 use crate::ops::collective::AllGather;
+#[doc(inline)]
+pub use crate::ops::index::table::{BlockIndex, FIELDS};
+#[doc(inline)]
+pub use crate::ops::linear::affine::{COLUMNS, Columns};
 use crate::ops::linear::{self, fp8};
 #[doc(inline)]
 pub use crate::ops::pointwise::multiply::Temperature;
@@ -345,39 +351,34 @@ where
 /// A projection's parameter form: the leaf that projects `In`-wide rows to `Out` features of
 /// scalar `D` on chips `Chips`, its weight's stored values held as `V` and its other leaves in
 /// memory `X`. A form without a scalar or chip choice ignores them.
-///
-/// A head-major decoder layer binds its six projections through the form's own items, each over
-/// the axes it projects and the memory `X` of its leaves; a form without them leaves an
-/// uninhabited type.
 pub trait Form: 'static {
     /// The scalar a weight stores its values in: BF16 values, or the codes its scales restore.
     type Stored: MaterializableScalar;
 
     type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V>;
-
-    /// The projection of `Hidden` rows to `Heads` query heads of `Head` features.
-    type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = Absent;
-
-    /// The projection of `Hidden` rows to `Heads` key heads of `Head` features.
-    type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = Absent;
-
-    /// The projection of `Hidden` rows to `Heads` value heads of `Head` features.
-    type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = Absent;
-
-    /// The projection of the attended `Queries` features back to `Hidden` rows.
-    type Output<Queries: AxisName, Hidden: AxisName, X: Memory> = Absent;
-
-    /// The packed gate and up projections of `Hidden` rows to `Intermediate` features each.
-    type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> = Absent;
-
-    /// The projection of `Intermediate` features back to `Hidden` rows.
-    type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> = Absent;
 }
 
-/// The projection a [`Form`] does not provide: no value has this type, so no tree holds one.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Absent {}
+/// A [`Form`] that also binds the six projections of a head-major decoder layer, each over the
+/// axes it projects and the memory `X` of its leaves.
+pub trait HeadMajorForm: Form {
+    /// The projection of `Hidden` rows to `Heads` query heads of `Head` features.
+    type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory>;
+
+    /// The projection of `Hidden` rows to `Heads` key heads of `Head` features.
+    type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory>;
+
+    /// The projection of `Hidden` rows to `Heads` value heads of `Head` features.
+    type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory>;
+
+    /// The projection of the attended `Queries` features back to `Hidden` rows.
+    type Output<Queries: AxisName, Hidden: AxisName, X: Memory>;
+
+    /// The packed gate and up projections of `Hidden` rows to `Intermediate` features each.
+    type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory>;
+
+    /// The projection of `Intermediate` features back to `Hidden` rows.
+    type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory>;
+}
 
 /// The projection in form `F` whose weight a checkpoint stores as one `[Out, In]` tensor, every
 /// leaf in memory `X`.
@@ -390,7 +391,7 @@ pub type Projection<F, In, Out, D = bf16, Chips = Chip, X = Hbm> = <F as Form>::
     <X as Memory>::Tensor<<F as Form>::Stored, Chips, m![Out, In]>,
 >;
 
-pub(crate) trait SliceForm: Form {
+pub(crate) trait SliceForm: HeadMajorForm {
     fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: StackedMemory, const N: usize>(
         from: &Self::Query<Hidden, Heads, Head, Layered<N, X>>,
         index: usize,
@@ -425,7 +426,8 @@ pub(crate) trait SliceForm: Form {
 /// The projection parameter forms a checkpoint can store.
 pub mod form {
     use super::{
-        Form, Layered, Memory, PhantomData, Projection, SliceForm, StackedMemory, fp8, linear,
+        Form, HeadMajorForm, Layered, Memory, PhantomData, Projection, SliceForm, StackedMemory,
+        fp8, linear,
     };
     use crate::ops::linear::{output, query};
     use crate::ops::swiglu;
@@ -494,11 +496,13 @@ pub mod form {
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             linear::Affine<V, ()>;
+    }
 
+    impl HeadMajorForm for Affine {
         type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             linear::Affine<X::Tensor<bf16, Chip, m![Heads, Head, Hidden]>, ()>;
         type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<(X::Tensor<bf16, Chip, m![Heads, Head, Hidden]>, ()), ()>;
+            linear::Affine<X::Tensor<bf16, Chip, m![Heads, Head, Hidden]>, ()>;
         type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             Self::Key<Hidden, Heads, Head, X>;
         type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
@@ -541,7 +545,7 @@ pub mod form {
             from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
             index: usize,
         ) -> Self::Key<Hidden, Heads, Head, Hbm> {
-            linear::Affine::new((X::slice(&from.weight.0, index), ()), ())
+            linear::Affine::new(X::slice(&from.weight, index), ())
         }
 
         fn value<
@@ -584,7 +588,9 @@ pub mod form {
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             fp8::ChannelScaled<In, Out, X>;
+    }
 
+    impl HeadMajorForm for ChannelScaled {
         type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             query::matrix::ChannelScaled<Hidden, Heads, Head, X>;
         type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
@@ -698,6 +704,9 @@ pub mod form {
                 >,
                 (),
             >;
+    }
+
+    impl HeadMajorForm for TokenScaled {
         type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             linear::Affine<query::fp8::channel::WeightsIn<Hidden, Heads, Head, X>, ()>;
         type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
@@ -804,7 +813,9 @@ pub mod form {
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             tensor::quant::BlockScaled<In, Out, f8e4m3, f32, Scales<In, Out>, Block, Chips, X>;
+    }
 
+    impl HeadMajorForm for BlockScaled {
         /// Each run of heads spread over the slices, the values' with their heads' scales (the head
         /// norms cancel the queries' and keys'), in memory `X`.
         type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =

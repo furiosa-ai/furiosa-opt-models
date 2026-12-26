@@ -1,10 +1,8 @@
 //! Engine-owned joint request with model-checked numerical metadata.
 
 use crate::Error;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::Plan;
-use furiosa_opt_kernels::ops::{index::packed::RowInputs, rotary::Rotation};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{Rotation, RowInputs, packing::Plan};
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 pub(super) use furiosa_opt_kernels::models::diffusion::minimax_h3::request::{Inputs, Prepared};
 
@@ -27,15 +25,15 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Request<R,
         let low = low
             .to_hbm(&mut device.pdma)
             .await
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("pipeline"))?;
         let high = high
             .to_hbm(&mut device.pdma)
             .await
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("pipeline"))?;
         let visible = visible
             .to_hbm(&mut device.pdma)
             .await
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("pipeline"))?;
         let inputs = Inputs::new(blocks, rows, Rotation { low, high }, visible);
         Ok(Self { plan, inputs })
     }

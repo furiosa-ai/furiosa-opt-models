@@ -9,7 +9,7 @@
 //!   must agree.
 
 use super::{Positive, refuse};
-use furiosa_opt_kernels::ops::pointwise::multiply::Temperature;
+use furiosa_opt_kernels::models::decoder::Temperature;
 use furiosa_opt_kernels::ops::rotary::PairFrequencies;
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;

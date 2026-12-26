@@ -409,8 +409,10 @@ impl Output {
         let [video, audio]: [HbmBuffer; 2] = rows
             .try_into()
             .map_err(|_| io::Error::other("H3 heads returned an invalid media output count"))?;
-        let video = denoiser::Video::<VideoRows>::try_from(video).map_err(io::Error::other)?;
-        let audio = denoiser::Audio::<AudioRows>::try_from(audio).map_err(io::Error::other)?;
+        let video =
+            denoiser::Video::<VideoRows>::try_from(video).map_err(Error::device("pipeline"))?;
+        let audio =
+            denoiser::Audio::<AudioRows>::try_from(audio).map_err(Error::device("pipeline"))?;
         call.state.video.download(call.owner.device(), video)?;
         call.state.audio.download(call.owner.device(), audio)?;
         let video = call.layout.gather::<VideoRows>(
@@ -732,7 +734,7 @@ impl Staging {
             // Allocate the device target before copying from the reusable pinned host rows.
             // DMA completes synchronously with both source and target owners still alive.
             let mut target = HbmTensor::<f32, Chips, m![R, W]>::alloc(device)
-                .map_err(io::Error::other)?
+                .map_err(Error::device("pipeline"))?
                 .into_buffer();
             block_on(
                 self.rows
@@ -740,8 +742,8 @@ impl Staging {
                     .output(&mut target)
                     .into_future(),
             )
-            .map_err(io::Error::other)?;
-            Ok(HbmTensor::try_from(target).map_err(io::Error::other)?)
+            .map_err(Error::device("pipeline"))?;
+            HbmTensor::try_from(target).map_err(Error::device("pipeline"))
         })
     }
 
@@ -762,28 +764,28 @@ impl Staging {
                     .output(&mut host)
                     .into_future(),
             )
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("pipeline"))?;
             Ok(())
         })?;
         self.velocities = Some(host);
         Ok(())
     }
 
-    fn values(&self) -> io::Result<&[f32]> {
+    fn values(&self) -> Result<&[f32], Error> {
         let host = self
             .velocities
             .as_ref()
             .expect("successful completed download");
         bytemuck::try_cast_slice::<u8, f32>(host)
-            .map_err(|error| io::Error::other(format!("pinned FP32 velocities: {error:?}")))
+            .map_err(|error| io::Error::other(format!("pinned FP32 velocities: {error:?}")).into())
     }
 }
 
-fn pinned<R: AxisName, W: AxisName>() -> io::Result<HostBuffer> {
+fn pinned<R: AxisName, W: AxisName>() -> Result<HostBuffer, Error> {
     HostTensor::<f32, m![{ Chips }, R, W]>::zero()
         .pinned()
         .map(HostTensor::into_buffer)
-        .map_err(io::Error::other)
+        .map_err(Error::device("pipeline"))
 }
 
 fn upload_times(device: &SharedDevice, times: [f32; 2]) -> Result<denoiser::Times, Error> {
@@ -794,13 +796,13 @@ fn upload_times(device: &SharedDevice, times: [f32; 2]) -> Result<denoiser::Time
     values[8] = times[1];
     let host = HostTensor::<f32, m![{ Symbol<Rows<64>> }, 1 # 8]>::from_vec(values);
     device.with_device(|device| {
-        let mut target = denoiser::Times::alloc(device).map_err(io::Error::other)?;
+        let mut target = denoiser::Times::alloc(device).map_err(Error::device("pipeline"))?;
         block_on(
             host.to_hbm(&mut device.pdma)
                 .output(&mut target)
                 .into_future(),
         )
-        .map_err(io::Error::other)?;
+        .map_err(Error::device("pipeline"))?;
         Ok(target)
     })
 }

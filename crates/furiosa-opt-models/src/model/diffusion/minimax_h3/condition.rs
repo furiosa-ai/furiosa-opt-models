@@ -63,7 +63,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                     &HbmTensor<i32, Chips, m![{ Symbol<Span<N, N>> }]>,
                 ),
             )>::load(forward, device)
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("text conditioner"))?;
             Loadable::<(
                 &mut Device,
                 &kernel::RefinerLayer<'_, '_>,
@@ -75,11 +75,11 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                     ),
                 ),
             )>::load(forward, device)
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("text conditioner"))?;
             Loadable::<(&mut Device, &kernel::RefinerNorm<'_, '_>, &Hidden<N>)>::load(
                 forward, device,
             )
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("text conditioner"))?;
             Ok(())
         })?;
         Ok(Self {
@@ -99,7 +99,9 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 .with_device(|device| block_on(prepared.upload(device)))?,
         );
         for row in metadata.rows.iter() {
-            row.ready().await.map_err(io::Error::other)?;
+            row.ready()
+                .await
+                .map_err(Error::device("text conditioner"))?;
         }
         let workspace = self
             .device
@@ -161,15 +163,18 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
         })?;
         let hidden = completed(flight).await?;
         let refined: Hidden<N> = alias(&hidden, ..)?;
-        refined.ready().await.map_err(io::Error::other)?;
+        refined
+            .ready()
+            .await
+            .map_err(Error::device("text conditioner"))?;
         let refined = self.device.with_device(|device| {
-            Ok(block_on(
+            block_on(
                 refined
                     .to_host::<m![{Chips},{Symbol<Span<N,N>>},Width]>(&mut device.pdma)
                     .into_future(),
             )
             .map(HostTensor::into_vec)
-            .map_err(io::Error::other)?)
+            .map_err(Error::device("text conditioner"))
         })?;
         // Every chip refines the same prompt. Copy valid tokens from the first replica into
         // chip-local text parts, leaving every non-token row zero.
@@ -190,12 +195,12 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             }
         }
         let rows = self.device.with_device(|device| {
-            Ok(block_on(
+            block_on(
                 HostTensor::<bf16, m![{ Chips }, T, Width]>::from_vec(parts)
                     .to_hbm(&mut device.pdma)
                     .into_future(),
             )
-            .map_err(io::Error::other)?)
+            .map_err(Error::device("text conditioner"))
         })?;
         Ok(Text { plan, rows })
     }
@@ -211,9 +216,9 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                     .map(|_| {
                         <HbmTensor<bf16, Chips, m![Encoded]> as furiosa_opt_std::runtime::DeviceOutput>::alloc(device)
                             .map(HbmTensor::into_buffer)
-                            .map_err(io::Error::other)
+                            .map_err(Error::device("text conditioner"))
                     })
-                    .collect::<io::Result<Vec<_>>>()?;
+                    .collect::<Result<Vec<_>, Error>>()?;
                 let metadata = block_on(Prepared::<N>::new(plan, rows)?.upload(device))?;
                 Workspace::allocate(device, Arc::new(metadata))
             })
@@ -242,7 +247,7 @@ impl<const N: usize> Workspace<N> {
         let row = || {
             Hidden::<N>::alloc(device)
                 .map(HbmTensor::into_buffer)
-                .map_err(io::Error::other)
+                .map_err(Error::device("text conditioner"))
         };
         Ok(Self {
             metadata,
@@ -269,7 +274,7 @@ impl<const N: usize> Prepared<N> {
             .into_iter()
             .map(HbmTensor::try_from)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(io::Error::other)?
+            .map_err(Error::device("text conditioner"))?
             .into();
         let offsets = (0..N)
             .map(|row| {
@@ -291,12 +296,12 @@ impl<const N: usize> Prepared<N> {
         let zero: HbmTensor<bf16, Chips, m![Encoded]> = HostTensor::<bf16, m![Encoded]>::zero()
             .to_hbm(&mut device.pdma)
             .await
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("text conditioner"))?;
         self.rows.extend([zero]);
         let offsets = HostTensor::<i32, m![{Symbol<Span<N,N>>}]>::from_vec(self.offsets)
             .to_hbm(&mut device.pdma)
             .await
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("text conditioner"))?;
         let keys = RefinerKeys::SIZE * flash::Span::SIZE;
         let visible =
             HostTensor::<bf16, m![{Symbol<RefinerKeys>},{Symbol<flash::Span>}]>::from_vec(
@@ -304,7 +309,7 @@ impl<const N: usize> Prepared<N> {
             )
             .to_hbm(&mut device.pdma)
             .await
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("text conditioner"))?;
         // The refiner repeats its initialized text envelope across three spans. A short prompt
         // changes visibility inside that envelope while the key work extent stays full.
         let bound = flash::KeyCount::upload(device, keys).await?;

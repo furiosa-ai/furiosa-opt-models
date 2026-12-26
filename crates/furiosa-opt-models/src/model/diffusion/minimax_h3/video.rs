@@ -35,11 +35,10 @@ impl Input {
         values: Vec<f32>,
         frame_num: Option<usize>,
         process_image: bool,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         let invalid = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "decode_base requires float32 [1,24,37,48,84], frame_num in 1..=124 and process_image=False",
+            Error::InvalidInput(
+                "decode_base requires float32 [1,24,37,48,84], frame_num in 1..=124 and process_image=False".into(),
             )
         };
         if shape != video::tiling::LATENT_SHAPE || process_image {
@@ -81,7 +80,7 @@ impl Decoder {
                 &&video::Decoder<Chips, &Hbm>,
                 (&video::Latent, &video::LayerContext<'_>, &mut DecoderState),
             )>::load(forward, device)
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("video decoder"))?;
             load_context(device).map(Arc::new)
         })?;
         Ok(Self {
@@ -99,18 +98,18 @@ impl Decoder {
             .low
             .ready()
             .await
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("video decoder"))?;
         self.context
             .rotation
             .high
             .ready()
             .await
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("video decoder"))?;
         self.context
             .visible
             .ready()
             .await
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("video decoder"))?;
         let workspace = Arc::new(
             self.device
                 .with_device(|device| Workspace::allocate(device, Arc::clone(&self.context)))?,
@@ -144,7 +143,7 @@ impl Decoder {
 
     fn upload(&self, packed: video::tiling::Packed, target: &HbmBuffer) -> Result<(), Error> {
         let source = packed.into_buffer();
-        let mut target = target.alias(..).map_err(io::Error::other)?;
+        let mut target = target.alias(..).map_err(Error::device("video decoder"))?;
         self.device.with_device(|device| {
             block_on(
                 source
@@ -152,7 +151,7 @@ impl Decoder {
                     .output(&mut target)
                     .into_future(),
             )
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("video decoder"))?;
             Ok(())
         })
     }
@@ -169,7 +168,7 @@ impl Decoder {
                 io::Error::other("H3 video decoder returned an invalid output count")
             })?;
         let source = video::Pixels::<Chips>::try_from(pixels)
-            .map_err(io::Error::other)?
+            .map_err(Error::device("video decoder"))?
             .into_buffer();
         self.device.with_device(|device| {
             // Retain the device pixel allocation until DMA completes. This synchronous
@@ -181,12 +180,12 @@ impl Decoder {
                     .output(&mut *host)
                     .into_future(),
             )
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("video decoder"))?;
             Ok(())
         })?;
         let values = bytemuck::try_cast_slice::<u8, f32>(host)
             .map_err(|error| io::Error::other(format!("pinned H3 video pixels: {error:?}")))?;
-        Ok(stitch.accept(group, values)?)
+        stitch.accept(group, values)
     }
 
     /// Size the actual queued workspace with both input slots and both pixel groups held.
@@ -205,7 +204,10 @@ impl Decoder {
         slot: usize,
     ) -> Result<Flight<Arc<Workspace>>, Error> {
         let input: video::Latent = alias(&workspace.inputs[slot], ..)?;
-        input.ready().await.map_err(io::Error::other)?;
+        input
+            .ready()
+            .await
+            .map_err(Error::device("video decoder"))?;
         let mut flight = Flight::new(workspace, 1);
         self.device.with_device(|device| {
             let model = borrow::<video::Decoder>(&self.model);
@@ -294,12 +296,12 @@ impl Workspace {
         let input = || {
             video::Latent::<Chips>::alloc(device)
                 .map(HbmTensor::into_buffer)
-                .map_err(io::Error::other)
+                .map_err(Error::device("video decoder"))
         };
         let pixels = || {
             video::Pixels::<Chips>::alloc(device)
                 .map(HbmTensor::into_buffer)
-                .map_err(io::Error::other)
+                .map_err(Error::device("video decoder"))
         };
         Ok(Self {
             inputs: [input()?, input()?],
@@ -409,7 +411,7 @@ mod tests {
             let error = Input::new(shape, values.to_vec(), frames, process_image)
                 .err()
                 .unwrap();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(matches!(error, Error::InvalidInput(_)));
             assert_eq!(
                 error.to_string(),
                 "decode_base requires float32 [1,24,37,48,84], frame_num in 1..=124 and process_image=False"

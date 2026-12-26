@@ -92,7 +92,7 @@ impl Completion {
 /// Polls `future` on this thread until completion, parking between wakes.
 ///
 /// Each call owns its notification state so a nested wait cannot consume its caller's wake.
-pub fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     #[derive(Default)]
     struct Notify {
         pending: Mutex<bool>,

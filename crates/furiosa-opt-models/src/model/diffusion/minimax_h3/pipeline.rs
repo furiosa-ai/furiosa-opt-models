@@ -15,7 +15,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio as model_audio, denoiser as model_denoiser, video as model_video,
 };
 use furiosa_opt_std::prelude::*;
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 /// HBM denoiser and decoder weights, streamed encoder, and their shared device context.
 pub(super) struct Pipeline<const N: usize, R, K, T: AxisName, A, V> {
@@ -47,11 +47,9 @@ impl<
         limits: text::Limits,
     ) -> Result<Arc<Self>, Error> {
         if prepared.text.capacity() != N {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "prepared encoder capacity differs from the compiled pipeline",
-            )
-            .into());
+            return Err(Error::InvalidInput(
+                "prepared encoder capacity differs from the compiled pipeline".into(),
+            ));
         }
         let capacity = Capacity::new(N)?;
         let envelope = Envelope::<R, K>::new(capacity)?;
@@ -93,7 +91,7 @@ impl<
                     .to_hbm(&mut device.pdma)
                     .into_future(),
             )
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("pipeline"))?;
             denoiser::State::new(
                 request,
                 condition::Text {
@@ -154,12 +152,13 @@ impl<
         self.device.with_device(|device| {
             let sources = rows
                 .iter()
-                .map(|row| row.slice(0..1, ..).map_err(io::Error::other))
-                .collect::<io::Result<Vec<_>>>()?;
+                .map(|row| row.slice(0..1, ..).map_err(Error::device("pipeline")))
+                .collect::<Result<Vec<_>, Error>>()?;
             let copies = sources
                 .into_iter()
                 .zip(bytes.chunks_exact_mut(bytes_per_row));
-            block_on(device.pdma.to_host(copies).into_future()).map_err(io::Error::other)?;
+            block_on(device.pdma.to_host(copies).into_future())
+                .map_err(Error::device("pipeline"))?;
             Ok(())
         })?;
         Ok(bytes
@@ -187,15 +186,15 @@ impl<
         let encoded = self.device.with_device(|device| {
             let source = HostBuffer::from(bf16::to_buf(encoded).repeat(PARTS));
             let buffer = block_on(source.to_hbm(&mut device.pdma).into_future())
-                .map_err(io::Error::other)?;
+                .map_err(Error::device("pipeline"))?;
             let bytes = Condition::SIZE * std::mem::size_of::<bf16>();
-            Ok((0..plan.text_tokens())
+            (0..plan.text_tokens())
                 .map(|row| {
                     buffer
                         .alias(row * bytes..(row + 1) * bytes)
-                        .map_err(io::Error::other)
+                        .map_err(Error::device("pipeline"))
                 })
-                .collect::<io::Result<Vec<_>>>()?)
+                .collect::<Result<Vec<_>, _>>()
         })?;
         self.finish_preparation(lease, prepared, encoded).await
     }

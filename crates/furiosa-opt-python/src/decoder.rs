@@ -823,13 +823,13 @@ impl Cache {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct AdapterSpec {
-    load: decoder::Loader,
+    loader: decoder::AdapterLoader,
 }
 
 impl AdapterSpec {
     /// The adapters of `model`; none when its calls run none.
     pub(super) fn of<M>(model: &decoder::Decoder<M>) -> Option<Self> {
-        model.adapters().map(|load| Self { load })
+        model.adapters().map(|loader| Self { loader })
     }
 }
 
@@ -875,8 +875,9 @@ impl Adapter {
         checkpoint: &Checkpoint,
     ) -> Result<Self, Error> {
         let inner = py.detach(|| {
+            let adapter = spec.loader.load(&checkpoint.0)?;
             let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            (spec.load)(&checkpoint.0, &mut context.device)
+            adapter.to_hbm(&mut context.device)
         })?;
         Ok(Self {
             inner,

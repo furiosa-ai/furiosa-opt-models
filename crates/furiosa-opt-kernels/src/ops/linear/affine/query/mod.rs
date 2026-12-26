@@ -91,8 +91,8 @@ mod tests {
 
     type Matrices = Projection<
         Affine<Dense<H, QueryHeads, Head>, ()>,
-        Affine<(Dense<H, KvHeads, Head>, ()), ()>,
-        Affine<(Dense<H, KvHeads, Head>, ()), ()>,
+        Affine<Dense<H, KvHeads, Head>, ()>,
+        Affine<Dense<H, KvHeads, Head>, ()>,
     >;
     type Quantized = Projection<
         Affine<super::fp8::Weights<H, QueryHeads, Head, Cancelled>, ()>,
@@ -247,8 +247,8 @@ mod tests {
             }
             Projection {
                 query: Affine::new(upload::<QueryHeads>(device, self.logical(0)).await, ()),
-                key: Affine::new((upload::<KvHeads>(device, self.logical(1)).await, ()), ()),
-                value: Affine::new((upload::<KvHeads>(device, self.logical(2)).await, ()), ()),
+                key: Affine::new(upload::<KvHeads>(device, self.logical(1)).await, ()),
+                value: Affine::new(upload::<KvHeads>(device, self.logical(2)).await, ()),
             }
         }
 
@@ -308,8 +308,8 @@ mod tests {
     /// The dense projections of `Q` query heads over the key and value heads.
     type Heads<Q> = Projection<
         Affine<Dense<Narrow, Q, Head>, ()>,
-        Affine<(Dense<Narrow, KvHeads, Head>, ()), ()>,
-        Affine<(Dense<Narrow, KvHeads, Head>, ()), ()>,
+        Affine<Dense<Narrow, KvHeads, Head>, ()>,
+        Affine<Dense<Narrow, KvHeads, Head>, ()>,
     >;
     /// A launch's queries, `G` for each key and value head, as attention reads them.
     type Grouped<G> = HbmTensor<bf16, Chip, m![All, KvHeads, G, Head]>;
@@ -637,8 +637,8 @@ mod tests {
         }
         let projection: Heads<Q> = Projection {
             query: Affine::new(upload::<Q>(device, &weights[0]).await, ()),
-            key: Affine::new((upload::<KvHeads>(device, &weights[1]).await, ()), ()),
-            value: Affine::new((upload::<KvHeads>(device, &weights[2]).await, ()), ()),
+            key: Affine::new(upload::<KvHeads>(device, &weights[1]).await, ()),
+            value: Affine::new(upload::<KvHeads>(device, &weights[2]).await, ()),
         };
         async fn norm(device: &mut Device, gain: &[bf16]) -> Norm {
             let replicated = gain.repeat(head::Replica::SIZE);

@@ -10,7 +10,9 @@ use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Layered, Memory, StackedTensor};
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quant::fp8;
-use furiosa_opt_kernels::tensor::quant::nvfp4::{self, Early, Held, Late, Summed, W4A4, W4A16};
+use furiosa_opt_kernels::tensor::quant::nvfp4::{
+    self, Early, GlobalScale, Held, Late, Summed, W4A4, W4A16,
+};
 use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
 use furiosa_opt_kernels::tensor::quant::{BlockScaled, ProjectionPart};
 use furiosa_opt_std::prelude::*;
@@ -905,93 +907,28 @@ impl<const N: usize> Transfer for W4A4<Layered<N, Hbm>> {
     }
 }
 
+fn load_global_scale<A: Load, Mode, X: Memory>(
+    loader: &mut Loader<'_>,
+) -> Result<GlobalScale<A, Mode, X>, Error>
+where
+    Held<X>: Load,
+{
+    loader.strict(|l| {
+        let mut children = Children::default();
+        let input = children.ask(l.field("input", "", A::load))?;
+        let scale = children.ask(l.field("scale", "weight_global_scale", Held::<X>::load))?;
+        children
+            .node(input.zip(scale))
+            .map(|(input, scale)| GlobalScale::new(input, scale))
+    })
+}
+
 impl<A: Load, X: Memory> Load for Early<A, X>
 where
     Held<X>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let input = children.ask(l.field("input", "", A::load))?;
-            let global = children.ask(l.field("global", "weight_global_scale", Held::<X>::load))?;
-            children
-                .node(input.zip(global))
-                .map(|(input, global)| Self { input, global })
-        })
-    }
-}
-
-impl<A: Transfer> Transfer for Early<A, Hbm> {
-    type In<X: Memory> = Early<A::In<X>, X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
-        let global = path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.global, op, p)
-        })?;
-        Ok(Early { input, global })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("input", |p| {
-            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
-        })?;
-        path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })
-    }
-}
-
-impl<A: Transfer, const N: usize> Transfer for Early<A, Layered<N, Hbm>> {
-    type In<X: Memory> = Early<A::In<X>, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
-        let global = path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, O>(
-                &from.global,
-                op,
-                p,
-            )
-        })?;
-        Ok(Early { input, global })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("input", |p| {
-            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
-        })?;
-        path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })
+        load_global_scale(loader)
     }
 }
 
@@ -1000,88 +937,7 @@ where
     Held<X>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let input = children.ask(l.field("input", "", A::load))?;
-            let global = children.ask(l.field("global", "weight_global_scale", Held::<X>::load))?;
-            children
-                .node(input.zip(global))
-                .map(|(input, global)| Self { input, global })
-        })
-    }
-}
-
-impl<A: Transfer> Transfer for Summed<A, Hbm> {
-    type In<X: Memory> = Summed<A::In<X>, X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
-        let global = path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.global, op, p)
-        })?;
-        Ok(Summed { input, global })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("input", |p| {
-            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
-        })?;
-        path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })
-    }
-}
-
-impl<A: Transfer, const N: usize> Transfer for Summed<A, Layered<N, Hbm>> {
-    type In<X: Memory> = Summed<A::In<X>, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
-        let global = path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, O>(
-                &from.global,
-                op,
-                p,
-            )
-        })?;
-        Ok(Summed { input, global })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("input", |p| {
-            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
-        })?;
-        path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })
+        load_global_scale(loader)
     }
 }
 
@@ -1092,8 +948,8 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let input = l.field("input", "", W4A16::load)?;
-            let output = l.field("output", "weight_scale_2", Held::<X>::load)?;
-            Ok(Self { input, output })
+            let scale = l.field("scale", "weight_scale_2", Held::<X>::load)?;
+            Ok(Self::new(input, scale))
         })
     }
 }
@@ -1126,16 +982,13 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (output, global, restore) = load_triple(loader, late_w4a4_reader)?;
-        Ok(Self {
-            input: W4A4 { global, restore },
-            output,
-        })
+        let (scale, global, restore) = load_triple(loader, late_w4a4_reader)?;
+        Ok(Self::new(W4A4 { global, restore }, scale))
     }
 }
 
-impl<A: Transfer> Transfer for Late<A, Hbm> {
-    type In<X: Memory> = Late<A::In<X>, X>;
+impl<A: Transfer, Mode> Transfer for GlobalScale<A, Mode, Hbm> {
+    type In<X: Memory> = GlobalScale<A::In<X>, Mode, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -1143,10 +996,10 @@ impl<A: Transfer> Transfer for Late<A, Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<To>, Error> {
         let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
-        let output = path.push("output", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.output, op, p)
+        let scale = path.push("scale", |p| {
+            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.scale, op, p)
         })?;
-        Ok(Late { input, output })
+        Ok(GlobalScale::new(input, scale))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
@@ -1158,10 +1011,10 @@ impl<A: Transfer> Transfer for Late<A, Hbm> {
         path.push("input", |p| {
             A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
         })?;
-        path.push("output", |p| {
+        path.push("scale", |p| {
             <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.output,
-                &patch.output,
+                &mut target.scale,
+                &patch.scale,
                 op,
                 p,
             )
@@ -1169,8 +1022,8 @@ impl<A: Transfer> Transfer for Late<A, Hbm> {
     }
 }
 
-impl<A: Transfer, const N: usize> Transfer for Late<A, Layered<N, Hbm>> {
-    type In<X: Memory> = Late<A::In<X>, Layered<N, X>>;
+impl<A: Transfer, Mode, const N: usize> Transfer for GlobalScale<A, Mode, Layered<N, Hbm>> {
+    type In<X: Memory> = GlobalScale<A::In<X>, Mode, Layered<N, X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -1178,14 +1031,14 @@ impl<A: Transfer, const N: usize> Transfer for Late<A, Layered<N, Hbm>> {
         path: &mut Path,
     ) -> Result<Self::In<To>, Error> {
         let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
-        let output = path.push("output", |p| {
+        let scale = path.push("scale", |p| {
             <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, O>(
-                &from.output,
+                &from.scale,
                 op,
                 p,
             )
         })?;
-        Ok(Late { input, output })
+        Ok(GlobalScale::new(input, scale))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
@@ -1197,10 +1050,10 @@ impl<A: Transfer, const N: usize> Transfer for Late<A, Layered<N, Hbm>> {
         path.push("input", |p| {
             A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
         })?;
-        path.push("output", |p| {
+        path.push("scale", |p| {
             <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.output,
-                &patch.output,
+                &mut target.scale,
+                &patch.scale,
                 op,
                 p,
             )

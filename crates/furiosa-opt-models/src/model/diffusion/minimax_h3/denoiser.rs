@@ -15,7 +15,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 };
 use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_std::prelude::*;
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 pub(super) type Times = HbmTensor<f32, Chips, m![{ Symbol<Rows<64>> }, 1 # 8]>;
 pub(super) type Video<V> = HbmTensor<f32, Chips, m![V, Patch]>;
@@ -34,11 +34,9 @@ impl<R: AxisName, K: AxisName, T: AxisName, A, V> State<R, K, T, A, V> {
         text: condition::Text<T>,
     ) -> Result<Self, Error> {
         if request.plan != text.plan {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "conditioned text geometry differs from the denoising request",
-            )
-            .into());
+            return Err(Error::InvalidInput(
+                "conditioned text geometry differs from the denoising request".into(),
+            ));
         }
         Ok(Self { request, text })
     }
@@ -60,7 +58,7 @@ impl TimeBuffer {
     pub(super) fn allocate(device: &mut Device) -> Result<Self, Error> {
         Ok(Self(
             kernel::EmbeddedTime::alloc(device)
-                .map_err(io::Error::other)?
+                .map_err(Error::device("denoiser"))?
                 .into_buffer(),
         ))
     }
@@ -135,7 +133,7 @@ impl<
                     &request::Inputs<R, K, T, A, V>,
                 ),
             )>::load(forward, device)
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("denoiser"))?;
             Loadable::<(
                 &mut Device,
                 &kernel::Block<'_, '_>,
@@ -144,7 +142,7 @@ impl<
                     &request::Inputs<R, K, T, A, V>,
                 ),
             )>::load(forward, device)
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("denoiser"))?;
             Loadable::<(
                 &mut Device,
                 &kernel::Heads<'_, '_>,
@@ -153,7 +151,7 @@ impl<
                     &request::Inputs<R, K, T, A, V>,
                 ),
             )>::load(forward, device)
-            .map_err(io::Error::other)?;
+            .map_err(Error::device("denoiser"))?;
             cache::prime::<R, K, T, A, V>(device)
         })?;
         Ok(Self {
@@ -174,10 +172,15 @@ impl<
         video: Video<V>,
         audio: Audio<A>,
     ) -> Result<Flight<Workspace<R, K, T, A, V>>, Error> {
-        times.ready().await.map_err(io::Error::other)?;
-        video.ready().await.map_err(io::Error::other)?;
-        audio.ready().await.map_err(io::Error::other)?;
-        state.text.rows.ready().await.map_err(io::Error::other)?;
+        times.ready().await.map_err(Error::device("denoiser"))?;
+        video.ready().await.map_err(Error::device("denoiser"))?;
+        audio.ready().await.map_err(Error::device("denoiser"))?;
+        state
+            .text
+            .rows
+            .ready()
+            .await
+            .map_err(Error::device("denoiser"))?;
         let workspace = self
             .device
             .with_device(|device| Workspace::allocate(device, state, times, video, audio))?;
@@ -344,9 +347,9 @@ impl<
     ) -> Result<usize, Error> {
         self.device.with_device(|device| {
             super::memory::measure(device, |device| {
-                let times = Times::alloc(device).map_err(io::Error::other)?;
-                let video = Video::<V>::alloc(device).map_err(io::Error::other)?;
-                let audio = Audio::<A>::alloc(device).map_err(io::Error::other)?;
+                let times = Times::alloc(device).map_err(Error::device("denoiser"))?;
+                let video = Video::<V>::alloc(device).map_err(Error::device("denoiser"))?;
+                let audio = Audio::<A>::alloc(device).map_err(Error::device("denoiser"))?;
                 Workspace::allocate(device, Arc::clone(state), times, video, audio)
             })
         })
@@ -376,7 +379,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Workspace<
         let row = || {
             Hidden::<R>::alloc(device)
                 .map(HbmTensor::into_buffer)
-                .map_err(io::Error::other)
+                .map_err(Error::device("denoiser"))
         };
         Ok(Self {
             state,
@@ -387,10 +390,10 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Workspace<
             time: TimeBuffer::allocate(device)?,
             velocities: (
                 Video::<V>::alloc(device)
-                    .map_err(io::Error::other)?
+                    .map_err(Error::device("denoiser"))?
                     .into_buffer(),
                 Audio::<A>::alloc(device)
-                    .map_err(io::Error::other)?
+                    .map_err(Error::device("denoiser"))?
                     .into_buffer(),
             ),
         })

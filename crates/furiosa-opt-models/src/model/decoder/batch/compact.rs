@@ -1,10 +1,10 @@
 //! A call's compact history: each request's call rows, cached positions and block table, in the
 //! I32 words its device preparation reads.
 
-use furiosa_opt_kernels::ops::index::table::BlockIndex;
-use furiosa_opt_kernels::ops::index::table::FIELDS;
+use crate::Error;
+use furiosa_opt_kernels::models::decoder::{BlockIndex, FIELDS};
 use furiosa_opt_std::prelude::AxisName;
-use std::{io, ops::Range};
+use std::ops::Range;
 
 /// One request in a call: its call rows, the positions cached before them and the blocks they
 /// use.
@@ -27,8 +27,8 @@ pub(super) struct Descriptor {
 impl Descriptor {
     /// The segments in call order, and the rows the call returns; refuses segments that do not
     /// cover the call's rows from row 0 one after another, or values past I32.
-    pub(super) fn encode(segments: &[Segment<'_>], selected: &[usize]) -> io::Result<Self> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    pub(super) fn encode(segments: &[Segment<'_>], selected: &[usize]) -> Result<Self, Error> {
+        let invalid = |message: &str| Error::InvalidInput(message.into());
         let int = |value| i32::try_from(value).map_err(|_| invalid("descriptor exceeds I32"));
         let mut descriptor = Self {
             segments: Vec::with_capacity(segments.len()),
@@ -37,7 +37,7 @@ impl Descriptor {
                 .iter()
                 .copied()
                 .map(int)
-                .collect::<io::Result<_>>()?,
+                .collect::<Result<_, Error>>()?,
         };
         let mut end = 0;
         for segment in segments {
@@ -65,7 +65,7 @@ impl Descriptor {
                 .map(|id| i32::try_from(id).map_err(|_| invalid("block ID exceeds I32")));
             descriptor
                 .blocks
-                .extend(blocks.collect::<io::Result<Vec<_>>>()?);
+                .extend(blocks.collect::<Result<Vec<_>, Error>>()?);
             let last = descriptor.blocks[descriptor.blocks.len() - 1];
             descriptor.blocks.resize(start + storage, last);
             end = segment.rows.end;
@@ -84,8 +84,8 @@ impl Descriptor {
     /// selected rows at the capacity of `R` rows, then the three extents.
     pub(super) fn arrays<S: AxisName, B: AxisName, R: AxisName>(
         &self,
-    ) -> io::Result<[Vec<i32>; 4]> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    ) -> Result<[Vec<i32>; 4], Error> {
+        let invalid = |message: &str| Error::InvalidInput(message.into());
         let pad = |mut values: Vec<i32>, capacity| {
             if values.len() > capacity {
                 return Err(invalid("descriptor exceeds the compiled envelope"));
@@ -103,7 +103,7 @@ impl Descriptor {
             pad(self.selected.clone(), R::SIZE)?,
             (extents.into_iter())
                 .map(|len| i32::try_from(len).map_err(|_| invalid("descriptor extent exceeds I32")))
-                .collect::<io::Result<_>>()?,
+                .collect::<Result<_, Error>>()?,
         ])
     }
 }

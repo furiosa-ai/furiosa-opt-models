@@ -8,11 +8,12 @@
 //! - Slots and chunk tables are pool byte offsets, selected rows blocked hidden-row byte offsets.
 
 use super::Plan;
-use furiosa_opt_kernels::ops::attention::full::paged::{self, Tiling, chunks};
-use furiosa_opt_kernels::ops::index::table::FIELDS;
+use crate::Error;
+use furiosa_opt_kernels::models::decoder::{FIELDS, Tiling};
+use furiosa_opt_kernels::ops::attention::full::paged::{self, chunks};
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;
-use std::{io, ops::Range};
+use std::ops::Range;
 
 /// Bytes between two rows of the blocked hidden state, which interleaves 16 features of each row.
 const ROW_BYTES: usize = 16 * size_of::<bf16>();
@@ -60,8 +61,8 @@ impl<W: AxisName> Plans<W> {
         appended: &[Appended],
         kept: &[usize],
         tiling: Tiling,
-    ) -> io::Result<Self> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    ) -> Result<Self, Error> {
+        let invalid = |message: &str| Error::InvalidInput(message.into());
         let int =
             |value: usize| i32::try_from(value).map_err(|_| invalid("an operand exceeds I32"));
         let rows = appended.last().map_or(0, |request| request.rows.end);
@@ -73,14 +74,14 @@ impl<W: AxisName> Plans<W> {
             Blocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
         );
         let mut plans = Self {
-            positions: (0..Capacity::SIZE).map(int).collect::<io::Result<_>>()?,
+            positions: (0..Capacity::SIZE).map(int).collect::<Result<_, Error>>()?,
             slots: vec![0; Reach::SIZE],
             decode: Vec::new(),
             history: Vec::new(),
             chunks: chunks::Plan::new::<Sequences>(),
             selected: (kept.iter())
                 .map(|&row| int(row * ROW_BYTES))
-                .collect::<io::Result<_>>()?,
+                .collect::<Result<_, Error>>()?,
         };
         for request in appended {
             for (row, position) in request.rows.clone().zip(request.cached..) {
@@ -100,7 +101,9 @@ impl<W: AxisName> Plans<W> {
                         int((position + 1).div_ceil(Block::SIZE))?,
                     ]);
                 }
-                plans.history.extend(ids.collect::<io::Result<Vec<_>>>()?);
+                plans
+                    .history
+                    .extend(ids.collect::<Result<Vec<_>, Error>>()?);
                 let last = plans.history[plans.history.len() - 1];
                 let end = start + request.blocks.len().next_multiple_of(RUN);
                 plans.history.resize(end, last);
@@ -109,10 +112,10 @@ impl<W: AxisName> Plans<W> {
             let chunks = &mut plans.chunks;
             let at = chunks.count;
             if at == Sequences::SIZE {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "call has more prompt requests than compiled",
-                ));
+                return Err(Error::Unsupported {
+                    name: "batch".into(),
+                    reason: "call has more prompt requests than compiled".into(),
+                });
             }
             let (tile, entries) = (
                 chunks.lanes.len() / Sequences::SIZE,
@@ -156,7 +159,7 @@ impl<A> Plan<'_, A> {
         &self,
         group: usize,
         tiling: Tiling,
-    ) -> io::Result<Vec<(Vec<i32>, usize)>> {
+    ) -> Result<Vec<(Vec<i32>, usize)>, Error> {
         let plans = Plans::<W>::new::<Capacity, Reach, Sequences, KvHeads, Head>(
             &self.appended[group],
             &self.kept,
@@ -170,7 +173,8 @@ impl<A> Plan<'_, A> {
         let items = (items.reads()).map(|(values, words)| (values.to_vec(), words));
         let mut selected = plans.selected.clone();
         selected.resize(Capacity::SIZE, 0);
-        let count = i32::try_from(plans.selected.len()).map_err(io::Error::other)?;
+        let count = i32::try_from(plans.selected.len())
+            .map_err(|error| Error::InvalidInput(error.to_string()))?;
         let arrays: Vec<_> = [
             (plans.positions, Capacity::SIZE),
             (plans.slots, Reach::SIZE),
@@ -181,9 +185,8 @@ impl<A> Plan<'_, A> {
         .chain([(vec![count], 1), (selected, Capacity::SIZE)])
         .collect();
         if arrays.iter().any(|(values, words)| values.len() > *words) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a launch operand exceeds the compiled envelope",
+            return Err(Error::InvalidInput(
+                "a launch operand exceeds the compiled envelope".into(),
             ));
         }
         Ok(arrays)
@@ -213,7 +216,7 @@ mod tests {
         requests: &[(Range<usize>, usize, &[u32])],
         kept: &[usize],
         tiling: Tiling,
-    ) -> io::Result<Plans<Windows>> {
+    ) -> Result<Plans<Windows>, Error> {
         let appended: Vec<_> = (requests.iter())
             .map(|(rows, cached, blocks)| Appended {
                 rows: rows.clone(),
@@ -228,14 +231,14 @@ mod tests {
     fn plan(
         requests: &[(Range<usize>, usize, &[u32])],
         kept: &[usize],
-    ) -> io::Result<Plans<Windows>> {
+    ) -> Result<Plans<Windows>, Error> {
         tiled(requests, kept, Tiling::Adaptive)
     }
 
     /// One-row requests attend as items from row 0, each writing its next slot; a prompt request
     /// is a chunk after them, with its history, first row and a table entry per block.
     #[test]
-    fn plans_items_then_chunks() -> io::Result<()> {
+    fn plans_items_then_chunks() -> Result<(), Error> {
         let plans = plan(
             &[
                 (0..1, 30, &[4, 5]),
@@ -277,7 +280,7 @@ mod tests {
     /// Under a fixed tiling every row of every request is an item over its request's blocks, in
     /// call row order, and no prompt chunk is planned.
     #[test]
-    fn plans_every_row_an_item_under_a_fixed_tiling() -> io::Result<()> {
+    fn plans_every_row_an_item_under_a_fixed_tiling() -> Result<(), Error> {
         let requests = [(0..1, 30, &[4, 5][..]), (1..4, 15, &[1, 2][..])];
         let plans = tiled(&requests, &[0, 3], Tiling::Fixed)?;
         let rows = [
@@ -293,7 +296,7 @@ mod tests {
 
     /// The selected rows follow the kept order, not the call rows' order.
     #[test]
-    fn selects_rows_in_kept_order() -> io::Result<()> {
+    fn selects_rows_in_kept_order() -> Result<(), Error> {
         let plans = plan(&[(0..1, 3, &[7]), (1..4, 0, &[2])], &[3, 0])?;
         assert_eq!(plans.selected, [3 * ROW, 0]);
         Ok(())
@@ -301,7 +304,7 @@ mod tests {
 
     /// A call that keeps no row selects none and still plans its rows.
     #[test]
-    fn plans_an_empty_selection() -> io::Result<()> {
+    fn plans_an_empty_selection() -> Result<(), Error> {
         let plans = plan(&[(0..3, 0, &[2])], &[])?;
         assert!(plans.selected.is_empty());
         assert_eq!(
@@ -315,7 +318,7 @@ mod tests {
     #[test]
     fn refuses_what_a_launch_cannot_hold() {
         let rows = plan(&[(0..65, 0, &[1, 2, 3, 4, 5])], &[]).unwrap_err();
-        assert_eq!(rows.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(rows, Error::InvalidInput(_)));
         assert_eq!(rows.to_string(), "live rows exceed the compiled envelope");
         let three = [
             (0..2, 0, &[1][..]),
@@ -323,10 +326,10 @@ mod tests {
             (4..6, 0, &[3][..]),
         ];
         let chunks = plan(&three, &[]).unwrap_err();
-        assert_eq!(chunks.kind(), io::ErrorKind::Unsupported);
+        assert!(matches!(chunks, Error::Unsupported { .. }));
         assert_eq!(
             chunks.to_string(),
-            "call has more prompt requests than compiled"
+            "batch: unsupported, call has more prompt requests than compiled"
         );
     }
 }

@@ -14,7 +14,7 @@ use crate::Error;
 use crate::Hbm;
 use crate::checkpoint::{self, Checkpoint, Load, Transfer};
 use crate::tensor::{Dtype, Host, Lazy, Staged, Storage, alias};
-use furiosa_opt_kernels::modules::lora::RANK;
+use furiosa_opt_kernels::models::decoder::RANK;
 use furiosa_opt_std::prelude::*;
 use serde_json::Value;
 use std::any::Any;
@@ -196,7 +196,7 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
     Ok(out)
 }
 
-pub(super) fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, Error>
+fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, Error>
 where
     T: Transfer<In<Hbm> = T>,
     T::In<Lazy>: Load,
@@ -349,8 +349,22 @@ impl<M> PartialEq for Adapter<M> {
 
 impl<M> Eq for Adapter<M> {}
 
-/// Loads a PEFT LoRA checkpoint onto a device as an adapter of one decoder type.
-pub type Loader = fn(&Checkpoint, &mut Device) -> Result<Adapter<Hbm>, Error>;
+/// Opens PEFT LoRA checkpoints as adapters of one decoder type.
+#[derive(Clone, Copy)]
+pub struct AdapterLoader(pub(super) fn(&Checkpoint) -> Result<Adapter<Storage>, Error>);
+
+impl AdapterLoader {
+    /// Open `checkpoint` in `Storage`; the adapter's `to_hbm` then loads its terms onto a device.
+    pub fn load(self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error> {
+        (self.0)(checkpoint)
+    }
+}
+
+impl fmt::Debug for AdapterLoader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("AdapterLoader")
+    }
+}
 
 impl Adapter<Storage> {
     pub(super) fn open_typed<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
@@ -403,18 +417,6 @@ impl Adapter<Hbm> {
         }
     }
 
-    pub(super) fn from_typed<T>(tree: T) -> Self
-    where
-        T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
-        T::In<Lazy>: Load,
-        T::In<Staged>: Send + Sync + 'static,
-    {
-        Self {
-            backing: Arc::new(TypedAdapter::<T>(AdapterState::Hbm(tree))),
-            _memory: PhantomData,
-        }
-    }
-
     /// Download this adapter's HBM terms into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Adapter<Host>, Error> {
         Ok(Adapter {
@@ -424,13 +426,11 @@ impl Adapter<Hbm> {
     }
 
     /// The tree of a decoder whose adapters are `A`s; refused as an adapter of another model.
-    pub(super) fn of<A: 'static>(&self) -> io::Result<&A> {
-        self.backing.as_any().downcast_ref::<A>().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "an adapter was loaded for another model",
-            )
-        })
+    pub(super) fn of<A: 'static>(&self) -> Result<&A, Error> {
+        self.backing
+            .as_any()
+            .downcast_ref::<A>()
+            .ok_or_else(|| Error::InvalidInput("an adapter was loaded for another model".into()))
     }
 }
 
@@ -483,10 +483,10 @@ impl<'a, A> Binding<'a, A> {
 /// call's next read arrays `next` gives them.
 pub(super) fn selected<R: AxisName, K: AxisName>(
     mut next: impl FnMut() -> io::Result<HbmBuffer>,
-) -> io::Result<[HbmTensor<bf16, m![1], m![R, K]>; SLOTS]> {
+) -> Result<[HbmTensor<bf16, m![1], m![R, K]>; SLOTS], Error> {
     let views = (0..SLOTS)
-        .map(|_| alias(&next()?, ..))
-        .collect::<io::Result<Vec<_>>>()?;
+        .map(|_| Ok(alias(&next()?, ..)?))
+        .collect::<Result<Vec<_>, Error>>()?;
     Ok(views
         .try_into()
         .unwrap_or_else(|_| unreachable!("a view a slot")))
@@ -532,7 +532,7 @@ mod tests {
     /// Adapters transition across `Storage`, `Host`, and `Hbm`, preserve handle
     /// identity under `PartialEq`, and refuse invalid configs or mismatched model downcasts.
     #[test]
-    fn transitions_adapter_across_memories() -> io::Result<()> {
+    fn transitions_adapter_across_memories() -> Result<(), Error> {
         assert_send_sync::<Adapter<Storage>>();
         assert_send_sync::<Adapter<Host>>();
         assert_send_sync::<Adapter<Hbm>>();
@@ -569,10 +569,7 @@ mod tests {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let hbm = host.to_hbm(&mut device).unwrap();
         assert_eq!(hbm.of::<MockTree>()?.0, 7);
-        assert_eq!(
-            hbm.of::<u32>().err().unwrap().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert!(matches!(hbm.of::<u32>(), Err(Error::InvalidInput(_))));
         let roundtrip = hbm
             .to_host(&mut device)
             .unwrap()

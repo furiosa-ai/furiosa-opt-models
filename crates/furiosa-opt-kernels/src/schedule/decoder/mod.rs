@@ -32,7 +32,7 @@ use crate::models::decoder::catalog::{
 };
 use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::qwen3::{self, LmHead, QueryHeads, fp8};
-use crate::models::decoder::{self, Decode, Form, SliceForm};
+use crate::models::decoder::{self, Decode, Form, HeadMajorForm, SliceForm};
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
@@ -87,9 +87,9 @@ type Layer<Z, Q, K, V, QN, KN, A, O, G, D> = Qwen2Layer<
     Add,
 >;
 /// The catalog layer's output projection in form `P`.
-type OutputProjection<P, Z> = <P as Form>::Output<<Z as Geometry>::Queries, Width<Z>, Hbm>;
+type OutputProjection<P, Z> = <P as HeadMajorForm>::Output<<Z as Geometry>::Queries, Width<Z>, Hbm>;
 /// The catalog layer's down projection in form `P`.
-type DownProjection<P, Z> = <P as Form>::Down<Width<Z>, Intermediate<Z>, Hbm>;
+type DownProjection<P, Z> = <P as HeadMajorForm>::Down<Width<Z>, Intermediate<Z>, Hbm>;
 type Capacity<Z> = decoder::Capacity<Z>;
 type Reach<Z> = <Z as Decode>::Reach;
 type Width<Z> = <Z as Geometry>::Hidden;

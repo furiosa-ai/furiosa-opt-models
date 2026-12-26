@@ -2,9 +2,9 @@
 
 use crate::Error;
 use crate::model::diffusion::Completion;
-use furiosa_opt_std::prelude::{Device, DeviceFn, DeviceSend, HbmBuffer, launch};
+use furiosa_opt_std::prelude::{Device, DeviceError, DeviceFn, DeviceSend, HbmBuffer, launch};
 use furiosa_opt_std::runtime::DeviceOutput;
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 /// Submits a launch allocating a fresh output on `device`, returning both output and completion.
 pub(super) fn submit<M, F, Args, O>(
@@ -19,7 +19,7 @@ where
     O: DeviceOutput,
     F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, Args), Output = O>,
 {
-    let mut output = O::alloc(device).map_err(io::Error::other)?;
+    let mut output = O::alloc(device).map_err(Error::device("pipeline"))?;
     let work = submit_into(device, module, entry, args, &mut output)?;
     Ok((output, work))
 }
@@ -42,8 +42,16 @@ where
         .output(output)
         .submit()
         .accepted()
-        .map_err(io::Error::other)?;
+        .map_err(Error::device("pipeline"))?;
     Ok(Arc::new(Completion::new(accepted)))
+}
+
+/// The failure of accepted work, of which a [`Completion`] retains the message alone.
+pub(super) fn failed(message: String) -> Error {
+    Error::Device {
+        path: "pipeline".into(),
+        source: furiosa_opt_std::Error::Device(DeviceError::Device(message)),
+    }
 }
 
 /// One layer's inputs and accepted outputs. On cancellation or submission/execution failure,
@@ -82,7 +90,7 @@ impl<T> Flight<T> {
     /// Inspect accepted work without retiring its input, state or output owners.
     pub(super) async fn wait(&self) -> Result<(), Error> {
         for work in &self.work {
-            work.ended().await.map_err(io::Error::other)?;
+            work.ended().await.map_err(failed)?;
         }
         Ok(())
     }

@@ -3,7 +3,7 @@
 use super::Checkpoint;
 use crate::Error;
 use crate::tensor::{Device, Tensor};
-use furiosa_opt_models::diffusion::{self, SharedDevice, block_on};
+use furiosa_opt_models::diffusion::{self, SharedDevice};
 use furiosa_opt_models::{self as root, Dtype};
 use numpy::IntoPyArray;
 use pyo3::PyClass;
@@ -13,8 +13,13 @@ use pyo3::types::PyDict;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{Arc, Mutex, PoisonError, TryLockError},
-    thread::{self, ThreadId},
+    pin::pin,
+    sync::{
+        Arc, Mutex, PoisonError, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+    thread::{self, Thread, ThreadId},
 };
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -817,6 +822,36 @@ impl VideoDecoding {
     }
 }
 
+/// Run `future` to completion on this thread, which may already be blocking on another future.
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct Signal {
+        thread: Thread,
+        woken: AtomicBool,
+    }
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.woken.store(true, Ordering::Release);
+            self.thread.unpark();
+        }
+    }
+    let signal = Arc::new(Signal {
+        thread: thread::current(),
+        woken: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut context = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        // Nested calls share one park token, so each call keeps its own wake.
+        while !signal.woken.swap(false, Ordering::Acquire) {
+            thread::park();
+        }
+    }
+}
+
 fn consumed() -> PyErr {
     PyRuntimeError::new_err("prepared diffusion call or device result has already been consumed")
 }
@@ -888,7 +923,29 @@ fn fp32(py: Python<'_>, values: Vec<f32>, shape: &[usize]) -> PyResult<Py<PyAny>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::poll_fn;
     use std::sync::Barrier;
+
+    /// A wake that arrives while the woken future blocks on another future is not lost.
+    #[test]
+    fn keeps_wake_across_nested_block() {
+        let (mut outer, mut inner) = (false, false);
+        block_on(poll_fn(|context| {
+            if std::mem::replace(&mut outer, true) {
+                return Poll::Ready(());
+            }
+            context.waker().wake_by_ref();
+            block_on(poll_fn(|context| {
+                if std::mem::replace(&mut inner, true) {
+                    return Poll::Ready(());
+                }
+                context.waker().wake_by_ref();
+                Poll::Pending
+            }));
+            Poll::Pending
+        }));
+        assert!(outer && inner);
+    }
 
     fn admit(callers: &Arc<Mutex<HashSet<ThreadId>>>) -> Admission {
         let thread = thread::current().id();

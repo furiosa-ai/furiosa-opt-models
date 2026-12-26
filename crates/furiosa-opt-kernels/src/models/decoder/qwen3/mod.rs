@@ -1,11 +1,12 @@
-//! Qwen3, by published size: the [`CatalogBody`] binding over a [`Size`] and the [`Form`] of the
-//! projections, whose roots a launch runs, e.g. `decoder::Model<Size<"0.6B">, form::Affine>`.
+//! Qwen3, by published size: the [`CatalogBody`] binding over a [`Size`] and the
+//! [`HeadMajorForm`] of the projections, whose roots a launch runs, e.g.
+//! `decoder::Model<Size<"0.6B">, form::Affine>`.
 //!
 //! - A size's [`Geometry`] is what its checkpoints declare; its [`Decode`] is how a call of it is
 //!   compiled today, the context it serves included.
 //! - [`CatalogBody`] is the one body of `Qwen3ForCausalLM` every projection form instantiates: a
-//!   [`Form`] chooses only the six projection weights, BF16 dense matrices, channel-scaled E4M3 or
-//!   block-scaled E4M3.
+//!   [`HeadMajorForm`] chooses only the six projection weights, BF16 dense matrices, channel-scaled
+//!   E4M3 or block-scaled E4M3.
 //! - A size's [`Front`] is whether its family normalizes each query and key head; Llama's sizes
 //!   instantiate the catalog without the head norms.
 //! - Every size has eight key and value heads of 128 features, and its vocabulary compiles as
@@ -16,7 +17,7 @@ use std::marker::PhantomData;
 
 use super::catalog::{Geometry, LlamaEmbeddingModel, Qwen2ForCausalLM};
 use crate::models::decoder::{
-    self, Chunks, Decode, Form, Head, KvHeads, PaddedVocabulary, SliceForm, Windows,
+    self, Chunks, Decode, Head, HeadMajorForm, KvHeads, PaddedVocabulary, SliceForm, Windows,
 };
 use crate::modules::attention::{self, NormalizedQkv};
 use crate::modules::generic::Named;
@@ -388,9 +389,9 @@ pub(crate) type KeyNorm<S, X> = <S as Front>::HeadNorm<Named<"k_norm", HeadNorm<
 type Heads<S, P, X> = NormalizedQkv<Qkv<S, P, X>, QueryNorm<S, X>, KeyNorm<S, X>>;
 
 type Qkv<S, P, X> = attention::Projection<
-    Named<"q_proj", <P as Form>::Query<Hidden<S>, QueryHeads<S>, HeadOf<S>, X>>,
-    Named<"k_proj", <P as Form>::Key<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>>,
-    Named<"v_proj", <P as Form>::Value<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>>,
+    Named<"q_proj", <P as HeadMajorForm>::Query<Hidden<S>, QueryHeads<S>, HeadOf<S>, X>>,
+    Named<"k_proj", <P as HeadMajorForm>::Key<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>>,
+    Named<"v_proj", <P as HeadMajorForm>::Value<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>>,
 >;
 
 type Attend<S> = full::Attention<
@@ -401,8 +402,8 @@ type Attend<S> = full::Attention<
 type Ffn<S, P, X> = swiglu::Mlp<
     Hidden<S>,
     Intermediate<S>,
-    <P as Form>::GateUp<Hidden<S>, Intermediate<S>, X>,
-    <P as Form>::Down<Hidden<S>, Intermediate<S>, X>,
+    <P as HeadMajorForm>::GateUp<Hidden<S>, Intermediate<S>, X>,
+    <P as HeadMajorForm>::Down<Hidden<S>, Intermediate<S>, X>,
 >;
 
 /// One layer of the catalog binding, `model.layers.N`: a subtree that loads alone.
@@ -412,7 +413,7 @@ pub type Layer<S, P, C, X> = super::catalog::Qwen2Layer<
     Scatter,
     Gather,
     Attend<S>,
-    Named<"o_proj", <P as Form>::Output<<S as Geometry>::Queries, Hidden<S>, X>>,
+    Named<"o_proj", <P as HeadMajorForm>::Output<<S as Geometry>::Queries, Hidden<S>, X>>,
     Ffn<S, P, X>,
     Norm<S, Hidden<S>, X>,
     Add,
@@ -429,7 +430,7 @@ type Bound<ModelSize, Projection, Element, Mem, const N: usize> = language::Deco
 
 impl<
     ModelSize: Geometry + Front + 'static,
-    Projection: Form,
+    Projection: HeadMajorForm,
     Element: Scalar,
     Mem: Memory,
     const N: usize,

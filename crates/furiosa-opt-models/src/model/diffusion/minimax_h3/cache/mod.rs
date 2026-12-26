@@ -11,7 +11,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::{Chips, Width},
 };
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData, sync::Arc};
+use std::{marker::PhantomData, sync::Arc};
 
 mod forward;
 mod rows;
@@ -31,7 +31,7 @@ impl<R: AxisName> Retained<R> {
         let row = || {
             Hidden::<R>::alloc(device)
                 .map(HbmTensor::into_buffer)
-                .map_err(io::Error::other)
+                .map_err(Error::device("denoiser"))
         };
         Ok(Self {
             probe: row()?,
@@ -75,7 +75,7 @@ pub(super) fn prime<
         &kernel::Modulation<'_, '_>,
         (&stage::EmbeddedTime, &mut kernel::Modulations),
     )>::load(crate::model::forward, device)
-    .map_err(io::Error::other)?;
+    .map_err(Error::device("denoiser"))?;
     Loadable::<(
         &mut Device,
         &kernel::Norm<'_, '_>,
@@ -85,31 +85,31 @@ pub(super) fn prime<
             &mut Hidden<R>,
         ),
     )>::load(crate::model::forward, device)
-    .map_err(io::Error::other)?;
+    .map_err(Error::device("denoiser"))?;
     Loadable::<(
         &mut Device,
         &kernel::L1,
         ((&Hidden<R>, &Hidden<R>), &request::Inputs<R, K, T, A, V>),
     )>::load(crate::model::forward, device)
-    .map_err(io::Error::other)?;
+    .map_err(Error::device("denoiser"))?;
     Loadable::<(
         &mut Device,
         &rows::Add,
         ((&Hidden<R>, &Hidden<R>), &request::Inputs<R, K, T, A, V>),
     )>::load(crate::model::forward, device)
-    .map_err(io::Error::other)?;
+    .map_err(Error::device("denoiser"))?;
     Loadable::<(
         &mut Device,
         &rows::Subtract,
         ((&Hidden<R>, &Hidden<R>), &request::Inputs<R, K, T, A, V>),
     )>::load(crate::model::forward, device)
-    .map_err(io::Error::other)?;
+    .map_err(Error::device("denoiser"))?;
     Loadable::<(
         &mut Device,
         &rows::Copy,
         (&Hidden<R>, &request::Inputs<R, K, T, A, V>, &mut Hidden<R>),
     )>::load(crate::model::forward, device)
-    .map_err(io::Error::other)?;
+    .map_err(Error::device("denoiser"))?;
     Ok(())
 }
 
@@ -130,9 +130,11 @@ impl<
         self.device().with_device(|device| {
             super::memory::measure(device, |device| {
                 let cache = Arc::new(Retained::allocate(device)?);
-                let times = denoiser::Times::alloc(device).map_err(io::Error::other)?;
-                let video = denoiser::Video::<V>::alloc(device).map_err(io::Error::other)?;
-                let audio = denoiser::Audio::<A>::alloc(device).map_err(io::Error::other)?;
+                let times = denoiser::Times::alloc(device).map_err(Error::device("denoiser"))?;
+                let video =
+                    denoiser::Video::<V>::alloc(device).map_err(Error::device("denoiser"))?;
+                let audio =
+                    denoiser::Audio::<A>::alloc(device).map_err(Error::device("denoiser"))?;
                 Workspace::allocate(device, Arc::clone(state), cache, times, video, audio)
             })
         })
@@ -169,14 +171,14 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Workspace<
         let row = || {
             Hidden::<R>::alloc(device)
                 .map(HbmTensor::into_buffer)
-                .map_err(io::Error::other)
+                .map_err(Error::device("denoiser"))
         };
         let embedded = row()?;
         let hidden = [row()?, row()?];
         let probe = row()?;
         let table = || {
             furiosa_opt_kernels::ops::index::packed::Table::<Width, Chips>::alloc(device)
-                .map_err(io::Error::other)
+                .map_err(Error::device("denoiser"))
         };
         let modulation = (
             ((table()?, table()?), table()?),
@@ -195,16 +197,16 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Workspace<
             modulation,
             totals: (
                 furiosa_opt_kernels::ops::pointwise::sum::Total::<Chips>::alloc(device)
-                    .map_err(io::Error::other)?,
+                    .map_err(Error::device("denoiser"))?,
                 furiosa_opt_kernels::ops::pointwise::sum::Total::<Chips>::alloc(device)
-                    .map_err(io::Error::other)?,
+                    .map_err(Error::device("denoiser"))?,
             ),
             velocities: (
                 denoiser::Video::<V>::alloc(device)
-                    .map_err(io::Error::other)?
+                    .map_err(Error::device("denoiser"))?
                     .into_buffer(),
                 denoiser::Audio::<A>::alloc(device)
-                    .map_err(io::Error::other)?
+                    .map_err(Error::device("denoiser"))?
                     .into_buffer(),
             ),
         })
