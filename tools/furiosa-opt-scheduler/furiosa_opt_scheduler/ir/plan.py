@@ -21,7 +21,6 @@ __all__ = [
     "Loop",
     "Kind",
     "Method",
-    "Capture",
     "PlanError",
     "Slot",
     "require_decision",
@@ -148,18 +147,11 @@ class Op(StrictModel, Generic[State]):
     offsets: dict[Name, NonNegativeInt] = Field(default_factory=dict)
 
 
-class Capture(StrictModel):
-    visa: str
-    params: dict[str, int]
-    bindings: dict[Name, tuple[Name, ...]]
-    shifts: dict[Name, tuple[int, ...]] = Field(default_factory=dict)
-
-
 class Plan(StrictModel, Generic[State]):
     chips: PositiveInt
     tensors: tuple[Tensor[State], ...] = Field(min_length=1)
     ops: tuple[Op[State], ...] = Field(min_length=1)
-    capture: Capture | None = None
+    capture: None = None
     loops: tuple[Loop[State], ...] = ()
 
     @model_validator(mode="after")
@@ -185,8 +177,7 @@ class Plan(StrictModel, Generic[State]):
             if op.kind == Kind.VIEW:
                 parent, child = tensors[op.inputs[0]], tensors[op.outputs[0]]
                 if (
-                    self.capture
-                    or len(op.inputs) != 1
+                    len(op.inputs) != 1
                     or len(op.outputs) != 1
                     or op.carry
                     or op.ports
@@ -227,11 +218,7 @@ class Plan(StrictModel, Generic[State]):
             raise PlanError("unused tensor")
         if self.loops:
             ids = [loop.id for loop in self.loops]
-            if (
-                self.capture
-                or len(set(ids)) != len(ids)
-                or ids != list(dict.fromkeys(op.loop for op in self.ops))
-            ):
+            if len(set(ids)) != len(ids) or ids != list(dict.fromkeys(op.loop for op in self.ops)):
                 raise PlanError("expected ordered logical loops")
             groups = [ids.index(op.loop) for op in self.ops if op.loop is not None]
             if groups != sorted(groups):

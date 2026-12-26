@@ -58,6 +58,11 @@ def test_decides_slots(tmp_path: Path) -> None:
     assert run_cli(["solve", "--in", str(source), "--out", str(out)]) == ExitCode.OK
     result = json.loads(out.read_text())
     source_plan = Plan[Undecided].model_validate_json(source.read_bytes())
+    embedded: dict[str, str | dict[str, int]] = {"visa": "{}", "params": {}, "bindings": {}}
+    with pytest.raises(ValidationError):
+        Plan[Undecided].model_validate_json(
+            json.dumps(json.loads(source.read_text()) | {"capture": embedded})
+        )
     with pytest.raises(ValidationError):
         Plan[Decided].model_validate_json(source.read_bytes())
     checked = Certificate.model_validate_json(out.read_bytes())

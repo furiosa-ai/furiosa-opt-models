@@ -25,6 +25,7 @@ app.command(verify)
 def solve_plan(
     *, source: Annotated[Path, Parameter(name="--in")], out: Path
 ) -> Ok[CliResult] | Err[CliError]:
+    """Choose legal placements and write the decided plan with its finite-domain certificate."""
     try:
         plan = Plan[Undecided].model_validate_json(source.read_bytes())
         result = solve(plan)

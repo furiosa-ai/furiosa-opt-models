@@ -29,7 +29,7 @@ class Stage(StrictModel):
 class Proof(Timing):
     array_floor_us: float
     objective: Literal["fluid_midpoint_ps", "sum_loop_midpoint_ps"] = "fluid_midpoint_ps"
-    domain: Literal["capture", "generated"]
+    domain: Literal["generated"]
     lower_us: float
     upper_us: float
     breakdown: dict[str, Stage]
@@ -96,7 +96,7 @@ def certify(source: Plan[Undecided], choice: Choice) -> Certificate:
     proof = Proof(
         array_floor_us=Certificate.array_floor(selected.plan),
         **win.model_dump(),
-        domain="capture" if domain.replay else "generated",
+        domain="generated",
         lower_us=best / 1e6,
         upper_us=ticks(win.us) / 1e6,
         breakdown={s: Stage(lower_us=minima[s], upper_us=u) for s, u in win.stages.items()},

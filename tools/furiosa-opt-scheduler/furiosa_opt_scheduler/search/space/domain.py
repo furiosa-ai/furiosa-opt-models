@@ -9,7 +9,6 @@ from ...ir.schema import StrictModel
 from ...ir.work import Engine
 from ...machine import Machine
 from ...result import Err
-from .capture import Replay
 from .choices import Choices
 from .legality import Limits
 from .pipeline import realize
@@ -45,42 +44,30 @@ class Domain:
     source: Plan[Undecided]
     limits: Limits
     rows: tuple[tuple[Candidate, ...], ...]
-    replay: Replay | None
 
     @classmethod
     def of(cls, source: Plan[Undecided]) -> Domain:
         limits = Limits(Machine(chips=source.chips))
-        if source.capture is not None:
-            return cls(source, limits, (), Replay.bind(source, limits))
         places = {t.id: limits.places(t) for t in source.tensors}
         rows = tuple(
             tuple(Choices(limits, op, i).generate(places)) for i, op in enumerate(source.ops)
         )
         if not all(rows):
             raise PlanError("empty legal operation domain")
-        return cls(source, limits, rows, None)
+        return cls(source, limits, rows)
 
     @property
     def bounds(self) -> tuple[tuple[int, ...], ...]:
-        if self.replay:
-            return tuple(tuple(0 for _ in d) for d in self.replay.domains)
         return tuple(
             tuple(floor(max(c.resources[:6]) * 1_000_000) for c in row) for row in self.rows
         )
 
     def evaluate(self, choice: Choice) -> Evaluation | None:
-        priorities: tuple[int, ...] = ()
-        if self.replay:
-            captured = self.replay.realize(choice, self.limits)
-            if captured is None:
-                return None
-            plan, graph, priorities = captured
-        else:
-            picked = tuple(row[i] for i, row in zip(choice, self.rows, strict=True))
-            built = realize(self.source, picked, self.limits)
-            if built is None:
-                return None
-            plan, graph, priorities = built
+        picked = tuple(row[i] for i, row in zip(choice, self.rows, strict=True))
+        built = realize(self.source, picked, self.limits)
+        if built is None:
+            return None
+        plan, graph, priorities = built
         if not self.limits.fits(graph.memory.dm):
             return None
         result = simulate_fluid(graph, self.limits.machine, priorities)
