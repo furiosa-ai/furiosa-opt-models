@@ -92,6 +92,11 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>
         self.tensor.into_buffer()
     }
 
+    /// Every layer's tensor, in turn.
+    pub(crate) fn layers(&self) -> &HbmTensor<D, C, m![{ Symbol<Depth<N>> }, { S }]> {
+        &self.tensor
+    }
+
     pub fn layer(&self, index: usize) -> HbmTensor<D, C, S> {
         // SAFETY: parameters are read-only; the selected outer-axis tile retains one layer's order.
         unsafe {

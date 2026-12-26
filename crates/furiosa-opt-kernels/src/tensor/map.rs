@@ -286,6 +286,19 @@ impl ConstMap {
         None
     }
 
+    /// Whether more than one copy of the axes lies in `self`.
+    pub const fn has_copies(self) -> bool {
+        let mut i = 0;
+        while i < self.len {
+            let atom = self.atoms[i];
+            if atom.axis.is_empty() && !atom.padded && atom.extent > 1 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     pub const fn has_axis(self, axis: &'static str) -> bool {
         self.axis_position(axis).is_some()
     }

@@ -157,71 +157,88 @@ pub struct NewGelu;
 impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for NewGelu {
     type Output = HbmTensor<D, Chips, S>;
 
-    /// Each window's `x / 2 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x³)))` in FP32 over three DM
-    /// round trips: `1 + 0.044715 x²`, the tanh of it times `sqrt(2/pi) x`, the product.
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
         Window::<S>::map(device, input, |device, input| {
-            let source: Registers<S, Chips> = device
-                .sub
-                .begin(input.view())
-                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .to_vrf();
-            let output: Rows<f32, S, Chips> = Window::<S>::stream(&mut device.main, &input)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.044715_f32)
-                .vector_fp_binary(FpBinaryOp::AddF, 1_f32)
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit();
-            let output: Rows<f32, S, Chips> = device
-                .main
-                .begin(output.view())
-                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 4],
-                    m![{ Width<S> } % 4],
-                >()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.79788456_f32)
-                .vector_fp_unary(FpUnaryOp::Tanh)
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit();
-            device
-                .main
-                .begin(output.view())
-                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 4],
-                    m![{ Width<S> } % 4],
-                >()
-                .vector_fp_binary(FpBinaryOp::AddF, 1_f32)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.5_f32)
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit()
+            Target::<NewGelu, Rows<f32, S, Chips>, Direct<Main>>::default().forward(device, &input)
         })
+    }
+}
+
+/// `x / 2 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))` in FP32 over three DM round trips:
+/// `1 + 0.044715 x^2`, the tanh of it times `sqrt(2/pi) x`, the product.
+impl<'a, D: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C, S, E>>
+    for Target<NewGelu, DmTensor<Out, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<Out, X, C, S, E>;
+
+    fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
+        const {
+            assert!(
+                E::SIZE.is_multiple_of(8) && E::SIZE * size_of::<f32>() <= crate::specialize::VRF,
+                "NewGelu keeps a slice's inputs in one register"
+            );
+        }
+        type Time<E> = m![{ Symbol<Flat<E>> } / 8];
+        type Lane<E> = m![{ Symbol<Flat<E>> } % 8];
+        type Half<E> = m![{ Symbol<Flat<E>> } / 4];
+        type Quad<E> = m![{ Symbol<Flat<E>> } % 4];
+        type Values<X, C, S, E> = DmTensor<f32, X, C, S, m![{ Symbol<Flat<E>> }]>;
+        // SAFETY: flattening preserves slice ownership and contiguous element order.
+        let input = unsafe { input.view().reshape::<X, C, S, m![{ Symbol<Flat<E>> }]>() };
+        let source: VrfTensor<f32, X, C, S, m![{ Symbol<Flat<E>> }]> = device
+            .sub
+            .begin(input.clone())
+            .fetch::<Time<E>, Lane<E>>()
+            .fetch_cast::<f32>()
+            .collect::<Time<E>, Lane<E>>()
+            .to_vrf();
+        let square: Values<X, C, S, E> = device
+            .main
+            .begin(input)
+            .fetch::<Time<E>, Lane<E>>()
+            .fetch_cast::<f32>()
+            .collect::<Time<E>, Lane<E>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<Half<E>, Quad<E>>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.044715_f32)
+            .vector_fp_binary(FpBinaryOp::AddF, 1_f32)
+            .vector_widen_concat::<Time<E>, Lane<E>>()
+            .vector_final()
+            .commit_trim::<Lane<E>>()
+            .commit();
+        let tanh: Values<X, C, S, E> = device
+            .main
+            .begin(square.view())
+            .fetch::<Time<E>, Lane<E>>()
+            .collect::<Time<E>, Lane<E>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<Half<E>, Quad<E>>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.79788456_f32)
+            .vector_fp_unary(FpUnaryOp::Tanh)
+            .vector_widen_concat::<Time<E>, Lane<E>>()
+            .vector_final()
+            .commit_trim::<Lane<E>>()
+            .commit();
+        let product = device
+            .main
+            .begin(tanh.view())
+            .fetch::<Time<E>, Lane<E>>()
+            .collect::<Time<E>, Lane<E>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<Half<E>, Quad<E>>()
+            .vector_fp_binary(FpBinaryOp::AddF, 1_f32)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.5_f32)
+            .vector_widen_concat::<Time<E>, Lane<E>>()
+            .vector_final();
+        let output: DmTensor<Out, X, C, S, m![{ Symbol<Flat<E>> }]> = Out::commit(product);
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     }
 }
 

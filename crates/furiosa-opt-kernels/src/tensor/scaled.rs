@@ -72,6 +72,26 @@ impl<Codes, Scales, Format: ScaleFormat> Scaled<Codes, Scales, Format> {
     }
 }
 
+impl<D, S, X, C, CodeS, CodeE, ScaleS, ScaleE, Format>
+    Scaled<DmTensor<D, X, C, CodeS, CodeE>, DmTensor<S, X, C, ScaleS, ScaleE>, Format>
+where
+    D: MaterializableScalar,
+    S: MaterializableScalar,
+    X: M,
+    C: M,
+    CodeS: M,
+    CodeE: M,
+    ScaleS: M,
+    ScaleE: M,
+    Format: ScaleFormat,
+{
+    /// Storage whose contents a later transfer writes, or no one reads.
+    #[inline]
+    pub fn unwritten() -> Self {
+        Self::new(DmTensor::new(), DmTensor::new())
+    }
+}
+
 pub type Fp8Hbm<CE, SE, Chips = Chip> =
     Scaled<HbmTensor<f8e4m3, Chips, CE>, HbmTensor<f32, Chips, SE>, Fp8Block>;
 

@@ -870,7 +870,7 @@ impl Decoder<Storage> {
                     ),
                 });
             }
-            let served = implementation.serve_decoder(options.tiling);
+            let served = implementation.serve_decoder(options.tiling, options.adapters);
             let num_labels = match served.output() {
                 Output::Scores => Some(score_labels(source, scope)?),
                 Output::Tokens | Output::Hidden => None,
@@ -1094,6 +1094,14 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
     type Adapting = P;
 }
 
+/// The causal model over its size's own schedule is that model to a caller.
+impl<M: Root> Root for launch::Scheduled<M> {
+    type Size = M::Size;
+    type Place = M::Place;
+    type Row = M::Row;
+    type Adapting = M::Adapting;
+}
+
 /// The base model writes the selected rows' hidden values; its projections' form runs its
 /// adapters.
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for launch::Over<S, B, P> {
@@ -1128,7 +1136,7 @@ impl Root for fp8::ForCausalLM {
 }
 
 /// NVFP4 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
-impl<M: llama::nvfp4::Mode> Root for llama::nvfp4::ForCausalLM<M> {
+impl Root for llama::nvfp4::ForCausalLM {
     type Size = llama::nvfp4::Size;
     type Place = launch::Tokens<llama::nvfp4::Size>;
     type Row = m![1];

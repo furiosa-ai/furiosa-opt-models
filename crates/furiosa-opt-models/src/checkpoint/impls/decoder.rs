@@ -503,37 +503,25 @@ impl<Op: Tree> Tree for Scaled<Op> {
 
 // qwen3::fp8::ForCausalLM
 
-type Qwen3Fp8Inner<X> = ForCausalLM<
-    qwen3::fp8::Size,
-    launch::Over<qwen3::fp8::Size, qwen3::fp8::Body<X>, form::BlockScaled, X>,
-    qwen3::LmHead<qwen3::fp8::Size, X>,
-    form::BlockScaled,
->;
-
-impl<X: Memory> Load for qwen3::fp8::ForCausalLM<X>
-where
-    Qwen3Fp8Inner<X>: Load,
-{
+impl<Inner: Load> Load for qwen3::fp8::ForCausalLM<Inner> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            l.field("model", "", Qwen3Fp8Inner::<X>::load)
+            l.field("model", "", Inner::load)
                 .map(|model| Self { model })
         })
     }
 }
 
-impl Tree for qwen3::fp8::ForCausalLM<Hbm> {
-    type In<X: Memory> = qwen3::fp8::ForCausalLM<X>;
+impl<Inner: Tree> Tree for qwen3::fp8::ForCausalLM<Inner> {
+    type In<X: Memory> = qwen3::fp8::ForCausalLM<Inner::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
-        path.push("model", |p| {
-            <Qwen3Fp8Inner<Hbm> as Tree>::map::<From, To, O>(&from.model, op, p)
-        })
-        .map(|model| qwen3::fp8::ForCausalLM { model })
+        path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))
+            .map(|model| qwen3::fp8::ForCausalLM { model })
     }
 
     fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
@@ -543,12 +531,7 @@ impl Tree for qwen3::fp8::ForCausalLM<Hbm> {
         path: &mut Path,
     ) -> Result<Self::In<Out>, LoadError> {
         path.push("model", |p| {
-            <Qwen3Fp8Inner<Hbm> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.model,
-                &patch.model,
-                op,
-                p,
-            )
+            Inner::zip::<Base, Patch, Out, O>(&base.model, &patch.model, op, p)
         })
         .map(|model| qwen3::fp8::ForCausalLM { model })
     }
@@ -560,12 +543,54 @@ impl Tree for qwen3::fp8::ForCausalLM<Hbm> {
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("model", |p| {
-            <Qwen3Fp8Inner<Hbm> as Tree>::overwrite::<Target, Patch, O>(
-                &mut target.model,
-                &patch.model,
-                op,
-                p,
-            )
+            Inner::overwrite::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
+        })
+    }
+}
+
+// launch::Scheduled
+
+impl<Inner: Load> Load for launch::Scheduled<Inner> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        loader.strict(|l| {
+            l.field("model", "", Inner::load)
+                .map(|model| Self { model })
+        })
+    }
+}
+
+impl<Inner: Tree> Tree for launch::Scheduled<Inner> {
+    type In<X: Memory> = launch::Scheduled<Inner::In<X>>;
+
+    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+        from: &'a Self::In<From>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<Self::In<To>, LoadError> {
+        path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))
+            .map(|model| launch::Scheduled { model })
+    }
+
+    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
+        base: &'a Self::In<Base>,
+        patch: &'a Self::In<Patch>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<Self::In<Out>, LoadError> {
+        path.push("model", |p| {
+            Inner::zip::<Base, Patch, Out, O>(&base.model, &patch.model, op, p)
+        })
+        .map(|model| launch::Scheduled { model })
+    }
+
+    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+        target: &mut Self::In<Target>,
+        patch: &'a Self::In<Patch>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<(), LoadError> {
+        path.push("model", |p| {
+            Inner::overwrite::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
         })
     }
 }
@@ -680,7 +705,7 @@ impl Tree for llama::nvfp4::Calibration {
     }
 }
 
-impl<Mode: llama::nvfp4::Mode, X: Memory> Load for llama::nvfp4::ForCausalLM<Mode, X>
+impl<X: Memory> Load for llama::nvfp4::ForCausalLM<X>
 where
     Nvfp4Inner<X>: Load,
 {
@@ -692,17 +717,13 @@ where
                 children.ask(l.field("calibration", "", llama::nvfp4::Calibration::load))?;
             children
                 .node(model.zip(calibration))
-                .map(|(model, calibration)| Self {
-                    model,
-                    calibration,
-                    mode: PhantomData,
-                })
+                .map(|(model, calibration)| Self { model, calibration })
         })
     }
 }
 
-impl<Mode: llama::nvfp4::Mode> Tree for llama::nvfp4::ForCausalLM<Mode, Hbm> {
-    type In<X: Memory> = llama::nvfp4::ForCausalLM<Mode, X>;
+impl Tree for llama::nvfp4::ForCausalLM<Hbm> {
+    type In<X: Memory> = llama::nvfp4::ForCausalLM<X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -715,11 +736,7 @@ impl<Mode: llama::nvfp4::Mode> Tree for llama::nvfp4::ForCausalLM<Mode, Hbm> {
         let calibration = path.push("calibration", |p| {
             llama::nvfp4::Calibration::map::<From, To, O>(&from.calibration, op, p)
         })?;
-        Ok(llama::nvfp4::ForCausalLM {
-            model,
-            calibration,
-            mode: PhantomData,
-        })
+        Ok(llama::nvfp4::ForCausalLM { model, calibration })
     }
 
     fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
@@ -739,11 +756,7 @@ impl<Mode: llama::nvfp4::Mode> Tree for llama::nvfp4::ForCausalLM<Mode, Hbm> {
                 p,
             )
         })?;
-        Ok(llama::nvfp4::ForCausalLM {
-            model,
-            calibration,
-            mode: PhantomData,
-        })
+        Ok(llama::nvfp4::ForCausalLM { model, calibration })
     }
 
     fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(

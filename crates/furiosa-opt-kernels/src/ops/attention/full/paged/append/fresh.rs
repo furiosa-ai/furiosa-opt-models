@@ -291,8 +291,36 @@ impl<KvHeads: AxisName, Head: AxisName, V: M, O: M>
     }
 }
 
-/// Restages one panel's values from HBM into `output` with every row past `last` zero: row
-/// `last` of the causal tile marks the keys past it.
+/// One panel's values in HBM with every row past `last` zero: row `last` of the causal tile marks
+/// the keys past it.
+pub(crate) fn cut<KvHeads: AxisName, Head: AxisName, V: M>(
+    context: &mut Device,
+    values: HbmTensorView<'_, bf16, Chip, V>,
+    (causal, last): (&Causal, usize),
+) -> HbmTensor<bf16, Chip, m![Cache, KvHeads, Head]> {
+    let tokens: history::Tokens<KvHeads, Head> = values.to_dm(&mut context.tdma);
+    // SAFETY: the two row axes have the same contiguous 128-element order.
+    let past: DmTensor<i8, Chip, Cluster<KvHeads>, history::DmSlices<KvHeads>, m![Cache % Block]> =
+        unsafe { causal.view().reshape::<Chip, m![Rows, Cache]>() }
+            .tile::<m![Rows], 1, m![Rows = 1 # Rows, Cache]>(last)
+            .to_dm(&mut context.tdma);
+    let distance: history::Distance<KvHeads> = context
+        .main
+        .begin(past.view())
+        .fetch::<m![Cache % Block / 8], m![Cache % 8]>()
+        .fetch_cast::<i32>()
+        .collect::<m![Cache % Block / 8], m![Cache % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::SubFxpSat, 1i32)
+        .vector_final()
+        .commit_trim::<m![Cache % 8]>()
+        .commit();
+    let ended = Module::forward(&history::End::<Head>(PhantomData), &mut *context, &distance);
+    Module::forward(&history::Zero, context, (&tokens, &ended))
+}
+
+/// Restages one panel's values from HBM into `output` with every row past `last` zero.
 pub(crate) struct Cut;
 
 impl<KvHeads: AxisName, Head: AxisName, V: M, O: M>
@@ -311,31 +339,7 @@ impl<KvHeads: AxisName, Head: AxisName, V: M, O: M>
             DmTensorViewMut<'_, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, O>,
         ),
     ) {
-        let tokens: history::Tokens<KvHeads, Head> = values.to_dm(&mut context.tdma);
-        // SAFETY: the two row axes have the same contiguous 128-element order.
-        let past: DmTensor<
-            i8,
-            Chip,
-            Cluster<KvHeads>,
-            history::DmSlices<KvHeads>,
-            m![Cache % Block],
-        > = unsafe { causal.view().reshape::<Chip, m![Rows, Cache]>() }
-            .tile::<m![Rows], 1, m![Rows = 1 # Rows, Cache]>(last)
-            .to_dm(&mut context.tdma);
-        let distance: history::Distance<KvHeads> = context
-            .main
-            .begin(past.view())
-            .fetch::<m![Cache % Block / 8], m![Cache % 8]>()
-            .fetch_cast::<i32>()
-            .collect::<m![Cache % Block / 8], m![Cache % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxpSat, 1i32)
-            .vector_final()
-            .commit_trim::<m![Cache % 8]>()
-            .commit();
-        let ended = Module::forward(&history::End::<Head>(PhantomData), &mut *context, &distance);
-        let zeroed = Module::forward(&history::Zero, &mut *context, (&tokens, &ended));
+        let zeroed = cut::<KvHeads, Head, _>(&mut *context, values, (causal, last));
         Module::forward(&StageValues, context, (zeroed.view(), output));
     }
 }

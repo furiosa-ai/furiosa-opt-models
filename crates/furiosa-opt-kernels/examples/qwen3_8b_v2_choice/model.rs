@@ -3,8 +3,7 @@
 use furiosa_opt_kernels::Named;
 use furiosa_opt_kernels::models::decoder::attention::qwen3::fp8::{
     Capacity, DEPTH, DownCodes, Groups, Hidden, Intermediate, KvCodes, MlpCodes, OCodes, QCodes,
-    QWidth, Reach, Sequences, Waves, Windows,
-    entry::{Stack, Work},
+    QWidth, Reach, Sequences, Stack, Waves, Windows, Work,
 };
 use furiosa_opt_kernels::models::decoder::attention::{Head, KvHeads};
 use furiosa_opt_kernels::modules::{
@@ -364,7 +363,7 @@ where
     StackedTensor::new(backing)
 }
 
-pub async fn build_stack(device: &mut Device, layers: &[SynthLayer]) -> Stack {
+pub async fn build_stack(device: &mut Device, layers: &[SynthLayer]) -> Stack<DEPTH> {
     let in_norm = upload_stacked::<bf16, m![Hidden], m![Hidden], DEPTH>(
         device,
         layers.iter().map(|l| l.in_norm.clone()).collect(),

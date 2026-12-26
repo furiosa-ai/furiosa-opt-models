@@ -8,6 +8,7 @@ use furiosa_opt_std::prelude::*;
 pub use batched::{
     layout_valid as batched_layout_valid, layout_valid_packed as batched_layout_valid_packed,
 };
+pub use fp8_channel::Descale;
 pub use layout::Packet;
 pub use native::{INTER_SLICE_VRF_MAX, vrf_reduce_fits};
 
@@ -16,6 +17,7 @@ use crate::specialize::{TRF, VRF};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 
 mod batched;
+pub mod blocks;
 mod fp8_block;
 mod fp8_channel;
 mod layout;

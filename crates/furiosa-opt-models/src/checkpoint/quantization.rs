@@ -272,6 +272,17 @@ pub(crate) fn fp8_grid<In: M, Out: M>(
     }
 }
 
+/// E4M3 codes under one scale an output row: the checkpoint's own, or its blocks folded.
+pub(crate) fn fp8_rows<In: M, Out: M>(
+    loader: &mut Loader<'_>,
+) -> Result<(Vec<f8e4m3>, Vec<f32>), LoadError> {
+    let scale = loader.source().get(&loader.sibling("weight_scale"));
+    match scale.is_some_and(|scale| scale.shape() == [Out::SIZE, 1]) {
+        true => fp8_channels::<In, Out>(loader),
+        false => fp8_folded::<In, Out>(loader),
+    }
+}
+
 /// Requantizes block-scaled E4M3 codes under each output row's largest block scale.
 pub(crate) fn fp8_folded<In: M, Out: M>(
     loader: &mut Loader<'_>,

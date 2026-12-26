@@ -342,9 +342,6 @@ pub(super) fn widen<const T: Tu, X: M, C: M, S: M, E: M + 'static>(
         .fetch::<m![{ E } / 8], m![{ E } % 8]>()
         .fetch_cast::<f32>()
         .collect::<m![{ E } / 8], m![{ E } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_final()
         .commit_trim::<m![{ E } % 8]>()
         .commit()
 }

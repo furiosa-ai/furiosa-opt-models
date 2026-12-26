@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 use super::{ChannelScale, FP8_BYTES, FP8_CHUNK};
 use crate::Module;
 use crate::ops::linear::contract::layout::{
-    ActDstOut, ActDstRows, FetchPo, Layout, Packet, PacketKStep, PacketPk, PacketPo, Stage,
+    ActDstOut, ActDstRows, FetchPo, Layout, Packet, PacketKStep, PacketPk, PacketPo, Stage, Unsplit,
 };
 use crate::ops::linear::contract::{ActTrfElem, Contract, ContractScalar, WeightDmElem};
 use crate::ops::method::{Direct, Main};
@@ -437,6 +437,7 @@ fn act_direct_into<
 {
     type TrfRows<E> = <E as ActTrfElem>::TrfRows;
     type K<E> = <E as ActTrfElem>::K;
+    type Chunk<E> = Symbol<Unsplit<K<E>, FP8_BYTES>>;
     type Rows<E, L> = m![{ TrfRows<E> }, { L }];
     type OutSlice<W> = <W as WeightDmElem>::Out;
     type Po<W, E> = Symbol<PacketPo<W, E, FP8_BYTES>>;
@@ -759,8 +760,8 @@ fn act_direct_into<
         .fetch::<m![{ OutSlice<WeightElem> }, { K<TrfElem> } / 32], m![{ K<TrfElem> } % 32]>()
         .collect::<m![{ OutSlice<WeightElem> }, { K<TrfElem> } / 32], m![{ K<TrfElem> } % 32]>()
         .contract_outer::<
-            m![{ OutSlice<WeightElem> }, { K<TrfElem> } / 64, { TrfRows<TrfElem> }],
-            m![{ K<TrfElem> } % 64],
+            m![{ OutSlice<WeightElem> }, { K<TrfElem> } / ({ Chunk<TrfElem> }), { TrfRows<TrfElem> }],
+            m![{ K<TrfElem> } % ({ Chunk<TrfElem> })],
             _,
             _,
             _,

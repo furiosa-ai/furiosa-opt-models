@@ -2890,33 +2890,34 @@ pub mod group {
             }
             for wave in 0..live {
                 type Halves = m![Tile / (Tile / 2)];
-                type Copies = m![Tile % (Tile / 2), 512 / Tile];
+                type Copies = m![Tile % (Tile / 2) / 2, 1024 / Tile];
                 let (rotation, start) = (&mut *coefficients, wave * Tile::SIZE);
                 let positions = positions
                     .view()
                     .tile::<m![All], { Tile::SIZE }, m![All = { Tile::SIZE } # All]>(start);
-                // SAFETY: the window's rows are the wave's, in order.
-                let positions: DmTensor<i32, Chip, Halves, Copies, m![1 # 2]> =
+                // Two positions a slice fill a DMA word. SAFETY: the window's rows are the wave's,
+                // in order.
+                let positions: DmTensor<i32, Chip, Halves, Copies, m![Tile % 2]> =
                     unsafe { positions.reshape::<Chip, m![Tile # All]>() }.to_dm(&mut context.tdma);
                 let coefficients: DmTensor<
                     bf16,
                     Chip,
                     Halves,
                     Copies,
-                    m![Half, OutputHalf, InputHalf],
+                    m![Tile % 2, Half, OutputHalf, InputHalf],
                 > = self.frequency.table().dma_gather_unscaled(&positions);
                 let coefficients: DmTensor<
                     bf16,
                     Chip,
                     Halves,
                     Copies,
-                    m![OutputHalf, InputHalf, Half],
+                    m![Tile % 2, OutputHalf, InputHalf, Half],
                 > = context
                     .main
                     .begin(coefficients.view())
-                    .fetch::<m![Half], m![OutputHalf, InputHalf]>()
-                    .collect::<m![Half], m![(OutputHalf, InputHalf) # 16]>()
-                    .transpose::<m![Half / 4, OutputHalf, InputHalf], m![Half % 4 # 16]>()
+                    .fetch::<m![Tile % 2, Half], m![OutputHalf, InputHalf]>()
+                    .collect::<m![Tile % 2, Half], m![(OutputHalf, InputHalf) # 16]>()
+                    .transpose::<m![Tile % 2, Half / 4, OutputHalf, InputHalf], m![Half % 4 # 16]>()
                     .commit_trim::<m![Half % 4]>()
                     .commit();
                 coefficients.view().to_hbm_view(
@@ -3316,7 +3317,59 @@ impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, CCoeff: M, S: M, SCoeff: M, Row
                 .view()
                 .reshape::<Chips, C, S, m![{ RowElem }, Head]>()
         };
-        rotate_dm(device, input, low, high)
+        rotate_dm::<{ Tu::Main }, Head, _, _, _, _>(
+            device,
+            |device| &mut device.main,
+            input,
+            low,
+            high,
+        )
+    }
+}
+
+impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, CCoeff: M, S: M, SCoeff: M, RowElem: RowAxis>
+    crate::Module<(
+        &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+        &'b DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+        &'c DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+    )>
+    for Target<
+        Rotary<Head, Head, bf16, Chips>,
+        DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+        Direct<Sub>,
+    >
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, low, high): (
+            &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+            &'b DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+            &'c DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                C::SIZE == CCoeff::SIZE && S::SIZE == SCoeff::SIZE,
+                "preloaded Rotary coefficient cluster/slice counts must match input"
+            );
+        }
+        // SAFETY: validated equal physical cluster and slice counts.
+        let (low, high) = unsafe {
+            (
+                (low.view()).reshape::<Chips, C, S, m![{ RowElem }, Head]>(),
+                (high.view()).reshape::<Chips, C, S, m![{ RowElem }, Head]>(),
+            )
+        };
+        rotate_dm::<{ Tu::Sub }, Head, _, _, _, _>(
+            device,
+            |device| &mut device.sub,
+            input,
+            low,
+            high,
+        )
     }
 }
 
@@ -3861,8 +3914,9 @@ fn rotate_intra<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: Axi
     unsafe { output.reshape() }
 }
 
-fn rotate_dm<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis>(
+fn rotate_dm<const T: Tu, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis>(
     device: &mut Device,
+    unit: impl Fn(&mut Device) -> &mut TuContext<T>,
     input: &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
     low_dm: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
     high_dm: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
@@ -3979,8 +4033,7 @@ fn rotate_dm<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis>(
                 { Symbol<Row<Head>> }
             ]>(sub)
             .unpad::<m![{ Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }]>();
-        device
-            .main
+        unit(device)
             .begin_interleaved::<OutputHalf, _, _, _, _, _>(in_tile.clone(), in_tile)
             .fetch::<
                 m![{ Chunk<RowElem, Head> }, OutputHalf, Half, { Symbol<Row<Head>> } / 16],

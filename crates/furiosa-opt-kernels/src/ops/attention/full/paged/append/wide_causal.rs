@@ -49,15 +49,23 @@ type PeDimsTrf<KvHeads, Groups, Head> = TrfTensor<
         Cache % 16
     ],
 >;
+/// Scores in FP32: a BF16 score of 32 is off by up to 0.125, a tenth of its softmax weight.
 type WinScores<Tiles, KvHeads, Groups> = DmTensor<
+    f32,
+    Chip,
+    Cluster<KvHeads>,
+    Slice<KvHeads, Groups>,
+    m![{ Symbol<Tiles> }, Rows % 8, Panels4, Cache],
+>;
+type WinWeights<Tiles, KvHeads, Groups> = DmTensor<
     bf16,
     Chip,
     Cluster<KvHeads>,
     Slice<KvHeads, Groups>,
     m![{ Symbol<Tiles> }, Rows % 8, Panels4, Cache],
 >;
-type WinFlat<Tiles, KvHeads, Groups> = DmTensor<
-    bf16,
+type WinFlat<D, Tiles, KvHeads, Groups> = DmTensor<
+    D,
     Chip,
     Cluster<KvHeads>,
     Slice<KvHeads, Groups>,
@@ -203,6 +211,30 @@ fn load_vals_dm<KvHeads: AxisName, Head: AxisName, All: AxisName>(
     .to_dm(&mut device.tdma)
 }
 
+/// The four panels of `rows` from row `row`, the fourth zero past its row `last`.
+fn cut_window<KvHeads: AxisName, Head: AxisName, All: AxisName>(
+    device: &mut Device,
+    (rows, row): (&HbmTensor<bf16, Chip, m![All, KvHeads, Head]>, usize),
+    ended: (&Causal, usize),
+) -> HbmTensor<bf16, Chip, m![Panels4, Cache, KvHeads, Head]> {
+    let zeroed = fresh::cut::<KvHeads, Head, _>(&mut *device, Cache::rows(rows, row + 384), ended);
+    let mut window = HbmTensor::new();
+    // SAFETY: four contiguous 128-row panels from any row.
+    unsafe {
+        rows.view()
+            .tile::<m![All], 512, m![All = 512 # All, KvHeads, Head]>(row)
+            .reshape::<Chip, m![Panels4 # (All / Cache), Cache, KvHeads, Head]>()
+    }
+    .to_hbm_view(&mut device.tdma, window.view_mut());
+    zeroed.view().to_hbm_view(
+        &mut device.tdma,
+        window
+            .view_mut()
+            .tile::<m![Panels4], 1, m![Panels4 = 1 #{!} Panels4, Cache, KvHeads, Head]>(3),
+    );
+    window
+}
+
 fn transpose_vals<KvHeads: AxisName, Head: AxisName>(
     device: &mut Device,
     vals: WinValsDims<KvHeads, Head>,
@@ -247,7 +279,7 @@ fn broadcast_val_dims<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
 
 fn weigh_dims_tile<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
     device: &mut Device,
-    weights: &WinScores<Tiles, KvHeads, Groups>,
+    weights: &WinWeights<Tiles, KvHeads, Groups>,
     v_trf: &PeDimsTrf<KvHeads, Groups, Head>,
     out: &mut AccF32<Tiles, KvHeads, Groups, Head>,
     d: usize,
@@ -305,7 +337,7 @@ fn weigh_dims_tile<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: A
 
 fn weigh_window_dims<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
     device: &mut Device,
-    weights: &WinScores<Tiles, KvHeads, Groups>,
+    weights: &WinWeights<Tiles, KvHeads, Groups>,
     val_t: &TransposedValsDims<KvHeads, Head>,
 ) -> AccF32<Tiles, KvHeads, Groups, Head> {
     let mut out = AccF32::<Tiles, KvHeads, Groups, Head>::new();
@@ -382,12 +414,10 @@ fn score_single_tile<
         base.vector_intra_slice_tag(TagMode::Zero)
             .vector_clip(ClipBinaryOpF32::Add, bias)
             .vector_final()
-            .cast::<bf16, m![Cache % 8 # 16]>()
             .commit_trim::<m![Cache % 8]>()
             .commit_view(dst);
     } else {
         base.vector_final()
-            .cast::<bf16, m![Cache % 8 # 16]>()
             .commit_trim::<m![Cache % 8]>()
             .commit_view(dst);
     }
@@ -409,7 +439,6 @@ fn fill_neginf_tile<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_clip(ClipBinaryOpF32::Min, f32::NEG_INFINITY)
         .vector_final()
-        .cast::<bf16, m![Cache % 8 # 16]>()
         .commit_trim::<m![Cache % 8]>()
         .commit_view(
             scores
@@ -515,7 +544,6 @@ fn score_tail_tiles<
         .vector_init()
         .vector_scale(scale)
         .vector_final()
-        .cast::<bf16, m![Cache % 8 # 16]>()
         .commit_trim::<m![Cache % 8]>()
         .commit_view(dst);
 }
@@ -758,16 +786,15 @@ fn softmax_safe<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
     device: &mut Device,
     win_scores: WinScores<Tiles, KvHeads, Groups>,
 ) -> (
-    WinScores<Tiles, KvHeads, Groups>,
+    WinWeights<Tiles, KvHeads, Groups>,
     Stat<Tiles, KvHeads, Groups>,
     Stat<Tiles, KvHeads, Groups>,
 ) {
-    let flat: WinFlat<Tiles, KvHeads, Groups> = unsafe { win_scores.reshape() };
+    let flat: WinFlat<f32, Tiles, KvHeads, Groups> = unsafe { win_scores.reshape() };
     let m: Stat<Tiles, KvHeads, Groups> = device
         .main
         .begin(flat.view())
-        .fetch::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 16], m![{ Keys<Half> } % 16]>()
-        .fetch_cast::<f32>()
+        .fetch::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
         .collect::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
@@ -790,11 +817,10 @@ fn softmax_safe<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
         .fetch::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
         .collect::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
         .to_vrf();
-    let flat_w: WinFlat<Tiles, KvHeads, Groups> = device
+    let flat_w: WinFlat<bf16, Tiles, KvHeads, Groups> = device
         .main
         .begin(flat.view())
-        .fetch::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 16], m![{ Keys<Half> } % 16]>()
-        .fetch_cast::<f32>()
+        .fetch::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
         .collect::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
@@ -814,7 +840,7 @@ fn softmax_safe<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
         .commit();
     drop(m_vrf);
     let l = Module::forward(&history::Totals::<Half>(PhantomData), &mut *device, &flat_w);
-    let weights: WinScores<Tiles, KvHeads, Groups> = unsafe { flat_w.reshape() };
+    let weights: WinWeights<Tiles, KvHeads, Groups> = unsafe { flat_w.reshape() };
     (weights, m, l)
 }
 
@@ -850,21 +876,20 @@ fn softmax_lse<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Le: M>(
     win_scores: WinScores<Tiles, KvHeads, Groups>,
     lse_view: DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Le>,
 ) -> (
-    WinScores<Tiles, KvHeads, Groups>,
+    WinWeights<Tiles, KvHeads, Groups>,
     Stat<Tiles, KvHeads, Groups>,
 ) {
-    let flat: WinFlat<Tiles, KvHeads, Groups> = unsafe { win_scores.reshape() };
+    let flat: WinFlat<f32, Tiles, KvHeads, Groups> = unsafe { win_scores.reshape() };
     let lse_vrf: StatVrf<Tiles, KvHeads, Groups> = device
         .sub
         .begin(lse_view)
         .fetch::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
         .collect::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
         .to_vrf();
-    let flat_w: WinFlat<Tiles, KvHeads, Groups> = device
+    let flat_w: WinFlat<bf16, Tiles, KvHeads, Groups> = device
         .main
         .begin(flat.view())
-        .fetch::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 16], m![{ Keys<Half> } % 16]>()
-        .fetch_cast::<f32>()
+        .fetch::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
         .collect::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
@@ -884,7 +909,7 @@ fn softmax_lse<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Le: M>(
         .commit();
     drop(lse_vrf);
     let dl = Module::forward(&history::Totals::<Half>(PhantomData), &mut *device, &flat_w);
-    let weights: WinScores<Tiles, KvHeads, Groups> = unsafe { flat_w.reshape() };
+    let weights: WinWeights<Tiles, KvHeads, Groups> = unsafe { flat_w.reshape() };
     (weights, dl)
 }
 
@@ -898,6 +923,7 @@ pub(super) fn attend_pair_fresh<
     device: &mut Device,
     input: &Input<'_, KvHeads, Groups, Head, All, W>,
     row0: usize,
+    record: Record,
 ) -> (
     history::Group<KvHeads, Groups, Head, TilePair>,
     state::Carry<KvHeads, Groups, Head, TilePair>,
@@ -919,7 +945,15 @@ pub(super) fn attend_pair_fresh<
     let val0_dm = load_vals_dm(device, input.value, row0);
     let (w0, m0, l0) = softmax_safe(device, scores0);
     let val0_t = transpose_vals(device, val0_dm);
-    let keys1_dm = load_keys_dm(device, input.key, row0 + 512);
+    let mut keys1_dm = load_keys_dm(device, input.key, row0 + 512);
+    // NaN in a row past the chunk's last survives a mask and a zero weight, so those keys and
+    // values are zero; a pair holds them only in its last tile.
+    let ended = (input.causal, record.last());
+    for _ in 0..record.cut(TilePair::SIZE - 1) {
+        cut_window(device, (input.key, row0 + 512), ended)
+            .view()
+            .to_dm_view(&mut device.tdma, keys1_dm.view_mut());
+    }
     let pv0 = weigh_window_dims(device, &w0, &val0_t);
     drop(w0);
     drop(val0_t);
@@ -930,7 +964,12 @@ pub(super) fn attend_pair_fresh<
     let scores1 = score_causal_4(device, &queries, &keys1, &diag_dm, input.attention.scale);
     drop(keys1);
     drop(diag_dm);
-    let val1_dm = load_vals_dm(device, input.value, row0 + 512);
+    let mut val1_dm = load_vals_dm(device, input.value, row0 + 512);
+    for _ in 0..record.cut(TilePair::SIZE - 1) {
+        cut_window(device, (input.value, row0 + 512), ended)
+            .view()
+            .to_dm_view(&mut device.tdma, val1_dm.view_mut());
+    }
     let lse0_h1 = unsafe {
         lse0.view().reshape::<
             Chip,

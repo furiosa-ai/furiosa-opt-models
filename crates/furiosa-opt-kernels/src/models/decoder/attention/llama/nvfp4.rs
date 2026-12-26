@@ -1,26 +1,37 @@
 //! Llama 3.1 8B with NVFP4 weights, BF16 activations and BF16 KV cache.
-//! The catalog tree uses resident QKV, tiled MLP and input-partitioned O kernels.
+//!
+//! - A weight restores to BF16 in DM a tile at a time, then the shared BF16 schedule multiplies it.
+//! - A slice multiplies few inputs for many outputs, so that a row lands in few slices and fills
+//!   little of their registers.
+
+#![allow(
+    clippy::duplicate_mod,
+    reason = "device code is compiled for one size and one weight form at a time"
+)]
 
 use crate::Named;
 use crate::models::decoder::{
     attention::{self, Geometry, Head, KvHeads, qwen3},
     form, launch,
 };
+#[path = "../dense/mod.rs"]
+pub mod stack;
+#[path = "../dense/restored.rs"]
+pub mod weights;
+
+pub use stack::DEPTH;
+use stack::{EPSILON, SCALE};
+
 use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
+use crate::modules::feedforward::glu::Glu;
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full;
 use crate::ops::index::{gather::Gather, scatter::Scatter};
-use crate::ops::linear::nvfp4::tiled::{
-    self,
-    mlp::{Down, Mlp},
-    output::Output,
-    panels::Panels,
-    qkv::QkvProjection,
-};
+use crate::ops::linear::nvfp4::tiled;
+use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
 use crate::ops::rotary::Rotary;
 use crate::ops::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
-use crate::specialize::attention::Decode;
 use crate::tensor::{
     form::{BlockScaled, Weight, nvfp4::W4A16},
     memory::{Hbm, Layered, Memory, StackedMemory},
@@ -30,28 +41,9 @@ use crate::tensor::{
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-/// Compile-time tiling policy for NVFP4 linear projections.
-pub trait Mode: 'static {
-    const INVARIANT: bool;
-}
-
-/// Select projection tiling by live row count.
-pub struct Adaptive;
-
-impl Mode for Adaptive {
-    const INVARIANT: bool = false;
-}
-
-/// Fix projection tiling across batch sizes so each row keeps its bits.
-pub struct Invariant;
-
-impl Mode for Invariant {
-    const INVARIANT: bool = true;
-}
-
 /// The served causal model: a native catalog tree and validated, unused cache calibration.
 #[derive(DeviceSend)]
-pub struct ForCausalLM<M: Mode = Adaptive, X: Memory = Hbm> {
+pub struct ForCausalLM<X: Memory = Hbm> {
     pub model: attention::ForCausalLM<
         Size,
         launch::Over<Size, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
@@ -59,7 +51,6 @@ pub struct ForCausalLM<M: Mode = Adaptive, X: Memory = Hbm> {
         form::Nvfp4BlockScaled<W4A16>,
     >,
     pub calibration: Calibration,
-    pub mode: PhantomData<fn() -> M>,
 }
 
 /// Source: <https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/llama/modeling_llama.py>.
@@ -87,16 +78,16 @@ pub type Layer<X = Hbm> = attention::Qwen2Layer<
     Scatter,
     Gather,
     full::Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
-    Named<"o_proj", Output<QWidth, Hidden, X>>,
-    Mlp<Hidden, Intermediate, X>,
+    Named<"o_proj", weights::Output<X>>,
+    Glu<weights::Gate<X>, Silu, weights::Gate<X>, Multiply, weights::Down<X>>,
     Norm<X>,
     Add,
 >;
 pub type Body<Mem = Hbm> = Catalog<Mem>::Body;
 pub type Qkv<X = Hbm> = Projection<
-    Named<"q_proj", QkvProjection<Hidden, QWidth, X>>,
-    Named<"k_proj", QkvProjection<Hidden, KvWidth, X>>,
-    Named<"v_proj", QkvProjection<Hidden, KvWidth, X>>,
+    Named<"q_proj", weights::Query<X>>,
+    Named<"k_proj", weights::Key<X>>,
+    Named<"v_proj", weights::Key<X>>,
 >;
 pub type Norm<X = Hbm> = RmsNorm<
     Hidden,
@@ -105,63 +96,63 @@ pub type Norm<X = Hbm> = RmsNorm<
     Weight<m![Hidden], Chip, <X as Memory>::Tensor<bf16, Chip, m![Hidden]>>,
 >;
 
-impl Layer<Layered<DEPTH, Hbm>> {
-    pub fn layer(&self, index: usize) -> Layer<Hbm> {
-        slice_layer(self, index)
-    }
+pub type Size = super::Size31<"NVFP4">;
+pub type Hidden = <Size as Geometry>::Hidden;
+pub type Intermediate = <Size as Geometry>::Intermediate;
+pub type Vocabulary = <Size as Geometry>::Vocabulary;
+pub type Groups = <Size as Geometry>::Groups;
+pub type QWidth = <Size as Geometry>::Queries;
+
+axes![
+    KvWidth = 1024,
+    HiddenHalf = 2048,
+    OPart = 512,
+    DownPart = 512,
+    DownTile = 512,
+    InterHalf = 7168,
+    InterPart = 896,
+    InterTile = 448,
+    Wide = 64
+];
+type RowsIn = m![128];
+type RowsPad = m![8];
+type HeadsIn = m![64];
+type KeysIn = m![64];
+type OutputIn = m![64];
+type MlpIn = m![128];
+type DownIn = m![224];
+type HeadsPad = m![1];
+type KeysPad = m![1];
+type OutputPad = m![1];
+type GatePad = m![1];
+
+/// Llama's heads have no norm.
+type HeadGain<S> = PhantomData<S>;
+
+#[inline]
+fn head_gains<Q: M, K: M>(_: &mut Device, _: &Layer<Hbm>) -> (HeadGain<Q>, HeadGain<K>) {
+    (PhantomData, PhantomData)
 }
 
-impl Layer<Layered<DEPTH, &Hbm>> {
-    pub fn layer(&self, index: usize) -> Layer<Hbm> {
-        slice_layer(self, index)
-    }
-}
-
-/// The 8B geometry with Llama 3.1's scaled rotary spectrum and position table.
-pub struct Size;
-type Original = super::Size<"8B">;
-pub type Hidden = <Original as Geometry>::Hidden;
-pub type Intermediate = <Original as Geometry>::Intermediate;
-pub type Vocabulary = <Original as Geometry>::Vocabulary;
-pub type Groups = <Original as Geometry>::Groups;
-pub type QWidth = <Original as Geometry>::Queries;
-axes![KvWidth = 1024, QueryHeads = 32];
-pub const DEPTH: usize = 32;
-pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
-const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
-
-impl Geometry for Size {
-    const SIZE: &'static str = "8B";
-    const MODEL_TYPE: &'static str = "llama";
-    type Queries = QWidth;
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type KvHeads = KvHeads;
-    type Groups = Groups;
-    type Head = Head;
-    type Layers<L> = [L; DEPTH];
-    type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
-    const LAYERS: usize = DEPTH;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
-}
-
-impl Decode for Size {
-    type Rows = <Original as Decode>::Rows;
-    type Windows = <Original as Decode>::Windows;
-    type Capacity = <Original as Decode>::Capacity;
-    type Reach = <Original as Decode>::Reach;
-    type Sequences = <Original as Decode>::Sequences;
-    type Slots = <Original as Decode>::Slots;
+#[inline]
+fn normalize_head<T, G>(_: &mut Device, rows: T, _: &G) -> T {
+    rows
 }
 
 /// Marker for validated, unused cache calibration. BF16 KV uses neither scale.
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Calibration;
 
-fn slice_weights<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static, X: StackedMemory>(
-    from: &tiled::Weights<I, O, W, B, Layered<DEPTH, X>>,
+#[inline]
+fn slice_weights<
+    I: AxisName,
+    O: AxisName,
+    W: M + 'static,
+    B: M + 'static,
+    X: StackedMemory,
+    const N: usize,
+>(
+    from: &tiled::Weights<I, O, W, B, Layered<N, X>>,
     index: usize,
 ) -> tiled::Weights<I, O, W, B, Hbm> {
     BlockScaled::new(
@@ -173,22 +164,20 @@ fn slice_weights<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static, X: St
     )
 }
 
-fn slice_layer<X: StackedMemory>(stack: &Layer<Layered<DEPTH, X>>, index: usize) -> Layer<Hbm> {
-    let slice_norm = |norm: &Norm<Layered<DEPTH, X>>| {
+#[inline]
+fn slice_layer<X: StackedMemory, const N: usize>(
+    stack: &Layer<Layered<N, X>>,
+    index: usize,
+) -> Layer<Hbm> {
+    let slice_norm = |norm: &Norm<Layered<N, X>>| {
         RmsNorm::new(Weight::new(X::slice(&norm.weight.tensor, index)))
     };
     let attn = &stack.self_attn;
     let qkv = &attn.qkv.projection;
     let projection = Projection {
-        query: Named(QkvProjection {
-            weights: slice_weights(&qkv.query.0.weights, index),
-        }),
-        key: Named(QkvProjection {
-            weights: slice_weights(&qkv.key.0.weights, index),
-        }),
-        value: Named(QkvProjection {
-            weights: slice_weights(&qkv.value.0.weights, index),
-        }),
+        query: Named(slice_weights(&qkv.query.0, index)),
+        key: Named(slice_weights(&qkv.key.0, index)),
+        value: Named(slice_weights(&qkv.value.0, index)),
     };
     let self_attn = Attention {
         qkv: Positioned {
@@ -200,20 +189,14 @@ fn slice_layer<X: StackedMemory>(stack: &Layer<Layered<DEPTH, X>>, index: usize)
             read: Gather,
         },
         attend: full::Attention::default(),
-        output: Named(Output {
-            weights: slice_weights(&attn.output.0.weights, index),
-        }),
+        output: Named(slice_weights(&attn.output.0, index)),
     };
-    let mlp = Mlp {
-        gate_proj: Panels {
-            weights: slice_weights(&stack.mlp.gate_proj.weights, index),
-        },
-        up_proj: Panels {
-            weights: slice_weights(&stack.mlp.up_proj.weights, index),
-        },
-        down_proj: Down {
-            weights: slice_weights(&stack.mlp.down_proj.weights, index),
-        },
+    let mlp = Glu {
+        gate_proj: slice_weights(&stack.mlp.gate_proj, index),
+        activation: Silu,
+        up_proj: slice_weights(&stack.mlp.up_proj, index),
+        multiply: Multiply,
+        down_proj: slice_weights(&stack.mlp.down_proj, index),
     };
     PreNorm {
         input_layernorm: slice_norm(&stack.input_layernorm),

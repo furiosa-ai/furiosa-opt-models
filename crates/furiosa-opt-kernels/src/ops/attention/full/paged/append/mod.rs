@@ -1065,7 +1065,7 @@ where
     ) {
         let row = input.start + record.first() * 128;
         let (queries, mut carry, mut running) =
-            wide_causal::attend_pair_fresh(&mut *context, input, row);
+            wide_causal::attend_pair_fresh(&mut *context, input, row, record);
         for _ in 0..keeps {
             for _ in 0..record.guest() {
                 Module::forward(boundary.0, &mut *context, &mut *boundary.1);

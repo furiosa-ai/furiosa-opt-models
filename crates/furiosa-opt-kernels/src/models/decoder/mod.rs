@@ -33,6 +33,7 @@ use std::fmt::Debug;
 use std::{io, marker::PhantomData};
 
 pub mod attention;
+pub mod exaone_moe;
 pub mod hybrid;
 pub mod launch;
 pub mod recurrent;

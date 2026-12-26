@@ -59,6 +59,7 @@ impl<'a, X: M, C: M, S: M, E: M, Lane: M, Groups: M, In: AxisName, Chunk: Count>
 }
 
 /// Projects a [`RowRegister`] into `Kept` outputs a slice of `DstS` for each of its eight rows.
+/// A bias, held over the count of input groups that sum, joins their partials before the rounding.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct ProjectRows<const KEPT: usize>;
 
@@ -68,25 +69,70 @@ impl<const KEPT: usize> ProjectRows<KEPT> {
     }
 }
 
-impl<
-    'a,
+type Kept<const N: usize> = Broadcast<N>;
+type Weight<X, C, S, Out, In, Chunk> =
+    DmTensor<bf16, X, C, S, Pair<Out, Modulo<Symbol<In>, Chunk>>>;
+/// The partials' stream; the outputs stay one digit until the reduction splits off the kept ones.
+type Partials<Out, Groups, const KEPT: usize> = m![
+    { Out } / ({ Kept<KEPT> }),
+    { Out } % ({ Kept<KEPT> }) / 8,
+    { Groups },
+    { Out } % 8
+];
+type Reduced<Out, const KEPT: usize> = m![{ Out } % ({ Kept<KEPT> }) / 8, { Out } % 8];
+
+fn partials<
+    'l,
     const KEPT: usize,
     X: M,
     C: M,
     S: M,
-    DstS: M,
-    E: M,
     Lane: M,
     Groups: M,
     In: AxisName,
     Chunk: Count,
     Out: M,
->
+>(
+    device: &'l mut Device,
+    register: &'l RowRegister<X, C, S, Lane, Groups, In, Chunk>,
+    weight: &'l Weight<X, C, S, Out, In, Chunk>,
+) -> ContractTensor<'l, { Tu::Main }, f32, X, C, S, Partials<Out, Groups, KEPT>, Lane> {
+    const {
+        assert!(
+            Lane::SIZE == 8 && KEPT.is_multiple_of(8) && Out::SIZE.is_multiple_of(KEPT),
+            "a slice keeps whole packets of eight outputs for eight rows"
+        );
+        assert!(
+            Lane::SIZE * Groups::SIZE * Chunk::SIZE * 2 <= 32 * 1024,
+            "a row register fills at most one of the two register banks"
+        );
+    }
+    Contraction::<In, In>::packets::<
+        m![{ Out } / 8],
+        m![In % ({ Chunk }) / 4],
+        m![{ Out } % 8],
+        Groups,
+        Partials<Out, Groups, KEPT>,
+        Lane,
+        4,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    >(device, weight, register)
+}
+
+impl<'a, const KEPT: usize, X: M, C: M, S: M, DstS: M, E: M, Lane: M, Groups: M, In, Chunk, Out: M>
     Module<(
         &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
-        &'a DmTensor<bf16, X, C, S, Pair<Out, Modulo<Symbol<In>, Chunk>>>,
+        &'a Weight<X, C, S, Out, In, Chunk>,
         DmTensorViewMut<'a, bf16, X, C, DstS, E>,
     )> for ProjectRows<KEPT>
+where
+    In: AxisName,
+    Chunk: Count,
 {
     type Output = ();
 
@@ -95,47 +141,57 @@ impl<
         device: &mut Device,
         (register, weight, into): (
             &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
-            &'a DmTensor<bf16, X, C, S, Pair<Out, Modulo<Symbol<In>, Chunk>>>,
+            &'a Weight<X, C, S, Out, In, Chunk>,
             DmTensorViewMut<'a, bf16, X, C, DstS, E>,
         ),
     ) {
-        type Kept<const N: usize> = Broadcast<N>;
-        const {
-            assert!(
-                Lane::SIZE == 8 && KEPT.is_multiple_of(8) && Out::SIZE.is_multiple_of(KEPT),
-                "a slice keeps whole packets of eight outputs for eight rows"
-            );
-            assert!(
-                Lane::SIZE * Groups::SIZE * Chunk::SIZE * 2 <= 32 * 1024,
-                "a row register fills at most one of the two register banks"
-            );
-        }
-        // The outputs stay one stream digit until the lane fold, which splits off the reduced one.
-        let sums = Contraction::<In, In>::packets::<
-            m![{ Out } / 8],
-            m![In % ({ Chunk }) / 4],
-            m![{ Out } % 8],
-            Groups,
-            m![
-                { Out } / ({ Kept<KEPT> }),
-                { Out } % ({ Kept<KEPT> }) / 8,
-                { Groups },
-                { Out } % 8
-            ],
+        let sums = partials::<KEPT, _, _, _, _, _, _, _, _>(device, register, weight)
+            .vector_init()
+            .vector_inter_slice_reduce::<DstS, Reduced<Out, KEPT>>(InterSliceReduceOpF32::Add)
+            .vector_final();
+        Rounded::tail::<
+            _,
+            _,
+            _,
+            _,
             Lane,
-            4,
+            m![{ Out } % ({ Kept<KEPT> }) / 4, { Lane }],
+            m![{ Out } % 4],
             _,
             _,
-            _,
-            _,
-            _,
-            _,
-        >(device, weight, register)
-        .vector_init()
-        .vector_inter_slice_reduce::<DstS, m![{ Out } % ({ Kept<KEPT> }) / 8, { Out } % 8]>(
-            InterSliceReduceOpF32::Add,
-        )
-        .vector_final();
+        >(sums, into);
+    }
+}
+
+impl<'a, const KEPT: usize, X: M, C: M, S: M, DstS: M, E: M, Lane: M, Groups: M, In, Chunk, Out: M>
+    Module<(
+        &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
+        &'a Weight<X, C, S, Out, In, Chunk>,
+        &'a VrfTensor<f32, X, C, S, Out>,
+        DmTensorViewMut<'a, bf16, X, C, DstS, E>,
+    )> for ProjectRows<KEPT>
+where
+    In: AxisName,
+    Chunk: Count,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (register, weight, bias, into): (
+            &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
+            &'a Weight<X, C, S, Out, In, Chunk>,
+            &'a VrfTensor<f32, X, C, S, Out>,
+            DmTensorViewMut<'a, bf16, X, C, DstS, E>,
+        ),
+    ) {
+        let sums = partials::<KEPT, _, _, _, _, _, _, _, _>(device, register, weight)
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(ClipBinaryOpF32::Add, bias)
+            .vector_inter_slice_reduce::<DstS, Reduced<Out, KEPT>>(InterSliceReduceOpF32::Add)
+            .vector_final();
         Rounded::tail::<
             _,
             _,
