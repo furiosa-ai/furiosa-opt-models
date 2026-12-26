@@ -48,13 +48,13 @@ mod tiled;
 mod few {
     use super::super::super::weights::few as form;
     #[path = "single.rs"]
-    pub mod single;
+    pub(super) mod single;
 }
 #[path = "."]
 mod many {
     use super::super::super::weights::many as form;
     #[path = "single.rs"]
-    pub mod single;
+    pub(super) mod single;
 }
 
 axes![Rows8 = 8, Rows16 = 16];

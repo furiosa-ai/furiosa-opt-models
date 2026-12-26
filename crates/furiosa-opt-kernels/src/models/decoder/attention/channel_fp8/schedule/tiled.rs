@@ -18,7 +18,7 @@ type ByOut<S> = RowFactors<ClO, S, R>;
 
 mod pair;
 
-pub struct Tiled;
+pub(super) struct Tiled;
 
 impl Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Tiled {
     type Output = HiddenHbm;

@@ -10,10 +10,10 @@ use super::{
     form::ready,
 };
 
-pub struct Single<R>(PhantomData<fn() -> R>);
+pub(crate) struct Single<R>(PhantomData<fn() -> R>);
 
 impl<R> Single<R> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(PhantomData)
     }
 }

@@ -16,7 +16,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::Form;
-pub use super::{Inter16th, Inter32nd, Inter64th, InterHalf, Qkv, Size};
+pub(super) use super::{Inter16th, Inter32nd, Inter64th, InterHalf, Qkv, Size};
 use crate::Named;
 use crate::models::decoder::{
     attention::{

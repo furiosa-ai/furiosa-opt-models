@@ -78,7 +78,7 @@ fn sum_down(
     steps.add(device, &residual, &rows)
 }
 
-pub struct Tiled;
+pub(super) struct Tiled;
 
 impl Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Tiled {
     type Output = HiddenHbm;

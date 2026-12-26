@@ -19,48 +19,49 @@ pub(super) mod tile {
         super::{DownRegister, HeadGain},
         Capacity, ClDown, ClO, DownS, Hidden, Inter32nd, Inter64th, Intermediate, OS, QWidth,
     };
-    pub use super::super::Rows128 as R;
+    pub(crate) use super::super::Rows128 as R;
     use super::super::map::*;
     use crate::tensor::parallel::Chip;
 
     axes![Tiles = 8];
 
-    pub type NormGain = DmTensor<bf16, Chip, ClRep, m![R / 8, Hidden / 256], m![Hidden % 256]>;
-    pub type QNorm = HeadGain<QStoreS<R>>;
-    pub type KNorm = HeadGain<KvStoreS<R>>;
+    pub(crate) type NormGain =
+        DmTensor<bf16, Chip, ClRep, m![R / 8, Hidden / 256], m![Hidden % 256]>;
+    pub(crate) type QNorm = HeadGain<QStoreS<R>>;
+    pub(crate) type KNorm = HeadGain<KvStoreS<R>>;
 
     // # Rows a projection multiplies
     type HiddenS = m![R / 8, Hidden / 256];
     type AttendedS = m![R / 8, QWidth / 256];
-    pub type HiddenRows = Rows<bf16, ClRep, HiddenS, R, m![Hidden % 256]>;
-    pub type HiddenCodes = Codes<
+    pub(crate) type HiddenRows = Rows<bf16, ClRep, HiddenS, R, m![Hidden % 256]>;
+    pub(crate) type HiddenCodes = Codes<
         Rows<f8e4m3, ClRep, HiddenS, R, m![Hidden % 256]>,
         RowScales<ClRep, m![R / 8, 16], R>,
     >;
-    pub type AttendedRows = Rows<bf16, ClRep, AttendedS, R, m![QWidth % 256]>;
-    pub type AttendedCodes = Codes<
+    pub(crate) type AttendedRows = Rows<bf16, ClRep, AttendedS, R, m![QWidth % 256]>;
+    pub(crate) type AttendedCodes = Codes<
         Rows<f8e4m3, ClRep, AttendedS, R, m![QWidth % 256]>,
         RowScales<ClRep, m![R / 8, 16], R>,
     >;
     /// A tile's scales in every slice.
-    pub type Everywhere = RowScales<ClRep, m![16, R / 8], R>;
+    pub(crate) type Everywhere = RowScales<ClRep, m![16, R / 8], R>;
 
     // # Their registers
-    pub type HiddenRoute =
+    pub(crate) type HiddenRoute =
         Rows<f8e4m3, ClRep, m![R / 8 % 8, Hidden / 128], R, m![R / 64, Hidden % 128]>;
-    pub type HiddenTrf = RowCodes<
+    pub(crate) type HiddenTrf = RowCodes<
         ClRep,
         m![OutGroups, Hidden / 128],
         R,
         m![R / 64, Hidden % 128 / 32, R / 8 % 8, Hidden % 32],
     >;
-    pub type AttendedRoute =
+    pub(crate) type AttendedRoute =
         Rows<f8e4m3, ClO, m![R / 8 % 8, QWidth / 128], R, m![R / 64, QWidth % 128]>;
-    pub type AttendedTrf =
+    pub(crate) type AttendedTrf =
         RowCodes<ClO, OS, R, m![R / 64, QWidth % 128 / 32, R / 8 % 8, QWidth % 32]>;
 
     // # The down projection, split between the clusters by output, so its codes cross through HBM
-    pub type InterCodesHbm = HbmTensor<
+    pub(crate) type InterCodesHbm = HbmTensor<
         f8e4m3,
         Chip,
         m![
@@ -71,20 +72,20 @@ pub(super) mod tile {
             Intermediate % Inter32nd
         ],
     >;
-    pub type RowScalesHbm = HbmTensor<f32, Chip, m![Capacity, 1]>;
-    pub type StoredScales = RowScales<ClRep, m![R / 8, 1 # 16], R>;
-    pub type DownRows = DmTensor<
+    pub(crate) type RowScalesHbm = HbmTensor<f32, Chip, m![Capacity, 1]>;
+    pub(crate) type StoredScales = RowScales<ClRep, m![R / 8, 1 # 16], R>;
+    pub(crate) type DownRows = DmTensor<
         f8e4m3,
         Chip,
         ClDown,
         m![4, Intermediate / Inter64th],
         m![R / 8, R % 8, Intermediate % Inter64th],
     >;
-    pub type DownScales = RowScales<ClDown, m![16, R / 8], R>;
-    pub type DownTrf = RowCodes<ClDown, DownS, R, DownRegister<R>>;
+    pub(crate) type DownScales = RowScales<ClDown, m![16, R / 8], R>;
+    pub(crate) type DownTrf = RowCodes<ClDown, DownS, R, DownRegister<R>>;
 }
 
-pub struct Whole;
+pub(super) struct Whole;
 
 impl Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Whole {
     type Output = HiddenHbm;

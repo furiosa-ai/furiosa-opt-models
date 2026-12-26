@@ -17,21 +17,21 @@ type Half = m![R / 64];
 type Groups8 = m![R % 64 / 8];
 
 // # Weights, a copy for each half
-pub type QWeightDm = Weight<
+pub(super) type QWeightDm = Weight<
     ClQ,
     m![2, KvHeads % 4, Hidden / 128],
     m![Groups, Head, Hidden % 128],
     m![2, KvHeads % 4, Groups, 8],
     m![Head],
 >;
-pub type KvWeightDm = Weight<
+pub(super) type KvWeightDm = Weight<
     ClQ,
     m![2, KvHeads % 4, Hidden / 128],
     m![Head, Hidden % 128],
     m![2, KvHeads % 4, 32],
     m![Head],
 >;
-pub type OWeightDm = Weight<
+pub(super) type OWeightDm = Weight<
     ClO,
     m![2, Hidden % 2048 / 512, QWidth / 128],
     m![Hidden % 512, QWidth % 128],
@@ -40,42 +40,42 @@ pub type OWeightDm = Weight<
 >;
 
 // # Slices of a projection's output
-pub type QStoreS = m![{ Half }, KvHeads % 4, Groups, { Groups8 }];
-pub type KvStoreS = m![{ Half }, KvHeads % 4, 1 # 4, { Groups8 }];
-pub type OutHiddenS = m![{ Half }, Hidden % 2048 / 128, { Groups8 }];
-pub type QScaleS = m![{ Half }, OutPairs, Groups, { Groups8 }];
-pub type KvScaleS = m![{ Half }, OutPairs, 1 # 4, { Groups8 }];
+pub(super) type QStoreS = m![{ Half }, KvHeads % 4, Groups, { Groups8 }];
+pub(super) type KvStoreS = m![{ Half }, KvHeads % 4, 1 # 4, { Groups8 }];
+pub(super) type OutHiddenS = m![{ Half }, Hidden % 2048 / 128, { Groups8 }];
+pub(super) type QScaleS = m![{ Half }, OutPairs, Groups, { Groups8 }];
+pub(super) type KvScaleS = m![{ Half }, OutPairs, 1 # 4, { Groups8 }];
 
 // # Outputs, and the factors that scale them
-pub type QStore = Rows<bf16, ClQ, QStoreS, R, m![Head]>;
-pub type KvStore = Rows<bf16, ClQ, KvStoreS, R, m![Head]>;
-pub type OutHidden = Rows<bf16, ClO, OutHiddenS, R, m![Hidden % 128]>;
-pub type QOutFactors = OutFactors<ClRep, QScaleS, m![Head]>;
-pub type KvOutFactors = OutFactors<ClRep, KvScaleS, m![Head]>;
-pub type OOutFactors = OutFactors<ClO, OutHiddenS, m![Hidden % 128]>;
-pub type QNorm = HeadGain<QStoreS>;
-pub type KNorm = HeadGain<KvStoreS>;
-pub type Turn = Rows<bf16, ClRep, m![{ Half }, 16, { Groups8 }], R, m![Head]>;
+pub(super) type QStore = Rows<bf16, ClQ, QStoreS, R, m![Head]>;
+pub(super) type KvStore = Rows<bf16, ClQ, KvStoreS, R, m![Head]>;
+pub(super) type OutHidden = Rows<bf16, ClO, OutHiddenS, R, m![Hidden % 128]>;
+pub(super) type QOutFactors = OutFactors<ClRep, QScaleS, m![Head]>;
+pub(super) type KvOutFactors = OutFactors<ClRep, KvScaleS, m![Head]>;
+pub(super) type OOutFactors = OutFactors<ClO, OutHiddenS, m![Hidden % 128]>;
+pub(super) type QNorm = HeadGain<QStoreS>;
+pub(super) type KNorm = HeadGain<KvStoreS>;
+pub(super) type Turn = Rows<bf16, ClRep, m![{ Half }, 16, { Groups8 }], R, m![Head]>;
 /// A tile's scales in every slice.
-pub type Everywhere = RowScales<ClRep, m![{ Half }, 16, { Groups8 }], R>;
+pub(super) type Everywhere = RowScales<ClRep, m![{ Half }, 16, { Groups8 }], R>;
 
 // # The registers of the rows a projection multiplies
-pub type HiddenRoute = Rows<
+pub(super) type HiddenRoute = Rows<
     f8e4m3,
     ClRep,
     m![{ Half }, R % 64 / 8 % 4, Hidden / 128],
     R,
     m![R % 64 / 32, Hidden % 128],
 >;
-pub type HiddenTrf = RowCodes<
+pub(super) type HiddenTrf = RowCodes<
     ClRep,
     m![{ Half }, OutPairs, Hidden / 128],
     R,
     m![R % 64 / 32, Hidden % 128 / 32, R % 64 / 8 % 4, Hidden % 32],
 >;
-pub type AttendedRoute =
+pub(super) type AttendedRoute =
     Rows<f8e4m3, ClO, m![{ Half }, R % 64 / 8 % 4, QWidth / 128], R, m![R % 64 / 32, QWidth % 128]>;
-pub type AttendedTrf = RowCodes<
+pub(super) type AttendedTrf = RowCodes<
     ClO,
     m![{ Half }, Hidden % 2048 / 512, QWidth / 128],
     R,
@@ -83,4 +83,5 @@ pub type AttendedTrf = RowCodes<
 >;
 
 /// The residual stream between attention and the feed-forward.
-pub type MiddleHbm = HbmTensor<bf16, Chip, m![Tiles, Hidden / 128, R / 8, R % 8, Hidden % 128]>;
+pub(super) type MiddleHbm =
+    HbmTensor<bf16, Chip, m![Tiles, Hidden / 128, R / 8, R % 8, Hidden % 128]>;

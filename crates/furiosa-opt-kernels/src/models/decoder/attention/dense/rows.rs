@@ -2,31 +2,31 @@
 
 use super::*;
 
-pub type ActS<R> = m![R / 8 # ({ RowsPad }), Hidden / ({ RowsIn })];
-pub type Act<R> = DmTensor<bf16, Chip, ClRep, ActS<R>, m![R % 8, Hidden % ({ RowsIn })]>;
+pub(super) type ActS<R> = m![R / 8 # ({ RowsPad }), Hidden / ({ RowsIn })];
+pub(super) type Act<R> = DmTensor<bf16, Chip, ClRep, ActS<R>, m![R % 8, Hidden % ({ RowsIn })]>;
 /// The residual stream, which takes each branch without rounding.
-pub type Residual<R> = DmTensor<f32, Chip, ClRep, ActS<R>, m![R % 8, Hidden % ({ RowsIn })]>;
-pub type NormGain<R> = DmTensor<bf16, Chip, ClRep, ActS<R>, m![Hidden % ({ RowsIn })]>;
+pub(super) type Residual<R> = DmTensor<f32, Chip, ClRep, ActS<R>, m![R % 8, Hidden % ({ RowsIn })]>;
+pub(super) type NormGain<R> = DmTensor<bf16, Chip, ClRep, ActS<R>, m![Hidden % ({ RowsIn })]>;
 
 /// A tile's rows in every slice that multiplies `In` of their features, as its register holds them.
-pub type Spread<R, C, S, In> = DmTensor<bf16, Chip, C, S, m![R % 8, R / 8, { In }]>;
-pub type RowTrf<R, C, S, In> = TrfTensor<bf16, Chip, C, S, m![R % 8], m![R / 8, { In }]>;
+pub(super) type Spread<R, C, S, In> = DmTensor<bf16, Chip, C, S, m![R % 8, R / 8, { In }]>;
+pub(super) type RowTrf<R, C, S, In> = TrfTensor<bf16, Chip, C, S, m![R % 8], m![R / 8, { In }]>;
 
 /// The query heads as their projection leaves them.
-pub type QProduct<R> = DmTensor<
+pub(super) type QProduct<R> = DmTensor<
     bf16,
     Chip,
     ClQ,
     m![1 # ({ HeadsPad }), { QuerySplit }, R / 8 # (Hidden / ({ HeadsIn }))],
     m![R % 8, { QueryOut }],
 >;
-pub type QStoreS<R> = m![1 # ({ HeadsPad }), KvHeads % 4, Groups, R / 8 # ({ HeadRows })];
-pub type KvStoreS<R> = m![1 # ({ KeysPad }), KvHeads % 4, R / 8 # (Hidden / ({ KeysIn }))];
-pub type QStore<R> = DmTensor<bf16, Chip, ClQ, QStoreS<R>, m![R % 8, Head]>;
-pub type KvStore<R> = DmTensor<bf16, Chip, ClQ, KvStoreS<R>, m![R % 8, Head]>;
+pub(super) type QStoreS<R> = m![1 # ({ HeadsPad }), KvHeads % 4, Groups, R / 8 # ({ HeadRows })];
+pub(super) type KvStoreS<R> = m![1 # ({ KeysPad }), KvHeads % 4, R / 8 # (Hidden / ({ KeysIn }))];
+pub(super) type QStore<R> = DmTensor<bf16, Chip, ClQ, QStoreS<R>, m![R % 8, Head]>;
+pub(super) type KvStore<R> = DmTensor<bf16, Chip, ClQ, KvStoreS<R>, m![R % 8, Head]>;
 
 /// Rows of the hidden width as the output projection leaves them.
-pub type Projected<R> = DmTensor<
+pub(super) type Projected<R> = DmTensor<
     bf16,
     Chip,
     ClO,
@@ -39,20 +39,20 @@ type KeysInput = m![Hidden % ({ KeysIn })];
 type OutputInput = m![QWidth % ({ OutputIn })];
 type GateInput = m![Hidden % ({ MlpIn })];
 type DownInput = m![Intermediate % ({ DownIn })];
-pub type QueryRows<R> = Spread<R, ClQ, QueryS, HeadsInput>;
-pub type KeyRows<R> = Spread<R, ClQ, KeyS, KeysInput>;
-pub type OutputRows<R> = Spread<R, ClO, OutputS, OutputInput>;
-pub type GateRows<R> = Spread<R, ClInter, GateS, GateInput>;
-pub type DownRows<R> = Spread<R, ClO, DownWS, DownInput>;
-pub type QueryTrf<R> = RowTrf<R, ClQ, QueryS, HeadsInput>;
-pub type KeyTrf<R> = RowTrf<R, ClQ, KeyS, KeysInput>;
-pub type OutputTrf<R> = RowTrf<R, ClO, OutputS, OutputInput>;
-pub type GateTrf<R> = RowTrf<R, ClInter, GateS, GateInput>;
-pub type DownTrf<R> = RowTrf<R, ClO, DownWS, DownInput>;
+pub(super) type QueryRows<R> = Spread<R, ClQ, QueryS, HeadsInput>;
+pub(super) type KeyRows<R> = Spread<R, ClQ, KeyS, KeysInput>;
+pub(super) type OutputRows<R> = Spread<R, ClO, OutputS, OutputInput>;
+pub(super) type GateRows<R> = Spread<R, ClInter, GateS, GateInput>;
+pub(super) type DownRows<R> = Spread<R, ClO, DownWS, DownInput>;
+pub(super) type QueryTrf<R> = RowTrf<R, ClQ, QueryS, HeadsInput>;
+pub(super) type KeyTrf<R> = RowTrf<R, ClQ, KeyS, KeysInput>;
+pub(super) type OutputTrf<R> = RowTrf<R, ClO, OutputS, OutputInput>;
+pub(super) type GateTrf<R> = RowTrf<R, ClInter, GateS, GateInput>;
+pub(super) type DownTrf<R> = RowTrf<R, ClO, DownWS, DownInput>;
 /// `Tiles` row tiles of the gated product.
-pub type InterHbm<R, Tiles> = HbmTensor<bf16, Chip, m![{ Tiles }, R, Intermediate]>;
+pub(super) type InterHbm<R, Tiles> = HbmTensor<bf16, Chip, m![{ Tiles }, R, Intermediate]>;
 /// One output tile of the gate, of the up projection, or of their gated product.
-pub type MlpOut<R> = DmTensor<
+pub(super) type MlpOut<R> = DmTensor<
     bf16,
     Chip,
     ClInter,
@@ -60,9 +60,10 @@ pub type MlpOut<R> = DmTensor<
     m![R % 8, Intermediate % InterTile],
 >;
 
-pub type DownS<R> = m![Hidden % HiddenHalf / DownPart, R / 8 # (Intermediate / ({ DownIn }))];
+pub(super) type DownS<R> =
+    m![Hidden % HiddenHalf / DownPart, R / 8 # (Intermediate / ({ DownIn }))];
 /// The down projection's rows, `Tiles` of them, whole once each output tile wrote its share.
-pub type DownOut<R, Tiles> = DmTensor<
+pub(super) type DownOut<R, Tiles> = DmTensor<
     bf16,
     Chip,
     ClO,
@@ -83,18 +84,18 @@ type LoweredTile<R, Tiles> = m![
 ];
 
 /// One output tile of the down projection's rows.
-pub type Lowered<R> = DmTensor<bf16, Chip, ClO, DownS<R>, m![R % 8, Hidden % DownTile]>;
+pub(super) type Lowered<R> = DmTensor<bf16, Chip, ClO, DownS<R>, m![R % 8, Hidden % DownTile]>;
 type AddedRows<R> = VrfTensor<f32, Chip, ClRep, ActS<R>, m![R % 8, Hidden % ({ RowsIn })]>;
 
 /// Layer `layer`'s steps over a tile of `R` rows, and the constants that restore its weights.
-pub struct Steps<'a, R> {
+pub(super) struct Steps<'a, R> {
     constants: &'a Constants,
     layer: usize,
     rows: PhantomData<fn() -> R>,
 }
 
 impl<'a, R: AxisName> Steps<'a, R> {
-    pub const fn new(constants: &'a Constants, layer: usize) -> Self {
+    pub(super) const fn new(constants: &'a Constants, layer: usize) -> Self {
         Self {
             constants,
             layer,
@@ -104,13 +105,13 @@ impl<'a, R: AxisName> Steps<'a, R> {
 
     /// Where the launch holds what restoring this layer's `kind` reads.
     #[inline]
-    pub fn entry(&self, kind: Kind) -> usize {
+    pub(super) fn entry(&self, kind: Kind) -> usize {
         kind as usize * DEPTH + self.layer
     }
 
     /// `rows` by the weight of `kind`.
     #[inline]
-    pub fn multiply<Dst, Rows, W>(
+    pub(super) fn multiply<Dst, Rows, W>(
         &self,
         device: &mut Device,
         rows: &Rows,
@@ -126,7 +127,7 @@ impl<'a, R: AxisName> Steps<'a, R> {
 
     /// The registers of a tile's rows that the head projections multiply.
     #[inline]
-    pub fn fill_heads(
+    pub(super) fn fill_heads(
         &self,
         device: &mut Device,
         query: &QueryRows<R>,
@@ -141,7 +142,7 @@ impl<'a, R: AxisName> Steps<'a, R> {
 
     /// A tile's query, key and value heads, the first two normalized and rotated.
     #[inline]
-    pub fn heads<Q, K>(
+    pub(super) fn heads<Q, K>(
         &self,
         device: &mut Device,
         (query, key): &(QueryTrf<R>, Apart<KeyTrf<R>>),
@@ -169,7 +170,7 @@ impl<'a, R: AxisName> Steps<'a, R> {
 
     /// The attended rows projected to the hidden width.
     #[inline]
-    pub fn output<W>(&self, device: &mut Device, rows: &OutputTrf<R>, weight: &W) -> Act<R>
+    pub(super) fn output<W>(&self, device: &mut Device, rows: &OutputTrf<R>, weight: &W) -> Act<R>
     where
         Multiply<Projected<R>>:
             for<'w> Module<(&'w OutputTrf<R>, &'w W, &'w Constants, usize), Output = Projected<R>>,
@@ -180,14 +181,24 @@ impl<'a, R: AxisName> Steps<'a, R> {
 
     /// `residual + rows`.
     #[inline]
-    pub fn add(&self, device: &mut Device, residual: &Residual<R>, rows: &Act<R>) -> Residual<R> {
+    pub(super) fn add(
+        &self,
+        device: &mut Device,
+        residual: &Residual<R>,
+        rows: &Act<R>,
+    ) -> Residual<R> {
         let rows = Fill::<AddedRows<R>>::new().forward(device, rows);
         Target::<Add, Residual<R>>::default().forward(device, (residual, &rows))
     }
 
     /// `silu(gate(rows)) * up(rows)` of one output tile.
     #[inline]
-    pub fn gated<W>(&self, device: &mut Device, rows: &GateTrf<R>, (gate, up): &(W, W)) -> MlpOut<R>
+    pub(super) fn gated<W>(
+        &self,
+        device: &mut Device,
+        rows: &GateTrf<R>,
+        (gate, up): &(W, W),
+    ) -> MlpOut<R>
     where
         Multiply<MlpOut<R>>:
             for<'w> Module<(&'w GateTrf<R>, &'w W, &'w Constants, usize), Output = MlpOut<R>>,
@@ -199,7 +210,7 @@ impl<'a, R: AxisName> Steps<'a, R> {
 
     /// Stores output tile `tile` of row tile `at` of the gated product.
     #[inline]
-    pub fn store_inter<Tiles: M + Count>(
+    pub(super) fn store_inter<Tiles: M + Count>(
         &self,
         device: &mut Device,
         into: &mut InterHbm<R, Tiles>,
@@ -221,7 +232,7 @@ impl<'a, R: AxisName> Steps<'a, R> {
 
     /// Stores output tile `tile` of row tile `at` of the down projection.
     #[inline]
-    pub fn store_lowered<Tiles: M + Count>(
+    pub(super) fn store_lowered<Tiles: M + Count>(
         &self,
         device: &mut Device,
         into: &mut DownOut<R, Tiles>,

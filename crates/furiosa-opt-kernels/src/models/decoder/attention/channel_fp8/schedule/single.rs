@@ -34,64 +34,65 @@ mod tile {
     use super::super::map::*;
     use crate::tensor::parallel::Chip;
 
-    pub type NormGain<R> =
+    pub(super) type NormGain<R> =
         DmTensor<bf16, Chip, ClRep, m![R / 8 # 8, Hidden / 128], m![Hidden % 128]>;
-    pub type QNorm<R> = HeadGain<QStoreS<R>>;
-    pub type KNorm<R> = HeadGain<KvStoreS<R>>;
+    pub(super) type QNorm<R> = HeadGain<QStoreS<R>>;
+    pub(super) type KNorm<R> = HeadGain<KvStoreS<R>>;
 
     // # Rows a projection multiplies
     type HiddenS<R> = m![R / 8 # 8, Hidden / 128];
     type AttendedS<R> = m![R / 8 # 8, QWidth / 128];
-    pub type HiddenRows<R> = Rows<bf16, ClRep, HiddenS<R>, R, m![Hidden % 128]>;
-    pub type HiddenCodes<R> = Codes<
+    pub(super) type HiddenRows<R> = Rows<bf16, ClRep, HiddenS<R>, R, m![Hidden % 128]>;
+    pub(super) type HiddenCodes<R> = Codes<
         Rows<f8e4m3, ClRep, HiddenS<R>, R, m![Hidden % 128]>,
         RowScales<ClRep, m![R / 8 # 8, 32], R>,
     >;
-    pub type AttendedRows<R> = Rows<bf16, ClO, AttendedS<R>, R, m![QWidth % 128]>;
-    pub type AttendedCodes<R> = Codes<
+    pub(super) type AttendedRows<R> = Rows<bf16, ClO, AttendedS<R>, R, m![QWidth % 128]>;
+    pub(super) type AttendedCodes<R> = Codes<
         Rows<f8e4m3, ClO, AttendedS<R>, R, m![QWidth % 128]>,
         RowScales<ClO, m![R / 8 # 8, 32], R>,
     >;
     /// A tile's scales in every slice of a cluster.
-    pub type Everywhere<C, R> = RowScales<C, m![32, R / 8 # 8], R>;
+    pub(super) type Everywhere<C, R> = RowScales<C, m![32, R / 8 # 8], R>;
 
     // # Their registers
     type HiddenGroups = m![OutGroups, Hidden / 128];
-    pub type HiddenRoute<R> =
+    pub(super) type HiddenRoute<R> =
         Rows<f8e4m3, ClRep, HiddenGroups, R, m![Hidden % 128 / 32, R / 8, Hidden % 32]>;
-    pub type HiddenTrf<R> =
+    pub(super) type HiddenTrf<R> =
         RowCodes<ClRep, HiddenGroups, R, m![Hidden % 128 / 32, R / 8, Hidden % 32]>;
-    pub type AttendedTrf<R> = RowCodes<ClO, OS, R, m![QWidth % 128 / 32, R / 8, QWidth % 32]>;
+    pub(super) type AttendedTrf<R> =
+        RowCodes<ClO, OS, R, m![QWidth % 128 / 32, R / 8, QWidth % 32]>;
 
     // # The down projection, split between the clusters by input
     type DownInS = m![Hidden / 512, Intermediate % InterHalf / Inter64th];
-    pub type DownOutS<R> = m![Hidden / 256, R / 8 # 16];
-    pub type DownWeightIn = Weight<
+    pub(super) type DownOutS<R> = m![Hidden / 256, R / 8 # 16];
+    pub(super) type DownWeightIn = Weight<
         ClInter,
         DownInS,
         m![Hidden % 512, Intermediate % Inter64th],
         m![Hidden / 256, 16],
         m![Hidden % 256],
     >;
-    pub type DownOutFactors<R> = OutFactors<ClInter, DownOutS<R>, m![Hidden % 256]>;
-    pub type InterRoute<R> = Rows<
+    pub(super) type DownOutFactors<R> = OutFactors<ClInter, DownOutS<R>, m![Hidden % 256]>;
+    pub(super) type InterRoute<R> = Rows<
         f8e4m3,
         ClInter,
         DownInS,
         R,
         m![Intermediate % Inter64th / 32, R / 8, Intermediate % 32],
     >;
-    pub type InterParts<R> = Rows<
+    pub(super) type InterParts<R> = Rows<
         f8e4m3,
         ClInter,
         m![R / 8 # 8, Intermediate % InterHalf / Inter64th],
         R,
         m![Intermediate % Inter64th],
     >;
-    pub type InterTrf<R> =
+    pub(super) type InterTrf<R> =
         RowCodes<ClInter, DownInS, R, m![Intermediate % Inter64th / 32, R / 8, Intermediate % 32]>;
-    pub type DownPart<R> = Rows<bf16, ClInter, DownOutS<R>, R, m![Hidden % 256]>;
-    pub type DownFull<R> = Rows<bf16, ClRep, DownOutS<R>, R, m![Hidden % 256]>;
+    pub(super) type DownPart<R> = Rows<bf16, ClInter, DownOutS<R>, R, m![Hidden % 256]>;
+    pub(super) type DownFull<R> = Rows<bf16, ClRep, DownOutS<R>, R, m![Hidden % 256]>;
 }
 
 /// The output projection's weights, which a layer's attention loads once its last history read is
@@ -113,10 +114,10 @@ impl Module<&mut OWeightDm> for Guest<'_> {
     }
 }
 
-pub struct Single<R>(PhantomData<fn() -> R>);
+pub(super) struct Single<R>(PhantomData<fn() -> R>);
 
 impl<R> Single<R> {
-    pub const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self(PhantomData)
     }
 }

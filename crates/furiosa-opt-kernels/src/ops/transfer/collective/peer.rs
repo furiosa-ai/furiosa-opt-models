@@ -211,7 +211,7 @@ where
 }
 
 /// Validates that `order` is a bijection over `0..chips`.
-pub const fn valid_permutation(order: &[usize], chips: usize) -> bool {
+pub(super) const fn valid_permutation(order: &[usize], chips: usize) -> bool {
     if order.len() != chips || chips == 0 {
         return false;
     }

@@ -59,7 +59,7 @@ impl<L: LeadingAxis, R: LeadingAxis> LeadingAxis for Pair<L, R> {
 
 /// What HBM holds of a row, under the name the tile gives it.
 #[derive(Clone, Debug)]
-pub struct MatchedInner<E, I>(PhantomData<(E, I)>);
+pub(super) struct MatchedInner<E, I>(PhantomData<(E, I)>);
 
 impl<E: LeadingAxis + 'static, I: M + 'static> AxisName for MatchedInner<E, I> {
     const NAME: Ident = if I::SIZE == E::InnerAxis::SIZE {
@@ -72,11 +72,11 @@ impl<E: LeadingAxis + 'static, I: M + 'static> AxisName for MatchedInner<E, I> {
 
 /// The axis whose rows a tile of `C`, `S` and `E` takes from HBM's `Cap`, `I` of each.
 #[derive(Clone, Debug)]
-pub struct TileAxis<Cap, C, S, E, I>(PhantomData<(Cap, C, S, E, I)>);
+pub(super) struct TileAxis<Cap, C, S, E, I>(PhantomData<(Cap, C, S, E, I)>);
 
 /// The rows of it the tile holds.
 #[derive(Clone, Debug)]
-pub struct TileCount<Cap, C, S, E, I>(PhantomData<(Cap, C, S, E, I)>);
+pub(super) struct TileCount<Cap, C, S, E, I>(PhantomData<(Cap, C, S, E, I)>);
 
 impl<
     Cap: AxisName,
@@ -110,16 +110,16 @@ impl<
 }
 
 /// The tiles HBM holds.
-pub type Tiles<Cap, C, S, E, I> = m![Cap / ({ Symbol<TileCount<Cap, C, S, E, I>> })];
+pub(super) type Tiles<Cap, C, S, E, I> = m![Cap / ({ Symbol<TileCount<Cap, C, S, E, I>> })];
 /// The rows of one, as the tile names them.
-pub type TileRows<Cap, C, S, E, I> =
+pub(super) type TileRows<Cap, C, S, E, I> =
     m![({ Symbol<TileAxis<Cap, C, S, E, I>> }) % ({ Symbol<TileCount<Cap, C, S, E, I>> })];
 /// One tile of those HBM holds, to read and to write.
-pub type ReadTile<Cap, C, S, E, I> = m![
+pub(super) type ReadTile<Cap, C, S, E, I> = m![
     Cap / ({ Symbol<TileCount<Cap, C, S, E, I>> })
         = 1 # (Cap / ({ Symbol<TileCount<Cap, C, S, E, I>> }))
 ];
-pub type WriteTile<Cap, C, S, E, I> = m![
+pub(super) type WriteTile<Cap, C, S, E, I> = m![
     Cap / ({ Symbol<TileCount<Cap, C, S, E, I>> })
         = 1 #{!} (Cap / ({ Symbol<TileCount<Cap, C, S, E, I>> }))
 ];
