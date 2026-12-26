@@ -143,6 +143,17 @@ def test_rw_cap() -> None:
     assert_interval_close(total, want_rw, tol_us=1e-4)
 
 
+@pytest.mark.parametrize("reduce", [True, False])
+def test_shared_vector(reduce: bool) -> None:
+    """A contraction blocks independent Sub vector work only while using the shared VE."""
+    array = work.Dpe("a", 2**31, BF16, ComputeUnit.MAIN, inter_slice=reduce, uses_ve=False)
+    vector = work.Ve("b", 2**24, 1, ComputeUnit.SUB)
+    result = simulate_fluid(make_graph((array, vector)), Machine())
+    assert isinstance(result, Ok)
+    (first, second), _ = result.value
+    assert (first.end.midpoint <= second.start.midpoint) == reduce
+
+
 def test_issue_cursor() -> None:
     """Separate CP cursor serializes launch and gather requests without double-counting."""
     mach = Machine()
