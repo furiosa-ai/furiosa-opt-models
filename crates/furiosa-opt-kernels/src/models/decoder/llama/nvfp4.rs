@@ -3,9 +3,9 @@
 
 use crate::Named;
 use crate::models::decoder::{
-    Decode,
+    self, Decode,
     catalog::{self, Geometry, Head, KvHeads},
-    form, launch, qwen3,
+    form, qwen3,
 };
 use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
 use crate::modules::language;
@@ -55,7 +55,7 @@ impl Mode for Invariant {
 pub struct ForCausalLM<M: Mode = Adaptive, X: Memory = Hbm> {
     pub model: catalog::ForCausalLM<
         Size,
-        launch::Over<Size, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
+        decoder::Over<Size, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
         qwen3::LmHead<Size, X>,
         form::Nvfp4BlockScaled<W4A16>,
     >,

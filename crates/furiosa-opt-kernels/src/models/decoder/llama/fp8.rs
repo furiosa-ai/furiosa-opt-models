@@ -2,14 +2,14 @@
 //! Checkpoint codes are preserved; the catalog reuses the decoder family's layer composition.
 
 use crate::models::decoder::catalog::{Geometry, Head, KvHeads};
-use crate::models::decoder::{Decode, form::TokenScaled, launch, qwen3};
+use crate::models::decoder::{self, Decode, form::TokenScaled, qwen3};
 use crate::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 
 /// Llama 3.1 with preserved E4M3 channel weights and dynamic per-token E4M3 activations.
 /// Source: <https://github.com/vllm-project/vllm/blob/dc1b4a6f1300003ae27f033afbdff5e2683721ce/vllm/model_executor/models/llama.py>
 #[derive(DeviceSend)]
-pub struct ForCausalLM<Model = launch::Model<Size, TokenScaled, Hbm>> {
+pub struct ForCausalLM<Model = decoder::Model<Size, TokenScaled, Hbm>> {
     pub model: Model,
 }
 

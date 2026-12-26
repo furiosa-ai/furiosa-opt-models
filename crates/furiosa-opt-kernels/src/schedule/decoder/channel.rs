@@ -4,9 +4,9 @@
 use super::{Decoder, Tokenwise};
 use crate::Begin;
 use crate::Module;
+use crate::models::decoder;
 use crate::models::decoder::catalog::{Geometry, Head, KvHeads};
 use crate::models::decoder::form::TokenScaled;
-use crate::models::decoder::launch;
 use crate::models::decoder::llama::fp8;
 use crate::models::decoder::qwen3::{self, QueryHeads};
 use crate::modules::attention::{Attention, Positioned, Projection};
@@ -457,9 +457,9 @@ impl<'l, 'c, 'a, 'p, 's> Module<((Output<'p>, &'s Rows), Launched<'c, 'a>, &'s A
 /// next layer's store or the head, from whose rows the selected rows' tokens are read.
 impl<'m, 'i, 'a, 's, 'b>
     Module<(
-        &'i mut launch::Input<'a, S>,
-        launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
-    )> for Decoder<&'m launch::Model<S, TokenScaled>>
+        &'i mut decoder::Input<'a, S>,
+        decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; fp8::DEPTH]>>,
+    )> for Decoder<&'m decoder::Model<S, TokenScaled>>
 {
     type Output = ();
 
@@ -467,8 +467,8 @@ impl<'m, 'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut launch::Input<'a, S>,
-            launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
+            &'i mut decoder::Input<'a, S>,
+            decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; fp8::DEPTH]>>,
         ),
     ) {
         const LAYERS: usize = <S as Geometry>::LAYERS;
@@ -605,8 +605,8 @@ impl<'m, 'i, 'a, 's, 'b>
 /// Native channel-scaled FP8 Llama 3.1's launch runs its catalog model by the decoder family's loops.
 impl<'i, 'a, 's, 'b>
     Module<(
-        &'i mut launch::Input<'a, S>,
-        launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
+        &'i mut decoder::Input<'a, S>,
+        decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; fp8::DEPTH]>>,
     )> for fp8::ForCausalLM
 {
     type Output = ();
@@ -615,8 +615,8 @@ impl<'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut launch::Input<'a, S>,
-            launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
+            &'i mut decoder::Input<'a, S>,
+            decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; fp8::DEPTH]>>,
         ),
     ) {
         Decoder(&self.model).forward(device, (input, state))

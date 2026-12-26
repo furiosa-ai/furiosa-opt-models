@@ -3,8 +3,7 @@
 //! and the first MLP operands with O. The native cache stage writes fresh BF16 K/V
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
 use crate::Module;
-use crate::models::decoder::launch;
-use crate::models::decoder::{Head, KvHeads, llama::nvfp4::*};
+use crate::models::decoder::{self, Head, KvHeads, llama::nvfp4::*};
 use crate::modules::language::{Backbone, Normalized};
 use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full::paged::Retained;
@@ -21,14 +20,14 @@ use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
 mod prefetch;
-type Capacity = launch::Capacity<Size>;
+type Capacity = decoder::Capacity<Size>;
 type Reach = <Size as crate::models::decoder::Decode>::Reach;
 type Slots = <Size as crate::models::decoder::Decode>::Slots;
 
 impl<'i, 'a, 's, 'b, M: Mode>
     Module<(
-        &'i mut launch::Input<'a, Size>,
-        launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+        &'i mut decoder::Input<'a, Size>,
+        decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for ForCausalLM<M>
 {
     type Output = ();
@@ -36,8 +35,8 @@ impl<'i, 'a, 's, 'b, M: Mode>
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut launch::Input<'a, Size>,
-            launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+            &'i mut decoder::Input<'a, Size>,
+            decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
         if const { M::INVARIANT } {
@@ -52,8 +51,8 @@ impl<M: Mode> ForCausalLM<M> {
     fn run<'i, 'a, 's, 'b, const INVARIANT: bool>(
         &self,
         device: &mut Device,
-        state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
-        input: &'i mut launch::Input<'a, Size>,
+        state: decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+        input: &'i mut decoder::Input<'a, Size>,
     ) {
         let causal = &self.model;
         let live = Live::<(), Capacity>::read(&input.count);

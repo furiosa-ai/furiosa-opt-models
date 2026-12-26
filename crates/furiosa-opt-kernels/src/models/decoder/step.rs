@@ -11,7 +11,7 @@
 use super::Decode;
 use crate::Named;
 use crate::models::decoder::catalog::{
-    ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads,
+    self, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads,
 };
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
 use crate::modules::attention::{self, key_value};
@@ -80,6 +80,7 @@ impl<S> fmt::Debug for Waves<S> {
     }
 }
 
+/// A launch's attention work: what the host plans and stages for its rows.
 pub type Work<S> = paged::Work<
     <S as Decode>::Sequences,
     KvHeads,
@@ -88,6 +89,8 @@ pub type Work<S> = paged::Work<
     Waves<S>,
     <S as Decode>::Windows,
 >;
+
+/// A launch's token IDs, one for each of its rows.
 pub type Ids<S> = embedding::Ids<Capacity<S>>;
 
 /// A launch's next tokens, one I32 for each selected row in order; rows past them are unspecified.
@@ -122,8 +125,7 @@ type Position<S, X = Hbm> = SplitHalf<Head, TableIn<Positions<S>, rotary::Row<He
 
 /// The base model over the body `B`, with the rotary table its launches gather their rows'
 /// rotation from.
-// The decoder tree's `Model` is named by its path: this module's `Model` is the catalog's.
-pub type Over<S, B, P, X = Hbm> = crate::models::decoder::catalog::Model<S, B, Position<S, X>, P>;
+pub type Over<S, B, P, X = Hbm> = catalog::Model<S, B, Position<S, X>, P>;
 
 /// The catalog's base model of size `S` in form `P`.
 pub type Base<S, P, X = Hbm> = Over<S, CatalogBody<S, P, bf16, X>, P, X>;

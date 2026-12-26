@@ -4,6 +4,7 @@
 //!   each attention group, and [`Projections`] holds each projection's parameter [`Form`].
 //! - A [`Group`]'s `Rotated` axis is the leading coordinates of each head its positions turn.
 //! - [`catalog`] holds the decoder families' shared catalog types and architecture aliases.
+//! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and [`State`].
 
 use crate::Module;
 use crate::modules::feedforward::glu::Glu;
@@ -26,18 +27,22 @@ use crate::tensor::{
     scalar::F32,
 };
 pub use catalog::{
-    Chunks, ForCausalLM, ForSequenceClassification, Head, KvHeads, LayerType, NoPosition,
-    PaddedVocabulary, Windows,
+    Chunks, ForCausalLM, ForSequenceClassification, Head, KvHeads, NoPosition, PaddedVocabulary,
+    Windows,
 };
 use furiosa_opt_std::prelude::*;
 use std::fmt::Debug;
 use std::{io, marker::PhantomData};
+pub use step::{
+    Adapted, Adapter, Base, Body, Capacity, Classifier, Context, Ids, Input, Layer, Model,
+    Operands, Over, Positions, Scores, Selection, Selections, Stack, State, Terms, Tokens, Values,
+    Waves, Work, adapted,
+};
 
 pub mod bamba;
 pub mod catalog;
 pub mod deepseek_v2;
 pub mod gemma4;
-pub mod launch;
 pub mod llama;
 pub mod mamba;
 pub mod mamba2;
@@ -46,6 +51,7 @@ pub mod mixtral;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
+mod step;
 
 /// How a decode call of a model is compiled today, by the model's size: the rows of a call, the
 /// history each row attends, and the envelope one launch of the catalog model is compiled for.
@@ -930,29 +936,6 @@ pub struct Projections<
     Down = Up,
 >(PhantomData<(Query, Key, Value, Output, Gate, Up, Down)>);
 
-/// A [`Projections`]' forms by role.
-pub trait Forms: 'static {
-    type Query: Form;
-    type Key: Form;
-    type Value: Form;
-    type Output: Form;
-    type Gate: Form;
-    type Up: Form;
-    type Down: Form;
-}
-
-impl<Query: Form, Key: Form, Value: Form, Output: Form, Gate: Form, U: Form, Down: Form> Forms
-    for Projections<Query, Key, Value, Output, Gate, U, Down>
-{
-    type Query = Query;
-    type Key = Key;
-    type Value = Value;
-    type Output = Output;
-    type Gate = Gate;
-    type Up = U;
-    type Down = Down;
-}
-
 /// Projects rows and views their contiguous features as `View`.
 #[derive(DeviceSend)]
 pub struct ProjectedHeads<Projection, View> {
@@ -1023,11 +1006,11 @@ pub type Attend<A, const SCALE: usize, P = Parallel<1>> = ops::attention::Attent
     { Strategy::Windows },
 >;
 
-/// Group `A`'s attended heads projected back to `Hidden` rows in `F`'s output form, the chips of
-/// placement `P` summing their parts.
+/// Group `A`'s attended heads projected back to `Hidden` rows in form `F`, the chips of placement
+/// `P` summing their parts.
 pub type Output<F, Hidden, A, P = Parallel<1>, X = Hbm> = RowParallel<
     Projection<
-        <F as Forms>::Output,
+        F,
         <P as Parallelism>::Local<<A as Attention>::QueryWidth>,
         Hidden,
         bf16,
@@ -1037,36 +1020,37 @@ pub type Output<F, Hidden, A, P = Parallel<1>, X = Hbm> = RowParallel<
     P,
 >;
 
-/// The `Activation` of the gate projection times the up projection, projected back to `Hidden`;
-/// each chip of placement `P` holds its part of the intermediate features.
-pub type FeedForward<F, Hidden, Intermediate, Activation, P = Parallel<1>, X = Hbm> = Glu<
-    Projection<
-        <F as Forms>::Gate,
-        Hidden,
-        <P as Parallelism>::Local<Intermediate>,
-        bf16,
-        <P as Parallelism>::Chip,
-        X,
-    >,
-    Activation,
-    Projection<
-        <F as Forms>::Up,
-        Hidden,
-        <P as Parallelism>::Local<Intermediate>,
-        bf16,
-        <P as Parallelism>::Chip,
-        X,
-    >,
-    Multiply,
-    RowParallel<
+/// The `Activation` of the gate projection times the up projection, both in form `GateUp`,
+/// projected back to `Hidden` in form `Down`; each chip of `P` holds its part of the features.
+pub type FeedForward<GateUp, Down, Hidden, Intermediate, Activation, P = Parallel<1>, X = Hbm> =
+    Glu<
         Projection<
-            <F as Forms>::Down,
-            <P as Parallelism>::Local<Intermediate>,
+            GateUp,
             Hidden,
+            <P as Parallelism>::Local<Intermediate>,
             bf16,
             <P as Parallelism>::Chip,
             X,
         >,
-        P,
-    >,
->;
+        Activation,
+        Projection<
+            GateUp,
+            Hidden,
+            <P as Parallelism>::Local<Intermediate>,
+            bf16,
+            <P as Parallelism>::Chip,
+            X,
+        >,
+        Multiply,
+        RowParallel<
+            Projection<
+                Down,
+                <P as Parallelism>::Local<Intermediate>,
+                Hidden,
+                bf16,
+                <P as Parallelism>::Chip,
+                X,
+            >,
+            P,
+        >,
+    >;

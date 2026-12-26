@@ -118,8 +118,7 @@ pub mod qwen3 {
         use crate::checkpoint::config::{
             self, Exclusions, Family, Quantization, Scheme, compiled, decoder, scaling::Spectrum,
         };
-        use furiosa_opt_kernels::models::decoder::launch;
-        use furiosa_opt_kernels::models::decoder::{catalog::Geometry, qwen3::Size};
+        use furiosa_opt_kernels::models::decoder::{Positions, catalog::Geometry, qwen3::Size};
         use furiosa_opt_std::prelude::AxisName;
         use std::io;
 
@@ -178,7 +177,7 @@ pub mod qwen3 {
                 Ok(Self {
                     theta: theta.get(),
                     tied: config.tie_word_embeddings.unwrap_or(false),
-                    window: config.capacity(launch::Positions::<Size<"8B">>::SIZE),
+                    window: config.capacity(Positions::<Size<"8B">>::SIZE),
                 })
             }
         }

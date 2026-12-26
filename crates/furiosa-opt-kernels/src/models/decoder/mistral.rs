@@ -2,7 +2,7 @@
 //! every default is the served checkpoint, whose projections are independently scaled FP8.
 
 use crate::models::decoder::catalog::Qwen2ForCausalLM;
-use crate::models::decoder::{self, Attention, Envelope, Forms, Query, Shape, form};
+use crate::models::decoder::{self, Attention, Envelope, Query, Shape, form};
 use crate::modules::attention;
 use crate::ops::embedding::Embedding;
 use crate::ops::index::scatter::Scatter;
@@ -17,7 +17,7 @@ use crate::tensor::{
 use furiosa_opt_std::prelude::*;
 
 // --8<-- [start:composition]
-/// Mistral's decoder: cache scalar `D`, placement `P`, geometry `G`, projection forms `F`, `N`
+/// Mistral's decoder: cache scalar `D`, placement `P`, geometry `G`, projection form `F`, `N`
 /// layers, norm `EPSILON` and score `SCALE` as FP32 bits, query pass `Q` and call rows `R`.
 pub type Model<
     D = bf16,
@@ -37,7 +37,7 @@ pub type Model<
     (),
     decoder::Attend<<G as Shape>::First, SCALE, P>,
     decoder::Output<F, <G as Shape>::Hidden, <G as Shape>::First, P>,
-    decoder::FeedForward<F, <G as Shape>::Hidden, <G as Shape>::Intermediate, Silu, P>,
+    decoder::FeedForward<F, F, <G as Shape>::Hidden, <G as Shape>::Intermediate, Silu, P>,
     Norm<<G as Shape>::Hidden, P, EPSILON>,
     Add,
     <R as Envelope>::Head<G, P>,
@@ -60,7 +60,7 @@ pub type Body<
 
 type Qkv<Hidden, Queries, A, F, D, P, R> = attention::Projection<
     decoder::Heads<
-        <F as Forms>::Query,
+        F,
         Hidden,
         <A as Attention>::QueryWidth,
         <R as Envelope>::Queries<
@@ -73,7 +73,7 @@ type Qkv<Hidden, Queries, A, F, D, P, R> = attention::Projection<
         P,
     >,
     decoder::Heads<
-        <F as Forms>::Key,
+        F,
         Hidden,
         <A as Attention>::KvWidth,
         decoder::HeadView<
@@ -84,7 +84,7 @@ type Qkv<Hidden, Queries, A, F, D, P, R> = attention::Projection<
         P,
     >,
     decoder::Heads<
-        <F as Forms>::Value,
+        F,
         Hidden,
         <A as Attention>::KvWidth,
         decoder::HeadView<
@@ -136,4 +136,4 @@ pub type Group = decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Head, 
 pub type Sizes = decoder::Geometry<Hidden, Intermediate, Vocabulary, Queries, Group>;
 
 /// Static per-tensor FP8 projections, as the served checkpoint stores them.
-pub type Quantized = decoder::Projections<form::TensorScaled>;
+pub type Quantized = form::TensorScaled;

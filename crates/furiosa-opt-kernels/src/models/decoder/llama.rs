@@ -1,6 +1,6 @@
 //! Llama 3, by published size: Qwen3's catalog binding over a [`Size`] whose front takes each
 //! row's query, key and value heads as projected, e.g.
-//! `launch::Model<Size<"8B">, form::Affine>`.
+//! `decoder::Model<Size<"8B">, form::Affine>`.
 //!
 //! - A size's [`Geometry`] is what its checkpoints declare; its [`Decode`] is how a call of it is
 //!   compiled, that of the Qwen3 size of the same attention geometry.

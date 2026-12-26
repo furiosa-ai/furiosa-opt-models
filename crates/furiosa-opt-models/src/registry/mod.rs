@@ -18,7 +18,7 @@ use crate::model::diffusion::minimax_h3;
 use crate::model::encoder;
 use crate::tensor::{Delta, Host, Storage};
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
-use furiosa_opt_kernels::models::decoder::{form, launch, llama, qwen3};
+use furiosa_opt_kernels::models::decoder::{Base, Classifier, Model, form, llama, qwen3};
 use furiosa_opt_kernels::models::vision_language::gemma4_unified;
 use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
 use furiosa_opt_kernels::tensor::memory::Hbm;
@@ -193,7 +193,7 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
                 llama::fp8::Size::SIZE,
                 matchers::llama_fp8,
             ),
-            Implementation::of::<launch::Model<llama::Size<"8B">, form::Affine, Hbm>>(
+            Implementation::of::<Model<llama::Size<"8B">, form::Affine, Hbm>>(
                 <llama::Size<"8B">>::SIZE,
                 matchers::root::<llama::Size<"8B">, form::Affine>,
             ),
@@ -237,7 +237,7 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "MistralForCausalLM",
         &[Implementation::of::<
-            launch::Model<llama::Size<"Mistral-7B">, form::Affine, Hbm>,
+            Model<llama::Size<"Mistral-7B">, form::Affine, Hbm>,
         >(
             <llama::Size<"Mistral-7B">>::SIZE,
             matchers::root::<llama::Size<"Mistral-7B">, form::Affine>,
@@ -302,19 +302,19 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3ForCausalLM",
         &[
-            Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
+            Implementation::of::<Model<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
                 <qwen3::Size<"0.6B">>::SIZE,
                 matchers::root::<qwen3::Size<"0.6B">, form::Affine>,
             ),
-            Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
+            Implementation::of::<Model<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
                 <qwen3::Size<"1.7B">>::SIZE,
                 matchers::root::<qwen3::Size<"1.7B">, form::Affine>,
             ),
-            Implementation::of::<launch::Model<qwen3::Size<"4B">, form::Affine, Hbm>>(
+            Implementation::of::<Model<qwen3::Size<"4B">, form::Affine, Hbm>>(
                 <qwen3::Size<"4B">>::SIZE,
                 matchers::root::<qwen3::Size<"4B">, form::Affine>,
             ),
-            Implementation::of::<launch::Model<qwen3::Size<"8B">, form::Affine, Hbm>>(
+            Implementation::of::<Model<qwen3::Size<"8B">, form::Affine, Hbm>>(
                 <qwen3::Size<"8B">>::SIZE,
                 matchers::root::<qwen3::Size<"8B">, form::Affine>,
             ),
@@ -322,15 +322,15 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
                 <qwen3::Size<"8B">>::SIZE,
                 matchers::qwen3_fp8,
             ),
-            Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled, Hbm>>(
+            Implementation::of::<Model<qwen3::Size<"0.6B">, form::ChannelScaled, Hbm>>(
                 <qwen3::Size<"0.6B">>::SIZE,
                 matchers::root::<qwen3::Size<"0.6B">, form::ChannelScaled>,
             ),
-            Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled, Hbm>>(
+            Implementation::of::<Model<qwen3::Size<"1.7B">, form::ChannelScaled, Hbm>>(
                 <qwen3::Size<"1.7B">>::SIZE,
                 matchers::root::<qwen3::Size<"1.7B">, form::ChannelScaled>,
             ),
-            Implementation::of::<launch::Model<qwen3::Size<"4B">, form::ChannelScaled, Hbm>>(
+            Implementation::of::<Model<qwen3::Size<"4B">, form::ChannelScaled, Hbm>>(
                 <qwen3::Size<"4B">>::SIZE,
                 matchers::root::<qwen3::Size<"4B">, form::ChannelScaled>,
             ),
@@ -340,19 +340,19 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3ForSequenceClassification",
         &[
-            Implementation::of::<launch::Classifier<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
+            Implementation::of::<Classifier<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
                 <qwen3::Size<"0.6B">>::SIZE,
                 matchers::root::<qwen3::Size<"0.6B">, form::Affine>,
             ),
-            Implementation::of::<launch::Classifier<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
+            Implementation::of::<Classifier<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
                 <qwen3::Size<"1.7B">>::SIZE,
                 matchers::root::<qwen3::Size<"1.7B">, form::Affine>,
             ),
-            Implementation::of::<launch::Classifier<qwen3::Size<"4B">, form::Affine, Hbm>>(
+            Implementation::of::<Classifier<qwen3::Size<"4B">, form::Affine, Hbm>>(
                 <qwen3::Size<"4B">>::SIZE,
                 matchers::root::<qwen3::Size<"4B">, form::Affine>,
             ),
-            Implementation::of::<launch::Classifier<qwen3::Size<"8B">, form::Affine, Hbm>>(
+            Implementation::of::<Classifier<qwen3::Size<"8B">, form::Affine, Hbm>>(
                 <qwen3::Size<"8B">>::SIZE,
                 matchers::root::<qwen3::Size<"8B">, form::Affine>,
             ),
@@ -361,19 +361,19 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3Model",
         &[
-            Implementation::of::<launch::Base<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
+            Implementation::of::<Base<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
                 <qwen3::Size<"0.6B">>::SIZE,
                 matchers::base::<qwen3::Size<"0.6B">, form::Affine>,
             ),
-            Implementation::of::<launch::Base<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
+            Implementation::of::<Base<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
                 <qwen3::Size<"1.7B">>::SIZE,
                 matchers::base::<qwen3::Size<"1.7B">, form::Affine>,
             ),
-            Implementation::of::<launch::Base<qwen3::Size<"4B">, form::Affine, Hbm>>(
+            Implementation::of::<Base<qwen3::Size<"4B">, form::Affine, Hbm>>(
                 <qwen3::Size<"4B">>::SIZE,
                 matchers::base::<qwen3::Size<"4B">, form::Affine>,
             ),
-            Implementation::of::<launch::Base<qwen3::Size<"8B">, form::Affine, Hbm>>(
+            Implementation::of::<Base<qwen3::Size<"8B">, form::Affine, Hbm>>(
                 <qwen3::Size<"8B">>::SIZE,
                 matchers::base::<qwen3::Size<"8B">, form::Affine>,
             ),

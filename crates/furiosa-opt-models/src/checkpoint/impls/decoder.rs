@@ -7,8 +7,8 @@ use std::num::NonZeroUsize;
 
 use furiosa_opt_kernels::models::decoder::catalog::{Geometry, Model};
 use furiosa_opt_kernels::models::decoder::{
-    ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, LayerType, ProjectedHeads,
-    Scaled, form, launch, llama, qwen3,
+    ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, Over, ProjectedHeads, Scaled,
+    form, llama, qwen3,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::ops::attention::gqa::Cache;
@@ -25,7 +25,7 @@ use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 
 use crate::checkpoint::config;
-use crate::checkpoint::config::scaling::{Spectra, Spectrum};
+use crate::checkpoint::config::scaling::Spectrum;
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
 use crate::tensor::{Delta, Source, Storage};
@@ -445,7 +445,7 @@ impl<Inner: Transfer> Transfer for llama::fp8::ForCausalLM<Inner> {
 
 type Nvfp4Inner<X> = ForCausalLM<
     llama::nvfp4::Size,
-    launch::Over<llama::nvfp4::Size, llama::nvfp4::Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
+    Over<llama::nvfp4::Size, llama::nvfp4::Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
     qwen3::LmHead<llama::nvfp4::Size, X>,
     form::Nvfp4BlockScaled<W4A16>,
 >;
@@ -621,46 +621,20 @@ impl<Head: AxisName, Position: AxisName> Load
 
 // Config-derived key_value::Paging constants
 
-fn paging_spectrum<Head: AxisName, Rotated: AxisName, Layer: LayerType>(
+fn paging_spectrum<Head: AxisName, Rotated: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<(PairFrequencies<Rotated>, usize), LoadError> {
     #[derive(Deserialize)]
     struct Trained {
         max_position_embeddings: NonZeroUsize,
     }
-    let (spectrum, trained) = match Layer::NAME {
-        None => {
-            let document = loader.source().config();
-            let spectrum: Spectrum = config::parse(document).map_err(config::refusal_load)?;
-            let trained: Trained = config::parse(document).map_err(config::refusal_load)?;
-            (spectrum, trained.max_position_embeddings)
-        }
-        Some(layer) => {
-            let (_, spectra) = loader.config_value("rope_parameters")?;
-            let spectra = serde_json::json!({ "rope_parameters": spectra });
-            let spectrum = config::parse::<Spectra>(&spectra)
-                .map_err(config::refusal_load)?
-                .of(layer)
-                .map_err(config::refusal_load)?
-                .ok_or_else(|| LoadError::Unsupported {
-                    name: "config.json:rope_parameters".into(),
-                    reason: format!("layer type {layer:?} has no rotary spectrum"),
-                })?;
-            let key = match layer {
-                "sliding_attention" => "sliding_window",
-                _ => "max_position_embeddings",
-            };
-            let (_, trained) = loader.config_value(key)?;
-            (
-                spectrum,
-                config::parse(trained).map_err(config::refusal_load)?,
-            )
-        }
-    };
+    let document = loader.source().config();
+    let spectrum: Spectrum = config::parse(document).map_err(config::refusal_load)?;
+    let trained: Trained = config::parse(document).map_err(config::refusal_load)?;
     let frequencies = spectrum
         .bind::<Head, Rotated>()
         .map_err(config::refusal_load)?;
-    let positions = spectrum.context(trained);
+    let positions = spectrum.context(trained.max_position_embeddings);
     Ok((frequencies, positions))
 }
 
@@ -695,13 +669,12 @@ impl<
     D,
     Chips: M + 'static,
     Rotated: AxisName,
-    Layer: LayerType,
-> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Storage, Chips, Rotated, Layer>
+> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Storage, Chips, Rotated>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         const { assert!(Rotated::SIZE > 0 && Rotated::SIZE.is_multiple_of(16)) };
         loader.strict(|l| {
-            let (frequencies, positions) = paging_spectrum::<Head, Rotated, Layer>(l)?;
+            let (frequencies, positions) = paging_spectrum::<Head, Rotated>(l)?;
             let window = positions.min(Windows::SIZE * Cache::SIZE);
             if window == 0 || window >= 1 << 24 {
                 return Err(LoadError::InvalidData {
@@ -817,8 +790,7 @@ impl<
     D,
     Chips: M + 'static,
     Rotated: AxisName,
-    Layer,
-> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Delta, Chips, Rotated, Layer>
+> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Delta, Chips, Rotated>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| {
@@ -855,10 +827,9 @@ impl<
     D,
     Chips: M + 'static,
     Rotated: AxisName,
-    Layer,
-> Transfer for key_value::Paging<Heads, Head, Rows, Windows, D, Hbm, Chips, Rotated, Layer>
+> Transfer for key_value::Paging<Heads, Head, Rows, Windows, D, Hbm, Chips, Rotated>
 {
-    type In<X: Memory> = key_value::Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>;
+    type In<X: Memory> = key_value::Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,

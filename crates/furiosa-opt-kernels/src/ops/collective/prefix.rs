@@ -191,11 +191,15 @@ mod tests {
                 let attended: Split = unsafe { attended.reshape() };
                 let exchange = Exchange::<Parallel<4>>::default();
                 // The actual owned attention result feeds one Live exchange, within one compiled entry.
-                exchange.write_prefix::<bf16, Capacity, Width, Transfers, Rows<1>>(
-                    device,
-                    &checked.with(&attended),
-                    output,
-                );
+                exchange.write_prefix::<
+                    bf16,
+                    Capacity,
+                    Width,
+                    Rows<9472>,
+                    Rows<9984>,
+                    Rows<256>,
+                    Rows<1>,
+                >(device, &checked.with(&attended), output);
             }
         }
 
@@ -434,12 +438,11 @@ mod tests {
         _geometries: &std::marker::PhantomData<(First, Last, Step)>,
     ) {
         let rows = rows.read();
-        Exchange::<Parallel<4>>::default()
-            .write_prefix::<bf16, C, W, ExtentRange<First, Last, Step>, Rows<1>>(
-                device,
-                &rows.with(input),
-                output,
-            );
+        Exchange::<Parallel<4>>::default().write_prefix::<bf16, C, W, First, Last, Step, Rows<1>>(
+            device,
+            &rows.with(input),
+            output,
+        );
     }
 
     async fn check_device_prefix<

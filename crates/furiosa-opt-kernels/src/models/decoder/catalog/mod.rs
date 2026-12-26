@@ -315,15 +315,6 @@ pub struct ForSequenceClassification<G: Geometry, Model, Score, P = form::Affine
     pub score: Score,
 }
 
-/// The HF layer type whose rotary spectrum and attention window a paging load binds.
-pub trait LayerType {
-    const NAME: Option<&'static str>;
-}
-
-impl LayerType for () {
-    const NAME: Option<&'static str> = None;
-}
-
 impl<G: Geometry, Model, Projection, Select, P>
     ForCausalLM<G, Model, Greedy<G::Hidden, G::Vocabulary, Projection, Select>, P>
 {

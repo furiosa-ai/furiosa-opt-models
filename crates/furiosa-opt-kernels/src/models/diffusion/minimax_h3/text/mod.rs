@@ -71,21 +71,18 @@ pub type Attention<P = Parallel<4>, X = Hbm> = attention::Full<
         decoder::Position<Group, bf16, Chips<P>>,
     >,
     Causal<Chips<P>, launch::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
-    Named<"o_proj", decoder::Output<Projections, Hidden, Group, P, X>>,
+    Named<"o_proj", decoder::Output<ShardedAffine<QueryWidth, Hidden>, Hidden, Group, P, X>>,
 >;
 
 /// The checkpoint's separate gate/up matrices, BF16 SiLU/product, then a summed down projection.
-pub type Mlp<P = Parallel<4>, X = Hbm> =
-    decoder::FeedForward<Projections, Hidden, Intermediate, Silu, P, X>;
-
-type Projections = decoder::Projections<
-    ShardedAffine<Hidden, QueryWidth>,
-    ShardedAffine<Hidden, KvWidth>,
-    ShardedAffine<Hidden, KvWidth>,
-    ShardedAffine<QueryWidth, Hidden>,
-    ShardedAffine<Hidden, Intermediate>,
+pub type Mlp<P = Parallel<4>, X = Hbm> = decoder::FeedForward<
     ShardedAffine<Hidden, Intermediate>,
     ShardedAffine<Intermediate, Hidden>,
+    Hidden,
+    Intermediate,
+    Silu,
+    P,
+    X,
 >;
 
 type Chips<P> = <P as Parallelism>::Chip;
