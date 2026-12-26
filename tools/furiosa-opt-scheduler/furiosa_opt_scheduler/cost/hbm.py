@@ -5,7 +5,7 @@ import math
 from ..ir.work import Hbm, HbmCliff, HbmDirection
 from ..machine import Interval, Machine, MemoryContention, Rate
 
-__all__ = ["duration", "payload", "traffic"]
+__all__ = ["duration", "hold", "payload", "traffic"]
 
 
 def payload(item: Hbm) -> int:
@@ -29,6 +29,15 @@ def traffic(item: Hbm, machine: Machine) -> float:
         return count * volume(burst) + volume(last)
     quantum = hbm.write_sector if item.direction.is_write else max(1, hbm.read_sector // 2)
     return size * (((burst + quantum - 1) // quantum) * quantum / burst)
+
+
+def hold(item: Hbm, machine: Machine) -> Interval:
+    dma = machine.chip.dma
+    if not item.requests:
+        return dma.launch.interval
+    clusters = min(machine.chip.clusters, max(1, item.active_clusters or machine.chip.clusters))
+    requests = item.requests * item.replicas / clusters
+    return dma.launch.interval.max(dma.gather_base.interval + dma.gather_per_req * requests)
 
 
 def duration(item: Hbm, machine: Machine, contention: MemoryContention) -> Interval:
@@ -78,9 +87,8 @@ def duration(item: Hbm, machine: Machine, contention: MemoryContention) -> Inter
         padded = ((burst + hbm.write_sector - 1) // hbm.write_sector) * hbm.write_sector
         write_bytes = size * item.replicas * (padded / burst)
         transfer = transfer.max(write_bytes / (hbm.sequential * occ))
-    issue = dma.launch * (1.0 + math.log2(item.replicas) / chip.clusters)
-    bursts = (size + burst - 1) // burst
     if short_write:
+        bursts = (size + burst - 1) // burst
         root = math.sqrt(hbm.write_sector / burst)
         rmw = root if item.replicas > 1 else 1.0
         transfer = transfer.max((size * rmw) / (hbm.sub256_write_rate * occ))
@@ -89,11 +97,4 @@ def duration(item: Hbm, machine: Machine, contention: MemoryContention) -> Inter
         if burst < hbm.bus_width // 8:
             waves = bursts / (chip.slices * dma.fifo_depth)
             transfer = transfer.max(hbm.partial_burst_penalty * (waves * root))
-        return transfer + issue
-    base = transfer + issue
-    if item.direction is HbmDirection.GATHER and item.requests and item.requests > 0:
-        reqs_per_cl = (item.requests * item.replicas) / clusters
-        base = base.max(dma.gather_base.interval + dma.gather_per_req * reqs_per_cl)
-    if burst < read_quantum:
-        return base.max(dma.launch.interval + dma.gather_per_req * bursts)
-    return base
+    return (transfer + dma.launch.interval).max(hold(item, machine))

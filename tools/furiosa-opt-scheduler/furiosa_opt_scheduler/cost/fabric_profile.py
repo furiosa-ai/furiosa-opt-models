@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -62,19 +61,12 @@ class ItemProfile:
                 raw = item.slice_bytes * chip.slices if item.slice_bytes else item.bytes_count
                 dm_b = 2.0 * raw
             case work.Hbm():
-                burst, r_sec = max(1, item.burst), max(1, chip.hbm.read_sector // 2)
                 hbm_b = hbm.traffic(item, machine)
                 is_rd, is_wr = item.direction is not HbmDirection.WRITE, item.direction.is_write
                 dm_b = float(item.bytes_count * item.replicas)
                 if item.channel is Engine.TDMA:
-                    ln_iv = hd_iv = dma.launch * (1.0 + math.log2(item.replicas) / chip.clusters)
-                    if item.direction is HbmDirection.GATHER and item.requests:
-                        cls_n = min(chip.clusters, max(1, item.active_clusters or chip.clusters))
-                        reqs = (item.requests * item.replicas) / cls_n
-                        hd_iv = hd_iv.max(dma.gather_base.interval + dma.gather_per_req * reqs)
-                    if burst < r_sec:
-                        bursts = (hbm.payload(item) + burst - 1) // burst
-                        hd_iv = hd_iv.max(dma.launch.interval + dma.gather_per_req * bursts)
+                    ln_iv = dma.launch.interval
+                    hd_iv = hbm.hold(item, machine)
             case work.Sram():
                 s_fan = (
                     item.active_slices == 1

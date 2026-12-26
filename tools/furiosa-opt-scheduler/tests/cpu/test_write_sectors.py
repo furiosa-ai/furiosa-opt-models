@@ -13,6 +13,28 @@ from furiosa_opt_scheduler.ir.work import Engine, Hbm, HbmDirection, Link, Ve
 from furiosa_opt_scheduler.machine import Machine, MemoryContention
 
 
+def test_multicast_issue() -> None:
+    machine = Machine()
+    read = Hbm("read", 4096, 256, HbmDirection.READ, Engine.TDMA, replicas=32)
+    profile = ItemProfile.of(read, machine)
+    assert profile.dm_bytes == 131072
+    assert profile.launch == profile.hold == machine.chip.dma.launch.interval
+    assert duration(read, MemoryContention.UNCONTENDED, machine) == (
+        profile.dm_bytes / machine.chip.hbm.sequential + profile.launch
+    )
+
+
+def test_strided_read() -> None:
+    machine = Machine()
+    read = Hbm("tile", 1 << 20, 32, HbmDirection.READ, Engine.TDMA)
+    profile = ItemProfile.of(read, machine)
+    assert profile.hbm_bytes == 4 << 20
+    assert profile.hold == machine.chip.dma.launch.interval
+    assert duration(read, MemoryContention.UNCONTENDED, machine) == (
+        profile.hbm_bytes / machine.chip.hbm.gather + profile.launch
+    )
+
+
 @pytest.mark.parametrize("burst, sectors", [(256, 1), (320, 3), (704, 4), (1008, 5), (1344, 7)])
 @pytest.mark.parametrize("contention", [MemoryContention.UNCONTENDED, MemoryContention.CONTENDED])
 def test_write_sectors(burst: int, sectors: int, contention: MemoryContention) -> None:
