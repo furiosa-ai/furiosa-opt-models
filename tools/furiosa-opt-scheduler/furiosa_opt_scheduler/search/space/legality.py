@@ -13,6 +13,7 @@ from ...ir.work import MemorySpace
 from ...machine import Compiler, Machine
 
 __all__ = ["Placement", "Limits"]
+DM_ALIGNMENT_BYTES = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,39 @@ class Placement:
     def volume(self) -> int:
         chip = self.space.chip
         return self.tensor.volume // (chip.allocated(self.tensor.axes) if chip.axes() else 1)
+
+    def contains(self, child: Placement, offsets: dict[str, int]) -> bool:
+        if self.memory != MemorySpace.DM or child.memory != MemorySpace.DM:
+            return False
+        if self.space.levels[:4] != child.space.levels[:4]:
+            return False
+        axes, shape = self.tensor.axes, child.tensor.axes
+        if any(offsets.get(a, 0) + shape.get(a, 1) > n for a, n in axes.items()):
+            return False
+        source = mp.to_factors(self.space.element, axes)
+        target = mp.to_factors(child.space.element, shape)
+        if source is None or target is None:
+            return False
+        # A contiguous subrange may drop outer coordinates and narrow the first retained digit.
+        skip = len(source) - len(target)
+        if skip < 0 or (target and source[skip + 1 :] != target[1:]):
+            return False
+        start = 0
+        for i, f in enumerate(source):
+            if f.kind != mp.FactorKind.AXIS:
+                return False
+            digit = offsets.get(f.axis, 0) // f.stride % f.extent
+            if i >= skip:
+                part = target[i - skip]
+                if (
+                    part.axis != f.axis
+                    or part.stride != f.stride
+                    or part.kind != f.kind
+                    or digit + part.extent > f.extent
+                ):
+                    return False
+            start = start * f.extent + digit
+        return start * self.tensor.dtype.bits % (DM_ALIGNMENT_BYTES * 8) == 0
 
     def moves(self, out: Placement, machine: Machine, origin: str) -> Iterator[work.Sram | work.Te]:
         if self.memory != MemorySpace.DM or self.space.levels[:3] != out.space.levels[:3]:
@@ -200,7 +234,7 @@ class Limits:
                 return p.per_slice % 8 == 0
             case MemorySpace.DM:
                 return (
-                    p.per_slice % 8 == 0
+                    p.per_slice % DM_ALIGNMENT_BYTES == 0
                     and p.per_slice <= self.compiler.slice_dm_limit(self.machine)
                     and self.fits(p.dm)
                 )
