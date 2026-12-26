@@ -24,7 +24,7 @@ use crate::ops::{
     },
     method::{Direct, Main, Pdma, Sub, Switch, Target, Tdma},
     normalization::RmsNorm,
-    pointwise::{Divide, Fill, Modulate, ScaleAdd, SwiGlu, Transpose2d, Zero, activation::Silu},
+    pointwise::{Divide, Modulate, ScaleAdd, SwiGlu, Transpose2d, Zero, activation::Silu},
     rotary::RotateHalves,
     transfer::{AllGather, AllToAll, InnerTile, TileWindow, Transfer},
 };
@@ -35,7 +35,7 @@ pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 /// FP32 bits of `1 / sqrt(Head)`.
 pub const SCALE: usize = (core::f32::consts::FRAC_1_SQRT_2 / 8.0).to_bits() as usize;
 const _: () = assert!(Head::SIZE == 128 && SCALE == 0x3db5_04f3);
-const NEG_LARGE: u32 = (-1.0e30_f32).to_bits();
+const NEG_LARGE: f32 = -1.0e30;
 /// The time step, and the modulation table, of each modality.
 const VIDEO: (usize, usize) = (0, 0);
 const TEXT: (usize, usize) = (0, 1);
@@ -1345,7 +1345,8 @@ impl<const SLOTS: usize> Lane<'_, SLOTS> {
         let scores = score_span(device, &queries, &key);
         let key = self.keys(device, 1);
         let values = self.values(device, 0);
-        let peak = Fill::<RowsF32Dm, NEG_LARGE>::new().forward(device, ());
+        let mut peak = RowsF32Dm::new();
+        peak.view_mut().memset(NEG_LARGE, &mut device.sub);
         let sums = Zero::<SumsDm>::new().forward(device, ());
         let key = Transfer::<KTrf, Direct<Main>>::new().forward(device, &key);
         let peak = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &peak);

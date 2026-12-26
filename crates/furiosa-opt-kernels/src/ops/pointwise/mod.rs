@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 
 pub use accumulate::AccumulateTile;
 pub use activation::{Exp, Relu, Sigmoid, Silu};
-pub use add::{Add, Fill, Zero};
+pub use add::{Add, Zero};
 pub use arithmetic::{Divide, ScaleAdd};
 pub use cast::Convert;
 pub use modulate::Modulate;

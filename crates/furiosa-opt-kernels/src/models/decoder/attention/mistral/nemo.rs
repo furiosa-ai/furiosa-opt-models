@@ -18,7 +18,7 @@ use crate::ops::{
     linear::{contract::Contract, scale::Encode},
     method::{Direct, Main, Sub, Target, Tdma},
     normalization::moments::{InvNorm, SquareSum},
-    pointwise::{AccumulateTile, Fill, SwiGlu, Zero, add::Add},
+    pointwise::{AccumulateTile, SwiGlu, add::Add},
     rotary::turn::{LoadFirstTurns, LoadTurns, StoreCluster, StoreQueries, Turn},
     transfer::{
         AllGather, ChipShard, Halves, InnerTile, LandHalves, LandTile, LeadingAxis, LoadTile, Peer,
@@ -52,7 +52,7 @@ pub const DEPTH: usize = LAYERS;
 pub const EPSILON: usize = NORM_EPSILON;
 pub const SCALE: usize = SCORE_SCALE;
 /// One as BF16, whose sums beside the values are the softmax mass.
-const ONE: u32 = 0x3f80;
+const ONE: bf16 = bf16::from_f32(1.0);
 
 pub type Chips = m![{ Symbol<Shard<2>> }];
 pub type HalfHidden = m![Hidden % 2560];
@@ -929,12 +929,15 @@ fn attend_streamed<const ROWS: usize, Beside>(
     let mut state = Streamed {
         queries: DmTensor::new(),
         keys: DmTensor::new(),
-        values: DmTensor::new(),
         excess: DmTensor::new(),
         peaks: DmTensor::new(),
         held: DmTensor::new(),
+        values: {
+            let mut ones = DmTensor::new();
+            ones.view_mut().memset(ONE, &mut device.sub);
+            ones
+        },
     };
-    state.values = Fill::<_, ONE>::new().forward(device, ());
     let inv = dma::<DmTensor<f32, Chips, Cluster<Kv>, Slices<Kv>, ScaleScalar>, _>(device, inv);
     let spaced = LandPositions::<streamed::Keys<Kv>, Spaced<Chips, Kv>>::new()
         .forward(device, (&pages.positions, 0));
@@ -1118,7 +1121,8 @@ fn attend_resident<const ROWS: usize>(
     let mut landed = Landed::<Chips, Kv, Head>::new();
     LandSpan.forward(device, ((&pages.blocks, cache), 0, &mut landed));
     let mut keys = SpanKeys::new();
-    let mut values: SpanValues = Fill::<_, ONE>::new().forward(device, ());
+    let mut values = SpanValues::new();
+    values.view_mut().memset(ONE, &mut device.sub);
     let mut running = Running {
         peaks: DmTensor::new(),
         products: DmTensor::new(),
@@ -1405,7 +1409,8 @@ fn attend_first(
     let mut product = SpanProduct::new();
     let key = RegisterKeys.forward(device, (keys, 0));
     let value = RegisterValues.forward(device, (values, 0));
-    let zeros = Zero::new().forward(device, ());
+    let mut zeros = ExcessI32::<Chips, LocalKvHeads>::new();
+    zeros.view_mut().memset(0, &mut device.sub);
     let raw = Score.forward(device, (scale, &queries[0], &key));
     let tags = limits.tag(device, &zeros);
     let key = RegisterKeys.forward(device, (keys, 1));
@@ -1444,7 +1449,8 @@ fn attend_later(
     let key = RegisterKeys.forward(device, (keys, 0));
     let base = HeldPeak.forward(device, (&running.peaks, (block, 0)));
     let value = RegisterValues.forward(device, (values, 0));
-    let zeros = Zero::new().forward(device, ());
+    let mut zeros = ExcessI32::<Chips, LocalKvHeads>::new();
+    zeros.view_mut().memset(0, &mut device.sub);
     let raw = ScoreShifted.forward(device, (scale, &queries[0], &key, &base));
     let tags = limits.tag(device, &zeros);
     let key = RegisterKeys.forward(device, (keys, 1));

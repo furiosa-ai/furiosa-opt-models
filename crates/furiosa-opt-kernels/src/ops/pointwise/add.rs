@@ -14,44 +14,24 @@ use crate::ops::pointwise::gated;
 use crate::tensor::{axis::Single, live::Live};
 use furiosa_opt_std::prelude::*;
 
-/// Compile-time constant scalar decoded from raw `BITS` for [`Fill`].
-pub trait FillValue<const BITS: u32>: MaterializableScalar {
-    const VALUE: Self;
-}
-
-impl<const BITS: u32> FillValue<BITS> for f32 {
-    const VALUE: Self = f32::from_bits(BITS);
-}
-
-impl<const BITS: u32> FillValue<BITS> for i32 {
-    const VALUE: Self = BITS as i32;
-}
-
-impl<const BITS: u32> FillValue<BITS> for bf16 {
-    const VALUE: Self = bf16::from_bits(BITS as u16);
-}
-
-/// Constant-initialized DM accumulator producer (`BITS` encodes the raw scalar bit pattern).
+/// A zeroed data memory tensor, such as the start of a tiled reduction.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct Fill<Dst, const BITS: u32>(PhantomData<fn() -> Dst>);
+pub struct Zero<Dst>(PhantomData<fn() -> Dst>);
 
-impl<Dst, const BITS: u32> Fill<Dst, BITS> {
+impl<Dst> Zero<Dst> {
     pub const fn new() -> Self {
         Self(PhantomData)
     }
 }
 
-/// Zero-initialized DM accumulator producer for tiled reduction loops.
-pub type Zero<Dst> = Fill<Dst, 0>;
-
-impl<D: FillValue<BITS>, Chips: M, Cluster: M, Slice: M, Elem: M, const BITS: u32> Module<()>
-    for Fill<DmTensor<D, Chips, Cluster, Slice, Elem>, BITS>
+impl<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M> Module<()>
+    for Zero<DmTensor<D, Chips, Cluster, Slice, Elem>>
 {
     type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
 
     fn forward(&self, device: &mut Device, (): ()) -> Self::Output {
         let mut out: DmTensor<D, Chips, Cluster, Slice, Elem> = DmTensor::new();
-        out.view_mut().memset(D::VALUE, &mut device.sub);
+        out.view_mut().memset(D::ZERO, &mut device.sub);
         out
     }
 }
