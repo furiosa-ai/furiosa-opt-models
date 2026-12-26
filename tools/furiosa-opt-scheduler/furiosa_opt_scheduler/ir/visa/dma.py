@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Literal
 
+from ...result import Err, Ok, Result
 from .. import work as wk
 from ..mapping import Broadcast, Mapping, Pair, Resize, Scalar, Symbol
 from . import schema as vs
@@ -15,6 +17,7 @@ from .ve import is_cross_chip_redist, is_cross_cluster_redist
 
 __all__ = [
     "DmaChannel",
+    "live_gather",
     "lower_dma",
     "lower_redist",
     "resolve_dma_engine",
@@ -22,6 +25,17 @@ __all__ = [
 ]
 
 DmaChannel = Literal[wk.Engine.TDMA, wk.Engine.PDMA]
+
+
+def live_gather(item: wk.Item, requests: int) -> Result[wk.Hbm, str]:
+    if not isinstance(item, wk.Hbm) or not item.requests:
+        return Err("gather binding requires a nonempty index shape")
+    if not 0 <= requests <= item.requests:
+        return Err(f"gather requests {requests} outside [0, {item.requests}]")
+    size, remainder = divmod(item.bytes_count * requests, item.requests)
+    if remainder:
+        return Err("gather binding does not select whole bytes")
+    return Ok(replace(item, bytes_count=size, requests=requests))
 
 
 def resolve_dma_engine(raw: str | None, default: DmaChannel = wk.Engine.TDMA) -> DmaChannel:

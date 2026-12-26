@@ -66,7 +66,9 @@ def parse_bindings(
 @Parameter(name="*")
 @dataclass(frozen=True, slots=True)
 class DirectOpts:
-    """Chip count and `VAR=value` bindings of the dump's loop and branch variables."""
+    """Bind gather requests per invocation after clipping and summing the live prefixes.
+    Use --param lengths_tensor=count or --scalar valid_length=count; omit for capacity.
+    """
 
     chips: int | None = None
     trip: Bindings = ()

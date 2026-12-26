@@ -15,13 +15,12 @@ from pydantic import ValidationError
 from ...result import Err, Ok, Result
 from .. import work
 from . import schema as vs
-from .arms import for_static_trips
-from .control import Binary, Const, Var, parse_expr, scalar_vars
-from .control_eval import eval_expr
+from .arms import loop_bounds
+from .control import Var, parse_expr, scalar_vars
+from .dma import live_gather
 from .lower import lower_op, lower_op_strict, sram_alloc
 from .meta import RawStatementMeta, extract_origin
 from .program_tree import (
-    Extent,
     Phi,
     ProgBranch,
     ProgCmd,
@@ -156,6 +155,23 @@ class Parser:
         if not items.value:
             return Err(f"{tag} at statement {cmd.stmt_id} lowers to no work")
         cmd = replace(cmd, items=items.value, uses=rooted(self.roots, op.read_vars(tag)))
+        if tag is vs.VisaOpKind.DMA_GATHER:
+            counts: set[int] = set()
+            if op.valid_length is not None:
+                self.inputs.add(op.valid_length)
+                if op.valid_length in self.scalars:
+                    counts.add(self.scalars[op.valid_length])
+            if op.prefix is not None and (key := op.prefix.lengths) is not None:
+                roots = rooted(self.roots, (key,))
+                keys = {key, *roots} if len(roots) == 1 else {key}
+                self.tensors.update(keys)
+                counts.update(self.params[k] for k in keys if k in self.params)
+            if len(counts) > 1:
+                return Err(f"conflicting gather counts at statement {cmd.stmt_id}")
+            if counts:
+                if isinstance(live := live_gather(cmd.items[0], counts.pop()), Err):
+                    return live
+                cmd = replace(cmd, items=(live.value,))
         target = op.table if tag is vs.VisaOpKind.DMA_SCATTER else op.write_view_target()
         if target is None:
             return Ok((self.create(cmd, out, lower_op(tag, op, cmd.origin, self.chips).alloc),))
@@ -176,34 +192,12 @@ class Parser:
         """Parses a loop, taking runtime trips from the caller's binding for its variable."""
         if raw.variable is not None:
             self.loops.add(raw.variable)
-        span = for_static_trips(raw.model_copy(update={"extent": None}))
-        trips = for_static_trips(raw)
-        begin = parse_expr(raw.begin)
-        start = begin.value if isinstance(begin, Const) else 0
-        extent = parse_expr(raw.extent)
-        dynamic = raw.extent is not None and not isinstance(extent, Const)
+        if isinstance(bounds := loop_bounds(raw, self.trips, self.scalars, self.enclosing), Err):
+            return bounds
+        start, trips, deferred = bounds.value
         for raw_bound in (raw.extent, raw.end):
             if isinstance(raw_bound, vs.RawForBound):
                 self.inputs.update(scalar_vars(raw_bound.model_dump(mode="json", by_alias=True)))
-        deferred: Extent | None = None
-        if dynamic or trips is None:
-            bound = self.trips.get(raw.variable) if raw.variable is not None else None
-            expr = extent if raw.extent is not None else parse_expr(raw.end)
-            if bound is None and expr is not None:
-                result = eval_expr(expr, self.scalars)
-                if isinstance(result, Ok):
-                    bound = result.value if extent is not None else max(0, result.value - start)
-                elif result.error.site in self.enclosing:
-                    deferred = Extent(
-                        expr if extent is not None else Binary("Sub", expr, Const(start)), span
-                    )
-                    bound = 0
-                else:
-                    return Err(f"loop variable {raw.variable}: {result.error.reason}")
-            if bound is None or bound < 0 or (span is not None and bound > span):
-                limit = "unknown" if span is None else span
-                return Err(f"loop variable {raw.variable}: trips {bound} for range {limit}")
-            trips = bound
         if raw.variable is not None:
             self.enclosing.add(raw.variable)
         if isinstance(body := self.body(raw.inner), Err):
