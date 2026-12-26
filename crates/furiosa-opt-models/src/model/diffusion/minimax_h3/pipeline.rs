@@ -4,7 +4,7 @@ use super::{
     audio, cache, condition, condition::Conditioner, denoiser, load_error_to_io, memory, request,
     text, video, weights,
 };
-use crate::checkpoint::config::minimax_h3::Inputs;
+use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::upload;
 use crate::model::diffusion::{SharedDevice, block_on};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::{Chips, Condition, Width};

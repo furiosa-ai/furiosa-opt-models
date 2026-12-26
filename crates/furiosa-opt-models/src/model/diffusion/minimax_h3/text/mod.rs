@@ -3,7 +3,7 @@
 use super::flight::{self, Flight};
 use super::load_error_to_io;
 use crate::Hbm;
-use crate::checkpoint::config::minimax_h3::TextEncoder;
+use crate::checkpoint::config::kinds::minimax_h3::TextEncoder;
 use crate::checkpoint::{borrow, upload};
 use crate::model::diffusion::{SharedDevice, block_on};
 use crate::model::forward;

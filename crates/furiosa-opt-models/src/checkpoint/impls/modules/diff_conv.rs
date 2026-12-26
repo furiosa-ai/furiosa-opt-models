@@ -13,7 +13,7 @@ use furiosa_opt_kernels::modules::parallel::{Exchanged, Gathered, RowParallel};
 use furiosa_opt_kernels::ops::convolution::Convolution;
 use furiosa_opt_kernels::ops::convolution::activation::Snake;
 use furiosa_opt_kernels::ops::convolution::transpose::ConvolutionTranspose;
-use furiosa_opt_kernels::tensor::parallel::Parallelism as Placement;
+use furiosa_opt_kernels::tensor::parallel::Parallelism;
 use furiosa_opt_std::prelude::{AxisName, M, bf16};
 
 use super::super::{RawReader, Target, load_raw_pair};
@@ -292,13 +292,13 @@ impl Transfer for DropExtra {
 
 // RowParallel
 
-impl<L: Load, P: Placement> Load for RowParallel<L, P> {
+impl<L: Load, P: Parallelism> Load for RowParallel<L, P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("operation", "", L::load).map(Self::new))
     }
 }
 
-impl<L: Transfer, P: Placement> Transfer for RowParallel<L, P> {
+impl<L: Transfer, P: Parallelism> Transfer for RowParallel<L, P> {
     type In<X: Memory> = RowParallel<L::In<X>, P>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -326,13 +326,13 @@ impl<L: Transfer, P: Placement> Transfer for RowParallel<L, P> {
 
 // Gathered
 
-impl<L: Load, P: Placement, Strategy> Load for Gathered<L, P, Strategy> {
+impl<L: Load, P: Parallelism, Strategy> Load for Gathered<L, P, Strategy> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("operation", "", L::load).map(Self::new))
     }
 }
 
-impl<L: Transfer, P: Placement, Strategy> Transfer for Gathered<L, P, Strategy> {
+impl<L: Transfer, P: Parallelism, Strategy> Transfer for Gathered<L, P, Strategy> {
     type In<X: Memory> = Gathered<L::In<X>, P, Strategy>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -360,13 +360,13 @@ impl<L: Transfer, P: Placement, Strategy> Transfer for Gathered<L, P, Strategy> 
 
 // Exchanged
 
-impl<L: Load, P: Placement> Load for Exchanged<L, P> {
+impl<L: Load, P: Parallelism> Load for Exchanged<L, P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("operation", "", L::load).map(Self::new))
     }
 }
 
-impl<L: Transfer, P: Placement> Transfer for Exchanged<L, P> {
+impl<L: Transfer, P: Parallelism> Transfer for Exchanged<L, P> {
     type In<X: Memory> = Exchanged<L::In<X>, P>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(

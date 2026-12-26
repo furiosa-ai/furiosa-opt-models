@@ -176,11 +176,6 @@ impl<M> Classifier<M> {
     pub fn model(&self) -> &Decoder<M> {
         &self.decoder
     }
-
-    /// The score head's label count.
-    pub fn num_labels(&self) -> usize {
-        self.config.num_labels
-    }
 }
 
 impl Classifier<Storage> {
@@ -195,7 +190,8 @@ impl Classifier<Storage> {
             });
         }
         let num_labels = decoder
-            .num_labels()
+            .config()
+            .num_labels
             .expect("score-output decoder resolves num_labels at open");
         let config = classifier::Config::from_decoder(decoder.config(), num_labels);
         Ok(Self { decoder, config })
@@ -231,7 +227,10 @@ impl Classifier<Host> {
     /// untouched leaves zero-copy.
     pub fn replace(&self, delta: &Checkpoint) -> Result<Classifier<Host>, LoadError> {
         let decoder = self.decoder.replace(delta)?;
-        let num_labels = decoder.num_labels().unwrap_or(self.config.num_labels);
+        let num_labels = decoder
+            .config()
+            .num_labels
+            .unwrap_or(self.config.num_labels);
         let config = classifier::Config::from_decoder(decoder.config(), num_labels);
         Ok(Classifier { decoder, config })
     }
@@ -259,7 +258,10 @@ impl Classifier<Hbm> {
         delta: &Checkpoint,
     ) -> Result<Classifier<Hbm>, LoadError> {
         let decoder = self.decoder.replace(device, delta)?;
-        let num_labels = decoder.num_labels().unwrap_or(self.config.num_labels);
+        let num_labels = decoder
+            .config()
+            .num_labels
+            .unwrap_or(self.config.num_labels);
         let config = classifier::Config::from_decoder(decoder.config(), num_labels);
         Ok(Classifier { decoder, config })
     }
@@ -361,8 +363,7 @@ mod tests {
         assert_eq!(model.config().cache, expected.config().cache);
         assert_eq!(model.config().adapters, expected.config().adapters);
         assert_eq!(model.config().num_labels, 2);
-        assert_eq!(model.num_labels(), 2);
-        assert_eq!(expected.num_labels(), Some(2));
+        assert_eq!(expected.config().num_labels, Some(2));
         assert_eq!(
             model.model().architecture(),
             "Qwen3ForSequenceClassification"

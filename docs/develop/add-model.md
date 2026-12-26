@@ -9,7 +9,7 @@ The composition example is Mistral NeMo, and the later steps follow the Qwen3 fi
 | Add missing leaf ops (if needed) | `crates/furiosa-opt-kernels/src/ops/`, see [Writing a kernel](kernel.md) |
 | Define the composition | `crates/furiosa-opt-kernels/src/models/<family>/<model type>.rs` |
 | Schedule it | [`schedule/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/schedule/decoder/mod.rs) |
-| Validate its config | [`checkpoint/config/families/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/families/mod.rs) |
+| Validate its config | [`checkpoint/config/kinds/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/kinds/mod.rs) |
 | Load its weights | [`checkpoint/impls/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/impls/mod.rs) |
 | Wire it into `furiosa-opt-models` | `crates/furiosa-opt-models/src/model/decoder/mod.rs` |
 | Add it to the registry | [`registry/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) |
@@ -31,7 +31,7 @@ Create the model type's file in its family's directory of `models/`, declare it 
 --8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
 ```
 
-The config lives apart from the composition, in [`checkpoint/config/families/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/families/mod.rs) of `furiosa-opt-models`, and checks `config.json` against the compiled dimensions.
+The config lives apart from the composition, in [`checkpoint/config/kinds/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/kinds/mod.rs) of `furiosa-opt-models`, and checks `config.json` against the compiled dimensions.
 A model type that `furiosa-opt-models` serves also declares each published size, as [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs) does:
 
 - Its classes are aliases over a size, the form of its projections, a placement, a KV cache form and a memory, such as `ForCausalLM<Size<"0.6B">, form::Affine, Parallel<1>, cache::Bf16, X>`.

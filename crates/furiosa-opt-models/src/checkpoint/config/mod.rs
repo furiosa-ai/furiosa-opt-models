@@ -8,7 +8,7 @@
 //!   `Unsupported` and any other malformed document as `InvalidData`.
 //! - Every flattened part reads the document through a JSON map, so two parts may read one field.
 
-pub use quantization::{Quantization, Scheme};
+pub use quant::{Quantization, Scheme};
 
 use crate::checkpoint::{Checkpoint, LoadError};
 use furiosa_opt_std::prelude::AxisName;
@@ -25,9 +25,8 @@ use std::{
 
 pub mod ddim;
 pub mod decoder;
-pub mod families;
-pub mod minimax_h3;
-mod quantization;
+pub mod kinds;
+mod quant;
 pub mod scaling;
 
 /// Checkpoints that one composition serves, told apart only by their configuration.

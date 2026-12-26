@@ -114,6 +114,8 @@ pub struct Config {
     pub taps: Vec<usize>,
     pub cache: Spec,
     pub adapters: usize,
+    /// The score head's label count, or `None` without a score head.
+    pub num_labels: Option<usize>,
 }
 
 /// Embedding rows (2D BF16 `[count, hidden]`) or token IDs (1D I32 `[count]`) overriding appended
@@ -669,7 +671,6 @@ pub struct Decoder<M = Hbm> {
     chips: usize,
     tiling: Tiling,
     quantization: Option<Quantization>,
-    num_labels: Option<usize>,
     config: Config,
     backing: Backing,
     _memory: PhantomData<M>,
@@ -730,6 +731,7 @@ impl Decoder<Storage> {
                 taps: Vec::new(),
                 cache: limits.cache,
                 adapters: limits.adapters,
+                num_labels,
             };
             Ok(Self {
                 architecture,
@@ -740,7 +742,6 @@ impl Decoder<Storage> {
                 chips,
                 tiling: options.tiling,
                 quantization: options.quantization,
-                num_labels,
                 config,
                 backing: Backing::Storage {
                     backend,
@@ -777,7 +778,6 @@ impl<M> Decoder<M> {
             chips: self.chips,
             tiling: self.tiling,
             quantization: self.quantization,
-            num_labels: self.num_labels,
             config: self.config.clone(),
             backing,
             _memory: PhantomData,
@@ -785,7 +785,7 @@ impl<M> Decoder<M> {
     }
 
     fn replaced_labels(&self, delta: &Checkpoint) -> Result<Option<usize>, LoadError> {
-        let Some(current) = self.num_labels else {
+        let Some(current) = self.config.num_labels else {
             return Ok(None);
         };
         let Some((name, count)) = explicit_labels(delta, self.scope)? else {
@@ -831,11 +831,6 @@ impl<M> Decoder<M> {
         self.backing.backend().output()
     }
 
-    /// The score head's label count, or `None` when this decoder has no score head.
-    pub fn num_labels(&self) -> Option<usize> {
-        self.num_labels
-    }
-
     pub fn adapters(&self) -> Option<adapters::Loader> {
         self.backing.backend().adapters()
     }
@@ -859,7 +854,7 @@ impl Decoder<Host> {
     pub fn replace(&self, delta: &Checkpoint) -> Result<Decoder<Host>, LoadError> {
         let loaded = self.backing.host().replace_host(delta)?;
         let mut next = self.with_backing(Backing::Host(loaded));
-        next.num_labels = self.replaced_labels(delta)?;
+        next.config.num_labels = self.replaced_labels(delta)?;
         Ok(next)
     }
 
@@ -890,7 +885,7 @@ impl Decoder<Hbm> {
             .hbm()
             .replace(|loaded| loaded.replace_hbm(device, delta))?;
         let mut next = self.with_backing(Backing::Hbm(backing));
-        next.num_labels = self.replaced_labels(delta)?;
+        next.config.num_labels = self.replaced_labels(delta)?;
         Ok(next)
     }
 
@@ -1592,6 +1587,7 @@ mod tests {
         assert!(config.taps.is_empty());
         assert_eq!(config.cache, limits.cache);
         assert_eq!(config.adapters, limits.adapters);
+        assert_eq!(config.num_labels, None);
 
         let fixed = Decoder::<Storage>::open(
             &checkpoint,

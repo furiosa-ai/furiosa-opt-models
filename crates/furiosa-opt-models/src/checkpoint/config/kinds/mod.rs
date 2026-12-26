@@ -1,5 +1,5 @@
 //! Hugging Face configuration schemas and [`Family`](super::Family) implementations for all
-//! registered model families.
+//! registered model kinds.
 
 pub mod decoder;
 pub mod diffusion;

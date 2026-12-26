@@ -90,7 +90,7 @@ Batch planning and root wiring belong here too.
 
 - **Checkpoint** maps a directory's tensors and config, or accepts tensors already in memory, without choosing an architecture.
   A directory is one model (`.safetensors` beside `config.json`) or a pipeline (`model_index.json` naming a folder per component, whose tensor names take the folder path as a prefix).
-  No weight bytes are read until a load converts and stages them ([`checkpoint.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/checkpoint.rs)).
+  No weight bytes are read until a load converts and stages them ([`store.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/store.rs)).
 - **Stage 1, `checkpoint::Load`** maps a checkpoint to a `Storage` tree. It parses unstructured tensors into kernel layouts (packing, sharding, tied storage, stacked layer backings, and online quantization), failing with `LoadError` ([Weights and loading](../develop/compose.md#weights-and-loading)).
 - **Stage 2, `checkpoint::Transfer`** moves and patches leaves between `Storage`, `Host`, and `Hbm`.
   Both traits are crate-internal.

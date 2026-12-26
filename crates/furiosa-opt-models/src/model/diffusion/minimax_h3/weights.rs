@@ -1,6 +1,6 @@
 //! Host-staged weight trees for H3's denoiser, media decoders, and text encoder.
 
-use crate::checkpoint::config::minimax_h3::Inputs;
+use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::{Checkpoint, Children, Load, LoadError, Loader, clone_host, to_host};
 use crate::tensor::{Host, Storage};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;

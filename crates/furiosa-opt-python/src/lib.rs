@@ -1,7 +1,7 @@
-//! The engine's Python binding, the extension module `furiosa_opt_models._native` that the
-//! `furiosa_opt_models` wheel installs: devices, tensors and buffers across `Storage`, `Host`, and
-//! `Hbm`, checkpoints, model roots (`Decoder`, `CausalLM`, `Classifier`, `Diffusion`, `Vision`,
-//! `Audio`), and decoder batches and caches.
+//! The Python binding of the models crate: the extension module `furiosa_opt_models._native` that
+//! the `furiosa_opt_models` wheel installs. It holds devices, tensors and buffers across
+//! `Storage`, `Host`, and `Hbm`, checkpoints, model roots (`Decoder`, `CausalLM`, `Classifier`,
+//! `Diffusion`, `Vision`, `Audio`), and decoder batches and caches.
 //!
 //! - `Device(placement)` opens chips and retains that placement; every tensor, buffer, cache and
 //!   loaded model on it keeps the device open. Any thread may use and drop them; the transfers and
@@ -12,9 +12,9 @@
 //! - The submodule `decoder` holds the batches and cache a decoder's calls take, and what they
 //!   return; `encoder` holds the image and clip inputs `Vision` and `Audio` take; `diffusion`
 //!   holds the component views and prepared step handles a `Diffusion` pipeline returns.
-//! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what the
-//!   engine does not serve, `RuntimeError` for a device failure and `OSError` for a file that
-//!   cannot be read.
+//! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what
+//!   the models crate does not serve, `RuntimeError` for a device failure and `OSError` for a
+//!   file that cannot be read.
 //!
 //! # Implementation
 //!

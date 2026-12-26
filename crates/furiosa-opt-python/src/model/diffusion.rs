@@ -3,8 +3,7 @@
 use super::Checkpoint;
 use crate::Error;
 use crate::tensor::{Device, Tensor};
-use furiosa_opt_models::diffusion as engine;
-use furiosa_opt_models::diffusion::{SharedDevice, block_on};
+use furiosa_opt_models::diffusion::{self, SharedDevice, block_on};
 use furiosa_opt_models::{self as root, Dtype};
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
@@ -47,7 +46,7 @@ fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<P
     }
 
     let layout = field!("video_layout", Option<(Vec<usize>, usize, usize)>);
-    let normalized = engine::FrameworkMetadata {
+    let normalized = diffusion::FrameworkMetadata {
         sequence: field!("sequence", usize),
         text_rows: field!("text_rows", Vec<usize>),
         audio_rows: field!("audio_rows", Vec<usize>),
@@ -64,7 +63,11 @@ fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<P
         video_update_mask: field!("video_update_mask", Vec<bool>),
         audio_update_mask: field!("audio_update_mask", Option<Vec<bool>>),
         skip_mask_out_condition: field!("skip_mask_out_condition", bool),
-        video_layout: layout.map(|(grid, start, spans)| engine::VideoLayout { grid, start, spans }),
+        video_layout: layout.map(|(grid, start, spans)| diffusion::VideoLayout {
+            grid,
+            start,
+            spans,
+        }),
         has_rope_table: field!("has_rope_table", bool),
     }
     .normalize()
@@ -84,7 +87,7 @@ fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<P
 enum DiffusionMemory {
     Storage(root::Diffusion<root::Storage>),
     Host {
-        config: engine::Config,
+        config: diffusion::Config,
         inner: Mutex<Option<root::Diffusion<root::Host>>>,
     },
     Hbm {
@@ -102,7 +105,7 @@ enum DiffusionMemory {
 pub(crate) struct Diffusion(DiffusionMemory);
 
 impl Diffusion {
-    fn config(&self) -> &engine::Config {
+    fn config(&self) -> &diffusion::Config {
         match &self.0 {
             DiffusionMemory::Storage(model) => model.config(),
             DiffusionMemory::Host { config, .. } => config,
@@ -324,7 +327,7 @@ impl Component {
 }
 
 // A synchronous Python call cannot wait for a handle that the same caller still owns.
-// Each thread enters independently. The engine continues to serialize the actual device work.
+// Each thread enters independently. The shared device context still serializes the device work.
 struct Admission {
     callers: Arc<Mutex<HashSet<ThreadId>>>,
     thread: ThreadId,
@@ -360,7 +363,7 @@ struct Admitted<T> {
     admission: Admission,
 }
 
-type AdmittedStep<T> = Admitted<(T, engine::Denoiser)>;
+type AdmittedStep<T> = Admitted<(T, diffusion::Denoiser)>;
 
 impl<T> Admitted<T> {
     fn submit<U>(
@@ -415,7 +418,7 @@ impl Component {
 /// Denoiser evaluations and optional retained rows, with solver updates in the framework.
 #[gen_stub_pyclass]
 #[pyclass(frozen, extends = Component, module = "engine.diffusion")]
-pub(super) struct Denoiser(engine::Denoiser);
+pub(super) struct Denoiser(diffusion::Denoiser);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -455,7 +458,7 @@ impl Denoiser {
         let py = slf.py();
         let prompt_bytes = prompt.read_host_bytes(py)?;
         let position_bytes = positions.read_host_bytes(py)?;
-        let values = engine::StepInput {
+        let values = diffusion::StepInput {
             text_rows,
             audio_rows,
             video_rows,
@@ -515,7 +518,7 @@ impl Denoiser {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
 pub(super) struct PreparedStep {
-    call: Mutex<Option<AdmittedStep<engine::PreparedStep>>>,
+    call: Mutex<Option<AdmittedStep<diffusion::PreparedStep>>>,
 }
 
 #[gen_stub_pymethods]
@@ -567,7 +570,7 @@ impl PreparedStep {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
 pub(super) struct StepOutput {
-    result: Mutex<Option<AdmittedStep<engine::StepOutput>>>,
+    result: Mutex<Option<AdmittedStep<diffusion::StepOutput>>>,
 }
 
 #[gen_stub_pymethods]
@@ -604,7 +607,7 @@ impl StepOutput {
 /// Text encoder layers on the pipeline's shared device context.
 #[gen_stub_pyclass]
 #[pyclass(frozen, extends = Component, module = "engine.diffusion")]
-pub(super) struct Text(engine::Text);
+pub(super) struct Text(diffusion::Text);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -669,7 +672,7 @@ fn prepare_text(
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
 pub(super) struct PreparedText {
-    call: Mutex<Option<Admitted<engine::PreparedText>>>,
+    call: Mutex<Option<Admitted<diffusion::PreparedText>>>,
     tokens: usize,
 }
 
@@ -690,7 +693,7 @@ impl PreparedText {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
 pub(super) struct Encoded {
-    rows: Mutex<Option<Admitted<engine::Encoded>>>,
+    rows: Mutex<Option<Admitted<diffusion::Encoded>>>,
     tokens: usize,
 }
 
@@ -723,7 +726,7 @@ impl Encoded {
 /// Video VAE decoder, tile order, and stitching, with optional last-frame trimming.
 #[gen_stub_pyclass]
 #[pyclass(frozen, extends = Component, module = "engine.diffusion")]
-pub(super) struct VideoVae(engine::VideoVae);
+pub(super) struct VideoVae(diffusion::VideoVae);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -757,7 +760,7 @@ impl VideoVae {
 /// Audio VAE decoder, returning channel-major FP32 waveform samples.
 #[gen_stub_pyclass]
 #[pyclass(frozen, extends = Component, module = "engine.diffusion")]
-pub(super) struct AudioVae(engine::AudioVae);
+pub(super) struct AudioVae(diffusion::AudioVae);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -784,7 +787,7 @@ impl AudioVae {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
 pub(super) struct PreparedAudio {
-    call: Mutex<Option<Admitted<engine::PreparedAudio>>>,
+    call: Mutex<Option<Admitted<diffusion::PreparedAudio>>>,
 }
 
 #[gen_stub_pymethods]
@@ -803,7 +806,7 @@ impl PreparedAudio {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
 pub(super) struct AudioOutput {
-    waveform: Mutex<Option<Admitted<engine::AudioOutput>>>,
+    waveform: Mutex<Option<Admitted<diffusion::AudioOutput>>>,
 }
 
 #[gen_stub_pymethods]
@@ -830,7 +833,7 @@ impl AudioOutput {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
 pub(super) struct PreparedVideo {
-    call: Mutex<Option<Admitted<engine::PreparedVideo>>>,
+    call: Mutex<Option<Admitted<diffusion::PreparedVideo>>>,
 }
 
 #[gen_stub_pymethods]
@@ -849,7 +852,7 @@ impl PreparedVideo {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
 pub(super) struct VideoDecoding {
-    stream: Mutex<Option<Admitted<engine::VideoDecoding>>>,
+    stream: Mutex<Option<Admitted<diffusion::VideoDecoding>>>,
 }
 
 #[gen_stub_pymethods]

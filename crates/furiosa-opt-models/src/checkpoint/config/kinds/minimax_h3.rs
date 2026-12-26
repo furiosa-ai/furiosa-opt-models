@@ -1,7 +1,7 @@
 //! Owned MiniMax H3 checkpoint schemas and host-side document resolution, checked against the
 //! supported H3 execution geometry.
 
-use super::{self as schema, Constant, Family, Literal, Size};
+use crate::checkpoint::config::{self as schema, Constant, Family, Literal, Size};
 use crate::checkpoint::{Checkpoint, LoadError};
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{

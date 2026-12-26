@@ -7,7 +7,7 @@
 use super::{
     audio, cache, denoiser, flight::Flight, layout::Layout, pipeline, text, video, weights,
 };
-use crate::checkpoint::config::minimax_h3::Inputs;
+use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::{Checkpoint, LoadError};
 use crate::model::diffusion::{SharedDevice, block_on};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{

@@ -7,9 +7,9 @@
 //! - Stage 2 (`Transfer` via `LeafOp`, `PatchOp`) streams leaves between `Storage`, `Host`, `Hbm`,
 //!   and `&Hbm`, keeping peak host RAM to a single leaf during `Storage -> Hbm`.
 
-pub use checkpoint::Checkpoint;
 pub use error::LoadError;
 pub use quantization::{Granularity, Quantization};
+pub use store::Checkpoint;
 
 use std::sync::Arc;
 
@@ -25,14 +25,14 @@ pub(crate) use quantization::{precision, read_quantized};
 
 use crate::tensor::{Delta, Host, Storage};
 
-mod checkpoint;
 pub mod config;
+pub(crate) mod decode;
 mod error;
 mod impls;
 mod leaf;
 mod loader;
 pub(crate) mod quantization;
-pub(crate) mod tensor;
+mod store;
 mod tuple;
 
 /// Stage-1 single-direction, device-free parser from a [`Checkpoint`] via [`Loader`].

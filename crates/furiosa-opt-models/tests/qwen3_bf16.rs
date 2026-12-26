@@ -456,7 +456,7 @@ fn qwen3_model_returns_the_body_rows() {
     let options = decoder::Options::new().architecture("Qwen3Model").unwrap();
     let stored = Decoder::<Storage>::open(&checkpoint, options).unwrap();
     let base = stored.to_hbm(&mut device).unwrap();
-    assert_eq!(base.num_labels(), None);
+    assert_eq!(base.config().num_labels, None);
     let staged = stored.to_host().unwrap().to_hbm(&mut device).unwrap();
     runtime().block_on(async {
         let read = async |device: &mut Device, rows: Tensor<Hbm>| {
@@ -548,7 +548,7 @@ macro_rules! scores {
                 .unwrap()
                 .to_hbm(&mut device)
                 .unwrap();
-            assert_eq!(model.num_labels(), Some(1));
+            assert_eq!(model.config().num_labels, Some(1));
             let score = runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
                 let mut last = [0; 4];

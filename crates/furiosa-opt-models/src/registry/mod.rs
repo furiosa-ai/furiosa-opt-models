@@ -1157,7 +1157,7 @@ mod matchers {
     use crate::checkpoint::config::{
         Family,
         decoder::{self, Required},
-        families,
+        kinds,
     };
     use crate::checkpoint::{Checkpoint, LoadError};
     use furiosa_opt_kernels::models::decoder::{form, llama};
@@ -1197,7 +1197,7 @@ mod matchers {
     }
 
     pub(super) fn qwen3_fp8(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        check::<families::decoder::qwen3::fp8::Config>(source.config()).map(|()| "")
+        check::<kinds::decoder::qwen3::fp8::Config>(source.config()).map(|()| "")
     }
 
     pub(super) fn llama_fp8(source: &Checkpoint) -> Result<&'static str, LoadError> {
@@ -1215,7 +1215,7 @@ mod matchers {
                 reason: "the media encoder's projections stay BF16".into(),
             });
         }
-        families::vision_language::gemma4_unified::parse_config(source.config())
+        kinds::vision_language::gemma4_unified::parse_config(source.config())
             .map(|()| PREFIX)
             .map_err(refusal)
     }

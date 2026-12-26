@@ -1,7 +1,7 @@
 //! H3 execution on the pipeline's original four-chip device context.
 
 use crate::checkpoint::LoadError;
-pub(crate) use crate::checkpoint::config::minimax_h3::Inputs;
+pub(crate) use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 
 mod audio;
 mod cache;

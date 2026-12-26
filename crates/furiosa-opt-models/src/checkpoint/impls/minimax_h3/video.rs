@@ -27,7 +27,7 @@ use rayon::prelude::*;
 
 use super::super::quant::round_f32;
 use super::super::{HostReader, Target, load_pair, load_triple, ready_bytes, ready_vec};
-use crate::checkpoint::tensor::convert;
+use crate::checkpoint::decode::convert;
 use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
 use crate::tensor::Dtype;
 

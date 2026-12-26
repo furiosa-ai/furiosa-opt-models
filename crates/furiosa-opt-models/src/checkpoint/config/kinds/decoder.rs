@@ -456,8 +456,7 @@ pub mod mistral {
     use serde::Deserialize;
     use std::{io, marker::PhantomData};
 
-    /// The coordinates of each head that geometry `G`'s layers rotate: an axis, since the layers of
-    /// a decoder of one group rotate.
+    /// The coordinates of each head that geometry `G`'s layers rotate.
     type Rotated<G> = <<G as Shape>::First as Attention>::Rotated;
 
     /// Compiled projection options and rotary limits parsed from the checkpoint, of a composition
@@ -561,8 +560,6 @@ pub mod mistral {
         T,
         R: Envelope,
     > TryFrom<Hf<G, N>> for Config<G, F, N, EPSILON, SCALE, Q, T, R>
-    where
-        Rotated<G>: AxisName,
     {
         type Error = io::Error;
 
@@ -659,8 +656,6 @@ pub mod mistral {
         T,
         R: Envelope,
     > Family for Config<G, F, N, EPSILON, SCALE, Q, T, R>
-    where
-        Rotated<G>: AxisName,
     {
         type Hf = Hf<G, N>;
 
@@ -1398,11 +1393,7 @@ pub mod gemma4 {
         const S: usize = SLIDING,
         const F: usize = FULL,
         const O: &'static [Branch] = ORDER,
-    >
-    where
-        <Sliding<G> as Attention>::Rotated: AxisName,
-        <Full<G> as Attention>::Rotated: AxisName,
-    {
+    > {
         /// Maximum token positions for full attention.
         pub positions: usize,
         /// Sliding history width in tokens.
@@ -1421,9 +1412,6 @@ pub mod gemma4 {
 
     impl<G: Shape, P, const S: usize, const F: usize, const O: &'static [Branch]> Clone
         for Config<G, P, S, F, O>
-    where
-        <Sliding<G> as Attention>::Rotated: AxisName,
-        <Full<G> as Attention>::Rotated: AxisName,
     {
         fn clone(&self) -> Self {
             Self {
@@ -1469,9 +1457,6 @@ pub mod gemma4 {
 
     impl<G: Shape, P: Required, const S: usize, const F: usize, const O: &'static [Branch]>
         TryFrom<Hf<G>> for Config<G, P, S, F, O>
-    where
-        <Sliding<G> as Attention>::Rotated: AxisName,
-        <Full<G> as Attention>::Rotated: AxisName,
     {
         type Error = io::Error;
 
@@ -1616,9 +1601,6 @@ pub mod gemma4 {
 
     impl<G: Shape, P: Required, const S: usize, const F: usize, const O: &'static [Branch]> Family
         for Config<G, P, S, F, O>
-    where
-        <Sliding<G> as Attention>::Rotated: AxisName,
-        <Full<G> as Attention>::Rotated: AxisName,
     {
         type Hf = Hf<G>;
 

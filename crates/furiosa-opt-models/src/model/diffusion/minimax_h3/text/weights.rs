@@ -1,7 +1,7 @@
 //! Bind the checked pipeline documents to the public encoder tree without a second tensor owner.
 
 use super::{DEFAULT_MAX_TEXT, P, text};
-use crate::checkpoint::config::minimax_h3::Inputs;
+use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::{Load, LoadError, Loader, clone_host, to_host};
 use crate::tensor::{Host, Storage};
 
