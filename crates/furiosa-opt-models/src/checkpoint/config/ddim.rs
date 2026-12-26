@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::io;
 
 #[derive(Clone)]
-pub struct Config {
+pub(crate) struct Config {
     alpha: Vec<f32>,
     terminal: f32,
     limit: f32,
@@ -115,19 +115,19 @@ impl TryFrom<Hf> for Config {
 }
 
 impl Config {
-    pub fn timesteps(&self) -> usize {
+    pub(crate) fn timesteps(&self) -> usize {
         self.alpha.len()
     }
 
-    pub fn alpha(&self) -> &[f32] {
+    pub(crate) fn alpha(&self) -> &[f32] {
         &self.alpha
     }
 
-    pub fn terminal(&self) -> f32 {
+    pub(crate) fn terminal(&self) -> f32 {
         self.terminal
     }
 
-    pub fn limit(&self) -> f32 {
+    pub(crate) fn limit(&self) -> f32 {
         self.limit
     }
 }
@@ -135,7 +135,7 @@ impl Config {
 /// A DDIM scheduler's configuration: epsilon prediction without thresholding or zero-SNR
 /// rescaling.
 #[derive(Deserialize)]
-pub struct Hf {
+pub(crate) struct Hf {
     num_train_timesteps: Option<usize>,
     prediction_type: Option<Literal<"epsilon">>,
     thresholding: Option<Disabled>,

@@ -111,7 +111,7 @@ fn continues_the_prompt_quantized_at_load() {
         .to_hbm(&mut device)
         .unwrap();
         runtime().block_on(async {
-            let cache = Cache::new(&mut device, &model.limits().cache, 4).unwrap();
+            let cache = Cache::new(&mut device, &model.config().limits.cache, 4).unwrap();
             let (mut selected, mut continued) = (0, Vec::new());
             for position in 0..QWEN.len() + CONTINUATION.len() - 1 {
                 let input = QWEN.get(position).copied().unwrap_or(selected);
@@ -143,7 +143,7 @@ fn selects_the_line_of_the_quantization_from_the_config() {
     let online = |quantization| decoder::Options::new().quantization(quantization);
     let precision = |options: decoder::Options, checkpoint: &Checkpoint| {
         let selected = Decoder::<Storage>::open(checkpoint, options).unwrap();
-        (selected.size(), selected.precision())
+        (selected.config().size, selected.config().precision)
     };
     let refusal =
         |options: decoder::Options, checkpoint: &Checkpoint| match Decoder::<Storage>::open(

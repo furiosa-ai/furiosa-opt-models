@@ -25,18 +25,14 @@ impl Coordinate {
     }
 }
 
-/// The common output row and loaded model view shared by an encoder's modalities.
+/// The common output row shared by an encoder's modalities.
 ///
 /// Each capability computes one output row from each corresponding input row, in order, independent
-/// of every other row. The executor leaves unused rows in a compiled launch uninitialized and
+/// of every other row. The caller leaves unused rows in a compiled launch uninitialized and
 /// discards their outputs, so those rows must not affect valid outputs.
 pub trait Encoder {
     /// A row of the model's output width.
     type Text: AxisName + Send + Sync;
-    /// The loaded tree used to run this encoder.
-    type View<'a>
-    where
-        Self: 'a;
 }
 
 /// A model capability that maps positioned image patches to output rows.

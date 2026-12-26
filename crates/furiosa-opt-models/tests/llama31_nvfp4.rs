@@ -102,7 +102,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
         for chunk in [1, PROMPT.len()] {
             let count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
             let blocks: Vec<u32> = (0..count as u32).rev().collect();
-            let cache = Cache::new(&device, &model.limits().cache, count).unwrap();
+            let cache = Cache::new(&device, &model.config().limits.cache, count).unwrap();
             let (mut cached, mut selected) = (0, 0);
             for ids in PROMPT.chunks(chunk) {
                 let call = batch(
@@ -150,7 +150,7 @@ fn batch_invariant_tokens_keep_their_bits() {
     runtime.block_on(async {
         let count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
         let blocks: Vec<u32> = (0..count as u32).collect();
-        let cache = Cache::new(&device, &model.limits().cache, count).unwrap();
+        let cache = Cache::new(&device, &model.config().limits.cache, count).unwrap();
         let first = batch(
             &mut device,
             &PROMPT,
@@ -174,7 +174,7 @@ fn batch_invariant_tokens_keep_their_bits() {
 
         let others = 15;
         let followed: Vec<u32> = (others as u32..(others + count) as u32).collect();
-        let cache = Cache::new(&device, &model.limits().cache, others + count).unwrap();
+        let cache = Cache::new(&device, &model.config().limits.cache, others + count).unwrap();
         let (mut ids, mut sequences) = (Vec::new(), Vec::with_capacity(others + 1));
         for index in 0..others {
             ids.extend_from_slice(&[128000, 300 + index as i32, 9]);

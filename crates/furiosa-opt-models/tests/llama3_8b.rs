@@ -118,7 +118,7 @@ fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let cache = Cache::new(&mut device, &model.limits().cache, 4).unwrap();
+        let cache = Cache::new(&mut device, &model.config().limits.cache, 4).unwrap();
         let (mut selected, mut continued, mut steps) = (0, Vec::new(), Vec::new());
         for position in 0..prompt.len() + count - 1 {
             let input = prompt.get(position).copied().unwrap_or(selected);
@@ -172,8 +172,9 @@ fn the_config_selects_the_8b_implementation() {
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
     let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
     let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
+    let config = selected.config();
     assert_eq!(
-        (selected.architecture(), selected.size(), selected.chips()),
+        (config.architecture, config.size, config.chips),
         ("LlamaForCausalLM", "8B", 1)
     );
 }
@@ -186,8 +187,9 @@ fn the_config_selects_the_mistral_implementation() {
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
     let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
     let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
+    let config = selected.config();
     assert_eq!(
-        (selected.architecture(), selected.size(), selected.chips()),
+        (config.architecture, config.size, config.chips),
         ("MistralForCausalLM", "Mistral-7B", 1)
     );
 }

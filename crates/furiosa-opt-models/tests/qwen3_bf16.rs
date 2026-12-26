@@ -276,7 +276,7 @@ macro_rules! continues {
                 .to_hbm(&mut device)
                 .unwrap();
             runtime().block_on(async {
-                let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
+                let cache = Cache::new(&mut device, &model.config().limits.cache, CACHED).unwrap();
                 let (mut selected, mut continued) = (0, Vec::new());
                 for position in 0..QWEN.len() + $published.continuation.len() - 1 {
                     let input = QWEN.get(position).copied().unwrap_or(selected);
@@ -349,7 +349,7 @@ fn a_call_of_requests_returns_each_alone() {
     };
     runtime().block_on(async {
         // Every row of each sequence, fed one row a call.
-        let cache = Cache::new(&mut device, &body.limits().cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &body.config().limits.cache, CACHED).unwrap();
         let mut alone = Vec::new();
         for (tokens, .., blocks) in &requests {
             let mut rows = Vec::new();
@@ -366,7 +366,7 @@ fn a_call_of_requests_returns_each_alone() {
         let doubled: Vec<f32> = row.iter().map(|value| 2.0 * value).collect();
         assert!(agreement(row, row).0 && !agreement(&doubled, row).0);
         // The same histories, then one call of both requests' rows, then each one's next row.
-        let cache = Cache::new(&mut device, &body.limits().cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &body.config().limits.cache, CACHED).unwrap();
         let mut entries = Vec::new();
         for (tokens, cached, appended, kept, blocks) in &requests {
             for position in 0..*cached {
@@ -414,7 +414,7 @@ fn dropping_a_model_frees_its_load() {
     let loaded = free - device.memory().usage().available;
     assert!(loaded > 0, "the weights take device memory");
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &model.config().limits.cache, CACHED).unwrap();
         greedy(&mut device, &model, &cache, 0..1).await;
         device.synchronize().await.unwrap();
         let serving = device.memory().usage().available;
@@ -432,7 +432,7 @@ fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
     let stored = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     runtime().block_on(async {
         let model = stored.to_hbm(&mut device).unwrap();
-        let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &model.config().limits.cache, CACHED).unwrap();
         let prompt = QWEN.len() - 1;
         greedy(&mut device, &model, &cache, 0..prompt).await;
         drop(model);
@@ -468,12 +468,12 @@ fn qwen3_model_returns_the_body_rows() {
                 .unwrap();
             host
         };
-        let cache = Cache::new(&mut device, &base.limits().cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &base.config().limits.cache, CACHED).unwrap();
         let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
         let rows = base.forward(&mut device, &cache, &call).await.unwrap();
         let selected = read(&mut device, rows).await;
 
-        let cache = Cache::new(&mut device, &staged.limits().cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &staged.config().limits.cache, CACHED).unwrap();
         let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
         let rows = staged.forward(&mut device, &cache, &call).await.unwrap();
         let direct = read(&mut device, rows).await;
@@ -550,7 +550,7 @@ macro_rules! scores {
                 .unwrap();
             assert_eq!(model.config().num_labels, Some(1));
             let score = runtime().block_on(async {
-                let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
+                let cache = Cache::new(&mut device, &model.config().limits.cache, CACHED).unwrap();
                 let mut last = [0; 4];
                 for (position, &token) in RERANKED.iter().enumerate() {
                     let call = batch(
@@ -598,7 +598,7 @@ macro_rules! embeds {
                 .to_hbm(&mut device)
                 .unwrap();
             let last = runtime().block_on(async {
-                let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
+                let cache = Cache::new(&mut device, &model.config().limits.cache, CACHED).unwrap();
                 let mut last = Vec::new();
                 for (position, &token) in EMBEDDED.iter().enumerate() {
                     let call = batch(
@@ -656,7 +656,7 @@ fn batch_invariant_rows_keep_their_bits() {
     let tokens: Vec<i32> = (0..40).map(|at| 1000 + 37 * at).collect();
     let prompt: Vec<i32> = (0..20).map(|at| 5000 + 11 * at).collect();
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.limits().cache, 80).unwrap();
+        let cache = Cache::new(&mut device, &model.config().limits.cache, 80).unwrap();
         let call = async |device: &mut Device, batch: Batch| {
             let rows = model.forward(device, &cache, &batch).await.unwrap();
             let mut host = vec![0; rows.buffer().size()];
@@ -738,8 +738,13 @@ fn refusals_read_no_weight() {
     let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
 
     let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
+    let selected_config = selected.config();
     assert_eq!(
-        (selected.architecture(), selected.size(), selected.chips()),
+        (
+            selected_config.architecture,
+            selected_config.size,
+            selected_config.chips,
+        ),
         ("Qwen3ForCausalLM", "0.6B", 1)
     );
 

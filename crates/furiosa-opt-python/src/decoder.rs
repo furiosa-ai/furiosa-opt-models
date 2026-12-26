@@ -693,7 +693,7 @@ impl CacheSpec {
     /// The cache the calls of `model` read.
     pub(super) fn of<M>(model: &decoder::Decoder<M>) -> Self {
         Self {
-            inner: model.limits().cache,
+            inner: model.config().limits.cache.clone(),
         }
     }
 }

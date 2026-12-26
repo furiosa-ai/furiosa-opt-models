@@ -65,7 +65,7 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
             ] {
                 let count = (prompt.len() + expected.len()).div_ceil(16);
                 let blocks: Vec<u32> = (0..count as u32).rev().collect();
-                let cache = Cache::new(&device, &model.limits().cache, count).unwrap();
+                let cache = Cache::new(&device, &model.config().limits.cache, count).unwrap();
                 let (mut ids, mut cached, mut generated) = (prompt, 0, Vec::new());
                 for _ in expected {
                     let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();

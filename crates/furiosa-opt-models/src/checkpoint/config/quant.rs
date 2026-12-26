@@ -15,18 +15,18 @@ use std::collections::BTreeMap;
 /// modules it leaves unquantized and whether its KV cache is quantized too.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "Value")]
-pub struct Quantization {
-    pub scheme: Scheme,
+pub(crate) struct Quantization {
+    pub(crate) scheme: Scheme,
     /// The modules left unquantized: by name, by a name prefix, or by a part of their name.
-    pub excluded: Exclusions,
+    pub(crate) excluded: Exclusions,
     /// Whether the checkpoint declares an E4M3 KV cache. An NVFP4 cache is at unit scale, since
     /// the NVFP4 parameter check refuses cache scales; a BF16 cache keeps its values unrounded.
-    pub kv_cache: bool,
+    pub(crate) kv_cache: bool,
 }
 
 /// How a checkpoint quantizes its projections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scheme {
+pub(crate) enum Scheme {
     /// E4M3 weights and input activations, each under one static scale.
     Tensor,
     /// E4M3 weights with one scale per 128 x 128 block; the activations quantize at run time per

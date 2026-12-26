@@ -20,7 +20,7 @@ It is a struct with one `Module<Args>` impl per operand type it accepts ([The `M
   An `HbmTensor` lives in HBM, the device's DRAM, and a `DmTensor` in DM, its on-chip SRAM.
 - Axis sizes are type parameters, such as `Add`'s `Hidden` and `Rows`, and the model definition fixes them.
 - The doc comment states the mathematics and its precision, and the test checks the kernel against it.
-- To load as part of a model, the struct's fields take a `checkpoint::Load` and `checkpoint::Tree` impl in `furiosa-opt-models`, which read each field's checkpoint tensor by name. An operation without weights needs no impl ([Weights and loading](compose.md#weights-and-loading)).
+- To load as part of a model, the struct's fields take a `checkpoint::Load` and `checkpoint::Transfer` impl in `furiosa-opt-models`, which read each field's checkpoint tensor by name. An operation without weights needs no impl ([Weights and loading](compose.md#weights-and-loading)).
 
 Give one computation one operation: what varies between its callers is a type or a value the operation takes ([Variant selection](compose.md#variant-selection)).
 

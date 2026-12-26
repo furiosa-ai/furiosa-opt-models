@@ -56,7 +56,7 @@ fn measure((repo, revision): (&str, &str)) {
         .unwrap()
         .to_hbm(&mut device)
         .unwrap();
-    let limits = model.limits();
+    let limits = &model.config().limits;
     let (chunk, block) = (
         limits.rows,
         limits.cache.pools[limits.cache.groups[0].pool].block,

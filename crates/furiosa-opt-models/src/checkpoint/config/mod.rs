@@ -8,7 +8,7 @@
 //!   `Unsupported` and any other malformed document as `InvalidData`.
 //! - Every flattened part reads the document through a JSON map, so two parts may read one field.
 
-pub use quant::{Quantization, Scheme};
+pub(crate) use quant::{Quantization, Scheme};
 
 use crate::checkpoint::{Checkpoint, LoadError};
 use furiosa_opt_std::prelude::AxisName;
@@ -23,11 +23,11 @@ use std::{
     num::NonZeroUsize,
 };
 
-pub mod ddim;
-pub mod decoder;
-pub mod kinds;
+pub(crate) mod ddim;
+pub(crate) mod decoder;
+pub(crate) mod kinds;
 mod quant;
-pub mod scaling;
+pub(crate) mod scaling;
 
 /// Checkpoints that one composition serves, told apart only by their configuration.
 pub trait Family: Sized {
@@ -64,7 +64,7 @@ const UNSUPPORTED: &str = "unsupported: ";
 /// An integer the compiled composition fixes to `N`.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(try_from = "usize")]
-pub struct Constant<const N: usize>;
+pub(crate) struct Constant<const N: usize>;
 
 impl<const N: usize> TryFrom<usize> for Constant<N> {
     type Error = String;
@@ -77,7 +77,7 @@ impl<const N: usize> TryFrom<usize> for Constant<N> {
 /// A size the compiled composition fixes to axis `A`'s, for a schema generic over its axes.
 #[derive(Deserialize)]
 #[serde(try_from = "usize", bound = "A: AxisName")]
-pub struct Size<A>(PhantomData<fn() -> A>);
+pub(crate) struct Size<A>(PhantomData<fn() -> A>);
 
 impl<A: AxisName> TryFrom<usize> for Size<A> {
     type Error = String;
@@ -92,7 +92,7 @@ impl<A: AxisName> TryFrom<usize> for Size<A> {
 /// A string the compiled composition fixes to `S`.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(try_from = "String")]
-pub struct Literal<const S: &'static str>;
+pub(crate) struct Literal<const S: &'static str>;
 
 impl<const S: &'static str> TryFrom<String> for Literal<S> {
     type Error = String;
@@ -107,7 +107,7 @@ impl<const S: &'static str> TryFrom<String> for Literal<S> {
 /// A flag the compiled composition holds off; with `#[serde(default)]`, absent means off.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(try_from = "bool")]
-pub struct Disabled;
+pub(crate) struct Disabled;
 
 impl TryFrom<bool> for Disabled {
     type Error = String;
@@ -119,11 +119,11 @@ impl TryFrom<bool> for Disabled {
 
 /// The modules a quantization declaration leaves unquantized, each named one supported way.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Exclusions(pub Vec<Exclusion>);
+pub(crate) struct Exclusions(pub(crate) Vec<Exclusion>);
 
 /// One way a quantization declaration names modules it leaves unquantized.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Exclusion {
+pub(crate) enum Exclusion {
     /// A module by name, any module of that name within a parent, and every module below them.
     Module(String),
     /// Every module whose name starts with a prefix.
@@ -151,7 +151,7 @@ impl Exclusion {
 
 impl Exclusions {
     /// Whether the declaration leaves `module` unquantized.
-    pub fn excludes(&self, module: &str) -> bool {
+    pub(crate) fn excludes(&self, module: &str) -> bool {
         self.0.iter().any(|exclusion| match exclusion {
             Exclusion::Module(name) => {
                 module == name
@@ -167,7 +167,7 @@ impl Exclusions {
 /// A flag the compiled composition holds on.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(try_from = "bool")]
-pub struct Enabled;
+pub(crate) struct Enabled;
 
 impl TryFrom<bool> for Enabled {
     type Error = String;
@@ -180,7 +180,7 @@ impl TryFrom<bool> for Enabled {
 /// A part the compiled composition has no place for: null, or absent with `#[serde(default)]`.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(try_from = "Option<de::IgnoredAny>")]
-pub struct Absent;
+pub(crate) struct Absent;
 
 impl TryFrom<Option<de::IgnoredAny>> for Absent {
     type Error = String;
@@ -192,10 +192,10 @@ impl TryFrom<Option<de::IgnoredAny>> for Absent {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(try_from = "f32")]
-pub struct Positive(f32);
+pub(crate) struct Positive(f32);
 
 impl Positive {
-    pub const fn get(self) -> f32 {
+    pub(crate) const fn get(self) -> f32 {
         self.0
     }
 }
@@ -215,7 +215,7 @@ impl TryFrom<f32> for Positive {
 /// Transformers 5.15 and later write a field that differs between layers this way.
 #[derive(Default, Deserialize)]
 #[serde(try_from = "BTreeMap<String, Map<String, Value>>")]
-pub struct PerLayer(BTreeMap<usize, Map<String, Value>>);
+pub(crate) struct PerLayer(BTreeMap<usize, Map<String, Value>>);
 
 impl TryFrom<BTreeMap<String, Map<String, Value>>> for PerLayer {
     type Error = String;
@@ -235,13 +235,13 @@ impl TryFrom<BTreeMap<String, Map<String, Value>>> for PerLayer {
 
 impl PerLayer {
     /// Whether no layer sets a field for itself.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.values().all(Map::is_empty)
     }
 
     /// Where `document`, or a configuration nested in it, sets fields per layer: the path of the
     /// first non-empty `per_layer_config`, empty for the document's own.
-    pub fn find(document: &Value) -> Option<String> {
+    pub(crate) fn find(document: &Value) -> Option<String> {
         let fields = document.as_object()?;
         if fields
             .get("per_layer_config")
@@ -260,7 +260,7 @@ impl PerLayer {
 
     /// The fields, as `T`, that every layer of type `kind` of `layer_types` `types` sets, or none;
     /// refused unless the layers of one type set the same, as one compiled group holds them.
-    pub fn of<T: de::DeserializeOwned>(
+    pub(crate) fn of<T: de::DeserializeOwned>(
         &self,
         types: &[String],
         kind: &str,
@@ -303,7 +303,7 @@ impl PerLayer {
 }
 
 /// Deserializes the schema `T` from a checkpoint document.
-pub fn parse<T: de::DeserializeOwned>(document: &Value) -> io::Result<T> {
+pub(crate) fn parse<T: de::DeserializeOwned>(document: &Value) -> io::Result<T> {
     located(document).map_err(refusal)
 }
 
@@ -341,7 +341,7 @@ fn refuse(found: impl Display, compiled: impl Display) -> String {
 
 /// Deserializes a `#[serde(flatten)]` part through a JSON map: serde buffers a flattened part's
 /// numbers in a form that only `serde_json::Value` decodes once `arbitrary_precision` is on.
-pub fn flattened<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(
+pub(crate) fn flattened<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(
     deserializer: D,
 ) -> Result<T, D::Error> {
     located(Value::Object(Map::deserialize(deserializer)?)).map_err(de::Error::custom)
@@ -349,7 +349,9 @@ pub fn flattened<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(
 
 /// Deserializes `max_position_embeddings` as a flattened part, which leaves it to the document's
 /// spectrum: a rescaled spectrum is trained on the declared context where it names none.
-pub fn declared<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NonZeroUsize, D::Error> {
+pub(crate) fn declared<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroUsize, D::Error> {
     #[derive(Deserialize)]
     struct Declared {
         max_position_embeddings: NonZeroUsize,
@@ -359,7 +361,7 @@ pub fn declared<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NonZeroUsi
 
 /// Deserializes a flattened language part: the `text_config` a multimodal checkpoint nests, else
 /// the document itself.
-pub fn text<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(
+pub(crate) fn text<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(
     deserializer: D,
 ) -> Result<T, D::Error> {
     nested(deserializer, "text_config")
@@ -367,7 +369,7 @@ pub fn text<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(
 
 /// Deserializes a flattened image part: the `vision_config` a multimodal checkpoint nests, else
 /// the document itself.
-pub fn vision<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(
+pub(crate) fn vision<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(
     deserializer: D,
 ) -> Result<T, D::Error> {
     nested(deserializer, "vision_config")
@@ -387,7 +389,7 @@ fn nested<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(
 
 /// The language model's fields: a nested `text_config`, taking the whole model's quantization and
 /// tying where it omits them and refused if it contradicts that quantization, else the document.
-pub fn language(document: &Value) -> io::Result<Cow<'_, Value>> {
+pub(crate) fn language(document: &Value) -> io::Result<Cow<'_, Value>> {
     let mut text = match document.get("text_config") {
         None | Some(Value::Null) => return Ok(Cow::Borrowed(document)),
         Some(Value::Object(text)) => text.clone(),
@@ -425,7 +427,7 @@ pub fn language(document: &Value) -> io::Result<Cow<'_, Value>> {
 
 /// Refuses a checkpoint value the compiled kernel does not hold, for a value a refinement type
 /// cannot name: one derived from a generic parameter needs `generic_const_exprs` to be a type.
-pub fn compiled<T: Debug + PartialEq>(field: &str, found: T, expected: T) -> io::Result<T> {
+pub(crate) fn compiled<T: Debug + PartialEq>(field: &str, found: T, expected: T) -> io::Result<T> {
     if found != expected {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,

@@ -35,12 +35,13 @@ fn source(mutate: impl FnOnce(&mut Value)) -> Checkpoint {
 fn selects_native_fp8_with_bf16_cache() {
     let source = source(|_| {});
     let chosen = Decoder::<Storage>::open(&source, decoder::Options::new()).unwrap();
+    let config = chosen.config();
     assert_eq!(
-        (chosen.architecture(), chosen.size(), chosen.chips()),
+        (config.architecture, config.size, config.chips),
         ("LlamaForCausalLM", "8B", 1)
     );
     assert_eq!(
-        (chosen.precision(), chosen.kv_cache()),
+        (config.precision, config.kv_cache),
         (Dtype::F8_E4M3, Dtype::BF16)
     );
 }

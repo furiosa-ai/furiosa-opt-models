@@ -22,7 +22,7 @@ use std::{f64::consts::TAU, io, num::NonZeroUsize};
 /// from `theta^(-2i / head)` by `kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "Spectra")]
-pub struct Spectrum {
+pub(crate) struct Spectrum {
     theta: Positive,
     /// `partial_rotary_factor`: the fraction of a head's coordinates the spectrum rotates, in
     /// (0, 1] as the parse establishes.
@@ -32,7 +32,7 @@ pub struct Spectrum {
 
 /// The rescaling of a spectrum's frequencies, as `rope_type` names it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Kind {
+pub(crate) enum Kind {
     /// `default`: the unscaled frequencies.
     Default,
     /// `proportional`: the unscaled frequencies over the whole head width, divided by `factor`, in
@@ -47,11 +47,11 @@ pub enum Kind {
 }
 
 impl Spectrum {
-    pub fn theta(&self) -> Positive {
+    pub(crate) fn theta(&self) -> Positive {
         self.theta
     }
 
-    pub fn kind(&self) -> Kind {
+    pub(crate) fn kind(&self) -> Kind {
         self.kind
     }
 
@@ -61,7 +61,7 @@ impl Spectrum {
 
     /// The frequency of each of the `rotated / 2` pairs of a `head`-wide head, as Transformers
     /// computes it; refused when it rotates part of a head, since `i` pairs with `i + head / 2`.
-    pub fn frequencies(&self, head: usize, rotated: usize) -> io::Result<Vec<f64>> {
+    pub(crate) fn frequencies(&self, head: usize, rotated: usize) -> io::Result<Vec<f64>> {
         let theta = f64::from(self.theta.get());
         let unscaled = |pair: usize| theta.powf(-2.0 * pair as f64 / head as f64);
         // Transformers truncates the rotated width, `int(head * fraction)`.
@@ -97,7 +97,7 @@ impl Spectrum {
 
     /// The positions a checkpoint declaring `trained` serves, as vLLM and SGLang derive them:
     /// `factor` times more under linear scaling; a YaRN or Llama 3 one declares its extension.
-    pub fn context(&self, trained: NonZeroUsize) -> usize {
+    pub(crate) fn context(&self, trained: NonZeroUsize) -> usize {
         match self.kind {
             Kind::Linear { factor } => (trained.get() as f64 * factor) as usize,
             _ => trained.get(),
@@ -106,7 +106,9 @@ impl Spectrum {
 
     /// The frequencies of a `Head`-wide head's `Rotated` coordinates, at the spectrum's
     /// amplitude.
-    pub fn bind<Head: AxisName, Rotated: AxisName>(&self) -> io::Result<PairFrequencies<Rotated>> {
+    pub(crate) fn bind<Head: AxisName, Rotated: AxisName>(
+        &self,
+    ) -> io::Result<PairFrequencies<Rotated>> {
         let amplitude = match self.kind {
             Kind::Yarn(yarn) => yarn.amplitude,
             _ => 1.0,
@@ -119,7 +121,7 @@ impl Spectrum {
 /// description nested by layer type names, `None` for a type that rotates nothing.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "Document")]
-pub struct Spectra(Layers);
+pub(crate) struct Spectra(Layers);
 
 #[derive(Clone, Debug, PartialEq)]
 enum Layers {
@@ -129,7 +131,7 @@ enum Layers {
 
 impl Spectra {
     /// The spectrum of the layers of type `layer`; `None` where they rotate nothing.
-    pub fn of(&self, layer: &str) -> io::Result<Option<Spectrum>> {
+    pub(crate) fn of(&self, layer: &str) -> io::Result<Option<Spectrum>> {
         match &self.0 {
             Layers::Shared(spectrum) => Ok(Some(*spectrum)),
             Layers::Typed(types) => types
@@ -201,15 +203,15 @@ impl TryFrom<Spectra> for Spectrum {
 
 /// Transformers' name for the field of a spectrum's parameters that scales each row's rotated
 /// queries by `1 + beta * ln(1 + floor(position / original))`; a [`Spectrum`] alone refuses it.
-pub const TEMPERATURE: &str = "llama_4_scaling_beta";
+pub(crate) const TEMPERATURE: &str = "llama_4_scaling_beta";
 
 /// A spectrum, and the temperature by which each row's queries scale after their rotation where
 /// the spectrum's parameters declare one.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(try_from = "Map<String, Value>")]
-pub struct Rope {
-    pub spectrum: Spectrum,
-    pub temperature: Option<Temperature>,
+pub(crate) struct Rope {
+    pub(crate) spectrum: Spectrum,
+    pub(crate) temperature: Option<Temperature>,
 }
 
 impl TryFrom<Map<String, Value>> for Rope {
@@ -413,7 +415,7 @@ impl Defaults {
 /// `factor`, one below `original / high` is kept, and one between blends the two.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 #[serde(try_from = "Raw")]
-pub struct Config {
+pub(crate) struct Config {
     pub(crate) factor: Positive,
     pub(crate) low: Positive,
     pub(crate) high: Positive,
@@ -422,7 +424,7 @@ pub struct Config {
 
 impl Config {
     /// Llama 3 rescaled rotary frequency of each dimension pair of a `head`-wide attention head.
-    pub fn frequencies(&self, theta: Positive, head: usize) -> Vec<f32> {
+    pub(crate) fn frequencies(&self, theta: Positive, head: usize) -> Vec<f32> {
         let theta = f64::from(theta.get());
         (0..head / 2)
             .map(|pair| self.rescale(theta.powf(-2.0 * pair as f64 / head as f64)) as f32)
@@ -486,7 +488,7 @@ impl TryFrom<Raw> for Config {
 /// frequency, under `slow` divide it by `factor`, a ramp blends; `amplitude` scales each rotation.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 #[serde(try_from = "YarnRaw")]
-pub struct Yarn {
+pub(crate) struct Yarn {
     factor: f64,
     fast: f64,
     slow: f64,

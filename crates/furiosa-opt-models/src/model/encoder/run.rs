@@ -3,7 +3,7 @@ use super::{Clip, Image};
 use crate::Hbm;
 use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
 use crate::model::decoder::Rows;
-use crate::model::forward;
+use crate::model::{HbmWeights, forward};
 use crate::registry::ErasedEncoder;
 use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias};
 use furiosa_opt_kernels::Module;
@@ -48,7 +48,10 @@ type AudioInput<'x, 's, E, R> = (
 );
 
 /// Construct a stateless vision encoder entry for canonical HBM encoder `E`.
-pub(crate) fn serve_vision<E>() -> Box<dyn ErasedEncoder<Image>>
+pub(crate) fn serve_vision<E>(
+    checkpoint: Checkpoint,
+    scope: &'static str,
+) -> Box<dyn ErasedEncoder<Image>>
 where
     E: encoder_model::Encoder
         + encoder_model::Vision
@@ -79,15 +82,18 @@ where
         );
     }
     Box::new(TypedEncoder::<E, Image> {
-        state: EncoderState::Storage,
-        scope: "",
+        state: EncoderState::Storage(checkpoint),
+        scope,
         input_width: <E as encoder_model::Vision>::Patch::SIZE,
         embed: embed_vision::<E>,
     })
 }
 
 /// Construct a stateless audio encoder entry for canonical HBM encoder `E`.
-pub(crate) fn serve_audio<E>() -> Box<dyn ErasedEncoder<Clip>>
+pub(crate) fn serve_audio<E>(
+    checkpoint: Checkpoint,
+    scope: &'static str,
+) -> Box<dyn ErasedEncoder<Clip>>
 where
     E: encoder_model::Encoder
         + encoder_model::Audio
@@ -118,17 +124,17 @@ where
         );
     }
     Box::new(TypedEncoder::<E, Clip> {
-        state: EncoderState::Storage,
-        scope: "",
+        state: EncoderState::Storage(checkpoint),
+        scope,
         input_width: <E as encoder_model::Audio>::Samples::SIZE,
         embed: embed_audio::<E>,
     })
 }
 
 enum EncoderState<E: Transfer> {
-    Storage,
+    Storage(Checkpoint),
     Host(E::In<Host>),
-    Hbm(E),
+    Hbm(HbmWeights<E>),
 }
 
 struct TypedEncoder<E: Transfer, I> {
@@ -139,10 +145,10 @@ struct TypedEncoder<E: Transfer, I> {
 }
 
 impl<E: Transfer, I> TypedEncoder<E, I> {
-    fn with(&self, state: EncoderState<E>, scope: &'static str) -> Self {
+    fn with(&self, state: EncoderState<E>) -> Self {
         Self {
             state,
-            scope,
+            scope: self.scope,
             input_width: self.input_width,
             embed: self.embed,
         }
@@ -165,77 +171,74 @@ where
         <E as encoder_model::Encoder>::Text::SIZE
     }
 
-    fn load_host(
-        &self,
-        checkpoint: &Checkpoint,
-        scope: &'static str,
-    ) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
-        let EncoderState::Storage = &self.state else {
-            unreachable!("storage memory holds no loaded weights");
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
+        let encoder = match (&self.state, device) {
+            (EncoderState::Storage(checkpoint), None) => {
+                let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, self.scope)?;
+                checkpoint::to_host::<E>(&storage)?
+            }
+            (EncoderState::Hbm(weights), Some(device)) => {
+                checkpoint::download::<E>(weights.check_load()?, device)?
+            }
+            _ => unreachable!("to_host expects Storage without a device or Hbm with a device"),
         };
-        let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, scope)?;
-        let encoder = checkpoint::to_host::<E>(&storage)?;
-        Ok(Box::new(self.with(EncoderState::Host(encoder), scope)))
-    }
-
-    fn load_hbm(
-        &self,
-        device: &mut Device,
-        checkpoint: &Checkpoint,
-        scope: &'static str,
-    ) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
-        let EncoderState::Storage = &self.state else {
-            unreachable!("storage memory holds no loaded weights");
-        };
-        let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, scope)?;
-        let encoder = checkpoint::to_hbm::<E>(&storage, device)?;
-        Ok(Box::new(self.with(EncoderState::Hbm(encoder), scope)))
+        Ok(Box::new(self.with(EncoderState::Host(encoder))))
     }
 
     fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
-        let EncoderState::Host(encoder) = &self.state else {
-            unreachable!("host memory holds host weights");
+        let encoder = match &self.state {
+            EncoderState::Storage(checkpoint) => {
+                let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, self.scope)?;
+                checkpoint::to_hbm::<E>(&storage, device)?
+            }
+            EncoderState::Host(encoder) => checkpoint::upload::<E>(encoder, device)?,
+            EncoderState::Hbm(_) => unreachable!("HBM encoder is already in HBM"),
         };
-        let encoder = checkpoint::upload::<E>(encoder, device)?;
-        Ok(Box::new(self.with(EncoderState::Hbm(encoder), self.scope)))
+        Ok(Box::new(
+            self.with(EncoderState::Hbm(HbmWeights::new(encoder))),
+        ))
     }
 
-    fn to_host(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
-        let EncoderState::Hbm(encoder) = &self.state else {
-            unreachable!("HBM memory holds device weights");
-        };
-        let encoder = checkpoint::download::<E>(encoder, device)?;
-        Ok(Box::new(self.with(EncoderState::Host(encoder), self.scope)))
-    }
-
-    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
-        let EncoderState::Host(encoder) = &self.state else {
-            unreachable!("host memory holds host weights");
-        };
-        let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
-        let encoder = checkpoint::replace_host::<E>(encoder, &patch)?;
-        Ok(Box::new(self.with(EncoderState::Host(encoder), self.scope)))
-    }
-
-    fn replace_hbm(
+    fn replace(
         &self,
-        device: &mut Device,
+        device: Option<&mut Device>,
         delta: &Checkpoint,
     ) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
-        let EncoderState::Hbm(encoder) = &self.state else {
-            unreachable!("HBM memory holds device weights");
+        let state = match (&self.state, device) {
+            (EncoderState::Host(encoder), None) => {
+                let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
+                EncoderState::Host(checkpoint::replace_host::<E>(encoder, &patch)?)
+            }
+            (EncoderState::Hbm(weights), Some(device)) => {
+                let next = weights.replace(|encoder| {
+                    let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
+                    checkpoint::replace::<E>(encoder, &patch, device)
+                })?;
+                EncoderState::Hbm(next)
+            }
+            _ => unreachable!("replace expects Host without a device or Hbm with a device"),
         };
-        let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
-        let encoder = checkpoint::replace::<E>(encoder, &patch, device)?;
-        Ok(Box::new(self.with(EncoderState::Hbm(encoder), self.scope)))
+        Ok(Box::new(self.with(state)))
     }
 
-    fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
-        let EncoderState::Hbm(encoder) = &mut self.state else {
-            unreachable!("HBM memory holds device weights");
-        };
-        let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
-        checkpoint::overwrite::<E>(encoder, &patch, device)
+    fn overwrite(
+        &mut self,
+        device: Option<&mut Device>,
+        delta: &Checkpoint,
+    ) -> Result<(), LoadError> {
+        let scope = self.scope;
+        match (&mut self.state, device) {
+            (EncoderState::Host(encoder), None) => {
+                let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, scope)?;
+                *encoder = checkpoint::replace_host::<E>(encoder, &patch)?;
+                Ok(())
+            }
+            (EncoderState::Hbm(weights), Some(device)) => weights.overwrite(|encoder| {
+                let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, scope)?;
+                checkpoint::overwrite::<E>(encoder, &patch, device)
+            }),
+            _ => unreachable!("overwrite expects Host without a device or Hbm with a device"),
+        }
     }
 
     fn embed<'a>(
@@ -243,10 +246,13 @@ where
         device: &'a mut Device,
         inputs: &'a [I],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>> {
-        let EncoderState::Hbm(encoder) = &self.state else {
+        let EncoderState::Hbm(weights) = &self.state else {
             unreachable!("HBM memory holds device weights");
         };
-        (self.embed)(encoder, device, inputs)
+        match weights.check_io() {
+            Ok(encoder) => (self.embed)(encoder, device, inputs),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
     }
 }
 

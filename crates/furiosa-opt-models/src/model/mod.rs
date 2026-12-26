@@ -52,10 +52,6 @@ impl<T> HbmWeights<T> {
         }
     }
 
-    pub(crate) fn get(&self) -> &T {
-        &self.inner
-    }
-
     fn check(&self) -> Result<&T, ()> {
         (!self.poisoned).then_some(&self.inner).ok_or(())
     }
@@ -235,7 +231,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(*parent.get(), 1);
+        assert_eq!(*parent.check_load().unwrap(), 1);
 
         let mut child = parent.replace(|&writes| Ok(writes)).unwrap();
         let mut touched = false;
@@ -273,7 +269,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(*grandchild.get(), 2);
+        assert_eq!(*grandchild.check_load().unwrap(), 2);
     }
 
     /// Any error returned by `HbmWeights::overwrite` poisons all later operations so torn HBM

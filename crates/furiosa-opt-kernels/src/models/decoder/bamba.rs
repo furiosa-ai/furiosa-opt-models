@@ -39,15 +39,15 @@ use nine_billion::Kernel;
 use nine_billion::*;
 use std::{borrow::BorrowMut, io, marker::PhantomData};
 
-pub type Model = language::Readout<Body<Function>, mamba::Head<Width, Vocabulary>>;
+pub type Model = language::Readout<Body<Backbone>, mamba::Head<Width, Vocabulary>>;
 
 #[derive(DeviceSend)]
-pub struct Body<Function>(pub Function);
+pub struct Body<B>(pub B);
 
 /// Attention layers read the step's positions and mask, recurrent layers its attended length; a
 /// layer's slot holds its history or recurrent state.
 impl<Queries: AxisName, Keys: AxisName, Storage: BorrowMut<Cache>>
-    Module<&mut Input<Queries, Keys, Storage>> for Body<Function>
+    Module<&mut Input<Queries, Keys, Storage>> for Body<Backbone>
 {
     type Output = Rows<Width, Queries>;
 
@@ -81,7 +81,7 @@ impl<Queries: AxisName, Keys: AxisName, Storage: BorrowMut<Cache>>
     }
 }
 
-type Function = language::Normalized<
+type Backbone = language::Normalized<
     language::Backbone<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>, Layers>,
     Norm,
 >;

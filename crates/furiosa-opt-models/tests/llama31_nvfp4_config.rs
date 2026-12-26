@@ -37,12 +37,13 @@ fn source(config: Value) -> Checkpoint {
 fn selects_nvfp4_with_bf16_cache_from_config_alone() {
     let source = source(config());
     let selected = Decoder::<Storage>::open(&source, decoder::Options::new()).unwrap();
+    let config = selected.config();
     assert_eq!(
-        (selected.architecture(), selected.size(), selected.chips()),
+        (config.architecture, config.size, config.chips),
         ("LlamaForCausalLM", "8B", 1)
     );
     assert_eq!(
-        (selected.precision(), selected.kv_cache()),
+        (config.precision, config.kv_cache),
         (Dtype::U8, Dtype::BF16)
     );
 }

@@ -14,20 +14,20 @@ use serde::{Deserialize, de};
 use std::{collections::BTreeMap, io, num::NonZeroUsize};
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct Geometry {
-    pub hidden_size: NonZeroUsize,
+pub(crate) struct Geometry {
+    pub(crate) hidden_size: NonZeroUsize,
     #[serde(default)]
-    pub intermediate_size: usize,
-    pub num_hidden_layers: NonZeroUsize,
-    pub num_attention_heads: NonZeroUsize,
-    pub num_key_value_heads: NonZeroUsize,
-    pub vocab_size: NonZeroUsize,
-    pub head_dim: Option<NonZeroUsize>,
-    pub rms_norm_eps: Option<f32>,
+    pub(crate) intermediate_size: usize,
+    pub(crate) num_hidden_layers: NonZeroUsize,
+    pub(crate) num_attention_heads: NonZeroUsize,
+    pub(crate) num_key_value_heads: NonZeroUsize,
+    pub(crate) vocab_size: NonZeroUsize,
+    pub(crate) head_dim: Option<NonZeroUsize>,
+    pub(crate) rms_norm_eps: Option<f32>,
 }
 
 impl Geometry {
-    pub fn head_dim(&self) -> usize {
+    pub(crate) fn head_dim(&self) -> usize {
         self.head_dim.map_or_else(
             || self.hidden_size.get() / self.num_attention_heads.get(),
             NonZeroUsize::get,
@@ -42,29 +42,29 @@ impl Geometry {
     try_from = "Written<X>",
     bound(deserialize = "X: de::DeserializeOwned")
 )]
-pub struct Language<X> {
-    pub geometry: Geometry,
+pub(crate) struct Language<X> {
+    pub(crate) geometry: Geometry,
     /// Each layer's type, in layer order; empty for a decoder of one layer type.
     layer_types: Vec<String>,
     groups: BTreeMap<String, Group>,
-    pub extra: X,
+    pub(crate) extra: X,
 }
 
 /// The attention geometry of one type of layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Group {
-    pub num_key_value_heads: usize,
-    pub head_dim: usize,
+pub(crate) struct Group {
+    pub(crate) num_key_value_heads: usize,
+    pub(crate) head_dim: usize,
 }
 
 impl<X> Language<X> {
     /// Each layer's type, in layer order; empty for a decoder of one layer type.
-    pub fn layer_types(&self) -> &[String] {
+    pub(crate) fn layer_types(&self) -> &[String] {
         &self.layer_types
     }
 
     /// The geometry of the layers of type `kind`: their own fields over the document's.
-    pub fn group(&self, kind: &str) -> Group {
+    pub(crate) fn group(&self, kind: &str) -> Group {
         self.groups.get(kind).copied().unwrap_or(Group {
             num_key_value_heads: self.geometry.num_key_value_heads.get(),
             head_dim: self.geometry.head_dim(),
@@ -167,7 +167,7 @@ impl<X> TryFrom<Written<X>> for Language<X> {
 /// frequencies: any other spectrum is refused as unsupported.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(try_from = "Spectrum")]
-pub struct Rotary(pub Positive);
+pub(crate) struct Rotary(pub(crate) Positive);
 
 impl TryFrom<Spectrum> for Rotary {
     type Error = String;
@@ -191,7 +191,7 @@ impl TryFrom<Spectrum> for Rotary {
 /// Transformers configurations give it.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(from = "Names<S>")]
-pub struct Activation<const S: &'static str>;
+pub(crate) struct Activation<const S: &'static str>;
 
 /// The two names of a configuration's activation, each fixed to `S` when given.
 #[derive(Deserialize)]
@@ -212,35 +212,35 @@ impl<const S: &'static str> From<Names<S>> for Activation<S> {
 /// base, or a [`Spectrum`].
 #[derive(Clone, Debug, Deserialize)]
 #[serde(bound(deserialize = "R: de::DeserializeOwned"))]
-pub struct Config<R = Rotary> {
+pub(crate) struct Config<R = Rotary> {
     #[serde(flatten, deserialize_with = "flattened")]
-    pub geometry: Geometry,
+    pub(crate) geometry: Geometry,
     #[serde(flatten, deserialize_with = "flattened")]
-    pub rotary: R,
+    pub(crate) rotary: R,
     #[serde(flatten, deserialize_with = "super::declared")]
-    pub max_position_embeddings: NonZeroUsize,
+    pub(crate) max_position_embeddings: NonZeroUsize,
     #[serde(flatten, deserialize_with = "flattened")]
-    pub activation: Activation<"silu">,
+    pub(crate) activation: Activation<"silu">,
     #[serde(default)]
-    pub attention_bias: Disabled,
+    pub(crate) attention_bias: Disabled,
     #[serde(default)]
-    pub mlp_bias: Disabled,
-    pub tie_word_embeddings: Option<bool>,
-    pub sliding_window: Option<NonZeroUsize>,
-    pub quantization_config: Option<super::Quantization>,
+    pub(crate) mlp_bias: Disabled,
+    pub(crate) tie_word_embeddings: Option<bool>,
+    pub(crate) sliding_window: Option<NonZeroUsize>,
+    pub(crate) quantization_config: Option<super::Quantization>,
 }
 
 impl<R> Config<R> {
     /// The context this function serves: the checkpoint's trained length, bounded by the
     /// compiled cache. A checkpoint trained longer still runs, with a shorter context.
-    pub fn capacity(&self, maximum: usize) -> usize {
+    pub(crate) fn capacity(&self, maximum: usize) -> usize {
         self.max_position_embeddings.get().min(maximum)
     }
 }
 
 /// What a checkpoint declares about the weights its projections store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Requirement {
+pub(crate) enum Requirement {
     /// BF16 weights, which no quantization declares.
     Unquantized,
     /// Quantized weights whose form reads its scales from their tensors alone.
@@ -252,7 +252,7 @@ pub enum Requirement {
 impl Requirement {
     /// What a checkpoint declares for projections of requirements `self` and `other`: a
     /// declaration covers the projections that read none, and two different ones cannot hold.
-    pub const fn and(self, other: Self) -> Self {
+    pub(crate) const fn and(self, other: Self) -> Self {
         match (self, other) {
             (Self::Declared(first), Self::Declared(second)) => {
                 assert!(
@@ -267,14 +267,14 @@ impl Requirement {
     }
 
     /// Whether the weights are quantized.
-    pub const fn quantized(self) -> bool {
+    pub(crate) const fn quantized(self) -> bool {
         !matches!(self, Self::Unquantized)
     }
 
     /// Refuses `source` unless it holds the weights these projections read: BF16 ones if it
     /// declares no quantization, quantized ones only if a load quantizes them, else the ones it
     /// declares.
-    pub fn admits(self, source: &Checkpoint) -> Result<(), LoadError> {
+    pub(crate) fn admits(self, source: &Checkpoint) -> Result<(), LoadError> {
         const DECLARED: &str = "config.json:quantization_config";
         let declared = (source.declaration()?)
             .map(parse::<Quantization>)
@@ -321,7 +321,7 @@ impl Requirement {
 }
 
 /// The checkpoint quantization requirement of a projection form or a layer's projection forms.
-pub trait Required: 'static {
+pub(crate) trait Required: 'static {
     const REQUIREMENT: Requirement;
 }
 

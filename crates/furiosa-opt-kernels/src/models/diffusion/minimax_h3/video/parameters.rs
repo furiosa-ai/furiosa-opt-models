@@ -21,7 +21,7 @@ pub struct Dense<In: AxisName, Out: AxisName, C: M + 'static, X: Memory = Hbm> {
     pub shape: PhantomData<fn() -> (In, Out, C)>,
 }
 
-type View<'a, In, Out, C> =
+type Borrowed<'a, In, Out, C> =
     linear::Affine<&'a HbmTensor<bf16, C, m![Out, In]>, &'a HbmTensor<f32, C, m![Out]>>;
 
 impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Dense<In, Out, C, X>
@@ -30,7 +30,7 @@ where
     X::Tensor<f32, C, m![Out]>: Borrow<HbmTensor<f32, C, m![Out]>>,
 {
     /// Lend the exact ordinary affine form used by both row-major and head-major projections.
-    pub fn view(&self) -> View<'_, In, Out, C> {
+    pub fn view(&self) -> Borrowed<'_, In, Out, C> {
         linear::Affine::new(self.weight.borrow(), self.bias.borrow())
     }
 }
@@ -40,7 +40,7 @@ impl<I, O, In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Module<I>
 where
     X::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
     X::Tensor<f32, C, m![Out]>: Borrow<HbmTensor<f32, C, m![Out]>>,
-    for<'a> View<'a, In, Out, C>: Module<I, Output = O>,
+    for<'a> Borrowed<'a, In, Out, C>: Module<I, Output = O>,
 {
     type Output = O;
 

@@ -285,19 +285,19 @@ struct DecoderMeta {
 
 impl DecoderMeta {
     fn of<M>(model: &models::Decoder<M>) -> Self {
-        let limits = model.limits();
+        let config = model.config();
         Self {
-            architecture: model.architecture(),
-            size: model.size(),
-            precision: Element(model.precision()),
-            chips: model.chips(),
-            kv_cache: Element(model.kv_cache()),
+            architecture: config.architecture,
+            size: config.size,
+            precision: Element(config.precision),
+            chips: config.chips,
+            kv_cache: Element(config.kv_cache),
             cache: CacheSpec::of(model),
-            window: limits.window,
-            rows: limits.rows,
-            prompt_slots: limits.prompt_slots,
-            output: model.output().into(),
-            num_labels: model.config().num_labels,
+            window: config.limits.window,
+            rows: config.limits.rows,
+            prompt_slots: config.limits.prompt_slots,
+            output: config.output.into(),
+            num_labels: config.num_labels,
             adapters: AdapterSpec::of(model),
         }
     }

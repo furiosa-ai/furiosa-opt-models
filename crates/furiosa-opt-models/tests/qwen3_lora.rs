@@ -284,7 +284,7 @@ fn adapted_rows_match_merged_weights() {
         .map(|(peft, directory)| base(&peft.merged(&checkpoint, directory.path()), &mut device))
         .collect();
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.limits().cache, 4).unwrap();
+        let cache = Cache::new(&mut device, &model.config().limits.cache, 4).unwrap();
         let call = batch(
             &mut device,
             &[(0, None), (1, Some(&adapters[0])), (2, Some(&adapters[1]))],
@@ -297,7 +297,7 @@ fn adapted_rows_match_merged_weights() {
                            model: &Decoder<Hbm>,
                            index,
                            adapter: Option<&Adapter>| {
-            let cache = Cache::new(device, &model.limits().cache, 4).unwrap();
+            let cache = Cache::new(device, &model.config().limits.cache, 4).unwrap();
             let call = batch(device, &[(index, adapter)]).await;
             let rows = model.forward(device, &cache, &call).await.unwrap();
             hidden(device, rows).await
@@ -338,7 +338,7 @@ fn loads_for_adapters_only_lines_that_take_them() {
         decoder::Options::new().adapters(),
     )
     .unwrap();
-    assert_eq!(small.size(), "0.6B");
+    assert_eq!(small.config().size, "0.6B");
     match Decoder::<Storage>::open(
         &config("furiosa-ai/Qwen3-8B-FP8", BLOCK_SCALED),
         decoder::Options::new().adapters(),

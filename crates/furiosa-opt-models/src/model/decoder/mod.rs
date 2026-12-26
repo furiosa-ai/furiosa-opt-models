@@ -104,7 +104,14 @@ pub enum Output {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
+    pub architecture: &'static str,
+    pub size: &'static str,
+    pub precision: Dtype,
+    pub kv_cache: Dtype,
     pub chips: usize,
+    pub tiling: Tiling,
+    pub limits: Limits,
+    pub output: Output,
     pub context: usize,
     pub tokens: usize,
     pub chunk: usize,
@@ -253,7 +260,12 @@ pub(crate) trait Model: Send + Sync {
     ) -> impl Future<Output = io::Result<Self::Output>> + Send;
 }
 
-pub(crate) fn serve<D>(tiling: Tiling) -> Box<dyn ErasedDecoder>
+pub(crate) fn serve<D>(
+    tiling: Tiling,
+    checkpoint: Checkpoint,
+    scope: &'static str,
+    quantization: Option<Quantization>,
+) -> Box<dyn ErasedDecoder>
 where
     D: Model + Transfer<In<Hbm> = D> + 'static,
     D::In<Storage>: Load,
@@ -261,17 +273,17 @@ where
     D::In<Host>: Send + Sync + 'static,
 {
     Box::new(TypedDecoder::<D> {
-        state: DecoderState::Storage,
+        state: DecoderState::Storage(checkpoint),
         tiling,
-        scope: "",
-        quantization: None,
+        scope,
+        quantization,
     })
 }
 
 enum DecoderState<D: Transfer> {
-    Storage,
+    Storage(Checkpoint),
     Host(D::In<Host>),
-    Hbm(D),
+    Hbm(HbmWeights<D>),
 }
 
 struct TypedDecoder<D: Transfer> {
@@ -279,6 +291,17 @@ struct TypedDecoder<D: Transfer> {
     tiling: Tiling,
     scope: &'static str,
     quantization: Option<Quantization>,
+}
+
+impl<D: Transfer> TypedDecoder<D> {
+    fn with(&self, state: DecoderState<D>) -> Self {
+        Self {
+            state,
+            tiling: self.tiling,
+            scope: self.scope,
+            quantization: self.quantization,
+        }
+    }
 }
 
 impl<D> ErasedDecoder for TypedDecoder<D>
@@ -304,121 +327,89 @@ where
         D::open_adapter(checkpoint)
     }
 
-    fn load_host(
-        &self,
-        checkpoint: &Checkpoint,
-        scope: &'static str,
-        quantization: Option<Quantization>,
-    ) -> Result<Box<dyn ErasedDecoder>, LoadError> {
-        let DecoderState::Storage = &self.state else {
-            unreachable!("storage memory holds no loaded weights");
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedDecoder>, LoadError> {
+        let decoder = match (&self.state, device) {
+            (DecoderState::Storage(checkpoint), None) => {
+                checkpoint::read_quantized(checkpoint, self.quantization, |source| {
+                    let storage = checkpoint::load_at::<D::In<Storage>>(source, self.scope)?;
+                    checkpoint::to_host::<D>(&storage)
+                })?
+            }
+            (DecoderState::Hbm(weights), Some(device)) => {
+                checkpoint::download::<D>(weights.check_load()?, device)?
+            }
+            _ => unreachable!("to_host expects Storage without a device or Hbm with a device"),
         };
-        checkpoint::read_quantized(checkpoint, quantization, |source| {
-            let storage = checkpoint::load_at::<D::In<Storage>>(source, scope)?;
-            let decoder = checkpoint::to_host::<D>(&storage)?;
-            Ok(Box::new(Self {
-                state: DecoderState::Host(decoder),
-                tiling: self.tiling,
-                scope,
-                quantization,
-            }) as Box<dyn ErasedDecoder>)
-        })
-    }
-
-    fn load_hbm(
-        &self,
-        device: &mut Device,
-        checkpoint: &Checkpoint,
-        scope: &'static str,
-        quantization: Option<Quantization>,
-    ) -> Result<Box<dyn ErasedDecoder>, LoadError> {
-        let DecoderState::Storage = &self.state else {
-            unreachable!("storage memory holds no loaded weights");
-        };
-        checkpoint::read_quantized(checkpoint, quantization, |source| {
-            let storage = checkpoint::load_at::<D::In<Storage>>(source, scope)?;
-            let decoder = checkpoint::to_hbm::<D>(&storage, device)?;
-            Ok(Box::new(Self {
-                state: DecoderState::Hbm(decoder),
-                tiling: self.tiling,
-                scope,
-                quantization,
-            }) as Box<dyn ErasedDecoder>)
-        })
+        Ok(Box::new(self.with(DecoderState::Host(decoder))))
     }
 
     fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedDecoder>, LoadError> {
-        let DecoderState::Host(decoder) = &self.state else {
-            unreachable!("host memory holds host weights");
+        let decoder = match &self.state {
+            DecoderState::Storage(checkpoint) => {
+                checkpoint::read_quantized(checkpoint, self.quantization, |source| {
+                    let storage = checkpoint::load_at::<D::In<Storage>>(source, self.scope)?;
+                    checkpoint::to_hbm::<D>(&storage, device)
+                })?
+            }
+            DecoderState::Host(decoder) => checkpoint::upload::<D>(decoder, device)?,
+            DecoderState::Hbm(_) => unreachable!("HBM decoder is already in HBM"),
         };
-        let decoder = checkpoint::upload::<D>(decoder, device)?;
-        Ok(Box::new(Self {
-            state: DecoderState::Hbm(decoder),
-            tiling: self.tiling,
-            scope: self.scope,
-            quantization: self.quantization,
-        }))
+        Ok(Box::new(
+            self.with(DecoderState::Hbm(HbmWeights::new(decoder))),
+        ))
     }
 
-    fn to_host(&self, device: &mut Device) -> Result<Box<dyn ErasedDecoder>, LoadError> {
-        let DecoderState::Hbm(decoder) = &self.state else {
-            unreachable!("HBM memory holds loaded weights");
-        };
-        let decoder = checkpoint::download::<D>(decoder, device)?;
-        Ok(Box::new(Self {
-            state: DecoderState::Host(decoder),
-            tiling: self.tiling,
-            scope: self.scope,
-            quantization: self.quantization,
-        }))
-    }
-
-    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn ErasedDecoder>, LoadError> {
-        let DecoderState::Host(decoder) = &self.state else {
-            unreachable!("host memory holds host weights");
-        };
-        checkpoint::read_quantized(delta, self.quantization, |source| {
-            let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
-            let decoder = checkpoint::replace_host::<D>(decoder, &patch)?;
-            Ok(Box::new(Self {
-                state: DecoderState::Host(decoder),
-                tiling: self.tiling,
-                scope: self.scope,
-                quantization: self.quantization,
-            }) as Box<dyn ErasedDecoder>)
-        })
-    }
-
-    fn replace_hbm(
+    fn replace(
         &self,
-        device: &mut Device,
+        device: Option<&mut Device>,
         delta: &Checkpoint,
     ) -> Result<Box<dyn ErasedDecoder>, LoadError> {
-        let DecoderState::Hbm(decoder) = &self.state else {
-            unreachable!("HBM memory holds loaded weights");
+        let state = match (&self.state, device) {
+            (DecoderState::Host(decoder), None) => {
+                let next = checkpoint::read_quantized(delta, self.quantization, |source| {
+                    let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
+                    checkpoint::replace_host::<D>(decoder, &patch)
+                })?;
+                DecoderState::Host(next)
+            }
+            (DecoderState::Hbm(weights), Some(device)) => {
+                let next = weights.replace(|decoder| {
+                    checkpoint::read_quantized(delta, self.quantization, |source| {
+                        let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
+                        checkpoint::replace::<D>(decoder, &patch, device)
+                    })
+                })?;
+                DecoderState::Hbm(next)
+            }
+            _ => unreachable!("replace expects Host without a device or Hbm with a device"),
         };
-        checkpoint::read_quantized(delta, self.quantization, |source| {
-            let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
-            let decoder = checkpoint::replace::<D>(decoder, &patch, device)?;
-            Ok(Box::new(Self {
-                state: DecoderState::Hbm(decoder),
-                tiling: self.tiling,
-                scope: self.scope,
-                quantization: self.quantization,
-            }) as Box<dyn ErasedDecoder>)
-        })
+        Ok(Box::new(self.with(state)))
     }
 
-    fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
-        let DecoderState::Hbm(decoder) = &mut self.state else {
-            unreachable!("HBM memory holds loaded weights");
-        };
+    fn overwrite(
+        &mut self,
+        device: Option<&mut Device>,
+        delta: &Checkpoint,
+    ) -> Result<(), LoadError> {
         let scope = self.scope;
         let quantization = self.quantization;
-        checkpoint::read_quantized(delta, quantization, |source| {
-            let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, scope)?;
-            checkpoint::overwrite::<D>(decoder, &patch, device)
-        })
+        match (&mut self.state, device) {
+            (DecoderState::Host(decoder), None) => {
+                let next = checkpoint::read_quantized(delta, quantization, |source| {
+                    let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, scope)?;
+                    checkpoint::replace_host::<D>(decoder, &patch)
+                })?;
+                *decoder = next;
+                Ok(())
+            }
+            (DecoderState::Hbm(weights), Some(device)) => weights.overwrite(|decoder| {
+                checkpoint::read_quantized(delta, quantization, |source| {
+                    let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, scope)?;
+                    checkpoint::overwrite::<D>(decoder, &patch, device)
+                })
+            }),
+            _ => unreachable!("overwrite expects Host without a device or Hbm with a device"),
+        }
     }
 
     fn forward<'a>(
@@ -427,11 +418,12 @@ where
         cache: &'a Cache,
         batch: &'a Batch,
     ) -> Pin<Box<dyn Future<Output = io::Result<Tensor<Hbm>>> + Send + 'a>> {
-        let DecoderState::Hbm(decoder) = &self.state else {
+        let DecoderState::Hbm(weights) = &self.state else {
             unreachable!("HBM memory holds loaded weights");
         };
         let tiling = self.tiling;
         Box::pin(async move {
+            let decoder = weights.check_io()?;
             let limits = D::limits(tiling);
             let plan = Plan::new(device, batch, &limits, cache)?;
             let mut layers = cache.lend(D::layers)?;
@@ -512,56 +504,6 @@ impl Options {
         Self {
             adapters: true,
             ..self
-        }
-    }
-}
-
-enum Backing {
-    Storage {
-        backend: Box<dyn ErasedDecoder>,
-        checkpoint: Checkpoint,
-    },
-    Host(Box<dyn ErasedDecoder>),
-    Hbm(HbmWeights<Box<dyn ErasedDecoder>>),
-}
-
-impl Backing {
-    fn backend(&self) -> &dyn ErasedDecoder {
-        match self {
-            Self::Storage { backend, .. } => backend.as_ref(),
-            Self::Host(loaded) => loaded.as_ref(),
-            Self::Hbm(loaded) => loaded.get().as_ref(),
-        }
-    }
-
-    fn storage(&self) -> (&dyn ErasedDecoder, &Checkpoint) {
-        match self {
-            Self::Storage {
-                backend,
-                checkpoint,
-            } => (backend.as_ref(), checkpoint),
-            Self::Host(_) | Self::Hbm(_) => unreachable!("storage memory holds a checkpoint"),
-        }
-    }
-
-    fn host(&self) -> &dyn ErasedDecoder {
-        match self {
-            Self::Host(loaded) => loaded.as_ref(),
-            Self::Storage { .. } | Self::Hbm(_) => unreachable!("host memory holds host weights"),
-        }
-    }
-
-    fn hbm(&self) -> &HbmWeights<Box<dyn ErasedDecoder>> {
-        match self {
-            Self::Hbm(loaded) => loaded,
-            Self::Storage { .. } | Self::Host(_) => unreachable!("HBM memory holds loaded weights"),
-        }
-    }
-
-    fn hbm_mut(&mut self) -> &mut HbmWeights<Box<dyn ErasedDecoder>> {
-        match self {
-            Self::Hbm(loaded) => loaded,
-            Self::Storage { .. } | Self::Host(_) => unreachable!("HBM memory holds loaded weights"),
         }
     }
 }
@@ -663,16 +605,9 @@ fn score_labels(checkpoint: &Checkpoint, scope: &str) -> Result<usize, LoadError
 
 /// Decoder root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
 pub struct Decoder<M = Hbm> {
-    architecture: &'static str,
-    implementation: &'static Implementation,
     scope: &'static str,
-    precision: Dtype,
-    kv_cache: Dtype,
-    chips: usize,
-    tiling: Tiling,
-    quantization: Option<Quantization>,
     config: Config,
-    backing: Backing,
+    backend: Box<dyn ErasedDecoder>,
     _memory: PhantomData<M>,
 }
 
@@ -714,14 +649,26 @@ impl Decoder<Storage> {
                     ),
                 });
             }
-            let backend = implementation.serve_decoder(options.tiling);
-            let num_labels = match backend.output() {
+            let backend = implementation.serve_decoder(
+                options.tiling,
+                checkpoint.clone(),
+                scope,
+                options.quantization,
+            );
+            let output = backend.output();
+            let num_labels = match output {
                 Output::Scores => Some(score_labels(source, scope)?),
                 Output::Tokens | Output::Hidden => None,
             };
             let limits = backend.limits();
             let config = Config {
+                architecture,
+                size: implementation.size(),
+                precision,
+                kv_cache: Dtype::BF16,
                 chips,
+                tiling: options.tiling,
+                output,
                 context: limits.window,
                 tokens: limits.rows,
                 chunk: limits.rows,
@@ -729,24 +676,15 @@ impl Decoder<Storage> {
                 positions: None,
                 overrides: None,
                 taps: Vec::new(),
-                cache: limits.cache,
+                cache: limits.cache.clone(),
                 adapters: limits.adapters,
+                limits,
                 num_labels,
             };
             Ok(Self {
-                architecture,
-                implementation,
                 scope,
-                precision,
-                kv_cache: Dtype::BF16,
-                chips,
-                tiling: options.tiling,
-                quantization: options.quantization,
                 config,
-                backing: Backing::Storage {
-                    backend,
-                    checkpoint: checkpoint.clone(),
-                },
+                backend,
                 _memory: PhantomData,
             })
         })
@@ -754,32 +692,21 @@ impl Decoder<Storage> {
 
     /// Stage this decoder's weights strictly from its checkpoint into host memory.
     pub fn to_host(&self) -> Result<Decoder<Host>, LoadError> {
-        let (backend, checkpoint) = self.backing.storage();
-        let loaded = backend.load_host(checkpoint, self.scope, self.quantization)?;
-        Ok(self.with_backing(Backing::Host(loaded)))
+        Ok(self.with_backend(self.backend.to_host(None)?))
     }
 
     /// Load this decoder's weights strictly from its checkpoint into HBM of `device`.
     pub fn to_hbm(&self, device: &mut Device) -> Result<Decoder<Hbm>, LoadError> {
-        let (backend, checkpoint) = self.backing.storage();
-        let loaded = backend.load_hbm(device, checkpoint, self.scope, self.quantization)?;
-        Ok(self.with_backing(Backing::Hbm(HbmWeights::new(loaded))))
+        Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 }
 
 impl<M> Decoder<M> {
-    fn with_backing<N>(&self, backing: Backing) -> Decoder<N> {
+    fn with_backend<N>(&self, backend: Box<dyn ErasedDecoder>) -> Decoder<N> {
         Decoder {
-            architecture: self.architecture,
-            implementation: self.implementation,
             scope: self.scope,
-            precision: self.precision,
-            kv_cache: self.kv_cache,
-            chips: self.chips,
-            tiling: self.tiling,
-            quantization: self.quantization,
             config: self.config.clone(),
-            backing,
+            backend,
             _memory: PhantomData,
         }
     }
@@ -794,74 +721,42 @@ impl<M> Decoder<M> {
         checked_labels(&name, count).map(Some)
     }
 
-    pub fn architecture(&self) -> &'static str {
-        self.architecture
-    }
-
-    pub fn size(&self) -> &'static str {
-        self.implementation.size()
-    }
-
-    pub fn precision(&self) -> Dtype {
-        self.precision
-    }
-
-    pub fn kv_cache(&self) -> Dtype {
-        self.kv_cache
-    }
-
-    pub fn chips(&self) -> usize {
-        self.chips
-    }
-
-    pub fn tiling(&self) -> Tiling {
-        self.tiling
-    }
-
-    pub fn limits(&self) -> Limits {
-        self.backing.backend().limits()
-    }
-
     /// Capabilities and compiled limits of this decoder.
     pub fn config(&self) -> &Config {
         &self.config
     }
 
-    pub fn output(&self) -> Output {
-        self.backing.backend().output()
-    }
-
     pub fn adapters(&self) -> Option<adapters::Loader> {
-        self.backing.backend().adapters()
+        self.backend.adapters()
     }
 
     /// Open `checkpoint` in `Storage` as a memory-typed LoRA adapter for this decoder without
     /// opening a device.
     pub fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
-        self.backing.backend().open_adapter(checkpoint)
+        self.backend.open_adapter(checkpoint)
     }
 }
 
 impl Decoder<Host> {
     /// Upload this decoder's host-staged weights into HBM of `device`.
     pub fn to_hbm(&self, device: &mut Device) -> Result<Decoder<Hbm>, LoadError> {
-        let loaded = self.backing.host().to_hbm(device)?;
-        Ok(self.with_backing(Backing::Hbm(HbmWeights::new(loaded))))
+        Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 
     /// Build a new host decoder replacing leaves present in `delta` and sharing untouched leaves
     /// zero-copy.
     pub fn replace(&self, delta: &Checkpoint) -> Result<Decoder<Host>, LoadError> {
-        let loaded = self.backing.host().replace_host(delta)?;
-        let mut next = self.with_backing(Backing::Host(loaded));
+        let backend = self.backend.replace(None, delta)?;
+        let mut next = self.with_backend(backend);
         next.config.num_labels = self.replaced_labels(delta)?;
         Ok(next)
     }
 
     /// Overwrite this host decoder atomically from `delta`.
     pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), LoadError> {
-        let replaced = self.replace(delta)?;
-        *self = replaced;
+        let num_labels = self.replaced_labels(delta)?;
+        self.backend.overwrite(None, delta)?;
+        self.config.num_labels = num_labels;
         Ok(())
     }
 }
@@ -869,8 +764,7 @@ impl Decoder<Host> {
 impl Decoder<Hbm> {
     /// Download this decoder's HBM weights into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Decoder<Host>, LoadError> {
-        let loaded = self.backing.hbm().check_load()?.to_host(device)?;
-        Ok(self.with_backing(Backing::Host(loaded)))
+        Ok(self.with_backend(self.backend.to_host(Some(device))?))
     }
 
     /// Build a new HBM decoder replacing leaves present in `delta` and aliasing untouched leaves
@@ -880,20 +774,17 @@ impl Decoder<Hbm> {
         device: &mut Device,
         delta: &Checkpoint,
     ) -> Result<Decoder<Hbm>, LoadError> {
-        let backing = self
-            .backing
-            .hbm()
-            .replace(|loaded| loaded.replace_hbm(device, delta))?;
-        let mut next = self.with_backing(Backing::Hbm(backing));
+        let backend = self.backend.replace(Some(device), delta)?;
+        let mut next = self.with_backend(backend);
         next.config.num_labels = self.replaced_labels(delta)?;
         Ok(next)
     }
 
     /// Overwrite this HBM decoder in place from `delta`, refusing shared aliases.
     pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
-        self.backing
-            .hbm_mut()
-            .overwrite(|loaded| loaded.overwrite(device, delta))
+        self.backend.overwrite(Some(device), delta)?;
+        self.config.num_labels = self.replaced_labels(delta)?;
+        Ok(())
     }
 
     /// Run a flat [`Batch`] on `cache`, deduplicating adapters across sequences before launch.
@@ -903,8 +794,7 @@ impl Decoder<Hbm> {
         cache: &Cache,
         batch: &Batch,
     ) -> io::Result<Tensor<Hbm>> {
-        let loaded = self.backing.hbm().check_io()?;
-        loaded.forward(device, cache, batch).await
+        self.backend.forward(device, cache, batch).await
     }
 }
 
@@ -1489,15 +1379,15 @@ mod tests {
         .unwrap();
 
         let decoder = Decoder::<Storage>::open(&checkpoint, Options::new()).unwrap();
-        assert_eq!(decoder.architecture(), "Qwen3ForCausalLM");
-        assert_eq!(decoder.size(), "0.6B");
-        assert_eq!(decoder.precision(), Dtype::BF16);
-        assert_eq!(decoder.kv_cache(), Dtype::BF16);
-        assert_eq!(decoder.chips(), 1);
-        assert_eq!(decoder.tiling(), Tiling::Adaptive);
-        assert_eq!(decoder.output(), Output::Tokens);
+        assert_eq!(decoder.config().architecture, "Qwen3ForCausalLM");
+        assert_eq!(decoder.config().size, "0.6B");
+        assert_eq!(decoder.config().precision, Dtype::BF16);
+        assert_eq!(decoder.config().kv_cache, Dtype::BF16);
+        assert_eq!(decoder.config().chips, 1);
+        assert_eq!(decoder.config().tiling, Tiling::Adaptive);
+        assert_eq!(decoder.config().output, Output::Tokens);
         assert!(decoder.adapters().is_some());
-        assert_eq!(decoder.limits().cache.groups[0].layers, 0..28);
+        assert_eq!(decoder.config().limits.cache.groups[0].layers, 0..28);
 
         let peft = Checkpoint::new(
             empty.path(),
@@ -1513,8 +1403,8 @@ mod tests {
                 .batch_invariant(),
         )
         .unwrap();
-        assert_eq!(quantized.precision(), Dtype::F8_E4M3);
-        assert_eq!(quantized.tiling(), Tiling::Fixed);
+        assert_eq!(quantized.config().precision, Dtype::F8_E4M3);
+        assert_eq!(quantized.config().tiling, Tiling::Fixed);
         assert!(quantized.adapters().is_none());
         assert!(matches!(
             quantized.open_adapter(&peft),
@@ -1575,8 +1465,8 @@ mod tests {
         .unwrap();
 
         let decoder = Decoder::<Storage>::open(&checkpoint, Options::new()).unwrap();
-        let limits = decoder.limits();
         let config = decoder.config();
+        let limits = &config.limits;
         assert_eq!(config.chips, 1);
         assert_eq!(config.context, limits.window);
         assert_eq!(config.tokens, limits.rows);
@@ -1597,7 +1487,7 @@ mod tests {
         )
         .unwrap();
         let fixed_config = fixed.config();
-        assert_eq!(fixed_config.tokens, fixed.limits().rows);
+        assert_eq!(fixed_config.tokens, fixed_config.limits.rows);
         assert_eq!(fixed_config.adapters, 0);
     }
 

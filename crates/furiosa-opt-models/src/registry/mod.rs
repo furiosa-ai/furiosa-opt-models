@@ -12,7 +12,7 @@ pub(crate) mod erased;
 
 pub(crate) use erased::{Decoder as ErasedDecoder, Encoder as ErasedEncoder};
 
-use crate::checkpoint::{Checkpoint, Load, LoadError, Transfer};
+use crate::checkpoint::{Checkpoint, Load, LoadError, Quantization, Transfer};
 use crate::model::decoder;
 use crate::model::diffusion::minimax_h3;
 use crate::model::encoder;
@@ -890,12 +890,12 @@ enum Entry {
     Decoder {
         chips: usize,
         adapters: usize,
-        serve: fn(Tiling) -> Box<dyn ErasedDecoder>,
+        serve: fn(Tiling, Checkpoint, &'static str, Option<Quantization>) -> Box<dyn ErasedDecoder>,
     },
     Encoder {
         chips: usize,
-        vision: Option<fn() -> Box<dyn ErasedEncoder<encoder::Image>>>,
-        audio: Option<fn() -> Box<dyn ErasedEncoder<encoder::Clip>>>,
+        vision: Option<fn(Checkpoint, &'static str) -> Box<dyn ErasedEncoder<encoder::Image>>>,
+        audio: Option<fn(Checkpoint, &'static str) -> Box<dyn ErasedEncoder<encoder::Clip>>>,
     },
     Diffusion {
         chips: usize,
@@ -937,9 +937,11 @@ impl Implementation {
             entry: Entry::Decoder {
                 chips: A::CHIPS,
                 adapters: A::ADAPTERS,
-                serve: |tiling| match tiling {
-                    Tiling::Adaptive => decoder::serve::<A>(tiling),
-                    Tiling::Fixed => decoder::serve::<F>(tiling),
+                serve: |tiling, checkpoint, scope, quantization| match tiling {
+                    Tiling::Adaptive => {
+                        decoder::serve::<A>(tiling, checkpoint, scope, quantization)
+                    }
+                    Tiling::Fixed => decoder::serve::<F>(tiling, checkpoint, scope, quantization),
                 },
             },
         }
@@ -949,8 +951,8 @@ impl Implementation {
     const fn encoder(
         size: &'static str,
         match_checkpoint: Matcher,
-        vision: Option<fn() -> Box<dyn ErasedEncoder<encoder::Image>>>,
-        audio: Option<fn() -> Box<dyn ErasedEncoder<encoder::Clip>>>,
+        vision: Option<fn(Checkpoint, &'static str) -> Box<dyn ErasedEncoder<encoder::Image>>>,
+        audio: Option<fn(Checkpoint, &'static str) -> Box<dyn ErasedEncoder<encoder::Clip>>>,
     ) -> Self {
         Self {
             size,
@@ -1099,23 +1101,37 @@ impl Implementation {
         }
     }
 
-    pub(crate) fn serve_decoder(&self, tiling: Tiling) -> Box<dyn ErasedDecoder> {
+    pub(crate) fn serve_decoder(
+        &self,
+        tiling: Tiling,
+        checkpoint: Checkpoint,
+        scope: &'static str,
+        quantization: Option<Quantization>,
+    ) -> Box<dyn ErasedDecoder> {
         match self.entry {
-            Entry::Decoder { serve, .. } => serve(tiling),
+            Entry::Decoder { serve, .. } => serve(tiling, checkpoint, scope, quantization),
             _ => unreachable!("choose_decoder selects a decoder implementation"),
         }
     }
 
-    pub(crate) fn serve_vision(&self) -> Option<Box<dyn ErasedEncoder<encoder::Image>>> {
+    pub(crate) fn serve_vision(
+        &self,
+        checkpoint: Checkpoint,
+        scope: &'static str,
+    ) -> Option<Box<dyn ErasedEncoder<encoder::Image>>> {
         match self.entry {
-            Entry::Encoder { vision, .. } => vision.map(|serve| serve()),
+            Entry::Encoder { vision, .. } => vision.map(|serve| serve(checkpoint, scope)),
             _ => unreachable!("choose_encoder selects an encoder implementation"),
         }
     }
 
-    pub(crate) fn serve_audio(&self) -> Option<Box<dyn ErasedEncoder<encoder::Clip>>> {
+    pub(crate) fn serve_audio(
+        &self,
+        checkpoint: Checkpoint,
+        scope: &'static str,
+    ) -> Option<Box<dyn ErasedEncoder<encoder::Clip>>> {
         match self.entry {
-            Entry::Encoder { audio, .. } => audio.map(|serve| serve()),
+            Entry::Encoder { audio, .. } => audio.map(|serve| serve(checkpoint, scope)),
             _ => unreachable!("choose_encoder selects an encoder implementation"),
         }
     }
@@ -1417,7 +1433,9 @@ mod tests {
         let (chosen, scope) = Implementation::choose_decoder("Causal", SIZES, &large).unwrap();
         assert_eq!((chosen.size(), scope), ("large", ""));
         assert_eq!(
-            chosen.serve_decoder(Tiling::Adaptive).output(),
+            chosen
+                .serve_decoder(Tiling::Adaptive, large.clone(), scope, None)
+                .output(),
             Output::Hidden
         );
         let refusal = |implementations, size| {
@@ -1487,10 +1505,17 @@ mod tests {
             match_fixture::<false>,
         );
         assert_eq!(
-            tiled.serve_decoder(Tiling::Adaptive).output(),
+            tiled
+                .serve_decoder(Tiling::Adaptive, Checkpoint::default(), "", None)
+                .output(),
             Output::Tokens
         );
-        assert_eq!(tiled.serve_decoder(Tiling::Fixed).output(), Output::Hidden);
+        assert_eq!(
+            tiled
+                .serve_decoder(Tiling::Fixed, Checkpoint::default(), "", None)
+                .output(),
+            Output::Hidden
+        );
     }
 
     /// Every registered decoder of an architecture returns the rows that architecture names.
@@ -1503,7 +1528,9 @@ mod tests {
         ] {
             let (_, implementations) = Implementation::listed(&[name]).unwrap();
             for implementation in implementations {
-                let output = implementation.serve_decoder(Tiling::Adaptive).output();
+                let output = implementation
+                    .serve_decoder(Tiling::Adaptive, Checkpoint::default(), "", None)
+                    .output();
                 assert_eq!(output, expected, "{name} {}", implementation.size());
             }
         }
@@ -1665,7 +1692,7 @@ mod tests {
             match Decoder::<Storage>::open(&checkpoint, decoder::Options::new()) {
                 Err(LoadError::InvalidData { name, .. }) => ("invalid", name),
                 Err(LoadError::Unsupported { name, .. }) => ("unsupported", name),
-                other => panic!("{:?}", other.map(|chosen| chosen.architecture())),
+                other => panic!("{:?}", other.map(|chosen| chosen.config().architecture)),
             }
         };
         let unknown = "UnknownForCausalLM";

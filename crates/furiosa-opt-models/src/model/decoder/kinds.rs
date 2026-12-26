@@ -31,7 +31,7 @@ impl CausalLM<Storage> {
     /// device, refusing non-causal decoders.
     pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
         let decoder = Decoder::<Storage>::open(checkpoint, options)?;
-        if decoder.output() != Output::Tokens {
+        if decoder.config().output != Output::Tokens {
             return Err(LoadError::Unsupported {
                 name: "kind".into(),
                 reason: "checkpoint does not serve a causal language model".into(),
@@ -183,7 +183,7 @@ impl Classifier<Storage> {
     /// device, refusing non-classifier decoders.
     pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
         let decoder = Decoder::<Storage>::open(checkpoint, options)?;
-        if decoder.output() != Output::Scores {
+        if decoder.config().output != Output::Scores {
             return Err(LoadError::Unsupported {
                 name: "kind".into(),
                 reason: "checkpoint does not serve a sequence classifier".into(),
@@ -237,7 +237,11 @@ impl Classifier<Host> {
 
     /// Overwrite this host sequence classifier in place from `delta`.
     pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), LoadError> {
-        self.decoder.overwrite(delta)
+        self.decoder.overwrite(delta)?;
+        if let Some(num_labels) = self.decoder.config().num_labels {
+            self.config.num_labels = num_labels;
+        }
+        Ok(())
     }
 }
 
@@ -268,7 +272,11 @@ impl Classifier<Hbm> {
 
     /// Overwrite this HBM sequence classifier in place from `delta`, refusing shared aliases.
     pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
-        self.decoder.overwrite(device, delta)
+        self.decoder.overwrite(device, delta)?;
+        if let Some(num_labels) = self.decoder.config().num_labels {
+            self.config.num_labels = num_labels;
+        }
+        Ok(())
     }
 
     /// Run a flat [`Batch`] on `cache`, returning each kept row's scores.
@@ -329,7 +337,7 @@ mod tests {
         let expected = Decoder::<Storage>::open(&causal, Options::new()).unwrap();
         assert_eq!(model.config(), expected.config());
         assert_eq!(model.config().chips, 1);
-        assert_eq!(model.model().architecture(), "Qwen3ForCausalLM");
+        assert_eq!(model.model().config().architecture, "Qwen3ForCausalLM");
 
         for architecture in ["Qwen3Model", "Qwen3ForSequenceClassification"] {
             let other = Checkpoint::new(empty.path(), Some(qwen3_config(architecture))).unwrap();
@@ -365,7 +373,7 @@ mod tests {
         assert_eq!(model.config().num_labels, 2);
         assert_eq!(expected.config().num_labels, Some(2));
         assert_eq!(
-            model.model().architecture(),
+            model.model().config().architecture,
             "Qwen3ForSequenceClassification"
         );
 

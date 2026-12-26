@@ -1,7 +1,5 @@
 //! Hugging Face configuration schemas and [`Family`] implementations for decoder model families.
 
-pub use crate::checkpoint::config::decoder::{Required, Requirement};
-
 pub mod qwen3 {
     use crate::checkpoint::config::{self, Family, scaling::Spectrum};
     use furiosa_opt_kernels::models::decoder::{catalog::Geometry, qwen3::Size};
@@ -127,10 +125,10 @@ pub mod qwen3 {
 
         /// The checkpoint contract of the compiled block-scaled E4M3 FP8 Qwen3-8B decoder.
         #[derive(Clone, Copy)]
-        pub struct Config {
-            pub theta: f32,
-            pub tied: bool,
-            pub window: usize,
+        pub(crate) struct Config {
+            pub(crate) theta: f32,
+            pub(crate) tied: bool,
+            pub(crate) window: usize,
         }
 
         impl TryFrom<&decoder::Config<Spectrum>> for Config {
@@ -305,7 +303,7 @@ pub mod llama {
         }
     }
 
-    pub mod fp8 {
+    pub(crate) mod fp8 {
         use crate::checkpoint::config::{
             Exclusion, Exclusions, Family, Scheme, compiled, decoder, scaling::Spectrum,
         };
@@ -313,12 +311,17 @@ pub mod llama {
             Head,
             llama::fp8::{DEPTH, Size},
         };
+        use serde::Deserialize;
         use std::io;
 
-        impl TryFrom<decoder::Config<Spectrum>> for Size {
-            type Error = io::Error;
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        pub struct Config(decoder::Config<Spectrum>);
 
-            fn try_from(config: decoder::Config<Spectrum>) -> io::Result<Self> {
+        impl Family for Size {
+            type Hf = Config;
+
+            fn narrow(Config(config): Self::Hf) -> io::Result<Self> {
                 let quantization = config.quantization_config.as_ref().ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -362,17 +365,9 @@ pub mod llama {
                 Ok(Self)
             }
         }
-
-        impl Family for Size {
-            type Hf = decoder::Config<Spectrum>;
-
-            fn narrow(hf: Self::Hf) -> io::Result<Self> {
-                Self::try_from(hf)
-            }
-        }
     }
 
-    pub mod nvfp4 {
+    pub(crate) mod nvfp4 {
         use crate::checkpoint::config::{
             Exclusion, Exclusions, Family, Scheme, compiled, decoder, scaling::Spectrum,
         };
@@ -380,12 +375,17 @@ pub mod llama {
             Head,
             llama::nvfp4::{DEPTH, Size},
         };
+        use serde::Deserialize;
         use std::io;
 
-        impl TryFrom<decoder::Config<Spectrum>> for Size {
-            type Error = io::Error;
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        pub struct Config(decoder::Config<Spectrum>);
 
-            fn try_from(config: decoder::Config<Spectrum>) -> io::Result<Self> {
+        impl Family for Size {
+            type Hf = Config;
+
+            fn narrow(Config(config): Self::Hf) -> io::Result<Self> {
                 let quantization = config.quantization_config.as_ref().ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -429,14 +429,6 @@ pub mod llama {
                 Ok(Self)
             }
         }
-
-        impl Family for Size {
-            type Hf = decoder::Config<Spectrum>;
-
-            fn narrow(hf: Self::Hf) -> io::Result<Self> {
-                Self::try_from(hf)
-            }
-        }
     }
 }
 
@@ -461,7 +453,7 @@ pub mod mistral {
 
     /// Compiled projection options and rotary limits parsed from the checkpoint, of a composition
     /// that compiles the placements `T` and whose calls run the rows of `R`.
-    pub struct Config<
+    pub(crate) struct Config<
         G: Shape = Sizes,
         F = Quantized,
         const N: usize = LAYERS,
@@ -487,23 +479,23 @@ pub mod mistral {
     impl<G: Shape, F, const N: usize, const EPSILON: usize, const SCALE: usize, Q: Query, T, R>
         Config<G, F, N, EPSILON, SCALE, Q, T, R>
     {
-        pub fn positions(&self) -> usize {
+        pub(crate) fn positions(&self) -> usize {
             self.positions
         }
 
-        pub fn theta(&self) -> f32 {
+        pub(crate) fn theta(&self) -> f32 {
             self.theta
         }
 
-        pub fn frequencies(&self) -> &PairFrequencies<Rotated<G>> {
+        pub(crate) fn frequencies(&self) -> &PairFrequencies<Rotated<G>> {
             &self.frequencies
         }
 
-        pub fn query(&self) -> Q::Parameter {
+        pub(crate) fn query(&self) -> Q::Parameter {
             self.query
         }
 
-        pub fn quantization(&self) -> Option<&Quantization> {
+        pub(crate) fn quantization(&self) -> Option<&Quantization> {
             self.quantization.as_ref()
         }
     }
@@ -527,7 +519,7 @@ pub mod mistral {
     /// compiles.
     #[derive(Deserialize)]
     #[serde(bound = "G: Shape")]
-    pub struct Hf<G: Shape, const N: usize> {
+    pub(crate) struct Hf<G: Shape, const N: usize> {
         #[serde(flatten, deserialize_with = "flattened")]
         decoder: config::decoder::Config<scaling::Rope>,
         #[serde(flatten, deserialize_with = "flattened")]
@@ -1387,7 +1379,7 @@ pub mod gemma4 {
 
     /// Supported context lengths, rotary frequencies and head constants for the two compiled
     /// attention groups of geometry `G`, projection forms `P` and layer order `O`.
-    pub struct Config<
+    pub(crate) struct Config<
         G: Shape = Sizes,
         P = Quantized,
         const S: usize = SLIDING,
@@ -1395,18 +1387,18 @@ pub mod gemma4 {
         const O: &'static [Branch] = ORDER,
     > {
         /// Maximum token positions for full attention.
-        pub positions: usize,
+        pub(crate) positions: usize,
         /// Sliding history width in tokens.
-        pub window: usize,
+        pub(crate) window: usize,
         /// The frequencies each group's rotation binds, in sliding, full order.
-        pub rotary: (Bound<Sliding<G>>, Bound<Full<G>>),
+        pub(crate) rotary: (Bound<Sliding<G>>, Bound<Full<G>>),
         /// Multiplier of every embedded token row: the BF16-rounded square root of the hidden
         /// width.
-        pub embedding: f32,
+        pub(crate) embedding: f32,
         /// The bound `c` of the head's `c * tanh(z / c)` logits.
-        pub softcap: f32,
+        pub(crate) softcap: f32,
         /// The NVFP4 projections the checkpoint declares, which NVFP4 forms require.
-        pub quantization: Option<Quantization>,
+        pub(crate) quantization: Option<Quantization>,
         compiled: PhantomData<fn() -> (G, P)>,
     }
 
@@ -1425,7 +1417,7 @@ pub mod gemma4 {
     /// A Gemma 4 checkpoint's language configuration.
     #[derive(Deserialize)]
     #[serde(bound = "G: Shape")]
-    pub struct Hf<G: Shape> {
+    pub(crate) struct Hf<G: Shape> {
         #[serde(flatten, deserialize_with = "config::text")]
         text: Language<Text<G>>,
     }

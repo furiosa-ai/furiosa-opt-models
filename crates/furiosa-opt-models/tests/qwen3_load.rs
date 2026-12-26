@@ -20,7 +20,10 @@ const QWEN3_8B_FP8: Published = Published::new(
 fn qwen3_8b_loads_strictly() {
     let checkpoint = QWEN3_8B.declared();
     let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
-    assert_eq!((model.size(), model.precision()), ("8B", Dtype::BF16));
+    assert_eq!(
+        (model.config().size, model.config().precision),
+        ("8B", Dtype::BF16)
+    );
 }
 
 /// The BF16 Qwen3-8B causal line serves only a BF16 checkpoint, and the block-FP8 tree only a
@@ -29,10 +32,13 @@ fn qwen3_8b_loads_strictly() {
 fn one_line_serves_each_precision() {
     let (bf16, fp8) = (QWEN3_8B.checkpoint(), QWEN3_8B_FP8.checkpoint());
     let model = Decoder::<Storage>::open(&bf16, decoder::Options::new()).unwrap();
-    assert_eq!((model.size(), model.precision()), ("8B", Dtype::BF16));
+    assert_eq!(
+        (model.config().size, model.config().precision),
+        ("8B", Dtype::BF16)
+    );
     let quantized = Decoder::<Storage>::open(&fp8, decoder::Options::new()).unwrap();
     assert_eq!(
-        (quantized.size(), quantized.precision()),
+        (quantized.config().size, quantized.config().precision),
         ("8B", Dtype::F8_E4M3)
     );
 }
