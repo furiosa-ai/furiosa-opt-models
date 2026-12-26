@@ -14,7 +14,7 @@ from furiosa_opt_scheduler.search.certificate import Certificate
 from furiosa_opt_scheduler.search.curve import Curve
 from furiosa_opt_scheduler.search.solve import solve
 from furiosa_opt_scheduler.search.space.domain import Domain
-from furiosa_opt_scheduler.search.space.sequence import Frontier, Prefix, Ready
+from furiosa_opt_scheduler.search.space.sequence import Frontier
 from furiosa_opt_scheduler.search.synthesis import synthesize
 
 
@@ -78,23 +78,9 @@ def test_vector_choices() -> None:
         t.model_copy(update={"memory": MemorySpace.DM, "partitions": (part,)}) for t in plan.tensors
     )
     domain = Domain.of(plan.model_copy(update={"tensors": tensors}))
-    pairs = {
-        (a.op.method, b.op.method)
-        for first in domain.rows[0]
-        for a, b in Frontier().sequences([(first,), domain.rows[1]])
-    }
+    pairs = {(a.op.method, b.op.method) for a, b in Frontier().sequences(list(domain.rows[:2]))}
     assert pairs == {(a, b) for a in (Method.MAIN, Method.SUB) for b in (Method.MAIN, Method.SUB)}
     assert all(row.resources.sub >= 4.096 for row in domain.rows[0] if row.op.method == Method.SUB)
-
-
-def test_pareto_order() -> None:
-    baseline = Prefix({}, (), Ready(1, 2, 3, 4, 5), 8, {})
-    assert baseline.dominates(baseline)
-    for engine in Ready._fields:
-        later = baseline._replace(engine_ready=baseline.engine_ready._replace(**{engine: 10}))
-        assert baseline.dominates(later) and not later.dominates(baseline)
-        assert not baseline.dominates(later._replace(peak_dm=7))
-    assert not baseline.dominates(baseline._replace(peak_dm=7))
 
 
 def test_window_mapping() -> None:
@@ -192,8 +178,9 @@ def test_fused_pipeline(name: str) -> None:
     if name == "attention":
         assert loop.axis == "KSpan"
         assert all(0 < (loop.tile[a] or 0) < graph.extents[a] for a in ("QTile", "KSpan"))
-        assert ops["Score"].method == Method.SWITCH_MAIN
-        assert ops["Attention_combine_exp"].method == Method.SUB
+        assert ops["Score"].method in (Method.SWITCH_MAIN, Method.SWITCH_SUB)
+        assert ops["Attention_combine_exp"].method in (Method.MAIN, Method.SUB)
+        assert result.proof.upper_us <= 446.171439
         assert {name for o in ops.values() for name in o.carry.values()} == {
             next(o.outputs[0] for o in ops.values() if o.id == f"Attention_combine_{name}")
             for name in ("max", "normalizer", "output")

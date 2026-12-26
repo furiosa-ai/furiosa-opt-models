@@ -4,25 +4,31 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import product
 from math import prod
-from typing import Protocol
+from typing import TYPE_CHECKING
 
 from ...cost.fabric import simulate_fluid
 from ...cost.visa_fold import MAX_REPLAY_EVENTS
 from ...ir import mapping as mp
 from ...ir import work
-from ...ir.plan import Decided, Layout, Loop, Plan, PlanError, Tensor, Undecided
+from ...ir.plan import Decided, Layout, Loop, Op, Plan, PlanError, Tensor, Undecided
 from ...ir.work import Engine, MemorySpace
 from ...machine import Duration, Interval, Machine
 from ...result import Err
 from .choices import Choices
 from .domain import Timing, ticks
 from .legality import Limits, Placement
-from .period import Scheduler, periodic
+from .period import price_batches, schedules
 from .pipeline import Pipeline
 from .projection import project
 from .resources import Candidate, Demand, Resources
 
+if TYPE_CHECKING:
+    from .sequence import Frontier, Rows
+
 __all__ = ["Block", "blocks", "Table"]
+
+# Worker processes must resolve the specialized classes by name when unpickling a replay.
+ReplayTypes = (Op[Decided], Loop[Decided], Tensor[Undecided])
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,23 +75,14 @@ class Table:
         return cls(groups, tuple(tuple(map(bind, group)) for group in groups))
 
 
-Rows = tuple[Candidate, ...]
-
-
-class Combine(Scheduler, Protocol):
-    def sequences(self, groups: list[Rows]) -> Iterator[Rows]: ...
-
-
 def blocks(
     source: Plan[Undecided],
     loop: Loop[Undecided],
     limits: Limits,
-    combine: Combine | None = None,
+    combine: Frontier | None = None,
     ceiling: Callable[[], int] | None = None,
 ) -> Iterator[Block]:
-    def compatible(
-        groups: list[tuple[Candidate, ...]], assigned: dict[str, Placement]
-    ) -> Iterator[tuple[Candidate, ...]]:
+    def compatible(groups: list[Rows], assigned: dict[str, Placement]) -> Iterator[Rows]:
         if not groups:
             yield ()
             return
@@ -180,20 +177,18 @@ def blocks(
         )
         if ceiling and demand.bound(groups) >= ceiling():
             continue
-        for rows in combine.sequences(groups) if combine else compatible(groups, {}):
-            if ceiling and demand.bound((r,) for r in rows) >= ceiling():
-                continue
-            tiles = counts[loop.axis] if loop.repeat > 1 else 1
-            pipe = Pipeline(rows, demand.trips * batch, limits, batch, tiles=tiles)
-            pipeline = periodic(pipe, loop.clock, combine)
-            if not pipeline:
-                continue
-            memory = pipeline.memory()
-            if memory is None:
-                continue
-            key = memory, tuple((r.op.sequence, r.items) for r in rows)
-            if key not in prices:
-                prices[key] = [Replay(pipeline, memory, outer, stage).price(v) for v in variants]
+        tiles = counts[loop.axis] if loop.repeat > 1 else 1
+        trips = demand.trips * batch
+        base = Pipeline(tuple(g[0] for g in groups), trips, limits, batch, tiles=tiles)
+        if combine and base.uniform(groups) and base.memory() is None:
+            continue
+        choices = combine.sequences(groups) if combine else compatible(groups, {})
+        pipes = (Pipeline(rows, trips, limits, batch, tiles=tiles) for rows in choices)
+        scheduled = schedules(pipes, loop.clock, combine, demand, ceiling)
+        runs = (Replay(p, m, outer, stage, variants) for p, m in scheduled)
+        for run, costs in price_batches(runs, combine, prices):
+            pipeline = run.pipeline
+            rows = pipeline.rows
             layout = {p.tensor.id: p for row in rows for p in (*row.inputs, *row.outputs)}
             decided = {
                 t.id: Tensor[Decided](
@@ -205,7 +200,7 @@ def blocks(
                 )
                 for t in tensors
             }
-            for fixed, (timing, resources) in zip(variants, prices[key], strict=True):
+            for fixed, (timing, resources) in zip(variants, costs, strict=True):
                 chosen = fixed.model_copy(update={"clock": pipeline.clock})
                 yield Block(chosen, rows, decided, timing, resources)
 
@@ -216,6 +211,10 @@ class Replay:
     memory: work.Memory
     outer: int
     stage: str
+    variants: list[Loop[Decided]]
+
+    def costs(self) -> list[tuple[Timing, Resources]]:
+        return [self.price(v) for v in self.variants]
 
     def price(self, loop: Loop[Decided]) -> tuple[Timing, Resources]:
         limits = self.pipeline.limits

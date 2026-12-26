@@ -1,19 +1,24 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from multiprocessing import get_context
+from os import cpu_count
+from typing import NamedTuple, TypeVar
 
 from ...cost.fabric_profile import BIT_SWITCH, ENG_BIT
 from ...ir.plan import Kind, Layout
 from ...ir.work import Engine, MemorySpace
-from ...optimization.csp.modulo import Infeasible, Unresolved, schedule
+from ...optimization.csp.modulo import Infeasible, schedule
 from ...structures.cycle import Clock, Cycle
 from .resources import Candidate
-from .tiles import Rows
 
 __all__ = ["Frontier", "Binding"]
+Rows = tuple[Candidate, ...]
+T = TypeVar("T")
+U = TypeVar("U")
 
 
 class Binding(NamedTuple):
@@ -45,11 +50,6 @@ class Prefix(NamedTuple):
     peak_dm: int
     completion: dict[str, int]
 
-    def dominates(self, other: Prefix) -> bool:
-        return self.peak_dm <= other.peak_dm and all(
-            a <= b for a, b in zip(self.engine_ready, other.engine_ready, strict=True)
-        )
-
     def extend(self, row: Candidate, future: Counter[str]) -> Prefix | None:
         live = self.live.copy()
         for p in (*row.inputs, *row.outputs):
@@ -76,40 +76,49 @@ class Frontier:
     counts: Counter[str] = field(default_factory=Counter)
     clocks: dict[str, Clock | None] = field(default_factory=dict)
 
+    pool: ProcessPoolExecutor | None = field(default=None, init=False, repr=False)
+
+    def evaluate(self, fn: Callable[[T], U], batch: Sequence[T]) -> Iterator[U]:
+        if len(batch) >= 64 and not self.pool:
+            self.pool = ProcessPoolExecutor(
+                max_workers=min(16, cpu_count() or 1), mp_context=get_context("forkserver")
+            )
+        if self.pool and len(batch) >= 8:
+            return self.pool.map(fn, batch, chunksize=8)
+        return map(fn, batch)
+
+    @staticmethod
+    def decide(cycle: Cycle) -> Clock | None:
+        try:
+            return schedule(cycle, tick=500)
+        except Infeasible:
+            return None
+
     def schedule(self, cycle: Cycle) -> Clock | None:
-        key = cycle.model_dump_json()
-        if key not in self.clocks:
-            try:
-                self.clocks[key] = schedule(cycle, tick=500)
-            except Infeasible:
-                self.counts["infeasible"] += 1
-                self.clocks[key] = None
-            except Unresolved:
-                self.counts["unresolved"] += 1
-                self.clocks[key] = None
+        return next(self.solve(iter([cycle])))
+
+    def solve(self, cycles: Iterator[Cycle]) -> Iterator[Clock | None]:
+        entries = [(c.model_dump_json(), c) for c in cycles]
+        missing = {k: c for k, c in entries if k not in self.clocks}
+        results = self.evaluate(self.decide, list(missing.values()))
+        for key, result in zip(missing, results, strict=True):
+            self.clocks[key] = result
             self.counts["cycles"] += 1
-        return self.clocks[key]
+            if result is None:
+                self.counts["infeasible"] += 1
+        for key, _ in entries:
+            yield self.clocks[key]
 
     def sequences(self, groups: list[Rows]) -> Iterator[Rows]:
         future = Counter(n for g in groups for n in g[0].op.inputs)
         states = [Prefix({}, (), Ready(), 0, {})]
         for group in groups:
             future.subtract(group[0].op.inputs)
-            following: dict[frozenset[tuple[str, Binding]], list[Prefix]] = {}
-            for prefix in states:
-                for row in group:
-                    state = prefix.extend(row, future)
-                    if not state:
-                        continue
-                    peers = following.setdefault(frozenset(state.live.items()), [])
-                    if any(s.dominates(state) for s in peers):
-                        self.counts["dominated"] += 1
-                        continue
-                    kept = [s for s in peers if not state.dominates(s)]
-                    self.counts["dominated"] += len(peers) - len(kept)
-                    peers[:] = [*kept, state]
-            states = [s for peers in following.values() for s in peers]
+            states = [
+                state for prefix in states for row in group if (state := prefix.extend(row, future))
+            ]
             self.counts["states"] += len(states)
-        ranked = sorted(states, key=lambda s: (max(s.engine_ready), s.engine_ready.sub))
-        for state in ranked:
+        # Later trips can overlap dead producers, so clocks rank histories but never erase them.
+        states.sort(key=lambda s: (max(s.engine_ready), s.engine_ready, s.peak_dm))
+        for state in states:
             yield state.rows

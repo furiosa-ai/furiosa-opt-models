@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from furiosa_opt_scheduler.cost.fabric import simulate_fluid
 from furiosa_opt_scheduler.ir import work
 from furiosa_opt_scheduler.ir.graph import Graph, Monoid
-from furiosa_opt_scheduler.ir.plan import Collective, Plan, Undecided
+from furiosa_opt_scheduler.ir.plan import Collective, Method, Plan, Undecided
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.result import Ok
 from furiosa_opt_scheduler.search.certificate import Certificate
@@ -16,7 +16,7 @@ from furiosa_opt_scheduler.search.space.legality import Limits
 from furiosa_opt_scheduler.search.space.pipeline import Pipeline
 from furiosa_opt_scheduler.search.space.projection import Projection
 from furiosa_opt_scheduler.search.space.sequence import Frontier
-from furiosa_opt_scheduler.search.space.tiles import Table, blocks
+from furiosa_opt_scheduler.search.space.tiles import Block, Table, blocks
 from furiosa_opt_scheduler.search.space.topology import Region
 
 
@@ -65,6 +65,43 @@ def test_runtime_gather() -> None:
         if isinstance(item, work.Hbm) and item.direction == work.HbmDirection.GATHER
     ]
     assert [(g.requests, g.bytes_count) for g in gathers] == [(128, 128 * 256 * 2)]
+
+
+def test_cyclic_overlap() -> None:
+    """Free engine selection must recover the faster cycle even when its exponential is slower."""
+    data = json.loads(Path(__file__).with_name("attention.json").read_bytes())
+    data["tensors"][3]["dtype"] = data["ops"][0]["dtype"] = "f32"
+    graph = Graph.model_validate_json(json.dumps(data))
+    limits = Limits(Machine())
+    region = Region.cut(graph, graph.bind({}).ops, limits, {})
+    assert region
+    loop = next(
+        tile
+        for tile in region.tiles(graph.extents)
+        if tile.tile == {"Heads": 2, "QTile": 4096, "KSpan": 1024}
+    )
+    plan = next(Projection(next(region.stages(loop)), limits, region.common, {}).layouts())
+    main, sub, load = Method.MAIN, Method.SUB, Method.TDMA
+    frontier = Frontier()
+
+    def best(maximum: Method | None, exp: Method | None) -> Block:
+        score = (load, load, main, Method.SWITCH_MAIN)
+        weights = (maximum, sub, exp, main, sub)
+        methods = (*score, *weights, load, sub, main, main, load, load)
+        ops = tuple(
+            op.model_copy(update={"method": method, "routes": {"maximum": Method.SWITCH_SUB}})
+            if "scores" in op.inputs and "maximum" in op.inputs
+            else op.model_copy(update={"method": method})
+            for op, method in zip(plan.ops, methods, strict=True)
+        )
+        choices = blocks(plan.model_copy(update={"ops": ops}), loop, limits, frontier)
+        return min(choices, key=lambda b: b.cost)
+
+    winner = best(main, sub)
+    serial = best(main, main)
+    assert winner.rows[6].commands[-1].ps > serial.rows[6].commands[-1].ps
+    assert winner.cost < min(serial.cost, best(sub, main).cost, best(sub, sub).cost)
+    assert best(None, None).cost == winner.cost
 
 
 @pytest.mark.parametrize("size", [7, 9])
@@ -123,16 +160,19 @@ def test_layer_prefetch(rows: int) -> None:
     assert region
     layout = next(loop for loop in region.tiles(graph.extents, "F") if loop.tile["M"] == 256)
     frontier = Frontier()
-    block = min(
-        (
-            b
-            for stage in region.stages(layout)
-            if any(o.collective == Collective.ALL_REDUCE for o in stage.ops)
-            for plan in Projection(stage, limits, region.common, {"F": 2}).layouts()
-            for b in blocks(plan, layout, limits, frontier)
-        ),
-        key=lambda b: b.cost,
-    )
+    block: Block | None = None
+
+    def ceiling() -> int:
+        return block.cost if block else 1 << 60
+
+    for stage in region.stages(layout):
+        if not any(o.collective == Collective.ALL_REDUCE for o in stage.ops):
+            continue
+        for plan in Projection(stage, limits, region.common, {"F": 2}).layouts():
+            for candidate in blocks(plan, layout, limits, frontier, ceiling):
+                if candidate.cost < ceiling():
+                    block = candidate
+    assert block
     assert not frontier.counts["unresolved"]
     loop = block.loop
     assert loop.clock and loop.repeat == 36 and loop.shard == "F"
