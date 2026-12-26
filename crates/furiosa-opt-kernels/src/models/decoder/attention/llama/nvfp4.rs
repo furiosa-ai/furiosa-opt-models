@@ -1,6 +1,8 @@
 //! Llama 3.1 8B with NVFP4 weights, BF16 activations and BF16 KV cache.
 //!
 //! - A weight restores to BF16 in DM a tile at a time, then the shared BF16 schedule multiplies it.
+//! - A slice multiplies few inputs for many outputs, so that a row lands in few slices and fills
+//!   little of their registers.
 
 use crate::Named;
 use crate::models::decoder::{
@@ -103,23 +105,23 @@ pub type QWidth = <Original as Geometry>::Queries;
 axes![
     KvWidth = 1024,
     HiddenHalf = 2048,
-    OPart = 128,
-    DownPart = 256,
-    DownTile = 256,
+    OPart = 512,
+    DownPart = 512,
+    DownTile = 512,
     InterHalf = 7168,
-    InterPart = 448,
-    InterTile = 224,
-    Wide = 32
+    InterPart = 896,
+    InterTile = 448,
+    Wide = 64
 ];
 type RowsIn = m![128];
 type RowsPad = m![8];
-type HeadsIn = m![256];
-type KeysIn = m![128];
-type OutputIn = m![256];
-type MlpIn = m![256];
-type DownIn = m![448];
+type HeadsIn = m![64];
+type KeysIn = m![64];
+type OutputIn = m![64];
+type MlpIn = m![128];
+type DownIn = m![224];
 type HeadsPad = m![1];
-type KeysPad = m![2];
+type KeysPad = m![1];
 type OutputPad = m![1];
 type GatePad = m![1];
 

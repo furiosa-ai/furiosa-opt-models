@@ -18,7 +18,7 @@ use super::{
 pub fn run<const L: usize>(
     device: &mut Device,
     stack: &Stack<L>,
-    mut x_hbm: HiddenHbm,
+    input: HiddenHbm,
     rot_low: &RotHbm,
     rot_high: &RotHbm,
     mut cache: LayerCache<'_>,
@@ -26,6 +26,8 @@ pub fn run<const L: usize>(
 ) -> HiddenHbm {
     let t = 0;
     let constants = constants(device, stack);
+    let x = Transfer::<Act, Tdma>::new().forward(device, (&input, t));
+    let mut x: Residual = Convert::<f32>::new().forward(device, &x);
     let first = layer(stack, 0);
     let mut ahead = stage_heads(device, &first);
     for l in 0..L {
@@ -35,14 +37,15 @@ pub fn run<const L: usize>(
         let (w_q, w_k, w_v) = ahead;
         let mut spread = HiddenHbm::new();
 
-        let x = Transfer::<Act, Tdma>::new().forward(device, (&x_hbm, t));
         let gain =
             Transfer::<NormGain, Tdma>::new().forward(device, &this.input_layernorm.weight.tensor);
         let gains = head_gains::<QStoreS, KvStoreS>(device, &this);
         let xn = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x, &gain));
         spread = Transfer::<HiddenHbm, Tdma>::new().forward(device, (spread, t, &xn));
         let in_q = Transfer::<QueryRows, Tdma>::new().forward(device, (&spread, t));
-        let in_k = Transfer::<KeyRows, Tdma>::new().forward(device, (&spread, t));
+        let in_k = apart(device, |device| -> KeyRows {
+            Transfer::<KeyRows, Tdma>::new().forward(device, (&spread, t))
+        });
         let gain = Transfer::<NormGain, Tdma>::new()
             .forward(device, &this.post_attention_layernorm.weight.tensor);
 
@@ -51,18 +54,15 @@ pub fn run<const L: usize>(
             ready(device, &constants, entry(Kind::Key), w_k),
             ready(device, &constants, entry(Kind::Value), w_v),
         );
-        let weights = (&weights.0, &weights.1, &weights.2);
-        let rotation = (rot_low, rot_high, t);
-        let query = Transfer::<QueryTrf, Direct<Sub>>::new().forward(device, &in_q);
-        let key = Transfer::<KeyTrf, Direct<Sub>>::new().forward(device, &in_k);
+        let registers = fill_heads(device, &in_q, &in_k);
         let (q, k, v) = heads(
             device,
-            (&query, &key),
-            weights,
+            &registers,
+            (&weights.0, &weights.1, &weights.2),
             entry,
             &constants,
             &gains,
-            rotation,
+            (rot_low, rot_high, t),
         );
         let q_all = Transfer::<QRowsHbm, Tdma>::new().forward(device, (QRowsHbm::new(), t, &q));
         let k_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (KvRowsHbm::new(), t, &k));
@@ -144,8 +144,8 @@ pub fn run<const L: usize>(
             (0, last),
         );
         let d = Transfer::<Act, Tdma>::new().forward(device, &lowered);
-        let sum = add(device, &m, &d);
-        x_hbm = Transfer::<HiddenHbm, Tdma>::new().forward(device, (x_hbm, t, &sum));
+        x = add(device, &m, &d);
     }
-    x_hbm
+    let x: Act = Convert::<bf16>::new().forward(device, &x);
+    Transfer::<HiddenHbm, Tdma>::new().forward(device, (input, t, &x))
 }

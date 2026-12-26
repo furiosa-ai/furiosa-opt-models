@@ -1,6 +1,8 @@
 //! NVFP4 weights, stored a weight tile of a slice at a time: codes and block scales reach DM as
 //! stored, and `Main` restores a tile to BF16 before it is multiplied.
 
+use core::marker::PhantomData;
+
 use furiosa_opt_std::prelude::*;
 
 pub use super::Layer;
@@ -19,9 +21,13 @@ use crate::tensor::{
 };
 
 pub type Stack<const L: usize> = Layer<Layered<L, Hbm>>;
-pub type QueryS = m![1 # ({ HeadsPad }), KvHeads % 4, Groups, Hidden / ({ HeadsIn })];
+/// A slice multiplies every query head of a key head; their rows then part.
+pub type QuerySplit = m![KvHeads % 4];
+pub type QueryOut = m![Groups, Head];
+pub type HeadRows = m![16];
+pub type QueryS = m![1 # ({ HeadsPad }), { QuerySplit }, Hidden / ({ HeadsIn })];
 pub type KeyS = m![1 # ({ KeysPad }), KvHeads % 4, Hidden / ({ KeysIn })];
-pub type QueryE = m![Head, Hidden % ({ HeadsIn })];
+pub type QueryE = m![{ QueryOut }, Hidden % ({ HeadsIn })];
 pub type KeyE = m![Head, Hidden % ({ KeysIn })];
 pub type OutputS = m![1 # ({ OutputPad }), Hidden % HiddenHalf / OPart, QWidth / ({ OutputIn })];
 pub type OutputE = m![Hidden % OPart, QWidth % ({ OutputIn })];
@@ -30,7 +36,7 @@ pub type GateE = m![Intermediate % InterTile, Hidden % ({ MlpIn })];
 pub type DownWS = m![Hidden % HiddenHalf / DownPart, Intermediate / ({ DownIn })];
 pub type DownE = m![Hidden % DownTile, Intermediate % ({ DownIn })];
 
-type QueryB = m![Head, Hidden % ({ HeadsIn }) / 16];
+type QueryB = m![{ QueryOut }, Hidden % ({ HeadsIn }) / 16];
 type KeyB = m![Head, Hidden % ({ KeysIn }) / 16];
 type OutputB = m![Hidden % OPart, QWidth % ({ OutputIn }) / 16];
 type GateB = m![Intermediate % InterTile, Hidden % ({ MlpIn }) / 16];
@@ -43,9 +49,9 @@ pub type Stored<I, O, C, S, T, E, B, X> =
     tiled::Weights<I, O, m![{ C }, { S }, { T }, { E }], m![{ C }, { S }, { T }, { B }], X>;
 
 // The head projections' outputs by the checkpoint's own axes, in the order of their heads.
-type QueryRowS = m![1 # ({ HeadsPad }), QWidth % 2048 / 128, Hidden / ({ HeadsIn })];
-type QueryRowE = m![QWidth % 128, Hidden % ({ HeadsIn })];
-type QueryRowB = m![QWidth % 128, Hidden % ({ HeadsIn }) / 16];
+type QueryRowS = m![1 # ({ HeadsPad }), QWidth % 2048 / 512, Hidden / ({ HeadsIn })];
+type QueryRowE = m![QWidth % 512, Hidden % ({ HeadsIn })];
+type QueryRowB = m![QWidth % 512, Hidden % ({ HeadsIn }) / 16];
 type KeyRowS = m![1 # ({ KeysPad }), KvWidth % 512 / 128, Hidden / ({ KeysIn })];
 type KeyRowE = m![KvWidth % 128, Hidden % ({ KeysIn })];
 type KeyRowB = m![KvWidth % 128, Hidden % ({ KeysIn }) / 16];
@@ -297,6 +303,39 @@ pub mod few {
             ContractBlocks::<Dst>::new().forward(device, (rows, weight))
         }
     }
+}
+
+/// What only the key and the value projection read: nothing, their share of the features is the
+/// query's.
+pub type Apart<T> = PhantomData<T>;
+
+#[inline]
+pub fn apart<T>(_: &mut Device, _: impl FnOnce(&mut Device) -> T) -> Apart<T> {
+    PhantomData
+}
+
+#[inline]
+pub fn apart_from<T, U>(
+    _: &mut Device,
+    _: &Apart<T>,
+    _: impl FnOnce(&mut Device, &T) -> U,
+) -> Apart<U> {
+    PhantomData
+}
+
+/// The register the key and the value projection read.
+#[inline]
+pub fn key_register<'a, T>(query: &'a T, _: &'a Apart<T>) -> &'a T {
+    query
+}
+
+/// Parts the query heads a slice projected, each group's to its own slices.
+#[inline]
+pub fn split_heads<S: M, E: M, T: M, F: M>(
+    device: &mut Device,
+    heads: DmTensor<bf16, Chip, ClQ, S, E>,
+) -> DmTensor<bf16, Chip, ClQ, T, F> {
+    heads.to_dm(&mut device.tdma)
 }
 
 #[inline]

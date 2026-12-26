@@ -27,6 +27,9 @@ pub type Layer = qwen3::Layer<Size, Affine, bf16, Hbm>;
 /// A weight whose transfer is queued; BF16 is multiplied as it lands.
 pub type Staged<C, S, E> = DmTensor<bf16, Chip, C, S, E>;
 
+pub type QuerySplit = m![KvHeads % 4, Groups];
+pub type QueryOut = m![Head];
+pub type HeadRows = m![Hidden / ({ HeadsIn })];
 pub type QueryS = m![1 # ({ HeadsPad }), KvHeads % 4, Groups, Hidden / ({ HeadsIn })];
 pub type KeyS = m![1 # ({ KeysPad }), KvHeads % 4, Hidden / ({ KeysIn })];
 pub type QueryE = m![Head, Hidden % ({ HeadsIn })];
@@ -110,6 +113,39 @@ pub mod plain {
     }
 }
 pub use plain::{self as few, self as many};
+
+/// What only the key and the value projection read: their share of the features is not the query's.
+pub type Apart<T> = T;
+
+#[inline]
+pub fn apart<T>(device: &mut Device, make: impl FnOnce(&mut Device) -> T) -> Apart<T> {
+    make(device)
+}
+
+#[inline]
+pub fn apart_from<T, U>(
+    device: &mut Device,
+    from: &Apart<T>,
+    make: impl FnOnce(&mut Device, &T) -> U,
+) -> Apart<U> {
+    make(device, from)
+}
+
+/// The register the key and the value projection read.
+#[inline]
+pub fn key_register<'a, Q, K>(_: &'a Q, key: &'a Apart<K>) -> &'a K {
+    key
+}
+
+/// Each query head has its own slices already.
+#[inline]
+pub fn split_heads<S: M, E: M, T: M, F: M>(
+    _: &mut Device,
+    heads: DmTensor<bf16, Chip, ClQ, S, E>,
+) -> DmTensor<bf16, Chip, ClQ, T, F> {
+    // SAFETY: the projection leaves a head's rows in the slices, and the order, the stores name.
+    unsafe { heads.reshape() }
+}
 
 #[inline]
 pub fn stage_heads(device: &mut Device, layer: &Layer) -> Heads {

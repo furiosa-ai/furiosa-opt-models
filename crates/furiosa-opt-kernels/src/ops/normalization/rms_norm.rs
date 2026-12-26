@@ -299,7 +299,8 @@ impl<
     RowTile: M + 'static,
     Part: Count + 'static,
     Parameter,
-> Module<&'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>>
+    D: MaterializableScalar + FetchCast<f32>,
+> Module<&'x DmTensor<D, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>>
     for RmsNorm<Width, EPSILON, Chips, Parameter>
 where
     Parameter: Learned<Width, Chips, C, S, Part>,
@@ -309,7 +310,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        input: &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+        input: &'x DmTensor<D, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
     ) -> Self::Output {
         const {
             assert!(
@@ -610,9 +611,10 @@ impl<
     S: SliceReduce<Width, Part>,
     RowTile: M + 'static,
     Part: Count + 'static,
+    D: MaterializableScalar + FetchCast<f32>,
 >
     Module<(
-        &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+        &'x DmTensor<D, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
         &'w DmTensor<bf16, Chips, GC, S, m![Width % ({ Part })]>,
     )> for RmsNorm<Width, EPSILON, Chips, ()>
 {
@@ -622,7 +624,7 @@ impl<
         &self,
         device: &mut Device,
         (input, gain): (
-            &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+            &'x DmTensor<D, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
             &'w DmTensor<bf16, Chips, GC, S, m![Width % ({ Part })]>,
         ),
     ) -> Self::Output {

@@ -8,6 +8,8 @@ use super::{
 
 pub(super) type ActS = m![RowTile / 8 # ({ RowsPad }), Hidden / ({ RowsIn })];
 pub(super) type Act = DmTensor<bf16, Chip, ClRep, ActS, m![RowTile % 8, Hidden % ({ RowsIn })]>;
+/// The residual stream, which takes each branch without rounding.
+pub(super) type Residual = DmTensor<f32, Chip, ClRep, ActS, m![RowTile % 8, Hidden % ({ RowsIn })]>;
 pub(super) type NormGain = DmTensor<bf16, Chip, ClRep, ActS, m![Hidden % ({ RowsIn })]>;
 
 /// A tile's rows in every slice that multiplies `In` of their features, as its register holds them.
@@ -15,8 +17,15 @@ pub(super) type Spread<C, S, In> = DmTensor<bf16, Chip, C, S, m![RowTile % 8, Ro
 pub(super) type RowTrf<C, S, In> =
     TrfTensor<bf16, Chip, C, S, m![RowTile % 8], m![RowTile / 8, { In }]>;
 
-pub(super) type QStoreS =
-    m![1 # ({ HeadsPad }), KvHeads % 4, Groups, RowTile / 8 # (Hidden / ({ HeadsIn }))];
+/// The query heads as their projection leaves them.
+pub(super) type QProduct = DmTensor<
+    bf16,
+    Chip,
+    ClQ,
+    m![1 # ({ HeadsPad }), { QuerySplit }, RowTile / 8 # (Hidden / ({ HeadsIn }))],
+    m![RowTile % 8, { QueryOut }],
+>;
+pub(super) type QStoreS = m![1 # ({ HeadsPad }), KvHeads % 4, Groups, RowTile / 8 # ({ HeadRows })];
 pub(super) type KvStoreS =
     m![1 # ({ KeysPad }), KvHeads % 4, RowTile / 8 # (Hidden / ({ KeysIn }))];
 pub(super) type QStore = DmTensor<bf16, Chip, ClQ, QStoreS, m![RowTile % 8, Head]>;
@@ -117,19 +126,31 @@ type LoweredTile<Tiles> = m![
     Hidden % DownTile
 ];
 
+/// One output tile of the down projection's rows.
+pub(super) type Lowered = DmTensor<bf16, Chip, ClO, DownS, m![RowTile % 8, Hidden % DownTile]>;
+
 /// Projects one output tile of the down projection into its place in `into`, whose row tile `at`
 /// the rows are.
 #[inline]
 pub(super) fn lower<Tiles: M + Count>(
     device: &mut Device,
     rows: &DownTrf,
-    weight: (&form::Down, &Constants, usize),
+    (weight, constants, entry): (&form::Down, &Constants, usize),
     into: &mut DownOut<Tiles>,
+    at: (usize, usize),
+) {
+    let lowered = Multiply::<Lowered>::new().forward(device, (rows, weight, constants, entry));
+    store_lowered(device, into, &lowered, at);
+}
+
+/// Stores output tile `tile` of row tile `at` of the down projection.
+#[inline]
+pub(super) fn store_lowered<Tiles: M + Count>(
+    device: &mut Device,
+    into: &mut DownOut<Tiles>,
+    lowered: &Lowered,
     (at, tile): (usize, usize),
 ) {
-    type Lowered = DmTensor<bf16, Chip, ClO, DownS, m![RowTile % 8, Hidden % DownTile]>;
-    let (weight, constants, entry) = weight;
-    let lowered = Multiply::<Lowered>::new().forward(device, (rows, weight, constants, entry));
     let place = into
         .view_mut()
         .tile::<Tiles, 1, m![
@@ -142,19 +163,35 @@ pub(super) fn lower<Tiles: M + Count>(
     lowered.view().to_dm_view(&mut device.tdma, place);
 }
 
+/// The registers of a tile's rows that the head projections multiply.
+#[inline]
+pub(super) fn fill_heads(
+    device: &mut Device,
+    query: &QueryRows,
+    key: &Apart<KeyRows>,
+) -> (QueryTrf, Apart<KeyTrf>) {
+    let query = Transfer::<QueryTrf, Direct<Sub>>::new().forward(device, query);
+    let key = apart_from(device, key, |device, rows| -> KeyTrf {
+        Transfer::<KeyTrf, Direct<Sub>>::new().forward(device, rows)
+    });
+    (query, key)
+}
+
 /// A tile's query, key and value heads, the first two normalized and rotated.
-#[allow(clippy::type_complexity)]
 #[inline]
 pub(super) fn heads(
     device: &mut Device,
-    (query, key): (&QueryTrf, &KeyTrf),
+    (query, key): &(QueryTrf, Apart<KeyTrf>),
     (w_q, w_k, w_v): (&form::Query, &form::Key, &form::Key),
     entry: impl Fn(Kind) -> usize,
     constants: &Constants,
     (gain_q, gain_k): &(HeadGain<QStoreS>, HeadGain<KvStoreS>),
     (low, high, tile): (&RotHbm, &RotHbm, usize),
 ) -> (QStore, KvStore, KvStore) {
-    let q = Multiply::<QStore>::new().forward(device, (query, w_q, constants, entry(Kind::Query)));
+    let key = key_register(query, key);
+    let q =
+        Multiply::<QProduct>::new().forward(device, (query, w_q, constants, entry(Kind::Query)));
+    let q: QStore = split_heads(device, q);
     let k = Multiply::<KvStore>::new().forward(device, (key, w_k, constants, entry(Kind::Key)));
     let v = Multiply::<KvStore>::new().forward(device, (key, w_v, constants, entry(Kind::Value)));
     let q = normalize_head(device, q, gain_q);
@@ -178,6 +215,8 @@ pub(super) fn output(
 
 /// `residual + rows`.
 #[inline]
-pub(super) fn add(device: &mut Device, residual: &Act, rows: &Act) -> Act {
-    Target::<Add, Act, Direct<Sub>>::default().forward(device, (residual, rows))
+pub(super) fn add(device: &mut Device, residual: &Residual, rows: &Act) -> Residual {
+    type Rows = VrfTensor<f32, Chip, ClRep, ActS, m![RowTile % 8, Hidden % ({ RowsIn })]>;
+    let rows = Transfer::<Rows, Direct<Sub>>::new().forward(device, rows);
+    Target::<Add, Residual, Direct<Main>>::default().forward(device, (residual, &rows))
 }

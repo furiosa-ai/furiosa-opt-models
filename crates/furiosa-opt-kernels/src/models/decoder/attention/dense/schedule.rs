@@ -12,8 +12,9 @@ use super::super::{
     InterPart, InterTile, KeysIn, KeysPad, MlpIn, OPart, OutputIn, OutputPad, RowsIn, RowsPad,
     normalize_head,
     weights::{
-        Constants, DownWS, GateS, Guest, KeyS, OutputS, QueryS, Stack, constants, head_gains,
-        layer, stage_down, stage_gate_up, stage_heads, stage_output,
+        Apart, Constants, DownWS, GateS, Guest, HeadRows, KeyS, OutputS, QueryOut, QueryS,
+        QuerySplit, Stack, apart, apart_from, constants, head_gains, key_register, layer,
+        split_heads, stage_down, stage_gate_up, stage_heads, stage_output,
     },
 };
 use super::{
@@ -25,9 +26,9 @@ use crate::models::decoder::attention::{Head, KvHeads};
 use crate::ops::{
     attention::{self, full::paged},
     index::{gather::Gather, scatter::Scatter},
-    method::{Direct, Sub, Target, Tdma},
+    method::{Direct, Main, Sub, Target, Tdma},
     normalization::RmsNorm,
-    pointwise::{SwiGlu, add::Add},
+    pointwise::{Convert, SwiGlu, add::Add},
     rotary::Rotary,
     transfer::Transfer,
 };
@@ -102,6 +103,7 @@ pub enum Kind {
 }
 
 pub type HiddenHbm = HbmTensor<bf16, Chip, m![Capacity, Hidden]>;
+type ResidualHbm = HbmTensor<f32, Chip, m![Capacity, Hidden]>;
 pub type RotHbm = HbmTensor<bf16, Chip, m![Capacity, Head]>;
 pub type LayerCache<'a> = paged::Cache<'a, KvHeads, Head, Reach, Capacity>;
 pub type LayerWork<'a> =
