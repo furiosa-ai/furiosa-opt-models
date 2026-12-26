@@ -50,11 +50,17 @@ class Pipeline:
                     scratch,
                     *(item.slice_bytes or 0 for item in row.items if isinstance(item, work.Sram)),
                 )
+        overwritten: set[str] = set()
         for row in self.rows:
             for initial, update in row.op.carry.items():
+                # A carried slice must outlive the next write to its parent.
+                if update in aliases and aliases[update] in overwritten:
+                    return None
                 a, b = places[initial], places[update]
                 if a.space != b.space or a.memory != b.memory:
                     return None
+            if aliases and self.trips > 1 and row.op.phase == "body":
+                overwritten.update(name for name in row.op.outputs if slots[name] == 1)
         for name, p in places.items():
             copies = slots.get(name, 1)
             dm += copies * p.dm

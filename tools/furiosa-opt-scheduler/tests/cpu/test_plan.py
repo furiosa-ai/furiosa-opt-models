@@ -240,3 +240,15 @@ def test_invalid_view() -> None:
         tensor["partitions"] = [{"order": ["m", "k", "part"]}]
     with pytest.raises(PlanError):
         solve(Plan[Undecided].model_validate_json(json.dumps(data)))
+
+
+def test_view_recurrence() -> None:
+    """The next trip cannot overwrite a carried view before its consumer reads it."""
+    data = json.loads(stream(2, view=True).model_dump_json())
+    data["ops"][2]["carry"] = {"seed": "slice"}
+    plan = Plan[Undecided].model_validate_json(json.dumps(data))
+    with pytest.raises(PlanError):
+        solve(plan)
+    data["ops"][0]["sequence"] = None
+    buffered = Plan[Undecided].model_validate_json(json.dumps(data))
+    assert solve(buffered).proof.peak_dm == 7 * 256
