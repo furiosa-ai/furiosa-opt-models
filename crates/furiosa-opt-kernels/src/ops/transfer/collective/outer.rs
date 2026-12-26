@@ -101,6 +101,7 @@ const fn resolve<
     let all = E::MAP.concat(S::MAP).concat(C::MAP);
     match all.split_outer_join(H::MAP, X::SIZE) {
         Some(found) => found,
-        None => (Ident::new("SplitOuter"), 1, 1, 1, 1),
+        // Keeps `OuterJoined` as large as `H`: a branch not taken still checks its sizes.
+        None => (Ident::new("SplitOuter"), 1, 1, 1, H::SIZE / X::SIZE),
     }
 }
