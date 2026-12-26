@@ -2,27 +2,19 @@
   "chips": 1,
   "axes": {
     "Heads": 2, "QTile": 8192, "Head": 128, "Channel": 136,
-    "KSpan": {"extent": 8192, "state": {"initial_max":"maximum", "initial_sum":"sums"}}
+    "KSpan": 8192
   },
   "tensors": [
     {"id":"query","axes":["Heads","QTile","Head"],"dtype":"bf16"},
     {"id":"keys","axes":["Heads","KSpan","Head"],"dtype":"bf16"},
     {"id":"values","axes":["Heads","KSpan","Channel"],"dtype":"bf16"},
-    {"id":"initial_max","axes":["Heads","QTile"],"dtype":"f32"},
-    {"id":"initial_sum","axes":["Heads","QTile","Channel"],"dtype":"f32"},
     {"id":"scores","axes":["Heads","QTile","KSpan"],"dtype":"bf16"},
     {"id":"maximum","axes":["Heads","QTile"],"dtype":"f32"},
-    {"id":"decay","axes":["Heads","QTile"],"dtype":"f32"},
-    {"id":"weights","axes":["Heads","QTile","KSpan"],"dtype":"bf16"},
-    {"id":"product","axes":["Heads","QTile","Channel"],"dtype":"f32"},
+    {"id":"normalizer","axes":["Heads","QTile"],"dtype":"f32"},
     {"id":"sums","axes":["Heads","QTile","Channel"],"dtype":"f32"}
   ],
   "ops": [
-    {"id":"Score","kind":"Contract","inputs":["query","keys"],"outputs":["scores"],"reduce_axes":["Head"],"dtype":"bf16"},
-    {"id":"RaiseMax","kind":"Reduce","inputs":["scores","initial_max"],"outputs":["maximum"],"reduce_axes":["KSpan"],"dtype":"f32"},
-    {"id":"Decay","kind":"Pointwise","inputs":["maximum","initial_max"],"outputs":["decay"],"dtype":"f32","sfu":1},
-    {"id":"ShiftExp","kind":"Pointwise","inputs":["scores","maximum"],"outputs":["weights"],"dtype":"bf16","sfu":1},
-    {"id":"WeightedSum","kind":"Contract","inputs":["weights","values"],"outputs":["product"],"reduce_axes":["KSpan"],"dtype":"f32"},
-    {"id":"Accumulate","kind":"Pointwise","inputs":["product","decay","initial_sum"],"outputs":["sums"],"dtype":"f32","linear":2}
+    {"id":"Score","kind":"Fold","product":"mul","monoid":{"op":"+","identity":0},"inputs":["query","keys"],"outputs":["scores"],"reduce_axes":["Head"],"dtype":"bf16"},
+    {"id":"Attention","kind":"Fold","monoid":{"op":"OnlineSoftmax","identity":["-inf",0,0]},"inputs":["scores","values"],"outputs":["maximum","normalizer","sums"],"reduce_axes":["KSpan"],"dtype":"f32"}
   ]
 }

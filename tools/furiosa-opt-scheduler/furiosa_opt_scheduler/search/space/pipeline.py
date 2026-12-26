@@ -8,6 +8,7 @@ from ...ir import OpId, work
 from ...ir import mapping as mp
 from ...ir.plan import Decided, Kind, Op, Plan, Tensor, Undecided
 from ...ir.work import MemorySpace as Mem
+from ...structures.cycle import Clock
 from .legality import Limits, Placement
 from .resources import Candidate
 
@@ -20,6 +21,7 @@ class Pipeline:
     trips: int
     limits: Limits
     batch: int = 1
+    clock: Clock | None = None
 
     def memory(self) -> work.Memory | None:
         slots: dict[str, int] = {}
@@ -80,11 +82,13 @@ class Pipeline:
         return work.Memory(dm, local, trf, vrf)
 
     def buffers(self, op: Op[Decided]) -> int:
+        if self.clock and op.id in self.clock.positions:
+            return self.clock.positions[op.id].slots
         trips = self.trips // self.batch if op.phase == "window" else self.trips
         offset = abs(op.sequence.offset) if isinstance(op.sequence, mp.Shift) else 0
         if op.phase not in ("body", "window"):
             return 1
-        return min(trips, 1 + offset)
+        return min(trips, max(op.buffers, 1 + offset))
 
     def graph(self, memory: work.Memory, groups: int = 1) -> tuple[EventGraph, tuple[int, ...]]:
         events: list[Event] = []
@@ -94,6 +98,7 @@ class Pipeline:
         readers: dict[tuple[str, int], set[int]] = defaultdict(set)
         last: dict[str, tuple[str, int]] = {}
         count = len(self.rows)
+        periodic = self.clock and all(r.op.phase == "body" for r in self.rows)
         for step in range(groups * (self.trips + 2)):
             group, phase_index = divmod(step, self.trips + 2)
             trip = phase_index - 1
@@ -117,7 +122,9 @@ class Pipeline:
                         last[dst] = last[src]
                     continue
                 seq = op.sequence
-                if isinstance(seq, mp.Shift):
+                if self.clock and op.id in self.clock.positions:
+                    rank = time * self.clock.ii + self.clock.positions[op.id].start(self.clock.ii)
+                elif isinstance(seq, mp.Shift):
                     assert isinstance(seq.axis, mp.At)
                     rank = (
                         time + seq.offset * (self.batch if window else 1)
@@ -125,6 +132,10 @@ class Pipeline:
                 else:
                     assert isinstance(seq, mp.At)
                     rank = time * count + seq.index
+                if self.clock and op.phase != "body":
+                    rank = (time + int(op.phase == "before")) * self.clock.ii + i
+                    if op.phase == "before" and any(r.op.carry for r in self.rows):
+                        rank -= self.clock.ii
                 deps: set[int] = set()
                 used: set[tuple[str, int]] = set()
                 for name in op.inputs:
@@ -142,7 +153,8 @@ class Pipeline:
                     idx = len(events)
                     edges.extend((j, idx) for j in deps)
                     coord = (("group", group), ("trip", trip))
-                    events.append(Event(OpId(i), coord, item, (op.stage or op.id,)))
+                    release = rank / 1e6 if periodic else 0.0
+                    events.append(Event(OpId(i), coord, item, (op.stage or op.id,), release))
                     priority.append(rank)
                     deps = {idx}
                 for slot in used:

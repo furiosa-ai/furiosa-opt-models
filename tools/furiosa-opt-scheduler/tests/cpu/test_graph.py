@@ -6,16 +6,14 @@ import pytest
 from pydantic import ValidationError
 
 from furiosa_opt_scheduler.cli import ExitCode, run_cli
-from furiosa_opt_scheduler.ir import mapping as mp
 from furiosa_opt_scheduler.ir.graph import Graph
 from furiosa_opt_scheduler.ir.plan import Method, Partition, Plan, PlanError, Undecided
 from furiosa_opt_scheduler.ir.work import MemorySpace
-from furiosa_opt_scheduler.optimization.csp.partition import Arc, partition
 from furiosa_opt_scheduler.search.certificate import Certificate
 from furiosa_opt_scheduler.search.curve import Curve
 from furiosa_opt_scheduler.search.solve import solve
 from furiosa_opt_scheduler.search.space.domain import Domain
-from furiosa_opt_scheduler.search.space.sequence import sequences
+from furiosa_opt_scheduler.search.space.sequence import Frontier
 from furiosa_opt_scheduler.search.synthesis import synthesize
 
 
@@ -30,7 +28,7 @@ def diamond() -> str:
                     "id": name,
                     "inputs": list(src),
                     "outputs": [dst],
-                    "kind": "Pointwise",
+                    "kind": "Map" if len(src) == 1 else "ZipWith",
                     "dtype": "bf16",
                 }
                 for name, src, dst in [("join", "ab", "z"), ("right", "x", "b"), ("left", "x", "a")]
@@ -56,7 +54,11 @@ def test_vector_choices() -> None:
         t.model_copy(update={"memory": MemorySpace.DM, "partitions": (part,)}) for t in plan.tensors
     )
     domain = Domain.of(plan.model_copy(update={"tensors": tensors}))
-    pairs = {(a.op.method, b.op.method) for a, b in sequences(list(domain.rows[:2]))}
+    pairs = {
+        (a.op.method, b.op.method)
+        for first in domain.rows[0]
+        for a, b in Frontier().sequences([(first,), domain.rows[1]])
+    }
     assert pairs == {(a, b) for a in (Method.MAIN, Method.SUB) for b in (Method.MAIN, Method.SUB)}
     assert all(row.resources.sub >= 4.096 for row in domain.rows[0] if row.op.method == Method.SUB)
 
@@ -74,10 +76,11 @@ def test_chip_split(rows: int, split: bool) -> None:
 
 
 def test_cut_cost() -> None:
-    costs = {Arc(0, 1): 5, Arc(1, 2): 3, Arc(0, 2): 10}
-    assert partition(dict.fromkeys(costs, 0), costs.get, 2) == [Arc(0, 1), Arc(1, 2)]
-    del costs[Arc(0, 1)]
-    assert partition({Arc(0, 1): 0, Arc(1, 2): 0, Arc(0, 2): 1}, costs.get, 2) == [Arc(0, 2)]
+    graph = Graph.model_validate_json(diamond())
+    result = synthesize(graph, {})
+    assert len(result.plan.loops) == 1
+    assert result.counts["bounded"] > 0
+    result.verify(graph)
 
 
 @pytest.mark.parametrize("change", ["cycle", "pin", "unknown", "duplicate"])
@@ -125,25 +128,26 @@ def test_fused_pipeline(name: str) -> None:
         assert loop.axis == "KSpan"
         assert all(0 < (loop.tile[a] or 0) < graph.extents[a] for a in ("QTile", "KSpan"))
         assert ops["Score"].method == Method.SWITCH_MAIN
-        for n in ("RaiseMax", "Decay", "ShiftExp"):
-            assert ops[n].method == Method.SUB and isinstance(ops[n].sequence, mp.Shift)
-        assert ops["RaiseMax"].carry and ops["Accumulate"].carry
+        assert ops["Attention_combine_exp"].method == Method.SUB
+        assert {name for o in ops.values() for name in o.carry.values()} == {
+            next(o.outputs[0] for o in ops.values() if o.id == f"Attention_combine_{name}")
+            for name in ("max", "normalizer", "output")
+        }
     else:
         assert 0 < (loop.tile["M"] or 0) < graph.extents["M"]
-        assert {Method.MAIN, Method.SUB} <= {o.method for o in ops.values()}
+        assert loop.clock and loop.clock.ii > 0
         assert all(
             memory[n] == MemorySpace.DM
             for n in ("rms", "norm", "q", "gate", "up", "act", "quant", "down")
         )
     fixed = Plan[Undecided].model_validate_json(result.plan.model_dump_json())
     assert solve(fixed).proof.upper_us == result.proof.upper_us
-    serial = tuple(
-        o.model_copy(update={"sequence": o.sequence.axis})
-        if isinstance(o.sequence, mp.Shift)
-        else o
-        for o in fixed.ops
-    )
-    assert result.proof.upper_us < solve(fixed.model_copy(update={"ops": serial})).proof.upper_us
+    assert loop.clock
+    result.verify(graph)
+    invalid = loop.clock.model_copy(update={"ii": 1})
+    broken = loop.model_copy(update={"clock": invalid})
+    with pytest.raises(PlanError):
+        solve(fixed.model_copy(update={"loops": (broken,)}))
 
 
 def test_integer_crossings() -> None:

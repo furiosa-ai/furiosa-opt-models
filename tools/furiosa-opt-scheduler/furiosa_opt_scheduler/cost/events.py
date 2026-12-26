@@ -12,6 +12,7 @@ class Event:
     coord: Coord
     item: work.Item
     scopes: tuple[str, ...] = ()
+    release: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

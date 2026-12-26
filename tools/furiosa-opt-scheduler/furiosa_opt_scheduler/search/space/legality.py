@@ -172,9 +172,12 @@ class Limits:
             ),
         )
 
-    def reduces(self, src: Placement, dst: Placement, axes: tuple[str, ...]) -> bool:
+    def reduces(
+        self, src: Placement, dst: Placement, axes: tuple[str, ...], local: str | None = None
+    ) -> bool:
         kept = dst.tensor.axes.keys()
-        if (src.space.chip.axes() | src.space.cluster.axes()).intersection(axes):
+        split = src.space.chip.axes() | src.space.cluster.axes()
+        if any(a != local for a in split.intersection(axes)):
             return False
         for a, b in zip(src.space.levels[:3], dst.space.levels[:3], strict=True):
             if a == b:
