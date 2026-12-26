@@ -7,11 +7,12 @@ use furiosa_opt_std::prelude::*;
 use super::{Dm, QuantLaw, ScaleRule};
 use crate::ops::pointwise::Flat;
 use crate::tensor::map::{AxisFactor, ConstMapping};
+use crate::tensor::scaled::ScaleFormat;
 
 /// Bitmask clearing the IEEE-754 FP32 sign bit.
 pub(super) const MAGNITUDE: f32 = f32::from_bits(0x7fff_ffff);
 
-struct FetchWidth<E>(PhantomData<fn() -> E>);
+pub(super) struct FetchWidth<E>(PhantomData<fn() -> E>);
 
 impl<E> Clone for FetchWidth<E> {
     fn clone(&self) -> Self {
@@ -30,7 +31,16 @@ impl<E: M + 'static> AxisName for FetchWidth<E> {
     const SIZE: usize = if E::SIZE.is_multiple_of(16) { 16 } else { 8 };
 }
 
-pub(super) fn encode_bf16<const T: Tu, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>(
+pub(super) fn encode_bf16<
+    const T: Tu,
+    F: ScaleFormat<Code = f8e4m3>,
+    X: M,
+    C: M,
+    S: M,
+    Lead: M,
+    Inner: M + 'static,
+    V: M,
+>(
     tu: &mut TuContext<T>,
     input: DmTensorView<'_, bf16, X, C, S, Pair<Lead, Inner>>,
     scale: &VrfTensor<f32, X, C, S, V>,
@@ -38,7 +48,8 @@ pub(super) fn encode_bf16<const T: Tu, X: M, C: M, S: M, Lead: M, Inner: M + 'st
     const {
         assert!(Inner::SIZE >= 8 && Inner::SIZE.is_multiple_of(8));
     }
-    tu.begin(input)
+    let narrow = tu
+        .begin(input)
         .fetch::<
             m![{ Lead }, { Inner } / ({ Symbol<FetchWidth<Inner>> })],
             m![{ Inner } % ({ Symbol<FetchWidth<Inner>> })],
@@ -47,13 +58,24 @@ pub(super) fn encode_bf16<const T: Tu, X: M, C: M, S: M, Lead: M, Inner: M + 'st
         .collect::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Lead }, { Inner } / 4], m![{ Inner } % 4]>()
-        .vector_fp_div(scale)
-        .vector_widen_concat::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
-        .vector_final()
-        .cast::<f8e4m3, m![{ Inner } % 8 # 32]>()
-        .commit_trim::<m![{ Inner } % 8]>()
-        .commit()
+        .vector_narrow_split::<m![{ Lead }, { Inner } / 4], m![{ Inner } % 4]>();
+    if F::RECIPROCAL {
+        narrow
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+            .vector_widen_concat::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
+            .vector_final()
+            .cast::<f8e4m3, m![{ Inner } % 8 # 32]>()
+            .commit_trim::<m![{ Inner } % 8]>()
+            .commit()
+    } else {
+        narrow
+            .vector_fp_div(scale)
+            .vector_widen_concat::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
+            .vector_final()
+            .cast::<f8e4m3, m![{ Inner } % 8 # 32]>()
+            .commit_trim::<m![{ Inner } % 8]>()
+            .commit()
+    }
 }
 
 pub(super) fn encode_f32<const T: Tu, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>(
@@ -75,6 +97,48 @@ pub(super) fn encode_f32<const T: Tu, X: M, C: M, S: M, Lead: M, Inner: M + 'sta
         .vector_final()
         .cast::<f8e4m3, m![{ Inner } % 8 # 32]>()
         .commit_trim::<m![{ Inner } % 8]>()
+        .commit()
+}
+
+/// Encodes rows of `Chunks * Chunk` elements chunk by chunk, so a chunk's rows end up adjacent.
+pub(super) fn encode_chunks<
+    const T: Tu,
+    X: M,
+    C: M,
+    S: M,
+    Lead: M,
+    Elem: M,
+    Chunks: M,
+    Chunk: M + 'static,
+    V: M,
+>(
+    tu: &mut TuContext<T>,
+    input: &Dm<f32, X, C, S, Pair<Lead, Elem>>,
+    scale: &VrfTensor<f32, X, C, S, V>,
+) -> Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>> {
+    const {
+        assert!(
+            Chunks::SIZE * Chunk::SIZE == Elem::SIZE && Chunk::SIZE.is_multiple_of(8),
+            "chunks must cover the elements in multiples of 8"
+        );
+    }
+    // SAFETY: `Chunks * Chunk == Elem::SIZE` factors the innermost axis in place.
+    let view = unsafe {
+        input
+            .view()
+            .reshape::<X, C, S, m![{ Lead }, { Chunks }, { Chunk }]>()
+    };
+    tu.begin(view)
+        .fetch::<m![{ Chunks }, { Lead }, { Chunk } / 8], m![{ Chunk } % 8]>()
+        .collect::<m![{ Chunks }, { Lead }, { Chunk } / 8], m![{ Chunk } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ Chunks }, { Lead }, { Chunk } / 4], m![{ Chunk } % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+        .vector_widen_concat::<m![{ Chunks }, { Lead }, { Chunk } / 8], m![{ Chunk } % 8]>()
+        .vector_final()
+        .cast::<f8e4m3, m![{ Chunk } % 8 # 32]>()
+        .commit_trim::<m![{ Chunk } % 8]>()
         .commit()
 }
 

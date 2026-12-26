@@ -24,9 +24,9 @@ pub(super) mod plan;
 
 axes![
     Column = 16,
-    Time = 64,
+    WideTime64 = 64,
+    WideTime128 = 128,
     Depth = 5,
-    Quads = 16,
     Quad = 4,
     Eight = 8,
     Lane = 8
@@ -58,22 +58,28 @@ pub(super) const SINKS: usize = Column::SIZE;
 /// A launch's wide rows as items, planned on the host: the launch counts as loop extents and the
 /// tables the wide body reads, its waves `Waves`. [`plan::Plan`] makes the arrays.
 #[derive(DeviceSend)]
-pub(super) struct Wide<KvHeads: AxisName, Head: AxisName, Waves: AxisName> {
-    waves: Value,
-    depth: Value,
-    units: Value,
-    merges: Value,
-    tables: Tables<Waves>,
-    jobs: Jobs<Decodes, Input>,
+pub(super) struct Wide<
+    KvHeads: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Chips: M = Chip,
+    Time: AxisName = WideTime64,
+> {
+    waves: Value<Chips>,
+    depth: Value<Chips>,
+    units: Value<Chips>,
+    merges: Value<Chips>,
+    tables: Tables<Waves, Chips, Time>,
+    jobs: Jobs<Decodes, Input, Chips>,
     /// Each token slice's key positions, which each layer writes for its waves.
-    keys: HbmTensor<i32, Chip, m![Block, Time]>,
+    keys: HbmTensor<i32, Chips, m![Block, Time]>,
     /// Every wave's column limits, a flit a column and each column's waves contiguous, which each
     /// layer writes at once; a launch writes and its chains read only its pairs of waves.
-    limits: Limits<Waves>,
-    geometry: PhantomData<(KvHeads, Head, Waves)>,
+    limits: Limits<Waves, Chips>,
+    geometry: PhantomData<(KvHeads, Head, Waves, Time)>,
 }
 
-type Limits<Waves> = HbmTensor<i32, Chip, m![Column, Waves, 1 # 8]>;
+type Limits<Waves, Chips = Chip> = HbmTensor<i32, Chips, m![Column, Waves, 1 # 8]>;
 
 /// The counts of a [`Wide`], which a launch reads once, at its start.
 #[derive(Clone, Copy)]
@@ -89,26 +95,28 @@ pub(crate) struct Shape {
 /// Each wave's columns: their blocks' pool offsets, filled slots, keys past their own offset, query
 /// and output row offsets, and their item's f32 output and log-sum-exp offsets for a merge.
 #[derive(DeviceSend)]
-pub(crate) struct Tables<Waves: AxisName> {
-    pub entries: HbmTensor<i32, Chip, m![Waves, Time, Column]>,
-    pub lengths: HbmTensor<i32, Chip, m![Waves, Column]>,
-    pub queries: HbmTensor<i32, Chip, m![Waves, Column]>,
-    pub outputs: HbmTensor<i32, Chip, m![Waves, Column]>,
-    pub partials: HbmTensor<i32, Chip, m![Waves, Column]>,
-    pub scales: HbmTensor<i32, Chip, m![Waves, Column]>,
+pub(crate) struct Tables<Waves: AxisName, Chips: M = Chip, Time: AxisName = WideTime64> {
+    pub entries: HbmTensor<i32, Chips, m![Waves, Time, Column]>,
+    pub lengths: HbmTensor<i32, Chips, m![Waves, Column]>,
+    pub queries: HbmTensor<i32, Chips, m![Waves, Column]>,
+    pub outputs: HbmTensor<i32, Chips, m![Waves, Column]>,
+    pub partials: HbmTensor<i32, Chips, m![Waves, Column]>,
+    pub scales: HbmTensor<i32, Chips, m![Waves, Column]>,
 }
 
 /// What a merge reads of each row, a row a flit: its first item, its items, and its index; and
 /// each input's ordinal `q` within its job, for the eight jobs of a tile.
 #[derive(DeviceSend)]
-pub(crate) struct Jobs<Decodes: AxisName, Input: AxisName> {
-    pub firsts: HbmTensor<i32, Chip, m![Decodes, 1 # 8]>,
-    pub counts: HbmTensor<i32, Chip, m![Decodes, 1 # 8]>,
-    pub rows: HbmTensor<i32, Chip, m![Decodes, 1 # 8]>,
-    pub inputs: HbmTensor<i32, Chip, m![{ m![Eight, Input] }, 1 # 8]>,
+pub(crate) struct Jobs<Decodes: AxisName, Input: AxisName, Chips: M = Chip> {
+    pub firsts: HbmTensor<i32, Chips, m![Decodes, 1 # 8]>,
+    pub counts: HbmTensor<i32, Chips, m![Decodes, 1 # 8]>,
+    pub rows: HbmTensor<i32, Chips, m![Decodes, 1 # 8]>,
+    pub inputs: HbmTensor<i32, Chips, m![{ m![Eight, Input] }, 1 # 8]>,
 }
 
-impl<KvHeads: AxisName, Head: AxisName, Waves: AxisName> Wide<KvHeads, Head, Waves> {
+impl<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M, Time: AxisName>
+    Wide<KvHeads, Head, Waves, Chips, Time>
+{
     /// The items whose arrays [`plan::Plan::reads`] lists, as `next` names each in turn.
     pub(super) fn bind(next: &mut impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
         Ok(Self {
@@ -156,12 +164,12 @@ impl<KvHeads: AxisName, Head: AxisName, Waves: AxisName> Wide<KvHeads, Head, Wav
     }
 }
 
-impl<Waves: AxisName> Tables<Waves> {
+impl<Waves: AxisName, Chips: M, Time: AxisName> Tables<Waves, Chips, Time> {
     /// Wave `wave`'s rows of `table`.
     fn wave<Cells: M>(
-        table: &HbmTensor<i32, Chip, m![Waves, { Cells }]>,
+        table: &HbmTensor<i32, Chips, m![Waves, { Cells }]>,
         wave: usize,
-    ) -> HbmTensor<i32, Chip, Cells> {
+    ) -> HbmTensor<i32, Chips, Cells> {
         // SAFETY: one wave's row of a table nothing writes once derived.
         unsafe {
             table
@@ -173,9 +181,9 @@ impl<Waves: AxisName> Tables<Waves> {
 
     /// Waves `2 pair` and `2 pair + 1`'s rows of `table`.
     fn pair<Cells: M>(
-        table: &HbmTensor<i32, Chip, m![Waves, { Cells }]>,
+        table: &HbmTensor<i32, Chips, m![Waves, { Cells }]>,
         pair: usize,
-    ) -> HbmTensor<i32, Chip, m![Waves % 2, { Cells }]> {
+    ) -> HbmTensor<i32, Chips, m![Waves % 2, { Cells }]> {
         // SAFETY: two waves' rows of a table nothing writes once derived.
         unsafe {
             table
@@ -190,20 +198,23 @@ impl<Waves: AxisName> Tables<Waves> {
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
     /// An item tensor on the token slices of a cluster's 16 columns, `E` its elements.
-    pub(super) type WideDm<D: Scalar, E: M> = Self::ItemDm<ColumnSlices<m![Block]>, D, E>;
-    type WideVrf<D: MaterializableScalar, E: M> = Self::ItemVrf<ColumnSlices<m![Block]>, D, E>;
-    type WideInDm = Self::WideDm<bf16, m![Time, KeyValue, KvHeads % ({ Local<KvHeads> }), Head]>;
-    type WideKeys = Self::WideDm<i32, m![Time]>;
+    pub(super) type WideDm<D: Scalar, E: M, Chips: M> =
+        Self::ItemDm<ColumnSlices<m![Block]>, D, E, Chips>;
+    type WideVrf<D: MaterializableScalar, E: M, Chips: M> =
+        Self::ItemVrf<ColumnSlices<m![Block]>, D, E, Chips>;
+    type WideInDm<Kv: Scalar, Chips: M, Time: AxisName> =
+        Self::WideDm<Kv, m![Time, KeyValue, KvHeads % ({ Local<KvHeads> }), Head], Chips>;
+    type WideKeys<Chips: M, Time: AxisName> = Self::WideDm<i32, m![Time], Chips>;
     /// A column's limit on each of its token slices.
-    type WideLimit = Self::WideDm<i32, m![1 # 8]>;
+    type WideLimit<Chips: M> = Self::WideDm<i32, m![1 # 8], Chips>;
     /// Every wave's column limits on each column's first slice.
-    type WideLimits<Waves: AxisName> =
-        DmTensor<i32, Chip, Self::ItemCluster, ColumnSlices<m![1 # 16]>, m![Waves, 1 # 8]>;
+    type WideLimits<Waves: AxisName, Chips: M> =
+        DmTensor<i32, Chips, Self::ItemCluster, ColumnSlices<m![1 # 16]>, m![Waves, 1 # 8]>;
     /// Four consecutive waves' queries, wave `w` at `w % 4`, a (head, group) row a column and token
     /// slice, so a pair of waves arrives while the pair before is read.
-    type WideQueries<Waves: AxisName> = DmTensor<
+    type WideQueries<Waves: AxisName, Chips: M> = DmTensor<
         bf16,
-        Chip,
+        Chips,
         Self::ItemCluster,
         ColumnSlices<m![KvHeads % ({ Local<KvHeads> }) # 4, Groups # 4]>,
         m![Waves % 4, Head],
@@ -211,16 +222,19 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
     /// A slice's query rows: its item's groups of every KV head the slice holds.
     pub(super) type WideRows = m![KvHeads % ({ Local<KvHeads> }), Groups];
     /// Two consecutive waves' rounded rows, wave `w`'s at `w % 2`, stored together.
-    pub(super) type WideRounded<Waves: AxisName> =
-        Self::WideDm<bf16, m![Waves % 2, { Self::WideRows }, Head]>;
+    pub(super) type WideRounded<Waves: AxisName, Chips: M> =
+        Self::WideDm<bf16, m![Waves % 2, { Self::WideRows }, Head], Chips>;
     /// What a merge keeps of a wave: each item's f32 output, mass and largest score.
-    type WideKept = Self::Kept<ColumnSlices<m![Block]>, Self::WideRows>;
-    type WideLocal = Self::WideDm<f32, m![KvHeads % ({ Local<KvHeads> }), Groups, 1 # 8]>;
+    type WideKept<Chips: M> = Self::Kept<ColumnSlices<m![Block]>, Self::WideRows, Chips>;
+    type WideLocal<Chips: M> =
+        Self::WideDm<f32, m![KvHeads % ({ Local<KvHeads> }), Groups, 1 # 8], Chips>;
     /// Each item's f32 output and log-sum-exp, a slot an item, as a merge reads them; a
     /// log-sum-exp's register is stored whole, its lanes named, as a transfer moves whole flits.
-    type WidePartials<Columns: AxisName> = HbmTensor<f32, Chip, m![Columns, KvHeads, Groups, Head]>;
-    type WideScales<Columns: AxisName> = HbmTensor<f32, Chip, m![Columns, KvHeads, Groups, Lane]>;
+    type WidePartials<Columns: AxisName, Chips: M> =
+        HbmTensor<f32, Chips, m![Columns, KvHeads, Groups, Head]>;
+    type WideScales<Columns: AxisName, Chips: M> =
+        HbmTensor<f32, Chips, m![Columns, KvHeads, Groups, Lane]>;
     /// A merge tile: eight jobs by 32 slices, each slice two consecutive inputs of its job.
-    type MergeDm<Input: AxisName, E: M> =
-        DmTensor<f32, Chip, Self::ItemCluster, m![Eight, Input / 2], E>;
+    type MergeDm<Input: AxisName, E: M, Chips: M> =
+        DmTensor<f32, Chips, Self::ItemCluster, m![Eight, Input / 2], E>;
 }

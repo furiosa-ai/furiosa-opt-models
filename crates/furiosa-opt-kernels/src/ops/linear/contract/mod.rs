@@ -20,6 +20,7 @@ mod batched;
 pub mod blocks;
 mod fp8_block;
 mod fp8_channel;
+mod fp8_tensor;
 mod layout;
 mod native;
 pub mod rows;

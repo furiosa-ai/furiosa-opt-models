@@ -8,6 +8,7 @@ use crate::ops::method::{Target, Tdma};
 use crate::ops::normalization::Chunk;
 use crate::ops::normalization::{RowMajor, Spread};
 use crate::ops::reduction::Selected;
+use crate::ops::transfer::InnerTile;
 use crate::specialize::index::store;
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
@@ -21,6 +22,7 @@ use crate::tensor::{
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::{ConstParamTy, PhantomData};
+use std::ops::Range;
 
 const KV_SCATTER_DM_LIMIT: usize = 32 * 1024;
 
@@ -1324,6 +1326,134 @@ impl KvScatter {
             .from_dm_view(&mut device.tdma, token.view());
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn chunk_fp8<
+        R: AxisName,
+        SlotsCap: AxisName,
+        T: AxisName,
+        const N: usize,
+        Heads: AxisName,
+        Head: AxisName,
+        Chips: M + 'static,
+    >(
+        device: &mut Device,
+        layer: &mut Blocks<Heads, Head, f8e4m3, Chips>,
+        entry: usize,
+        slots: &HbmTensor<i32, Chips, m![SlotsCap]>,
+        keys: &KvRows<Chips, R, Heads, Head>,
+        values: &KvRows<Chips, R, Heads, Head>,
+        row: usize,
+    ) {
+        const {
+            assert!(T::SIZE == N && N <= 256);
+            assert!(SlotsCap::SIZE >= R::SIZE);
+            assert!(Head::SIZE > 0 && Head::SIZE.is_multiple_of(16));
+        };
+        // A slice holds one row, whose heads are one run of the cache.
+        let mut token: DmTensor<bf16, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]> =
+            DmTensor::new();
+        // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
+        unsafe {
+            keys.view()
+                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
+                .reshape::<Chips, m![T # R, Heads, Head]>()
+        }
+        .to_dm_view(
+            &mut device.tdma,
+            token
+                .view_mut()
+                .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(0),
+        );
+        // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
+        unsafe {
+            values
+                .view()
+                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
+                .reshape::<Chips, m![T # R, Heads, Head]>()
+        }
+        .to_dm_view(
+            &mut device.tdma,
+            token
+                .view_mut()
+                .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(1),
+        );
+        let cast: DmTensor<f8e4m3, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]> =
+            device
+                .main
+                .begin(token.view())
+                .fetch::<m![KeyValue, Heads, Head / 16], m![Head % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![KeyValue, Heads, Head / 8], m![Head % 8]>()
+                .cast::<f8e4m3, m![Head % 8 # 32]>()
+                .commit_trim::<m![Head % 8]>()
+                .commit();
+        // SAFETY: the immutable window contains the chunk's slots in row order.
+        let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
+            slots
+                .view()
+                .tile::<m![SlotsCap], N, m![SlotsCap = { N } # SlotsCap]>(row)
+                .reshape::<Chips, m![T # SlotsCap]>()
+                .alias()
+        };
+        // SAFETY: host slots are distinct within the layer's allocated block range.
+        unsafe {
+            layer
+                .tokens
+                .scatter::<m![Block], m![KeyValue, Heads, Head]>()
+                .entry(entry)
+                .by_byte_offsets::<m![T]>(destination.view())
+                .unchecked()
+                .from_dm_view(&mut device.tdma, cast.view());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn level_fp8<
+        R: AxisName,
+        SlotsCap: AxisName,
+        T: AxisName,
+        const N: usize,
+        const PREV_N: usize,
+        Heads: AxisName,
+        Head: AxisName,
+        Chips: M + 'static,
+    >(
+        device: &mut Device,
+        layer: &mut Blocks<Heads, Head, f8e4m3, Chips>,
+        entry: usize,
+        slots: &HbmTensor<i32, Chips, m![SlotsCap]>,
+        keys: &KvRows<Chips, R, Heads, Head>,
+        values: &KvRows<Chips, R, Heads, Head>,
+        base: usize,
+        live: usize,
+    ) -> usize {
+        if const { R::SIZE >= N && Self::fits(N, Heads::SIZE, Head::SIZE) } {
+            let max_tiles = const {
+                if PREV_N > 0 && R::SIZE >= PREV_N && Self::fits(PREV_N, Heads::SIZE, Head::SIZE) {
+                    PREV_N / N - 1
+                } else {
+                    R::SIZE / N
+                }
+            };
+            for tile in 0..max_tiles {
+                if base + (tile + 1) * N <= live {
+                    Self::chunk_fp8::<R, SlotsCap, T, N, Heads, Head, Chips>(
+                        device,
+                        layer,
+                        entry,
+                        slots,
+                        keys,
+                        values,
+                        base + tile * N,
+                    );
+                }
+            }
+            base + ((live - base) / N) * N
+        } else {
+            base
+        }
+    }
+
     fn level<
         R: AxisName,
         T: AxisName,
@@ -1508,6 +1638,158 @@ impl<
             },
         );
         cache
+    }
+}
+
+/// Writes the live rows `.1` of layer `.0`.
+impl<
+    'a,
+    'k,
+    'v,
+    R: AxisName,
+    SlotsCap: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    Chips: M + 'static,
+>
+    Module<(
+        attention::full::paged::LayerPool<'a, Heads, Head, f8e4m3, Chips>,
+        &HbmTensor<i32, Chips, m![SlotsCap]>,
+        (
+            &'k HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+            &'v HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+        ),
+        (usize, Range<usize>),
+    )> for Scatter
+{
+    type Output = attention::full::paged::LayerPool<'a, Heads, Head, f8e4m3, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (pool, slots, (keys, values), (layer, live)): (
+            attention::full::paged::LayerPool<'a, Heads, Head, f8e4m3, Chips>,
+            &HbmTensor<i32, Chips, m![SlotsCap]>,
+            (
+                &'k HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+                &'v HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+            ),
+            (usize, Range<usize>),
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Heads::SIZE > 0 && 256_usize.is_multiple_of(Heads::SIZE),
+                "Blocks KV Scatter requires Heads to divide 256"
+            );
+            assert!(
+                R::SIZE > 0 && SlotsCap::SIZE >= R::SIZE && Head::SIZE > 0,
+                "Blocks KV Scatter requires positive R <= SlotsCap and Head"
+            );
+        }
+        let entry = layer * pool.stride;
+        let (start, live) = (live.start, live.end.min(R::SIZE));
+        let base = KvScatter::level_fp8::<R, SlotsCap, axis::Rows<256>, 256, 0, Heads, Head, Chips>(
+            device,
+            pool.blocks,
+            entry,
+            slots,
+            keys,
+            values,
+            start,
+            live,
+        );
+        let base = KvScatter::level_fp8::<R, SlotsCap, axis::Rows<64>, 64, 256, Heads, Head, Chips>(
+            device,
+            pool.blocks,
+            entry,
+            slots,
+            keys,
+            values,
+            base,
+            live,
+        );
+        let base = KvScatter::level_fp8::<R, SlotsCap, axis::Rows<16>, 16, 64, Heads, Head, Chips>(
+            device,
+            pool.blocks,
+            entry,
+            slots,
+            keys,
+            values,
+            base,
+            live,
+        );
+        let base = KvScatter::level_fp8::<R, SlotsCap, axis::Rows<4>, 4, 16, Heads, Head, Chips>(
+            device,
+            pool.blocks,
+            entry,
+            slots,
+            keys,
+            values,
+            base,
+            live,
+        );
+        let _ = KvScatter::level_fp8::<R, SlotsCap, Single, 1, 4, Heads, Head, Chips>(
+            device,
+            pool.blocks,
+            entry,
+            slots,
+            keys,
+            values,
+            base,
+            live,
+        );
+        pool
+    }
+}
+
+/// Writes row tile `.1` of layer `.0`, all of whose rows are live.
+impl<
+    'a,
+    'k,
+    'v,
+    R: AxisName,
+    SlotsCap: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    Chips: M + 'static,
+>
+    Module<(
+        attention::full::paged::LayerPool<'a, Heads, Head, f8e4m3, Chips>,
+        &HbmTensor<i32, Chips, m![SlotsCap]>,
+        (
+            &'k HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+            &'v HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+        ),
+        (usize, InnerTile<256>),
+    )> for Scatter
+{
+    type Output = attention::full::paged::LayerPool<'a, Heads, Head, f8e4m3, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (pool, slots, (keys, values), (layer, InnerTile(tile))): (
+            attention::full::paged::LayerPool<'a, Heads, Head, f8e4m3, Chips>,
+            &HbmTensor<i32, Chips, m![SlotsCap]>,
+            (
+                &'k HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+                &'v HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+            ),
+            (usize, InnerTile<256>),
+        ),
+    ) -> Self::Output {
+        let entry = layer * pool.stride;
+        KvScatter::chunk_fp8::<R, SlotsCap, axis::Rows<256>, 256, Heads, Head, Chips>(
+            device,
+            pool.blocks,
+            entry,
+            slots,
+            keys,
+            values,
+            tile * 256,
+        );
+        pool
     }
 }
 

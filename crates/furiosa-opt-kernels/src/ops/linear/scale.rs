@@ -10,7 +10,10 @@ use crate::ops::pointwise::cast::Finite;
 use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::scaled::{Fp8Channel, ScaleFormat};
 
-use pass::{MAGNITUDE, encode_bf16, encode_f32, magnitude_compact, scale_amax, scale_bf16};
+use pass::{
+    FetchWidth, MAGNITUDE, encode_bf16, encode_chunks, encode_f32, magnitude_compact, scale_amax,
+    scale_bf16,
+};
 
 mod pass;
 mod quantize;
@@ -59,7 +62,8 @@ impl<F: ScaleFormat, Dst, Exec> Scale<F, Dst, Exec> {
     }
 }
 
-/// Divides BF16 inputs by a caller-supplied VRF scale and casts to `F::Code`.
+/// Scales inputs by a caller-supplied VRF scale, or its reciprocal if `F` says so, and casts to
+/// `F::Code`.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Encode<F: ScaleFormat, Dst, Exec = Direct<Main>>(Marker<F, Dst, Exec>);
 
@@ -206,8 +210,12 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
         let view = unsafe { input.view().reshape::<X, C, S, m![1, A]>() };
         // SAFETY: inverse of the unit leading axis above.
         unsafe {
-            encode_bf16::<{ Tu::Main }, X, C, S, m![1], Symbol<A>, V>(&mut device.main, view, scale)
-                .reshape()
+            encode_bf16::<{ Tu::Main }, F, X, C, S, m![1], Symbol<A>, V>(
+                &mut device.main,
+                view,
+                scale,
+            )
+            .reshape()
         }
     }
 }
@@ -232,13 +240,17 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
         let view = unsafe { input.view().reshape::<X, C, S, m![1, A]>() };
         // SAFETY: inverse of the unit leading axis above.
         unsafe {
-            encode_bf16::<{ Tu::Sub }, X, C, S, m![1], Symbol<A>, V>(&mut device.sub, view, scale)
-                .reshape()
+            encode_bf16::<{ Tu::Sub }, F, X, C, S, m![1], Symbol<A>, V>(
+                &mut device.sub,
+                view,
+                scale,
+            )
+            .reshape()
         }
     }
 }
 
-impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>
+impl<'a, 'b, F: ScaleFormat<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>
     Module<(
         &'a Dm<bf16, X, C, S, Pair<Lead, Inner>>,
         &'b VrfTensor<f32, X, C, S, V>,
@@ -254,11 +266,11 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + '
             &'b VrfTensor<f32, X, C, S, V>,
         ),
     ) -> Self::Output {
-        encode_bf16(&mut device.main, input.view(), scale)
+        encode_bf16::<{ Tu::Main }, F, _, _, _, _, _, _>(&mut device.main, input.view(), scale)
     }
 }
 
-impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>
+impl<'a, 'b, F: ScaleFormat<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>
     Module<(
         &'a Dm<bf16, X, C, S, Pair<Lead, Inner>>,
         &'b VrfTensor<f32, X, C, S, V>,
@@ -274,7 +286,7 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + '
             &'b VrfTensor<f32, X, C, S, V>,
         ),
     ) -> Self::Output {
-        encode_bf16(&mut device.sub, input.view(), scale)
+        encode_bf16::<{ Tu::Sub }, F, _, _, _, _, _, _>(&mut device.sub, input.view(), scale)
     }
 }
 
@@ -367,5 +379,142 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + '
         ),
     ) -> Self::Output {
         encode_f32(&mut device.sub, input.view(), scale)
+    }
+}
+
+/// The scale is the product of two registers.
+impl<
+    'a,
+    'b,
+    'c,
+    F: ScaleFormat<Code = f8e4m3>,
+    X: M,
+    C: M,
+    S: M,
+    Lead: M,
+    Inner: M + 'static,
+    V0: M,
+    V1: M,
+>
+    Module<(
+        &'a Dm<bf16, X, C, S, Pair<Lead, Inner>>,
+        &'b VrfTensor<f32, X, C, S, V0>,
+        &'c VrfTensor<f32, X, C, S, V1>,
+    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>, Direct<Main>>
+{
+    type Output = Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, s0, s1): (
+            &'a Dm<bf16, X, C, S, Pair<Lead, Inner>>,
+            &'b VrfTensor<f32, X, C, S, V0>,
+            &'c VrfTensor<f32, X, C, S, V1>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                F::RECIPROCAL && Inner::SIZE >= 8 && Inner::SIZE.is_multiple_of(8),
+                "3-operand Encode requires a reciprocal scale and 8-aligned Inner"
+            );
+        }
+        device
+            .main
+            .begin(input.view())
+            .fetch::<
+                m![{ Lead }, { Inner } / ({ Symbol<FetchWidth<Inner>> })],
+                m![{ Inner } % ({ Symbol<FetchWidth<Inner>> })],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Lead }, { Inner } / 4], m![{ Inner } % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), s0)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), s1)
+            .vector_widen_concat::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
+            .vector_final()
+            .cast::<f8e4m3, m![{ Inner } % 8 # 32]>()
+            .commit_trim::<m![{ Inner } % 8]>()
+            .commit()
+    }
+}
+
+impl<
+    'a,
+    'b,
+    F: ScaleFormat<Code = f8e4m3>,
+    X: M,
+    C: M,
+    S: M,
+    Lead: M,
+    K: M,
+    N: Count,
+    Chunks: M,
+    Chunk: M + 'static,
+    V: M,
+>
+    Module<(
+        &'a Dm<f32, X, C, S, Pair<Lead, Modulo<K, N>>>,
+        &'b VrfTensor<f32, X, C, S, V>,
+    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>>, Direct<Main>>
+{
+    type Output = Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, scale): (
+            &'a Dm<f32, X, C, S, Pair<Lead, Modulo<K, N>>>,
+            &'b VrfTensor<f32, X, C, S, V>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                F::RECIPROCAL,
+                "repacking Encode requires a reciprocal scale"
+            )
+        };
+        encode_chunks(&mut device.main, input, scale)
+    }
+}
+
+impl<
+    'a,
+    'b,
+    F: ScaleFormat<Code = f8e4m3>,
+    X: M,
+    C: M,
+    S: M,
+    Lead: M,
+    K: M,
+    N: Count,
+    Chunks: M,
+    Chunk: M + 'static,
+    V: M,
+>
+    Module<(
+        &'a Dm<f32, X, C, S, Pair<Lead, Modulo<K, N>>>,
+        &'b VrfTensor<f32, X, C, S, V>,
+    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>>, Direct<Sub>>
+{
+    type Output = Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, scale): (
+            &'a Dm<f32, X, C, S, Pair<Lead, Modulo<K, N>>>,
+            &'b VrfTensor<f32, X, C, S, V>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                F::RECIPROCAL,
+                "repacking Encode requires a reciprocal scale"
+            )
+        };
+        encode_chunks(&mut device.sub, input, scale)
     }
 }

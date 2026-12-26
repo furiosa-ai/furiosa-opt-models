@@ -2,15 +2,17 @@
 
 use furiosa_opt_std::prelude::*;
 
-use self::axis::{LeadingAxis, MatchedInner, ReadTile, TileRows, Tiles, WriteTile};
+use self::axis::{MatchedInner, ReadTile, TileRows, Tiles, WriteTile};
 use super::{Transfer, check_dm_bounds};
 use crate::Module;
 use crate::ops::method::Tdma;
 use crate::tensor::map::ConstMapping;
 
+pub use axis::LeadingAxis;
 pub use nested::InnerTile;
 
 mod axis;
+mod elem;
 mod nested;
 mod run;
 

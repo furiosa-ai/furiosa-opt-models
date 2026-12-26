@@ -18,6 +18,8 @@ pub trait ScaleFormat: sealed::Sealed + Copy + Default + 'static {
     type Scale: MaterializableScalar;
     /// Elements per scale group (`0` denotes per-channel scaling across the full reduction axis).
     const GROUP: usize;
+    /// Whether encoding multiplies by a reciprocal scale instead of dividing by the scale.
+    const RECIPROCAL: bool = false;
 }
 
 /// FP8 E4M3 codes with FP32 scales per 128-element block.
@@ -28,12 +30,17 @@ pub struct Fp8Block;
 #[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
 pub struct Fp8Channel;
 
+/// FP8 E4M3 codes under one static FP32 per-tensor scale.
+#[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
+pub struct Fp8Tensor;
+
 /// NVFP4 E2M1 codes with FP8 E4M3 scales per 16-element block.
 #[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
 pub struct NvFp4;
 
 impl sealed::Sealed for Fp8Block {}
 impl sealed::Sealed for Fp8Channel {}
+impl sealed::Sealed for Fp8Tensor {}
 impl sealed::Sealed for NvFp4 {}
 
 impl ScaleFormat for Fp8Block {
@@ -46,6 +53,13 @@ impl ScaleFormat for Fp8Channel {
     type Code = f8e4m3;
     type Scale = f32;
     const GROUP: usize = 0;
+}
+
+impl ScaleFormat for Fp8Tensor {
+    type Code = f8e4m3;
+    type Scale = f32;
+    const GROUP: usize = 0;
+    const RECIPROCAL: bool = true;
 }
 
 impl ScaleFormat for NvFp4 {

@@ -5,11 +5,14 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub use collective::{
-    AllGather, AllToAll, ChipPermutation, ClusterSwap, Cross4, Peer, Swap2, Swap4, TileWindow,
+    AllGather, AllToAll, ChipPermutation, ChipShard, ClusterSwap, Cross4, Peer, SlicePrefix, Swap2,
+    Swap4, TileWindow,
 };
+pub use halves::{Halves, LandHalves, SendHalves, SplitHalves};
+pub use place::{LandTile, LoadTile, StageTile, StoreTile};
 pub use quantize::QuantCodes;
 pub use route::{AlignSlice, Route, route, switch_config};
-pub use tile::InnerTile;
+pub use tile::{InnerTile, LeadingAxis};
 
 use crate::Module;
 use crate::ops::method::{Tdma, TransferMethod};
@@ -21,6 +24,8 @@ use register::check_vrf;
 
 mod chunk;
 mod collective;
+mod halves;
+mod place;
 mod quantize;
 mod register;
 pub mod route;

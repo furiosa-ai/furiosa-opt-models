@@ -4,6 +4,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+use super::outer::{OuterJoined, joins_outer};
 use super::{AllGather, AllToAll, EveryChip, TileWindow};
 use crate::Module;
 use crate::ops::method::{Pdma, Tdma, TransferMethod};
@@ -38,6 +39,10 @@ where
         let mut dst = HbmTensor::new();
         if const { HbmElem::MAP.contains_map(SrcChips::MAP) } {
             gather_hbm::<_, _, _, _, _, _, _, HbmElem>(device, input, &mut dst);
+        } else if const { joins_outer::<SrcChips, Cluster, Slice, Elem, HbmElem>() } {
+            gather_hbm::<_, _, _, _, _, _, _, OuterJoined<SrcChips, Cluster, Slice, Elem, HbmElem>>(
+                device, input, &mut dst,
+            );
         } else {
             type Joined<X, C, S, E, H> = m![
                 { H } / ({ Symbol<JoinTail<X, C, S, E, H>> }),
@@ -265,7 +270,7 @@ impl<
         X::SIZE * JoinHalf::<X, C, S, E, H>::SIZE * JoinInner::<X, C, S, E, H>::SIZE;
 }
 
-trait HbmDma: TransferMethod {
+pub(super) trait HbmDma: TransferMethod {
     fn copy<D: MaterializableScalar, SX: M, SE: M, DX: M, DE: M>(
         device: &mut Device,
         src: HbmTensorView<'_, D, SX, SE>,
