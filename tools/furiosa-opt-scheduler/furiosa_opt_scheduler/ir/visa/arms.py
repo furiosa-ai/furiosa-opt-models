@@ -1,9 +1,44 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+
+from ...result import Err, Ok, Result
 from ..mapping import Scalar, coalesced_run, contiguous_run
+from .control import Binary, Const, parse_expr
+from .control_eval import eval_expr
+from .program_tree import Extent
 from .schema import RawFor, RawForBound, RawIntConst, RawVisaShape, VisaAxisLevel
 
-__all__ = ["write_burst", "for_static_trips"]
+__all__ = ["write_burst", "for_static_trips", "loop_bounds"]
+
+
+def loop_bounds(
+    raw: RawFor, trips: Mapping[int, int], scalars: Mapping[int, int], enclosing: set[int]
+) -> Result[tuple[int, int, Extent | None], str]:
+    begin = parse_expr(raw.begin)
+    start = begin.value if isinstance(begin, Const) else 0
+    extent = parse_expr(raw.extent)
+    count = for_static_trips(raw)
+    if count is not None and (raw.extent is None or isinstance(extent, Const)):
+        return Ok((start, count, None))
+    span = for_static_trips(raw.model_copy(update={"extent": None}))
+    bound = trips.get(raw.variable) if raw.variable is not None else None
+    expr = extent if raw.extent is not None else parse_expr(raw.end)
+    if bound is None and expr is not None:
+        result = eval_expr(expr, scalars)
+        if isinstance(result, Ok):
+            bound = result.value if extent is not None else max(0, result.value - start)
+        elif result.error.site in enclosing:
+            deferred = Extent(
+                expr if extent is not None else Binary("Sub", expr, Const(start)), span
+            )
+            return Ok((start, 0, deferred))
+        else:
+            return Err(f"loop variable {raw.variable}: {result.error.reason}")
+    if bound is None or bound < 0 or (span is not None and bound > span):
+        limit = "unknown" if span is None else span
+        return Err(f"loop variable {raw.variable}: trips {bound} for range {limit}")
+    return Ok((start, bound, None))
 
 
 def for_static_trips(loop: RawFor) -> int | None:
