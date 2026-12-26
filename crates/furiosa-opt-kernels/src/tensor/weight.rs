@@ -1,6 +1,7 @@
 //! Retained parameter tensors.
 
 use core::borrow::Borrow;
+use core::fmt;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -38,6 +39,14 @@ impl<S: M, Chips: M, T> Weight<S, Chips, T> {
         T: Borrow<HbmTensor<bf16, Chips, S>>,
     {
         self.tensor.borrow()
+    }
+}
+
+impl<S: M, Chips: M, T: fmt::Debug> fmt::Debug for Weight<S, Chips, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Weight")
+            .field("tensor", &self.tensor)
+            .finish()
     }
 }
 

@@ -1,9 +1,10 @@
 //! One retained pipeline owner with exclusive, separately owned request state.
 
 use super::{
-    audio, cache, condition, condition::Conditioner, denoiser, load_error_to_io, memory, request,
-    text, video, weights,
+    audio, cache, condition, condition::Conditioner, denoiser, memory, request, text, video,
+    weights,
 };
+use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::upload;
 use crate::model::diffusion::{SharedDevice, block_on};
@@ -44,12 +45,13 @@ impl<
         prepared: weights::Prepared,
         device: SharedDevice,
         limits: text::Limits,
-    ) -> io::Result<Arc<Self>> {
+    ) -> Result<Arc<Self>, Error> {
         if prepared.text.capacity() != N {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "prepared encoder capacity differs from the compiled pipeline",
-            ));
+            )
+            .into());
         }
         let capacity = Capacity::new(N)?;
         let envelope = Envelope::<R, K>::new(capacity)?;
@@ -61,17 +63,18 @@ impl<
             audio: host_audio,
             text,
         } = prepared;
-        let denoiser_weights = Arc::new(device.with_device(|device| {
-            upload::<model_denoiser::Denoiser>(&host_denoiser, device).map_err(load_error_to_io)
-        })?);
+        let denoiser_weights =
+            Arc::new(device.with_device(|device| {
+                upload::<model_denoiser::Denoiser>(&host_denoiser, device)
+            })?);
         drop(host_denoiser);
-        let video_weights = Arc::new(device.with_device(|device| {
-            upload::<model_video::Decoder>(&host_video, device).map_err(load_error_to_io)
-        })?);
+        let video_weights = Arc::new(
+            device.with_device(|device| upload::<model_video::Decoder>(&host_video, device))?,
+        );
         drop(host_video);
-        let audio_weights = Arc::new(device.with_device(|device| {
-            upload::<model_audio::Decoder>(&host_audio, device).map_err(load_error_to_io)
-        })?);
+        let audio_weights = Arc::new(
+            device.with_device(|device| upload::<model_audio::Decoder>(&host_audio, device))?,
+        );
         drop(host_audio);
         let conditioner = Conditioner::new(Arc::clone(&denoiser_weights), device.clone())?;
         let denoiser = denoiser::Denoiser::new(denoiser_weights, device.clone())?;
@@ -135,17 +138,17 @@ impl<
     pub(super) async fn prepare_text(
         &self,
         tokens: &[i32],
-    ) -> io::Result<(text::Prepared, tokio::sync::OwnedMutexGuard<()>)> {
+    ) -> Result<(text::Prepared, tokio::sync::OwnedMutexGuard<()>), Error> {
         let lease = Arc::clone(&self.active).lock_owned().await;
         Ok((self.encoder.prepare(tokens)?, lease))
     }
 
-    pub(super) async fn encode(&self, prepared: text::Prepared) -> io::Result<text::Output> {
+    pub(super) async fn encode(&self, prepared: text::Prepared) -> Result<text::Output, Error> {
         self.encoder.encode(prepared).await
     }
 
     /// One batched download of the first replica, after final readers and streamed copies retire.
-    pub(super) fn download_encoded(&self, rows: Vec<HbmBuffer>) -> io::Result<Vec<bf16>> {
+    pub(super) fn download_encoded(&self, rows: Vec<HbmBuffer>) -> Result<Vec<bf16>, Error> {
         let bytes_per_row = Condition::SIZE * std::mem::size_of::<bf16>();
         let mut bytes = vec![0_u8; rows.len() * bytes_per_row];
         self.device.with_device(|device| {
@@ -156,7 +159,8 @@ impl<
             let copies = sources
                 .into_iter()
                 .zip(bytes.chunks_exact_mut(bytes_per_row));
-            block_on(device.pdma.to_host(copies).into_future()).map_err(io::Error::other)
+            block_on(device.pdma.to_host(copies).into_future()).map_err(io::Error::other)?;
+            Ok(())
         })?;
         Ok(bytes
             .chunks_exact(2)
@@ -172,7 +176,7 @@ impl<
         plan: Plan,
         positions: &[[f64; 3]],
         encoded: &[bf16],
-    ) -> io::Result<Request<N, R, K, T, A, V>> {
+    ) -> Result<Request<N, R, K, T, A, V>, Error> {
         let lease = Arc::clone(&self.active).lock_owned().await;
         let prepared = request::Prepared::<R, K, T, A, V>::new(
             &self.envelope,
@@ -185,13 +189,13 @@ impl<
             let buffer = block_on(source.to_hbm(&mut device.pdma).into_future())
                 .map_err(io::Error::other)?;
             let bytes = Condition::SIZE * std::mem::size_of::<bf16>();
-            (0..plan.text_tokens())
+            Ok((0..plan.text_tokens())
                 .map(|row| {
                     buffer
                         .alias(row * bytes..(row + 1) * bytes)
                         .map_err(io::Error::other)
                 })
-                .collect::<io::Result<Vec<_>>>()
+                .collect::<io::Result<Vec<_>>>()?)
         })?;
         self.finish_preparation(lease, prepared, encoded).await
     }
@@ -201,7 +205,7 @@ impl<
         lease: tokio::sync::OwnedMutexGuard<()>,
         prepared: request::Prepared<R, K, T, A, V>,
         encoded: Vec<HbmBuffer>,
-    ) -> io::Result<Request<N, R, K, T, A, V>> {
+    ) -> Result<Request<N, R, K, T, A, V>, Error> {
         let plan = prepared.plan();
         // Encoder caches and streamed copies have retired. Only its completed output rows
         // coexist with conditioning metadata; joint transports never burden the encoder probe.
@@ -221,28 +225,34 @@ impl<
     pub(super) async fn prepare_video(
         &self,
         input: video::Input,
-    ) -> io::Result<(video::Prepared, tokio::sync::OwnedMutexGuard<()>)> {
+    ) -> Result<(video::Prepared, tokio::sync::OwnedMutexGuard<()>), Error> {
         let lease = Arc::clone(&self.active).lock_owned().await;
         Ok((self.video.prepare(input).await?, lease))
     }
 
-    pub(super) async fn decode_video(&self, input: video::Prepared) -> io::Result<video::Decoding> {
+    pub(super) async fn decode_video(
+        &self,
+        input: video::Prepared,
+    ) -> Result<video::Decoding, Error> {
         self.video.decode(input).await
     }
 
-    pub(super) async fn finish_video(&self, stream: video::Decoding) -> io::Result<Vec<f32>> {
+    pub(super) async fn finish_video(&self, stream: video::Decoding) -> Result<Vec<f32>, Error> {
         stream.to_host(&self.video).await
     }
 
     pub(super) async fn prepare_audio(
         &self,
         input: audio::Latents<'_>,
-    ) -> io::Result<(audio::Prepared, tokio::sync::OwnedMutexGuard<()>)> {
+    ) -> Result<(audio::Prepared, tokio::sync::OwnedMutexGuard<()>), Error> {
         let lease = Arc::clone(&self.active).lock_owned().await;
         Ok((self.audio.prepare(input).await?, lease))
     }
 
-    pub(super) async fn decode_audio(&self, input: audio::Prepared) -> io::Result<audio::Output> {
+    pub(super) async fn decode_audio(
+        &self,
+        input: audio::Prepared,
+    ) -> Result<audio::Output, Error> {
         self.audio.decode(input).await
     }
 }
@@ -309,7 +319,7 @@ impl<
         times: denoiser::Times,
         video: denoiser::Video<V>,
         audio: denoiser::Audio<A>,
-    ) -> io::Result<super::flight::Flight<denoiser::Workspace<R, K, T, A, V>>> {
+    ) -> Result<super::flight::Flight<denoiser::Workspace<R, K, T, A, V>>, Error> {
         self.owner
             .denoiser
             .forward(Arc::clone(&self.state), times, video, audio)
@@ -319,7 +329,7 @@ impl<
     /// The policy follows the completed probe. The result retains pending cache readers, and
     /// the runtime publishes its cache only after successful host conversion.
     pub(super) async fn forward_cached<
-        F: FnMut(Option<cache::Statistics>) -> io::Result<bool> + Send,
+        F: FnMut(Option<cache::Statistics>) -> Result<bool, Error> + Send,
     >(
         &mut self,
         times: denoiser::Times,
@@ -327,10 +337,13 @@ impl<
         audio: denoiser::Audio<A>,
         previous: Option<Arc<cache::Retained<R>>>,
         decide: F,
-    ) -> io::Result<(
-        super::flight::Flight<cache::Workspace<R, K, T, A, V>>,
-        Arc<cache::Retained<R>>,
-    )> {
+    ) -> Result<
+        (
+            super::flight::Flight<cache::Workspace<R, K, T, A, V>>,
+            Arc<cache::Retained<R>>,
+        ),
+        Error,
+    > {
         self.owner
             .denoiser
             .forward_cached(

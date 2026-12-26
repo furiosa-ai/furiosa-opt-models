@@ -2,22 +2,43 @@
 //! [`Classifier`] serves sequence scoring, each validating config in `Storage`, staging weights in
 //! `Host`, and serving `forward` calls in `Hbm`.
 
-use super::{Batch, Cache, Config, Decoder, Options, Output};
+use super::{Adapter, Batch, Cache, Config, Decoder, Loader, Options, Output};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_std::prelude::Device;
+use std::fmt;
 
 /// Causal language model root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
 pub struct CausalLM<M = Hbm> {
     decoder: Decoder<M>,
-    config: Config,
+}
+
+impl<M> fmt::Debug for CausalLM<M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CausalLM")
+            .field("decoder", &self.decoder)
+            .finish()
+    }
 }
 
 impl<M> CausalLM<M> {
     /// Capabilities and compiled limits of this causal language model.
     pub fn config(&self) -> &Config {
-        &self.config
+        self.decoder.config()
+    }
+
+    /// Loader of the LoRA adapters this model's calls run with, or `None` for a model that runs
+    /// none.
+    pub fn adapters(&self) -> Option<Loader> {
+        self.decoder.adapters()
+    }
+
+    /// Open `checkpoint` in `Storage` as a memory-typed LoRA adapter for this causal language
+    /// model without opening a device.
+    pub fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error> {
+        self.decoder.open_adapter(checkpoint)
     }
 
     /// Underlying decoder root backing this causal language model.
@@ -37,15 +58,13 @@ impl CausalLM<Storage> {
                 reason: "checkpoint does not serve a causal language model".into(),
             });
         }
-        let config = decoder.config().clone();
-        Ok(Self { decoder, config })
+        Ok(Self { decoder })
     }
 
     /// Stage this causal language model's weights from its checkpoint into host memory.
     pub fn to_host(&self) -> Result<CausalLM<Host>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.to_host()?,
-            config: self.config.clone(),
         })
     }
 
@@ -53,7 +72,6 @@ impl CausalLM<Storage> {
     pub fn to_hbm(&self, device: &mut Device) -> Result<CausalLM<Hbm>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.to_hbm(device)?,
-            config: self.config.clone(),
         })
     }
 }
@@ -63,7 +81,6 @@ impl CausalLM<Host> {
     pub fn to_hbm(&self, device: &mut Device) -> Result<CausalLM<Hbm>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.to_hbm(device)?,
-            config: self.config.clone(),
         })
     }
 
@@ -72,7 +89,6 @@ impl CausalLM<Host> {
     pub fn replace(&self, delta: &Checkpoint) -> Result<CausalLM<Host>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.replace(delta)?,
-            config: self.config.clone(),
         })
     }
 
@@ -87,7 +103,6 @@ impl CausalLM<Hbm> {
     pub fn to_host(&self, device: &mut Device) -> Result<CausalLM<Host>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.to_host(device)?,
-            config: self.config.clone(),
         })
     }
 
@@ -96,7 +111,6 @@ impl CausalLM<Hbm> {
     pub fn replace(&self, device: &mut Device, delta: &Checkpoint) -> Result<CausalLM<Hbm>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.replace(device, delta)?,
-            config: self.config.clone(),
         })
     }
 
@@ -116,56 +130,31 @@ impl CausalLM<Hbm> {
     }
 }
 
-/// Sequence classifier configuration types.
-pub mod classifier {
-    use crate::model::decoder::{self, cache::Spec};
-
-    /// Capabilities, compiled limits, and label count of a [`super::Classifier`].
-    #[non_exhaustive]
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Config {
-        pub chips: usize,
-        pub context: usize,
-        pub tokens: usize,
-        pub chunk: usize,
-        pub shared: usize,
-        pub positions: Option<usize>,
-        pub overrides: Option<usize>,
-        pub taps: Vec<usize>,
-        pub cache: Spec,
-        pub adapters: usize,
-        pub num_labels: usize,
-    }
-
-    impl Config {
-        pub(super) fn from_decoder(config: &decoder::Config, num_labels: usize) -> Self {
-            Self {
-                chips: config.chips,
-                context: config.context,
-                tokens: config.tokens,
-                chunk: config.chunk,
-                shared: config.shared,
-                positions: config.positions,
-                overrides: config.overrides,
-                taps: config.taps.clone(),
-                cache: config.cache.clone(),
-                adapters: config.adapters,
-                num_labels,
-            }
-        }
-    }
-}
-
 /// Sequence classifier root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
 pub struct Classifier<M = Hbm> {
     decoder: Decoder<M>,
-    config: classifier::Config,
+}
+
+impl<M> fmt::Debug for Classifier<M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Classifier")
+            .field("decoder", &self.decoder)
+            .finish()
+    }
 }
 
 impl<M> Classifier<M> {
-    /// Capabilities, compiled limits, and label count of this sequence classifier.
-    pub fn config(&self) -> &classifier::Config {
-        &self.config
+    /// Capabilities and compiled limits of this sequence classifier.
+    pub fn config(&self) -> &Config {
+        self.decoder.config()
+    }
+
+    /// Labels each kept row is scored on.
+    pub fn num_labels(&self) -> usize {
+        self.config()
+            .num_labels
+            .unwrap_or_else(|| unreachable!("a score-output decoder holds its label count"))
     }
 
     /// Underlying decoder root backing this sequence classifier.
@@ -185,19 +174,13 @@ impl Classifier<Storage> {
                 reason: "checkpoint does not serve a sequence classifier".into(),
             });
         }
-        let num_labels = decoder
-            .config()
-            .num_labels
-            .expect("score-output decoder resolves num_labels at open");
-        let config = classifier::Config::from_decoder(decoder.config(), num_labels);
-        Ok(Self { decoder, config })
+        Ok(Self { decoder })
     }
 
     /// Stage this sequence classifier's weights from its checkpoint into host memory.
     pub fn to_host(&self) -> Result<Classifier<Host>, Error> {
         Ok(Classifier {
             decoder: self.decoder.to_host()?,
-            config: self.config.clone(),
         })
     }
 
@@ -205,7 +188,6 @@ impl Classifier<Storage> {
     pub fn to_hbm(&self, device: &mut Device) -> Result<Classifier<Hbm>, Error> {
         Ok(Classifier {
             decoder: self.decoder.to_hbm(device)?,
-            config: self.config.clone(),
         })
     }
 }
@@ -215,29 +197,20 @@ impl Classifier<Host> {
     pub fn to_hbm(&self, device: &mut Device) -> Result<Classifier<Hbm>, Error> {
         Ok(Classifier {
             decoder: self.decoder.to_hbm(device)?,
-            config: self.config.clone(),
         })
     }
 
     /// Build a new host sequence classifier replacing leaves present in `delta` and sharing
     /// untouched leaves zero-copy.
     pub fn replace(&self, delta: &Checkpoint) -> Result<Classifier<Host>, Error> {
-        let decoder = self.decoder.replace(delta)?;
-        let num_labels = decoder
-            .config()
-            .num_labels
-            .unwrap_or(self.config.num_labels);
-        let config = classifier::Config::from_decoder(decoder.config(), num_labels);
-        Ok(Classifier { decoder, config })
+        Ok(Classifier {
+            decoder: self.decoder.replace(delta)?,
+        })
     }
 
     /// Overwrite this host sequence classifier in place from `delta`.
     pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), Error> {
-        self.decoder.overwrite(delta)?;
-        if let Some(num_labels) = self.decoder.config().num_labels {
-            self.config.num_labels = num_labels;
-        }
-        Ok(())
+        self.decoder.overwrite(delta)
     }
 }
 
@@ -246,7 +219,6 @@ impl Classifier<Hbm> {
     pub fn to_host(&self, device: &mut Device) -> Result<Classifier<Host>, Error> {
         Ok(Classifier {
             decoder: self.decoder.to_host(device)?,
-            config: self.config.clone(),
         })
     }
 
@@ -257,22 +229,14 @@ impl Classifier<Hbm> {
         device: &mut Device,
         delta: &Checkpoint,
     ) -> Result<Classifier<Hbm>, Error> {
-        let decoder = self.decoder.replace(device, delta)?;
-        let num_labels = decoder
-            .config()
-            .num_labels
-            .unwrap_or(self.config.num_labels);
-        let config = classifier::Config::from_decoder(decoder.config(), num_labels);
-        Ok(Classifier { decoder, config })
+        Ok(Classifier {
+            decoder: self.decoder.replace(device, delta)?,
+        })
     }
 
     /// Overwrite this HBM sequence classifier in place from `delta`, refusing shared aliases.
     pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), Error> {
-        self.decoder.overwrite(device, delta)?;
-        if let Some(num_labels) = self.decoder.config().num_labels {
-            self.config.num_labels = num_labels;
-        }
-        Ok(())
+        self.decoder.overwrite(device, delta)
     }
 
     /// Run a flat [`Batch`] on `cache`, returning each kept row's scores.
@@ -294,8 +258,9 @@ mod tests {
     use crate::model::decoder::{Decoder, Options};
     use crate::{Hbm, Host, Storage};
     use serde_json::{Value, json};
+    use std::fmt::Debug;
 
-    fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_handle_traits<T: Debug + Send + Sync>() {}
 
     fn qwen3_config(architecture: &str) -> Value {
         json!({
@@ -317,16 +282,16 @@ mod tests {
         })
     }
 
-    /// `CausalLM::open` accepts token-output decoders, caches config, and refuses hidden-state
+    /// `CausalLM::open` accepts token-output decoders and refuses hidden-state
     /// and sequence-classifier decoders without opening a device.
     #[test]
     fn opens_causal_lm() {
-        assert_send_sync::<Decoder<Storage>>();
-        assert_send_sync::<Decoder<Host>>();
-        assert_send_sync::<Decoder<Hbm>>();
-        assert_send_sync::<CausalLM<Storage>>();
-        assert_send_sync::<CausalLM<Host>>();
-        assert_send_sync::<CausalLM<Hbm>>();
+        assert_handle_traits::<Decoder<Storage>>();
+        assert_handle_traits::<Decoder<Host>>();
+        assert_handle_traits::<Decoder<Hbm>>();
+        assert_handle_traits::<CausalLM<Storage>>();
+        assert_handle_traits::<CausalLM<Host>>();
+        assert_handle_traits::<CausalLM<Hbm>>();
 
         let empty = tempfile::tempdir().unwrap();
         let causal =
@@ -335,6 +300,13 @@ mod tests {
         let expected = Decoder::<Storage>::open(&causal, Options::new()).unwrap();
         assert_eq!(model.config(), expected.config());
         assert_eq!(model.config().chips, 1);
+        assert!(model.adapters().is_some());
+        let peft = Checkpoint::open(
+            empty.path(),
+            Some(json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8})),
+        )
+        .unwrap();
+        assert!(model.open_adapter(&peft).is_ok());
         assert_eq!(model.model().config().architecture, "Qwen3ForCausalLM");
 
         for architecture in ["Qwen3Model", "Qwen3ForSequenceClassification"] {
@@ -347,13 +319,13 @@ mod tests {
         }
     }
 
-    /// `Classifier::open` accepts score-output decoders, caches config, and refuses causal and
+    /// `Classifier::open` accepts score-output decoders and refuses causal and
     /// hidden-state decoders without opening a device.
     #[test]
     fn opens_classifier() {
-        assert_send_sync::<Classifier<Storage>>();
-        assert_send_sync::<Classifier<Host>>();
-        assert_send_sync::<Classifier<Hbm>>();
+        assert_handle_traits::<Classifier<Storage>>();
+        assert_handle_traits::<Classifier<Host>>();
+        assert_handle_traits::<Classifier<Hbm>>();
 
         let empty = tempfile::tempdir().unwrap();
         let scorer = Checkpoint::open(
@@ -363,13 +335,8 @@ mod tests {
         .unwrap();
         let model = Classifier::<Storage>::open(&scorer, Options::new()).unwrap();
         let expected = Decoder::<Storage>::open(&scorer, Options::new()).unwrap();
-        assert_eq!(model.config().chips, expected.config().chips);
-        assert_eq!(model.config().context, expected.config().context);
-        assert_eq!(model.config().tokens, expected.config().tokens);
-        assert_eq!(model.config().cache, expected.config().cache);
-        assert_eq!(model.config().adapters, expected.config().adapters);
-        assert_eq!(model.config().num_labels, 2);
-        assert_eq!(expected.config().num_labels, Some(2));
+        assert_eq!(model.config(), expected.config());
+        assert_eq!(model.num_labels(), 2);
         assert_eq!(
             model.model().config().architecture,
             "Qwen3ForSequenceClassification"
@@ -409,29 +376,23 @@ mod tests {
         let mut reranker = qwen3_config("Qwen3ForSequenceClassification");
         reranker["classifier_from_token"] = json!(["no", "yes"]);
         reranker["is_original_qwen3_reranker"] = json!(true);
-        assert_eq!(open(reranker, None).unwrap().config().num_labels, 1);
+        assert_eq!(open(reranker, None).unwrap().num_labels(), 1);
 
         let mut raw_tokens = qwen3_config("Qwen3ForSequenceClassification");
         raw_tokens["classifier_from_token"] = json!(["a", "b", "c"]);
-        assert_eq!(open(raw_tokens, None).unwrap().config().num_labels, 3);
+        assert_eq!(open(raw_tokens, None).unwrap().num_labels(), 3);
 
         let mut tensor_wins = qwen3_config("Qwen3ForSequenceClassification");
         tensor_wins["num_labels"] = json!(9);
-        assert_eq!(
-            open(tensor_wins, Some(&[5, 1024]))
-                .unwrap()
-                .config()
-                .num_labels,
-            5
-        );
+        assert_eq!(open(tensor_wins, Some(&[5, 1024])).unwrap().num_labels(), 5);
 
         let mut explicit = qwen3_config("Qwen3ForSequenceClassification");
         explicit["num_labels"] = json!(4);
-        assert_eq!(open(explicit, None).unwrap().config().num_labels, 4);
+        assert_eq!(open(explicit, None).unwrap().num_labels(), 4);
 
         let mut mapped = qwen3_config("Qwen3ForSequenceClassification");
         mapped["id2label"] = json!({"0": "A", "1": "B", "2": "C"});
-        assert_eq!(open(mapped, None).unwrap().config().num_labels, 3);
+        assert_eq!(open(mapped, None).unwrap().num_labels(), 3);
 
         let mut bad_method = qwen3_config("Qwen3ForSequenceClassification");
         bad_method["classifier_from_token"] = json!(["a", "b", "c"]);

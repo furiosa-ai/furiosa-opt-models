@@ -1,6 +1,7 @@
 //! FP32 storage with coefficients rounded to BF16 precision.
 
 use core::borrow::Borrow;
+use core::fmt;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -14,6 +15,23 @@ pub struct Bf16Rounded<C: M + 'static, S: M + 'static, X: Memory = Hbm, E: M + '
     pub X::Tensor<f32, C, E>,
     pub PhantomData<fn() -> (C, S, E)>,
 );
+
+impl<C: M + 'static, S: M + 'static, X: Memory, E: M + 'static> Bf16Rounded<C, S, X, E> {
+    /// Holds `tensor`, whose values are already rounded to BF16.
+    pub const fn new(tensor: X::Tensor<f32, C, E>) -> Self {
+        Self(tensor, PhantomData)
+    }
+}
+
+impl<C: M + 'static, S: M + 'static, X: Memory, E: M + 'static> fmt::Debug
+    for Bf16Rounded<C, S, X, E>
+where
+    X::Tensor<f32, C, E>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Bf16Rounded").field(&self.0).finish()
+    }
+}
 
 impl<C: M + 'static, S: M + 'static, E: M + 'static, X: Memory> Borrow<HbmTensor<f32, C, E>>
     for Bf16Rounded<C, S, X, E>

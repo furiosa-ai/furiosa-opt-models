@@ -6,6 +6,7 @@
 //! - Each 128-input block contracts on its own; its FP32 sum takes the block's activation scale,
 //!   then its weight scale, before the blocks add up.
 
+use core::fmt;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -18,7 +19,7 @@ pub const GROUP: usize = Group::SIZE;
 
 /// Each 128-input block's FP32 sum takes its activation scale, then its weight scale, before the
 /// blocks add up.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend)]
 pub struct Block;
 
 /// One FP32 weight scale per four output rows and 128 inputs, in [output, input] order, with the
@@ -29,8 +30,9 @@ pub type Scales<In, Out> =
 
 /// The 128-input blocks of one input half, padded to an even count so that a row of FP32 scales
 /// fills whole 8-byte SRAM words.
-#[derive(Clone, Debug)]
 pub struct Blocks<In>(PhantomData<In>);
+
+marker!([In] Blocks<In>);
 
 impl<In: AxisName> AxisName for Blocks<In> {
     const NAME: Ident = Ident::new("Blocks");
@@ -54,10 +56,17 @@ impl<In, Out, W, S, Format> Rows<In, Out, W, S, Format> {
     }
 }
 
+impl<In, Out, W: fmt::Debug, S: fmt::Debug, Format> fmt::Debug for Rows<In, Out, W, S, Format> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Rows").field(&self.0).field(&self.1).finish()
+    }
+}
+
 /// Native E4M3 codes with separate per-output-channel scales: loading changes only their layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Channel;
 
 /// The row scales of a projection whose rows of one head share one row scale: none kept, as a
 /// head norm of the rows its codes give cancels each head's scale but in epsilon.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend)]
 pub struct Cancelled;

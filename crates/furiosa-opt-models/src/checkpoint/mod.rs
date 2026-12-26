@@ -1,12 +1,12 @@
 //! Stage-1 checkpoint parsing and Stage-2 leaf-level memory transfers.
 //!
-//! - Public surface: [`Checkpoint`], and the load-time [`Quantization`] and its [`Granularity`].
+//! - Public surface: [`Checkpoint`], and the load-time [`Quantization`].
 //! - Stage 1 (`Load::load(&mut Loader<'_>)`) is host-only, 0-byte copy, and device-free, parsing a
 //!   [`Checkpoint`] into `Model<Storage>` (strict full load) or `Model<Delta>` (partial update).
 //! - Stage 2 (`Transfer` via `LeafOp`, `PatchOp`) streams leaves between `Storage`, `Host`, `Hbm`,
 //!   and `&Hbm`, keeping peak host RAM to a single leaf during `Storage -> Hbm`.
 
-pub use quantization::{Granularity, Quantization};
+pub use quantization::Quantization;
 pub use store::Checkpoint;
 
 use std::sync::Arc;

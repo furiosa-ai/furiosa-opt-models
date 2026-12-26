@@ -17,13 +17,50 @@ extern crate self as furiosa_opt_kernels;
 mod module;
 pub use module::Module;
 
+/// Implements the common traits of a `PhantomData` marker for every parameter, where a derive
+/// would bound each parameter by the trait.
+macro_rules! marker {
+    ([$($param:tt)*] $marker:ty) => {
+        impl<$($param)*> Clone for $marker {
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
+
+        impl<$($param)*> Copy for $marker {}
+
+        impl<$($param)*> ::core::fmt::Debug for $marker {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                f.write_str(::core::any::type_name::<Self>())
+            }
+        }
+
+        impl<$($param)*> Default for $marker {
+            fn default() -> Self {
+                Self(::core::marker::PhantomData)
+            }
+        }
+
+        impl<$($param)*> PartialEq for $marker {
+            fn eq(&self, _: &Self) -> bool {
+                true
+            }
+        }
+
+        impl<$($param)*> Eq for $marker {}
+    };
+}
+
 pub mod models;
+#[doc(hidden)]
 pub mod modules;
+#[doc(hidden)]
 pub mod ops;
 pub(crate) mod schedule;
 pub mod tensor;
 
 #[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub mod tests {
     use std::fs::OpenOptions;
     use std::thread;

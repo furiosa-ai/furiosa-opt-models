@@ -20,8 +20,10 @@ use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::model::decoder::Rows;
 use crate::registry::{self, ErasedEncoder, Implementation};
+use crate::tensor::share;
 use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_std::prelude::*;
+use std::fmt;
 use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
@@ -38,6 +40,16 @@ pub type Vision<M = Hbm> = Encoder<Image, M>;
 
 /// Audio encoder root, which embeds each [`Clip`].
 pub type Audio<M = Hbm> = Encoder<Clip, M>;
+
+impl<I, M> fmt::Debug for Encoder<I, M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Encoder")
+            .field("memory", &self._memory)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
 
 impl<I, M> Encoder<I, M> {
     /// Topology and input/output widths of this encoder.
@@ -119,15 +131,25 @@ impl<I> Encoder<I, Hbm> {
         device: &mut Device,
         inputs: &[I],
     ) -> Result<Vec<Tensor<Hbm>>, Error> {
-        Ok(self.backend.embed(device, inputs).await?)
+        self.backend.embed(device, inputs).await
     }
 }
 
 /// An image or a video's frames as a processor gives them: merged patches in HBM, one row each,
 /// and each patch's (x, y) position in its frame.
+#[derive(Debug)]
 pub struct Image {
     patches: HbmBuffer,
     positions: Vec<[i32; 2]>,
+}
+
+impl Clone for Image {
+    fn clone(&self) -> Self {
+        Self {
+            patches: share(&self.patches),
+            positions: self.positions.clone(),
+        }
+    }
 }
 
 impl Image {
@@ -151,9 +173,19 @@ impl Image {
 }
 
 /// Audio as a processor gives it: frames of samples in HBM, one row each.
+#[derive(Debug)]
 pub struct Clip {
     frames: HbmBuffer,
     count: usize,
+}
+
+impl Clone for Clip {
+    fn clone(&self) -> Self {
+        Self {
+            frames: share(&self.frames),
+            count: self.count,
+        }
+    }
 }
 
 impl Clip {
@@ -212,7 +244,7 @@ pub struct Config {
 }
 
 /// Choices for opening a [`Vision`] or [`Audio`] media encoder.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     chips: Option<NonZeroUsize>,
     architecture: Option<&'static str>,
@@ -265,24 +297,27 @@ fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> io::Result<Rows<bf16, Row>>
 
 #[cfg(test)]
 mod tests {
-    use super::{Audio, Config, Options, Vision};
+    use super::{Audio, Clip, Config, Image, Options, Vision};
     use crate::Error;
     use crate::checkpoint::Checkpoint;
     use crate::{Hbm, Host, Storage};
     use serde_json::json;
+    use std::fmt::Debug;
 
-    fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_handle_traits<T: Debug + Send + Sync>() {}
 
     /// `Vision` and `Audio` roots resolve modality widths from config alone and refuse invalid or
     /// unsupported options before opening a device.
     #[test]
     fn constructs_stateless_encoder_without_a_device() {
-        assert_send_sync::<Vision<Storage>>();
-        assert_send_sync::<Vision<Host>>();
-        assert_send_sync::<Vision<Hbm>>();
-        assert_send_sync::<Audio<Storage>>();
-        assert_send_sync::<Audio<Host>>();
-        assert_send_sync::<Audio<Hbm>>();
+        assert_handle_traits::<Vision<Storage>>();
+        assert_handle_traits::<Vision<Host>>();
+        assert_handle_traits::<Vision<Hbm>>();
+        assert_handle_traits::<Audio<Storage>>();
+        assert_handle_traits::<Audio<Host>>();
+        assert_handle_traits::<Audio<Hbm>>();
+        assert_handle_traits::<Image>();
+        assert_handle_traits::<Clip>();
 
         let empty = tempfile::tempdir().unwrap();
         let checkpoint = Checkpoint::open(

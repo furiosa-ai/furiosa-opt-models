@@ -1195,11 +1195,9 @@ mod matchers {
     pub(super) fn base<G: Family, P: Required>(source: &Checkpoint) -> Result<&'static str, Error> {
         check::<G>(source.config())?;
         decoder::admits::<P>(source)?;
-        let names = source.names();
-        let holds = |name: &str| names.iter().any(|stored| stored == name);
         match (
-            holds("embed_tokens.weight"),
-            holds("model.embed_tokens.weight"),
+            source.contains("embed_tokens.weight"),
+            source.contains("model.embed_tokens.weight"),
         ) {
             (true, true) => Err(Error::InvalidData {
                 name: "embed_tokens.weight".into(),
@@ -1292,7 +1290,7 @@ mod tests {
     use crate::Error;
     use crate::Storage;
     use crate::checkpoint::{
-        Checkpoint, Granularity, LeafOp, Load, Loader, PatchOp, Path, Transfer,
+        Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Quantization, Transfer,
     };
     use crate::model::decoder::{self, Decoder, Output, Plan, Root, Rows};
     use crate::model::encoder::{self, Audio, Vision};
@@ -1669,7 +1667,7 @@ mod tests {
             "{other:?}"
         );
         let quantized =
-            matchers::gemma4_encoder(&config(3840).quantized(Granularity::Tensor).unwrap());
+            matchers::gemma4_encoder(&config(3840).quantized(Quantization::Fp8PerTensor).unwrap());
         assert!(
             matches!(&quantized, Err(Error::Unsupported { name, .. }) if name == "quantization"),
             "{quantized:?}"

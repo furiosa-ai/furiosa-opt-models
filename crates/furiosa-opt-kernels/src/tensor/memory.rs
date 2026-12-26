@@ -39,7 +39,7 @@ impl<'a, X: Memory> Memory for &'a X {
 }
 
 /// Outermost axis of a layer-major parameter tensor.
-#[derive(Debug, Clone)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Depth<const N: usize>;
 
 impl<const N: usize> AxisName for Depth<N> {
@@ -67,11 +67,10 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> fm
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>
     StackedTensor<D, C, S, N>
 {
+    /// The layers `backing` holds, which must fit this type; `try_from` refuses a buffer that
+    /// does not.
     pub fn from_backing(backing: HbmBuffer) -> Self {
-        Self {
-            tensor: HbmTensor::try_from(backing)
-                .expect("stacked backing matches layered tensor layout"),
-        }
+        Self::try_from(backing).expect("stacked backing matches layered tensor layout")
     }
 
     pub fn backing(&self) -> HbmBuffer {
@@ -95,6 +94,18 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>
                 ]>(index)
                 .alias::<C, S>()
         }
+    }
+}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> TryFrom<HbmBuffer>
+    for StackedTensor<D, C, S, N>
+{
+    type Error = furiosa_opt_std::Error;
+
+    fn try_from(backing: HbmBuffer) -> Result<Self, Self::Error> {
+        Ok(Self {
+            tensor: HbmTensor::try_from(backing)?,
+        })
     }
 }
 

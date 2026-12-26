@@ -6,6 +6,7 @@ use crate::registry::{self, Implementation};
 use crate::{Hbm, Host, Storage};
 use furiosa_opt_std::prelude::{Device, Placement};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,12 +14,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub(crate) mod minimax_h3;
 mod work;
 
+#[doc(hidden)]
 pub use minimax_h3::metadata::{FrameworkMetadata, NormalizedMetadata, VideoLayout};
 pub use minimax_h3::runtime::{
     AudioOutput, Decoded, Encoded, HostOutput, Input as StepInput, Output as StepOutput,
     PreparedAudio, PreparedStep, PreparedText, PreparedVideo, VideoDecoding,
 };
 pub(crate) use work::Completion;
+#[doc(hidden)]
 pub use work::block_on;
 
 type Access = dyn for<'a> Fn(&'a mut (dyn FnMut(&mut Device) + 'a)) + Send + Sync;
@@ -57,7 +60,10 @@ impl SharedDevice {
     }
 
     /// Submits or inspects work while holding the bound device lock.
-    pub fn with_device<R>(&self, call: impl FnOnce(&mut Device) -> io::Result<R>) -> io::Result<R> {
+    pub fn with_device<R>(
+        &self,
+        call: impl FnOnce(&mut Device) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         let mut call = Some(call);
         let mut result = None;
         let placement = &self.placement;
@@ -66,7 +72,8 @@ impl SharedDevice {
                 Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "the bound device placement changed",
-                ))
+                )
+                .into())
             } else {
                 call.take().expect("access invokes visitor once")(device)
             };
@@ -76,11 +83,22 @@ impl SharedDevice {
     }
 }
 
-/// Topology and optional noise-schedule boundary of a diffusion pipeline.
+impl fmt::Debug for SharedDevice {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SharedDevice")
+            .field("placement", &self.placement)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Topology, concurrency, and optional noise-schedule boundary of a diffusion pipeline.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
     pub chips: usize,
+    /// Concurrent sequences the pipeline serves at most.
+    pub max_num_seqs: usize,
     pub boundary: Option<f32>,
 }
 
@@ -100,8 +118,18 @@ pub struct Diffusion<M = Hbm> {
     _memory: PhantomData<M>,
 }
 
+impl<M> fmt::Debug for Diffusion<M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Diffusion")
+            .field("memory", &self._memory)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<M> Diffusion<M> {
-    /// Topology and noise-schedule boundary of this diffusion pipeline.
+    /// Topology, concurrency, and noise-schedule boundary of this diffusion pipeline.
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -117,35 +145,9 @@ impl<M> Diffusion<M> {
         prepared: minimax_h3::Prepared,
         device: SharedDevice,
     ) -> Result<Diffusion<Hbm>, Error> {
-        let pipeline = block_on(prepared.place(device)).map_err(|error| match error.kind() {
-            io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => Error::InvalidData {
-                name: "diffusion".into(),
-                reason: error.to_string(),
-            },
-            io::ErrorKind::Unsupported => Error::Unsupported {
-                name: "diffusion".into(),
-                reason: error.to_string(),
-            },
-            _ => {
-                let message = error.to_string();
-                match error
-                    .into_inner()
-                    .and_then(|inner| inner.downcast::<furiosa_opt_std::Error>().ok())
-                {
-                    Some(source) => Error::Device {
-                        path: "diffusion".into(),
-                        source: *source,
-                    },
-                    None => Error::Device {
-                        path: message,
-                        source: furiosa_opt_std::Error::Invalid("device placement failed"),
-                    },
-                }
-            }
-        })?;
         Ok(Diffusion {
             config: self.config,
-            backing: Backing::Hbm(pipeline),
+            backing: Backing::Hbm(block_on(prepared.place(device))?),
             _memory: PhantomData,
         })
     }
@@ -163,6 +165,7 @@ impl Diffusion<Storage> {
         Ok(Self {
             config: Config {
                 chips: implementation.chips(),
+                max_num_seqs: 1,
                 boundary: None,
             },
             backing: Backing::Storage {
@@ -208,11 +211,6 @@ impl Diffusion<Host> {
 }
 
 impl Diffusion<Hbm> {
-    /// Maximum number of concurrent sequences this pipeline serves.
-    pub fn max_num_seqs(&self) -> usize {
-        1
-    }
-
     /// Shared device context retaining every placed component of this pipeline.
     pub fn device(&self) -> &SharedDevice {
         self.pipeline().device()
@@ -255,11 +253,11 @@ impl Denoiser {
         self.0.device()
     }
 
-    pub async fn prepare(&self, input: StepInput) -> io::Result<PreparedStep> {
+    pub async fn prepare(&self, input: StepInput) -> Result<PreparedStep, Error> {
         self.0.prepare(input).await
     }
 
-    pub async fn reset_cache(&self) -> io::Result<()> {
+    pub async fn reset_cache(&self) -> Result<(), Error> {
         self.0.reset_cache().await
     }
 }
@@ -273,7 +271,7 @@ impl Text {
         self.0.device()
     }
 
-    pub async fn prepare(&self, tokens: &[i32]) -> io::Result<PreparedText> {
+    pub async fn prepare(&self, tokens: &[i32]) -> Result<PreparedText, Error> {
         self.0.prepare_text(tokens).await
     }
 }
@@ -293,7 +291,7 @@ impl VideoVae {
         values: Vec<f32>,
         frame_num: Option<usize>,
         process_image: bool,
-    ) -> io::Result<PreparedVideo> {
+    ) -> Result<PreparedVideo, Error> {
         self.0
             .prepare_video(shape, values, frame_num, process_image)
             .await
@@ -309,10 +307,23 @@ impl AudioVae {
         self.0.device()
     }
 
-    pub async fn prepare(&self, shape: &[usize], values: &[f32]) -> io::Result<PreparedAudio> {
+    pub async fn prepare(&self, shape: &[usize], values: &[f32]) -> Result<PreparedAudio, Error> {
         self.0.prepare_audio(shape, values).await
     }
 }
+
+/// Prints a component view with the placement it runs on.
+macro_rules! placed {
+    ($($component:ident),+) => {$(
+        impl fmt::Debug for $component {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.debug_tuple(stringify!($component)).field(self.device()).finish()
+            }
+        }
+    )+};
+}
+
+placed!(Denoiser, Text, VideoVae, AudioVae);
 
 #[cfg(test)]
 mod tests {
@@ -323,26 +334,27 @@ mod tests {
     use serde_json::json;
     use std::fmt::Debug;
 
-    fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_handle_traits<T: Debug + Send + Sync>() {}
 
     fn assert_data_traits<T: Clone + Debug + Send + Sync>() {}
 
     /// `Diffusion::open` refuses non-diffusion, unknown, and unimplemented checkpoints without
-    /// opening a device, and diffusion types satisfy `Send + Sync`.
+    /// opening a device, and diffusion types satisfy `Debug + Send + Sync`.
     #[test]
     fn rejects_non_diffusion() {
-        assert_send_sync::<SharedDevice>();
-        assert_send_sync::<Diffusion<Storage>>();
-        assert_send_sync::<Diffusion<Host>>();
-        assert_send_sync::<Diffusion<Hbm>>();
-        assert_send_sync::<Denoiser>();
-        assert_send_sync::<Text>();
-        assert_send_sync::<VideoVae>();
-        assert_send_sync::<AudioVae>();
+        assert_handle_traits::<SharedDevice>();
+        assert_handle_traits::<Diffusion<Storage>>();
+        assert_handle_traits::<Diffusion<Host>>();
+        assert_handle_traits::<Diffusion<Hbm>>();
+        assert_handle_traits::<Denoiser>();
+        assert_handle_traits::<Text>();
+        assert_handle_traits::<VideoVae>();
+        assert_handle_traits::<AudioVae>();
         assert_data_traits::<Config>();
 
         let config = Config {
             chips: 4,
+            max_num_seqs: 1,
             boundary: Some(0.5),
         };
         assert_eq!(config.chips, 4);

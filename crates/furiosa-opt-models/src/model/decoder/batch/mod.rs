@@ -15,7 +15,7 @@ use super::{
     Adapter, Batch, Binding, Cache, Group, Input, Keep, Kind, Limits, Mask, Position, SLOTS,
     cache::Slot,
 };
-use crate::tensor::Dtype;
+use crate::tensor::{Dtype, share};
 use furiosa_opt_kernels::ops::index::copy;
 use furiosa_opt_std::prelude::*;
 use std::{collections::HashSet, io, marker::PhantomData, ops::Range};
@@ -34,8 +34,7 @@ pub(crate) struct Rows<D, Row> {
 impl<D, Row> Clone for Rows<D, Row> {
     fn clone(&self) -> Self {
         Self {
-            buffer: (self.buffer.alias(..))
-                .unwrap_or_else(|_| unreachable!("a buffer aliases itself")),
+            buffer: share(&self.buffer),
             row: PhantomData,
         }
     }
@@ -156,12 +155,6 @@ impl<'a, A> Plan<'a, A> {
             [_] => return Err(invalid("sequence lengths do not match token count")),
             _ => return Err(invalid("token IDs must be one-dimensional")),
         }
-        let ids_bytes = total
-            .checked_mul(size_of::<i32>())
-            .ok_or_else(|| invalid("token buffer size overflows usize"))?;
-        if ids.buffer().size() != ids_bytes {
-            return Err(invalid("token buffer size does not match shape"));
-        }
 
         let mut has_row_overrides = false;
         let mut id_overrides: Vec<(Range<usize>, &HbmBuffer)> = Vec::new();
@@ -174,13 +167,6 @@ impl<'a, A> Plan<'a, A> {
                     };
                     if count == 0 || width == 0 {
                         return Err(invalid("override rows must be non-empty"));
-                    }
-                    let bytes = count
-                        .checked_mul(width)
-                        .and_then(|elems| elems.checked_mul(size_of::<bf16>()))
-                        .ok_or_else(|| invalid("override buffer size overflows usize"))?;
-                    if item.rows.buffer().size() != bytes {
-                        return Err(invalid("override buffer size does not match shape"));
                     }
                     let end = item
                         .offset
@@ -202,12 +188,6 @@ impl<'a, A> Plan<'a, A> {
                     };
                     if count == 0 {
                         return Err(invalid("override rows must be non-empty"));
-                    }
-                    let bytes = count
-                        .checked_mul(size_of::<i32>())
-                        .ok_or_else(|| invalid("override buffer size overflows usize"))?;
-                    if item.rows.buffer().size() != bytes {
-                        return Err(invalid("override buffer size does not match shape"));
                     }
                     let end = item
                         .offset
@@ -232,16 +212,14 @@ impl<'a, A> Plan<'a, A> {
             if positions.dtype() != Dtype::I32 {
                 return Err(invalid("explicit positions must have I32 dtype"));
             }
-            let sections: usize = match positions.shape() {
-                [count] if *count == total => 1,
-                [1, count] if *count == total => 1,
+            match positions.shape() {
+                [count] | [1, count] if *count == total => {}
                 [3, count] if *count == total => {
                     if batch.sequences.len() > 1 {
                         return Err(unsupported(
                             "multi-section explicit positions require a single sequence",
                         ));
                     }
-                    3
                 }
                 [_] | [1, _] | [3, _] => {
                     return Err(invalid(
@@ -249,15 +227,6 @@ impl<'a, A> Plan<'a, A> {
                     ));
                 }
                 _ => return Err(invalid("explicit positions must have shape [n] or [R, n]")),
-            };
-            let bytes = sections
-                .checked_mul(total)
-                .and_then(|elems| elems.checked_mul(size_of::<i32>()))
-                .ok_or_else(|| invalid("explicit position buffer size overflows usize"))?;
-            if positions.buffer().size() != bytes {
-                return Err(invalid(
-                    "explicit position buffer size does not match shape",
-                ));
             }
             return Err(unsupported("explicit positions are not served"));
         }
@@ -300,13 +269,6 @@ impl<'a, A> Plan<'a, A> {
                     }
                     if mask.shape() != [sequence.len, sequence.len] {
                         return Err(invalid("custom mask shape must match sequence length"));
-                    }
-                    let bytes = sequence
-                        .len
-                        .checked_mul(sequence.len)
-                        .ok_or_else(|| invalid("custom mask buffer size overflows usize"))?;
-                    if mask.buffer().size() != bytes {
-                        return Err(invalid("custom mask buffer size does not match shape"));
                     }
                     return Err(unsupported("visibility masks are not served"));
                 }
@@ -419,7 +381,8 @@ impl<'a, A> Plan<'a, A> {
         let ids_buffer = if id_overrides.is_empty() {
             ids.buffer().alias(..).map_err(io::Error::other)?
         } else {
-            let mut buffer = HbmBuffer::alloc(device, ids_bytes).map_err(io::Error::other)?;
+            let mut buffer =
+                HbmBuffer::alloc(device, ids.buffer().size()).map_err(io::Error::other)?;
             copy(device, [(ids.buffer(), &mut buffer)])?;
             let word = size_of::<i32>();
             let overlaps = id_overrides.iter().enumerate().any(|(i, (a, _))| {
@@ -522,7 +485,7 @@ mod tests {
     }
 
     /// `count` token IDs on the device; a plan reads none of them.
-    fn ids(device: &Device, count: usize) -> io::Result<Tensor<Hbm>> {
+    fn ids(device: &Device, count: usize) -> Result<Tensor<Hbm>, Error> {
         let bytes = count.max(1) * size_of::<i32>();
         let buffer = HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?;
         let buffer = if count == 0 {
@@ -530,7 +493,7 @@ mod tests {
         } else {
             buffer
         };
-        Ok(Tensor::<Hbm>::new(buffer, vec![count], Dtype::I32))
+        Tensor::<Hbm>::new(buffer, vec![count], Dtype::I32)
     }
 
     /// One sequence appending `count` tokens after `cached` positions in `blocks`, keeping the last.
@@ -548,7 +511,7 @@ mod tests {
     }
 
     /// A flat batch covering `sequences` with matching sequential I32 token storage on `device`.
-    fn batch(device: &Device, sequences: Vec<Sequence>) -> io::Result<Batch> {
+    fn batch(device: &Device, sequences: Vec<Sequence>) -> Result<Batch, Error> {
         let total = sequences.iter().map(|s| s.len).sum();
         Ok(Batch {
             input: Input::Ids(ids(device, total)?),
@@ -803,12 +766,16 @@ mod tests {
         let limits = limits(16);
         let cache = Cache::new(&device, &limits.cache, 8)?;
         let plain = || sequence(&[7], 0, 1);
-        let hbm = |device: &Device, bytes: usize, shape: Vec<usize>, dtype: Dtype| {
-            Ok::<_, io::Error>(Tensor::<Hbm>::new(
+        let hbm = |device: &Device,
+                   bytes: usize,
+                   shape: Vec<usize>,
+                   dtype: Dtype|
+         -> Result<Tensor<Hbm>, Error> {
+            Tensor::<Hbm>::new(
                 HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?,
                 shape,
                 dtype,
-            ))
+            )
         };
         let adapted = batch(
             &device,

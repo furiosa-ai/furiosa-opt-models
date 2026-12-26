@@ -74,7 +74,9 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
                         .await
                         .unwrap();
                     let batch = Batch {
-                        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![ids.len()], Dtype::I32)),
+                        input: Input::Ids(
+                            Tensor::<Hbm>::new(buffer, vec![ids.len()], Dtype::I32).unwrap(),
+                        ),
                         position: Position::Sequential,
                         sequences: vec![Sequence {
                             len: ids.len(),

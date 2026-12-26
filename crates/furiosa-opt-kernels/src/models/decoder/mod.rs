@@ -208,6 +208,11 @@ pub struct Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows>(
     PhantomData<(Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows)>,
 );
 
+marker!(
+    [Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows]
+    Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows>
+);
+
 /// A [`Group`]'s axes by role.
 pub trait Attention: 'static {
     type Heads: AxisName;
@@ -267,6 +272,11 @@ pub struct Geometry<
         Second,
         Compiled,
     )>,
+);
+
+marker!(
+    [Hidden, Intermediate, Vocabulary, Queries, First, Second, Compiled]
+    Geometry<Hidden, Intermediate, Vocabulary, Queries, First, Second, Compiled>
 );
 
 /// A [`Geometry`]'s axes by role.
@@ -342,6 +352,7 @@ pub trait Form: 'static {
 }
 
 /// The projection a [`Form`] does not provide: no value has this type, so no tree holds one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Absent {}
 
 /// The projection in form `F` whose weight a checkpoint stores as one `[Out, In]` tensor, every
@@ -404,10 +415,13 @@ pub mod form {
     use furiosa_opt_std::prelude::*;
 
     /// BF16 weights.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Affine;
 
     /// BF16 weights stored over the full input and output axes of a sharded projection.
     pub struct ShardedAffine<WholeIn, WholeOut>(PhantomData<fn() -> (WholeIn, WholeOut)>);
+
+    marker!([WholeIn, WholeOut] ShardedAffine<WholeIn, WholeOut>);
 
     impl<WholeIn: AxisName, WholeOut: AxisName> Form for ShardedAffine<WholeIn, WholeOut> {
         type Stored = bf16;
@@ -417,30 +431,39 @@ pub mod form {
     }
 
     /// FP8 weights with one FP32 scale per output channel.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct ChannelScaled;
 
     /// Native channel-scaled E4M3 weights and dynamically quantized complete-token activations.
     /// Runtime token scales remain FP32; this is distinct from the undeclared W8A16 form above.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct TokenScaled;
 
     /// FP8 weights and activations with static per-tensor scales.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct TensorScaled;
 
     /// FP8 weights with one scale per 128 x 128 block, and activations that quantize per 128
     /// inputs at run time.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct BlockScaled;
 
     /// FP4 weights with per-16 FP8 block scales and one global scale.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Nvfp4;
 
     /// [`Nvfp4`]'s weights under the experimental summed contract: a row's FP32 sum divides by the
     /// global scale, so no coefficient rounds to BF16. Opt in by naming it in place of [`Nvfp4`];
     /// it projects one row at a time so far, the live rows of a launch a todo.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Nvfp4Summed;
 
     /// FP4 weights with per-16 FP8 block scales under a late FP32 tensor scale, whose inputs enter
     /// in form `A`: quantized at run time as the weights are, or as the BF16 they are.
     pub struct Nvfp4BlockScaled<A = W4A4>(PhantomData<A>);
+
+    marker!([A] Nvfp4BlockScaled<A>);
 
     impl Form for Affine {
         type Stored = bf16;
@@ -935,6 +958,11 @@ pub struct Projections<
     Up = Gate,
     Down = Up,
 >(PhantomData<(Query, Key, Value, Output, Gate, Up, Down)>);
+
+marker!(
+    [Query, Key, Value, Output, Gate, Up, Down]
+    Projections<Query, Key, Value, Output, Gate, Up, Down>
+);
 
 /// Projects rows and views their contiguous features as `View`.
 #[derive(DeviceSend)]

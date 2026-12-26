@@ -2,6 +2,7 @@
 //! stored and restored to the values an op computes with.
 
 use core::borrow::Borrow;
+use core::fmt;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -78,9 +79,33 @@ impl<
     }
 }
 
+impl<In, Out, E, S, B, C, Chips, X, W> fmt::Debug for BlockScaled<In, Out, E, S, B, C, Chips, X, W>
+where
+    In: AxisName,
+    Out: AxisName,
+    E: MaterializableScalar,
+    S: MaterializableScalar,
+    B: M + 'static,
+    C: fmt::Debug,
+    Chips: M + 'static,
+    X: Memory,
+    W: M + 'static,
+    X::Tensor<E, Chips, W>: fmt::Debug,
+    X::Tensor<S, Chips, B>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockScaled")
+            .field("weight", &self.weight)
+            .field("weight_scale", &self.weight_scale)
+            .field("contract", &self.contract)
+            .finish()
+    }
+}
+
 /// The output rows of one of the `N` projections a weight of `Out` rows holds in order.
-#[derive(Clone, Debug)]
 pub struct Part<Out, const N: usize>(PhantomData<Out>);
+
+marker!([Out, const N: usize] Part<Out, N>);
 
 impl<Out: AxisName, const N: usize> AxisName for Part<Out, N> {
     const NAME: Ident = Ident::new("Part");

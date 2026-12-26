@@ -11,6 +11,7 @@ use crate::tensor::Tensor;
 use crate::{Error, Hbm};
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
+use std::fmt;
 use std::io;
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
@@ -59,7 +60,7 @@ pub struct Spec {
 }
 
 /// A block format.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Pool {
     /// Tokens one block holds.
     pub block: usize,
@@ -80,7 +81,7 @@ pub struct Group {
 }
 
 /// What the blocks of a group hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// Keys and values of positions, a block of positions each, in the request's block order.
     Paged,
@@ -93,9 +94,9 @@ pub enum Kind {
 
 impl Spec {
     /// Maximum blocks whose per-layer byte offsets fit within I32 across all groups, or zero when
-    /// `chips` is zero or any group references an invalid or empty pool.
-    pub fn capacity(&self, chips: usize) -> usize {
-        if chips == 0 || self.groups.is_empty() {
+    /// any group references an invalid or empty pool.
+    pub fn capacity(&self) -> usize {
+        if self.groups.is_empty() {
             return 0;
         }
         let mut limit = usize::MAX;
@@ -111,11 +112,11 @@ impl Spec {
         limit
     }
 
-    /// Maximum blocks fitting within `bytes` per chip across all layers of all groups, capped at
+    /// Maximum blocks fitting within `bytes_per_chip` across all layers of all groups, capped at
     /// [`Self::capacity`].
-    pub fn blocks(&self, bytes: usize, chips: usize) -> usize {
-        let cap = self.capacity(chips);
-        if cap == 0 || bytes == 0 {
+    pub fn blocks(&self, bytes_per_chip: usize) -> usize {
+        let cap = self.capacity();
+        if cap == 0 || bytes_per_chip == 0 {
             return 0;
         }
         let mut per_block = 0usize;
@@ -132,7 +133,7 @@ impl Spec {
         if per_block == 0 {
             return 0;
         }
-        (bytes / per_block).min(cap)
+        (bytes_per_chip / per_block).min(cap)
     }
 
     /// Bytes one layer of each group occupies for `blocks` blocks. Refuses no blocks, a
@@ -168,6 +169,16 @@ pub struct Cache {
     /// The spec the layers were allocated for.
     spec: Spec,
     views: Mutex<Views>,
+}
+
+impl fmt::Debug for Cache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Cache")
+            .field("blocks", &self.blocks)
+            .field("spec", &self.spec)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The views a decoder keeps of a cache's layers.
@@ -418,7 +429,7 @@ mod tests {
 
     /// `Slot` variants clone without copying device storage.
     #[test]
-    fn clones_slots_without_copying_storage() -> io::Result<()> {
+    fn clones_slots_without_copying_storage() -> Result<(), Error> {
         let device = furiosa_opt_kernels::tests::open(furiosa_opt_std::prelude::Topology {
             chips: 1,
             pes: 8,
@@ -427,7 +438,7 @@ mod tests {
             HbmBuffer::alloc(&device, 64).map_err(io::Error::other)?,
             vec![2, 16],
             Dtype::BF16,
-        );
+        )?;
         let rows_addr = rows.buffer().addr();
 
         assert!(matches!(
@@ -500,7 +511,7 @@ mod tests {
     }
 
     /// `capacity` and `blocks` honor the I32 offset cap, sum bytes across all groups and layers,
-    /// and return zero for empty budgets, zero chips, or invalid pools.
+    /// and return zero for empty budgets or invalid pools.
     #[test]
     fn bounds_capacity_and_block_counts() {
         let mut multi = paged(64, 0..2);
@@ -514,23 +525,21 @@ mod tests {
             kind: Kind::Recurrent,
             window: Window::Full,
         });
-        assert_eq!(multi.capacity(0), 0);
-        assert_eq!(multi.capacity(1), 1 << 25);
-        assert_eq!(multi.blocks(0, 1), 0);
-        assert_eq!(multi.blocks(223, 1), 0);
-        assert_eq!(multi.blocks(224, 1), 1);
-        assert_eq!(multi.blocks(500, 1), 2);
-        assert_eq!(multi.blocks(usize::MAX, 1), 1 << 25);
-        assert_eq!(multi.blocks(500, 0), 0);
+        assert_eq!(multi.capacity(), 1 << 25);
+        assert_eq!(multi.blocks(0), 0);
+        assert_eq!(multi.blocks(223), 0);
+        assert_eq!(multi.blocks(224), 1);
+        assert_eq!(multi.blocks(500), 2);
+        assert_eq!(multi.blocks(usize::MAX), 1 << 25);
 
         let mut orphan = paged(64, 0..1);
         orphan.groups[0].pool = 2;
-        assert_eq!(orphan.capacity(1), 0);
-        assert_eq!(orphan.blocks(4096, 1), 0);
+        assert_eq!(orphan.capacity(), 0);
+        assert_eq!(orphan.blocks(4096), 0);
 
         let empty_layers = paged(64, 0..0);
-        assert_eq!(empty_layers.capacity(1), 1 << 25);
-        assert_eq!(empty_layers.blocks(4096, 1), 0);
+        assert_eq!(empty_layers.capacity(), 1 << 25);
+        assert_eq!(empty_layers.blocks(4096), 0);
 
         let no_groups = Spec {
             pools: vec![Pool {
@@ -539,8 +548,8 @@ mod tests {
             }],
             groups: Vec::new(),
         };
-        assert_eq!(no_groups.capacity(1), 0);
-        assert_eq!(no_groups.blocks(4096, 1), 0);
+        assert_eq!(no_groups.capacity(), 0);
+        assert_eq!(no_groups.blocks(4096), 0);
     }
 
     /// `Cache::new` allocates every layer's blocks and refuses an empty cache.

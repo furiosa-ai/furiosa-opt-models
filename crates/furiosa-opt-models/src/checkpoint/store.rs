@@ -8,6 +8,7 @@
 //!   the config is `model_index.json` with each folder's `config.json` at the folder's path.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -17,7 +18,7 @@ use memmap2::Mmap;
 use safetensors::SafeTensors;
 use safetensors::tensor::{Metadata, TensorView};
 
-use super::{Granularity, Load, Loader};
+use super::{Load, Loader, Quantization};
 use crate::Error;
 use crate::tensor::{Dtype, Storage, Tensor};
 
@@ -31,7 +32,18 @@ pub struct Checkpoint {
     /// The folder the checkpoint was opened from, which holds its tokenizer; empty in memory.
     pub(super) directory: PathBuf,
     /// How a load quantizes the projections the checkpoint stores in BF16, if it does.
-    pub(super) quantization: Option<Granularity>,
+    pub(super) quantization: Option<Quantization>,
+}
+
+impl fmt::Debug for Checkpoint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Checkpoint")
+            .field("directory", &self.directory)
+            .field("tensors", &self.tensors.len())
+            .field("quantization", &self.quantization)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Checkpoint {
@@ -115,10 +127,10 @@ impl Checkpoint {
     }
 
     /// The same tensors and config, read as a framework quantizes a BF16 checkpoint online: each
-    /// projection that holds E4M3 codes quantizes its BF16 weight under `granularity`. A config
+    /// projection that holds E4M3 codes quantizes its BF16 weight as `quantization` says. A config
     /// that declares a quantization is refused: such a checkpoint loads its own weights.
     #[doc(hidden)]
-    pub fn quantized(&self, granularity: Granularity) -> Result<Self, Error> {
+    pub fn quantized(&self, quantization: Quantization) -> Result<Self, Error> {
         if self.declaration()?.is_some() {
             return Err(Error::InvalidData {
                 name: "config.json:quantization_config".into(),
@@ -129,12 +141,12 @@ impl Checkpoint {
             config: self.config.clone(),
             tensors: self.tensors.clone(),
             directory: self.directory.clone(),
-            quantization: Some(granularity),
+            quantization: Some(quantization),
         })
     }
 
     /// How a load quantizes the projections the checkpoint stores in BF16, if it does.
-    pub(crate) fn quantization(&self) -> Option<Granularity> {
+    pub(crate) fn quantization(&self) -> Option<Quantization> {
         self.quantization
     }
 
@@ -191,6 +203,21 @@ impl Checkpoint {
     /// The names of every tensor, in order.
     pub fn names(&self) -> Vec<String> {
         self.tensors.keys().cloned().collect()
+    }
+
+    /// Whether the checkpoint holds a tensor `name`.
+    pub fn contains(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    /// The number of tensors.
+    pub fn len(&self) -> usize {
+        self.tensors.len()
+    }
+
+    /// Whether the checkpoint holds no tensor.
+    pub fn is_empty(&self) -> bool {
+        self.tensors.is_empty()
     }
 
     pub fn config(&self) -> &serde_json::Value {

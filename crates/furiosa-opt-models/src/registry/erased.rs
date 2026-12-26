@@ -1,6 +1,5 @@
 //! Type-erased runtime traits stored in the registry for decoders and media encoders.
 
-use std::io;
 use std::pin::Pin;
 
 use furiosa_opt_kernels::tensor::memory::Hbm;
@@ -37,7 +36,7 @@ pub(crate) trait Decoder: Send + Sync {
         device: &'a mut Device,
         cache: &'a Cache,
         batch: &'a Batch,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Tensor<Hbm>>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Tensor<Hbm>, Error>> + Send + 'a>>;
 }
 
 pub(crate) trait Encoder<I>: Send + Sync {
@@ -61,5 +60,5 @@ pub(crate) trait Encoder<I>: Send + Sync {
         &'a self,
         device: &'a mut Device,
         inputs: &'a [I],
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<Hbm>>, Error>> + Send + 'a>>;
 }

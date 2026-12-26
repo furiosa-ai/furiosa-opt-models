@@ -17,9 +17,12 @@ pub type Packets<R> = m![R / ({ Symbol<Lanes<R>> }), R % ({ Symbol<Lanes<R>> }) 
 /// Row groups and lane coordinates for projections sharing eight-lane vector packets.
 pub struct Rows<R>(PhantomData<R>);
 
+marker!([R] Rows<R>);
+
 /// One cluster for one lane group, both clusters when the rows span several groups.
-#[derive(Clone, Debug)]
 pub struct Clusters<R>(PhantomData<R>);
+
+marker!([R] Clusters<R>);
 
 impl<R: AxisName> AxisName for Clusters<R> {
     const NAME: Ident = Ident::new("Clusters");
@@ -55,11 +58,7 @@ impl<R: AxisName> Rows<R> {
 /// the destination cluster, slice and element mappings are all caller-selected.
 pub struct Reorder<C, S, E>(PhantomData<(C, S, E)>);
 
-impl<C, S, E> Default for Reorder<C, S, E> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
+marker!([C, S, E] Reorder<C, S, E>);
 
 impl<D: Scalar, Chip: M, InputCluster: M, InputSlices: M, InputElements: M, Chips: M, S: M, E: M>
     Module<DmTensor<D, Chip, InputCluster, InputSlices, InputElements>> for Reorder<Chips, S, E>
@@ -81,11 +80,7 @@ impl<D: Scalar, Chip: M, InputCluster: M, InputSlices: M, InputElements: M, Chip
 #[derive(DeviceSend)]
 pub struct Reshape<Output>(pub PhantomData<Output>);
 
-impl<Output> Default for Reshape<Output> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
+marker!([Output] Reshape<Output>);
 
 impl<D: Scalar, Chips: M, Input: M, Output: M> Module<HbmTensor<D, Chips, Input>>
     for Reshape<Output>
@@ -133,11 +128,7 @@ impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Module<&HbmTensor<D,
 #[derive(DeviceSend)]
 pub struct Relayout<Output>(PhantomData<Output>);
 
-impl<Output> Default for Relayout<Output> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
+marker!([Output] Relayout<Output>);
 
 impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Module<&HbmTensor<D, Chip, Input>>
     for Relayout<Output>
@@ -159,6 +150,7 @@ impl<D: Scalar> AxisName for Packet<D> {
 }
 
 /// Split each row's consecutive feature columns into two owned tensors.
+#[doc(hidden)]
 #[derive(DeviceSend)]
 pub struct Split<Left, Right>(pub PhantomData<(Left, Right)>);
 

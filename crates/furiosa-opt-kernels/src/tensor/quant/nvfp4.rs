@@ -11,6 +11,8 @@
 //!
 //! Source: <https://github.com/vllm-project/vllm/blob/ee0da84ab9e04ac7610e28580af62c365e898389/vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py>.
 
+use core::fmt;
+
 use furiosa_opt_std::prelude::*;
 
 use crate::tensor::memory::{Hbm, Memory};
@@ -35,10 +37,23 @@ pub struct Early<A, X: Memory = Hbm> {
     pub global: Held<X>,
 }
 
+impl<A: fmt::Debug, X: Memory> fmt::Debug for Early<A, X>
+where
+    Held<X>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Early")
+            .field("input", &self.input)
+            .field("global", &self.global)
+            .finish()
+    }
+}
+
 /// The reduced FP32 sum divided by the tensor scale once, inputs in form `A`: an early checkpoint's
 /// `weight_global_scale` under the late contract's arithmetic. Experimental, and so far for one row
 /// at a time, the live rows of a launch a todo: a row projected this way differs from [`Early`]'s
 /// in the rounding of each coefficient, which it leaves out.
+#[doc(hidden)]
 #[derive(DeviceSend)]
 pub struct Summed<A, X: Memory = Hbm> {
     /// The form inputs enter the contraction in.
@@ -46,6 +61,18 @@ pub struct Summed<A, X: Memory = Hbm> {
     /// The tensor scale the reduced sum divides by: an output is `sum(code * block scale * x) /
     /// global`.
     pub global: Held<X>,
+}
+
+impl<A: fmt::Debug, X: Memory> fmt::Debug for Summed<A, X>
+where
+    Held<X>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Summed")
+            .field("input", &self.input)
+            .field("global", &self.global)
+            .finish()
+    }
 }
 
 /// The reduced FP32 sum times the tensor scales once, inputs in form `A`.
@@ -58,8 +85,20 @@ pub struct Late<A, X: Memory = Hbm> {
     pub output: Held<X>,
 }
 
+impl<A: fmt::Debug, X: Memory> fmt::Debug for Late<A, X>
+where
+    Held<X>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Late")
+            .field("input", &self.input)
+            .field("output", &self.output)
+            .finish()
+    }
+}
+
 /// BF16 inputs, which enter the contraction as they are.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend)]
 pub struct W4A16;
 
 /// Inputs quantized at run time as the weights are, under FP32 scalars derived from a
@@ -70,4 +109,16 @@ pub struct W4A4<X: Memory = Hbm> {
     pub global: Held<X>,
     /// `1 / global`, which returns a block scale to input units.
     pub restore: Held<X>,
+}
+
+impl<X: Memory> fmt::Debug for W4A4<X>
+where
+    Held<X>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("W4A4")
+            .field("global", &self.global)
+            .field("restore", &self.restore)
+            .finish()
+    }
 }

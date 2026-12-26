@@ -104,7 +104,7 @@ fn measure((repo, revision): (&str, &str)) {
             let total = count * tokens;
             let buffer = ids.alias(0..total * size_of::<i32>()).unwrap();
             let batch = Batch {
-                input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![total], Dtype::I32)),
+                input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![total], Dtype::I32).unwrap()),
                 position: Position::Sequential,
                 sequences: (0..count)
                     .map(|row| Sequence {

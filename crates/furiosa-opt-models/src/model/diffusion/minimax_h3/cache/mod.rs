@@ -5,6 +5,7 @@ use super::{
     flight::Flight,
     request,
 };
+use crate::Error;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{cache as kernel, launch as stage},
     embeddings::{Chips, Width},
@@ -26,7 +27,7 @@ pub(super) struct Retained<R> {
 }
 
 impl<R: AxisName> Retained<R> {
-    fn allocate(device: &mut Device) -> io::Result<Self> {
+    fn allocate(device: &mut Device) -> Result<Self, Error> {
         let row = || {
             Hidden::<R>::alloc(device)
                 .map(HbmTensor::into_buffer)
@@ -68,7 +69,7 @@ pub(super) fn prime<
     V: AxisName + Send + Sync,
 >(
     device: &mut Device,
-) -> io::Result<()> {
+) -> Result<(), Error> {
     Loadable::<(
         &mut Device,
         &kernel::Modulation<'_, '_>,
@@ -125,7 +126,7 @@ impl<
     pub(super) fn workspace_bytes_cached(
         &self,
         state: &Arc<denoiser::State<R, K, T, A, V>>,
-    ) -> io::Result<usize> {
+    ) -> Result<usize, Error> {
         self.device().with_device(|device| {
             super::memory::measure(device, |device| {
                 let cache = Arc::new(Retained::allocate(device)?);
@@ -164,7 +165,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Workspace<
         times: denoiser::Times,
         video: denoiser::Video<V>,
         audio: denoiser::Audio<A>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         let row = || {
             Hidden::<R>::alloc(device)
                 .map(HbmTensor::into_buffer)

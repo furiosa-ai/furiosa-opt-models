@@ -8,6 +8,7 @@ use std::io;
 /// Why a load, a transfer or a call fails. Checkpoint variants name checkpoint entries
 /// (`config.json:key` for a config value); the device variant names the leaf's tree path.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Every name the tree reads that the checkpoint lacks.
     Missing(Vec<String>),

@@ -1,6 +1,7 @@
 //! Text request storage and the admission budget for the same allocations.
 
 use super::text;
+use crate::Error;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -15,7 +16,7 @@ pub(super) struct Request {
 }
 
 impl Request {
-    pub(super) async fn upload(device: &mut Device, prepared: Prepared) -> io::Result<Self> {
+    pub(super) async fn upload(device: &mut Device, prepared: Prepared) -> Result<Self, Error> {
         let mut storage =
             HbmBuffer::alloc(device, Prepared::IMAGE_BYTES).map_err(io::Error::other)?;
         let copies = prepared.image().repeat(Chips::SIZE);
@@ -43,7 +44,7 @@ impl Request {
 }
 
 /// Reserve the request metadata and the two hidden-row banks as execution does.
-pub(super) fn workspace_bytes(device: &mut Device) -> io::Result<usize> {
+pub(super) fn workspace_bytes(device: &mut Device) -> Result<usize, Error> {
     super::super::memory::measure(device, |device| {
         let request = HbmBuffer::alloc(device, Prepared::IMAGE_BYTES).map_err(io::Error::other)?;
         let input = HiddenChunk::alloc(device).map_err(io::Error::other)?;

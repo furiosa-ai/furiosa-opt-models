@@ -2,13 +2,13 @@
 //! Runtime prompt padding and distribution supply chip-local text rows for denoising.
 
 use super::flight::{self, Flight};
-use crate::Hbm;
 use crate::checkpoint::borrow;
 use crate::model::{
     diffusion::{SharedDevice, block_on},
     forward,
 };
 use crate::tensor::alias;
+use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{Denoiser, launch as kernel},
     embeddings::{self, Chips, Condition as Encoded, Width},
@@ -44,7 +44,7 @@ pub(super) struct Conditioner<const N: usize, T: AxisName> {
 
 impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     /// Validates text capacity and primes conditioning entries for already uploaded denoiser weights.
-    pub(super) fn new(model: Arc<Denoiser<Hbm>>, device: SharedDevice) -> io::Result<Self> {
+    pub(super) fn new(model: Arc<Denoiser<Hbm>>, device: SharedDevice) -> Result<Self, Error> {
         let capacity = Capacity::new(N)?;
         if N > DEFAULT_MAX_TEXT
             || !N.is_multiple_of(64)
@@ -92,7 +92,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     /// Launch projection, refiner layer 0, refiner layer 1 and final normalization in order.
     /// Read the first of four output replicas, zero non-token rows and distribute text to the
     /// four parts once per request. The checked plan determines each part's valid text rows.
-    pub(super) async fn prepare(&self, plan: Plan, rows: Vec<HbmBuffer>) -> io::Result<Text<T>> {
+    pub(super) async fn prepare(&self, plan: Plan, rows: Vec<HbmBuffer>) -> Result<Text<T>, Error> {
         let prepared = Prepared::<N>::new(plan, rows)?;
         let metadata = Arc::new(
             self.device
@@ -163,13 +163,13 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
         let refined: Hidden<N> = alias(&hidden, ..)?;
         refined.ready().await.map_err(io::Error::other)?;
         let refined = self.device.with_device(|device| {
-            block_on(
+            Ok(block_on(
                 refined
                     .to_host::<m![{Chips},{Symbol<Span<N,N>>},Width]>(&mut device.pdma)
                     .into_future(),
             )
             .map(HostTensor::into_vec)
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?)
         })?;
         // Every chip refines the same prompt. Copy valid tokens from the first replica into
         // chip-local text parts, leaving every non-token row zero.
@@ -190,12 +190,12 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             }
         }
         let rows = self.device.with_device(|device| {
-            block_on(
+            Ok(block_on(
                 HostTensor::<bf16, m![{ Chips }, T, Width]>::from_vec(parts)
                     .to_hbm(&mut device.pdma)
                     .into_future(),
             )
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?)
         })?;
         Ok(Text { plan, rows })
     }
@@ -203,7 +203,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     /// Maximum conditioning storage, including independently allocated encoder rows. That
     /// source form also covers the framework's smaller single-upload row-view representation.
     /// Metadata copies initialize their own constants; no kernel reads the sizing rows.
-    pub(super) fn workspace_bytes(&self) -> io::Result<usize> {
+    pub(super) fn workspace_bytes(&self) -> Result<usize, Error> {
         let plan = Capacity::new(N)?.plan(N)?;
         self.device.with_device(|device| {
             super::memory::measure(device, |device| {
@@ -221,7 +221,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     }
 }
 
-async fn completed<T>(flight: Flight<T>) -> io::Result<HbmBuffer> {
+async fn completed<T>(flight: Flight<T>) -> Result<HbmBuffer, Error> {
     let [output]: [HbmBuffer; 1] =
         flight.finish().await?.try_into().map_err(|_| {
             io::Error::other("H3 conditioning stage returned an invalid output count")
@@ -238,7 +238,7 @@ struct Workspace<const N: usize> {
 }
 
 impl<const N: usize> Workspace<N> {
-    fn allocate(device: &mut Device, metadata: Arc<Metadata<N>>) -> io::Result<Self> {
+    fn allocate(device: &mut Device, metadata: Arc<Metadata<N>>) -> Result<Self, Error> {
         let row = || {
             Hidden::<N>::alloc(device)
                 .map(HbmTensor::into_buffer)
@@ -259,7 +259,7 @@ struct Prepared<const N: usize> {
 }
 
 impl<const N: usize> Prepared<N> {
-    fn new(plan: Plan, rows: Vec<HbmBuffer>) -> io::Result<Self> {
+    fn new(plan: Plan, rows: Vec<HbmBuffer>) -> Result<Self, Error> {
         if plan.capacity().max_text() != N || rows.len() != plan.text_tokens() {
             return Err(invalid(
                 "encoder rows or capacity differ from the conditioning request",
@@ -279,7 +279,7 @@ impl<const N: usize> Prepared<N> {
                     .and_then(|v| i32::try_from(v).ok())
                     .ok_or_else(|| invalid("H3 text row byte offset exceeds I32"))
             })
-            .collect::<io::Result<_>>()?;
+            .collect::<Result<_, Error>>()?;
         Ok(Self {
             rows,
             offsets,
@@ -287,7 +287,7 @@ impl<const N: usize> Prepared<N> {
         })
     }
 
-    async fn upload(mut self, device: &mut Device) -> io::Result<Metadata<N>> {
+    async fn upload(mut self, device: &mut Device) -> Result<Metadata<N>, Error> {
         let zero: HbmTensor<bf16, Chips, m![Encoded]> = HostTensor::<bf16, m![Encoded]>::zero()
             .to_hbm(&mut device.pdma)
             .await
@@ -324,6 +324,6 @@ struct Metadata<const N: usize> {
     bound: flash::KeyCount<RefinerKeys, Chips>,
 }
 
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+fn invalid(message: &str) -> Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message).into()
 }

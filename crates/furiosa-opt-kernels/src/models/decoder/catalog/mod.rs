@@ -19,8 +19,10 @@ use crate::modules::{
 };
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
+#[doc(hidden)]
 pub use hybrid::*;
 
+#[doc(hidden)]
 pub mod hybrid;
 
 #[derive(Clone, Copy, Default, DeviceSend)]

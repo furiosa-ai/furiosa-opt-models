@@ -1074,21 +1074,15 @@ impl Classifier {
     #[getter]
     fn num_labels(&self) -> usize {
         match &self.0 {
-            ModelMemory::Storage(model) => model.config().num_labels,
-            ModelMemory::Host(inner) => {
-                inner
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .config()
-                    .num_labels
-            }
-            ModelMemory::Hbm { inner, .. } => {
-                inner
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .config()
-                    .num_labels
-            }
+            ModelMemory::Storage(model) => model.num_labels(),
+            ModelMemory::Host(inner) => inner
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .num_labels(),
+            ModelMemory::Hbm { inner, .. } => inner
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .num_labels(),
         }
     }
 

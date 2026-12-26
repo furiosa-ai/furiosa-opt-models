@@ -580,7 +580,7 @@ mod tests {
     /// forms.
     #[test]
     fn admits_absent_and_null_declarations_alike() {
-        use crate::checkpoint::Granularity;
+        use crate::checkpoint::Quantization;
         let directory = tempfile::tempdir().unwrap();
         let source = |declared: Option<serde_json::Value>| {
             let mut config = json!({});
@@ -594,7 +594,7 @@ mod tests {
             other => panic!("{other:?} is not `Unsupported`"),
         };
         for stored in [source(None), source(Some(serde_json::Value::Null))] {
-            let quantized = stored.quantized(Granularity::Channel).unwrap();
+            let quantized = stored.quantized(Quantization::Fp8PerChannel).unwrap();
             assert!(Requirement::Unquantized.admits(&stored).is_ok());
             assert!(Requirement::Undeclared.admits(&quantized).is_ok());
             assert_eq!(
@@ -616,7 +616,7 @@ mod tests {
         }
         let block = Requirement::Declared(Scheme::Block);
         assert!(block.admits(&blocks).is_ok());
-        match blocks.quantized(Granularity::Channel).err() {
+        match blocks.quantized(Quantization::Fp8PerChannel).err() {
             Some(Error::InvalidData { name, .. }) => assert_eq!(name, declared),
             other => panic!("{other:?} is not `InvalidData`"),
         }

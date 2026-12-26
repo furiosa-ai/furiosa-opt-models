@@ -1,9 +1,9 @@
 //! Host-side FP8 and NVFP4 checkpoint conversion helpers for load-time quantization and packing.
 //!
-//! - Online FP8 quantization computes E4M3 codes and row scales from BF16 weights under a
-//!   [`Granularity`], fusing shared-input projections (`q/k/v`, `gate/up`) for tensor scaling.
-//! - [`Quantization`] names the online FP8 forms a load may ask for, and [`read_quantized`] and
-//!   [`precision`] give a load its source and projection dtype.
+//! - [`Quantization`] names the online FP8 forms a load may ask for, and computes their E4M3 codes
+//!   and row scales from BF16 weights, fusing shared-input projections (`q/k/v`, `gate/up`) for
+//!   tensor scaling.
+//! - [`read_quantized`] and [`precision`] give a load its source and projection dtype.
 //! - Native FP8 and NVFP4 helpers parse codes, channel scales, block-scale grids, and tensor
 //!   scales through [`Loader`].
 
@@ -21,18 +21,10 @@ use super::{Checkpoint, Children, Loader};
 use crate::Error;
 use crate::tensor::Dtype;
 
-/// Which values of a BF16 weight share an E4M3 scale when it quantizes: those of the whole
-/// projection and of the projections fused with it, or those of one output row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Granularity {
-    Tensor,
-    Channel,
-}
-
 /// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
 /// codes, restored to BF16 before each contraction, under FP32 scales of the largest magnitude
 /// over 448, each value times its scale's reciprocal rounded to nearest even.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Quantization {
     /// One scale per projection, shared by the projections of one input that vLLM fuses (a layer's
     /// query, key and value; its gate and up): vLLM's `fp8_per_tensor`.
@@ -110,7 +102,7 @@ impl Finite {
     }
 }
 
-impl Granularity {
+impl Quantization {
     /// The E4M3 codes of `weight` and each row's FP32 scale, as frameworks quantize online: a
     /// part's scale is its largest magnitude over 448, a tensor's part also covering `fused`, the
     /// largest magnitude of the weights fused with it. A code is its value times the reciprocal of
@@ -119,8 +111,8 @@ impl Granularity {
         let largest = f32::from(f8e4m3::from_f32(f32::MAX));
         let rows = weight.values.chunks_exact(weight.inputs);
         let scales: Vec<f32> = match self {
-            Self::Tensor => vec![weight.largest().max(fused) / largest; rows.len()],
-            Self::Channel => rows
+            Self::Fp8PerTensor => vec![weight.largest().max(fused) / largest; rows.len()],
+            Self::Fp8PerChannel => rows
                 .clone()
                 .map(|row| Finite::magnitude(row) / largest)
                 .collect(),
@@ -176,19 +168,19 @@ impl Checkpoint {
         })
     }
 
-    /// Quantizes `weight` into E4M3 codes and row scales under this checkpoint's granularity,
+    /// Quantizes `weight` into E4M3 codes and row scales as this checkpoint's quantization says,
     /// folding fused sibling projections when tensor-scaled.
     pub(crate) fn channel_scaled<In: AxisName, Out: AxisName, C: M>(
         &self,
         loader: &mut Loader<'_>,
         weight: Finite,
     ) -> Result<Quantized<In, Out, C>, Error> {
-        let granularity = self.quantization.expect("a load quantizes this checkpoint");
-        let fused = match granularity {
-            Granularity::Tensor => self.fused(loader)?,
-            Granularity::Channel => 0.0,
+        let quantization = self.quantization.expect("a load quantizes this checkpoint");
+        let fused = match quantization {
+            Quantization::Fp8PerTensor => self.fused(loader)?,
+            Quantization::Fp8PerChannel => 0.0,
         };
-        let (codes, scales) = granularity.quantize(&weight, fused);
+        let (codes, scales) = quantization.quantize(&weight, fused);
         let name = loader.name();
         let codes = f8e4m3::to_buf(&codes);
         let codes = TensorView::new(Dtype::F8_E4M3, vec![Out::SIZE, In::SIZE], &codes);
@@ -441,12 +433,10 @@ pub(crate) fn read_quantized<R>(
     quantization: Option<Quantization>,
     visit: impl FnOnce(&Checkpoint) -> Result<R, Error>,
 ) -> Result<R, Error> {
-    let granularity = match quantization {
-        Some(Quantization::Fp8PerTensor) => Granularity::Tensor,
-        Some(Quantization::Fp8PerChannel) => Granularity::Channel,
-        None => return visit(checkpoint),
-    };
-    visit(&checkpoint.quantized(granularity)?)
+    match quantization {
+        Some(quantization) => visit(&checkpoint.quantized(quantization)?),
+        None => visit(checkpoint),
+    }
 }
 
 /// Projection weight dtype for `checkpoint`: BF16 for encoders and unquantized checkpoints, U8 for
@@ -511,18 +501,18 @@ mod tests {
         scales.iter().map(|scale| scale.to_bits()).collect()
     }
 
-    /// The codes and scales of each granularity equal the frameworks' quantizers', and a value at a
+    /// The codes and scales of each quantization equal the frameworks' quantizers', and a value at a
     /// midpoint rounds as the reciprocal puts it: `0.3046875` under the scale of `1.625` is 88.
     #[test]
     fn quantizes_as_the_frameworks_quantizers() {
-        let (codes, scales) = Granularity::Tensor.quantize(&weight(&WEIGHT), 0.0);
+        let (codes, scales) = Quantization::Fp8PerTensor.quantize(&weight(&WEIGHT), 0.0);
         assert_eq!(f8e4m3::to_buf(&codes), TENSOR.0.as_flattened());
         assert_eq!(bits(&scales), [TENSOR.1; 4]);
-        let (codes, scales) = Granularity::Channel.quantize(&weight(&WEIGHT), 0.0);
+        let (codes, scales) = Quantization::Fp8PerChannel.quantize(&weight(&WEIGHT), 0.0);
         assert_eq!(f8e4m3::to_buf(&codes), CHANNEL.0.as_flattened());
         assert_eq!(bits(&scales), CHANNEL.1);
         let pair = Finite::new(vec![1.625, 0.3046875], 2).unwrap();
-        let (codes, _) = Granularity::Tensor.quantize(&pair, 0.0);
+        let (codes, _) = Quantization::Fp8PerTensor.quantize(&pair, 0.0);
         assert_eq!(
             f8e4m3::to_buf(&codes),
             f8e4m3::to_buf(&[448.0, 88.0].map(f8e4m3::from_f32))
@@ -532,7 +522,7 @@ mod tests {
     /// A tensor scale covers the weights fused with it; a part of zeros keeps zero codes.
     #[test]
     fn shares_a_tensor_scale_with_fused_weights() {
-        let (codes, scales) = Granularity::Tensor.quantize(&weight(&WEIGHT[..1]), 448.0);
+        let (codes, scales) = Quantization::Fp8PerTensor.quantize(&weight(&WEIGHT[..1]), 448.0);
         assert_eq!(scales, [1.0]);
         let expected: Vec<f8e4m3> = WEIGHT[0]
             .iter()
@@ -540,8 +530,8 @@ mod tests {
             .collect();
         assert_eq!(f8e4m3::to_buf(&codes), f8e4m3::to_buf(&expected));
         let zeros = Finite::new(vec![0.0; 8], 4).unwrap();
-        for granularity in [Granularity::Tensor, Granularity::Channel] {
-            let (codes, scales) = granularity.quantize(&zeros, 0.0);
+        for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
+            let (codes, scales) = quantization.quantize(&zeros, 0.0);
             assert_eq!((f8e4m3::to_buf(&codes), scales), (vec![0; 8], vec![0.0; 2]));
         }
     }

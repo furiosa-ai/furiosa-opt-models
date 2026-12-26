@@ -86,10 +86,7 @@ fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<P
 
 enum DiffusionMemory {
     Storage(root::Diffusion<root::Storage>),
-    Host {
-        config: diffusion::Config,
-        inner: Mutex<Option<root::Diffusion<root::Host>>>,
-    },
+    Host(root::Diffusion<root::Host>),
     Hbm {
         inner: root::Diffusion<root::Hbm>,
         device: Device,
@@ -108,7 +105,7 @@ impl Diffusion {
     fn config(&self) -> &diffusion::Config {
         match &self.0 {
             DiffusionMemory::Storage(model) => model.config(),
-            DiffusionMemory::Host { config, .. } => config,
+            DiffusionMemory::Host(model) => model.config(),
             DiffusionMemory::Hbm { inner, .. } => inner.config(),
         }
     }
@@ -126,9 +123,9 @@ impl Diffusion {
                 device,
                 callers,
             } => Ok((inner, device, callers)),
-            DiffusionMemory::Storage(_) | DiffusionMemory::Host { .. } => Err(
-                PyTypeError::new_err("diffusion pipeline is not in HBM; call to_hbm(device) first"),
-            ),
+            DiffusionMemory::Storage(_) | DiffusionMemory::Host(_) => Err(PyTypeError::new_err(
+                "diffusion pipeline is not in HBM; call to_hbm(device) first",
+            )),
         }
     }
 }
@@ -165,8 +162,8 @@ impl Diffusion {
     #[getter]
     fn max_num_seqs(&self) -> Option<usize> {
         match &self.0 {
-            DiffusionMemory::Hbm { inner, .. } => Some(inner.max_num_seqs()),
-            DiffusionMemory::Storage(_) | DiffusionMemory::Host { .. } => None,
+            DiffusionMemory::Hbm { inner, .. } => Some(inner.config().max_num_seqs),
+            DiffusionMemory::Storage(_) | DiffusionMemory::Host(_) => None,
         }
     }
 
@@ -181,12 +178,9 @@ impl Diffusion {
         match &self.0 {
             DiffusionMemory::Storage(model) => {
                 let host = py.detach(|| model.to_host())?;
-                Ok(Self(DiffusionMemory::Host {
-                    config: *host.config(),
-                    inner: Mutex::new(Some(host)),
-                }))
+                Ok(Self(DiffusionMemory::Host(host)))
             }
-            DiffusionMemory::Host { .. } => {
+            DiffusionMemory::Host(_) => {
                 Err(PyTypeError::new_err("diffusion pipeline is already in Host").into())
             }
             DiffusionMemory::Hbm { .. } => Err(PyNotImplementedError::new_err(
@@ -205,27 +199,10 @@ impl Diffusion {
     ///     RuntimeError: The device fails or host weights were already placed.
     #[gen_stub(override_return_type(type_repr = "Diffusion[Hbm]"))]
     fn to_hbm(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        let shared = || SharedDevice::new(device.shared.clone(), |cx| &mut cx.device);
         let loaded = match &self.0 {
-            DiffusionMemory::Storage(model) => {
-                let shared =
-                    py.detach(|| SharedDevice::new(device.shared.clone(), |cx| &mut cx.device));
-                py.detach(|| model.to_hbm(shared))?
-            }
-            DiffusionMemory::Host { inner, .. } => {
-                let shared =
-                    py.detach(|| SharedDevice::new(device.shared.clone(), |cx| &mut cx.device));
-                let host = {
-                    let mut host = inner.lock().unwrap_or_else(PoisonError::into_inner);
-                    let staged = host.as_ref().ok_or_else(|| {
-                        PyRuntimeError::new_err(
-                            "diffusion host weights have already been placed on a device",
-                        )
-                    })?;
-                    staged.check_placement(shared.placement())?;
-                    host.take().expect("checked present above")
-                };
-                py.detach(|| host.to_hbm(shared))?
-            }
+            DiffusionMemory::Storage(model) => py.detach(|| model.to_hbm(shared()))?,
+            DiffusionMemory::Host(model) => py.detach(|| model.to_hbm(shared()))?,
             DiffusionMemory::Hbm { .. } => {
                 return Err(PyTypeError::new_err("diffusion pipeline is already in HBM").into());
             }
@@ -550,7 +527,9 @@ impl PreparedStep {
                     Python::attach(|py| decide.call1(py, (means,))?.extract::<bool>(py)).map_err(
                         |error| {
                             callback_error = Some(error);
-                            std::io::Error::other("TeaCache decision callback failed")
+                            root::Error::Io(std::io::Error::other(
+                                "TeaCache decision callback failed",
+                            ))
                         },
                     )
                 }))

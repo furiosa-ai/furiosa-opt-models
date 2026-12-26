@@ -1331,7 +1331,7 @@ impl Tensor {
             buffer.alias(..)?,
             shape.to_vec(),
             dtype,
-        ))
+        )?)
     }
 
     pub(super) fn from_engine(

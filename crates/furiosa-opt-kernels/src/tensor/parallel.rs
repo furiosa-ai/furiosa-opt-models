@@ -13,7 +13,7 @@ pub trait Parallelism {
 }
 
 /// Two- or four-chip shard coordinates supported by the collective layouts.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shard<const N: usize>;
 
 impl<const N: usize> AxisName for Shard<N> {
@@ -26,7 +26,7 @@ impl<const N: usize> AxisName for Shard<N> {
 }
 
 /// Tensor parallelism over `N` chips; one chip holds every tensor whole.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Parallel<const N: usize>;
 
 impl Parallelism for Parallel<1> {
@@ -45,8 +45,9 @@ impl Parallelism for Parallel<4> {
 }
 
 /// One shard's equal share of a feature axis, retaining its axis name.
-#[derive(Clone, Debug)]
 pub struct Part<W, const N: usize>(PhantomData<W>);
+
+marker!([W, const N: usize] Part<W, N>);
 
 impl<W: AxisName, const N: usize> AxisName for Part<W, N> {
     const NAME: Ident = W::NAME;

@@ -25,7 +25,7 @@ type EmbedFn<E, I> =
         &'a E,
         &'a mut Device,
         &'a [I],
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<Hbm>>, Error>> + Send + 'a>>;
 
 type LaunchTensor<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
 type Offsets<R> = HbmTensor<i32, Chip, m![R]>;
@@ -242,13 +242,13 @@ where
         &'a self,
         device: &'a mut Device,
         inputs: &'a [I],
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<Hbm>>, Error>> + Send + 'a>> {
         let EncoderState::Hbm(weights) = &self.state else {
             unreachable!("HBM memory holds device weights");
         };
         match weights.check_io() {
             Ok(encoder) => (self.embed)(encoder, device, inputs),
-            Err(error) => Box::pin(async move { Err(error) }),
+            Err(error) => Box::pin(async move { Err(error.into()) }),
         }
     }
 }
@@ -268,7 +268,7 @@ fn embed_vision<'a, E>(
     encoder: &'a E,
     device: &'a mut Device,
     images: &'a [Image],
-) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>
+) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<Hbm>>, Error>> + Send + 'a>>
 where
     E: encoder_model::Encoder + encoder_model::Vision + Transfer<In<Hbm> = E> + Sync + 'static,
     for<'b> E::In<&'b Hbm>: DeviceSend + Send + Sync,
@@ -316,7 +316,7 @@ fn embed_audio<'a, E>(
     encoder: &'a E,
     device: &'a mut Device,
     clips: &'a [Clip],
-) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>
+) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<Hbm>>, Error>> + Send + 'a>>
 where
     E: encoder_model::Encoder + encoder_model::Audio + Transfer<In<Hbm> = E> + Sync + 'static,
     for<'b> E::In<&'b Hbm>: DeviceSend + Send + Sync,
@@ -551,7 +551,7 @@ fn keep_rows<Text: M>(
 fn output_tensors<Text: M>(
     slots: Vec<OutputSlot>,
     counts: &[usize],
-) -> io::Result<Vec<Tensor<Hbm>>> {
+) -> Result<Vec<Tensor<Hbm>>, Error> {
     assert_eq!(
         slots.len(),
         counts.len(),
@@ -566,11 +566,7 @@ fn output_tensors<Text: M>(
                 OutputSlot::Split(buffer) => buffer,
             };
             let rows = Rows::<bf16, Text>::new(&buffer, 0..count)?;
-            Ok(Tensor::<Hbm>::new(
-                rows.into_buffer(),
-                vec![count, Text::SIZE],
-                Dtype::BF16,
-            ))
+            Tensor::<Hbm>::new(rows.into_buffer(), vec![count, Text::SIZE], Dtype::BF16)
         })
         .collect()
 }
@@ -579,13 +575,14 @@ fn output_tensors<Text: M>(
 mod tests {
     use super::super::plan::launches;
     use super::{keep_rows, output_buffers, output_tensors};
+    use crate::Error;
     use crate::model::decoder::Rows;
     use crate::tensor::Dtype;
     use furiosa_opt_std::prelude::*;
     use std::io;
 
     #[test]
-    fn skips_launch_for_zero_rows() -> io::Result<()> {
+    fn skips_launch_for_zero_rows() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let counts = [0];
         let packed = launches(counts, 16);
@@ -602,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_zero_row_beside_launch() -> io::Result<()> {
+    fn keeps_zero_row_beside_launch() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let counts = [0, 5];
         let packed = launches(counts, 16);

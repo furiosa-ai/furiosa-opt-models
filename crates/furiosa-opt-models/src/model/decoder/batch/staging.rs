@@ -284,7 +284,7 @@ mod tests {
                 .await)
                 .map_err(io::Error::other)?;
             let batch = Batch {
-                input: Input::Ids(Tensor::<Hbm>::new(tokens, vec![ids.len()], Dtype::I32)),
+                input: Input::Ids(Tensor::<Hbm>::new(tokens, vec![ids.len()], Dtype::I32)?),
                 position: Position::Sequential,
                 sequences: vec![
                     Sequence {

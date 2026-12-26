@@ -6,6 +6,7 @@ use super::{
     denoiser::{self, Audio, BlockSlots, EmbeddingSlots, HeadSlots, Times, Video},
     kernel, rows, stage,
 };
+use crate::Error;
 use crate::model::{
     diffusion::{Completion, block_on},
     forward,
@@ -27,7 +28,7 @@ impl<
     /// always computes. The caller removes `previous` from its memo before this call: only a
     /// successful host conversion publishes retained rows again, after all readers have ended.
     pub(in crate::model::diffusion::minimax_h3) async fn forward_cached<
-        F: FnMut(Option<Statistics>) -> io::Result<bool> + Send,
+        F: FnMut(Option<Statistics>) -> Result<bool, Error> + Send,
     >(
         &self,
         state: Arc<denoiser::State<R, K, T, A, V>>,
@@ -36,7 +37,7 @@ impl<
         video: Video<V>,
         audio: Audio<A>,
         mut decide: F,
-    ) -> io::Result<(Flight<Workspace<R, K, T, A, V>>, Arc<Retained<R>>)> {
+    ) -> Result<(Flight<Workspace<R, K, T, A, V>>, Arc<Retained<R>>), Error> {
         times.ready().await.map_err(io::Error::other)?;
         video.ready().await.map_err(io::Error::other)?;
         audio.ready().await.map_err(io::Error::other)?;

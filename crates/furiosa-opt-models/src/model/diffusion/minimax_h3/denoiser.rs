@@ -5,10 +5,10 @@ use super::{
     flight::{self, Flight},
     request,
 };
-use crate::Hbm;
 use crate::checkpoint::borrow;
 use crate::model::{diffusion::SharedDevice, forward};
 use crate::tensor::alias;
+use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{self as model, DEPTH, launch as kernel},
     embeddings::{Chips, Latent, Patch, Width},
@@ -32,12 +32,13 @@ impl<R: AxisName, K: AxisName, T: AxisName, A, V> State<R, K, T, A, V> {
     pub(super) fn new(
         request: request::Request<R, K, T, A, V>,
         text: condition::Text<T>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         if request.plan != text.plan {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "conditioned text geometry differs from the denoising request",
-            ));
+            )
+            .into());
         }
         Ok(Self { request, text })
     }
@@ -56,11 +57,12 @@ pub(super) struct TimeBuffer(HbmBuffer);
 
 impl TimeBuffer {
     /// Allocate FP32 storage for the two embedded timesteps on the pipeline's chips.
-    pub(super) fn allocate(device: &mut Device) -> io::Result<Self> {
-        kernel::EmbeddedTime::alloc(device)
-            .map(HbmTensor::into_buffer)
-            .map(Self)
-            .map_err(io::Error::other)
+    pub(super) fn allocate(device: &mut Device) -> Result<Self, Error> {
+        Ok(Self(
+            kernel::EmbeddedTime::alloc(device)
+                .map_err(io::Error::other)?
+                .into_buffer(),
+        ))
     }
 
     /// Borrow the allocation for a fresh per-launch typed alias.
@@ -120,7 +122,10 @@ impl<
 > Denoiser<R, K, T, A, V>
 {
     /// Primes common and TeaCache denoising entries on `device` for already uploaded weights.
-    pub(super) fn new(model: Arc<model::Denoiser<Hbm>>, device: SharedDevice) -> io::Result<Self> {
+    pub(super) fn new(
+        model: Arc<model::Denoiser<Hbm>>,
+        device: SharedDevice,
+    ) -> Result<Self, Error> {
         device.with_device(|device| {
             Loadable::<(
                 &mut Device,
@@ -168,7 +173,7 @@ impl<
         times: Times,
         video: Video<V>,
         audio: Audio<A>,
-    ) -> io::Result<Flight<Workspace<R, K, T, A, V>>> {
+    ) -> Result<Flight<Workspace<R, K, T, A, V>>, Error> {
         times.ready().await.map_err(io::Error::other)?;
         video.ready().await.map_err(io::Error::other)?;
         audio.ready().await.map_err(io::Error::other)?;
@@ -220,7 +225,7 @@ impl<
         &self,
         flight: &mut Flight<W>,
         slots: impl for<'a> FnOnce(&'a mut W) -> EmbeddingSlots<'a, State<R, K, T, A, V>, A, V>,
-    ) -> io::Result<()> {
+    ) -> Result<(), Error> {
         self.device.with_device(|device| {
             let model = borrow::<model::Embeddings>(&self.model.embeddings);
             let accepted = {
@@ -255,7 +260,7 @@ impl<
         &self,
         flight: &mut Flight<W>,
         mut slots: impl for<'a> FnMut(usize, &'a mut W) -> BlockSlots<'a, State<R, K, T, A, V>>,
-    ) -> io::Result<()> {
+    ) -> Result<(), Error> {
         for at in 0..DEPTH {
             self.device.with_device(|device| {
                 let model = borrow::<model::Block>(&self.model.blocks.layers[at]);
@@ -289,7 +294,7 @@ impl<
         &self,
         flight: &mut Flight<W>,
         slots: impl for<'a> FnOnce(&'a mut W) -> HeadSlots<'a, State<R, K, T, A, V>>,
-    ) -> io::Result<()> {
+    ) -> Result<(), Error> {
         self.device.with_device(|device| {
             let model = borrow::<model::Heads>(&self.model.heads);
             let (video, audio, accepted) = {
@@ -323,8 +328,8 @@ impl<
     /// TeaCache probes the first block without exposing the denoiser's stage bindings.
     pub(super) fn with_first_block<O>(
         &self,
-        call: impl for<'m, 'w> FnOnce(&mut Device, &'m model::Block<&'w Hbm>) -> io::Result<O>,
-    ) -> io::Result<O> {
+        call: impl for<'m, 'w> FnOnce(&mut Device, &'m model::Block<&'w Hbm>) -> Result<O, Error>,
+    ) -> Result<O, Error> {
         self.device.with_device(|device| {
             let first = borrow::<model::Block>(&self.model.blocks.layers[0]);
             call(device, &first)
@@ -333,7 +338,10 @@ impl<
 
     /// Measure call storage beside the separately retained request state. Allocate the same
     /// sample, row ring, time embedding and output types as `forward`, without launching them.
-    pub(super) fn workspace_bytes(&self, state: &Arc<State<R, K, T, A, V>>) -> io::Result<usize> {
+    pub(super) fn workspace_bytes(
+        &self,
+        state: &Arc<State<R, K, T, A, V>>,
+    ) -> Result<usize, Error> {
         self.device.with_device(|device| {
             super::memory::measure(device, |device| {
                 let times = Times::alloc(device).map_err(io::Error::other)?;
@@ -364,7 +372,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Workspace<
         times: Times,
         video: Video<V>,
         audio: Audio<A>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         let row = || {
             Hidden::<R>::alloc(device)
                 .map(HbmTensor::into_buffer)

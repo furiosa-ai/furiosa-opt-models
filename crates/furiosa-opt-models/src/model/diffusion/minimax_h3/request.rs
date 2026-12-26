@@ -1,5 +1,6 @@
 //! Engine-owned joint request with model-checked numerical metadata.
 
+use crate::Error;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::Plan;
 use furiosa_opt_kernels::ops::{index::packed::RowInputs, rotary::Rotation};
 use furiosa_opt_std::prelude::*;
@@ -18,7 +19,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Request<R,
     pub(super) async fn upload(
         prepared: Prepared<R, K, T, A, V>,
         device: &mut Device,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         let plan = prepared.plan();
         let blocks = prepared.blocks().upload(device).await?;
         let rows = RowInputs::upload(device, prepared.rows()).await?;

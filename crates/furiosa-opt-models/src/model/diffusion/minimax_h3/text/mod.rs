@@ -1,13 +1,12 @@
 //! Four-chip text encoding with an HBM-resident layer prefix and streamed tail layers.
 
 use super::flight::{self, Flight};
-use super::load_error_to_io;
-use crate::Hbm;
 use crate::checkpoint::config::kinds::minimax_h3::TextEncoder;
 use crate::checkpoint::{borrow, upload};
 use crate::model::diffusion::{SharedDevice, block_on};
 use crate::model::forward;
 use crate::tensor::{Host, alias};
+use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
 use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
 use furiosa_opt_kernels::tensor::parallel::Parallel;
@@ -45,7 +44,7 @@ impl Encoder {
         weights: Weights,
         device: SharedDevice,
         limits: Limits,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         let Weights { body, capacity } = weights;
         let host_embedding = body.embedding.0;
         let mut host_layers = Vec::from(body.body.layers);
@@ -69,15 +68,13 @@ impl Encoder {
                 block_on(low.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
             let high =
                 block_on(high.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
-            let embedding =
-                upload::<text::Embedding<P>>(&host_embedding, device).map_err(load_error_to_io)?;
+            let embedding = upload::<text::Embedding<P>>(&host_embedding, device)?;
             Ok((mask, (low, high), embedding))
         })?;
         drop(host_embedding);
         let embedded = available()?;
-        let layer0 = device.with_device(|device| {
-            upload::<text::Layer<P>>(&host_layers[0], device).map_err(load_error_to_io)
-        })?;
+        let layer0 =
+            device.with_device(|device| upload::<text::Layer<P>>(&host_layers[0], device))?;
         let layered = available()?;
         let request_bytes = device.with_device(request::workspace_bytes)?;
         let fixed = start
@@ -98,9 +95,8 @@ impl Encoder {
         if fit.resident > 0 {
             resident.push(layer0);
             for host in &host_layers[1..fit.resident] {
-                let uploaded = device.with_device(|device| {
-                    upload::<text::Layer<P>>(host, device).map_err(load_error_to_io)
-                })?;
+                let uploaded =
+                    device.with_device(|device| upload::<text::Layer<P>>(host, device))?;
                 resident.push(uploaded);
             }
         } else {
@@ -120,7 +116,7 @@ impl Encoder {
     }
 
     /// Validates formatted prompt tokens and uploads prompt IDs and work bounds to HBM.
-    pub(crate) fn prepare(&self, tokens: &[i32]) -> io::Result<Prepared> {
+    pub(crate) fn prepare(&self, tokens: &[i32]) -> Result<Prepared, Error> {
         let prepared = request::Prepared::new(tokens, self.capacity)?;
         let request = Arc::new(
             self.device
@@ -130,7 +126,7 @@ impl Encoder {
     }
 
     /// Runs the embedding and all encoder layers, prefetching each streamed layer into HBM.
-    pub(crate) async fn encode(self: &Arc<Self>, prepared: Prepared) -> io::Result<Output> {
+    pub(crate) async fn encode(self: &Arc<Self>, prepared: Prepared) -> Result<Output, Error> {
         let request = prepared.0;
         let mut flight = Flight::new(Arc::clone(&request), 1);
         self.device.with_device(|device| {
@@ -194,10 +190,10 @@ impl Encoder {
         unreachable!("the encoder contains layers")
     }
 
-    fn upload_streamed(&self, at: usize) -> io::Result<text::Layer<P, Hbm>> {
+    fn upload_streamed(&self, at: usize) -> Result<text::Layer<P, Hbm>, Error> {
         let host = &self.streamed[at - self.resident.len()];
         self.device
-            .with_device(|device| upload::<text::Layer<P>>(host, device).map_err(load_error_to_io))
+            .with_device(|device| upload::<text::Layer<P>>(host, device))
     }
 }
 
@@ -215,21 +211,21 @@ pub(crate) struct Output {
 }
 
 impl Output {
-    pub(crate) async fn wait(&self) -> io::Result<()> {
+    pub(crate) async fn wait(&self) -> Result<(), Error> {
         self.flight.wait().await
     }
 
-    pub(crate) async fn finish(self) -> io::Result<Vec<HbmBuffer>> {
+    pub(crate) async fn finish(self) -> Result<Vec<HbmBuffer>, Error> {
         let Self { flight, rows } = self;
         let chunks = flight.finish().await?;
         let row_bytes = text::Hidden::SIZE * size_of::<bf16>();
-        (0..rows)
+        Ok((0..rows)
             .map(|at| {
                 let start = at * row_bytes;
                 chunks[0]
                     .alias(start..start + row_bytes)
                     .map_err(io::Error::other)
             })
-            .collect()
+            .collect::<io::Result<Vec<_>>>()?)
     }
 }

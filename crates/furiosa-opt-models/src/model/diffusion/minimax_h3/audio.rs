@@ -4,10 +4,10 @@
 //! decoder once and trims waveform padding per channel. Numerical work stays in the Module tree.
 
 use super::flight::{self, Flight};
-use crate::Hbm;
 use crate::checkpoint::borrow;
 use crate::model::diffusion::{SharedDevice, block_on};
 use crate::tensor::alias;
+use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, embeddings::Chips};
 use furiosa_opt_kernels::ops::convolution::{
     frames::{Stereo, Window},
@@ -33,26 +33,29 @@ impl Decoder {
     pub(super) fn new(
         model: Arc<audio::Decoder<Chips, Hbm>>,
         device: SharedDevice,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         device.with_device(|device| {
             Loadable::<(&mut Device, &&audio::Decoder<Chips, &Hbm>, &audio::Input)>::load(
                 kernel::decode,
                 device,
             )
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+            Ok(())
         })?;
         Ok(Self { model, device })
     }
 
     /// Pack and upload checked contiguous FP32 `[2,32,207]` latents without changing values
     /// or folding latent statistics. Allocate the same waveform workspace before admission.
-    pub(super) async fn prepare(&self, input: Latents<'_>) -> io::Result<Prepared> {
+    pub(super) async fn prepare(&self, input: Latents<'_>) -> Result<Prepared, Error> {
         let packed = input.pack();
-        let input: audio::Input = self.device.with_device(|device| {
-            // Complete the replicated upload while its host source is still owned. There is
-            // no cancellation point between DMA submission and its completion.
-            block_on(packed.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)
-        })?;
+        let input: audio::Input =
+            self.device.with_device(|device| {
+                // Complete the replicated upload while its host source is still owned. There is
+                // no cancellation point between DMA submission and its completion.
+                Ok(block_on(packed.to_hbm(&mut device.pdma).into_future())
+                    .map_err(io::Error::other)?)
+            })?;
         input.ready().await.map_err(io::Error::other)?;
         let workspace = self
             .device
@@ -61,7 +64,7 @@ impl Decoder {
     }
 
     /// Consume uploaded device operands and return as soon as the decoder launch is accepted.
-    pub(super) async fn decode(&self, input: Prepared) -> io::Result<Output> {
+    pub(super) async fn decode(&self, input: Prepared) -> Result<Output, Error> {
         let mut flight = Flight::new(input.0, 1);
         self.device.with_device(|device| {
             let model = borrow::<audio::Decoder>(&self.model);
@@ -84,7 +87,7 @@ impl Decoder {
     }
 
     /// The same typed input and output allocations as a call; the entry is already primed.
-    pub(super) fn workspace_bytes(&self) -> io::Result<usize> {
+    pub(super) fn workspace_bytes(&self) -> Result<usize, Error> {
         self.device.with_device(|device| {
             super::memory::measure(device, |device| {
                 let input = audio::Input::<Chips>::alloc(device).map_err(io::Error::other)?;
@@ -101,11 +104,11 @@ pub(super) struct Prepared(Workspace);
 pub(super) struct Output(Flight<Workspace>);
 
 impl Output {
-    pub(super) async fn wait(&self) -> io::Result<()> {
+    pub(super) async fn wait(&self) -> Result<(), Error> {
         self.0.wait().await
     }
 
-    pub(super) async fn to_host(self, device: &SharedDevice) -> io::Result<Vec<f32>> {
+    pub(super) async fn to_host(self, device: &SharedDevice) -> Result<Vec<f32>, Error> {
         let [waveform]: [HbmBuffer; 1] =
             self.0.finish().await?.try_into().map_err(|_| {
                 io::Error::other("H3 audio decoder returned an invalid output count")
@@ -114,13 +117,13 @@ impl Output {
         let samples = device.with_device(|device| {
             // Retain the waveform allocation until the download ends, including errors.
             // Download all four replicas, then consume only the first replica below.
-            block_on(
+            Ok(block_on(
                 waveform
                     .to_host::<m![{ Chips }, Stereo, { Symbol<audio::Samples> }]>(&mut device.pdma)
                     .into_future(),
             )
             .map(HostTensor::into_vec)
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?)
         })?;
         let mut output = Vec::with_capacity(OUTPUT_SHAPE.into_iter().product());
         for channel in 0..Stereo::SIZE {
@@ -169,7 +172,7 @@ struct Workspace {
 }
 
 impl Workspace {
-    fn allocate(device: &mut Device, input: audio::Input) -> io::Result<Self> {
+    fn allocate(device: &mut Device, input: audio::Input) -> Result<Self, Error> {
         Ok(Self {
             input,
             waveform: audio::Output::<Chips>::alloc(device)

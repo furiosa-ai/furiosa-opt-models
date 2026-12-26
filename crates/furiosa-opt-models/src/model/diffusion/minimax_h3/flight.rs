@@ -1,5 +1,6 @@
 //! Accepted row launches keep their input and request buffers until every reader ends.
 
+use crate::Error;
 use crate::model::diffusion::Completion;
 use furiosa_opt_std::prelude::{Device, DeviceFn, DeviceSend, HbmBuffer, launch};
 use furiosa_opt_std::runtime::DeviceOutput;
@@ -11,7 +12,7 @@ pub(super) fn submit<M, F, Args, O>(
     module: M,
     entry: F,
     args: Args,
-) -> io::Result<(O, Arc<Completion>)>
+) -> Result<(O, Arc<Completion>), Error>
 where
     M: DeviceSend,
     Args: DeviceSend,
@@ -30,7 +31,7 @@ pub(super) fn submit_into<M, F, Args, O>(
     entry: F,
     args: Args,
     output: &mut O,
-) -> io::Result<Arc<Completion>>
+) -> Result<Arc<Completion>, Error>
 where
     M: DeviceSend,
     Args: DeviceSend,
@@ -79,7 +80,7 @@ impl<T> Flight<T> {
     }
 
     /// Inspect accepted work without retiring its input, state or output owners.
-    pub(super) async fn wait(&self) -> io::Result<()> {
+    pub(super) async fn wait(&self) -> Result<(), Error> {
         for work in &self.work {
             work.ended().await.map_err(io::Error::other)?;
         }
@@ -88,7 +89,7 @@ impl<T> Flight<T> {
 
     /// A layer's completed rows can replace the previous input set without retaining a chain
     /// of all prior layers. Cache storage may be reused only after these completions finish.
-    pub(super) async fn finish(mut self) -> io::Result<Vec<HbmBuffer>> {
+    pub(super) async fn finish(mut self) -> Result<Vec<HbmBuffer>, Error> {
         self.wait().await?;
         Ok(std::mem::take(&mut self.rows))
     }

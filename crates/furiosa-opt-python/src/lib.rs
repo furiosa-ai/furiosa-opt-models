@@ -189,9 +189,10 @@ impl From<Error> for PyErr {
                     models::Error::Unsupported { .. } => {
                         return PyNotImplementedError::new_err(message);
                     }
-                    models::Error::Device { .. } => return PyRuntimeError::new_err(message),
                     // Raised by its kind, as a bare `io::Error` is.
                     models::Error::Io(error) => error.into(),
+                    // A device failure, or a cause this module does not list.
+                    _ => return PyRuntimeError::new_err(message),
                 },
                 Err(error) => error,
             };
@@ -201,8 +202,8 @@ impl From<Error> for PyErr {
                     return PyValueError::new_err(message);
                 }
                 ErrorKind::Unsupported => return PyNotImplementedError::new_err(message),
-                // A call reports a device failure as the source of an `Other` error.
-                ErrorKind::Other => match error.into_inner() {
+                // A call reports a device failure as the source of one of these errors.
+                ErrorKind::Other | ErrorKind::OutOfMemory => match error.into_inner() {
                     Some(source) => source,
                     None => return PyRuntimeError::new_err(message),
                 },

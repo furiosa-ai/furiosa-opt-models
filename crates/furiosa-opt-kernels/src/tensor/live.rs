@@ -11,6 +11,7 @@
 //! - A tile's rows move between a place in HBM and the chip through [`Fill`] and [`Spill`].
 
 use super::scalar::Value;
+use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -91,9 +92,32 @@ impl<X, R: AxisName, B: AxisName> BlockPrefix<X, R, B> {
     }
 }
 
+impl<X: Clone, R, B> Clone for BlockPrefix<X, R, B> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            blocks: self.blocks,
+            shape: PhantomData,
+        }
+    }
+}
+
+impl<X: Copy, R, B> Copy for BlockPrefix<X, R, B> {}
+
+impl<X: fmt::Debug, R, B> fmt::Debug for BlockPrefix<X, R, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockPrefix")
+            .field("value", &self.value)
+            .field("blocks", &self.blocks)
+            .finish()
+    }
+}
+
 /// A nonempty, evenly spaced range of fixed row extents: from `First` through `Last`, both
 /// included, in increments of `Step`. A caller supplies this type once for its envelope.
 pub struct ExtentRange<First, Last, Step>(PhantomData<(First, Last, Step)>);
+
+marker!([First, Last, Step] ExtentRange<First, Last, Step>);
 
 impl<First: AxisName, Last: AxisName, Step: AxisName> ExtentRange<First, Last, Step> {
     /// Whether every extent is a whole number of `B`-row blocks within capacity `R`.
@@ -165,6 +189,25 @@ impl<X, R: AxisName, G, B: AxisName> PrefixPlan<X, R, G, B> {
     }
 }
 
+impl<X: Clone, R, G, B> Clone for PrefixPlan<X, R, G, B> {
+    fn clone(&self) -> Self {
+        Self {
+            prefix: self.prefix.clone(),
+            extents: PhantomData,
+        }
+    }
+}
+
+impl<X: Copy, R, G, B> Copy for PrefixPlan<X, R, G, B> {}
+
+impl<X: fmt::Debug, R, G, B> fmt::Debug for PrefixPlan<X, R, G, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrefixPlan")
+            .field("prefix", &self.prefix)
+            .finish()
+    }
+}
+
 /// Immutable uploaded metadata; only a checked [`PrefixPlan`] can construct it.
 #[derive(DeviceSend)]
 pub struct PrefixInputs<R, G, B, Chips: M> {
@@ -194,6 +237,14 @@ impl<R: AxisName, G, B: AxisName, Chips: M> PrefixInputs<R, G, B, Chips> {
     }
 }
 
+impl<R, G, B, Chips: M> fmt::Debug for PrefixInputs<R, G, B, Chips> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrefixInputs")
+            .field("count", &self.count)
+            .finish()
+    }
+}
+
 /// Written out, as a derive would ask the envelope to be `Clone` too.
 impl<X: Clone, R> Clone for Live<X, R> {
     fn clone(&self) -> Self {
@@ -207,6 +258,16 @@ impl<X: Clone, R> Clone for Live<X, R> {
 }
 
 impl<X: Copy, R> Copy for Live<X, R> {}
+
+impl<X: fmt::Debug, R> fmt::Debug for Live<X, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Live")
+            .field("value", &self.value)
+            .field("rows", &self.rows)
+            .field("start", &self.start)
+            .finish()
+    }
+}
 
 /// Equal parts of `value`, each with the same live interval inside its `R`-row slot.
 /// The parts keep their capacity stride: their live rows need not form one contiguous prefix.
@@ -241,6 +302,26 @@ impl<X, R: AxisName, const N: usize> Partitioned<X, R, N> {
     /// The value without its per-part live intervals.
     pub fn into_value(self) -> X {
         self.value
+    }
+}
+
+impl<X: Clone, R, const N: usize> Clone for Partitioned<X, R, N> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            interval: self.interval,
+        }
+    }
+}
+
+impl<X: Copy, R, const N: usize> Copy for Partitioned<X, R, N> {}
+
+impl<X: fmt::Debug, R, const N: usize> fmt::Debug for Partitioned<X, R, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Partitioned")
+            .field("value", &self.value)
+            .field("interval", &self.interval)
+            .finish()
     }
 }
 

@@ -26,7 +26,7 @@ pub use adapters::{Adapter, Loader, SLOTS};
 pub use cache::{Cache, Group, Kind, Pool, Spec};
 pub use furiosa_opt_kernels::modules::lora::RANK;
 pub use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
-pub use kinds::{CausalLM, Classifier, classifier};
+pub use kinds::{CausalLM, Classifier};
 
 use adapters::Binding;
 pub(crate) use batch::{Plan, Rows};
@@ -56,6 +56,7 @@ use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::convert::Infallible;
+use std::fmt;
 use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
@@ -63,7 +64,7 @@ use std::ops::Range;
 use std::pin::Pin;
 
 /// The appended rows a call returns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Keep {
     /// None of them.
     None,
@@ -91,7 +92,7 @@ pub struct Limits {
 }
 
 /// What a call returns of each kept row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Output {
     /// Its greedy token ID.
     Tokens,
@@ -113,15 +114,6 @@ pub struct Config {
     pub tiling: Tiling,
     pub limits: Limits,
     pub output: Output,
-    pub context: usize,
-    pub tokens: usize,
-    pub chunk: usize,
-    pub shared: usize,
-    pub positions: Option<usize>,
-    pub overrides: Option<usize>,
-    pub taps: Vec<usize>,
-    pub cache: Spec,
-    pub adapters: usize,
     /// The score head's label count, or `None` without a score head.
     pub num_labels: Option<usize>,
 }
@@ -182,22 +174,22 @@ pub struct Sequence {
 
 /// Flat call batch pairing shared input and positions with per-sequence metadata.
 #[derive(Clone, Debug)]
-pub struct Batch<S = Sequence> {
+pub struct Batch {
     pub input: Input,
     pub position: Position,
-    pub sequences: Vec<S>,
+    pub sequences: Vec<Sequence>,
 }
 
 /// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
 impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor<Hbm> {
-    type Error = io::Error;
+    type Error = Error;
 
-    fn try_from(rows: Rows<T, Row>) -> io::Result<Self> {
+    fn try_from(rows: Rows<T, Row>) -> Result<Self, Error> {
         let shape = match Row::SIZE {
             1 => vec![rows.len()],
             width => vec![rows.len(), width],
         };
-        Ok(Tensor::<Hbm>::new(rows.into_buffer(), shape, dtype::<T>()?))
+        Tensor::<Hbm>::new(rows.into_buffer(), shape, dtype::<T>()?)
     }
 }
 
@@ -354,7 +346,7 @@ where
         device: &'a mut Device,
         cache: &'a Cache,
         batch: &'a Batch,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Tensor<Hbm>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Tensor<Hbm>, Error>> + Send + 'a>> {
         let DecoderState::Hbm(weights) = &self.state else {
             unreachable!("HBM memory holds loaded weights");
         };
@@ -377,7 +369,7 @@ where
 
 /// Choices for building a stateless [`Decoder`]; a choice the registry refuses is reported before
 /// any weight is read.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     chips: Option<NonZeroUsize>,
     kv_cache: Option<Dtype>,
@@ -550,6 +542,16 @@ pub struct Decoder<M = Hbm> {
     _memory: PhantomData<M>,
 }
 
+impl<M> fmt::Debug for Decoder<M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Decoder")
+            .field("memory", &self._memory)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Decoder<Storage> {
     /// Select and validate a decoder implementation from `checkpoint`'s config and `options`,
     /// reading no weights and requiring no device.
@@ -599,7 +601,6 @@ impl Decoder<Storage> {
                 Output::Scores => Some(score_labels(source, scope)?),
                 Output::Tokens | Output::Hidden => None,
             };
-            let limits = backend.limits();
             let config = Config {
                 architecture,
                 size: implementation.size(),
@@ -607,17 +608,8 @@ impl Decoder<Storage> {
                 kv_cache: Dtype::BF16,
                 chips,
                 tiling: options.tiling,
+                limits: backend.limits(),
                 output,
-                context: limits.window,
-                tokens: limits.rows,
-                chunk: limits.rows,
-                shared: limits.rows,
-                positions: None,
-                overrides: None,
-                taps: Vec::new(),
-                cache: limits.cache.clone(),
-                adapters: limits.adapters,
-                limits,
                 num_labels,
             };
             Ok(Self {
@@ -717,8 +709,9 @@ impl Decoder<Hbm> {
 
     /// Overwrite this HBM decoder in place from `delta`, refusing shared aliases.
     pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), Error> {
+        let num_labels = self.replaced_labels(delta)?;
         self.backend.overwrite(Some(device), delta)?;
-        self.config.num_labels = self.replaced_labels(delta)?;
+        self.config.num_labels = num_labels;
         Ok(())
     }
 
@@ -729,7 +722,7 @@ impl Decoder<Hbm> {
         cache: &Cache,
         batch: &Batch,
     ) -> Result<Tensor<Hbm>, Error> {
-        Ok(self.backend.forward(device, cache, batch).await?)
+        self.backend.forward(device, cache, batch).await
     }
 }
 
@@ -1239,7 +1232,7 @@ mod tests {
             let ids =
                 HbmBuffer::alloc(&device, total * size_of::<i32>()).map_err(io::Error::other)?;
             let batch = Batch {
-                input: Input::Ids(Tensor::<Hbm>::new(ids, vec![total], Dtype::I32)),
+                input: Input::Ids(Tensor::<Hbm>::new(ids, vec![total], Dtype::I32)?),
                 position: Position::Sequential,
                 sequences,
             };
@@ -1345,7 +1338,7 @@ mod tests {
         ));
     }
 
-    /// `Decoder::config` mirrors compiled topology, limits, cache, and adapter capabilities.
+    /// `Decoder::config` reports the compiled topology and the adapters each tiling serves.
     #[test]
     fn reports_decoder_config() {
         let empty = tempfile::tempdir().unwrap();
@@ -1373,17 +1366,9 @@ mod tests {
 
         let decoder = Decoder::<Storage>::open(&checkpoint, Options::new()).unwrap();
         let config = decoder.config();
-        let limits = &config.limits;
         assert_eq!(config.chips, 1);
-        assert_eq!(config.context, limits.window);
-        assert_eq!(config.tokens, limits.rows);
-        assert_eq!(config.chunk, limits.rows);
-        assert_eq!(config.shared, limits.rows);
-        assert_eq!(config.positions, None);
-        assert_eq!(config.overrides, None);
-        assert!(config.taps.is_empty());
-        assert_eq!(config.cache, limits.cache);
-        assert_eq!(config.adapters, limits.adapters);
+        assert_eq!(config.limits.adapters, SLOTS);
+        assert!(config.limits.prompt_slots.is_some());
         assert_eq!(config.num_labels, None);
 
         let fixed = Decoder::<Storage>::open(
@@ -1393,28 +1378,113 @@ mod tests {
                 .batch_invariant(),
         )
         .unwrap();
-        let fixed_config = fixed.config();
-        assert_eq!(fixed_config.tokens, fixed_config.limits.rows);
-        assert_eq!(fixed_config.adapters, 0);
+        assert_eq!(fixed.config().limits.adapters, 0);
+        assert_eq!(fixed.config().limits.prompt_slots, None);
+    }
+
+    /// A delta whose label count no head compiles is refused before any resident weight changes.
+    #[test]
+    fn refuses_a_bad_label_count_before_overwriting() {
+        struct Untouched;
+
+        impl ErasedDecoder for Untouched {
+            fn limits(&self) -> Limits {
+                limits::<Size8B>(0, Tiling::Adaptive)
+            }
+
+            fn output(&self) -> Output {
+                Output::Scores
+            }
+
+            fn adapters(&self) -> Option<adapters::Loader> {
+                None
+            }
+
+            fn open_adapter(&self, _: &Checkpoint) -> Result<Adapter<Storage>, Error> {
+                unreachable!("no adapter is opened")
+            }
+
+            fn to_host(&self, _: Option<&mut Device>) -> Result<Box<dyn ErasedDecoder>, Error> {
+                unreachable!("no weight is staged")
+            }
+
+            fn to_hbm(&self, _: &mut Device) -> Result<Box<dyn ErasedDecoder>, Error> {
+                unreachable!("no weight is loaded")
+            }
+
+            fn replace(
+                &self,
+                _: Option<&mut Device>,
+                _: &Checkpoint,
+            ) -> Result<Box<dyn ErasedDecoder>, Error> {
+                unreachable!("no weight is replaced")
+            }
+
+            fn overwrite(&mut self, _: Option<&mut Device>, _: &Checkpoint) -> Result<(), Error> {
+                panic!("the refused delta reached the resident weights")
+            }
+
+            fn forward<'a>(
+                &'a self,
+                _: &'a mut Device,
+                _: &'a Cache,
+                _: &'a Batch,
+            ) -> Pin<Box<dyn Future<Output = Result<Tensor<Hbm>, Error>> + Send + 'a>> {
+                unreachable!("no call is launched")
+            }
+        }
+
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let mut decoder = Decoder::<Hbm> {
+            scope: "",
+            config: Config {
+                architecture: "Qwen3ForSequenceClassification",
+                size: "8B",
+                precision: Dtype::BF16,
+                kv_cache: Dtype::BF16,
+                chips: 1,
+                tiling: Tiling::Adaptive,
+                limits: Untouched.limits(),
+                output: Output::Scores,
+                num_labels: Some(2),
+            },
+            backend: Box::new(Untouched),
+            _memory: PhantomData,
+        };
+        let labels = COLUMNS + 1;
+        let mut delta = Checkpoint::default();
+        delta
+            .insert(
+                "score.weight",
+                Dtype::BF16,
+                &[labels, 1],
+                vec![0; labels * 2],
+            )
+            .unwrap();
+        assert!(matches!(
+            decoder.overwrite(&mut device, &delta),
+            Err(Error::Unsupported { name, .. }) if name == "score.weight"
+        ));
+        assert_eq!(decoder.config().num_labels, Some(2));
     }
 
     /// Flat batch operands and sequences share host/device storage on clone.
     #[test]
-    fn clones_flat_batch() -> io::Result<()> {
+    fn clones_flat_batch() -> Result<(), Error> {
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let make = |bytes: usize, shape: Vec<usize>, dtype: Dtype| -> io::Result<Tensor<Hbm>> {
-            Ok(Tensor::<Hbm>::new(
+        let make = |bytes: usize, shape: Vec<usize>, dtype: Dtype| -> Result<Tensor<Hbm>, Error> {
+            Tensor::<Hbm>::new(
                 HbmBuffer::alloc(&device, bytes).map_err(io::Error::other)?,
                 shape,
                 dtype,
-            ))
+            )
         };
 
         let host_tensor = Tensor::<Host>::new(
             Arc::new(HostBuffer::from(vec![0u8; 16])),
             vec![4],
             Dtype::I32,
-        );
+        )?;
         let cloned_host = host_tensor.clone();
         assert!(Arc::ptr_eq(cloned_host.buffer(), host_tensor.buffer()));
         assert_eq!(cloned_host.shape(), [4]);
@@ -1526,7 +1596,7 @@ mod tests {
             Arc::new(HostBuffer::from(vec![0u8; 24])),
             vec![6],
             Dtype::I32,
-        );
+        )?;
         let hbm_ids = host_ids.to_hbm(&mut device)?;
         let a1 = Adapter::new(1u32);
         let a2 = Adapter::new(2u32);
@@ -1599,12 +1669,12 @@ mod tests {
                    bytes: usize,
                    shape: Vec<usize>,
                    dtype: Dtype|
-         -> io::Result<Tensor<Hbm>> {
-            Ok(Tensor::<Hbm>::new(
+         -> Result<Tensor<Hbm>, Error> {
+            Tensor::<Hbm>::new(
                 HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?,
                 shape,
                 dtype,
-            ))
+            )
         };
         let seq = |len: usize, mask: Mask, slot: cache::Slot| Sequence {
             len,
@@ -1786,13 +1856,13 @@ mod tests {
             fn i32_bytes(values: &[i32]) -> Vec<u8> {
                 values.iter().flat_map(|v| v.to_le_bytes()).collect()
             }
-            async fn upload_i32(device: &mut Device, values: &[i32]) -> io::Result<Tensor<Hbm>> {
+            async fn upload_i32(device: &mut Device, values: &[i32]) -> Result<Tensor<Hbm>, Error> {
                 let host = HostBuffer::from(i32_bytes(values));
                 let buffer = host
                     .to_hbm(&mut device.pdma)
                     .await
                     .map_err(io::Error::other)?;
-                Ok(Tensor::<Hbm>::new(buffer, vec![values.len()], Dtype::I32))
+                Tensor::<Hbm>::new(buffer, vec![values.len()], Dtype::I32)
             }
             async fn read_i32(device: &mut Device, buffer: &HbmBuffer) -> io::Result<Vec<i32>> {
                 let mut host = vec![0u8; buffer.size()];
@@ -1822,7 +1892,7 @@ mod tests {
             let base_ids = upload_i32(&mut device, &[10, 20, 30, 40, 50, 60]).await?;
             let patch = upload_i32(&mut device, &[91, 92, 93]).await?;
             let embed_buf = HbmBuffer::alloc(&device, 64).map_err(io::Error::other)?;
-            let embed = Tensor::<Hbm>::new(embed_buf, vec![2, 16], Dtype::BF16);
+            let embed = Tensor::<Hbm>::new(embed_buf, vec![2, 16], Dtype::BF16)?;
 
             let mixed_hbm = Batch {
                 input: Input::Mixed {
@@ -1877,7 +1947,7 @@ mod tests {
                 Arc::new(HostBuffer::from(i32_bytes(&[1, 2, 3, 4]))),
                 vec![4],
                 Dtype::I32,
-            );
+            )?;
             let uploaded_ids = host_ids.to_hbm(&mut device)?;
             let ov_a = upload_i32(&mut device, &[77, 88]).await?;
             let ov_b = upload_i32(&mut device, &[99]).await?;
@@ -1914,23 +1984,17 @@ mod tests {
                         HbmBuffer::alloc(&device, 16).map_err(io::Error::other)?,
                         vec![2, 2],
                         Dtype::I32,
-                    ),
+                    )?,
                 },
                 Override {
                     offset: 0,
                     rows: Tensor::<Hbm>::new(
-                        HbmBuffer::alloc(&device, 4).map_err(io::Error::other)?,
+                        HbmBuffer::alloc(&device, 4)
+                            .and_then(|buffer| buffer.alias(..0))
+                            .map_err(io::Error::other)?,
                         vec![0],
                         Dtype::I32,
-                    ),
-                },
-                Override {
-                    offset: 0,
-                    rows: Tensor::<Hbm>::new(
-                        HbmBuffer::alloc(&device, 8).map_err(io::Error::other)?,
-                        vec![3],
-                        Dtype::I32,
-                    ),
+                    )?,
                 },
                 Override {
                     offset: 4,
@@ -1942,7 +2006,7 @@ mod tests {
                         HbmBuffer::alloc(&device, 8).map_err(io::Error::other)?,
                         vec![2],
                         Dtype::F32,
-                    ),
+                    )?,
                 },
                 Override {
                     offset: 0,
@@ -1950,7 +2014,7 @@ mod tests {
                         HbmBuffer::alloc(&device, 4).map_err(io::Error::other)?,
                         vec![2],
                         Dtype::BF16,
-                    ),
+                    )?,
                 },
             ];
             for bad in bad_cases {

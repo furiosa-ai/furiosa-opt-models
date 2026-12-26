@@ -127,11 +127,7 @@ impl Clone for TensorBacking {
         match self {
             Self::Storage(bytes) => Self::Storage(bytes.clone()),
             Self::Host(buffer) => Self::Host(Arc::clone(buffer)),
-            Self::Hbm(buffer) => Self::Hbm(
-                buffer
-                    .alias(..)
-                    .unwrap_or_else(|_| unreachable!("a buffer aliases itself")),
-            ),
+            Self::Hbm(buffer) => Self::Hbm(share(buffer)),
         }
     }
 }
@@ -179,8 +175,7 @@ impl<M> Tensor<M> {
 impl Tensor<Storage> {
     /// Constructs a stored tensor from raw little-endian `bytes`, refusing a length mismatch.
     pub fn from_bytes(dtype: Dtype, shape: Vec<usize>, bytes: Vec<u8>) -> Result<Self, Error> {
-        TensorView::new(dtype, shape.clone(), &bytes)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        check_size(dtype, &shape, bytes.len())?;
         let range = 0..bytes.len();
         Ok(Self::from_mapped(dtype, shape, Arc::new(bytes), range))
     }
@@ -205,11 +200,7 @@ impl Tensor<Storage> {
         })?;
         let mut host = HostBuffer::zero(bytes.len());
         host.copy_from_slice(bytes);
-        Ok(Tensor::<Host>::new(
-            Arc::new(host),
-            self.shape.clone(),
-            self.dtype,
-        ))
+        Tensor::<Host>::new(Arc::new(host), self.shape.clone(), self.dtype)
     }
 
     /// Stages bytes into host memory and uploads them into HBM of `device`.
@@ -252,13 +243,15 @@ impl Tensor<Storage> {
 }
 
 impl Tensor<Host> {
-    pub fn new(buffer: Arc<HostBuffer>, shape: Vec<usize>, dtype: Dtype) -> Self {
-        Self {
+    /// The tensor `buffer` holds, refused unless its bytes are exactly `shape` of `dtype`.
+    pub fn new(buffer: Arc<HostBuffer>, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
+        check_size(dtype, &shape, buffer.len())?;
+        Ok(Self {
             backing: TensorBacking::Host(buffer),
             shape,
             dtype,
             _memory: PhantomData,
-        }
+        })
     }
 
     pub fn buffer(&self) -> &Arc<HostBuffer> {
@@ -282,8 +275,8 @@ impl Tensor<Host> {
         let source: &HostBuffer = match usize::from(device.topology().chips) {
             1 => buffer,
             chips => {
-                let slice = buffer.slice(..).map_err(io::Error::other)?;
-                let bytes = slice.bytes().map_err(io::Error::other)?;
+                let slice = buffer.slice(..).map_err(device_error)?;
+                let bytes = slice.bytes().map_err(device_error)?;
                 copies = HostBuffer::from(bytes.repeat(chips));
                 &copies
             }
@@ -291,19 +284,22 @@ impl Tensor<Host> {
         let buffer = futures_executor::block_on(task::unconstrained(async {
             source.to_hbm(&mut device.pdma).await
         }))
-        .map_err(io::Error::other)?;
-        Ok(Tensor::<Hbm>::new(buffer, self.shape.clone(), self.dtype))
+        .map_err(device_error)?;
+        Tensor::<Hbm>::new(buffer, self.shape.clone(), self.dtype)
     }
 }
 
 impl Tensor<Hbm> {
-    pub fn new(buffer: HbmBuffer, shape: Vec<usize>, dtype: Dtype) -> Self {
-        Self {
+    /// The tensor `buffer` holds on each chip, refused unless a chip's bytes are exactly `shape` of
+    /// `dtype`.
+    pub fn new(buffer: HbmBuffer, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
+        check_size(dtype, &shape, buffer.size())?;
+        Ok(Self {
             backing: TensorBacking::Hbm(buffer),
             shape,
             dtype,
             _memory: PhantomData,
-        }
+        })
     }
 
     pub fn buffer(&self) -> &HbmBuffer {
@@ -322,7 +318,7 @@ impl Tensor<Hbm> {
 
     /// Downloads this HBM tensor's first-chip elements into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Tensor<Host>, Error> {
-        let source = self.buffer().alias(..).map_err(io::Error::other)?;
+        let source = self.buffer();
         let mut host = vec![0u8; source.size()];
         if !host.is_empty() {
             futures_executor::block_on(task::unconstrained(async {
@@ -332,14 +328,43 @@ impl Tensor<Hbm> {
                     .output(&mut host[..])
                     .await
             }))
-            .map_err(io::Error::other)?;
+            .map_err(device_error)?;
         }
-        Ok(Tensor::<Host>::new(
+        Tensor::<Host>::new(
             Arc::new(HostBuffer::from(host)),
             self.shape.clone(),
             self.dtype,
-        ))
+        )
     }
+}
+
+/// Refuses `size` bytes that do not hold exactly `shape` elements of `dtype`.
+fn check_size(dtype: Dtype, shape: &[usize], size: usize) -> Result<(), Error> {
+    let bytes = shape
+        .iter()
+        .try_fold(dtype.size(), |bytes, &axis| bytes.checked_mul(axis));
+    if bytes != Some(size) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{size} bytes do not hold {dtype:?} elements of shape {shape:?}"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn device_error(source: furiosa_opt_std::Error) -> Error {
+    Error::Device {
+        path: "tensor".into(),
+        source,
+    }
+}
+
+/// Another owner of `buffer`'s whole storage.
+pub(crate) fn share(buffer: &HbmBuffer) -> HbmBuffer {
+    buffer
+        .alias(..)
+        .unwrap_or_else(|_| unreachable!("a buffer aliases itself"))
 }
 
 /// Return the storage dtype for supported device scalar types; refuse unsupported scalars.
@@ -364,4 +389,54 @@ pub(crate) fn alias<D: Scalar, Chips: M, E: M>(
     range: impl RangeBounds<usize>,
 ) -> io::Result<HbmTensor<D, Chips, E>> {
     HbmTensor::try_from(buffer.alias(range).map_err(io::Error::other)?).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Dtype, Hbm, Host, Storage, Tensor};
+    use crate::Error;
+    use furiosa_opt_std::prelude::{HbmBuffer, HostBuffer, Topology};
+    use std::io;
+    use std::sync::Arc;
+
+    /// A tensor of any memory is refused unless its bytes are exactly its shape's elements, counted
+    /// on each chip in HBM; a shape whose byte count overflows is refused too.
+    #[test]
+    fn refuses_bytes_that_do_not_fill_the_shape() -> Result<(), Error> {
+        let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let build = |bytes: usize, shape: &[usize], dtype: Dtype| {
+            let hbm = HbmBuffer::alloc(&device, 64)
+                .and_then(|buffer| buffer.alias(..bytes))
+                .map_err(io::Error::other)?;
+            Ok::<_, Error>([
+                Tensor::<Storage>::from_bytes(dtype, shape.to_vec(), vec![0u8; bytes]).map(drop),
+                Tensor::<Host>::new(
+                    Arc::new(HostBuffer::from(vec![0u8; bytes])),
+                    shape.to_vec(),
+                    dtype,
+                )
+                .map(drop),
+                Tensor::<Hbm>::new(hbm, shape.to_vec(), dtype).map(drop),
+            ])
+        };
+        for (bytes, shape, dtype) in [
+            (4, &[][..], Dtype::F32),
+            (0, &[0, 4], Dtype::BF16),
+            (12, &[2, 3], Dtype::BF16),
+            (6, &[2, 3], Dtype::F8_E4M3),
+        ] {
+            for built in build(bytes, shape, dtype)? {
+                built?;
+            }
+        }
+        for (bytes, shape) in [(16, &[3][..]), (8, &[3]), (4, &[0]), (0, &[usize::MAX, 2])] {
+            for built in build(bytes, shape, Dtype::I32)? {
+                match built {
+                    Err(Error::Io(error)) => assert_eq!(error.kind(), io::ErrorKind::InvalidInput),
+                    other => panic!("{bytes} bytes of {shape:?}: {other:?}"),
+                }
+            }
+        }
+        Ok(())
+    }
 }

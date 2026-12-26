@@ -32,7 +32,6 @@ use crate::tensor::cache::Blocks;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
-use std::fmt;
 use std::marker::PhantomData;
 
 /// The rows of a launch of size `S`; a runtime count of them is live.
@@ -41,6 +40,8 @@ pub type Capacity<S> = <S as Decode>::Capacity;
 /// The positions a launch of size `S` covers: the context its size is compiled for, the keys of
 /// its windows.
 pub struct Positions<S>(PhantomData<fn() -> S>);
+
+marker!([S] Positions<S>);
 
 impl<S: Decode + 'static> AxisName for Positions<S> {
     const NAME: Ident = Ident::new("Positions");
@@ -51,33 +52,11 @@ impl<S: Decode + 'static> AxisName for Positions<S> {
 /// context under either tiling.
 pub struct Waves<S>(PhantomData<fn() -> S>);
 
+marker!([S] Waves<S>);
+
 impl<S: Geometry + Decode + 'static> AxisName for Waves<S> {
     const NAME: Ident = Ident::new("Waves");
     const SIZE: usize = tiles::<S>();
-}
-
-impl<S> Clone for Positions<S> {
-    fn clone(&self) -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<S> fmt::Debug for Positions<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Positions")
-    }
-}
-
-impl<S> Clone for Waves<S> {
-    fn clone(&self) -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<S> fmt::Debug for Waves<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Waves")
-    }
 }
 
 /// A launch's attention work: what the host plans and stages for its rows.

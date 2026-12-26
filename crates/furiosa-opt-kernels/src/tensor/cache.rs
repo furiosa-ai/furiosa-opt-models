@@ -5,6 +5,7 @@ use super::parallel::Chip;
 use crate::tensor::memory::blocks;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer as Buffer;
+use std::fmt;
 use std::io;
 #[cfg(test)]
 use std::{error::Error, ops::Range};
@@ -13,9 +14,6 @@ axes![
     Block = 16,   // token rows one cache block stores
     KeyValue = 2, // the key and the value each token stores
 ];
-
-/// A cache that stores each key and value in BF16.
-pub type Bf16 = bf16;
 
 /// A runtime-sized cache of one layer or of several, each layer's blocks an equal range after the
 /// previous layer's, with each token's key and value stored together.
@@ -54,6 +52,16 @@ impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> Blocks<Heads, Di
         Ok(Self {
             tokens: layers.into_iter().flatten().collect(),
         })
+    }
+}
+
+impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> fmt::Debug
+    for Blocks<Heads, Dimension, D, Chips>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Blocks")
+            .field("tokens", &self.tokens)
+            .finish()
     }
 }
 

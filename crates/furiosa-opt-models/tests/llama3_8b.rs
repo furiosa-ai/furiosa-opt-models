@@ -77,7 +77,7 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
         .await
         .unwrap();
     Batch {
-        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![1], Dtype::I32)),
+        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![1], Dtype::I32).unwrap()),
         position: Position::Sequential,
         sequences: vec![Sequence {
             len: 1,

@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Quantization, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Granularity, Hbm, Storage, Tensor};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Hbm, Storage, Tensor};
 use furiosa_opt_std::prelude::*;
 
 /// The hub revision of Qwen/Qwen3-0.6B these tests read.
@@ -66,7 +66,7 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
         .await
         .unwrap();
     Batch {
-        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![1], Dtype::I32)),
+        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![1], Dtype::I32).unwrap()),
         position: Position::Sequential,
         sequences: vec![Sequence {
             len: 1,
@@ -157,14 +157,12 @@ fn selects_the_line_of_the_quantization_from_the_config() {
             precision(decoder::Options::new(), &stored),
             ("0.6B", Dtype::BF16)
         );
-        for granularity in [Granularity::Tensor, Granularity::Channel] {
-            let quantized = stored.quantized(granularity).unwrap();
+        for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
+            let quantized = stored.quantized(quantization).unwrap();
             assert_eq!(
                 precision(decoder::Options::new(), &quantized),
                 ("0.6B", Dtype::F8_E4M3)
             );
-        }
-        for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
             assert_eq!(
                 precision(online(quantization), &stored),
                 ("0.6B", Dtype::F8_E4M3)

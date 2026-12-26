@@ -7,7 +7,7 @@
 use furiosa_opt_std::prelude::{AxisName, DeviceSend};
 
 /// One x/y coordinate of a positioned vision patch.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Coordinate {
     /// Horizontal position.
     X,

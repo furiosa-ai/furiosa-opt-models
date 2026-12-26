@@ -1,11 +1,13 @@
 //! Validate framework denoising metadata and normalize it to the engine's input contract.
 
+use crate::Error;
 use std::{
     collections::HashSet,
     io::{self, ErrorKind},
 };
 
 /// Framework-independent metadata needed to form one H3 denoising request.
+#[derive(Clone, Debug, PartialEq)]
 pub struct FrameworkMetadata {
     pub sequence: usize,
     pub text_rows: Vec<usize>,
@@ -28,6 +30,7 @@ pub struct FrameworkMetadata {
 }
 
 /// The framework's optional compact video layout after extracting its Python container fields.
+#[derive(Clone, Debug, PartialEq)]
 pub struct VideoLayout {
     pub grid: Vec<usize>,
     pub start: usize,
@@ -35,6 +38,7 @@ pub struct VideoLayout {
 }
 
 /// Metadata checked and reduced to the fields consumed by the H3 engine input.
+#[derive(Clone, Debug, PartialEq)]
 pub struct NormalizedMetadata {
     pub text_rows: Vec<usize>,
     pub audio_rows: Vec<usize>,
@@ -48,7 +52,7 @@ pub struct NormalizedMetadata {
 
 impl FrameworkMetadata {
     /// Validate the single-request FL2VA contract and derive effective times and output masks.
-    pub fn normalize(self) -> io::Result<NormalizedMetadata> {
+    pub fn normalize(self) -> Result<NormalizedMetadata, Error> {
         if self.requests != 1 {
             return Err(invalid("transformer accepts one request per call"));
         }
@@ -181,13 +185,14 @@ impl FrameworkMetadata {
     }
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(ErrorKind::InvalidInput, message.into())
+fn invalid(message: impl Into<String>) -> Error {
+    io::Error::new(ErrorKind::InvalidInput, message.into()).into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::FrameworkMetadata;
+    use crate::Error;
     use std::io::ErrorKind;
 
     #[test]
@@ -212,13 +217,18 @@ mod tests {
             video_layout: None,
             has_rope_table: false,
         };
+        let refusal = |metadata: FrameworkMetadata| match metadata.normalize() {
+            Err(Error::Io(error)) => (error.kind(), error.to_string()),
+            other => panic!("{other:?} is not refused input"),
+        };
         let mut invalid_bounds = metadata(vec![2]);
         invalid_bounds.bounds = vec![0, 3, 4];
-        let error = invalid_bounds.normalize().err().unwrap();
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert_eq!(
-            error.to_string(),
-            "packed bounds: actual [0, 3, 4], expected [0, 4, 4] for one request"
+            refusal(invalid_bounds),
+            (
+                ErrorKind::InvalidInput,
+                "packed bounds: actual [0, 3, 4], expected [0, 4, 4] for one request".into()
+            )
         );
         let mut descending = metadata(vec![0]);
         descending.sequence = 2;
@@ -227,19 +237,21 @@ mod tests {
         descending.max_seqlen_q = 3;
         descending.inverse_indices = vec![0, 1];
         descending.token_tags = vec![0, 2];
-        let error = descending.normalize().err().unwrap();
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert_eq!(
-            error.to_string(),
-            "packed bounds: live rows 3 exceed upstream sequence 2"
+            refusal(descending),
+            (
+                ErrorKind::InvalidInput,
+                "packed bounds: live rows 3 exceed upstream sequence 2".into()
+            )
         );
         // Reject a row outside S and a valid sequence row belonging to another modality.
         for selected in [vec![4], vec![0]] {
-            let error = metadata(selected).normalize().err().unwrap();
-            assert_eq!(error.kind(), ErrorKind::InvalidInput);
             assert_eq!(
-                error.to_string(),
-                "selected video output must index valid video rows"
+                refusal(metadata(selected)),
+                (
+                    ErrorKind::InvalidInput,
+                    "selected video output must index valid video rows".into()
+                )
             );
         }
         // Layout permits arbitrary selection order and repeated video rows.

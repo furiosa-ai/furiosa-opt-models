@@ -8,11 +8,11 @@ mod stitch;
 use stitch::{FrameCount, Stitch};
 
 use super::flight::{self, Flight};
-use crate::Hbm;
 use crate::checkpoint::{borrow, host_to_hbm};
 use crate::model::diffusion::{SharedDevice, block_on};
 use crate::model::forward;
 use crate::tensor::alias;
+use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rows as TileRows,
 };
@@ -74,7 +74,7 @@ impl Decoder {
     pub(super) fn new(
         model: Arc<video::Decoder<Chips, Hbm>>,
         device: SharedDevice,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         let context = device.with_device(|device| {
             Loadable::<(
                 &mut Device,
@@ -93,7 +93,7 @@ impl Decoder {
 
     /// Allocate the two-slot workspace and upload the checked first group. Later
     /// groups are packed and uploaded as the decoding stream consumes their predecessors.
-    pub(super) async fn prepare(&self, input: Input) -> io::Result<Prepared> {
+    pub(super) async fn prepare(&self, input: Input) -> Result<Prepared, Error> {
         self.context
             .rotation
             .low
@@ -133,7 +133,7 @@ impl Decoder {
 
     /// Submit the prepared first group. Remaining groups are explicitly prepared and submitted
     /// as the host consumes the stream; the two reusable slots cannot hold final video frames.
-    pub(super) async fn decode(&self, prepared: Prepared) -> io::Result<Decoding> {
+    pub(super) async fn decode(&self, prepared: Prepared) -> Result<Decoding, Error> {
         let first = video::tiling::GroupIndex::try_from(0)?;
         let flight = self.submit(Arc::clone(&prepared.workspace), 0).await?;
         Ok(Decoding {
@@ -142,7 +142,7 @@ impl Decoder {
         })
     }
 
-    fn upload(&self, packed: video::tiling::Packed, target: &HbmBuffer) -> io::Result<()> {
+    fn upload(&self, packed: video::tiling::Packed, target: &HbmBuffer) -> Result<(), Error> {
         let source = packed.into_buffer();
         let mut target = target.alias(..).map_err(io::Error::other)?;
         self.device.with_device(|device| {
@@ -152,7 +152,8 @@ impl Decoder {
                     .output(&mut target)
                     .into_future(),
             )
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+            Ok(())
         })
     }
 
@@ -162,7 +163,7 @@ impl Decoder {
         flight: Flight<Arc<Workspace>>,
         host: &mut HostBuffer,
         stitch: &mut Stitch,
-    ) -> io::Result<()> {
+    ) -> Result<(), Error> {
         let [pixels]: [HbmBuffer; 1] =
             flight.finish().await?.try_into().map_err(|_| {
                 io::Error::other("H3 video decoder returned an invalid output count")
@@ -180,16 +181,17 @@ impl Decoder {
                     .output(&mut *host)
                     .into_future(),
             )
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+            Ok(())
         })?;
         let values = bytemuck::try_cast_slice::<u8, f32>(host)
             .map_err(|error| io::Error::other(format!("pinned H3 video pixels: {error:?}")))?;
-        stitch.accept(group, values)
+        Ok(stitch.accept(group, values)?)
     }
 
     /// Size the actual queued workspace with both input slots and both pixel groups held.
     /// Those are the buffers that can coexist during decode's download/prefetch overlap.
-    pub(super) fn workspace_bytes(&self) -> io::Result<usize> {
+    pub(super) fn workspace_bytes(&self) -> Result<usize, Error> {
         self.device.with_device(|device| {
             super::memory::measure(device, |device| {
                 Workspace::allocate(device, Arc::clone(&self.context))
@@ -201,7 +203,7 @@ impl Decoder {
         &self,
         workspace: Arc<Workspace>,
         slot: usize,
-    ) -> io::Result<Flight<Arc<Workspace>>> {
+    ) -> Result<Flight<Arc<Workspace>>, Error> {
         let input: video::Latent = alias(&workspace.inputs[slot], ..)?;
         input.ready().await.map_err(io::Error::other)?;
         let mut flight = Flight::new(workspace, 1);
@@ -244,7 +246,7 @@ pub(super) struct Decoding {
 
 impl Decoding {
     /// Wait for the currently submitted group without advancing or consuming the stream.
-    pub(super) async fn wait(&self) -> io::Result<()> {
+    pub(super) async fn wait(&self) -> Result<(), Error> {
         self.previous
             .as_ref()
             .expect("submitted group")
@@ -253,7 +255,7 @@ impl Decoding {
             .await
     }
 
-    pub(super) async fn to_host(mut self, decoder: &Decoder) -> io::Result<Vec<f32>> {
+    pub(super) async fn to_host(mut self, decoder: &Decoder) -> Result<Vec<f32>, Error> {
         for index in 1..video::tiling::GROUPS {
             let group = video::tiling::GroupIndex::try_from(index)?;
             let slot = index % 2;
@@ -277,7 +279,7 @@ impl Decoding {
         decoder
             .absorb(group, flight, &mut work.host, &mut work.stitch)
             .await?;
-        self.prepared.stitch.finish()
+        Ok(self.prepared.stitch.finish()?)
     }
 }
 
@@ -288,7 +290,7 @@ struct Workspace {
 }
 
 impl Workspace {
-    fn allocate(device: &mut Device, context: Arc<video::Context>) -> io::Result<Self> {
+    fn allocate(device: &mut Device, context: Arc<video::Context>) -> Result<Self, Error> {
         let input = || {
             video::Latent::<Chips>::alloc(device)
                 .map(HbmTensor::into_buffer)
@@ -318,7 +320,7 @@ const INVERSE: [u32; 8] = [
     0x3c91_ad39,
 ];
 
-fn load_context(device: &mut Device) -> io::Result<video::Context> {
+fn load_context(device: &mut Device) -> Result<video::Context, Error> {
     const {
         assert!(TileRows::SIZE == Span::SIZE && TileRows::SIZE == 2048);
     }
@@ -373,12 +375,9 @@ fn load_context(device: &mut Device) -> io::Result<video::Context> {
         .collect();
     let visible =
         HostTensor::<bf16, m![{ Chips }, { m![Span] }]>::from_vec(visible.repeat(Chips::SIZE));
-    let low = host_to_hbm::<bf16, Chips, m![TileRows, HeadWidth]>(&low, device, "rotation.low")
-        .map_err(io::Error::other)?;
-    let high = host_to_hbm::<bf16, Chips, m![TileRows, HeadWidth]>(&high, device, "rotation.high")
-        .map_err(io::Error::other)?;
-    let visible = host_to_hbm::<bf16, Chips, m![Span]>(&visible, device, "visible")
-        .map_err(io::Error::other)?;
+    let low = host_to_hbm::<bf16, Chips, m![TileRows, HeadWidth]>(&low, device, "rotation.low")?;
+    let high = host_to_hbm::<bf16, Chips, m![TileRows, HeadWidth]>(&high, device, "rotation.high")?;
+    let visible = host_to_hbm::<bf16, Chips, m![Span]>(&visible, device, "visible")?;
     Ok(video::Context {
         rotation: single::Rotation { low, high },
         visible,
