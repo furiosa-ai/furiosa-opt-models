@@ -1,0 +1,18 @@
+# Qwen3-ASR-1.7B max-throughput / batch deployment profile (2x Furiosa RNGD, pure BF16, zero-cache).
+# Matches vLLM-Omni GPU `qwen3_asr_throughput.yaml` (`max_num_seqs=128`, wide chunked prefill, zero prefix caching).
+mode: max_throughput
+model: Qwen/Qwen3-ASR-1.7B-hf
+dtype: bfloat16
+enable_prefix_caching: false
+enable_chunked_prefill: true
+fused_mixed_launch: true
+num_chips: 2
+max_num_seqs_total: 128
+max_batch_per_chip: 64
+prefill_row_budget: 704
+low_load_prefill_row_budget: 448
+max_admit_windows: 8
+low_load_admit_windows: 4
+max_admit_reqs: 16
+coalesce_defer_steps: 4
+default_max_tokens: 448

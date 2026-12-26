@@ -11,7 +11,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import decoder, encoder, minimax_h3
+from . import decoder, encoder, minimax_h3, qwen3_asr
 
 __all__ = [
     "Checkpoint",
@@ -28,6 +28,7 @@ __all__ = [
     "decoder",
     "encoder",
     "minimax_h3",
+    "qwen3_asr",
 ]
 
 @typing.final

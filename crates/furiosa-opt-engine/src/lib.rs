@@ -33,6 +33,7 @@ pub mod inventory;
 pub mod load;
 pub mod registry;
 pub mod residency;
+pub mod vision_language;
 
 pub use decoder::Decoder;
 pub use encoder::Encoder;

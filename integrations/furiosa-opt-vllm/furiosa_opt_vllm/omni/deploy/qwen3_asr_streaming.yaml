@@ -1,0 +1,18 @@
+# Qwen3-ASR-1.7B streaming / interactive deployment profile (2x Furiosa RNGD, pure BF16, zero-cache).
+# Matches vLLM-Omni GPU `qwen3_asr_streaming.yaml` (`max_num_seqs=32`, bounded chunked prefill, zero prefix caching).
+mode: streaming
+model: Qwen/Qwen3-ASR-1.7B-hf
+dtype: bfloat16
+enable_prefix_caching: false
+enable_chunked_prefill: true
+fused_mixed_launch: true
+num_chips: 2
+max_num_seqs_total: 32
+max_batch_per_chip: 16
+prefill_row_budget: 320
+low_load_prefill_row_budget: 192
+max_admit_windows: 3
+low_load_admit_windows: 2
+max_admit_reqs: 4
+coalesce_defer_steps: 1
+default_max_tokens: 448
