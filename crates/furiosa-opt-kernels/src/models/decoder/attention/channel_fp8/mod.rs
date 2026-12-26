@@ -137,15 +137,10 @@ pub type Catalog<X = Hbm> = language::Decoder<
 
 pub type Body<X = Hbm> = Catalog<X>::Body;
 
+pub type Base = launch::Over<Size, Body<Hbm>, Form, Hbm>;
+
 /// The model's Hugging Face causal LM, its projections E4M3 codes under one scale an output row.
 #[derive(DeviceSend)]
-pub struct ForCausalLM<
-    Model = attention::ForCausalLM<
-        Size,
-        launch::Over<Size, Body<Hbm>, Form, Hbm>,
-        LmHead<Size, Hbm>,
-        Form,
-    >,
-> {
+pub struct ForCausalLM<Model = attention::ForCausalLM<Size, Base, LmHead<Size, Hbm>, Form>> {
     pub model: Model,
 }

@@ -3,13 +3,13 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::{ForCausalLM, Size, Stack, schedule::Layers};
+use super::{Base, ForCausalLM, Size, Stack, schedule::Layers};
 use crate::Module;
 use crate::models::decoder::{
     attention::{Geometry, Head, KvHeads},
     launch,
 };
-use crate::modules::language::{Backbone, Normalized};
+use crate::modules::language::{Backbone, Normalized, Selected};
 use crate::ops::{
     attention::{full::paged, geometry},
     embedding,
@@ -222,13 +222,20 @@ fn normalize_to_blocked(
     out
 }
 
+/// A launch's rows out of the last layer and its norm, over the base model `Base`, and the ones of
+/// them its head reads.
+pub struct Decoded<'m>(pub &'m Base);
+
 impl<'i, 'a, 's, 'b>
     Module<(
         &'i mut launch::Input<'a, Size>,
-        launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
-    )> for ForCausalLM
+        launch::Body<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+    )> for Decoded<'_>
 {
-    type Output = ();
+    type Output = (
+        HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
+        &'a Selected<Capacity>,
+    );
 
     #[inline]
     fn forward(
@@ -236,10 +243,10 @@ impl<'i, 'a, 's, 'b>
         device: &mut Device,
         (input, state): (
             &'i mut launch::Input<'a, Size>,
-            launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+            launch::Body<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
         ),
-    ) {
-        let (((embedded, (blocks, _slots)), ()), tokens) = state;
+    ) -> Self::Output {
+        let ((embedded, (blocks, _slots)), ()) = state;
         let live = Live::<(), Capacity>::read(&input.count);
         let (
             crate::modules::attention::Context {
@@ -249,15 +256,14 @@ impl<'i, 'a, 's, 'b>
             },
             selected,
         ) = self
-            .model
-            .model
+            .0
             .rotary_emb
             .forward(&mut *device, (live, &mut input.cache));
         let (rot_low, rot_high) = split_rotary(&mut *device, &group_rot.frequency, live);
         let Normalized {
             body: Backbone { embedding, body },
             norm,
-        } = &self.model.model.body;
+        } = &self.0.body;
         embedding.0.forward(
             &mut *device,
             embedding::Launch {
@@ -282,6 +288,29 @@ impl<'i, 'a, 's, 'b>
         };
         let out = Layers.forward(&mut *device, (&body.layers, hidden, launch));
         let head = normalize_to_blocked(&mut *device, norm, &out, live);
+        (head, selected)
+    }
+}
+
+impl<'i, 'a, 's, 'b>
+    Module<(
+        &'i mut launch::Input<'a, Size>,
+        launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+    )> for ForCausalLM
+{
+    type Output = ();
+
+    #[inline]
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, state): (
+            &'i mut launch::Input<'a, Size>,
+            launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+        ),
+    ) {
+        let (body, tokens) = state;
+        let (head, selected) = Decoded(&self.model.model).forward(device, (input, body));
         self.model.lm_head.read(device, &head, selected, tokens);
     }
 }

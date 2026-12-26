@@ -328,33 +328,45 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3ForSequenceClassification",
         &[
-            Implementation::of::<launch::Classifier<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
-                implements::attention_classifier::<qwen3::Size<"0.6B">, form::Affine>(),
-            ),
-            Implementation::of::<launch::Classifier<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
-                implements::attention_classifier::<qwen3::Size<"1.7B">, form::Affine>(),
-            ),
-            Implementation::of::<launch::Classifier<qwen3::Size<"4B">, form::Affine, Hbm>>(
-                implements::attention_classifier::<qwen3::Size<"4B">, form::Affine>(),
-            ),
-            Implementation::of::<launch::Classifier<qwen3::Size<"8B">, form::Affine, Hbm>>(
-                implements::attention_classifier::<qwen3::Size<"8B">, form::Affine>(),
-            ),
+            Implementation::of::<
+                launch::Scheduled<launch::Classifier<qwen3::Size<"0.6B">, form::Affine>>,
+            >(implements::attention_classifier::<
+                qwen3::Size<"0.6B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                launch::Scheduled<launch::Classifier<qwen3::Size<"1.7B">, form::Affine>>,
+            >(implements::attention_classifier::<
+                qwen3::Size<"1.7B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                launch::Scheduled<launch::Classifier<qwen3::Size<"4B">, form::Affine>>,
+            >(implements::attention_classifier::<
+                qwen3::Size<"4B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                launch::Scheduled<launch::Classifier<qwen3::Size<"8B">, form::Affine>>,
+            >(implements::attention_classifier::<
+                qwen3::Size<"8B">,
+                form::Affine,
+            >()),
         ],
     ),
     (
         "Qwen3Model",
         &[
-            Implementation::of::<launch::Base<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
+            Implementation::of::<launch::Scheduled<launch::Base<qwen3::Size<"0.6B">, form::Affine>>>(
                 implements::attention_base::<qwen3::Size<"0.6B">, form::Affine>(),
             ),
-            Implementation::of::<launch::Base<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
+            Implementation::of::<launch::Scheduled<launch::Base<qwen3::Size<"1.7B">, form::Affine>>>(
                 implements::attention_base::<qwen3::Size<"1.7B">, form::Affine>(),
             ),
-            Implementation::of::<launch::Base<qwen3::Size<"4B">, form::Affine, Hbm>>(
+            Implementation::of::<launch::Scheduled<launch::Base<qwen3::Size<"4B">, form::Affine>>>(
                 implements::attention_base::<qwen3::Size<"4B">, form::Affine>(),
             ),
-            Implementation::of::<launch::Base<qwen3::Size<"8B">, form::Affine, Hbm>>(
+            Implementation::of::<launch::Scheduled<launch::Base<qwen3::Size<"8B">, form::Affine>>>(
                 implements::attention_base::<qwen3::Size<"8B">, form::Affine>(),
             ),
         ],

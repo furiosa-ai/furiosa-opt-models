@@ -19,7 +19,10 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-pub use super::{ForCausalLM, Size, weights::Stack};
+pub use super::{
+    ForCausalLM, Size,
+    weights::{Base, Stack},
+};
 use super::{HiddenHalf, InterHalf};
 use crate::Module;
 use crate::models::decoder::attention::KvHeads;

@@ -4,10 +4,11 @@
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    DownIn, DownPart, DownTile, ForCausalLM, GatePad, HeadGain, HeadsIn, HeadsPad, HiddenHalf,
-    InterHalf, InterPart, InterTile, KeysIn, KeysPad, MlpIn, OPart, OutputIn, OutputPad, Size,
-    gain,
-    stack::{ClInter, ClO, ClQ, DEPTH, EPSILON, Groups, Hidden, Intermediate, QWidth},
+    DownIn, DownPart, DownTile, GatePad, HeadGain, HeadsIn, HeadsPad, HiddenHalf, InterHalf,
+    InterPart, InterTile, KeysIn, KeysPad, MlpIn, OPart, OutputIn, OutputPad, Size, gain,
+    stack::{
+        ClInter, ClO, ClQ, DEPTH, EPSILON, Groups, Hidden, Intermediate, QWidth, serve::Decoded,
+    },
 };
 use crate::Module;
 use crate::models::decoder::{
@@ -22,6 +23,7 @@ use crate::tensor::{
 
 axes![Term = 2];
 
+pub type Base = launch::Base<Size, Affine>;
 pub type Stack<const L: usize> = qwen3::Layer<Size, Affine, bf16, Layered<L, Hbm>>;
 pub type Layer = qwen3::Layer<Size, Affine, bf16, Hbm>;
 /// A weight whose transfer is queued; BF16 is multiplied as it lands.
@@ -201,16 +203,84 @@ pub fn head_gains<Q: M, K: M>(device: &mut Device, layer: &Layer) -> (HeadGain<Q
     )
 }
 
-/// A launch that runs adapters takes the family's loop, whose projections add their terms.
-impl<'i, 'a, 's, 'b, 't, const N: usize>
+/// The base model's launch: the selected rows' hidden values.
+impl<'i, 'a, 's, 'b>
     Module<(
         &'i mut launch::Input<'a, Size>,
-        launch::State<
-            's,
-            Size,
-            launch::Stack<'b, [launch::Layer<launch::Adapted<'t, Size, N>>; DEPTH]>,
+        launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>, launch::Values<Size>>,
+    )> for launch::Scheduled<Base>
+{
+    type Output = ();
+
+    #[inline]
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (body, rows)): (
+            &'i mut launch::Input<'a, Size>,
+            launch::State<
+                's,
+                Size,
+                launch::Stack<'b, [launch::Layer; DEPTH]>,
+                launch::Values<Size>,
+            >,
+        ),
+    ) {
+        let (head, selected) = Decoded(&self.model).forward(device, (input, body));
+        selected.hidden(device, &head, rows);
+    }
+}
+
+/// The sequence classifier's launch: the selected rows' scores.
+impl<'i, 'a, 's, 'b>
+    Module<(
+        &'i mut launch::Input<'a, Size>,
+        launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>, launch::Scores<Size>>,
+    )> for launch::Scheduled<launch::Classifier<Size, Affine>>
+{
+    type Output = ();
+
+    #[inline]
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (body, scores)): (
+            &'i mut launch::Input<'a, Size>,
+            launch::State<
+                's,
+                Size,
+                launch::Stack<'b, [launch::Layer; DEPTH]>,
+                launch::Scores<Size>,
+            >,
+        ),
+    ) {
+        let (head, selected) = Decoded(&self.model.model).forward(device, (input, body));
+        self.model.score.read(device, &head, selected, scores);
+    }
+}
+
+/// The state of a launch whose layers run `N` adapters.
+type Adapted<'s, 'b, 't, const N: usize, Output> = launch::State<
+    's,
+    Size,
+    launch::Stack<'b, [launch::Layer<launch::Adapted<'t, Size, N>>; DEPTH]>,
+    Output,
+>;
+
+/// A launch that runs adapters takes the family's loop, whose projections add their terms.
+impl<'i, 'a, 's, 'b, 't, Root, Output, const N: usize>
+    Module<(
+        &'i mut launch::Input<'a, Size>,
+        Adapted<'s, 'b, 't, N, Output>,
+    )> for launch::Scheduled<Root>
+where
+    Root: Module<
+            (
+                &'i mut launch::Input<'a, Size>,
+                Adapted<'s, 'b, 't, N, Output>,
+            ),
+            Output = (),
         >,
-    )> for ForCausalLM
 {
     type Output = ();
 
@@ -220,11 +290,7 @@ impl<'i, 'a, 's, 'b, 't, const N: usize>
         device: &mut Device,
         args: (
             &'i mut launch::Input<'a, Size>,
-            launch::State<
-                's,
-                Size,
-                launch::Stack<'b, [launch::Layer<launch::Adapted<'t, Size, N>>; DEPTH]>,
-            >,
+            Adapted<'s, 'b, 't, N, Output>,
         ),
     ) {
         self.model.forward(device, args);

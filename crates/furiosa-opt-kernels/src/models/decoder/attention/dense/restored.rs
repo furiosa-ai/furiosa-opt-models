@@ -8,18 +8,23 @@ use furiosa_opt_std::prelude::*;
 pub use super::Layer;
 pub(super) use super::head_gains;
 use super::{
-    DownIn, DownPart, DownTile, GatePad, HeadsIn, HeadsPad, HiddenHalf, InterHalf, InterPart,
-    InterTile, KeysIn, KeysPad, KvWidth, MlpIn, OPart, OutputIn, OutputPad, slice_layer,
+    Body, DownIn, DownPart, DownTile, GatePad, HeadsIn, HeadsPad, HiddenHalf, InterHalf, InterPart,
+    InterTile, KeysIn, KeysPad, KvWidth, MlpIn, OPart, OutputIn, OutputPad, Size, slice_layer,
     stack::{ClInter, ClO, ClQ, Groups, Hidden, Intermediate, Multiply, QWidth, schedule::Kind},
 };
 use crate::Module;
-use crate::models::decoder::attention::{Head, KvHeads};
+use crate::models::decoder::{
+    attention::{Head, KvHeads},
+    form, launch,
+};
 use crate::ops::linear::nvfp4::tiled;
 use crate::tensor::{
+    form::nvfp4::W4A16,
     memory::{Depth, Hbm, Layered, StackedTensor},
     parallel::Chip,
 };
 
+pub type Base = launch::Over<Size, Body<Hbm>, form::Nvfp4BlockScaled<W4A16>>;
 pub type Stack<const L: usize> = Layer<Layered<L, Hbm>>;
 /// A slice multiplies every query head of a key head; their rows then part.
 pub type QuerySplit = m![KvHeads % 4];
