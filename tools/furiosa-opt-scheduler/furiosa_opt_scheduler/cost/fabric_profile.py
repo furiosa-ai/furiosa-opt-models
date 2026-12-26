@@ -14,6 +14,7 @@ __all__ = ["Fabric", "FabricRates", "ItemProfile"]
 
 ENG_BIT: dict[Engine, int] = {eng: 1 << idx for idx, eng in enumerate(Engine)}
 BIT_SWITCH, BIT_VE, BIT_DPE, BIT_TE = 1 << 5, 1 << 6, 1 << 7, 1 << 8
+PE_SHIFT = BIT_TE.bit_length()
 
 
 class Fabric(StrEnum):
@@ -94,6 +95,11 @@ class ItemProfile:
                 if item.bytes_count > 0:
                     hbm_b, is_rd, is_wr = float(item.bytes_count), True, True
                     dm_b = float(item.bytes_count) if item.channel is Engine.TDMA else 0.0
+        if mask & ENG_BIT[Engine.TDMA]:
+            owners = item.pe_mask if isinstance(item, work.Hbm | work.Sram) else 0
+            if owners:
+                mask &= ~ENG_BIT[Engine.TDMA]
+            mask |= (owners or (1 << (chip.clusters * chip.cluster.pes)) - 1) << PE_SHIFT
         return cls(mask, ln_iv, hd_iv, hbm_b, is_rd, is_wr, dm_b, dpe_sl)
 
 

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import Field
 
+from ..mapping import Mapping, Padding, Pair
 from ..schema import InputModel
 from .ve import RawVauArgs
 
@@ -132,6 +133,7 @@ class Placement:
     clusters: int | None = None
     pes: int | None = None
     slices: int | None = None
+    pe_mask: int = 0
 
     @classmethod
     def of(cls, shape: RawVisaShape | None) -> Placement:
@@ -142,20 +144,46 @@ class Placement:
         if cl_map is None and not part_maps:
             return cls()
         part_sl = math.prod(max(m.active_size(), 1) for m in part_maps) if part_maps else None
+
+        def positions(node: Mapping) -> range | list[int]:
+            match node:
+                case Padding(inner=inner):
+                    return positions(inner)
+                case Pair(left=a, right=b):
+                    stride = b.allocated()
+                    right = positions(b)
+                    return [i * stride + j for i in positions(a) for j in right]
+                case _:
+                    return range(node.active_size())
+
+        # Occupancy counts full PE equivalents; exclusion needs the actual padded addresses.
+        mask = 0
+        width = SLICES_PER_CLUSTER * (1 if cl_map else CHIP_CLUSTERS)
+        if (not cl_map or cl_map.allocated() <= CHIP_CLUSTERS) and math.prod(
+            m.allocated() for m in part_maps
+        ) <= width:
+            slots = [0]
+            for mapping in part_maps:
+                digit = positions(mapping)
+                stride = mapping.allocated()
+                slots = [s * stride + d for s in slots for d in digit]
+            for c in positions(cl_map) if cl_map else range(1):
+                for slot in slots:
+                    mask |= 1 << (c * PES_PER_CLUSTER + slot // SLICES_PER_PE)
         if cl_map is not None:
             clusters = min(CHIP_CLUSTERS, max(1, cl_map.active_size()))
             per_cl = part_sl if part_sl is not None else 1
             pes = clusters * min(
                 PES_PER_CLUSTER, max(1, (per_cl + SLICES_PER_PE - 1) // SLICES_PER_PE)
             )
-            return cls(clusters, pes, clusters * per_cl)
+            return cls(clusters, pes, clusters * per_cl, mask)
         assert part_sl is not None
         clusters = min(
             CHIP_CLUSTERS, max(1, (part_sl + SLICES_PER_CLUSTER - 1) // SLICES_PER_CLUSTER)
         )
         per_cl = (part_sl + clusters - 1) // clusters
         pes = clusters * min(PES_PER_CLUSTER, max(1, (per_cl + SLICES_PER_PE - 1) // SLICES_PER_PE))
-        return cls(clusters, pes, part_sl)
+        return cls(clusters, pes, part_sl, mask)
 
 
 @dataclass(frozen=True, slots=True)

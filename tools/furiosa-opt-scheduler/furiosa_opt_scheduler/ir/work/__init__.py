@@ -121,6 +121,7 @@ class Hbm:
     requests: int | None = None
     cliff: HbmCliff = HbmCliff.NONE
     axes: tuple[str, ...] = field(default=(), compare=False)
+    pe_mask: int = 0
 
     def __post_init__(self) -> None:
         assert self.channel in (Engine.TDMA, Engine.PDMA) and self.burst >= 1 and self.replicas >= 1
@@ -143,6 +144,7 @@ class Sram:
     unit: ComputeUnit | None = None
     fanout: int = 1
     axes: tuple[str, ...] = field(default=(), compare=False)
+    pe_mask: int = 0
 
     def __post_init__(self) -> None:
         assert self.fanout >= 1

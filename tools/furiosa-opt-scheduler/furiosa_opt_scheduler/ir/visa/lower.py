@@ -65,6 +65,7 @@ def lower_op_strict(
             return Ok((wk.Hbm(
                 origin, total_b, max(slice_b, 1), wk.HbmDirection.GATHER, ch,
                 pl.clusters, pl.pes, pl.slices, requests=reqs if reqs > 0 else None, axes=ax,
+                pe_mask=pl.pe_mask,
             ),))  # fmt: skip
         case VisaOpKind.DMA_SCATTER:
             total_b, slice_b = bytes_of(args.updates_shape, args.element_type)
@@ -77,6 +78,7 @@ def lower_op_strict(
             return Ok((wk.Hbm(
                 origin, total_b, max(slice_b, 1), wk.HbmDirection.WRITE, ch,
                 pl.clusters, pl.pes, pl.slices, requests=reqs or None, axes=ax,
+                pe_mask=pl.pe_mask,
             ),))  # fmt: skip
         case VisaOpKind.STO_TRF | VisaOpKind.STO_VRF:
             src = args.fetch or args.fetch_args or args

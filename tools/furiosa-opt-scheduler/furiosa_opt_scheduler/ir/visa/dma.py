@@ -125,7 +125,7 @@ def lower_dma(op: RawTensorOp, origin: str, chips: int) -> tuple[wk.Item, ...]:
             )
             return (wk.Hbm(
                 origin, total_b, burst, wk.HbmDirection.READ, hbm_ch,
-                pl.clusters, pl.pes, pl.slices, reps, axes=ax,
+                pl.clusters, pl.pes, pl.slices, reps, axes=ax, pe_mask=pl.pe_mask,
             ),)  # fmt: skip
         case (_, VisaRegion.DRAM):
             pl = Placement.of(args.input_shape)
@@ -135,7 +135,7 @@ def lower_dma(op: RawTensorOp, origin: str, chips: int) -> tuple[wk.Item, ...]:
             )
             local = wk.Hbm(
                 origin, stored, min(burst, max(1, stored)), wk.HbmDirection.WRITE, hbm_ch,
-                pl.clusters, pl.pes, pl.slices, axes=ax,
+                pl.clusters, pl.pes, pl.slices, axes=ax, pe_mask=pl.pe_mask,
             )  # fmt: skip
             if gather:
                 return local, wk.Link(
@@ -144,10 +144,13 @@ def lower_dma(op: RawTensorOp, origin: str, chips: int) -> tuple[wk.Item, ...]:
             return (local,)
         case _:
             rm = RemapLayout.between(args.input_shape, args.output_shape)
+            src = Placement.of(args.input_shape).pe_mask
+            dst = Placement.of(args.output_shape).pe_mask
             fanout = max(1, out_b // total_b) if total_b > 0 and out_b > total_b else 1
             return (wk.Sram(
                 origin, max(total_b, out_b), rm.pes, rm.cross_cluster,
                 active_slices=rm.slices, cross_pe=rm.cross_pe, fanout=fanout, axes=ax,
+                pe_mask=src | dst if src and dst else 0,
             ),)  # fmt: skip
 
 

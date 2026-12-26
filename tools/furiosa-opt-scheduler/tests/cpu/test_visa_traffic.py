@@ -1,6 +1,8 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from test_fluid_contention import make_graph
 from test_visa_program import (
     DRAM,
     MAIN,
@@ -17,13 +19,33 @@ from test_visa_program import (
 )
 
 from furiosa_opt_scheduler.cli.direct import DirectOpts
+from furiosa_opt_scheduler.cost.fabric import simulate_fluid
 from furiosa_opt_scheduler.cost.visa_events import build_event_graph
 from furiosa_opt_scheduler.ir.mapping import Scalar
 from furiosa_opt_scheduler.ir.visa.program import ProgCmd
 from furiosa_opt_scheduler.ir.visa.schema import RawTensorOp
 from furiosa_opt_scheduler.ir.visa.tu import lower_tu
-from furiosa_opt_scheduler.ir.work import Dpe, Engine, Hbm, Link, LinkKind, Te, Ve
+from furiosa_opt_scheduler.ir.work import Dpe, Engine, Hbm, HbmDirection, Link, LinkKind, Te, Ve
+from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.result import Err, Ok
+
+
+def test_sparse_partition() -> None:
+    digit = {"Padding": {"inner": {"Broadcast": {"size": 1}}, "padding": 16}}
+    part = {"Pair": {"left": modulo(W, 16), "right": digit}}
+    shape: Json = {"region": "Sram", "mappings": {"Partitioning": part, "InSlice": W}}
+    graph = build_event_graph(parsed(document([dma(0, fresh(1), (DRAM, shape))])), {})
+    assert isinstance(graph, Ok)
+    item = graph.value.events[0].item
+    assert isinstance(item, Hbm) and item.pe_mask == 0b1111
+
+
+def test_disjoint_transfers() -> None:
+    item = Hbm("read", 1048576, 256, HbmDirection.READ, Engine.TDMA, 1, 1, 64, pe_mask=1)
+    result = simulate_fluid(make_graph((item, replace(item, pe_mask=16), item)), Machine())
+    assert isinstance(result, Ok)
+    (first, other, same), _ = result.value
+    assert first.start.lower < other.start.lower < first.end.lower <= same.start.lower
 
 
 @pytest.mark.parametrize(
