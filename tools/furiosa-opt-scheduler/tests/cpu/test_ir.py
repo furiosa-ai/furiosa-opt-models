@@ -15,7 +15,7 @@ from furiosa_opt_scheduler.structures.graph import (
 )
 
 
-def test_memory_monoid_laws() -> None:
+def test_memory_laws() -> None:
     """`work.Memory` satisfies monoid identity/associativity and componentwise `max`."""
     zero = work.Memory()
     a = work.Memory(dm=1024, slice_dm=128, trf=4096, vrf=256)
@@ -27,7 +27,7 @@ def test_memory_monoid_laws() -> None:
     assert a.max(b) == work.Memory(dm=2048, slice_dm=128, trf=8192, vrf=512)
 
 
-def test_trace_parser_scopes_and_lost_hits_rejection() -> None:
+def test_trace_integrity() -> None:
     """`parse_trace` extracts `scope=op:{id}` / `scope=outer/op:7` windows and rejects drops."""
     tsv = "\n".join(
         (
@@ -56,7 +56,7 @@ def test_trace_parser_scopes_and_lost_hits_rejection() -> None:
     assert isinstance(r2, Err) and isinstance(r2.error, TraceError)
 
 
-def test_visa_statement_kind_discriminated_union_variants() -> None:
+def test_statement_variants() -> None:
     """`RawStatementKind` parses externally-tagged VISA statements into typed union variants."""
     samples: tuple[tuple[dict[str, object], type[object]], ...] = (
         ({"kind": {"Alias": {"var": 1, "src": 0}}}, vs.RawAlias),
@@ -79,7 +79,7 @@ def test_visa_statement_kind_discriminated_union_variants() -> None:
     assert isinstance(load.kind, vs.RawScalarLoad) and load.kind.var == 9
 
 
-def test_graph_rustworkx_deterministic_semantics() -> None:
+def test_graph_order() -> None:
     """`structures.graph` preserves exact DFS back-edge removal, tie-breaking, and DAG DP."""
     assert break_cycles([("a", "a"), ("a", "b"), ("a", "c"), ("b", "c"), ("c", "a")]) == (
         ("a", "b"),

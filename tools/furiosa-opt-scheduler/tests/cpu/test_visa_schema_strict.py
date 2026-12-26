@@ -27,7 +27,7 @@ def sram_shape(size: int, clusters: int = 8) -> dict[str, object]:
     }
 
 
-def test_scalar_statements_parse_into_typed_models_with_scopes() -> None:
+def test_scalar_scopes() -> None:
     """`ScalarLoad`, `ScalarFromTensor`, and `ScalarExpr` preserve var ID and operator scopes."""
     load_payload = {
         "kind": {"ScalarLoad": {"var": 9, "src": 2, "ty": "Bool"}},
@@ -79,7 +79,7 @@ def test_scalar_statements_parse_into_typed_models_with_scopes() -> None:
     assert expr_stmt.metadata.operator.scopes == ("choice:offset",)
 
 
-def test_branch_and_for_preserve_phi_functions_and_scalar_phis() -> None:
+def test_control_phis() -> None:
     """`RawBranch` and `RawFor` keep both tensor phis and `scalar_phis`, plus `loop_carried`."""
     branch_payload = {
         "kind": {
@@ -127,7 +127,7 @@ def test_branch_and_for_preserve_phi_functions_and_scalar_phis() -> None:
     assert for_stmt.kind.scalar_phis[0].lhs == 50
 
 
-def test_lower_op_honors_dma_engine_type_and_explicit_ops() -> None:
+def test_dma_engine() -> None:
     """`lower_op` honors `dma_engine_type` and lowers Memset/BufferSelect/BufferWrite/Shuffle."""
     dma_pcie = vs.RawTensorOp.model_validate(
         {
@@ -253,7 +253,7 @@ def test_lower_op_honors_dma_engine_type_and_explicit_ops() -> None:
     assert vl.lower_op(vs.VisaOpKind.BUFFER_WRITE, buf_write, "op:7", chips=1).items == ()
 
 
-def test_lower_op_strict_fails_closed_on_unknown_op_and_accepts_known_ops() -> None:
+def test_unknown_operation() -> None:
     """`lower_op_strict` returns `Err` for unknown ops and `Ok` for known executable/meta ops."""
     empty_op = vs.RawTensorOp()
     unknown_res = vl.lower_op_strict("UnknownExecutableOp", empty_op, "op:99", chips=1)
