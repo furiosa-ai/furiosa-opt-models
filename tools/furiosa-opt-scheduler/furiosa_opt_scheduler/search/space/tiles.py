@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import product
 from math import prod
+from typing import Protocol
 
 from ...cost.fabric import simulate_fluid
 from ...cost.visa_fold import MAX_REPLAY_EVENTS
@@ -16,6 +17,7 @@ from ...result import Err
 from .choices import Choices
 from .domain import Timing, ticks
 from .legality import Limits, Placement
+from .period import Scheduler, periodic
 from .pipeline import Pipeline
 from .projection import project
 from .resources import Candidate, Demand, Resources
@@ -68,7 +70,10 @@ class Table:
 
 
 Rows = tuple[Candidate, ...]
-Combine = Callable[[list[Rows]], Iterator[Rows]]
+
+
+class Combine(Scheduler, Protocol):
+    def sequences(self, groups: list[Rows]) -> Iterator[Rows]: ...
 
 
 def blocks(
@@ -145,7 +150,10 @@ def blocks(
                 places[t.id] = limits.options(local)
         if not all(places.values()):
             continue
-        groups = [tuple(Choices(limits, op, i).generate(places)) for i, op in enumerate(ops)]
+        groups = [
+            tuple(Choices(limits, op, i).generate(places, combine is None))
+            for i, op in enumerate(ops)
+        ]
         if not all(groups):
             continue
         modes = (
@@ -167,15 +175,19 @@ def blocks(
             {r.items: r.service(limits.machine) for group in groups for r in group}
             if ceiling
             else {},
-            counts[loop.axis],
+            counts[loop.axis] * loop.repeat,
             outer,
         )
         if ceiling and demand.bound(groups) >= ceiling():
             continue
-        for rows in combine(groups) if combine else compatible(groups, {}):
+        for rows in combine.sequences(groups) if combine else compatible(groups, {}):
             if ceiling and demand.bound((r,) for r in rows) >= ceiling():
                 continue
-            pipeline = Pipeline(rows, counts[loop.axis] * batch, limits, batch)
+            pipeline = periodic(
+                Pipeline(rows, demand.trips * batch, limits, batch), loop.clock, combine
+            )
+            if not pipeline:
+                continue
             memory = pipeline.memory()
             if memory is None:
                 continue
@@ -194,7 +206,8 @@ def blocks(
                 for t in tensors
             }
             for fixed, (timing, resources) in zip(variants, prices[key], strict=True):
-                yield Block(fixed, rows, decided, timing, resources)
+                chosen = fixed.model_copy(update={"clock": pipeline.clock})
+                yield Block(chosen, rows, decided, timing, resources)
 
 
 @dataclass(frozen=True, slots=True)
