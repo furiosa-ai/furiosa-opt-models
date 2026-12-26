@@ -24,10 +24,10 @@ use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 
+use crate::checkpoint::config;
+use crate::checkpoint::config::scaling::{Spectra, Spectrum};
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
-use crate::config;
-use crate::config::scaling::{Spectra, Spectrum};
 use crate::tensor::{Delta, Source, Storage};
 
 // ForCausalLM

@@ -20,8 +20,8 @@ Listed by how much each removes.
 | --- | --- |
 | Axis-typed shapes | `geometry::Hidden<const N: usize>` in [`ops/attention/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/attention/mod.rs) |
 | Const assert | `Live::groups` in [`tensor/live.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) |
-| Phantom types | `Rows<D, Row>` in [`decoder/batch.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/decoder/batch/mod.rs) |
-| Newtypes, enums | `Keep` in [`decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/decoder/mod.rs) |
+| Phantom types | `Rows<D, Row>` in [`model/decoder/batch/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/batch/mod.rs) |
+| Newtypes, enums | `Keep` in [`model/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/mod.rs) |
 | Checked constructors | `qwen3::Size<N>` from its `Config` in [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs) |
 | Typestate | Call order as one type per state |
 
@@ -39,7 +39,7 @@ Parse each once into a refined type with `TryFrom` or a validating `new`, and na
 ## Level 3: runtime check
 
 When no type can hold a value, check it where it enters:
-`Decoder::new` in [`decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/decoder/mod.rs) rejects a chip count that no model in the registry serves with `LoadError::Unsupported`; a level 4 test only pins that the check fires.
+`Decoder::new` in [`model/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/mod.rs) rejects a chip count that no model in the registry serves with `LoadError::Unsupported`; a level 4 test only pins that the check fires.
 
 ## Level 4: tests
 

@@ -18,7 +18,7 @@ use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use furiosa_opt_models::config::Family;
+use furiosa_opt_models::checkpoint::config::Family;
 use furiosa_opt_models::{Checkpoint, Decoder, LoadError, Storage, decoder};
 use serde_json::Value;
 

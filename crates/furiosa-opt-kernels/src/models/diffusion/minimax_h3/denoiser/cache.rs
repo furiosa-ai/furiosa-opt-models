@@ -40,6 +40,8 @@ where
 {
     type Output = ();
 
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(&self, device: &mut Device, (time, output): (&'i EmbeddedTime, &mut Modulations)) {
         let (((shift, scale), gate), ((shift_ff, scale_ff), gate_ff)): Modulations =
             self.model.forward(&mut *device, time);
@@ -74,6 +76,8 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
     )> for Norm<'_, '_>
 {
     type Output = ();
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
     fn forward(
         &self,
@@ -126,6 +130,8 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 {
     type Output = Totals;
 
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(
         &self,
         device: &mut Device,
@@ -150,6 +156,8 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 {
     type Output = Hidden<R>;
 
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(
         &self,
         device: &mut Device,
@@ -169,6 +177,8 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
     Module<(Operands<'i, R>, &'e request::Inputs<R, K, T, A, V>)> for Subtract
 {
     type Output = Hidden<R>;
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
     fn forward(
         &self,
@@ -193,6 +203,8 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
     )> for Copy
 {
     type Output = ();
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
     fn forward(
         &self,

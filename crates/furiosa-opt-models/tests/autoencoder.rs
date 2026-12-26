@@ -8,7 +8,7 @@ mod common;
 use std::io::ErrorKind;
 
 use furiosa_opt_kernels::models::diffusion::autoencoder;
-use furiosa_opt_models::config::Family;
+use furiosa_opt_models::checkpoint::config::Family;
 use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
 
 use common::Published;

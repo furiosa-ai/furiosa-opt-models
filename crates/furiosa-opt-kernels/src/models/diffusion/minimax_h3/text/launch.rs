@@ -57,6 +57,8 @@ pub struct Layer<'a, 'w: 'a> {
 impl Module<&Tokens> for Embed<'_, '_> {
     type Output = HiddenChunk;
 
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(&self, device: &mut Device, tokens: &Tokens) -> HiddenChunk {
         let work = Work::read(&tokens.blocks).interval();
         let mut output = HbmTensor::new();
@@ -80,6 +82,8 @@ impl Module<&Tokens> for Embed<'_, '_> {
 
 impl Module<(HiddenChunk, &Tokens)> for Layer<'_, '_> {
     type Output = HiddenChunk;
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
     fn forward(&self, device: &mut Device, (input, tokens): (HiddenChunk, &Tokens)) -> HiddenChunk {
         let context = attention::Context {

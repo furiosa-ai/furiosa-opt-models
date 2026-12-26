@@ -44,6 +44,8 @@ pub type EncoderRows<'a, R> = (
 impl<'i, R: AxisName> Module<EncoderRows<'i, R>> for Condition<'_, '_> {
     type Output = Hidden<R>;
 
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(&self, device: &mut Device, source: EncoderRows<'i, R>) -> Self::Output {
         let encoded = Gather.forward(&mut *device, source);
         self.model.forward(device, &encoded)
@@ -65,6 +67,9 @@ impl<'e, const N: usize, K: AxisName>
     )> for RefinerLayer<'_, '_>
 {
     type Output = Hidden<crate::ops::index::packed::Span<N, N>>;
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(
         &self,
         device: &mut Device,
@@ -93,6 +98,9 @@ impl<'i, const N: usize> Module<&'i Hidden<crate::ops::index::packed::Span<N, N>
     for RefinerNorm<'_, '_>
 {
     type Output = Hidden<crate::ops::index::packed::Span<N, N>>;
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(
         &self,
         device: &mut Device,
@@ -118,6 +126,9 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
     Module<(StepInput<'i, T, A, V>, &'e request::Inputs<R, K, T, A, V>)> for Embed<'_, '_>
 {
     type Output = (Hidden<R>, EmbeddedTime);
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(
         &self,
         device: &mut Device,
@@ -169,6 +180,9 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
     )> for Block<'_, '_>
 {
     type Output = Hidden<R>;
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(
         &self,
         device: &mut Device,
@@ -205,6 +219,9 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
     )> for Heads<'_, '_>
 {
     type Output = (Video<V>, Audio<A>);
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(
         &self,
         device: &mut Device,

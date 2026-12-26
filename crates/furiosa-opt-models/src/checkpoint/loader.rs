@@ -492,3 +492,42 @@ impl<'a> Loader<'a> {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Loader;
+    use crate::checkpoint::{Checkpoint, Load, LoadError};
+    use crate::tensor::Source;
+    use serde_json::json;
+
+    /// Stage-1 header parsing refuses a non-float dtype or a wrong shape without reading values.
+    #[test]
+    fn rejects_invalid_declared_headers() {
+        use furiosa_opt_kernels::ops::attention::full::head::Replicated;
+        use furiosa_opt_std::prelude::*;
+
+        axes![Head = 4];
+        type Leaf = Source<bf16, m![1], Replicated<Head>>;
+        for (dtype, shape, bytes) in [("U8", vec![4], 4), ("BF16", vec![2, 2], 8)] {
+            let folder = tempfile::tempdir().unwrap();
+            std::fs::write(folder.path().join("config.json"), b"{}").unwrap();
+            let header = serde_json::to_vec(&json!({
+                "weight": {"dtype": dtype, "shape": shape, "data_offsets": [0, bytes]},
+            }))
+            .unwrap();
+            let length = u64::try_from(header.len()).unwrap().to_le_bytes();
+            std::fs::write(
+                folder.path().join("model.safetensors"),
+                [&length[..], &header].concat(),
+            )
+            .unwrap();
+            let checkpoint = Checkpoint::declared(folder.path()).unwrap();
+            let result = Loader::new(&checkpoint)
+                .strict(|loader| loader.field("weight", "weight", Leaf::load));
+            assert!(matches!(
+                result,
+                Err(LoadError::InvalidData { name, .. }) if name == "weight"
+            ));
+        }
+    }
+}

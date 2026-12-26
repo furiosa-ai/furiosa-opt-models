@@ -6,9 +6,9 @@ use std::pin::Pin;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::Device;
 
+use crate::checkpoint::Quantization;
 use crate::checkpoint::{Checkpoint, LoadError};
-use crate::decoder::{self, Adapter, Batch, Cache, Limits, Output};
-use crate::load::Quantization;
+use crate::model::decoder::{self, Adapter, Batch, Cache, Limits, Output};
 use crate::tensor::{Storage, Tensor};
 
 pub(crate) trait Decoder: Send + Sync {

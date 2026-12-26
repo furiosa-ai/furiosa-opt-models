@@ -117,14 +117,15 @@ See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.co
 
 ## The device entry
 
-`module::entry::one` is the single-chip `#[device]` entry that runs a module on the arguments of its launch:
+`model::forward` is the one `#[device]` entry: it runs a module on the arguments of its launch, on the chips the module declares.
 
 ```rust
---8<-- "crates/furiosa-opt-models/src/module.rs:entry"
+--8<-- "crates/furiosa-opt-models/src/model/mod.rs:entry"
 ```
 
 Each launch compiles the entry for its module and argument types, so a model adds no entry of its own.
 
+- **A module launched on more than one chip sets `Module::TOPOLOGY`,** which defaults to one chip of eight processing elements. Only the launched root's value counts, and `&M` and `Named` pass their module's on.
 - **A tensor the module writes must arrive behind `&mut`.** `DeviceSend` binds a tensor behind `&` read-only.
 - **Work beyond the model is a module of the launched tree,** never a method of an argument. Qwen3's `rotary_emb`, which prepares the call's attention context, and the `Store` that moves its rows to HBM are modules of its tree.
 
@@ -158,14 +159,14 @@ A layer shape is cut at its attention, and its weights' landings are placed, onl
 
 ## The model registry
 
-[The registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry.rs) names every upstream architecture once, under its model family, with the decoders its checkpoints load as, or none.
+[The registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) names every upstream architecture once, under its model family, with the decoders its checkpoints load as, or none.
 Of the decoders a name lists, the one whose size serves the checkpoint loads; choosing it reads the config and the tensor names, never a weight.
 A refused name fails as `Unsupported` and an unknown one as `InvalidData`, so an error tells a model the stack does not serve yet from a name that does not exist.
 Opening a `Decoder` returns one `Decoder<Storage>` handle whatever its model, so the registry is a plain table and dispatches nothing; what a model computes stays in its family's code.
 
 ## On the host
 
-`furiosa-opt-models` runs a loaded tree directly with `launch(entry::one, (device, &module, args))` (or `entry::four` on four chips).
+`furiosa-opt-models` runs a loaded tree directly with `launch(forward, (device, &module, args))`, on the topology the module declares.
 Submitting that launch returns once the device accepts it, and its output stays a device tensor.
 A decoder's call is one launch of its root: Qwen3's causal model runs its base model's loops, then its greedy head on the rows its requests keep.
 [Architecture](../design/architecture.md#2-host-serving) states the guarantees of host serving.

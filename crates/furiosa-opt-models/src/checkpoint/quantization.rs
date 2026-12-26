@@ -2,15 +2,20 @@
 //!
 //! - Online FP8 quantization computes E4M3 codes and row scales from BF16 weights under a
 //!   [`Granularity`], fusing shared-input projections (`q/k/v`, `gate/up`) for tensor scaling.
+//! - [`Quantization`] names the online FP8 forms a load may ask for, and [`read_quantized`] and
+//!   [`precision`] give a load its source and projection dtype.
 //! - Native FP8 and NVFP4 helpers parse codes, channel scales, block-scale grids, and tensor
 //!   scales through [`Loader`].
 
+use std::fmt;
 use std::iter;
+use std::str::FromStr;
 
 use furiosa_opt_kernels::tensor::quant::fp8::{Blocks, GROUP};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use safetensors::tensor::TensorView;
+use serde_json::Value;
 
 use super::{Checkpoint, Children, LoadError, Loader};
 use crate::tensor::Dtype;
@@ -21,6 +26,41 @@ use crate::tensor::Dtype;
 pub enum Granularity {
     Tensor,
     Channel,
+}
+
+/// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
+/// codes, restored to BF16 before each contraction, under FP32 scales of the largest magnitude
+/// over 448, each value times its scale's reciprocal rounded to nearest even.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quantization {
+    /// One scale per projection, shared by the projections of one input that vLLM fuses (a layer's
+    /// query, key and value; its gate and up): vLLM's `fp8_per_tensor`.
+    Fp8PerTensor,
+    /// One scale per output channel.
+    Fp8PerChannel,
+}
+
+impl fmt::Display for Quantization {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Fp8PerTensor => "fp8_per_tensor",
+            Self::Fp8PerChannel => "fp8_per_channel",
+        })
+    }
+}
+
+impl FromStr for Quantization {
+    type Err = LoadError;
+
+    fn from_str(name: &str) -> Result<Self, LoadError> {
+        [Self::Fp8PerTensor, Self::Fp8PerChannel]
+            .into_iter()
+            .find(|quantization| quantization.to_string() == name)
+            .ok_or_else(|| LoadError::InvalidData {
+                name: name.into(),
+                reason: "a quantization is fp8_per_tensor or fp8_per_channel".into(),
+            })
+    }
 }
 
 /// Projections that read one input and share a tensor scale when quantized online.
@@ -394,6 +434,41 @@ pub(crate) fn nvfp4_factor<C: M + 'static>(
     HostTensor::from_vec([value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].repeat(C::SIZE))
 }
 
+/// Visit `checkpoint`, quantized online when `quantization` requests it.
+pub(crate) fn read_quantized<R>(
+    checkpoint: &Checkpoint,
+    quantization: Option<Quantization>,
+    visit: impl FnOnce(&Checkpoint) -> Result<R, LoadError>,
+) -> Result<R, LoadError> {
+    let granularity = match quantization {
+        Some(Quantization::Fp8PerTensor) => Granularity::Tensor,
+        Some(Quantization::Fp8PerChannel) => Granularity::Channel,
+        None => return visit(checkpoint),
+    };
+    visit(&checkpoint.quantized(granularity)?)
+}
+
+/// Projection weight dtype for `checkpoint`: BF16 for encoders and unquantized checkpoints, U8 for
+/// packed NVFP4 codes (W4A4 or W4A16), and F8_E4M3 for all other quantized checkpoints. A decoder
+/// checkpoint that declares its quantization only where the engine does not read it is refused
+/// rather than taken for BF16; the encoder reads no weight the language model's quantization covers.
+pub(crate) fn precision(checkpoint: &Checkpoint, is_encoder: bool) -> Result<Dtype, LoadError> {
+    if is_encoder {
+        return Ok(Dtype::BF16);
+    }
+    let declaration = checkpoint.declaration()?;
+    if declaration.is_none() && checkpoint.quantization().is_none() {
+        return Ok(Dtype::BF16);
+    }
+    let algo = declaration
+        .and_then(|declared| declared.get("quant_algo"))
+        .and_then(Value::as_str);
+    Ok(match algo {
+        Some("NVFP4" | "W4A16_NVFP4") => Dtype::U8,
+        _ => Dtype::F8_E4M3,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,5 +551,18 @@ mod tests {
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(Finite::new(vec![1.0, value], 2).is_none(), "{value}");
         }
+    }
+
+    /// Quantization names round-trip through Display and FromStr; unknown names are invalid.
+    #[test]
+    fn parses_quantization_names() {
+        for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
+            let parsed: Quantization = quantization.to_string().parse().unwrap();
+            assert_eq!(parsed, quantization);
+        }
+        assert!(matches!(
+            "int4".parse::<Quantization>(),
+            Err(LoadError::InvalidData { name, .. }) if name == "int4"
+        ));
     }
 }

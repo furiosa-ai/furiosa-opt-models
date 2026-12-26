@@ -9,10 +9,10 @@ The composition example is Mistral NeMo, and the later steps follow the Qwen3 fi
 | Add missing leaf ops (if needed) | `crates/furiosa-opt-kernels/src/ops/`, see [Writing a kernel](kernel.md) |
 | Define the composition | `crates/furiosa-opt-kernels/src/models/<family>/<model type>.rs` |
 | Schedule it | [`schedule/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/schedule/decoder/mod.rs) |
-| Validate its config | [`config/families/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/config/families/mod.rs) |
+| Validate its config | [`checkpoint/config/families/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/families/mod.rs) |
 | Load its weights | [`checkpoint/impls/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/impls/mod.rs) |
-| Wire it into `furiosa-opt-models` | `crates/furiosa-opt-models/src/decoder/mod.rs` |
-| Add it to the registry | [`registry.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry.rs) |
+| Wire it into `furiosa-opt-models` | `crates/furiosa-opt-models/src/model/decoder/mod.rs` |
+| Add it to the registry | [`registry/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) |
 | List the checkpoint | `docs/models/inventory.json` |
 | Document it | `docs/models/<name>.md`, `nav` in `mkdocs.yml` |
 | Test it | `crates/furiosa-opt-models/tests/<model type>.rs` |
@@ -31,7 +31,7 @@ Create the model type's file in its family's directory of `models/`, declare it 
 --8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
 ```
 
-The config lives apart from the composition, in [`config/families/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/config/families/mod.rs) of `furiosa-opt-models`, and checks `config.json` against the compiled dimensions.
+The config lives apart from the composition, in [`checkpoint/config/families/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/families/mod.rs) of `furiosa-opt-models`, and checks `config.json` against the compiled dimensions.
 A model type that `furiosa-opt-models` serves also declares each published size, as [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs) does:
 
 - Its classes are aliases over a size, the form of its projections, a placement, a KV cache form and a memory, such as `ForCausalLM<Size<"0.6B">, form::Affine, Parallel<1>, cache::Bf16, X>`.
@@ -66,12 +66,12 @@ A checkpoint tensor that no field reads fails the load unless an `ignore` prefix
 
 A framework calls a model through the `Decoder` (or `Vision` / `Audio`) of `furiosa-opt-models` directly, with no per-model Python class:
 
-- The one decoder in `furiosa-opt-models` serves every `Root` in [`decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/decoder/mod.rs), launching the root once a call. A root the decoder family's loop runs, such as `launch::Model`, is one already; another root implements `Root`: its size, where its rows land and the adapters it takes.
+- The one decoder in `furiosa-opt-models` serves every `Root` in [`model/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/mod.rs), launching the root once a call. A root the decoder family's loop runs, such as `launch::Model`, is one already; another root implements `Root`: its size, where its rows land and the adapters it takes.
 - `furiosa_opt_models.Decoder` exposes every registered decoder alike (reporting its upstream architecture on `.architecture`), so adding a decoder model needs no Python binding changes. If the Python surface itself changes, regenerate the type stubs with `cargo furiosa-opt run -p furiosa-opt-python --release --bin stub` (pass `-- --ruff <path>` to use an installed `ruff` binary directly), putting `sysconfig.get_config_var("LIBDIR")` on `LD_LIBRARY_PATH`. CI fails when the stubs differ from the code.
 
 ## Add it to the registry
 
-In [the registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry.rs), add an `Implementation::of::<Model>(...)` entry with its scope matcher for each concrete type, one per size, to the row of each upstream architecture name the model serves.
+In [the registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs), add an `Implementation::of::<Model>(...)` entry with its scope matcher for each concrete type, one per size, to the row of each upstream architecture name the model serves.
 A type is listed once the registry has its size, checkpoint scope matcher, and `decoder::Model` impl; a name without one stays refused, `&[]`.
 [The model registry](compose.md#the-model-registry) states how a load chooses among them.
 

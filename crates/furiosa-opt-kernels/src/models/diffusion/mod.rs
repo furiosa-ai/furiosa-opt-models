@@ -16,7 +16,7 @@ use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::{
     attention, audio, convolution, diffusion, feedforward, language, residual, transformer,
 };
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use furiosa_opt_std::prelude::{Device, DeviceSend, Topology};
 
 pub mod autoencoder;
 pub mod dit;
@@ -875,6 +875,8 @@ where
     Waveform: for<'t> Module<&'t S, Output = O>,
 {
     type Output = O;
+
+    const TOPOLOGY: Topology = Normalization::TOPOLOGY;
 
     fn forward(&self, device: &mut Device, input: I) -> O {
         let hidden = self.normalization.forward(&mut *device, input);

@@ -54,6 +54,8 @@ where
 {
     type Output = O;
 
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(&self, device: &mut Device, (input, env): (I, Env)) -> O {
         let hidden = self.embedding.forward(&mut *device, input);
         let hidden = self.layers.forward(&mut *device, (hidden, env));
@@ -71,6 +73,8 @@ where
     Head: for<'n> Module<&'n N, Output = O>,
 {
     type Output = O;
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
     fn forward(&self, device: &mut Device, (input, env, _): (I, Env, &'s mut LayersState)) -> O {
         self.forward(device, (input, env))

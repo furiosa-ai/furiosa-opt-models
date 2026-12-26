@@ -8,7 +8,7 @@ mod common;
 use std::io;
 
 use furiosa_opt_kernels::models::encoder_decoder::whisper;
-use furiosa_opt_models::config::Family;
+use furiosa_opt_models::checkpoint::config::Family;
 use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
 use serde_json::{Value, json};
 

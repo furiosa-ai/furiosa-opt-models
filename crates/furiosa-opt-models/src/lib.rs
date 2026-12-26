@@ -23,24 +23,16 @@
 #![register_tool(furiosa_opt)]
 
 pub mod checkpoint;
-pub mod config;
-pub mod decoder;
-pub mod diffusion;
-pub mod encoder;
-pub mod inventory;
-pub mod load;
-mod module;
+pub mod model;
 pub mod registry;
 pub mod tensor;
 
-pub use checkpoint::{Checkpoint, LoadError};
-pub use decoder::{CausalLM, Classifier, Decoder};
-pub use diffusion::Diffusion;
-pub use encoder::{Audio, Vision};
+pub use checkpoint::{Checkpoint, LoadError, Quantization};
 pub use furiosa_opt_kernels::modules::lora::RANK;
 pub use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
 pub use furiosa_opt_kernels::tensor::memory::Hbm;
-pub use load::Quantization;
-pub(crate) use module::entry;
-pub(crate) use module::entry::one as forward;
+pub use model::decoder::{CausalLM, Classifier, Decoder};
+pub use model::diffusion::Diffusion;
+pub use model::encoder::{Audio, Vision};
+pub use model::{decoder, diffusion, encoder};
 pub use tensor::{Dtype, Host, Storage, Tensor};

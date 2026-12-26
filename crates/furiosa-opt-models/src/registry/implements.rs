@@ -2,12 +2,12 @@
 
 use std::io;
 
-use crate::checkpoint::{Checkpoint, LoadError};
-use crate::config::{
+use crate::checkpoint::config::{
     Family,
     decoder::{self, Required},
     families,
 };
+use crate::checkpoint::{Checkpoint, LoadError};
 use furiosa_opt_kernels::models::decoder::{catalog, form, llama, qwen3};
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 

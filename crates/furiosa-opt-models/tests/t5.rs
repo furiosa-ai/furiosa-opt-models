@@ -8,7 +8,7 @@ mod common;
 use std::io;
 
 use furiosa_opt_kernels::models::encoder_decoder::{mt5, t5};
-use furiosa_opt_models::config::Family;
+use furiosa_opt_models::checkpoint::config::Family;
 use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
 use serde_json::{Value, json};
 
