@@ -11,8 +11,8 @@ use std::io;
 /// Pieces of each length one launch copies.
 const PIECES: usize = 64;
 
-/// Pieces of each length but the single word a [`place`] of few pieces copies: a launch guards
-/// every slot it holds, and a batch's decode rows are up to [`PIECES`] single words.
+/// Pieces of each length but the single word a [`place`] of few pieces copies: a launch binds and
+/// guards every slot it holds, and a batch's decode rows are up to [`PIECES`] single words.
 const FEW: usize = 8;
 
 axes![Words1024 = 1024, Words64 = 64, Words16 = 16, Words4 = 4];
@@ -42,49 +42,28 @@ type Sources = (
     Pieces<m![1]>,
 );
 
-/// The destinations of one launch's [`Sources`]: the single words' are [`PIECES`] views, those
-/// past the launch's single words naming spare words that no copy writes.
-type Targets = (
-    Pieces<m![Words1024]>,
-    Pieces<m![Words64]>,
-    Pieces<m![Words16]>,
-    Pieces<m![Words4]>,
+/// The destinations of one launch's [`Sources`], those past a length's pieces naming spare words
+/// that no copy writes. Each is an argument of its own, so its copy's writes are known to miss the
+/// counts of the [`Sources`] that the core reads after it.
+type Targets<const N: usize> = (
+    [Piece<m![Words1024]>; N],
+    [Piece<m![Words64]>; N],
+    [Piece<m![Words16]>; N],
+    [Piece<m![Words4]>; N],
     [Piece<m![1]>; PIECES],
 );
 
 /// Copies `from[i]` into `to[i]` for each of `from`, at most `N` of them.
-#[derive(DeviceSend)]
 struct Copies<const N: usize>;
 
-impl<'a, L: M, const N: usize> Module<(&'a Pieces<L>, &'a mut Pieces<L>)> for Copies<N> {
+impl<'a, L: M, const N: usize> Module<(&'a Pieces<L>, &'a mut [Piece<L>; N])> for Copies<N> {
     type Output = ();
 
-    fn forward(&self, context: &mut Device, (from, to): (&'a Pieces<L>, &'a mut Pieces<L>)) {
+    fn forward(&self, context: &mut Device, (from, to): (&'a Pieces<L>, &'a mut [Piece<L>; N])) {
         // A read of the length waits until every copy issued before it ends, so it is read once.
         let len = from.len();
         #[unroll]
         for piece in 0..N {
-            if piece < len {
-                from[piece]
-                    .view()
-                    .to_hbm_view(&mut context.tdma, to[piece].view_mut());
-            }
-        }
-    }
-}
-
-/// The single words, each into a destination of its own.
-impl<'a> Module<(&'a Pieces<m![1]>, &'a mut [Piece<m![1]>; PIECES])> for Copies<PIECES> {
-    type Output = ();
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        (from, to): (&'a Pieces<m![1]>, &'a mut [Piece<m![1]>; PIECES]),
-    ) {
-        let len = from.len();
-        #[unroll]
-        for piece in 0..PIECES {
             if piece < len {
                 from[piece]
                     .view()
@@ -102,21 +81,6 @@ pub fn copy<'a>(
     device: &mut Device,
     pairs: impl IntoIterator<Item = (&'a HbmBuffer, &'a mut HbmBuffer)>,
 ) -> io::Result<()> {
-    /// Launch `launch`'s share of one length's `(source, destination)` pieces.
-    fn views<L: M>(
-        pieces: &[(HbmBuffer, HbmBuffer)],
-        launch: usize,
-    ) -> io::Result<(Pieces<L>, Pieces<L>)> {
-        let share = || pieces.iter().skip(launch * PIECES).take(PIECES);
-        Ok((
-            share()
-                .map(|(from, _)| alias(from, ..))
-                .collect::<io::Result<_>>()?,
-            share()
-                .map(|(_, to)| alias(to, ..))
-                .collect::<io::Result<_>>()?,
-        ))
-    }
     let word = size_of::<i32>();
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
     let mut classes: [Vec<(HbmBuffer, HbmBuffer)>; LENGTHS.len()] = Default::default();
@@ -140,54 +104,71 @@ pub fn copy<'a>(
             }
         }
     }
-    let count = classes
+    match classes[..LENGTHS.len() - 1]
         .iter()
-        .map(Vec::len)
-        .max()
-        .unwrap_or(0)
-        .div_ceil(PIECES);
-    let spare = HbmBuffer::alloc(device, PIECES * word).map_err(io::Error::other)?;
-    // Single words copy into arguments of their own to issue back to back; `spare` pads the rest.
-    let words = |pieces: &[(HbmBuffer, HbmBuffer)],
-                 launch: usize|
-     -> io::Result<(Pieces<m![1]>, [Piece<m![1]>; PIECES])> {
+        .all(|pieces| pieces.len() <= FEW)
+    {
+        true => submit::<FEW>(device, &classes),
+        false => submit::<PIECES>(device, &classes),
+    }
+}
+
+/// Submits the `(source, destination)` pieces of each length, in launches that bind `N`
+/// destinations of each length but the single word.
+fn submit<const N: usize>(
+    device: &mut Device,
+    classes: &[Vec<(HbmBuffer, HbmBuffer)>; LENGTHS.len()],
+) -> io::Result<()> {
+    /// Launch `launch`'s share of one length's pieces, its idle destinations in `spare`.
+    fn bind<L: M, const N: usize>(
+        pieces: &[(HbmBuffer, HbmBuffer)],
+        launch: usize,
+        spare: &HbmBuffer,
+    ) -> io::Result<(Pieces<L>, [Piece<L>; N])> {
         let share = || pieces.iter().skip(launch * PIECES).take(PIECES);
-        let free = (share().len()..PIECES).map(|at| alias(&spare, at * word..(at + 1) * word));
-        let to: Vec<Piece<m![1]>> = share()
+        let bytes = L::SIZE * size_of::<i32>();
+        let idle = (share().len()..N).map(|at| alias(spare, at * bytes..(at + 1) * bytes));
+        let to: Vec<Piece<L>> = share()
             .map(|(_, to)| alias(to, ..))
-            .chain(free)
+            .chain(idle)
             .collect::<io::Result<_>>()?;
         Ok((
             share()
                 .map(|(from, _)| alias(from, ..))
                 .collect::<io::Result<_>>()?,
             to.try_into()
-                .unwrap_or_else(|_| unreachable!("a launch binds every single-word destination")),
+                .unwrap_or_else(|_| unreachable!("a launch binds every destination")),
         ))
-    };
+    }
+    let count = classes
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .div_ceil(PIECES);
+    // The spare words of each length, one length after another.
+    let start = |class: usize| LENGTHS[..class].iter().sum::<usize>() * N * size_of::<i32>();
+    let words = start(LENGTHS.len() - 1) + PIECES * size_of::<i32>();
+    let spare = HbmBuffer::alloc(device, words).map_err(io::Error::other)?;
+    let spares = |class: usize| spare.alias(start(class)..).map_err(io::Error::other);
     let launches = (0..count)
         .map(|launch| {
             let ((a, f), (b, g), (c, h), (d, i), (e, j)) = (
-                views(&classes[0], launch)?,
-                views(&classes[1], launch)?,
-                views(&classes[2], launch)?,
-                views(&classes[3], launch)?,
-                words(&classes[4], launch)?,
+                bind(&classes[0], launch, &spares(0)?)?,
+                bind(&classes[1], launch, &spares(1)?)?,
+                bind(&classes[2], launch, &spares(2)?)?,
+                bind(&classes[3], launch, &spares(3)?)?,
+                bind(&classes[4], launch, &spares(4)?)?,
             );
             Ok(((a, b, c, d, e), (f, g, h, i, j)))
         })
-        .collect::<io::Result<Vec<(Sources, Targets)>>>()?;
+        .collect::<io::Result<Vec<(Sources, Targets<N>)>>>()?;
     for (from, mut to) in launches {
-        let few = [from.0.len(), from.1.len(), from.2.len(), from.3.len()]
-            .into_iter()
-            .all(|len| len <= FEW);
-        match few {
-            true => launch(place, (&mut *device, &Copies::<FEW>, &from, &mut to)).submit(),
-            false => launch(place, (&mut *device, &Copies::<PIECES>, &from, &mut to)).submit(),
-        }
-        .accepted()
-        .map(drop)
-        .map_err(io::Error::other)?;
+        launch(place, (&mut *device, &from, &mut to))
+            .submit()
+            .accepted()
+            .map(drop)
+            .map_err(io::Error::other)?;
     }
     Ok(())
 }
@@ -195,12 +176,8 @@ pub fn copy<'a>(
 /// Copies every piece of `from` into its piece of `to`, at most `N` of each length but the single
 /// word.
 #[device(chip = 1)]
-fn place<const N: usize>(
-    context: &mut Device,
-    copies: &Copies<N>,
-    from: &Sources,
-    to: &mut Targets,
-) {
+fn place<const N: usize>(context: &mut Device, from: &Sources, to: &mut Targets<N>) {
+    let copies = Copies::<N>;
     copies.forward(&mut *context, (&from.0, &mut to.0));
     copies.forward(&mut *context, (&from.1, &mut to.1));
     copies.forward(&mut *context, (&from.2, &mut to.2));
