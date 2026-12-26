@@ -1,0 +1,31 @@
+{
+  "chips": 1,
+  "axes": {"M": 4096, "H": 4096, "F": 6144},
+  "tensors": [
+    {"id":"x","axes":["M","H"],"dtype":"bf16"},
+    {"id":"scale","axes":["H"],"dtype":"bf16"},
+    {"id":"rms","axes":["M"],"dtype":"f32"},
+    {"id":"norm","axes":["M","H"],"dtype":"bf16"},
+    {"id":"q","axes":["M","H"],"dtype":"f8e4m3"},
+    {"id":"wg","axes":["H","F"],"dtype":"f8e4m3"},
+    {"id":"wu","axes":["H","F"],"dtype":"f8e4m3"},
+    {"id":"wd","axes":["F","H"],"dtype":"f8e4m3"},
+    {"id":"gate","axes":["M","F"],"dtype":"bf16"},
+    {"id":"up","axes":["M","F"],"dtype":"bf16"},
+    {"id":"act","axes":["M","F"],"dtype":"bf16"},
+    {"id":"quant","axes":["M","F"],"dtype":"f8e4m3"},
+    {"id":"down","axes":["M","H"],"dtype":"bf16"},
+    {"id":"out","axes":["M","H"],"dtype":"bf16"}
+  ],
+  "ops": [
+    {"id":"Rms","kind":"Reduce","inputs":["x"],"outputs":["rms"],"reduce_axes":["H"],"dtype":"f32"},
+    {"id":"Normalize","kind":"Pointwise","inputs":["x","rms","scale"],"outputs":["norm"],"dtype":"bf16"},
+    {"id":"Quant","kind":"Pointwise","inputs":["norm"],"outputs":["q"],"dtype":"f8e4m3"},
+    {"id":"Up","kind":"Contract","inputs":["q","wu"],"outputs":["up"],"reduce_axes":["H"],"dtype":"bf16"},
+    {"id":"Gate","kind":"Contract","inputs":["q","wg"],"outputs":["gate"],"reduce_axes":["H"],"dtype":"bf16"},
+    {"id":"SwiGlu","kind":"Pointwise","inputs":["gate","up"],"outputs":["act"],"dtype":"bf16","sfu":1},
+    {"id":"Requant","kind":"Pointwise","inputs":["act"],"outputs":["quant"],"dtype":"f8e4m3"},
+    {"id":"Down","kind":"Contract","inputs":["quant","wd"],"outputs":["down"],"reduce_axes":["F"],"dtype":"bf16"},
+    {"id":"ResidualAdd","kind":"Pointwise","inputs":["x","down"],"outputs":["out"],"dtype":"bf16"}
+  ]
+}

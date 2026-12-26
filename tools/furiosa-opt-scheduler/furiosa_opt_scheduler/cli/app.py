@@ -7,10 +7,13 @@ from typing import Annotated
 
 from cyclopts import App, Parameter
 from cyclopts.exceptions import CycloptsError
+from pydantic import ValidationError
 
+from ..ir.graph import Graph
 from ..ir.plan import Plan, Undecided
 from ..optimization.csp.benders import SearchError
 from ..result import Err, Ok
+from ..search.curve import Curve
 from ..search.solve import solve
 from .direct import price, verify
 from .io import CliError, CliResult, ExitCode
@@ -27,13 +30,19 @@ def solve_plan(
 ) -> Ok[CliResult] | Err[CliError]:
     """Choose legal placements and write the decided plan with its finite-domain certificate."""
     try:
-        plan = Plan[Undecided].model_validate_json(source.read_bytes())
+        data = source.read_bytes()
+        try:
+            plan = Plan[Undecided].model_validate_json(data)
+        except ValidationError:
+            plan = Graph.model_validate_json(data)
         result = solve(plan)
         out.write_text(result.model_dump_json(indent=2) + "\n")
     except (OSError, ValueError) as exc:
         return Err(CliError(ExitCode.INPUT_ERROR, str(exc)))
     except SearchError as exc:
         return Err(CliError(ExitCode.INFEASIBLE, str(exc)))
+    if isinstance(result, Curve):
+        return Ok(CliResult(f"{result.axis}: crossings {result.crossings}\n"))
     return Ok(CliResult(f"{result.proof.lower_us} <= OPT <= {result.proof.upper_us} us\n"))
 
 

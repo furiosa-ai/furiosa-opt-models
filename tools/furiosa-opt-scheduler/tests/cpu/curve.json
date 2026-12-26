@@ -1,0 +1,12 @@
+{
+  "chips": 1,
+  "axes": {"M":[1,8,32,64,128,1024], "K":4096, "N":12288},
+  "tensors": [
+    {"id":"x","axes":["M","K"],"dtype":"f8e4m3"},
+    {"id":"weight","axes":["K","N"],"dtype":"f8e4m3"},
+    {"id":"y","axes":["M","N"],"dtype":"bf16"}
+  ],
+  "ops": [
+    {"id":"Project","kind":"Contract","inputs":["x","weight"],"outputs":["y"],"reduce_axes":["K"],"dtype":"bf16"}
+  ]
+}
