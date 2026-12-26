@@ -1,4 +1,4 @@
-//! Every live row of the block against the published PyTorch block's FP64 output.
+//! Every token's row of the block against the published PyTorch block's FP64 output.
 
 use std::fs::File;
 use std::path::Path;
@@ -6,9 +6,9 @@ use std::path::Path;
 use furiosa_opt_std::prelude::bf16;
 use memmap2::Mmap;
 
-use crate::weights::{CHIPS, WIDTH, hidden_row};
+use crate::weights::{CHIPS, WIDTH};
 
-/// Sums over the rows of one chip.
+/// Sums over some rows.
 #[derive(Clone, Copy, Debug, Default)]
 struct Sums {
     error: f64,
@@ -59,65 +59,55 @@ impl Sums {
 pub struct Parity {
     pub cosine: f64,
     pub rel_l2: f64,
-    pub chip_rel_l2: Vec<f64>,
     pub worst_row_rel_l2: f64,
     pub nonfinite: usize,
 }
 
-/// The output `official.py` wrote for one block, rows of all chips in order.
+/// The output `official.py` wrote for one block, a row a token in upstream order.
 pub struct Official(Mmap);
 
 impl Official {
-    pub fn open(dir: &Path, block: usize, rows: usize) -> std::io::Result<Self> {
-        let path = dir.join(format!("official_{block}_{rows}.f32"));
+    pub fn open(dir: &Path, block: usize) -> std::io::Result<Self> {
+        let path = dir.join(format!("official_{block}.f32"));
         // SAFETY: nothing writes the file while the example runs.
-        let map = unsafe { Mmap::map(&File::open(path)?)? };
-        assert_eq!(map.len(), CHIPS * rows * WIDTH * 4, "one FP32 a feature");
-        Ok(Self(map))
+        Ok(Self(unsafe { Mmap::map(&File::open(path)?)? }))
     }
 
-    /// Compares every row of `image`, the hidden image of all chips.
-    pub fn compare(&self, image: &[bf16]) -> Parity {
-        let row_bytes = WIDTH * 4;
-        let rows = self.0.len() / row_bytes / CHIPS;
-        let part = rows.div_ceil(32);
-        let chips: Vec<(Sums, f64)> = (0..CHIPS)
-            .map(|chip| {
-                let want = &self.0[chip * rows * row_bytes..][..rows * row_bytes];
-                std::thread::scope(|scope| {
-                    let parts: Vec<_> = want
-                        .chunks(part * row_bytes)
-                        .enumerate()
-                        .map(|(at, want)| {
-                            scope.spawn(move || {
-                                want.chunks_exact(row_bytes).enumerate().fold(
-                                    (Sums::default(), 0.0_f64),
-                                    |(sums, worst), (row, want)| {
-                                        let got = hidden_row(image, chip, at * part + row);
-                                        let row = Sums::default().row(&got, want);
-                                        (sums.merge(row), worst.max(row.rel_l2()))
-                                    },
-                                )
-                            })
-                        })
-                        .collect();
-                    parts
-                        .into_iter()
-                        .map(|part| part.join().expect("a comparison thread"))
-                        .fold((Sums::default(), 0.0_f64), |a, b| {
-                            (a.0.merge(b.0), a.1.max(b.1))
-                        })
+    /// Compares the rows of `tokens`, which follow `skip` others, at `(chip, row)` of `image`, the
+    /// packed rows of all chips.
+    pub fn compare(&self, image: &[bf16], tokens: &[(usize, usize)], skip: usize) -> Parity {
+        const ROW: usize = WIDTH * 4;
+        let want = &self.0[skip * ROW..][..tokens.len() * ROW];
+        let capacity = image.len() / CHIPS / WIDTH;
+        let part = tokens.len().div_ceil(64);
+        let (all, worst) = std::thread::scope(|scope| {
+            let parts: Vec<_> = tokens
+                .chunks(part)
+                .zip(want.chunks(part * ROW))
+                .map(|(tokens, want)| {
+                    scope.spawn(move || {
+                        tokens.iter().zip(want.chunks_exact(ROW)).fold(
+                            (Sums::default(), 0.0_f64),
+                            |(sums, worst), (&(chip, row), want)| {
+                                let got = &image[(chip * capacity + row) * WIDTH..][..WIDTH];
+                                let row = Sums::default().row(got, want);
+                                (sums.merge(row), worst.max(row.rel_l2()))
+                            },
+                        )
+                    })
                 })
-            })
-            .collect();
-        let all = chips
-            .iter()
-            .fold(Sums::default(), |sums, chip| sums.merge(chip.0));
+                .collect();
+            parts
+                .into_iter()
+                .map(|part| part.join().expect("a comparison thread"))
+                .fold((Sums::default(), 0.0_f64), |a, b| {
+                    (a.0.merge(b.0), a.1.max(b.1))
+                })
+        });
         Parity {
             cosine: all.dot / (all.got.sqrt() * all.want.sqrt()),
             rel_l2: all.rel_l2(),
-            chip_rel_l2: chips.iter().map(|chip| chip.0.rel_l2()).collect(),
-            worst_row_rel_l2: chips.iter().map(|chip| chip.1).fold(0.0, f64::max),
+            worst_row_rel_l2: worst,
             nonfinite: all.nonfinite,
         }
     }

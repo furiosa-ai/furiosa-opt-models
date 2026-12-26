@@ -1,4 +1,4 @@
-//! Per-row affine modulation `bf16(x * (1 + scale) + shift)` in FP32 with one rounding.
+//! Per-row affine modulation `bf16((x * (1 + scale) + shift) * keep)` in FP32 with one rounding.
 
 use core::marker::PhantomData;
 
@@ -8,7 +8,8 @@ use crate::Module;
 use crate::ops::method::{Direct, Main, Sub};
 use crate::specialize::VRF;
 
-/// Per-row affine modulation `bf16(x * (1 + scale) + shift)` in FP32 over DM tensors.
+/// Per-row affine modulation `bf16(x * (1 + scale) + shift)` in FP32 over DM tensors. A fourth
+/// operand multiplies every row by its `keep`, so a zero there clears a padding row.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Modulate<Exec = Direct<Main>>(PhantomData<Exec>);
 
@@ -61,6 +62,56 @@ impl<'a, 'b, 'c, Chips: M, Cl: M, S: M, ModS: M, RowE: M, E: M>
     ) -> Self::Output {
         let (gain, bias) = stage_params::<Chips, Cl, S, ModS, E>(device, scale, shift);
         apply_modulate(&mut device.sub, input, &gain, &bias)
+    }
+}
+
+impl<'a, 'b, 'c, 'd, Chips: M, Cl: M, S: M, ModS: M, RowE: M, E: M, Keep: M>
+    Module<(
+        &'a DmTensor<bf16, Chips, Cl, S, Pair<RowE, E>>,
+        &'b DmTensor<bf16, Chips, Cl, ModS, E>,
+        &'c DmTensor<bf16, Chips, Cl, ModS, E>,
+        &'d VrfTensor<f32, Chips, Cl, S, Keep>,
+    )> for Modulate<Direct<Main>>
+{
+    type Output = DmTensor<bf16, Chips, Cl, S, Pair<RowE, E>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, scale, shift, keep): (
+            &'a DmTensor<bf16, Chips, Cl, S, Pair<RowE, E>>,
+            &'b DmTensor<bf16, Chips, Cl, ModS, E>,
+            &'c DmTensor<bf16, Chips, Cl, ModS, E>,
+            &'d VrfTensor<f32, Chips, Cl, S, Keep>,
+        ),
+    ) -> Self::Output {
+        let (gain, bias) = stage_params::<Chips, Cl, S, ModS, E>(device, scale, shift);
+        modulate_kept(&mut device.main, input, (&gain, &bias), keep)
+    }
+}
+
+impl<'a, 'b, 'c, 'd, Chips: M, Cl: M, S: M, ModS: M, RowE: M, E: M, Keep: M>
+    Module<(
+        &'a DmTensor<bf16, Chips, Cl, S, Pair<RowE, E>>,
+        &'b DmTensor<bf16, Chips, Cl, ModS, E>,
+        &'c DmTensor<bf16, Chips, Cl, ModS, E>,
+        &'d VrfTensor<f32, Chips, Cl, S, Keep>,
+    )> for Modulate<Direct<Sub>>
+{
+    type Output = DmTensor<bf16, Chips, Cl, S, Pair<RowE, E>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, scale, shift, keep): (
+            &'a DmTensor<bf16, Chips, Cl, S, Pair<RowE, E>>,
+            &'b DmTensor<bf16, Chips, Cl, ModS, E>,
+            &'c DmTensor<bf16, Chips, Cl, ModS, E>,
+            &'d VrfTensor<f32, Chips, Cl, S, Keep>,
+        ),
+    ) -> Self::Output {
+        let (gain, bias) = stage_params::<Chips, Cl, S, ModS, E>(device, scale, shift);
+        modulate_kept(&mut device.sub, input, (&gain, &bias), keep)
     }
 }
 
@@ -128,6 +179,32 @@ fn apply_modulate<const T: Tu, Chips: M, Cl: M, S: M, RowE: M, E: M>(
         .vector_narrow_split::<m![{ RowE }, { E } / 8, { E } % 8 / 4], m![{ E } % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gain)
         .vector_fp_binary(FpBinaryOp::AddF, bias)
+        .vector_widen_concat::<m![{ RowE }, { E } / 8], m![{ E } % 8]>()
+        .vector_final()
+        .cast::<bf16, m![{ E } % 8 # 16]>()
+        .commit_trim::<m![{ E } % 8]>()
+        .commit()
+}
+
+fn modulate_kept<const T: Tu, Chips: M, Cl: M, S: M, RowE: M, E: M, Keep: M>(
+    tu: &mut TuContext<T>,
+    input: &DmTensor<bf16, Chips, Cl, S, Pair<RowE, E>>,
+    (gain, bias): (
+        &VrfTensor<f32, Chips, Cl, S, E>,
+        &VrfTensor<f32, Chips, Cl, S, E>,
+    ),
+    keep: &VrfTensor<f32, Chips, Cl, S, Keep>,
+) -> DmTensor<bf16, Chips, Cl, S, Pair<RowE, E>> {
+    tu.begin(input.view())
+        .fetch::<m![{ RowE }, { E } / 8], m![{ E } % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ RowE }, { E } / 8], m![{ E } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ RowE }, { E } / 8, { E } % 8 / 4], m![{ E } % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gain)
+        .vector_fp_binary(FpBinaryOp::AddF, bias)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), keep)
         .vector_widen_concat::<m![{ RowE }, { E } / 8], m![{ E } % 8]>()
         .vector_final()
         .cast::<bf16, m![{ E } % 8 # 16]>()

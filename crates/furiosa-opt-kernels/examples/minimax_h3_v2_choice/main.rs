@@ -1,7 +1,8 @@
 //! Four-chip parity and latency of the joint block.
 //!
-//! `official.py` writes the published PyTorch block's output for the same inputs to
-//! `H3_REFERENCE_DIR`; every live row is compared with it, then the first block is timed.
+//! `official.py` writes a real request's inputs of each block, and the published PyTorch block's
+//! output for them, to `H3_REFERENCE_DIR`. Every token's row is compared with that output, then the
+//! first block is timed.
 
 #![feature(register_tool, proc_macro_hygiene, stmt_expr_attributes)]
 #![register_tool(furiosa_opt)]
@@ -13,13 +14,13 @@ mod weights;
 use std::path::Path;
 
 use furiosa_opt_kernels::models::diffusion::minimax_h3::joint_v2::{
-    BlockWeights, Chip, HiddenHbm, h3_v2_prod,
+    BlockWeights, Chip, HiddenHbm, PackedCap, Width, h3_v2_leave, h3_v2_prod,
 };
 use furiosa_opt_std::prelude::*;
 
 use reference::Official;
 use trace::{SpanCollector, device_wall_us, median, write_tsv};
-use weights::{DEFAULT_CKPT_DIR, Inputs, load_block_weights, upload_inputs, upload_model};
+use weights::{AUDIO, Checkpoint, DEFAULT_CKPT_DIR, Inputs, VIDEO, tokens, upload_inputs};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -31,38 +32,40 @@ fn env_usize(name: &str, default: usize) -> usize {
 }
 
 async fn run(device: &mut Device, w: &BlockWeights, x: &Inputs) -> Result<HiddenHbm, Error> {
-    let args = (
-        device,
-        w,
-        &x.hidden,
-        &x.time,
-        &x.cos,
-        &x.sin,
-        &x.visible,
-        &x.local_rows,
-        &x.joined_rows,
-    );
-    launch(h3_v2_prod, args).await
-}
-
-async fn host_rows<E: M>(
-    device: &mut Device,
-    rows: &HbmTensor<bf16, Chip, E>,
-) -> Result<Vec<bf16>, Error> {
-    Ok(rows
-        .to_host::<Pair<Chip, E>>(&mut device.pdma)
-        .await?
-        .into_vec())
+    launch(h3_v2_prod, (device, w, &x.request, &x.hidden, &x.time)).await
 }
 
 /// Whether the output is finite and within the parity bound of the published block.
-fn check(block: usize, out: &[bf16], want: &Official) -> bool {
-    let parity = want.compare(out);
-    println!(
-        "PARITY block={block} nonfinite={} cos={:.6} rel_l2={:.6} worst_row={:.6} chips={:.6?}",
-        parity.nonfinite, parity.cosine, parity.rel_l2, parity.worst_row_rel_l2, parity.chip_rel_l2,
-    );
-    parity.nonfinite == 0 && parity.rel_l2 < 1e-2 && parity.cosine >= 0.999
+async fn check(
+    device: &mut Device,
+    block: usize,
+    (w, x): (&BlockWeights, &Inputs),
+    want: &Official,
+) -> Result<bool, Failure> {
+    let out = run(device, w, x).await?;
+    let out = launch(h3_v2_leave, (&mut *device, &x.request, &out)).await?;
+    let out = out
+        .to_host::<m![{ Chip }, PackedCap, Width]>(&mut device.pdma)
+        .await?
+        .into_vec();
+    let all: Vec<_> = tokens(&x.plan).collect();
+    let text = all.len() - AUDIO - VIDEO;
+    let parity = [
+        ("text", 0..text),
+        ("audio", text..text + AUDIO),
+        ("video", text + AUDIO..all.len()),
+        ("all", 0..all.len()),
+    ]
+    .map(|(name, rows)| {
+        let parity = want.compare(&out, &all[rows.clone()], rows.start);
+        println!(
+            "PARITY block={block} {name} nonfinite={} cos={:.6} rel_l2={:.6} worst_row={:.6}",
+            parity.nonfinite, parity.cosine, parity.rel_l2, parity.worst_row_rel_l2,
+        );
+        parity
+    });
+    let [.., all] = parity;
+    Ok(all.nonfinite == 0 && all.rel_l2 < 1e-2 && all.cosine >= 0.999)
 }
 
 async fn bench(
@@ -98,20 +101,18 @@ async fn main() -> Result<(), Failure> {
         .split(',')
         .map(str::parse)
         .collect::<Result<_, _>>()?;
-    let rows = env_usize("H3_ROWS", 9472);
 
     let spans = SpanCollector::default();
     tracing::subscriber::set_global_default(spans.clone())?;
     let mut device = Device::new(Topology { chips: 4, pes: 8 })?;
-    let inputs = upload_inputs(&mut device, rows).await?;
     let mut exact = true;
     for (index, &block) in blocks.iter().enumerate() {
-        let checkpoint = load_block_weights(Path::new(&ckpt), block)?;
-        let model = upload_model(&mut device, &checkpoint).await?;
+        let checkpoint = Checkpoint::load(Path::new(&ckpt), block)?;
+        let model = BlockWeights::upload(&mut device, checkpoint.source()).await?;
+        let inputs = upload_inputs(&mut device, Path::new(&dir), block).await?;
         if env_usize("H3_PARITY", 1) == 1 {
-            let want = Official::open(Path::new(&dir), block, rows)?;
-            let out = run(&mut device, &model, &inputs).await?;
-            exact &= check(block, &host_rows(&mut device, &out).await?, &want);
+            let want = Official::open(Path::new(&dir), block)?;
+            exact &= check(&mut device, block, (&model, &inputs), &want).await?;
         }
         if index == 0 {
             bench(&mut device, &spans, &model, &inputs).await?;

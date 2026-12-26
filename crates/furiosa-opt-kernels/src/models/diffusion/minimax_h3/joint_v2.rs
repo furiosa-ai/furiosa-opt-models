@@ -7,34 +7,49 @@
 //!   weight, and the slices of 32 input parts sum their partials.
 //! - Queries, keys and values are compact over the live rows of all chips; hidden and attended
 //!   rows keep each chip's capacity.
+//! - A chip's rows are text, audio, then video, each a whole number of 16-row groups, and every
+//!   group takes the modulation of its modality. A padding row is cleared before the projection of
+//!   its heads, so its key scores zero and its value adds nothing.
 
 use furiosa_opt_std::prelude::*;
 
+use super::packing::{AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS};
 use crate::Module;
 use crate::ops::{
     attention::{Accumulate, Decay, RaiseMax, ShiftExp},
+    index::packed::Timestep,
     linear::contract::{
         Contract,
         rows::{FillRows, ProjectRows, RowRegister},
     },
     method::{Direct, Main, Pdma, Sub, Switch, Target, Tdma},
     normalization::RmsNorm,
-    pointwise::{Divide, Fill, Modulate, ScaleAdd, SwiGlu, Transpose2d, Zero},
+    pointwise::{Divide, Fill, Modulate, ScaleAdd, SwiGlu, Transpose2d, Zero, activation::Silu},
     rotary::RotateHalves,
     transfer::{AllGather, AllToAll, InnerTile, TileWindow, Transfer},
 };
+
+pub mod host;
 
 pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 /// FP32 bits of `1 / sqrt(Head)`.
 pub const SCALE: usize = (core::f32::consts::FRAC_1_SQRT_2 / 8.0).to_bits() as usize;
 const _: () = assert!(Head::SIZE == 128 && SCALE == 0x3db5_04f3);
 const NEG_LARGE: u32 = (-1.0e30_f32).to_bits();
+/// The time step, and the modulation table, of each modality.
+const VIDEO: (usize, usize) = (0, 0);
+const TEXT: (usize, usize) = (0, 1);
+const AUDIO: (usize, usize) = (1, 2);
+/// Row groups of audio on every chip, and the most of text.
+const AUDIO_GROUPS: usize = AUDIO_ROWS / Row::SIZE;
+const MAX_TEXT_GROUPS: usize = DEFAULT_MAX_TEXT / (PARTS * Row::SIZE);
 
 axes![
     ChipAxis = 4,
     Source = 4,
     LocalCap = 10240,
     LocalGroups = 640,
+    PackedCap = 10496,
     JoinedCap = 40960,
     JoinedGroups = 2560,
     KeyCap = 48640,
@@ -46,10 +61,14 @@ axes![
     Row = 16,
     Width = 5376,
     Time = 3072,
+    TimeStep = 2,
+    TimeFeatures = 2688,
     ModRows = 8,
     ModChunks = 6,
-    LocalMod = 8064,
-    FullMod = 32256,
+    LocalMod = 24192,
+    FullMod = 96768,
+    Modality = 3,
+    SpanTile = 4,
     HeadPad = 16,
     HeadSlot = 8,
     JointLanes = 5376,
@@ -102,20 +121,32 @@ pub type Flag = HbmScalar<bool>;
 /// `Groups` of 16 rows by 32 parts of the features.
 type RowsHbm<Groups> = Hbm<m![Groups, Width / 168, Row, Width % 168]>;
 pub type HiddenHbm = RowsHbm<LocalGroups>;
+/// Bytes of a chip's hidden rows.
+pub const HIDDEN_BYTES: usize = LocalCap::SIZE * Width::SIZE * size_of::<bf16>();
 type JoinedHiddenHbm = RowsHbm<JoinedGroups>;
 /// Row tiles 0 and 1 of every chip.
 type Windows = (RowsHbm<WindowGroups>, RowsHbm<WindowGroups>);
 /// One row tile of every chip.
 type WindowHbm = Hbm<m![ChipAxis, GroupTile, Width / 168, Row, Width % 168]>;
-/// The time features with a one in column 2688, where the modulation weights hold their bias.
+/// Four copies of the video's time features, then four of the audio's, with a one in column 2688,
+/// where the modulation weights hold their bias.
 pub type TimeHbm = Hbm<m![ModRows, Time]>;
+/// The embedded video and audio timesteps, before their activation.
+pub type EmbeddedTimeHbm = HbmTensor<f32, Chip, m![TimeStep, TimeFeatures]>;
+/// Hidden rows a row at a time, as the stages around the blocks hold them.
+pub type PackedHbm = Hbm<m![PackedCap, Width]>;
+/// One for a row that holds a token and zero for a padding row, in every lane.
+pub type KeepHbm = Hbm<m![LocalGroups, Row, Ones]>;
 pub type RotHbm = Hbm<m![JoinedGroups, Row, Head % (Head / 2)]>;
 /// One per visible key and zero per padding key, for every query's softmax mass. The two spans
 /// after the last, odd one repeat the first two.
 pub type VisibleHbm = Hbm<m![KSpans, KSl, Ones, KBlk]>;
 type LocalModHbm = Hbm<m![ModRows, LocalMod / 2688, LocalMod % 2688]>;
 type ModHbm = Hbm<m![ModRows, FullMod]>;
-type ModChunksHbm = Hbm<m![ModRows, ModChunks, Width]>;
+/// The modulation chunks of every row group of the leading row tiles, and of one all-video tile.
+type ModTilesHbm = Hbm<m![SpanTile, ModChunks, GroupTile, Width]>;
+/// Those tiles and the first all-video one, which stands for every later tile.
+type Modulation = (ModTilesHbm, usize);
 /// Heads 7 and 15 are padding: head `8 * c + s` is the head that cluster `c` attends in slot `s`.
 type HeadsHbm<Groups> = Hbm<m![HeadPad, Groups, Row, Head]>;
 /// Rows of a cluster's eight value slots in turned squares of eight rows by eight features.
@@ -207,9 +238,11 @@ type RowsDm = Dm<ClTile, m![GroupTile % 8, Width / 168], m![Row, Width % 168]>;
 type PartsDm = Dm<ClTile, m![Width / 168, GroupTile % 8], m![Row, Width % 168]>;
 type RowsGainDm = Dm<ClTile, m![GroupTile % 8, Width / 168], m![Width % 168]>;
 type RowsParamBcastDm = Dm<ClRep, m![8, Width / 168], m![Width % 168]>;
-type RowsParamDm = Dm<ClTile, m![8, Width / 168], m![Width % 168]>;
+type RowsParamDm = Dm<ClTile, m![GroupTile % 8, Width / 168], m![Width % 168]>;
+type RowsKeepDm = Dm<ClTile, m![GroupTile % 8, 32], m![Row, Ones]>;
+type RowsKeepVrf = Vrf<ClTile, m![GroupTile % 8, Width / 168], m![Row, 1 # 8]>;
 type RowsGateVrf = Vrf<ClTile, m![GroupTile % 8, Width / 168], m![Width % 168]>;
-type PartsParamBcastDm = Dm<ClRep, m![Width / 168, 8], m![Width % 168]>;
+type PartsParamDm = Dm<ClTile, m![Width / 168, GroupTile % 8], m![Width % 168]>;
 type PartsGateVrf = Vrf<ClTile, m![Width / 168, GroupTile % 8], m![Width % 168]>;
 
 /// Row groups of a block, eight rows each.
@@ -356,13 +389,9 @@ pub const PLAN: BlockPlan = BlockPlan::FLOOR;
 pub fn h3_v2_capture(
     device: &mut Device,
     weights: &BlockWeights,
+    request: &Request,
     input: &HiddenHbm,
     time: &TimeHbm,
-    cos: &RotHbm,
-    sin: &RotHbm,
-    visible: &VisibleHbm,
-    local_rows: &CountHbm,
-    joined_rows: &CountHbm,
     sel_ag_pdma: &Flag,
     sel_a2a_pdma: &Flag,
     sel_ve_sub: &Flag,
@@ -378,80 +407,46 @@ pub fn h3_v2_capture(
         ve_sub,
         dm_fuse,
     };
-    let live_local = local_rows.extent::<m![LocalCap]>();
-    let live_joined = joined_rows.extent::<m![JoinedCap]>();
-    block_body(
-        device,
-        weights,
-        input,
-        time,
-        cos,
-        sin,
-        visible,
-        live_local,
-        live_joined,
-        plan,
-    )
+    block_body(device, weights, request, input, time, plan)
 }
 
 /// Production entrypoint passing `const PLAN` so all strategy branches fold to one arm.
 #[device(chip = 4)]
-#[allow(clippy::too_many_arguments)]
 pub fn h3_v2_prod(
     device: &mut Device,
     weights: &BlockWeights,
+    request: &Request,
     input: &HiddenHbm,
     time: &TimeHbm,
-    cos: &RotHbm,
-    sin: &RotHbm,
-    visible: &VisibleHbm,
-    local_rows: &CountHbm,
-    joined_rows: &CountHbm,
 ) -> HiddenHbm {
-    let live_local = local_rows.extent::<m![LocalCap]>();
-    let live_joined = joined_rows.extent::<m![JoinedCap]>();
-    block_body(
-        device,
-        weights,
-        input,
-        time,
-        cos,
-        sin,
-        visible,
-        live_local,
-        live_joined,
-        PLAN,
-    )
+    block_body(device, weights, request, input, time, PLAN)
 }
 
 /// Baseline entrypoint folded to `BlockPlan::TDMA`.
 #[device(chip = 4)]
-#[allow(clippy::too_many_arguments)]
 pub fn h3_v2_tdma(
     device: &mut Device,
     weights: &BlockWeights,
+    request: &Request,
     input: &HiddenHbm,
     time: &TimeHbm,
-    cos: &RotHbm,
-    sin: &RotHbm,
-    visible: &VisibleHbm,
-    local_rows: &CountHbm,
-    joined_rows: &CountHbm,
 ) -> HiddenHbm {
-    let live_local = local_rows.extent::<m![LocalCap]>();
-    let live_joined = joined_rows.extent::<m![JoinedCap]>();
-    block_body(
-        device,
-        weights,
-        input,
-        time,
-        cos,
-        sin,
-        visible,
-        live_local,
-        live_joined,
-        BlockPlan::TDMA,
-    )
+    block_body(device, weights, request, input, time, BlockPlan::TDMA)
+}
+
+/// What one request fixes for all its blocks and steps.
+#[derive(DeviceSend)]
+pub struct Request {
+    pub cos: RotHbm,
+    pub sin: RotHbm,
+    pub visible: VisibleHbm,
+    pub keep: KeepHbm,
+    /// Time features of no timestep, with the column that carries the bias.
+    pub time: TimeHbm,
+    /// Row groups of text that lead every chip's rows; the audio's follow.
+    pub text_groups: CountHbm,
+    pub local_rows: CountHbm,
+    pub joined_rows: CountHbm,
 }
 
 /// Device-resident weights for one 4-chip joint transformer block.
@@ -468,26 +463,108 @@ pub struct BlockWeights {
     pub down_proj: [MlpDownWeightHbm; 2],
 }
 
-/// Executes one 4-chip joint block over `live_local_rows` rows a chip and `live_joined_rows` keys.
-#[allow(clippy::too_many_arguments)]
+/// Regroups a step's rows for the blocks, and activates its two timesteps.
+#[device(chip = 4)]
+pub fn h3_v2_enter(
+    device: &mut Device,
+    request: &Request,
+    input: &PackedHbm,
+    time: &EmbeddedTimeHbm,
+) -> (HiddenHbm, TimeHbm) {
+    let row_tiles = request
+        .local_rows
+        .extent::<m![LocalCap]>()
+        .div_ceil(RowTile::SIZE);
+    let time = activate_time(device, &request.time, time);
+    let mut hidden = HiddenHbm::new();
+    for tile in 0..row_tiles {
+        // SAFETY: row tiles are contiguous.
+        let rows: RowsDm = unsafe {
+            input
+                .view()
+                .reshape::<Chip, m![PackedCap / 256, GroupTile, Row, Width]>()
+        }
+        .tile::<m![PackedCap / 256], 1, m![PackedCap / 256 = 1 # 41, GroupTile, Row, Width]>(tile)
+        .to_dm(&mut device.tdma);
+        hidden = Transfer::<HiddenHbm, Tdma>::new().forward(device, (hidden, tile, &rows));
+    }
+    (hidden, time)
+}
+
+/// Returns the last block's rows to the layout of the stages around the blocks.
+#[device(chip = 4)]
+pub fn h3_v2_leave(device: &mut Device, request: &Request, input: &HiddenHbm) -> PackedHbm {
+    let row_tiles = request
+        .local_rows
+        .extent::<m![LocalCap]>()
+        .div_ceil(RowTile::SIZE);
+    let mut packed = PackedHbm::new();
+    for tile in 0..row_tiles {
+        let rows = Transfer::<RowsDm, Tdma>::new().forward(device, (input, tile));
+        // SAFETY: row tiles are contiguous.
+        let to = unsafe {
+            packed
+                .view_mut()
+                .reshape::<Chip, m![PackedCap / 256, GroupTile, Row, Width]>()
+        }
+        .tile::<m![PackedCap / 256], 1, m![PackedCap / 256 = 1 #{!} 41, GroupTile, Row, Width]>(
+            tile,
+        );
+        rows.view().to_hbm_view(&mut device.tdma, to);
+    }
+    packed
+}
+
+fn activate_time(device: &mut Device, bias: &TimeHbm, time: &EmbeddedTimeHbm) -> TimeHbm {
+    // SAFETY: the two names count the same rows and features.
+    let time = unsafe {
+        time.view()
+            .reshape::<Chip, m![Timestep, { Symbol<super::embeddings::Time> }]>()
+    };
+    let active = Silu.forward(device, time);
+    let mut rows = TimeHbm::new();
+    bias.view().to_hbm_view(&mut device.tdma, rows.view_mut());
+    #[unroll]
+    for row in 0..ModRows::SIZE {
+        // SAFETY: as above, 96 features at a time.
+        let from = unsafe {
+            active
+                .view()
+                .reshape::<Chip, m![2], m![1 # 256], m![TimeStep, Time / 96 = 28, Time % 96]>()
+        }
+        .tile::<m![TimeStep], 1, m![TimeStep = 1 # 2, Time / 96 = 28, Time % 96]>(row / 4);
+        let to = rows
+            .view_mut()
+            .tile::<m![ModRows], 1, m![ModRows = 1 #{!} 8, Time]>(row)
+            .tile::<m![Time / 96], 28, m![ModRows = 1 #{!} 8, Time / 96 = 28 #{!} 32, Time % 96]>(
+                0,
+            );
+        from.to_hbm_view(&mut device.tdma, to);
+    }
+    rows
+}
+
+/// Executes one 4-chip joint block over the request's live rows.
 pub fn block_body(
     device: &mut Device,
     weights: &BlockWeights,
+    request: &Request,
     input: &HiddenHbm,
     time: &TimeHbm,
-    cos: &RotHbm,
-    sin: &RotHbm,
-    visible: &VisibleHbm,
-    live_local_rows: usize,
-    live_joined_rows: usize,
     plan: BlockPlan,
 ) -> HiddenHbm {
-    let row_tiles = live_local_rows.div_ceil(RowTile::SIZE);
-    let mods = device.scope("modulation", |d| modulation(d, weights, time));
+    let live_joined_rows = request.joined_rows.extent::<m![JoinedCap]>();
+    let row_tiles = request
+        .local_rows
+        .extent::<m![LocalCap]>()
+        .div_ceil(RowTile::SIZE);
+    let text_groups = request.text_groups.extent::<m![LocalGroups]>();
+    let mods = device.scope("modulation", |d| modulation(d, weights, time, text_groups));
     // The projection weights land under the norms, which leave the data memory almost empty.
     let qkv = Transfer::<QkvWeightBcastDm, Tdma>::new().forward(device, &weights.qkv_proj);
     let (normed, windows) = device.scope("norm_input", |d| {
-        norm_input(d, &weights.norm1, input, &mods, row_tiles, plan)
+        let operands = (&weights.norm1, &request.keep, &mods);
+        norm_input(d, operands, input, row_tiles, plan)
     });
     let (query, key, value) = device.scope("project_heads", |d| {
         let live = (row_tiles, live_joined_rows);
@@ -495,13 +572,18 @@ pub fn block_body(
             d,
             (qkv, &weights.qk_norm),
             (&normed, windows),
-            (cos, sin),
+            (&request.cos, &request.sin),
             live,
             plan,
         )
     });
     let attended = device.scope("attend", |d| {
-        attend(d, (&query, &key, &value), visible, live_joined_rows)
+        attend(
+            d,
+            (&query, &key, &value),
+            &request.visible,
+            live_joined_rows,
+        )
     });
     let (residual, normed) = device.scope("project_attended", |d| {
         project_attended(d, weights, &attended, input, &mods, row_tiles, plan)
@@ -511,8 +593,14 @@ pub fn block_body(
     })
 }
 
-/// Every chip's copy of the six modulation chunks (shift, scale and gate of each half).
-fn modulation(device: &mut Device, weights: &BlockWeights, time: &TimeHbm) -> ModChunksHbm {
+/// Every chip's copy of the six modulation chunks (shift, scale and gate of each half) of every
+/// modality, spread over the row groups that take them.
+fn modulation(
+    device: &mut Device,
+    weights: &BlockWeights,
+    time: &TimeHbm,
+    text_groups: usize,
+) -> Modulation {
     let t_dm = Transfer::<TimeDm, Tdma>::new().forward(device, time);
     let t_trf = Transfer::<TimeTrf, Direct<Sub>>::new().forward(device, &t_dm);
     let mut mod_tiles = LocalModHbm::new();
@@ -526,15 +614,98 @@ fn modulation(device: &mut Device, weights: &BlockWeights, time: &TimeHbm) -> Mo
     // SAFETY: the tiled local modulation is contiguous in row-major order.
     let mod_local: HbmTensor<bf16, Chip, m![ModRows, LocalMod]> = unsafe { mod_tiles.reshape() };
     let mods = Transfer::<ModHbm, AllGather<Tdma>>::new().forward(device, &mod_local);
-    // SAFETY: `FullMod == ModChunks * Width` in contiguous row-major order.
-    unsafe { mods.reshape() }
+    spread_groups(device, &mods, text_groups)
 }
 
-/// Modulation chunk `chunk`, or a gain, in every row group's slices of a row tile.
-fn rows_param(device: &mut Device, mods: &ModChunksHbm, chunk: usize) -> RowsParamDm {
-    let param = Transfer::<RowsParamBcastDm, Tdma>::new().forward(device, (mods, (0, chunk)));
-    // SAFETY: both clusters hold the same copy.
-    unsafe { param.reshape() }
+/// Copies four rows of `mods`, those of `step` and `modality`, to the row groups `4 * run..` of
+/// the leading row tiles.
+fn copy_groups(
+    device: &mut Device,
+    mods: &ModHbm,
+    (step, modality): (usize, usize),
+    tiles: &mut ModTilesHbm,
+    run: usize,
+) {
+    // SAFETY: `ModRows` is four copies a timestep, and `FullMod == Modality * ModChunks * Width`.
+    let from = unsafe {
+        mods.view()
+            .reshape::<Chip, m![TimeStep, GroupTile % 4, Modality, ModChunks, Width]>()
+    }
+    .tile::<m![TimeStep], 1, m![TimeStep = 1 # 2, GroupTile % 4, Modality, ModChunks, Width]>(step)
+    .tile::<m![Modality], 1, m![
+        TimeStep = 1 # 2,
+        GroupTile % 4,
+        Modality = 1 # 3,
+        ModChunks,
+        Width
+    ]>(modality);
+    let to = tiles
+        .view_mut()
+        .tile::<m![SpanTile], 1, m![SpanTile = 1 #{!} 4, ModChunks, GroupTile, Width]>(run / 4)
+        .tile::<m![GroupTile / 4], 1, m![
+            SpanTile = 1 #{!} 4,
+            ModChunks,
+            GroupTile / 4 = 1 #{!} 4,
+            GroupTile % 4,
+            Width
+        ]>(run % 4);
+    from.to_hbm_view(&mut device.tdma, to);
+}
+
+/// As [`copy_groups`], one row group `group`.
+fn copy_group(
+    device: &mut Device,
+    mods: &ModHbm,
+    (step, modality): (usize, usize),
+    tiles: &mut ModTilesHbm,
+    group: usize,
+) {
+    // SAFETY: as in `copy_groups`.
+    let from = unsafe {
+        mods.view()
+            .reshape::<Chip, m![ModRows, Modality, ModChunks, Width]>()
+    }
+    .tile::<m![ModRows], 1, m![ModRows = 1 # 8, Modality, ModChunks, Width]>(4 * step)
+    .tile::<m![Modality], 1, m![ModRows = 1 # 8, Modality = 1 # 3, ModChunks, Width]>(modality);
+    let to = tiles
+        .view_mut()
+        .tile::<m![SpanTile], 1, m![SpanTile = 1 #{!} 4, ModChunks, GroupTile, Width]>(group / 16)
+        .tile::<m![GroupTile], 1, m![
+            SpanTile = 1 #{!} 4,
+            ModChunks,
+            GroupTile = 1 #{!} 16,
+            Width
+        ]>(group % 16);
+    from.to_hbm_view(&mut device.tdma, to);
+}
+
+/// The modulation of every row group of the tiles that hold text or audio, and of a video tile.
+fn spread_groups(device: &mut Device, mods: &ModHbm, text_groups: usize) -> Modulation {
+    const { assert!(MAX_TEXT_GROUPS + AUDIO_GROUPS <= (SpanTile::SIZE - 1) * GroupTile::SIZE) };
+    let audio = text_groups.min(MAX_TEXT_GROUPS);
+    let video_tile = (audio + AUDIO_GROUPS).div_ceil(GroupTile::SIZE);
+    let mut tiles = ModTilesHbm::new();
+    for run in 0..(video_tile + 1) * const { GroupTile::SIZE / 4 } {
+        copy_groups(device, mods, VIDEO, &mut tiles, run);
+    }
+    for group in 0..audio {
+        copy_group(device, mods, TEXT, &mut tiles, group);
+    }
+    for group in 0..AUDIO_GROUPS {
+        copy_group(device, mods, AUDIO, &mut tiles, audio + group);
+    }
+    (tiles, video_tile)
+}
+
+/// Modulation chunk `chunk` of row tile `tile`, for the slices of a row's statistics.
+fn rows_param(
+    device: &mut Device,
+    (mods, video_tile): &Modulation,
+    chunk: usize,
+    tile: usize,
+) -> RowsParamDm {
+    let at = (tile.min(*video_tile), chunk);
+    Transfer::<RowsParamDm, Tdma>::new().forward(device, (mods, at))
 }
 
 fn rows_gain(device: &mut Device, gain: &NormWeightHbm) -> RowsGainDm {
@@ -561,22 +732,51 @@ fn norm_modulate(
     }
 }
 
+/// As [`norm_modulate`], clearing the padding rows.
+fn norm_keep(
+    device: &mut Device,
+    rows: &RowsDm,
+    gain: &RowsGainDm,
+    (scale, shift): (&RowsParamDm, &RowsParamDm),
+    keep: &RowsKeepVrf,
+    ve_sub: bool,
+) -> RowsDm {
+    if ve_sub {
+        let n = Target::<RmsNorm<Width, EPSILON, Chip, ()>, RowsDm, Direct<Sub>>::default()
+            .forward(device, (rows, gain));
+        Modulate::<Direct<Sub>>::new().forward(device, (&n, scale, shift, keep))
+    } else {
+        let n = Target::<RmsNorm<Width, EPSILON, Chip, ()>, RowsDm, Direct<Main>>::default()
+            .forward(device, (rows, gain));
+        Modulate::<Direct<Main>>::new().forward(device, (&n, scale, shift, keep))
+    }
+}
+
+/// Which rows of row tile `tile` hold a token.
+fn rows_keep(device: &mut Device, keep: &KeepHbm, tile: usize) -> RowsKeepVrf {
+    let keep = Transfer::<RowsKeepDm, Tdma>::new().forward(device, (keep, tile));
+    let keep: Vrf<ClTile, m![GroupTile % 8, 32], m![Row, Ones]> =
+        Transfer::<Vrf<_, _, _>, Direct<Sub>>::new().forward(device, &keep);
+    // SAFETY: every lane and every feature part holds the same copy.
+    unsafe { keep.reshape() }
+}
+
 /// Normalizes every row tile. With `plan.ag_pdma` the exchanges of the first two run under the
 /// others, so both windows are there when the projections start.
 fn norm_input(
     device: &mut Device,
-    gain: &NormWeightHbm,
+    (gain, keep, mods): (&NormWeightHbm, &KeepHbm, &Modulation),
     input: &HiddenHbm,
-    mods: &ModChunksHbm,
     row_tiles: usize,
     plan: BlockPlan,
 ) -> (HiddenHbm, Windows) {
-    let shift = rows_param(device, mods, 0);
-    let scale = rows_param(device, mods, 1);
     let gain = rows_gain(device, gain);
     let norm = |device: &mut Device, normed: HiddenHbm, tile: usize| -> (HiddenHbm, RowsDm) {
+        let shift = rows_param(device, mods, 0, tile);
+        let scale = rows_param(device, mods, 1, tile);
+        let keep = rows_keep(device, keep, tile);
         let rows = Transfer::<RowsDm, Tdma>::new().forward(device, (input, tile));
-        let rows = norm_modulate(device, &rows, &gain, (&scale, &shift), plan.ve_sub);
+        let rows = norm_keep(device, &rows, &gain, (&scale, &shift), &keep, plan.ve_sub);
         let normed = Transfer::<HiddenHbm, Tdma>::new().forward(device, (normed, tile, &rows));
         (normed, rows)
     };
@@ -1689,26 +1889,15 @@ fn project_attended(
     weights: &BlockWeights,
     attended: &JoinedAttnHbm,
     input: &HiddenHbm,
-    mods: &ModChunksHbm,
+    mods: &Modulation,
     row_tiles: usize,
     plan: BlockPlan,
 ) -> (HiddenHbm, HiddenHbm) {
-    let gate = rows_param(device, mods, 2);
-    let shift = rows_param(device, mods, 3);
-    let scale = rows_param(device, mods, 4);
     let gain = rows_gain(device, &weights.norm2);
-    // SAFETY: every row group holds the same copy.
-    let gate: RowsGainDm = unsafe { gate.reshape() };
-    let gate = Transfer::<RowsGateVrf, Direct<Sub>>::new().forward(device, &gate);
     let weight = Transfer::<OutWeightBcastDm, Tdma>::new().forward(device, &weights.out_proj);
     // SAFETY: both clusters hold the same copy.
     let weight: OutWeightDm = unsafe { weight.reshape() };
 
-    let operands = AttendedOperands {
-        gate: &gate,
-        gain: &gain,
-        params: (&scale, &shift),
-    };
     let mut closed = (HiddenHbm::new(), HiddenHbm::new());
     if plan.a2a_pdma {
         // A tile is copied under the projections before its exchange: an exchange waits for its
@@ -1749,17 +1938,17 @@ fn project_attended(
             project_half(device, &third, &weight, &mut odd_out, 0);
             // The transfers complete in order, so the closing tile's come before the next rows'.
             let staged;
-            (staged, closed) = stage_attended(device, &out, even, input, closed, plan);
+            (staged, closed) = stage_attended(device, &out, even, (input, mods), closed, plan);
             odd_window = exchange(device, &odd_owned);
             even_owned = own(device, even + 4);
             act = load_attended(device, (&even_window, 0));
             let fourth = fill_attended(device, &odd_act, 1);
-            closed = close_attended(device, staged, even, &operands, closed, plan);
+            closed = close_attended(device, staged, even, &gain, closed, plan);
             project_half(device, &fourth, &weight, &mut odd_out, 1);
             register = fill_attended(device, &act, 0);
             let staged;
-            (staged, closed) = stage_attended(device, &odd_out, odd, input, closed, plan);
-            closed = close_attended(device, staged, odd, &operands, closed, plan);
+            (staged, closed) = stage_attended(device, &odd_out, odd, (input, mods), closed, plan);
+            closed = close_attended(device, staged, odd, &gain, closed, plan);
         }
         for _ in 0..row_tiles % 2 {
             let mut out = PartsDm::new();
@@ -1767,8 +1956,9 @@ fn project_attended(
             let second = fill_attended(device, &act, 1);
             project_half(device, &second, &weight, &mut out, 1);
             let staged;
-            (staged, closed) = stage_attended(device, &out, row_tiles - 1, input, closed, plan);
-            closed = close_attended(device, staged, row_tiles - 1, &operands, closed, plan);
+            (staged, closed) =
+                stage_attended(device, &out, row_tiles - 1, (input, mods), closed, plan);
+            closed = close_attended(device, staged, row_tiles - 1, &gain, closed, plan);
         }
     } else {
         let mut owned = OwnedHbm::<LocalGroups>::new();
@@ -1794,8 +1984,8 @@ fn project_attended(
             let second = fill_attended(device, &act, 1);
             project_half(device, &second, &weight, &mut out, 1);
             let staged;
-            (staged, closed) = stage_attended(device, &out, tile, input, closed, plan);
-            closed = close_attended(device, staged, tile, &operands, closed, plan);
+            (staged, closed) = stage_attended(device, &out, tile, (input, mods), closed, plan);
+            closed = close_attended(device, staged, tile, &gain, closed, plan);
         }
     }
     closed
@@ -1864,12 +2054,6 @@ fn own_rows<Rows: AxisName>(
     owned
 }
 
-struct AttendedOperands<'a> {
-    gate: &'a RowsGateVrf,
-    gain: &'a RowsGainDm,
-    params: (&'a RowsParamDm, &'a RowsParamDm),
-}
-
 fn load_attended<Groups: AxisName>(
     device: &mut Device,
     (attended, tile): (&Hbm<m![Source, { AttendedRows<Groups> }]>, usize),
@@ -1891,15 +2075,24 @@ fn fill_attended(device: &mut Device, act: &OutAct, half: usize) -> OutRegister 
     FillRows::<OutRegister>::new().forward(device, rows)
 }
 
-/// Row tile `tile` of the projection and of the block's input, in the slices of a row's statistics.
+/// A row tile's gate, shift and scale.
+type AttendedParams = (RowsParamDm, RowsParamDm, RowsParamDm);
+
+/// Row tile `tile` of the projection and of the block's input, in the slices of a row's
+/// statistics, with the modulation that closes it.
 fn stage_attended(
     device: &mut Device,
     out: &PartsDm,
     tile: usize,
-    input: &HiddenHbm,
+    (input, mods): (&HiddenHbm, &Modulation),
     (mut residual, normed): (HiddenHbm, HiddenHbm),
     plan: BlockPlan,
-) -> ((RowsDm, RowsDm), (HiddenHbm, HiddenHbm)) {
+) -> ((RowsDm, RowsDm, AttendedParams), (HiddenHbm, HiddenHbm)) {
+    let params = (
+        rows_param(device, mods, 2, tile),
+        rows_param(device, mods, 3, tile),
+        rows_param(device, mods, 4, tile),
+    );
     let base = Transfer::<RowsDm, Tdma>::new().forward(device, (input, tile));
     let out = if plan.dm_fuse {
         Transfer::<RowsDm, Tdma>::new().forward(device, out)
@@ -1907,21 +2100,22 @@ fn stage_attended(
         residual = Transfer::<HiddenHbm, Tdma>::new().forward(device, (residual, tile, out));
         Transfer::<RowsDm, Tdma>::new().forward(device, (&residual, tile))
     };
-    ((out, base), (residual, normed))
+    ((out, base, params), (residual, normed))
 }
 
 /// Closes row tile `tile` of the residual with its projection, and norms it for the feed-forward.
 fn close_attended(
     device: &mut Device,
-    (out, base): (RowsDm, RowsDm),
+    (out, base, (gate, shift, scale)): (RowsDm, RowsDm, AttendedParams),
     tile: usize,
-    operands: &AttendedOperands<'_>,
+    gain: &RowsGainDm,
     (mut residual, mut normed): (HiddenHbm, HiddenHbm),
     plan: BlockPlan,
 ) -> (HiddenHbm, HiddenHbm) {
-    let sum = scale_add(device, &out, operands.gate, &base, plan.ve_sub);
+    let gate = Transfer::<RowsGateVrf, Direct<Sub>>::new().forward(device, &gate);
+    let sum = scale_add(device, &out, &gate, &base, plan.ve_sub);
     residual = Transfer::<HiddenHbm, Tdma>::new().forward(device, (residual, tile, &sum));
-    let norm = norm_modulate(device, &sum, operands.gain, operands.params, plan.ve_sub);
+    let norm = norm_modulate(device, &sum, gain, (&scale, &shift), plan.ve_sub);
     normed = Transfer::<HiddenHbm, Tdma>::new().forward(device, (normed, tile, &norm));
     (residual, normed)
 }
@@ -1946,15 +2140,10 @@ fn feed_forward(
     weights: &BlockWeights,
     normed: &HiddenHbm,
     mut residual: HiddenHbm,
-    mods: &ModChunksHbm,
+    mods: &Modulation,
     row_tiles: usize,
     plan: BlockPlan,
 ) -> HiddenHbm {
-    let gate = Transfer::<PartsParamBcastDm, Tdma>::new().forward(device, (mods, (0, 5)));
-    // SAFETY: both clusters and all row groups hold the same copy.
-    let gate: Dm<ClTile, m![Width / 168, GroupTile % 8], m![Width % 168]> =
-        unsafe { gate.reshape() };
-    let gate = Transfer::<PartsGateVrf, Direct<Sub>>::new().forward(device, &gate);
     #[unroll]
     for half in 0..2 {
         let gate_w = Transfer::<UpWeightDm, Tdma>::new().forward(device, &weights.gate_proj[half]);
@@ -1967,7 +2156,7 @@ fn feed_forward(
             Transfer::<DownWeightBcastDm, Tdma>::new().forward(device, &weights.down_proj[half]);
         // SAFETY: both clusters hold the same copy.
         let down_w: DownWeightDm = unsafe { down_w.reshape() };
-        residual = add_down(device, &inter, &down_w, &gate, residual, row_tiles, plan);
+        residual = add_down(device, &inter, &down_w, mods, residual, row_tiles, plan);
     }
     residual
 }
@@ -2080,13 +2269,25 @@ fn add_down(
     device: &mut Device,
     inter: &InterHalfHbm,
     weight: &DownWeightDm,
-    gate: &PartsGateVrf,
+    mods: &Modulation,
     mut residual: HiddenHbm,
     row_tiles: usize,
     plan: BlockPlan,
 ) -> HiddenHbm {
-    let close = |device: &mut Device, down: &PartsDm, base: &PartsDm, residual, tile| {
-        let sum = scale_add(device, down, gate, base, plan.ve_sub);
+    let load =
+        |device: &mut Device, residual: &HiddenHbm, tile: usize| -> (PartsDm, PartsParamDm) {
+            let at = (tile.min(mods.1), 5);
+            let gate = Transfer::<PartsParamDm, Tdma>::new().forward(device, (&mods.0, at));
+            let base = Transfer::<PartsDm, Tdma>::new().forward(device, (residual, tile));
+            (base, gate)
+        };
+    let close = |device: &mut Device,
+                 down: &PartsDm,
+                 (base, gate): &(PartsDm, PartsParamDm),
+                 residual,
+                 tile| {
+        let gate = Transfer::<PartsGateVrf, Direct<Sub>>::new().forward(device, gate);
+        let sum = scale_add(device, down, &gate, base, plan.ve_sub);
         Transfer::<HiddenHbm, Tdma>::new().forward(device, (residual, tile, &sum))
     };
     let mut act = load_down(device, inter, 0);
@@ -2098,7 +2299,7 @@ fn add_down(
         let odd_act = load_down(device, inter, odd);
         let second = fill_down(device, &act, 1);
         project_half(device, &second, weight, &mut down, 1);
-        let base = Transfer::<PartsDm, Tdma>::new().forward(device, (&residual, even));
+        let base = load(device, &residual, even);
         let third = fill_down(device, &odd_act, 0);
 
         let mut odd_down = PartsDm::new();
@@ -2107,7 +2308,7 @@ fn add_down(
         let fourth = fill_down(device, &odd_act, 1);
         residual = close(device, &down, &base, residual, even);
         project_half(device, &fourth, weight, &mut odd_down, 1);
-        let base = Transfer::<PartsDm, Tdma>::new().forward(device, (&residual, odd));
+        let base = load(device, &residual, odd);
         first = fill_down(device, &act, 0);
         residual = close(device, &odd_down, &base, residual, odd);
     }
@@ -2117,7 +2318,7 @@ fn add_down(
         project_half(device, &first, weight, &mut down, 0);
         let second = fill_down(device, &act, 1);
         project_half(device, &second, weight, &mut down, 1);
-        let base = Transfer::<PartsDm, Tdma>::new().forward(device, (&residual, tile));
+        let base = load(device, &residual, tile);
         residual = close(device, &down, &base, residual, tile);
     }
     residual

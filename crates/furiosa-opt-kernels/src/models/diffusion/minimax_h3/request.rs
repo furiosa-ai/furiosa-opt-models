@@ -4,7 +4,7 @@ use super::packing::{
     Capacity, DEFAULT_MAX_TEXT, FIRST_TRANSFER, LAST_TRANSFER, PARTS, Plan, ROW_BLOCK, TABLE_ROWS,
     TEXT_STRIP,
 };
-use super::{embeddings::Chips, positions::Positions};
+use super::{embeddings::Chips, joint_v2, positions::Positions};
 use crate::ops::attention::{
     flash,
     full::{PackInputs, PackPlan},
@@ -104,6 +104,15 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R
 
     pub fn rows(&self) -> &RowPlan<R, T, A, V> {
         &self.rows
+    }
+
+    /// Upload the same checked rows, angles and visibility for the joint blocks.
+    pub async fn upload_joint(&self, device: &mut Device) -> io::Result<joint_v2::Request> {
+        let rotation = self.positions.low().iter();
+        let rotation: Vec<_> = rotation.map(|v| bf16::from_bits(v.to_bits())).collect();
+        joint_v2::Request::upload(device, &self.plan(), &rotation)
+            .await
+            .map_err(io::Error::other)
     }
 
     /// Supply formatted coefficients for the same checked metadata.

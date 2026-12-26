@@ -123,8 +123,7 @@ impl Positions {
         [self.plan.capacity().query_capacity(), HEAD]
     }
 
-    #[cfg(test)]
-    fn low(&self) -> &[bf16] {
+    pub(super) fn low(&self) -> &[bf16] {
         &self.low
     }
 
