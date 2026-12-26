@@ -4,11 +4,15 @@ from itertools import product
 from math import prod
 from typing import Literal, NamedTuple
 
-from ..ir.plan import Decided, Kind, Plan, PlanError, Undecided
+from ..cost.logical import Floor
+from ..ir.graph import Graph
+from ..ir.plan import Decided, Kind, Op, Plan, PlanError, Undecided
 from ..ir.schema import StrictModel
 from ..machine import Machine
 from .space.domain import Choice, Domain, Timing, ticks
+from .space.legality import Limits
 from .space.tiles import Table
+from .space.topology import Region
 
 __all__ = ["PrunedCandidate", "Proof", "Certificate", "certify", "serial"]
 
@@ -27,6 +31,7 @@ class Stage(StrictModel):
 
 
 class Proof(Timing):
+    floor: Floor | None = None
     array_floor_us: float
     objective: Literal["fluid_midpoint_ps", "sum_loop_midpoint_ps"] = "fluid_midpoint_ps"
     domain: Literal["generated"]
@@ -59,7 +64,66 @@ class Certificate(StrictModel):
                 total += prod(axes.values()) / (dpe.mac_rows * cols * shards)
         return total * 1e6 / (chip.slices * chip.tcp_clock)
 
-    def verify(self, source: Plan[Undecided]) -> None:
+    def verify(self, source: Plan[Undecided] | Graph) -> None:
+        if isinstance(source, Graph):
+            fixed = Plan[Undecided].model_validate_json(self.plan.model_dump_json())
+            point = {a: n for t in fixed.tensors for a, n in t.axes.items() if a in source.runtime}
+            logical = source.bind(point)
+            ops = {o.id: o for o in logical.ops}
+            order = tuple(ops[o.id] for o in fixed.ops if o.id in ops)
+            if (
+                not fixed.loops
+                or fixed.chips != logical.chips
+                or {o.id for o in order} != ops.keys()
+            ):
+                raise PlanError("invalid graph order")
+            limits = Limits(Machine(chips=fixed.chips))
+            tensors = {t.id: t for t in fixed.tensors}
+            for loop in fixed.loops:
+                rows = tuple(o for o in fixed.ops if o.loop == loop.id)
+                members = tuple(ops[o.id] for o in rows if o.id in ops)
+                if not members:
+                    raise PlanError("empty logical region")
+                region = Region.cut(source, members, limits, point)
+                if not region or loop.model_copy(update={"boundary": None}) not in region.tiles(
+                    source.extents
+                ):
+                    raise PlanError("invalid fusion or tile")
+
+                def matches(
+                    stage: Plan[Undecided], actual: tuple[Op[Undecided], ...] = rows
+                ) -> bool:
+                    if len(stage.ops) != len(actual):
+                        return False
+                    for t in stage.tensors:
+                        value = tensors.get(t.id)
+                        if (
+                            not value
+                            or (t.axes, t.dtype) != (value.axes, value.dtype)
+                            or (t.memory and t.memory != value.memory)
+                            or (t.space and t.space != value.space)
+                        ):
+                            return False
+                    return all(
+                        o.model_copy(
+                            update={
+                                "method": None,
+                                "sequence": None,
+                                "routes": {},
+                                "port_partitions": {},
+                                "shifts": s.shifts,
+                            }
+                        )
+                        == s
+                        for o, s in zip(actual, stage.ops, strict=True)
+                    )
+
+                if not any(matches(stage) for stage in region.stages(loop)):
+                    raise PlanError("logical dataflow differs from graph")
+            replay = serial(fixed, self.proof.choice, Floor.of(logical))
+            if self.plan != replay.plan or self.proof != replay.proof:
+                raise PlanError("graph certificate differs from replay")
+            return
         if self != certify(source, self.proof.choice):
             raise PlanError("certificate differs from independent replay")
 
@@ -113,7 +177,7 @@ class Paths(NamedTuple):
     minima: dict[str, float]
 
 
-def serial(source: Plan[Undecided], choice: Choice) -> Certificate:
+def serial(source: Plan[Undecided], choice: Choice, floor: Floor | None = None) -> Certificate:
     table = Table.of(source)
     if len(choice) != len(table.groups):
         raise PlanError("wrong number of loop choices")
@@ -161,12 +225,13 @@ def serial(source: Plan[Undecided], choice: Choice) -> Certificate:
     )
     timing = [b.timing for b in blocks]
     proof = Proof(
-        array_floor_us=Certificate.array_floor(plan),
+        floor=floor,
+        array_floor_us=floor.array_us if floor else Certificate.array_floor(plan),
         objective="sum_loop_midpoint_ps",
         domain="generated",
         choice=choice,
         feasible=best.feasible,
-        lower_us=best.cost / 1e6,
+        lower_us=floor.us if floor else best.cost / 1e6,
         upper_us=best.cost / 1e6,
         us=sum(stages.values()),
         fast_us=sum(t.fast_us for t in timing),
@@ -176,7 +241,9 @@ def serial(source: Plan[Undecided], choice: Choice) -> Certificate:
         events=sum(t.events for t in timing),
         bottleneck=max(timing, key=lambda t: t.us).bottleneck,
         stages=stages,
-        breakdown={s: Stage(lower_us=best.minima[s], upper_us=v) for s, v in stages.items()},
+        breakdown={b.loop.id: Stage(lower_us=b.bound / 1e6, upper_us=b.timing.us) for b in blocks}
+        if floor
+        else {s: Stage(lower_us=best.minima[s], upper_us=v) for s, v in stages.items()},
         pruned=(),
     )
     return Certificate(plan=plan, proof=proof)
