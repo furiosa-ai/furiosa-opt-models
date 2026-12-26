@@ -57,11 +57,13 @@ type DownRegister<R> = m![R / 8, Intermediate % Inter64th];
 /// A head norm's gain beside the rows it scales.
 type HeadGain<S> = DmTensor<bf16, Chip, ClQ, S, m![Head]>;
 
+#[inline]
 fn projections<const L: usize>(qkv: &Qkv<Layered<L, Hbm>>) -> &Projections<Layered<L, Hbm>> {
     &qkv.projection
 }
 
 /// The gains of `layer`'s query and key heads.
+#[inline]
 fn head_gains<Q: M, K: M, const L: usize>(
     device: &mut Device,
     qkv: &Qkv<Layered<L, Hbm>>,
@@ -80,6 +82,7 @@ where
     (query, key)
 }
 
+#[inline]
 fn normalize_head<T, G>(device: &mut Device, rows: T, gain: &G) -> T
 where
     RmsNorm<Head, EPSILON, Chip, ()>: for<'a> Module<(&'a T, &'a G), Output = T>,

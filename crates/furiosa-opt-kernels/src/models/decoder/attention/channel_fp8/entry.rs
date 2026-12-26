@@ -156,6 +156,7 @@ pub fn flip_quantize(
     )
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn layers(
     device: &mut Device,

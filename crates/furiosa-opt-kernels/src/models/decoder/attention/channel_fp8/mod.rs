@@ -7,6 +7,11 @@
 //! [`Plan`]: schedule::Plan
 
 pub mod schedule;
+#[path = "../serve.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "device code is compiled for one model's sizes at a time"
+)]
 mod serve;
 
 use core::marker::PhantomData;
@@ -163,4 +168,23 @@ pub struct ForCausalLM<
     >,
 > {
     pub model: Model,
+}
+
+/// Runs a launch's live `rows` through the layers.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn run(
+    device: &mut Device,
+    rows: usize,
+    stack: &Layer<Layered<DEPTH, Hbm>>,
+    input: schedule::HiddenHbm,
+    rot_low: &schedule::RotHbm,
+    rot_high: &schedule::RotHbm,
+    cache: schedule::LayerCache<'_>,
+    work: &schedule::LayerWork<'_>,
+) -> schedule::HiddenHbm {
+    let plan = schedule::Plan::SELECTED;
+    schedule::run(
+        device, rows, stack, input, rot_low, rot_high, cache, work, plan,
+    )
 }

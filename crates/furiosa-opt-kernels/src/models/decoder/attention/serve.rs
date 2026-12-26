@@ -1,10 +1,11 @@
-//! A launch of the model: embedded rows, the layer stack, the final norm and the greedy head.
+//! A launch of a decoder whose module gives the stack's `run`: embedded rows, the layers, the
+//! final norm and the greedy head.
 
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    Capacity, DEPTH, EPSILON, ForCausalLM, Hidden, Norm, Size, Slots,
-    schedule::{self, ActInDm, HiddenHbm, NormGainDm, RotHbm, RowTile128},
+    Capacity, DEPTH, EPSILON, ForCausalLM, Hidden, Norm, Size, Slots, run,
+    schedule::{HiddenHbm, RotHbm},
 };
 use crate::Module;
 use crate::models::decoder::{attention::Head, launch};
@@ -12,14 +13,23 @@ use crate::modules::language::{Backbone, Normalized};
 use crate::ops::{
     attention::full::paged,
     embedding,
+    method::Tdma,
     normalization::{Blocked, Offset, Part, RmsNorm},
     rotary::{
         self,
         group::{InputHalf, OutputHalf},
     },
+    transfer::Transfer,
 };
 use crate::tensor::{live::Live, parallel::Chip};
 
+axes![RowTile128 = 128];
+
+type ActS = m![RowTile128 / 8, Hidden / (Hidden / 16)];
+type ActInDm = DmTensor<bf16, Chip, m![2], ActS, m![RowTile128 % 8, Hidden % (Hidden / 16)]>;
+type NormGainDm = DmTensor<bf16, Chip, m![2], ActS, m![Hidden % (Hidden / 16)]>;
+
+#[inline]
 fn split_rotary(
     device: &mut Device,
     grouped: &rotary::group::Rotation<Slots, rotary::Row<Head>>,
@@ -61,41 +71,54 @@ fn split_rotary(
     unsafe { (low.reshape(), high.reshape()) }
 }
 
+/// A row tile as HBM stores [`Blocked`] rows: one feature part a slice, its rows in one run.
+type PartsDm = DmTensor<
+    bf16,
+    Chip,
+    m![RowTile128 / 64],
+    m![{ Part<Hidden> } # 256],
+    m![RowTile128 % 64, { Offset<Hidden> }],
+>;
+/// A row tile as HBM stores rows: at least one burst of features a slice.
+type RowsDm = DmTensor<
+    bf16,
+    Chip,
+    m![RowTile128 / 64],
+    m![1 # 4, RowTile128 % 64 / 8, Hidden / (Hidden / 8)],
+    m![RowTile128 % 8, Hidden % (Hidden / 8)],
+>;
+
+#[inline]
 fn blocked_to_rows(
     device: &mut Device,
     blocked: &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
     live: Live<(), Capacity>,
 ) -> HiddenHbm {
     type RowTile = RowTile128;
-    type StageDm = DmTensor<
-        bf16,
-        Chip,
-        m![Capacity % RowTile / 64],
-        Part<Hidden>,
-        m![Capacity % RowTile % 64, { Offset<Hidden> }],
-    >;
     let mut rows: HiddenHbm = HbmTensor::new();
     for tile in 0..live.count::<RowTile>() {
-        let dm: StageDm = blocked
-            .view()
-            .tile::<
-                m![Capacity / RowTile],
-                1,
-                m![{ Part<Hidden> }, Capacity / RowTile = 1 # (Capacity / RowTile), Capacity % RowTile, { Offset<Hidden> }],
-            >(tile)
-            .to_dm(&mut device.tdma);
-        dm.view().to_hbm_view(
-            &mut device.tdma,
-            rows.view_mut().tile::<
-                m![Capacity / RowTile],
-                1,
-                m![Capacity / RowTile = 1 #{!} (Capacity / RowTile), Capacity % RowTile, Hidden],
-            >(tile),
-        );
+        let source = blocked.view().tile::<
+            m![Capacity / RowTile],
+            1,
+            m![{ Part<Hidden> }, Capacity / RowTile = 1 # (Capacity / RowTile), Capacity % RowTile, { Offset<Hidden> }],
+        >(tile);
+        // SAFETY: the source tile holds `RowTile` rows per feature part under the same outer stride.
+        let source = unsafe {
+            source.reshape::<
+                Chip,
+                m![{ Part<Hidden> }, 1 # (Capacity / RowTile), RowTile, { Offset<Hidden> }],
+            >()
+        };
+        let parts: PartsDm = source.to_dm(&mut device.tdma);
+        // Through DM, so that neither side of HBM moves a part of a burst.
+        let mut dm = RowsDm::new();
+        parts.view().to_dm_view(&mut device.tdma, dm.view_mut());
+        rows = Transfer::<HiddenHbm, Tdma>::new().forward(device, (rows, tile, &dm));
     }
     rows
 }
 
+#[inline]
 fn normalize_to_blocked(
     device: &mut Device,
     norm: &Norm<Hidden>,
@@ -106,9 +129,10 @@ fn normalize_to_blocked(
     let gain: NormGainDm = norm.weight.tensor.to_dm(&mut device.tdma);
     let mut out: HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>> = HbmTensor::new();
     for tile in 0..live.count::<RowTile>() {
-        let x: ActInDm = crate::ops::transfer::Transfer::<ActInDm, crate::ops::method::Tdma>::new()
-            .forward(device, (rows, tile));
+        let x = Transfer::<ActInDm, Tdma>::new().forward(device, (rows, tile));
         let y = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x, &gain));
+        let mut parts = PartsDm::new();
+        y.view().to_dm_view(&mut device.tdma, parts.view_mut());
         let dst = out.view_mut().tile::<
             m![Capacity / RowTile],
             1,
@@ -121,7 +145,7 @@ fn normalize_to_blocked(
                 m![{ Part<Hidden> }, 1 #{!} (Capacity / RowTile), RowTile, { Offset<Hidden> }],
             >()
         };
-        y.view().to_hbm_view(&mut device.tdma, dst);
+        parts.view().to_hbm_view(&mut device.tdma, dst);
     }
     out
 }
@@ -134,6 +158,7 @@ impl<'i, 'a, 's, 'b>
 {
     type Output = ();
 
+    #[inline]
     fn forward(
         &self,
         device: &mut Device,
@@ -177,7 +202,7 @@ impl<'i, 'a, 's, 'b>
             rows: live,
             stride,
         };
-        let out = schedule::run::<DEPTH>(
+        let out = run(
             &mut *device,
             live.rows(),
             &body.layers,
@@ -186,7 +211,6 @@ impl<'i, 'a, 's, 'b>
             &rot_high,
             cache,
             &work_ctx,
-            schedule::Plan::SELECTED,
         );
         let head = normalize_to_blocked(&mut *device, norm, &out, live);
         self.model.lm_head.read(device, &head, selected, tokens);

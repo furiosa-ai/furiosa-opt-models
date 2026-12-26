@@ -1,6 +1,6 @@
-//! The layer schedule over generic ops, in four row regimes.
+//! The layer schedule over generic ops, by a launch's rows.
 //!
-//! - Up to 32, 64 and 128 rows run as one row tile of that size; more rows run in tiles of 128.
+//! - Up to 8, 32, 64 and 128 rows run as one row tile of that size; more rows run in tiles of 128.
 //! - A tiled stage prepares its first two tiles, loops with the next tile's operand and the
 //!   one after it in flight, then drains the last two.
 //! - A [`Plan`] names the arms that trade engines or DM for time; a launch folds them to one.
@@ -12,14 +12,14 @@ use furiosa_opt_std::prelude::*;
 use super::{
     super::{DownRegister, HeadGain, head_gains, normalize_head, projections},
     Capacity, ClDown, ClInter, ClO, ClQ, DownE, DownS, EPSILON, Groups, Hidden, Inter16th,
-    Inter32nd, Inter64th, InterHalf, Intermediate, KvHeads, MlpE, MlpS, OE, OS, Projections, QE,
-    QS, QWidth, Reach, SCALE, Sequences, Waves, Windows,
+    Inter32nd, Inter64th, InterHalf, Intermediate, KvHeads, Layer, MlpE, MlpS, OE, OS, OWeight,
+    Projections, QE, QS, QWidth, Reach, SCALE, Sequences, Waves, Windows,
 };
 use crate::Module;
 use crate::models::decoder::attention::Head;
 use crate::ops::{
     attention::{self, full::paged},
-    index::scatter::Scatter,
+    index::{gather::Gather, scatter::Scatter},
     linear::{
         contract::Contract,
         scale::{Encode, Magnitude, Scale},
@@ -32,20 +32,50 @@ use crate::ops::{
     transfer::{ClusterSwap, Transfer},
 };
 use crate::tensor::{
+    cache::Layer as Slot,
     memory::{Hbm, Layered, StackedTensor},
     parallel::Chip,
     scalar::F32,
     scaled::{Fp8Channel, Scaled},
 };
 
-axes![
-    RowTile32 = 32,
-    RowTile64 = 64,
-    RowTile128 = 128,
-    SwTiles = 8,
-    OutGroups = 8,
-    OutGroups4 = 4
-];
+axes![RowTile128 = 128, SwTiles = 8, OutGroups = 8, OutGroups4 = 4];
+
+/// A form over one row tile, for each size of it: the register fills and contractions of a form
+/// cost what its whole tile does, live or not.
+#[path = "."]
+mod upto8 {
+    use furiosa_opt_std::prelude::*;
+    axes![RowTile = 8];
+    #[path = "single.rs"]
+    #[allow(
+        clippy::duplicate_mod,
+        reason = "one form, compiled for each tile size"
+    )]
+    pub mod single;
+}
+#[path = "."]
+mod upto32 {
+    use furiosa_opt_std::prelude::*;
+    axes![RowTile = 32];
+    #[path = "single.rs"]
+    #[allow(
+        clippy::duplicate_mod,
+        reason = "one form, compiled for each tile size"
+    )]
+    pub mod single;
+}
+#[path = "."]
+mod upto64 {
+    use furiosa_opt_std::prelude::*;
+    axes![RowTile = 64];
+    #[path = "single.rs"]
+    #[allow(
+        clippy::duplicate_mod,
+        reason = "one form, compiled for each tile size"
+    )]
+    pub mod single;
+}
 
 /// The arms a launch runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,8 +226,7 @@ type SwFp8Hbm = HbmTensor<
 >;
 type RowScHbm = HbmTensor<f32, Chip, m![Capacity, 1]>;
 
-pub(super) type NormGainDm =
-    DmTensor<bf16, Chip, ClRep, m![RowTile128 / 8, Hidden / 256], m![Hidden % 256]>;
+type NormGainDm = DmTensor<bf16, Chip, ClRep, m![RowTile128 / 8, Hidden / 256], m![Hidden % 256]>;
 type QStoreS = m![KvHeads % 4, Groups, RowTile128 / 8];
 type KvStoreS = m![1 # 2, KvHeads % 4, RowTile128 / 8 # 32];
 type OutHiddenS = m![Hidden % 2048 / 128, RowTile128 / 8];
@@ -293,7 +322,7 @@ type DownWScVrf = VrfTensor<f32, Chip, ClDown, OutHiddenS, m![Hidden % 128]>;
 type DownWScVrfI = VrfTensor<f32, Chip, ClInter, DownOutS128, m![Hidden % 256]>;
 
 type ActInS = m![RowTile128 / 8, Hidden / 256];
-pub(super) type ActInDm = DmTensor<bf16, Chip, ClRep, ActInS, m![RowTile128 % 8, Hidden % 256]>;
+type ActInDm = DmTensor<bf16, Chip, ClRep, ActInS, m![RowTile128 % 8, Hidden % 256]>;
 type ActScDm = DmTensor<f32, Chip, ClRep, m![RowTile128 / 8, 16], m![RowTile128 % 8]>;
 type ActScVrf = VrfTensor<f32, Chip, ClRep, ActInS, m![RowTile128 % 8]>;
 type ActCodesDm = DmTensor<f8e4m3, Chip, ClRep, ActInS, m![RowTile128 % 8, Hidden % 256]>;
@@ -406,197 +435,7 @@ type DActScVrf128I = VrfTensor<f32, Chip, ClInter, DownOutS128, m![RowTile128 % 
 type DownPart128 = DmTensor<bf16, Chip, ClInter, DownOutS128, m![RowTile128 % 8, Hidden % 256]>;
 type DownFull128 = DmTensor<bf16, Chip, ClRep, DownOutS128, m![RowTile128 % 8, Hidden % 256]>;
 
-type NormGain32 =
-    DmTensor<bf16, Chip, ClRep, m![RowTile32 / 8 # 8, Hidden / 128], m![Hidden % 128]>;
-type QStoreS32 = m![KvHeads % 4, Groups, RowTile32 / 8 # 16];
-type KvStoreS32 = m![1 # 2, KvHeads % 4, RowTile32 / 8 # 32];
-type OutHiddenS32 = m![Hidden % 2048 / 128, RowTile32 / 8 # 16];
-type DownOutS32 = m![Hidden / 256, RowTile32 / 8 # 16];
-type MlpOutS32 = m![Intermediate % InterHalf / Inter16th, Intermediate % Inter16th / Inter32nd, RowTile32 / 8 # 16];
-type QScaleS32 = m![OutGroups, Groups % 2, RowTile32 / 8 # 16];
-type KvScaleS32 = m![OutGroups, RowTile32 / 8 # 32];
-type MlpScaleS32 = m![OutGroups, Intermediate % Inter16th / Inter32nd, RowTile32 / 8 # 16];
-
-type QNorm32 = HeadGain<QStoreS32>;
-type KNorm32 = HeadGain<KvStoreS32>;
-type QWSc32 = VrfTensor<f32, Chip, ClRep, QScaleS32, m![Head]>;
-type KvWSc32 = VrfTensor<f32, Chip, ClRep, KvScaleS32, m![Head]>;
-type OWSc32 = VrfTensor<f32, Chip, ClO, OutHiddenS32, m![Hidden % 128]>;
-type MlpWSc32 = VrfTensor<f32, Chip, ClRep, MlpScaleS32, m![Intermediate % Inter32nd]>;
-type DownWSc32I = VrfTensor<f32, Chip, ClInter, DownOutS32, m![Hidden % 256]>;
-
-type ActInS32 = m![RowTile32 / 8 # 8, Hidden / 128];
-type ActIn32 = DmTensor<bf16, Chip, ClRep, ActInS32, m![RowTile32 % 8, Hidden % 128]>;
-type ActSc32 = DmTensor<f32, Chip, ClRep, m![RowTile32 / 8 # 8, 32], m![RowTile32 % 8]>;
-type ActScVrf32 = VrfTensor<f32, Chip, ClRep, ActInS32, m![RowTile32 % 8]>;
-type ActCodes32 = DmTensor<f8e4m3, Chip, ClRep, ActInS32, m![RowTile32 % 8, Hidden % 128]>;
-type ActTrf32 = TrfTensor<
-    f8e4m3,
-    Chip,
-    ClRep,
-    m![OutGroups, Hidden / 128],
-    m![RowTile32 % 8],
-    m![Hidden % 128 / 32, RowTile32 / 8, Hidden % 32],
->;
-type QActScDm32 = DmTensor<f32, Chip, ClRep, m![32, RowTile32 / 8 # 8], m![RowTile32 % 8]>;
-type QActScVrf32 = VrfTensor<f32, Chip, ClRep, QScaleS32, m![RowTile32 % 8]>;
-type KvActScVrf32 = VrfTensor<f32, Chip, ClRep, KvScaleS32, m![RowTile32 % 8]>;
-type QStore32 = DmTensor<bf16, Chip, ClQ, QStoreS32, m![RowTile32 % 8, Head]>;
-type KvStore32 = DmTensor<bf16, Chip, ClQ, KvStoreS32, m![RowTile32 % 8, Head]>;
-
-type OInS32 = m![RowTile32 / 8 # 8, QWidth / 128];
-type OIn32 = DmTensor<bf16, Chip, ClO, OInS32, m![RowTile32 % 8, QWidth % 128]>;
-type OSc32 = DmTensor<f32, Chip, ClO, m![RowTile32 / 8 # 8, 32], m![RowTile32 % 8]>;
-type OScVrf32 = VrfTensor<f32, Chip, ClO, OInS32, m![RowTile32 % 8]>;
-type OCodes32 = DmTensor<f8e4m3, Chip, ClO, OInS32, m![RowTile32 % 8, QWidth % 128]>;
-type OTrf32 = TrfTensor<
-    f8e4m3,
-    Chip,
-    ClO,
-    OS,
-    m![RowTile32 % 8],
-    m![QWidth % 128 / 32, RowTile32 / 8, QWidth % 32],
->;
-type OActScDm32 = DmTensor<f32, Chip, ClO, m![32, RowTile32 / 8 # 8], m![RowTile32 % 8]>;
-type OActScVrf32 = VrfTensor<f32, Chip, ClO, OutHiddenS32, m![RowTile32 % 8]>;
-type OutHidden32 = DmTensor<bf16, Chip, ClO, OutHiddenS32, m![RowTile32 % 8, Hidden % 128]>;
-
-type MlpActScDm32 = DmTensor<f32, Chip, ClRep, m![32, RowTile32 / 8 # 8], m![RowTile32 % 8]>;
-type MlpActScVrf32 = VrfTensor<f32, Chip, ClRep, MlpScaleS32, m![RowTile32 % 8]>;
-type MlpOut32 =
-    DmTensor<bf16, Chip, ClInter, MlpOutS32, m![RowTile32 % 8, Intermediate % Inter32nd]>;
-type DAmaxLoc32 = DmTensor<f32, Chip, ClInter, MlpOutS32, m![RowTile32 % 8]>;
-type DAmaxTr32 = DmTensor<
-    f32,
-    Chip,
-    ClInter,
-    m![RowTile32 / 8 # 16, Intermediate % InterHalf / Inter32nd],
-    m![RowTile32 % 8],
->;
-type DAmaxCl32 = DmTensor<f32, Chip, ClInter, m![RowTile32 / 8 # 16, 16], m![RowTile32 % 8]>;
-type DAmaxRep32 = DmTensor<f32, Chip, ClRep, m![RowTile32 / 8 # 16, 16], m![RowTile32 % 8]>;
-type DScDm32 = DmTensor<f32, Chip, ClRep, m![16, RowTile32 / 8 # 16], m![RowTile32 % 8]>;
-type DScEncVrf32 = VrfTensor<f32, Chip, ClInter, MlpOutS32, m![RowTile32 % 8]>;
-type DCodes32 =
-    DmTensor<f8e4m3, Chip, ClInter, MlpOutS32, m![RowTile32 % 8, Intermediate % Inter32nd]>;
-type DRoute32I = DmTensor<
-    f8e4m3,
-    Chip,
-    ClInter,
-    m![RowTile32 / 8 # 8, Intermediate % InterHalf / Inter64th],
-    m![RowTile32 % 8, Intermediate % Inter64th],
->;
-type DTrf32I = TrfTensor<
-    f8e4m3,
-    Chip,
-    ClInter,
-    DownSI,
-    m![RowTile32 % 8],
-    m![
-        Intermediate % Inter64th / 32,
-        RowTile32 / 8,
-        Intermediate % 32
-    ],
->;
-type DActScVrf32I = VrfTensor<f32, Chip, ClInter, DownOutS32, m![RowTile32 % 8]>;
-type DownPart32 = DmTensor<bf16, Chip, ClInter, DownOutS32, m![RowTile32 % 8, Hidden % 256]>;
-type DownFull32 = DmTensor<bf16, Chip, ClRep, DownOutS32, m![RowTile32 % 8, Hidden % 256]>;
-
-type NormGain64 = DmTensor<bf16, Chip, ClRep, m![RowTile64 / 8, Hidden / 128], m![Hidden % 128]>;
-type QStoreS64 = m![KvHeads % 4, Groups, RowTile64 / 8 # 16];
-type KvStoreS64 = m![1 # 2, KvHeads % 4, RowTile64 / 8 # 32];
-type OutHiddenS64 = m![Hidden % 2048 / 128, RowTile64 / 8 # 16];
-type DownOutS64 = m![Hidden / 256, RowTile64 / 8 # 16];
-type MlpOutS64 = m![Intermediate % InterHalf / Inter16th, Intermediate % Inter16th / Inter32nd, RowTile64 / 8 # 16];
-type QScaleS64 = m![OutGroups, Groups % 2, RowTile64 / 8 # 16];
-type KvScaleS64 = m![OutGroups, RowTile64 / 8 # 32];
-type MlpScaleS64 = m![OutGroups, Intermediate % Inter16th / Inter32nd, RowTile64 / 8 # 16];
-
-type QNorm64 = HeadGain<QStoreS64>;
-type KNorm64 = HeadGain<KvStoreS64>;
-type QWSc64 = VrfTensor<f32, Chip, ClRep, QScaleS64, m![Head]>;
-type KvWSc64 = VrfTensor<f32, Chip, ClRep, KvScaleS64, m![Head]>;
-type OWSc64 = VrfTensor<f32, Chip, ClO, OutHiddenS64, m![Hidden % 128]>;
-type MlpWSc64 = VrfTensor<f32, Chip, ClRep, MlpScaleS64, m![Intermediate % Inter32nd]>;
-type DownWSc64I = VrfTensor<f32, Chip, ClInter, DownOutS64, m![Hidden % 256]>;
-
-type ActInS64 = m![RowTile64 / 8, Hidden / 128];
-type ActIn64 = DmTensor<bf16, Chip, ClRep, ActInS64, m![RowTile64 % 8, Hidden % 128]>;
-type ActSc64 = DmTensor<f32, Chip, ClRep, m![RowTile64 / 8, 32], m![RowTile64 % 8]>;
-type ActScVrf64 = VrfTensor<f32, Chip, ClRep, ActInS64, m![RowTile64 % 8]>;
-type ActCodes64 = DmTensor<f8e4m3, Chip, ClRep, ActInS64, m![RowTile64 % 8, Hidden % 128]>;
-type ActTrf64 = TrfTensor<
-    f8e4m3,
-    Chip,
-    ClRep,
-    m![OutGroups, Hidden / 128],
-    m![RowTile64 % 8],
-    m![Hidden % 128 / 32, RowTile64 / 8, Hidden % 32],
->;
-type QActScDm64 = DmTensor<f32, Chip, ClRep, m![32, RowTile64 / 8], m![RowTile64 % 8]>;
-type QActScVrf64 = VrfTensor<f32, Chip, ClRep, QScaleS64, m![RowTile64 % 8]>;
-type KvActScVrf64 = VrfTensor<f32, Chip, ClRep, KvScaleS64, m![RowTile64 % 8]>;
-type QStore64 = DmTensor<bf16, Chip, ClQ, QStoreS64, m![RowTile64 % 8, Head]>;
-type KvStore64 = DmTensor<bf16, Chip, ClQ, KvStoreS64, m![RowTile64 % 8, Head]>;
-
-type OInS64 = m![RowTile64 / 8, QWidth / 128];
-type OIn64 = DmTensor<bf16, Chip, ClO, OInS64, m![RowTile64 % 8, QWidth % 128]>;
-type OSc64 = DmTensor<f32, Chip, ClO, m![RowTile64 / 8, 32], m![RowTile64 % 8]>;
-type OScVrf64 = VrfTensor<f32, Chip, ClO, OInS64, m![RowTile64 % 8]>;
-type OCodes64 = DmTensor<f8e4m3, Chip, ClO, OInS64, m![RowTile64 % 8, QWidth % 128]>;
-type OTrf64 = TrfTensor<
-    f8e4m3,
-    Chip,
-    ClO,
-    OS,
-    m![RowTile64 % 8],
-    m![QWidth % 128 / 32, RowTile64 / 8, QWidth % 32],
->;
-type OActScDm64 = DmTensor<f32, Chip, ClO, m![32, RowTile64 / 8], m![RowTile64 % 8]>;
-type OActScVrf64 = VrfTensor<f32, Chip, ClO, OutHiddenS64, m![RowTile64 % 8]>;
-type OutHidden64 = DmTensor<bf16, Chip, ClO, OutHiddenS64, m![RowTile64 % 8, Hidden % 128]>;
-
-type MlpActScDm64 = DmTensor<f32, Chip, ClRep, m![32, RowTile64 / 8], m![RowTile64 % 8]>;
-type MlpActScVrf64 = VrfTensor<f32, Chip, ClRep, MlpScaleS64, m![RowTile64 % 8]>;
-type MlpOut64 =
-    DmTensor<bf16, Chip, ClInter, MlpOutS64, m![RowTile64 % 8, Intermediate % Inter32nd]>;
-type DAmaxLoc64 = DmTensor<f32, Chip, ClInter, MlpOutS64, m![RowTile64 % 8]>;
-type DAmaxTr64 = DmTensor<
-    f32,
-    Chip,
-    ClInter,
-    m![RowTile64 / 8 # 16, Intermediate % InterHalf / Inter32nd],
-    m![RowTile64 % 8],
->;
-type DAmaxCl64 = DmTensor<f32, Chip, ClInter, m![RowTile64 / 8 # 16, 16], m![RowTile64 % 8]>;
-type DAmaxRep64 = DmTensor<f32, Chip, ClRep, m![RowTile64 / 8 # 16, 16], m![RowTile64 % 8]>;
-type DScDm64 = DmTensor<f32, Chip, ClRep, m![16, RowTile64 / 8 # 16], m![RowTile64 % 8]>;
-type DScEncVrf64 = VrfTensor<f32, Chip, ClInter, MlpOutS64, m![RowTile64 % 8]>;
-type DCodes64 =
-    DmTensor<f8e4m3, Chip, ClInter, MlpOutS64, m![RowTile64 % 8, Intermediate % Inter32nd]>;
-type DRoute64I = DmTensor<
-    f8e4m3,
-    Chip,
-    ClInter,
-    m![RowTile64 / 8, Intermediate % InterHalf / Inter64th],
-    m![RowTile64 % 8, Intermediate % Inter64th],
->;
-type DTrf64I = TrfTensor<
-    f8e4m3,
-    Chip,
-    ClInter,
-    DownSI,
-    m![RowTile64 % 8],
-    m![
-        Intermediate % Inter64th / 32,
-        RowTile64 / 8,
-        Intermediate % 32
-    ],
->;
-type DActScVrf64I = VrfTensor<f32, Chip, ClInter, DownOutS64, m![RowTile64 % 8]>;
-type DownPart64 = DmTensor<bf16, Chip, ClInter, DownOutS64, m![RowTile64 % 8, Hidden % 256]>;
-type DownFull64 = DmTensor<bf16, Chip, ClRep, DownOutS64, m![RowTile64 % 8, Hidden % 256]>;
-
+#[inline]
 fn load_scaled<CE, SE, DstC, DstS, const L: usize>(
     device: &mut Device,
     weight: &Scaled<
@@ -617,12 +456,14 @@ where
 }
 
 /// Weight storage left unwritten, as the arm or layer that names it never reads it.
+#[inline]
 fn unloaded<C: M, S: M, E: M, ScS: M, ScE: M>()
 -> Scaled<DmTensor<f8e4m3, Chip, C, S, E>, DmTensor<f32, Chip, C, ScS, ScE>, Fp8Channel> {
     Scaled::new(DmTensor::new(), DmTensor::new())
 }
 
 /// A layer's query, key and value weights.
+#[inline]
 fn load_qkv<QC, QS, KC, KS, const L: usize>(
     device: &mut Device,
     weights: &LayeredQkv<L>,
@@ -648,6 +489,7 @@ where
 
 /// The weights `layer` finds loaded: left unwritten past the last layer, and where `plan` loads
 /// them at the layer itself.
+#[inline]
 fn load_next<C: M, QS: M, QE: M, QSS: M, KS: M, KE: M, KSS: M, const L: usize>(
     device: &mut Device,
     weights: &LayeredQkv<L>,
@@ -688,6 +530,7 @@ where
 }
 
 /// A row tile's scales and codes, on `Sub` or on the contraction's own engine.
+#[inline]
 fn quantize(device: &mut Device, rows: &ActInDm, on_sub: bool) -> (ActScDm, ActCodesDm) {
     if on_sub {
         let scale = Scale::<Fp8Channel, ActScDm, Direct<Sub>>::new().forward(device, rows);
@@ -703,6 +546,7 @@ fn quantize(device: &mut Device, rows: &ActInDm, on_sub: bool) -> (ActScDm, ActC
     }
 }
 
+#[inline]
 fn load_norm<W, Dst, const L: usize>(
     device: &mut Device,
     norm: &super::Norm<W, Layered<L, Hbm>>,
@@ -716,6 +560,7 @@ where
     Transfer::<Dst, Tdma>::new().forward(device, &gain)
 }
 
+#[inline]
 fn swiglu_quant(device: &mut Device, g: &MlpOutDm, u: &MlpOutDm) -> (DCodesDm, DScWriteDm) {
     let sw = SwiGlu.forward(device, (g, u));
     let da_loc = Magnitude::<Intermediate, DAmaxLocDm>::new().forward(device, &sw);
@@ -732,243 +577,10 @@ fn swiglu_quant(device: &mut Device, g: &MlpOutDm, u: &MlpOutDm) -> (DCodesDm, D
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_small<const L: usize>(
-    device: &mut Device,
-    stack: &super::Layer<Layered<L, Hbm>>,
-    mut x_hbm: HiddenHbm,
-    rot_low: &RotHbm,
-    rot_high: &RotHbm,
-    mut cache: LayerCache<'_>,
-    work: &LayerWork<'_>,
-    plan: Plan,
-) -> HiddenHbm {
-    let qkv = projections::<L>(&stack.self_attn.qkv.projection);
-    let t = 0;
-    let mut ahead: QkvWeightDm = load_next(device, qkv, 0, plan);
-    for l in 0..L {
-        let (w_q, w_k, w_v) = if plan.prefetch_weights {
-            ahead
-        } else {
-            drop(ahead);
-            load_qkv(device, qkv, l)
-        };
-        let q_init = QRowsHbm::new();
-        let k_init = KvRowsHbm::new();
-        let v_init = KvRowsHbm::new();
-
-        let x = Transfer::<ActIn32, Tdma>::new().forward(device, (&x_hbm, t));
-        let res0 = Transfer::<OutHidden32, Tdma>::new().forward(device, (&x_hbm, t));
-        let w_n: NormGain32 = load_norm(device, &stack.input_layernorm, l);
-        let (w_nq, w_nk): (QNorm32, KNorm32) =
-            head_gains::<_, _, L>(device, &stack.self_attn.qkv.projection, l);
-        let w_o: OWeightDm = load_scaled(device, &stack.self_attn.output.0, l);
-        let w_nm: NormGain32 = load_norm(device, &stack.post_attention_layernorm, l);
-
-        let xn = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x, &w_n));
-        let xsc = Scale::<Fp8Channel, ActSc32>::new().forward(device, &xn);
-        let xsc_v = Transfer::<ActScVrf32, Direct<Sub>>::new().forward(device, &xsc);
-        let xc = Encode::<Fp8Channel, ActCodes32>::new().forward(device, (&xn, &xsc_v));
-        let xtrf = Transfer::<ActTrf32, Switch<Sub>>::new().forward(device, &xc);
-        let q_asc_dm = Transfer::<QActScDm32, Switch<Sub>>::new().forward(device, &xsc);
-        let q_asc = Transfer::<QActScVrf32, Direct<Sub>>::new().forward(device, &q_asc_dm);
-        let q_wsc = Transfer::<QWSc32, Direct<Sub>>::new().forward(device, &w_q);
-        let kv_asc = Transfer::<KvActScVrf32, Direct<Sub>>::new().forward(device, &q_asc_dm);
-        let k_wsc = Transfer::<KvWSc32, Direct<Sub>>::new().forward(device, &w_k);
-        let v_wsc = Transfer::<KvWSc32, Direct<Sub>>::new().forward(device, &w_v);
-        let q = Contract::<QStore32, Direct<Main>>::new()
-            .forward(device, (&xtrf, &q_asc, &w_q, &q_wsc));
-        let k = Contract::<KvStore32, Direct<Main>>::new()
-            .forward(device, (&xtrf, &kv_asc, &w_k, &k_wsc));
-        let v = Contract::<KvStore32, Direct<Main>>::new()
-            .forward(device, (&xtrf, &kv_asc, &w_v, &v_wsc));
-        let qn = normalize_head(device, q, &w_nq);
-        let qr = Rotary::<Head, Head>::new().forward(device, (&qn, rot_low, rot_high, t));
-        let q_all = Transfer::<QRowsHbm, Tdma>::new().forward(device, (q_init, t, &qr));
-        let kn = normalize_head(device, k, &w_nk);
-        let kr = Rotary::<Head, Head>::new().forward(device, (&kn, rot_low, rot_high, t));
-        let k_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (k_init, t, &kr));
-        let v_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (v_init, t, &v));
-
-        cache = Scatter.forward(device, (cache, (&k_all, &v_all), work, l));
-        let att = PagedAttn::default().forward(device, (&cache, (&q_all, &k_all, &v_all), work, l));
-
-        let a = Transfer::<OIn32, Tdma>::new().forward(device, (&att, t));
-        let w_gate: MlpWeightDm = load_scaled(device, &stack.mlp.gate_proj, l);
-        let osc = Scale::<Fp8Channel, OSc32>::new().forward(device, &a);
-        let osc_v = Transfer::<OScVrf32, Direct<Sub>>::new().forward(device, &osc);
-        let oc = Encode::<Fp8Channel, OCodes32>::new().forward(device, (&a, &osc_v));
-        let otrf = Transfer::<OTrf32, Switch<Sub>>::new().forward(device, &oc);
-        let o_asc_dm = Transfer::<OActScDm32, Switch<Sub>>::new().forward(device, &osc);
-        let o_asc = Transfer::<OActScVrf32, Direct<Sub>>::new().forward(device, &o_asc_dm);
-        let o_wsc = Transfer::<OWSc32, Direct<Sub>>::new().forward(device, &w_o);
-        let o = Contract::<OutHidden32, Direct<Main>>::new()
-            .forward(device, (&otrf, &o_asc, &w_o, &o_wsc));
-        let sum0 = Target::<Add, OutHidden32, Direct<Sub>>::default().forward(device, (&res0, &o));
-        let m = Transfer::<ActIn32, Tdma>::new().forward(device, &sum0);
-        let w_up: MlpWeightDm = load_scaled(device, &stack.mlp.up_proj, l);
-        let w_down: DownWeightDmI = load_scaled(device, &stack.mlp.down_proj, l);
-        let mn = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&m, &w_nm));
-        let msc = Scale::<Fp8Channel, ActSc32>::new().forward(device, &mn);
-        let msc_v = Transfer::<ActScVrf32, Direct<Sub>>::new().forward(device, &msc);
-        let mc = Encode::<Fp8Channel, ActCodes32>::new().forward(device, (&mn, &msc_v));
-        let mtrf = Transfer::<ActTrf32, Switch<Sub>>::new().forward(device, &mc);
-        let g_asc_dm = Transfer::<MlpActScDm32, Switch<Sub>>::new().forward(device, &msc);
-        let g_asc = Transfer::<MlpActScVrf32, Direct<Sub>>::new().forward(device, &g_asc_dm);
-        let g_wsc = Transfer::<MlpWSc32, Direct<Sub>>::new().forward(device, &w_gate);
-        let g = Contract::<MlpOut32, Direct<Main>>::new()
-            .forward(device, (&mtrf, &g_asc, &w_gate, &g_wsc));
-        let u_wsc = Transfer::<MlpWSc32, Direct<Sub>>::new().forward(device, &w_up);
-        let u = Contract::<MlpOut32, Direct<Main>>::new()
-            .forward(device, (&mtrf, &g_asc, &w_up, &u_wsc));
-        let sw = SwiGlu.forward(device, (&g, &u));
-
-        let da_loc = Magnitude::<Intermediate, DAmaxLoc32>::new().forward(device, &sw);
-        let da_tr = Transfer::<DAmaxTr32, Switch<Sub>>::new().forward(device, &da_loc);
-        let da_cl = Max::<Intermediate, DAmaxCl32>::new().forward(device, &da_tr);
-        let da_peer = Transfer::<DAmaxCl32, ClusterSwap>::new().forward(device, &da_cl);
-        let da = Max::<Intermediate, DAmaxRep32>::new().forward(device, (&da_cl, &da_peer));
-        let dsc_tr = Scale::<Fp8Channel, DAmaxRep32>::new().forward(device, &da);
-        let dsc_dm = Transfer::<DScDm32, Switch<Sub>>::new().forward(device, &dsc_tr);
-        let dsc_v = Transfer::<DScEncVrf32, Direct<Sub>>::new().forward(device, &dsc_dm);
-        let dc = Encode::<Fp8Channel, DCodes32>::new().forward(device, (&sw, &dsc_v));
-        let dr = Transfer::<DRoute32I, Tdma>::new().forward(device, &dc);
-        ahead = load_next(device, qkv, l + 1, plan);
-        let d_trf = Transfer::<DTrf32I, Switch<Sub>>::new().forward(device, &dr);
-        let d_asc = Transfer::<DActScVrf32I, Direct<Sub>>::new().forward(device, &dsc_dm);
-        let d_wsc = Transfer::<DownWSc32I, Direct<Sub>>::new().forward(device, &w_down);
-        let d_part = Contract::<DownPart32, Direct<Main>>::new()
-            .forward(device, (&d_trf, &d_asc, &w_down, &d_wsc));
-        let d_peer = Transfer::<DownPart32, ClusterSwap>::new().forward(device, &d_part);
-        let d_full = Sum::<Intermediate, DownFull32, Direct<Main>>::new()
-            .forward(device, (&d_part, &d_peer));
-        let d = Transfer::<OutHidden32, Tdma>::new().forward(device, &d_full);
-        let sum1 = Target::<Add, OutHidden32, Direct<Sub>>::default().forward(device, (&sum0, &d));
-        x_hbm = Transfer::<HiddenHbm, Tdma>::new().forward(device, (x_hbm, t, &sum1));
-    }
-    x_hbm
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_half<const L: usize>(
-    device: &mut Device,
-    stack: &super::Layer<Layered<L, Hbm>>,
-    mut x_hbm: HiddenHbm,
-    rot_low: &RotHbm,
-    rot_high: &RotHbm,
-    mut cache: LayerCache<'_>,
-    work: &LayerWork<'_>,
-    plan: Plan,
-) -> HiddenHbm {
-    let qkv = projections::<L>(&stack.self_attn.qkv.projection);
-    let t = 0;
-    let mut ahead: QkvWeightDm = load_next(device, qkv, 0, plan);
-    for l in 0..L {
-        let (w_q, w_k, w_v) = if plan.prefetch_weights {
-            ahead
-        } else {
-            drop(ahead);
-            load_qkv(device, qkv, l)
-        };
-        let q_init = QRowsHbm::new();
-        let k_init = KvRowsHbm::new();
-        let v_init = KvRowsHbm::new();
-
-        let x = Transfer::<ActIn64, Tdma>::new().forward(device, (&x_hbm, t));
-        let res0 = Transfer::<OutHidden64, Tdma>::new().forward(device, (&x_hbm, t));
-        let w_n: NormGain64 = load_norm(device, &stack.input_layernorm, l);
-        let (w_nq, w_nk): (QNorm64, KNorm64) =
-            head_gains::<_, _, L>(device, &stack.self_attn.qkv.projection, l);
-        let w_o: OWeightDm = load_scaled(device, &stack.self_attn.output.0, l);
-        let w_nm: NormGain64 = load_norm(device, &stack.post_attention_layernorm, l);
-
-        let xn = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x, &w_n));
-        let xsc = Scale::<Fp8Channel, ActSc64>::new().forward(device, &xn);
-        let xsc_v = Transfer::<ActScVrf64, Direct<Sub>>::new().forward(device, &xsc);
-        let xc = Encode::<Fp8Channel, ActCodes64>::new().forward(device, (&xn, &xsc_v));
-        let xtrf = Transfer::<ActTrf64, Switch<Sub>>::new().forward(device, &xc);
-        let q_asc_dm = Transfer::<QActScDm64, Switch<Sub>>::new().forward(device, &xsc);
-        let q_asc = Transfer::<QActScVrf64, Direct<Sub>>::new().forward(device, &q_asc_dm);
-        let q_wsc = Transfer::<QWSc64, Direct<Sub>>::new().forward(device, &w_q);
-        let kv_asc = Transfer::<KvActScVrf64, Direct<Sub>>::new().forward(device, &q_asc_dm);
-        let k_wsc = Transfer::<KvWSc64, Direct<Sub>>::new().forward(device, &w_k);
-        let v_wsc = Transfer::<KvWSc64, Direct<Sub>>::new().forward(device, &w_v);
-        let q = Contract::<QStore64, Direct<Main>>::new()
-            .forward(device, (&xtrf, &q_asc, &w_q, &q_wsc));
-        let k = Contract::<KvStore64, Direct<Main>>::new()
-            .forward(device, (&xtrf, &kv_asc, &w_k, &k_wsc));
-        let v = Contract::<KvStore64, Direct<Main>>::new()
-            .forward(device, (&xtrf, &kv_asc, &w_v, &v_wsc));
-        let qn = normalize_head(device, q, &w_nq);
-        let qr = Rotary::<Head, Head>::new().forward(device, (&qn, rot_low, rot_high, t));
-        let q_all = Transfer::<QRowsHbm, Tdma>::new().forward(device, (q_init, t, &qr));
-        let kn = normalize_head(device, k, &w_nk);
-        let kr = Rotary::<Head, Head>::new().forward(device, (&kn, rot_low, rot_high, t));
-        let k_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (k_init, t, &kr));
-        let v_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (v_init, t, &v));
-
-        cache = Scatter.forward(device, (cache, (&k_all, &v_all), work, l));
-        let att = PagedAttn::default().forward(device, (&cache, (&q_all, &k_all, &v_all), work, l));
-
-        let a = Transfer::<OIn64, Tdma>::new().forward(device, (&att, t));
-        let w_gate: MlpWeightDm = load_scaled(device, &stack.mlp.gate_proj, l);
-        let osc = Scale::<Fp8Channel, OSc64>::new().forward(device, &a);
-        let osc_v = Transfer::<OScVrf64, Direct<Sub>>::new().forward(device, &osc);
-        let oc = Encode::<Fp8Channel, OCodes64>::new().forward(device, (&a, &osc_v));
-        let otrf = Transfer::<OTrf64, Switch<Sub>>::new().forward(device, &oc);
-        let o_asc_dm = Transfer::<OActScDm64, Switch<Sub>>::new().forward(device, &osc);
-        let o_asc = Transfer::<OActScVrf64, Direct<Sub>>::new().forward(device, &o_asc_dm);
-        let o_wsc = Transfer::<OWSc64, Direct<Sub>>::new().forward(device, &w_o);
-        let o = Contract::<OutHidden64, Direct<Main>>::new()
-            .forward(device, (&otrf, &o_asc, &w_o, &o_wsc));
-        let sum0 = Target::<Add, OutHidden64, Direct<Sub>>::default().forward(device, (&res0, &o));
-        let m = Transfer::<ActIn64, Tdma>::new().forward(device, &sum0);
-        let w_up: MlpWeightDm = load_scaled(device, &stack.mlp.up_proj, l);
-        let w_down: DownWeightDmI = load_scaled(device, &stack.mlp.down_proj, l);
-        let mn = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&m, &w_nm));
-        let msc = Scale::<Fp8Channel, ActSc64>::new().forward(device, &mn);
-        let msc_v = Transfer::<ActScVrf64, Direct<Sub>>::new().forward(device, &msc);
-        let mc = Encode::<Fp8Channel, ActCodes64>::new().forward(device, (&mn, &msc_v));
-        let mtrf = Transfer::<ActTrf64, Switch<Sub>>::new().forward(device, &mc);
-        let g_asc_dm = Transfer::<MlpActScDm64, Switch<Sub>>::new().forward(device, &msc);
-        let g_asc = Transfer::<MlpActScVrf64, Direct<Sub>>::new().forward(device, &g_asc_dm);
-        let g_wsc = Transfer::<MlpWSc64, Direct<Sub>>::new().forward(device, &w_gate);
-        let g = Contract::<MlpOut64, Direct<Main>>::new()
-            .forward(device, (&mtrf, &g_asc, &w_gate, &g_wsc));
-        let u_wsc = Transfer::<MlpWSc64, Direct<Sub>>::new().forward(device, &w_up);
-        let u = Contract::<MlpOut64, Direct<Main>>::new()
-            .forward(device, (&mtrf, &g_asc, &w_up, &u_wsc));
-        let sw = SwiGlu.forward(device, (&g, &u));
-
-        let da_loc = Magnitude::<Intermediate, DAmaxLoc64>::new().forward(device, &sw);
-        let da_tr = Transfer::<DAmaxTr64, Switch<Sub>>::new().forward(device, &da_loc);
-        let da_cl = Max::<Intermediate, DAmaxCl64>::new().forward(device, &da_tr);
-        let da_peer = Transfer::<DAmaxCl64, ClusterSwap>::new().forward(device, &da_cl);
-        let da = Max::<Intermediate, DAmaxRep64>::new().forward(device, (&da_cl, &da_peer));
-        let dsc_tr = Scale::<Fp8Channel, DAmaxRep64>::new().forward(device, &da);
-        let dsc_dm = Transfer::<DScDm64, Switch<Sub>>::new().forward(device, &dsc_tr);
-        let dsc_v = Transfer::<DScEncVrf64, Direct<Sub>>::new().forward(device, &dsc_dm);
-        let dc = Encode::<Fp8Channel, DCodes64>::new().forward(device, (&sw, &dsc_v));
-        let dr = Transfer::<DRoute64I, Tdma>::new().forward(device, &dc);
-        ahead = load_next(device, qkv, l + 1, plan);
-        let d_trf = Transfer::<DTrf64I, Switch<Sub>>::new().forward(device, &dr);
-        let d_asc = Transfer::<DActScVrf64I, Direct<Sub>>::new().forward(device, &dsc_dm);
-        let d_wsc = Transfer::<DownWSc64I, Direct<Sub>>::new().forward(device, &w_down);
-        let d_part = Contract::<DownPart64, Direct<Main>>::new()
-            .forward(device, (&d_trf, &d_asc, &w_down, &d_wsc));
-        let d_peer = Transfer::<DownPart64, ClusterSwap>::new().forward(device, &d_part);
-        let d_full = Sum::<Intermediate, DownFull64, Direct<Main>>::new()
-            .forward(device, (&d_part, &d_peer));
-        let d = Transfer::<OutHidden64, Tdma>::new().forward(device, &d_full);
-        let sum1 = Target::<Add, OutHidden64, Direct<Sub>>::default().forward(device, (&sum0, &d));
-        x_hbm = Transfer::<HiddenHbm, Tdma>::new().forward(device, (x_hbm, t, &sum1));
-    }
-    x_hbm
-}
-
-#[allow(clippy::too_many_arguments)]
+#[inline]
 fn run_medium<const L: usize>(
     device: &mut Device,
-    stack: &super::Layer<Layered<L, Hbm>>,
+    stack: &Layer<Layered<L, Hbm>>,
     mut x_hbm: HiddenHbm,
     rot_low: &RotHbm,
     rot_high: &RotHbm,
@@ -1114,10 +726,11 @@ fn run_medium<const L: usize>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn run_prefill<const L: usize>(
     device: &mut Device,
     rows: usize,
-    stack: &super::Layer<Layered<L, Hbm>>,
+    stack: &Layer<Layered<L, Hbm>>,
     mut x_hbm: HiddenHbm,
     rot_low: &RotHbm,
     rot_high: &RotHbm,
@@ -1399,10 +1012,11 @@ fn run_prefill<const L: usize>(
 
 /// Runs the stack's `L` layers over a launch's live `rows`; the last layer's rows.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn run<const L: usize>(
     device: &mut Device,
     rows: usize,
-    stack: &super::Layer<Layered<L, Hbm>>,
+    stack: &Layer<Layered<L, Hbm>>,
     input: HiddenHbm,
     rot_low: &RotHbm,
     rot_high: &RotHbm,
@@ -1410,10 +1024,12 @@ pub fn run<const L: usize>(
     work: &LayerWork<'_>,
     plan: Plan,
 ) -> HiddenHbm {
-    if rows <= RowTile32::SIZE {
-        run_small(device, stack, input, rot_low, rot_high, cache, work, plan)
-    } else if rows <= RowTile64::SIZE {
-        run_half(device, stack, input, rot_low, rot_high, cache, work, plan)
+    if rows <= upto8::RowTile::SIZE {
+        upto8::single::run(device, stack, input, rot_low, rot_high, cache, work, plan)
+    } else if rows <= upto32::RowTile::SIZE {
+        upto32::single::run(device, stack, input, rot_low, rot_high, cache, work, plan)
+    } else if rows <= upto64::RowTile::SIZE {
+        upto64::single::run(device, stack, input, rot_low, rot_high, cache, work, plan)
     } else if rows <= RowTile128::SIZE {
         run_medium(device, stack, input, rot_low, rot_high, cache, work, plan)
     } else {

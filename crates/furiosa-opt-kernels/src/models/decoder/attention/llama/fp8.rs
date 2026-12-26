@@ -77,6 +77,7 @@ impl attention::Decode for Size {
 impl qwen3::Front for Size {
     type HeadNorm<Norm> = ();
 
+    #[inline]
     fn slice_head_norm<T, U>(_: &(), _: impl FnOnce(&T) -> U) {}
 }
 
@@ -94,10 +95,12 @@ type DownRegister<R> = m![
 /// Llama's heads have no norm.
 type HeadGain<S> = PhantomData<S>;
 
+#[inline]
 fn projections<const L: usize>(qkv: &Qkv<Layered<L, Hbm>>) -> &Projections<Layered<L, Hbm>> {
     qkv
 }
 
+#[inline]
 fn head_gains<Q, K, const L: usize>(
     _: &mut Device,
     _: &Qkv<Layered<L, Hbm>>,
@@ -106,6 +109,7 @@ fn head_gains<Q, K, const L: usize>(
     (PhantomData, PhantomData)
 }
 
+#[inline]
 fn normalize_head<T, G>(_: &mut Device, rows: T, _: &G) -> T {
     rows
 }
