@@ -85,6 +85,9 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
         va.vau is not None or va.is_inter_slice() or (not sw and ta is None)
     )
     if va is not None and ve_active:
+        source = fsrc if fsrc and fsrc.sram_input_shape else args
+        shape = source.sram_input_shape
+        elem_type = source.sram_input_element_type or args.sram_input_element_type
         sig_sh = va.signature.input_shape if va.signature else None
         fb_ops = elems_of(sig_sh or args.output_shape)
         output = Scalar.parse_or(args.output_element_type, Scalar.BF16)
@@ -105,6 +108,11 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                 reduce_stages=red_n,
                 linear_stages=lin_n,
                 axes=shape_axes(sig_sh, args.output_shape),
+                fetch_bytes=(
+                    shape.byte_size(elem_type)[1]
+                    if shape and shape.region in (VisaRegion.SRAM, VisaRegion.DM) and not sw
+                    else 0
+                ),
                 commit_bytes=(
                     bytes_of(args.output_shape, output)[1]
                     if args.output_shape

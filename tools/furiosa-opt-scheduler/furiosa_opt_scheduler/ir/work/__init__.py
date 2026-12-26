@@ -85,6 +85,7 @@ class Ve:
     linear_stages: int = 1
     axes: tuple[str, ...] = field(default=(), compare=False)
     commit_bytes: int = 0
+    fetch_bytes: int = 0
 
     @property
     def engine(self) -> Engine:
