@@ -16,7 +16,7 @@ use crate::ops::{
 use crate::tensor::axis::Single;
 use furiosa_opt_std::prelude::*;
 pub use pool::Pool;
-use std::{io, marker::PhantomData, num::NonZeroUsize};
+use std::marker::PhantomData;
 
 /// Pooled text features, with or without a learned output projection.
 pub enum Model<Body, Project> {

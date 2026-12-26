@@ -5,13 +5,13 @@
 //! reused for K and V.
 
 use super::{Copy as CopyRows, KeyRows, flash};
-use crate::Module;
 use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;
+use crate::{Error, Module};
 use core::{fmt, marker::PhantomData};
 use flash::{Duo, Head, Span};
 use furiosa_opt_std::prelude::*;
-use std::{io, ops::Range};
+use std::ops::Range;
 
 type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 type Source<'a, R, W, C> = Live<&'a Rows<R, W, C>, R>;
@@ -64,16 +64,16 @@ impl<R: AxisName, S: AxisName, const N: usize> PackPlan<R, S, N> {
     pub fn try_from_runs(
         source: Range<usize>,
         runs: impl IntoIterator<Item = (Range<usize>, Range<usize>)>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         if source.start > source.end || source.end > R::SIZE {
-            return Err(invalid(
+            return Err(Error::invalid(
                 "initialized source interval is outside the allocation",
             ));
         }
         let capacity = S::SIZE
             .checked_mul(flash::Span::SIZE)
             .filter(|&capacity| capacity > 0)
-            .ok_or_else(|| invalid("key span capacity must be positive and fit usize"))?;
+            .ok_or_else(|| Error::invalid("key span capacity must be positive and fit usize"))?;
         let mut plan = Self {
             start: source.start,
             rows: source.end - source.start,
@@ -86,21 +86,21 @@ impl<R: AxisName, S: AxisName, const N: usize> PackPlan<R, S, N> {
         encoded(plan.rows)?;
         for (from, to) in runs {
             if plan.count == N {
-                return Err(invalid("too many valid runs"));
+                return Err(Error::invalid("too many valid runs"));
             }
             if from.start >= from.end || from.start < source.start || from.end > source.end {
-                return Err(invalid(
+                return Err(Error::invalid(
                     "run must be nonempty and contained in initialized source rows",
                 ));
             }
             let length = from.end - from.start;
             if to.start != plan.keys || to.end < to.start || to.end - to.start != length {
-                return Err(invalid(
+                return Err(Error::invalid(
                     "destination runs must cover the key prefix contiguously at equal lengths",
                 ));
             }
             if to.end > capacity {
-                return Err(invalid("valid keys exceed the key allocation"));
+                return Err(Error::invalid("valid keys exceed the key allocation"));
             }
             encoded(from.start)?;
             encoded(to.start)?;
@@ -181,13 +181,12 @@ pub struct PackInputs<R, S, C: M, const N: usize, const MIN_KEYS: usize = 0> {
 impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize>
     PackInputs<R, S, C, N, MIN_KEYS>
 {
-    pub async fn upload(device: &mut Device, plan: &PackPlan<R, S, N>) -> io::Result<Self> {
+    pub async fn upload(device: &mut Device, plan: &PackPlan<R, S, N>) -> Result<Self, Error> {
         let (header, _) = plan.row_counts();
         let upload = async |device: &mut Device, value| {
             HostTensor::<i32, m![1]>::from_vec([value])
                 .to_hbm::<C, m![1]>(&mut device.pdma)
                 .await
-                .map_err(io::Error::other)
         };
         let start = upload(device, header[0]).await?;
         let rows = upload(device, header[1]).await?;
@@ -406,11 +405,8 @@ impl<'a, R: AxisName, W: AxisName, S: AxisName, C: M, const N: usize>
     }
 }
 
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-fn encoded(value: usize) -> io::Result<i32> {
-    i32::try_from(value).map_err(|_| invalid("row transport exceeds I32"))
+fn encoded(value: usize) -> Result<i32, Error> {
+    i32::try_from(value).map_err(|_| Error::invalid("row transport exceeds I32"))
 }
 
 #[cfg(test)]
@@ -445,10 +441,10 @@ pub(crate) mod tests {
             vec![(12..12, 0..0)],                                 // individual empty run
             vec![(12..13, 0..1), (13..14, 1..2), (14..15, 2..3)], // slots exhausted
         ] {
-            assert_eq!(
-                P::try_from_runs(12..101, runs).unwrap_err().kind(),
-                std::io::ErrorKind::InvalidInput
-            );
+            assert!(matches!(
+                P::try_from_runs(12..101, runs),
+                Err(crate::Error::Invalid(_))
+            ));
         }
         assert!(P::try_from_runs(0..4097, []).is_err());
         assert!(P::try_from_runs(std::ops::Range { start: 40, end: 30 }, []).is_err());

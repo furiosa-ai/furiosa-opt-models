@@ -161,7 +161,7 @@ impl<R: AxisName, First: AxisName, Last: AxisName, Step: AxisName, B: AxisName>
     pub fn new(prefix: BlockPrefix<(), R, B>) -> Result<Self, crate::Error> {
         const { assert!(ExtentRange::<First, Last, Step>::fits::<R, B>()) };
         if !ExtentRange::<First, Last, Step>::contains(prefix.rows()) {
-            return Err(crate::Error::Invalid(
+            return Err(crate::Error::invalid(
                 "prefix work is not one of the fixed extents",
             ));
         }
@@ -529,7 +529,8 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(matches!(
                 error,
-                crate::Error::Invalid("prefix work is not one of the fixed extents")
+                crate::Error::Invalid(reason)
+                    if reason == "prefix work is not one of the fixed extents"
             ));
         }
     }

@@ -23,7 +23,7 @@ use crate::ops::{
 };
 use furiosa_opt_std::prelude::*;
 use pipeline::encode;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 
 pub use super::dit::Width;
 

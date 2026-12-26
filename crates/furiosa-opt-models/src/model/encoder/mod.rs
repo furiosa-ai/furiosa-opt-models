@@ -24,7 +24,6 @@ use crate::tensor::share;
 use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_std::prelude::*;
 use std::fmt;
-use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
@@ -157,17 +156,15 @@ impl Image {
     /// negative position, as a processor's padding patches are not an image's.
     pub fn new(patches: HbmBuffer, positions: Vec<[i32; 2]>) -> Result<Self, Error> {
         if positions.iter().flatten().any(|&coordinate| coordinate < 0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a patch position is negative: pass the image's valid patches only",
-            )
-            .into());
+            return Err(Error::InvalidInput(
+                "a patch position is negative: pass the image's valid patches only".into(),
+            ));
         }
         Ok(Self { patches, positions })
     }
 
     /// The image's patches, of the width `Row` maps.
-    fn patches<Row: M>(&self) -> io::Result<Rows<bf16, Row>> {
+    fn patches<Row: M>(&self) -> Result<Rows<bf16, Row>, Error> {
         rows(&self.patches, self.positions.len())
     }
 }
@@ -195,7 +192,7 @@ impl Clip {
     }
 
     /// The clip's frames, of the width `Row` maps.
-    fn frames<Row: M>(&self) -> io::Result<Rows<bf16, Row>> {
+    fn frames<Row: M>(&self) -> Result<Rows<bf16, Row>, Error> {
         rows(&self.frames, self.count)
     }
 }
@@ -273,26 +270,18 @@ impl Options {
 }
 
 /// The first `count` rows of `buffer`, refused unless the buffer holds exactly them.
-fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> io::Result<Rows<bf16, Row>> {
+fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> Result<Rows<bf16, Row>, Error> {
     let bytes = count
         .checked_mul(Rows::<bf16, Row>::bytes())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "media input size overflows usize",
-            )
-        })?;
+        .ok_or_else(|| Error::InvalidInput("media input size overflows usize".into()))?;
     if buffer.size() != bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{} bytes do not hold {count} rows of {} BF16 values",
-                buffer.size(),
-                Row::SIZE
-            ),
-        ));
+        return Err(Error::InvalidInput(format!(
+            "{} bytes do not hold {count} rows of {} BF16 values",
+            buffer.size(),
+            Row::SIZE
+        )));
     }
-    Rows::new(buffer, 0..count)
+    Ok(Rows::new(buffer, 0..count)?)
 }
 
 #[cfg(test)]

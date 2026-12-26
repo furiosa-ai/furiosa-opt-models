@@ -17,7 +17,6 @@ use crate::tensor::axis::Single;
 use crate::tensor::cache::Blocks;
 use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 /// Token lookup, causal decoder stack, final normalization, and vocabulary head.
 pub type Model =

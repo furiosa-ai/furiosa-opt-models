@@ -203,7 +203,7 @@ impl Tensor {
     ///     ValueError: The tensor is not on the host or its dtype is unsupported.
     #[staticmethod]
     #[gen_stub(override_return_type(type_repr = "Tensor[Host]"))]
-    pub(crate) fn from_dlpack(
+    pub(super) fn from_dlpack(
         #[gen_stub(override_type(type_repr = "object"))] value: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
         dlpack::import(value)
@@ -742,7 +742,7 @@ impl PyStubType for Element {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub(super) mod tests {
     pub(crate) use super::device::tests::run_on_device;
     use super::*;
     use pyo3::types::PyDict;

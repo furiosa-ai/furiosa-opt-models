@@ -10,9 +10,10 @@
 //!   whose `forward` calls launch compiled device work and return once the runtime accepted it.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and plans them, then
 //!   launches on the views the decoder keeps of the cache.
-//! - Every load, transfer and call fails with [`Error`], so one `?` chains them. A failed file,
-//!   transfer or call is its `Io` variant, whose kind tells invalid input (`InvalidData`,
-//!   `InvalidInput`) apart from what nothing serves (`Unsupported`).
+//! - Every load, transfer and call fails with [`Error`], so one `?` chains them.
+//!   [`Error::InvalidInput`] refuses a shape, index, range or option the caller passed, and
+//!   [`Error::Device`] is a failure of the device. [`Error::Io`] is a failed file, or a call that
+//!   its checks refuse or that fails, as its kind tells.
 //! - [`Vision`] and [`Audio`] turn images, video frames, and audio clips into rows of their
 //!   language model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the
@@ -21,6 +22,8 @@
 
 #![feature(adt_const_params, register_tool, unsized_const_params)]
 #![register_tool(furiosa_opt)]
+#![deny(rustdoc::broken_intra_doc_links)]
+#![warn(unreachable_pub)]
 
 pub(crate) mod checkpoint;
 mod error;

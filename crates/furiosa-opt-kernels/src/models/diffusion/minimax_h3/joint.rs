@@ -23,7 +23,7 @@ use crate::tensor::memory::Memory;
 use crate::tensor::parallel::{Parallel, Part};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-use std::{borrow::Borrow, marker::PhantomData};
+use std::{borrow::Borrow, fmt, marker::PhantomData};
 
 use exchange::ExchangedPrefix;
 
@@ -120,6 +120,15 @@ pub struct Context<'c, 'a, R: AxisName, K: AxisName> {
     call: &'c BlockCall<'a, R, K>,
     rotation: &'c Rotation<flash::Head, Chips, Joined<R>>,
     visible: &'c flash::Visible<K, Chips>,
+}
+
+impl<R: AxisName, K: AxisName> fmt::Debug for Context<'_, '_, R, K> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Context")
+            .field("call", &self.call)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'c, 'a, R: AxisName, K: AxisName> Context<'c, 'a, R, K> {

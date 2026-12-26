@@ -17,7 +17,7 @@ use crate::ops::{
     },
 };
 use furiosa_opt_std::prelude::*;
-use std::{collections::BTreeMap, io, marker::PhantomData, num::NonZeroUsize};
+use std::marker::PhantomData;
 
 /// A pooler consumes rows selected by the caller; it does not select CLS implicitly.
 pub enum Model<Body, Pooler, Classifier, TokenClassifier, MaskedHead> {

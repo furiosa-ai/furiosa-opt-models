@@ -21,7 +21,7 @@ use crate::ops::{
 };
 use crate::tensor::axis::Single;
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 
 /// Image features with the checkpoint's selected pooling and projection contract.
 pub enum Model<

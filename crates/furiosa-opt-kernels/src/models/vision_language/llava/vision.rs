@@ -10,7 +10,6 @@ use crate::ops::{
     pointwise::{activation::Gelu, cast::Convert as Cast},
 };
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 /// Selected encoder depth with the class-token row removed.
 #[derive(DeviceSend)]

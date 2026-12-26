@@ -1,28 +1,31 @@
 //! Fixed-profile tile geometry and latent packing for H3's video decoder.
 
-use std::io;
-
-use super::super::host::filled;
+use super::super::host::try_filled;
 use super::{Parts, Patch, Rows, TOKENS};
+use crate::Error;
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_std::prelude::*;
+use std::fmt;
 
 /// The fixed request's owned latent values in channel, time, row, column order.
 pub struct Latents {
     values: Vec<f32>,
 }
 
+impl fmt::Debug for Latents {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Latents").finish_non_exhaustive()
+    }
+}
+
 impl Latents {
     /// Check the exact element count of contiguous FP32 `[1,24,37,48,84]` storage.
-    pub fn new(values: Vec<f32>) -> io::Result<Self> {
+    pub fn new(values: Vec<f32>) -> Result<Self, Error> {
         if values.len() != LATENT_VALUES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "video latents require {LATENT_SHAPE:?} ({LATENT_VALUES} FP32 values), got {} values",
-                    values.len()
-                ),
-            ));
+            return Err(Error::invalid(format!(
+                "video latents require {LATENT_SHAPE:?} ({LATENT_VALUES} FP32 values), got {} values",
+                values.len()
+            )));
         }
         Ok(Self { values })
     }
@@ -31,8 +34,8 @@ impl Latents {
     /// Each live row is `[z_hi | z_lo | z_hi | 0]`; unused lanes and all rows after
     /// token 1,791 are finite positive zero, including register and class-token input rows.
     /// Values are packed directly, without latent mean or standard-deviation transforms.
-    pub fn pack(&self, group: GroupIndex) -> io::Result<Packed> {
-        let mut values = filled(Chips::SIZE * Rows::SIZE * Parts::SIZE, bf16::from_f32(0.0))?;
+    pub fn pack(&self, group: GroupIndex) -> Result<Packed, Error> {
+        let mut values = try_filled(Chips::SIZE * Rows::SIZE * Parts::SIZE, bf16::from_f32(0.0))?;
         for chip in 0..Chips::SIZE {
             let tile = group.spatial() * Chips::SIZE + chip;
             let top = LATENT_TOPS[tile / LATENT_LEFTS.len()];
@@ -84,14 +87,13 @@ impl GroupIndex {
 }
 
 impl TryFrom<usize> for GroupIndex {
-    type Error = io::Error;
+    type Error = Error;
 
-    fn try_from(index: usize) -> io::Result<Self> {
+    fn try_from(index: usize) -> Result<Self, Error> {
         if index >= GROUPS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("video group index must be in 0..{GROUPS}, got {index}"),
-            ));
+            return Err(Error::invalid(format!(
+                "video group index must be in 0..{GROUPS}, got {index}"
+            )));
         }
         Ok(Self(index))
     }

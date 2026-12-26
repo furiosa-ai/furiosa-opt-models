@@ -1,11 +1,11 @@
 //! Checked transfers from three source allocations into one row prefix.
 
 use super::{Join, Rows};
-use crate::Module;
 use crate::tensor::{live::Live, scalar::Value};
+use crate::{Error, Module};
 use core::{fmt, marker::PhantomData};
 use furiosa_opt_std::prelude::*;
-use std::{io, ops::Range};
+use std::ops::Range;
 
 /// Transfers from three input allocations into nonoverlapping, ordered destinations
 /// within `R`'s work prefix. Source capacities are types; copy lengths and offsets are rows.
@@ -54,9 +54,9 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowPlan<R, T, A, V> {
         initialized: [Range<usize>; 3],
         copies: [(Range<usize>, usize); 3],
         work_rows: usize,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         if work_rows > R::SIZE {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "work_rows: {work_rows} exceeds capacity {}",
                 R::SIZE
             )));
@@ -67,23 +67,23 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowPlan<R, T, A, V> {
             let ready = &initialized[index];
             let (from, at) = &copies[index];
             if ready.start > ready.end || ready.end > capacities[index] {
-                return Err(invalid(format!(
+                return Err(Error::invalid(format!(
                     "initialized[{index}]: {ready:?} exceeds source capacity {}",
                     capacities[index]
                 )));
             }
             if from.start > from.end || from.start < ready.start || from.end > ready.end {
-                return Err(invalid(format!(
+                return Err(Error::invalid(format!(
                     "copies[{index}]: {from:?} is outside initialized source {ready:?}"
                 )));
             }
             let end = at.checked_add(from.end - from.start).ok_or_else(|| {
-                invalid(format!(
+                Error::invalid(format!(
                     "copies[{index}]: destination endpoint overflows usize"
                 ))
             })?;
             if *at < previous || end > work_rows {
-                return Err(invalid(format!(
+                return Err(Error::invalid(format!(
                     "copies[{index}]: destination {at}..{end} overlaps preceding rows or exceeds work {work_rows}"
                 )));
             }
@@ -126,7 +126,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowPlan<R, T, A, V> {
         ]
     }
 
-    fn counts(&self) -> io::Result<[i32; 10]> {
+    fn counts(&self) -> Result<[i32; 10], Error> {
         let mut result = [0; 10];
         for (index, count) in self
             .source
@@ -136,8 +136,9 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowPlan<R, T, A, V> {
             .chain([self.work])
             .enumerate()
         {
-            result[index] = i32::try_from(count)
-                .map_err(|_| invalid(format!("row_counts[{index}]: {count} does not fit I32")))?;
+            result[index] = i32::try_from(count).map_err(|_| {
+                Error::invalid(format!("row_counts[{index}]: {count} does not fit I32"))
+            })?;
         }
         Ok(result)
     }
@@ -183,15 +184,14 @@ pub struct RowInputs<R, First, Second, Third, Chips: M = m![1]> {
 
 impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, C: M> RowInputs<R, T, A, V, C> {
     /// Validate transport sizes before any transfer. Retain the result until its launches finish.
-    pub async fn upload(device: &mut Device, plan: &RowPlan<R, T, A, V>) -> io::Result<Self> {
+    pub async fn upload(device: &mut Device, plan: &RowPlan<R, T, A, V>) -> Result<Self, Error> {
         let counts = plan.counts()?;
         let mut values = Vec::with_capacity(10);
         for count in counts {
             values.push(
                 HostTensor::<i32, m![1]>::from_vec([count])
                     .to_hbm::<C, m![1]>(&mut device.pdma)
-                    .await
-                    .map_err(io::Error::other)?,
+                    .await?,
             );
         }
         let counts = values
@@ -471,10 +471,6 @@ pub(super) fn clear<R: AxisName, W: AxisName, C: M>(
     }
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,7 +525,7 @@ mod tests {
             ),
         ] {
             let error = Plan::try_new(ready, copies, work).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(matches!(error, Error::Invalid(_)), "{error}");
             assert!(error.to_string().contains(reason), "{error}");
         }
         let reversed = Range { start: 16, end: 0 };

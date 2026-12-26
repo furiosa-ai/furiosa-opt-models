@@ -7,7 +7,6 @@ use crate::{Hbm, Host, Storage};
 use furiosa_opt_std::prelude::{Device, Placement};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -69,11 +68,9 @@ impl SharedDevice {
         let placement = &self.placement;
         (self.access)(&mut |device| {
             let output = if device.placement() != placement {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the bound device placement changed",
-                )
-                .into())
+                Err(Error::InvalidInput(
+                    "the bound device placement changed".into(),
+                ))
             } else {
                 call.take().expect("access invokes visitor once")(device)
             };

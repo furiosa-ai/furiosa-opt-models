@@ -169,7 +169,8 @@ impl From<Error> for PyErr {
                 Ok(error) => match *error {
                     models::Error::Missing(_)
                     | models::Error::Unexpected(_)
-                    | models::Error::InvalidData { .. } => return PyValueError::new_err(message),
+                    | models::Error::InvalidData { .. }
+                    | models::Error::InvalidInput(_) => return PyValueError::new_err(message),
                     models::Error::Unsupported { .. } => {
                         return PyNotImplementedError::new_err(message);
                     }
@@ -233,7 +234,7 @@ mod tests {
                 reason: "b".into(),
             };
             let other = |source: Runtime| io::Error::new(ErrorKind::Other, source);
-            let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 17] = [
+            let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 18] = [
                 (
                     models::Error::missing(["a".to_owned()]).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
@@ -248,6 +249,11 @@ mod tests {
                     invalid().into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
                     "a: b",
+                ),
+                (
+                    models::Error::InvalidInput("c".into()).into(),
+                    |py, error| error.is_instance_of::<PyValueError>(py),
+                    "c",
                 ),
                 (
                     models::Error::Unsupported {

@@ -23,8 +23,8 @@ use crate::Error;
 use crate::tensor::{Dtype, Storage, Tensor, TensorView};
 
 /// Tensors by name and the config of one model or pipeline. Stage 1 parses it into validated lazy
-/// [`Storage`] or [`Delta`](crate::tensor::Delta) leaves without copying bytes or touching a
-/// device; an empty checkpoint gathers the chunks of an update.
+/// [`Storage`] or partial delta leaves without copying bytes or touching a device; an empty
+/// checkpoint gathers the chunks of an update.
 #[derive(Clone, Default)]
 pub struct Checkpoint {
     pub(super) config: serde_json::Value,

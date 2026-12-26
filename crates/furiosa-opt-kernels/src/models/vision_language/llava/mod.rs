@@ -17,7 +17,6 @@ use crate::ops::index::{gather::Gather, table::Offset};
 use crate::ops::rotary::Rotation;
 use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 use crate::models::decoder::catalog::Geometry;
 use crate::ops::attention::geometry::QueryGroups;

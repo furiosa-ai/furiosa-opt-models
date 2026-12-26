@@ -66,12 +66,12 @@ pub(crate) struct Pipeline {
 // SharedDevice locks only submissions and synchronous DMA boundaries; completion waits release it.
 impl Pipeline {
     /// The size, as the hub spells it.
-    pub const SIZE: &'static str = "FL2VA";
+    pub(crate) const SIZE: &'static str = "FL2VA";
 
-    pub const CHIPS: usize = Chips::SIZE;
+    pub(crate) const CHIPS: usize = Chips::SIZE;
 
     /// Checks that this pipeline serves `source` and returns the prefix its tensors are read under.
-    pub fn match_checkpoint(source: &Checkpoint) -> Result<&'static str, Error> {
+    pub(crate) fn match_checkpoint(source: &Checkpoint) -> Result<&'static str, Error> {
         if source.config()["_class_name"].as_str() != Some("MiniMaxH3Pipeline") {
             return Err(Error::InvalidData {
                 name: "config.json:_class_name".into(),
@@ -82,7 +82,7 @@ impl Pipeline {
     }
 
     /// Refuses a device placement before any host weight or device allocation is prepared.
-    pub fn check_placement(placement: &Placement) -> Result<(), Error> {
+    pub(crate) fn check_placement(placement: &Placement) -> Result<(), Error> {
         if placement.chips.len() != Self::CHIPS || placement.pes != (0..8) {
             return Err(Error::Unsupported {
                 name: "placement".into(),
@@ -93,7 +93,7 @@ impl Pipeline {
     }
 
     /// The same shared context used by all components; a view must also retain this facade.
-    pub fn device(&self) -> &SharedDevice {
+    pub(crate) fn device(&self) -> &SharedDevice {
         self.core.device()
     }
 
@@ -105,7 +105,7 @@ impl Pipeline {
 
     /// Check, pack and upload framework operands explicitly, under the same state and core
     /// admission leases that remain owned by the consuming device call and its result.
-    pub async fn prepare(self: &Arc<Self>, input: Input) -> Result<PreparedStep, Error> {
+    pub(crate) async fn prepare(self: &Arc<Self>, input: Input) -> Result<PreparedStep, Error> {
         let mut state = self.state().await?;
         let Checked {
             layout,
@@ -159,7 +159,10 @@ impl Pipeline {
     }
 
     /// Check and upload formatted token IDs, retaining exclusive call admission.
-    pub async fn prepare_text(self: &Arc<Self>, tokens: &[i32]) -> Result<PreparedText, Error> {
+    pub(crate) async fn prepare_text(
+        self: &Arc<Self>,
+        tokens: &[i32],
+    ) -> Result<PreparedText, Error> {
         let mut state = self.state().await?;
         if let Some(memo) = &mut state.memo {
             memo.cache = None;
@@ -172,7 +175,7 @@ impl Pipeline {
     }
 
     /// Shape and frame-count refusals precede admission and the first group's upload.
-    pub async fn prepare_video(
+    pub(crate) async fn prepare_video(
         self: &Arc<Self>,
         shape: &[usize],
         values: Vec<f32>,
@@ -191,7 +194,7 @@ impl Pipeline {
     }
 
     /// Check and upload waveform latents before any decoder launch.
-    pub async fn prepare_audio(
+    pub(crate) async fn prepare_audio(
         self: &Arc<Self>,
         shape: &[usize],
         values: &[f32],
@@ -206,7 +209,7 @@ impl Pipeline {
     }
 
     /// Release retained cache rows at a new generation boundary, keeping prepared prompt data.
-    pub async fn reset_cache(&self) -> Result<(), Error> {
+    pub(crate) async fn reset_cache(&self) -> Result<(), Error> {
         let mut state = self.state().await?;
         if let Some(memo) = &mut state.memo {
             memo.cache = None;

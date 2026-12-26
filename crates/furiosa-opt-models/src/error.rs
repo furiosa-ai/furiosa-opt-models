@@ -1,12 +1,13 @@
 //! The one error of the crate: a checkpoint that does not parse, a leaf that does not transfer,
-//! or a file or call that fails.
+//! an input that is not valid, or a file or call that fails.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 
 /// Why a load, a transfer or a call fails. Checkpoint variants name checkpoint entries
-/// (`config.json:key` for a config value); the device variant names the leaf's tree path.
+/// (`config.json:key` for a config value); the device variant names a leaf's tree path, or the
+/// part of the engine whose device work failed.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -22,12 +23,14 @@ pub enum Error {
         name: String,
         reason: String,
     },
-    /// The device refused or failed the transfer of the leaf at `path`.
+    /// The device refused or failed an allocation, a transfer or a launch of `path`.
     Device {
         path: String,
         source: furiosa_opt_std::Error,
     },
-    /// A file, a transfer or a call failed; the kind tells invalid input from unserved requests.
+    /// The caller passed an invalid shape, index, range, or option.
+    InvalidInput(String),
+    /// A file, a transfer or a call failed; the kind tells a refused call from a failed one.
     Io(io::Error),
 }
 
@@ -41,16 +44,18 @@ impl From<io::Error> for Error {
 impl From<furiosa_opt_kernels::Error> for Error {
     fn from(error: furiosa_opt_kernels::Error) -> Self {
         match error {
-            furiosa_opt_kernels::Error::Invalid(reason) => {
-                Self::Io(io::Error::new(io::ErrorKind::InvalidInput, reason))
-            }
-            furiosa_opt_kernels::Error::Unsupported(reason) => {
-                Self::Io(io::Error::new(io::ErrorKind::Unsupported, reason))
-            }
+            furiosa_opt_kernels::Error::Invalid(reason) => Self::InvalidInput(reason.to_string()),
+            furiosa_opt_kernels::Error::Unsupported(reason) => Self::Unsupported {
+                name: "kernel".into(),
+                reason,
+            },
             furiosa_opt_kernels::Error::Device(source) => Self::Device {
                 path: "kernel".into(),
                 source,
             },
+            furiosa_opt_kernels::Error::OutOfMemory(source) => {
+                Self::Io(io::Error::new(io::ErrorKind::OutOfMemory, source))
+            }
             error => Self::Io(io::Error::other(error)),
         }
     }
@@ -83,6 +88,7 @@ impl fmt::Display for Error {
                 write!(formatter, "{name}: unsupported, {reason}")
             }
             Self::Device { path, source } => write!(formatter, "{path}: {source}"),
+            Self::InvalidInput(reason) => formatter.write_str(reason),
             Self::Io(source) => fmt::Display::fmt(source, formatter),
         }
     }
@@ -96,7 +102,8 @@ impl std::error::Error for Error {
             Self::Missing(_)
             | Self::Unexpected(_)
             | Self::InvalidData { .. }
-            | Self::Unsupported { .. } => None,
+            | Self::Unsupported { .. }
+            | Self::InvalidInput(_) => None,
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Hugging Face configuration schemas and [`Family`] implementations for encoder-decoder model
 //! families.
 
-pub mod t5 {
+pub(crate) mod t5 {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::encoder_decoder::t5::{Buckets, FORMS, Geometry, Head, Size};
     use furiosa_opt_std::prelude::AxisName;
@@ -32,7 +32,7 @@ pub mod t5 {
 
     /// A config class's defaults for the keys a checkpoint's config may omit; `num_decoder_layers`
     /// defaults to `num_layers`.
-    pub struct Defaults {
+    pub(crate) struct Defaults {
         pub vocab_size: usize,
         pub d_model: usize,
         pub d_kv: usize,
@@ -46,7 +46,7 @@ pub mod t5 {
     }
 
     /// `T5Config`'s defaults: T5-small's geometry, with a ReLU feed-forward.
-    pub const DEFAULTS: Defaults = Defaults {
+    pub(crate) const DEFAULTS: Defaults = Defaults {
         vocab_size: 32128,
         d_model: 512,
         d_kv: 64,
@@ -62,7 +62,7 @@ pub mod t5 {
     impl Hf {
         /// Refuses a config, absent keys read as `defaults`, whose values the size `G` does not
         /// hold (invalid) or whose feed-forward form [`FORMS`] lacks (unsupported).
-        pub fn check<G: Geometry>(&self, defaults: &Defaults) -> io::Result<()> {
+        pub(crate) fn check<G: Geometry>(&self, defaults: &Defaults) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             if self.model_type != G::MODEL_TYPE {
                 return Err(invalid(format!(
@@ -182,7 +182,7 @@ pub mod t5 {
     }
 }
 
-pub mod mt5 {
+pub(crate) mod mt5 {
     use super::t5::{Defaults, Hf};
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::encoder_decoder::mt5::Size;
@@ -190,7 +190,7 @@ pub mod mt5 {
     use std::io;
 
     /// `MT5Config`'s defaults: mT5-small's geometry, with a gated GELU feed-forward.
-    pub const DEFAULTS: Defaults = Defaults {
+    pub(crate) const DEFAULTS: Defaults = Defaults {
         vocab_size: 250112,
         d_model: 512,
         d_kv: 64,
@@ -216,7 +216,7 @@ pub mod mt5 {
     }
 }
 
-pub mod whisper {
+pub(crate) mod whisper {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::encoder_decoder::whisper::{Geometry, Size};
     use furiosa_opt_std::prelude::AxisName;

@@ -29,7 +29,7 @@ use crate::checkpoint::config;
 use crate::checkpoint::config::scaling::Spectrum;
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
-use crate::tensor::{Delta, Source, Storage};
+use crate::tensor::{Delta, Lazy, Source};
 
 // ForCausalLM
 
@@ -670,7 +670,7 @@ impl<
     D,
     Chips: M + 'static,
     Rotated: AxisName,
-> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Storage, Chips, Rotated>
+> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Lazy, Chips, Rotated>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         const { assert!(Rotated::SIZE > 0 && Rotated::SIZE.is_multiple_of(16)) };

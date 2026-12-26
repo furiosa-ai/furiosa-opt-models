@@ -1,8 +1,8 @@
 //! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for kernel trees.
 //!
 //! - Every implementation is plain Rust with zero macros.
-//! - [`Target`] adapts single-layer checkpoint parsers across `Storage`, `Delta`,
-//!   `Layered<N, Storage>`, and `Layered<N, Delta>` while preserving per-leaf layout transposition
+//! - [`Target`] adapts single-layer checkpoint parsers across `Lazy`, `Delta`,
+//!   `Layered<N, Lazy>`, and `Layered<N, Delta>` while preserving per-leaf layout transposition
 //!   through [`lay_out`].
 
 use std::marker::PhantomData;
@@ -54,7 +54,7 @@ pub(super) fn ready_bytes<D: MaterializableScalar, E: M + 'static>(
 /// Lazy flat element-vector builder for leaves whose target memory order matches the vector.
 pub(super) type RawReader<D> = Arc<dyn Fn() -> Result<Vec<D>, Error> + Send + Sync>;
 
-/// Adapts single-layer checkpoint parsers across `Storage`, `Delta`, `Layered<N, Storage>`,
+/// Adapts single-layer checkpoint parsers across `Lazy`, `Delta`, `Layered<N, Lazy>`,
 /// `Layered<N, Delta>`, and layout-converting wrappers.
 pub(super) trait Target<V>: Sized {
     fn load_with(

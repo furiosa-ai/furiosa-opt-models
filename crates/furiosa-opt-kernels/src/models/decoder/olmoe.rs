@@ -30,7 +30,7 @@ use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 
 pub type Model = DbrxForCausalLM<
     Embedding<Vocabulary, Hidden>,

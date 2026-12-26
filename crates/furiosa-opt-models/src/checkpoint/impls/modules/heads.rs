@@ -20,7 +20,7 @@ use crate::Error;
 use crate::checkpoint::{
     Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer, lay_out,
 };
-use crate::tensor::{Delta, Source, Storage, TensorView};
+use crate::tensor::{Delta, Lazy, Source, TensorView};
 
 // Valid classifier label counts are 1..=COLUMNS, so COLUMNS + 1 marks an untouched delta slice.
 const UNTOUCHED_LABELS: usize = COLUMNS + 1;
@@ -262,7 +262,7 @@ fn classifier_bias(
     ))
 }
 
-impl<H: AxisName> Load for Classifier<H, Storage> {
+impl<H: AxisName> Load for Classifier<H, Lazy> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let rows = classifier_rows::<H>(l)?;

@@ -34,7 +34,6 @@ use crate::tensor::mapping::Reshape;
 use crate::tensor::mapping::Split;
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
-use std::io;
 use std::marker::PhantomData;
 
 pub type Model = AXK1ForCausalLM<

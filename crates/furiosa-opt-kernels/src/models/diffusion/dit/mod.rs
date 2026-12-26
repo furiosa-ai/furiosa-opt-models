@@ -20,7 +20,7 @@ use crate::ops::{
 };
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 
 pub use crate::tensor::axis::Single;
 

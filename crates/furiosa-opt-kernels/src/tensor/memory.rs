@@ -159,7 +159,7 @@ where
         || !buffer.addr().is_multiple_of(8)
         || !buffer.size().is_multiple_of(bytes)
     {
-        return Err(crate::Error::Invalid(
+        return Err(crate::Error::invalid(
             "storage does not contain complete aligned blocks",
         ));
     }

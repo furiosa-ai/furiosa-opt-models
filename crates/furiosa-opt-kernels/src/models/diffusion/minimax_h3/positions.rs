@@ -6,10 +6,11 @@
 //! envelope. Visibility instead describes the video/audio/text key prefix: K/V placement must
 //! use the packed key order from [`Plan::key_runs`], not query or upstream position order.
 
-use super::host::filled;
+use super::host::try_filled;
 use super::packing::{self, Plan};
+use crate::Error;
 use half::bf16;
-use std::{io, mem::size_of};
+use std::mem::size_of;
 
 const AXES: usize = 3;
 pub(super) const FREQUENCIES: usize = 16;
@@ -45,24 +46,26 @@ impl Positions {
     /// separately in FP32, then rounded to BF16. The high table negates the rounded sine.
     ///
     /// Shape arithmetic, all input coordinates, frequencies and resulting phases are checked
-    /// before allocating output buffers. Allocation failure is returned as an I/O error.
-    pub fn new(plan: Plan, upstream: &[[f64; AXES]], theta: f32) -> io::Result<Self> {
+    /// before allocating output buffers. Allocation failure returns [`Error::OutOfMemory`].
+    pub fn new(plan: Plan, upstream: &[[f64; AXES]], theta: f32) -> Result<Self, Error> {
         let rotation_len = elements(plan.capacity().query_capacity(), HEAD, "rotation")?;
         let visibility_len = elements(plan.capacity().key_rows(), 1, "visibility")?;
         if upstream.len() != plan.key_count() {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "positions: expected {} valid upstream triples, found {}",
                 plan.key_count(),
                 upstream.len()
             )));
         }
         if !theta.is_finite() || theta <= 0.0 {
-            return Err(invalid("theta: must be positive finite FP32"));
+            return Err(Error::invalid("theta: must be positive finite FP32"));
         }
         let frequencies: [f32; FREQUENCIES] =
             std::array::from_fn(|j| 1.0 / theta.powf(j as f32 / FREQUENCIES as f32));
         if frequencies.iter().any(|value| !value.is_finite()) {
-            return Err(invalid("theta: produces a non-finite FP32 frequency"));
+            return Err(Error::invalid(
+                "theta: produces a non-finite FP32 frequency",
+            ));
         }
         for (row, position) in upstream.iter().enumerate() {
             for (axis, &coordinate) in position.iter().enumerate() {
@@ -71,16 +74,16 @@ impl Positions {
                         .iter()
                         .any(|&frequency| !(coordinate as f32 * frequency).is_finite())
                 {
-                    return Err(invalid(format!(
+                    return Err(Error::invalid(format!(
                         "positions[{row}][{axis}]: coordinate and all FP32 phases must be finite"
                     )));
                 }
             }
         }
 
-        let mut low = filled(rotation_len, bf16::ZERO)?;
-        let mut high = filled(rotation_len, bf16::ZERO)?;
-        let mut visibility = filled(visibility_len, bf16::ZERO)?;
+        let mut low = try_filled(rotation_len, bf16::ZERO)?;
+        let mut high = try_filled(rotation_len, bf16::ZERO)?;
+        let mut visibility = try_filled(visibility_len, bf16::ZERO)?;
         for (low, high) in low.chunks_exact_mut(HEAD).zip(high.chunks_exact_mut(HEAD)) {
             low[..HALF].fill(bf16::ONE);
             high[HALF..].fill(bf16::ONE);
@@ -151,21 +154,19 @@ impl Positions {
     }
 }
 
-fn elements(rows: usize, width: usize, field: &str) -> io::Result<usize> {
+fn elements(rows: usize, width: usize, field: &str) -> Result<usize, Error> {
     let count = rows
         .checked_mul(width)
-        .ok_or_else(|| invalid(format!("{field}: element count overflows usize")))?;
+        .ok_or_else(|| Error::invalid(format!("{field}: element count overflows usize")))?;
     let bytes = count
         .checked_mul(size_of::<bf16>())
-        .ok_or_else(|| invalid(format!("{field}: byte count overflows usize")))?;
+        .ok_or_else(|| Error::invalid(format!("{field}: byte count overflows usize")))?;
     if bytes > isize::MAX as usize {
-        return Err(invalid(format!("{field}: buffer exceeds isize::MAX bytes")));
+        return Err(Error::invalid(format!(
+            "{field}: buffer exceeds isize::MAX bytes"
+        )));
     }
     Ok(count)
-}
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
 #[cfg(test)]
@@ -327,7 +328,7 @@ mod tests {
         let plan = Capacity::default().plan(1).unwrap();
         let supplied = input(plan);
         let error = Positions::new(plan, &supplied[..supplied.len() - 1], 1.0).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
         let mut extra = supplied.clone();
         extra.push([0.0; AXES]);
         assert!(
@@ -341,7 +342,7 @@ mod tests {
             let middle = bad.len() / 2;
             bad[middle][2] = coordinate;
             let error = Positions::new(plan, &bad, 1.0).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(matches!(error, Error::Invalid(_)), "{error}");
             assert!(error.to_string().contains("FP32 phases"));
         }
     }
@@ -369,7 +370,7 @@ mod tests {
             usize::MAX / (8 * packing::GATHER_BODY) * packing::GATHER_BODY + packing::GATHER_HEAD;
         let capacity = Capacity::with_gather_rows(1, gather).unwrap();
         let error = Positions::new(capacity.plan(1).unwrap(), &[], 1.0).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
         assert!(
             error
                 .to_string()

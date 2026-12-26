@@ -1,7 +1,7 @@
 //! Hugging Face configuration schemas and [`Family`] implementations for vision-language model
 //! families.
 
-pub mod gemma4_unified {
+pub(crate) mod gemma4_unified {
     use crate::checkpoint::config::{self, Constant, Family, Literal};
     use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
         Embed, Positions, Samples, Text,
@@ -13,13 +13,13 @@ pub mod gemma4_unified {
 
     /// Checked media-embedder configuration for `gemma4_unified`.
     #[derive(Clone, Copy, Debug)]
-    pub struct Config;
+    pub(crate) struct Config;
 
     /// The config values the embedders' widths are fixed to: the text width, the vision embedding
     /// width, the position table, a merged patch of 3 x 16 x 16 pixels pooled 3 x 3, and the audio
     /// frame.
     #[derive(Deserialize)]
-    pub struct Hf {
+    pub(crate) struct Hf {
         model_type: Literal<"gemma4_unified">,
         text_config: TextHf,
         vision_config: VisionHf,
@@ -86,12 +86,12 @@ pub mod gemma4_unified {
     }
 
     /// Parse a checkpoint config, refusing widths or norm epsilons the embedders do not compile.
-    pub fn parse_config(document: &serde_json::Value) -> io::Result<()> {
+    pub(crate) fn parse_config(document: &serde_json::Value) -> io::Result<()> {
         Config::parse(document).map(drop)
     }
 }
 
-pub mod llava {
+pub(crate) mod llava {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::decoder::catalog::Geometry;
     use furiosa_opt_kernels::models::vision_language::llava::Size;
@@ -101,7 +101,7 @@ pub mod llava {
     const IMAGE_TOKEN: i64 = 32000;
     const FEATURE_LAYER: i64 = -2;
 
-    pub mod vision {
+    pub(crate) mod vision {
         use furiosa_opt_kernels::models::vision_language::llava::vision::{
             Channels, Embedding, Heads, Height, Intermediate, LAYERS, Patch,
         };
@@ -115,7 +115,7 @@ pub mod llava {
         /// the tower does not serve; an absent key holds `CLIPVisionConfig`'s default.
         #[derive(Deserialize)]
         #[serde(default)]
-        pub struct Config {
+        pub(crate) struct Config {
             model_type: String,
             hidden_size: usize,
             intermediate_size: usize,
@@ -150,7 +150,7 @@ pub mod llava {
         impl Config {
             /// Refuses a vision config the tower does not serve: a value it does not hold is
             /// invalid, an activation it does not have unsupported.
-            pub fn check(&self) -> io::Result<()> {
+            pub(crate) fn check(&self) -> io::Result<()> {
                 let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
                 if self.model_type != "clip_vision_model" {
                     return Err(invalid(format!(
@@ -196,7 +196,7 @@ pub mod llava {
         }
     }
 
-    pub mod language {
+    pub(crate) mod language {
         use furiosa_opt_kernels::models::vision_language::llava::language::{
             Head, Heads, Hidden, Intermediate, LAYERS, Queries, Vocabulary,
         };
@@ -213,7 +213,7 @@ pub mod llava {
         /// the decoder does not serve; an absent key holds `LlamaConfig`'s default.
         #[derive(Deserialize)]
         #[serde(default)]
-        pub struct Config {
+        pub(crate) struct Config {
             model_type: String,
             hidden_size: usize,
             intermediate_size: usize,
@@ -235,7 +235,7 @@ pub mod llava {
 
         /// A rotation as Transformers 5 writes it: its type and its base.
         #[derive(Deserialize)]
-        pub struct Rope {
+        pub(crate) struct Rope {
             rope_type: String,
             rope_theta: Option<f64>,
         }
@@ -269,7 +269,7 @@ pub mod llava {
         impl Config {
             /// Refuses a text config the decoder does not serve: a value it does not hold is
             /// invalid, a feature it does not have unsupported.
-            pub fn check(&self) -> io::Result<()> {
+            pub(crate) fn check(&self) -> io::Result<()> {
                 let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
                 let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
                 if self.model_type != "llama" {
@@ -454,7 +454,7 @@ pub mod llava {
     }
 }
 
-pub mod mllama {
+pub(crate) mod mllama {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::vision_language::mllama::{
         Channels, Head, Heads, Height, Hidden, Intermediate, KvWidth, PatchHeight, Size, Tiles,
@@ -499,7 +499,7 @@ pub mod mllama {
     /// The text model's `text_config`; an absent key holds `MllamaTextConfig`'s default.
     #[derive(Deserialize)]
     #[serde(default)]
-    pub struct Text {
+    pub(crate) struct Text {
         model_type: String,
         hidden_size: usize,
         intermediate_size: usize,
@@ -519,7 +519,7 @@ pub mod mllama {
 
     /// A rotation's frequencies: Llama 3's, which stretch the low frequencies by `factor`.
     #[derive(Deserialize)]
-    pub struct Rope {
+    pub(crate) struct Rope {
         #[serde(alias = "type")]
         rope_type: String,
         rope_theta: Option<f64>,
@@ -532,7 +532,7 @@ pub mod mllama {
     /// The image tower's `vision_config`; an absent key holds `MllamaVisionConfig`'s default.
     #[derive(Deserialize)]
     #[serde(default)]
-    pub struct Vision {
+    pub(crate) struct Vision {
         model_type: String,
         hidden_size: usize,
         intermediate_size: usize,
@@ -819,7 +819,7 @@ pub mod mllama {
     }
 }
 
-pub mod qwen3_vl {
+pub(crate) mod qwen3_vl {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::decoder::catalog::Geometry;
     use furiosa_opt_kernels::models::vision_language::qwen3_vl::Size;

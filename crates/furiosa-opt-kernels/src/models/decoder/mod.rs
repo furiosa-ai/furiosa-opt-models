@@ -18,8 +18,9 @@ use crate::ops::attention::Strategy;
 pub use crate::ops::attention::full::paged::Tiling;
 use crate::ops::collective::AllGather;
 use crate::ops::linear::{self, fp8};
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::pointwise::multiply::{QueryScale, Temperature};
+#[doc(inline)]
+pub use crate::ops::pointwise::multiply::Temperature;
+use crate::ops::pointwise::multiply::{Multiply, QueryScale};
 use crate::ops::rotary;
 use crate::tensor::axis;
 use crate::tensor::mapping::Reshape;
@@ -35,7 +36,7 @@ pub use catalog::{
     Windows,
 };
 use furiosa_opt_std::prelude::*;
-use std::fmt::Debug;
+use std::fmt::{self, Debug};
 use std::marker::PhantomData;
 #[doc(hidden)]
 pub use step::{
@@ -113,6 +114,15 @@ pub struct GatheredLogits<Projection, P = Parallel<1>> {
     pub placement: PhantomData<P>,
 }
 
+impl<Projection: Debug, P> Debug for GatheredLogits<Projection, P> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GatheredLogits")
+            .field("projection", &self.projection)
+            .finish()
+    }
+}
+
 impl<I, O, Projection, P> Module<I> for GatheredLogits<Projection, P>
 where
     Projection: Module<I>,
@@ -185,7 +195,7 @@ impl Query for QueryScale {
 
 /// Positions queries and keys with `Op`, then scales the queries by their rows' temperatures: the
 /// positions hold the rotation's operand, then the temperatures.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Scaled<Op>(pub Op);
 
 impl<'x, Q, K, R, T, Y, Z, Op> Module<((Q, K), &'x (R, T))> for Scaled<Op>
@@ -976,6 +986,15 @@ pub struct ProjectedHeads<Projection, View> {
     pub view: PhantomData<View>,
 }
 
+impl<Projection: Debug, View> Debug for ProjectedHeads<Projection, View> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProjectedHeads")
+            .field("projection", &self.projection)
+            .finish()
+    }
+}
+
 impl<I, O, Projection, View> Module<I> for ProjectedHeads<Projection, View>
 where
     Projection: Module<I>,
@@ -1000,7 +1019,7 @@ pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, X = Hbm> = Pro
 pub type HeadView<Count, Head> = m![Count, Head];
 
 /// Projected heads followed by per-head normalization.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct HeadNorm<Heads, Norm> {
     pub heads: Heads,
     pub norm: Norm,

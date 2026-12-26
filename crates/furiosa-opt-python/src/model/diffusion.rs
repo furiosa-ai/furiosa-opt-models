@@ -13,7 +13,7 @@ use pyo3::types::PyDict;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, TryLockError},
     thread::{self, ThreadId},
 };
 
@@ -323,17 +323,24 @@ struct Admitted<T> {
 /// A prepared call or device result, which its Python handle gives out once.
 struct Slot<T>(Mutex<Option<Admitted<T>>>);
 
-impl<T> Slot<T> {
+impl<T: Send> Slot<T> {
     fn new(work: T, admission: Admission) -> Self {
         Self(Mutex::new(Some(Admitted { work, admission })))
     }
 
-    fn take(&self) -> PyResult<Admitted<T>> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .ok_or_else(consumed)
+    /// Takes the work under this thread's admission. A thread refused admission leaves the work in
+    /// place, and one that finds another in `wait` waits for it without the GIL.
+    fn take(&self, py: Python<'_>) -> PyResult<Admitted<T>> {
+        let mut slot = loop {
+            match self.0.try_lock() {
+                Ok(slot) => break slot,
+                Err(TryLockError::Poisoned(slot)) => break slot.into_inner(),
+                Err(TryLockError::WouldBlock) => py.detach(|| drop(self.0.lock())),
+            }
+        };
+        let call = slot.as_mut().ok_or_else(consumed)?;
+        call.admission.transfer()?;
+        Ok(slot.take().expect("slot checked non-empty"))
     }
 
     /// Runs `wait` on the held work without the GIL, leaving the work in place.
@@ -341,41 +348,34 @@ impl<T> Slot<T> {
         &self,
         py: Python<'_>,
         wait: impl FnOnce(&T) -> Result<(), root::Error> + Send,
-    ) -> Result<(), Error>
-    where
-        T: Send,
-    {
+    ) -> Result<(), Error> {
         py.detach(|| {
             let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             wait(&slot.as_ref().ok_or_else(consumed)?.work).map_err(Error::from)
         })
     }
 
-    /// Takes the work and runs `forward` on it without the GIL, under this thread's admission. A
-    /// thread refused admission leaves the work in place.
+    /// Takes the work and runs `forward` on it without the GIL, passing its admission on.
     fn submit<U: Send, E: Into<Error> + Send>(
         &self,
         py: Python<'_>,
         forward: impl FnOnce(T) -> Result<U, E> + Send,
-    ) -> Result<Slot<U>, Error>
-    where
-        T: Send,
-    {
-        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let call = slot.as_mut().ok_or_else(consumed)?;
-        call.admission.transfer()?;
-        let Admitted { work, admission } = slot.take().expect("slot checked non-empty");
-        drop(slot);
+    ) -> Result<Slot<U>, Error> {
+        let Admitted { work, admission } = self.take(py)?;
         let work = py.detach(|| forward(work)).map_err(Into::<Error>::into)?;
         Ok(Slot::new(work, admission))
     }
 
     /// Takes the work and holds its admission until `read` returns.
-    fn consume<U>(&self, read: impl FnOnce(T) -> Result<U, Error>) -> Result<U, Error> {
+    fn consume<U>(
+        &self,
+        py: Python<'_>,
+        read: impl FnOnce(T) -> Result<U, Error>,
+    ) -> Result<U, Error> {
         let Admitted {
             work,
             admission: _admission,
-        } = self.take()?;
+        } = self.take(py)?;
         read(work)
     }
 }
@@ -570,7 +570,7 @@ impl StepOutput {
     /// Consume device results into host FP32 NumPy tensors using the Rust gather contract.
     #[gen_stub(override_return_type(type_repr = "tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.float32]]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<(Py<PyAny>, Py<PyAny>), Error> {
-        self.0.consume(|(output, denoiser)| {
+        self.0.consume(py, |(output, denoiser)| {
             let output = py.detach(|| block_on(output.to_host()))?;
             let result = (|| {
                 Ok((
@@ -684,7 +684,7 @@ impl Encoded {
     /// Consume into a uint16 NumPy tensor of BF16 bits, preserving every bit for the framework.
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.uint16]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        self.rows.consume(|rows| {
+        self.rows.consume(py, |rows| {
             let width = rows.width();
             let rows = py.detach(|| block_on(rows.to_host()))?;
             let bits: Vec<u16> = rows.into_iter().map(|value| value.to_bits()).collect();
@@ -774,7 +774,7 @@ impl AudioOutput {
 
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.float32]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        self.0.consume(|waveform| {
+        self.0.consume(py, |waveform| {
             let decoded = py.detach(|| block_on(waveform.to_host()))?;
             fp32(py, decoded.values, &decoded.shape).map_err(Into::into)
         })
@@ -810,7 +810,7 @@ impl VideoDecoding {
 
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.float32]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        self.0.consume(|stream| {
+        self.0.consume(py, |stream| {
             let decoded = py.detach(|| block_on(stream.to_host()))?;
             fp32(py, decoded.values, &decoded.shape).map_err(Into::into)
         })
@@ -888,28 +888,55 @@ fn fp32(py: Python<'_>, values: Vec<f32>, shape: &[usize]) -> PyResult<Py<PyAny>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
 
-    /// A call stays with its owner when a thread that already holds one is refused it.
+    fn admit(callers: &Arc<Mutex<HashSet<ThreadId>>>) -> Admission {
+        let thread = thread::current().id();
+        callers.lock().unwrap().insert(thread);
+        Admission {
+            callers: Arc::clone(callers),
+            thread,
+        }
+    }
+
+    /// A call or result stays with its owner when a thread that already holds one is refused it.
     #[test]
     fn keeps_call_refused_on_reentry() {
         Python::initialize();
-        let callers = Arc::new(Mutex::new(HashSet::new()));
-        let admit = || {
-            let thread = thread::current().id();
-            callers.lock().unwrap().insert(thread);
-            Admission {
-                callers: Arc::clone(&callers),
-                thread,
-            }
-        };
-        let slot = Slot::new((), admit());
+        let callers = Arc::default();
+        let slot = Slot::new((), admit(&callers));
         let submit = || Python::attach(|py| slot.submit(py, Ok::<(), Error>).map(drop));
+        let consume = || Python::attach(|py| slot.consume(py, |()| Ok(())));
         thread::scope(|scope| {
             scope.spawn(|| {
-                let _held = admit();
+                let _held = admit(&callers);
                 assert!(submit().is_err());
+                assert!(consume().is_err());
             });
         });
         assert!(submit().is_ok());
+    }
+
+    /// Consuming a result another thread waits for leaves the GIL to that thread.
+    #[test]
+    fn consumes_after_wait_that_needs_gil() {
+        Python::initialize();
+        let slot = Slot::new((), admit(&Arc::default()));
+        let turn = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let wait = |_: &()| {
+                    turn.wait();
+                    turn.wait();
+                    Python::attach(|_| Ok(()))
+                };
+                assert!(Python::attach(|py| slot.wait(py, wait)).is_ok());
+            });
+            turn.wait();
+            Python::attach(|py| {
+                turn.wait();
+                assert!(slot.consume(py, |()| Ok(())).is_ok());
+            });
+        });
     }
 }

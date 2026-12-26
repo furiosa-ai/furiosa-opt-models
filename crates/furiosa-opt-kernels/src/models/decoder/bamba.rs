@@ -37,7 +37,7 @@ use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use nine_billion::Kernel;
 use nine_billion::*;
-use std::{borrow::BorrowMut, io, marker::PhantomData};
+use std::{borrow::BorrowMut, marker::PhantomData};
 
 pub type Model = language::Readout<Body<Backbone>, mamba::Head<Width, Vocabulary>>;
 

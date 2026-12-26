@@ -4,8 +4,6 @@
 //! - A text-only prompt gives every interleaved rotation section the token's index, so the text
 //!   model rotates as one rotation over the whole head.
 
-use std::io;
-
 use crate::models::decoder::catalog::{Geometry, Head, KvHeads, PaddedVocabulary};
 use crate::modules::{attention, language, multimodal, transformer};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};

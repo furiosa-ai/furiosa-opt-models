@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, clone_host, to_host};
-use crate::tensor::{Host, Storage};
+use crate::tensor::{Lazy, Staged};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::DEFAULT_MAX_TEXT;
@@ -12,9 +12,9 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, video};
 /// One strict traversal prepares all pipeline weights in host memory without opening a device.
 pub(crate) struct Prepared {
     pub(super) inputs: Inputs,
-    pub(super) denoiser: Denoiser<Host>,
-    pub(super) video: video::Decoder<Chips, Host>,
-    pub(super) audio: audio::Decoder<Chips, Host>,
+    pub(super) denoiser: Denoiser<Staged>,
+    pub(super) video: video::Decoder<Chips, Staged>,
+    pub(super) audio: audio::Decoder<Chips, Staged>,
     pub(super) text: super::text::Weights,
 }
 
@@ -45,7 +45,7 @@ impl Prepared {
                 |l| {
                     // Rotations come from rope_theta; ignore the stored inverse-frequency buffer.
                     l.ignore("rope.inv_freq");
-                    Denoiser::<Storage>::load(l)
+                    Denoiser::<Lazy>::load(l)
                 },
             ))?;
             let video =
@@ -55,7 +55,7 @@ impl Prepared {
                             l.ignore("encoder");
                             l.ignore("quant_conv");
                             l.ignore("decoder.mask_token");
-                            video::Decoder::<Chips, Storage>::load(l)
+                            video::Decoder::<Chips, Lazy>::load(l)
                         })
                     }),
                 )?;
@@ -66,7 +66,7 @@ impl Prepared {
                             for prefix in ["encoder", "pre_block", "logs_proj", "mean_proj"] {
                                 l.ignore(prefix);
                             }
-                            audio::Decoder::<Chips, Storage>::load(l)
+                            audio::Decoder::<Chips, Lazy>::load(l)
                         })
                     }),
                 )?;

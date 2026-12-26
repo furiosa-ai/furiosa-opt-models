@@ -1,8 +1,8 @@
 //! Host and storage memory markers for model weight trees and runtime-typed tensors.
 //!
-//! - [`Storage`] keeps validated lazy [`Source`] leaf recipes with no materialized weight bytes.
-//! - [`Host`] keeps shared, kernel-laid-out host tensors (`Arc<HostTensor<..>>`).
-//! - [`Delta`] keeps optional [`Source`] leaves parsed from a partial update checkpoint.
+//! - [`Lazy`] weight trees keep validated [`Source`] leaf recipes holding no weight bytes.
+//! - [`Staged`] weight trees keep shared, kernel-laid-out host tensors (`Arc<HostTensor<..>>`).
+//! - [`Delta`] weight trees keep optional [`Source`] leaves of a partial update checkpoint.
 //! - [`Tensor`] carries a runtime [`Dtype`] and shape in [`Storage`], [`Host`], or [`Hbm`].
 //! - A read of a stored tensor goes through a [`TensorView`] of its dtype, shape and bytes.
 
@@ -22,6 +22,7 @@ use furiosa_opt_std::prelude::{
 use tokio::task;
 
 use crate::Error;
+use crate::model::diffusion::block_on;
 
 type LeafReader<D, C, S> =
     Arc<dyn Fn() -> Result<HostTensor<D, m![{ C }, { S }]>, Error> + Send + Sync>;
@@ -87,6 +88,12 @@ impl Dtype {
     }
 }
 
+impl fmt::Display for Dtype {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, formatter)
+    }
+}
+
 /// A stored tensor's values, borrowed with their dtype and shape.
 #[derive(Clone, Debug)]
 pub(crate) struct TensorView<'a> {
@@ -116,8 +123,7 @@ impl<'a> TensorView<'a> {
 }
 
 /// Validated lazy recipe for one leaf tensor, holding no materialized weight bytes.
-// `pub` because `Storage`'s public `Memory` impl names it; its private module keeps it internal.
-pub struct Source<D: MaterializableScalar, C: M + 'static, S: M + 'static> {
+pub(crate) struct Source<D: MaterializableScalar, C: M + 'static, S: M + 'static> {
     read: LeafReader<D, C, S>,
     tie: Option<u64>,
 }
@@ -166,24 +172,32 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> fmt::Debug for Sou
     }
 }
 
-/// Unloaded checkpoint memory: each leaf is a validated lazy `Source` holding no weight bytes.
+/// Checkpoint storage: a model, adapter or tensor whose values still lie in its checkpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Storage;
 
-impl Memory for Storage {
-    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = Source<D, C, S>;
-}
-
-/// Host memory: each leaf is a shared, kernel-laid-out host tensor.
+/// Host memory: a model, adapter or tensor whose values are staged for upload.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Host;
 
-impl Memory for Host {
+/// Weight tree memory of [`Storage`]: each leaf is a validated [`Source`] holding no weight bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Lazy;
+
+impl Memory for Lazy {
+    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = Source<D, C, S>;
+}
+
+/// Weight tree memory of [`Host`]: each leaf is a shared, kernel-laid-out host tensor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Staged;
+
+impl Memory for Staged {
     type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> =
         Arc<HostTensor<D, m![{ C }, { S }]>>;
 }
 
-/// Partial update memory: each leaf is an optional validated [`Source`].
+/// Weight tree memory of a partial update: each leaf is an optional validated [`Source`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Delta;
 
@@ -280,12 +294,9 @@ impl Tensor<Storage> {
 
     /// Copies bytes into a page-locked [`HostBuffer`], refusing a header-only declared tensor.
     pub fn to_host(&self) -> Result<Tensor<Host>, Error> {
-        let bytes = self.bytes().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "tensor is declared without values",
-            )
-        })?;
+        let bytes = self
+            .bytes()
+            .ok_or_else(|| Error::InvalidInput("tensor is declared without values".into()))?;
         let mut host = HostBuffer::zero(bytes.len());
         host.copy_from_slice(bytes);
         Tensor::<Host>::new(Arc::new(host), self.shape.clone(), self.dtype)
@@ -369,7 +380,7 @@ impl Tensor<Host> {
                 &copies
             }
         };
-        let buffer = futures_executor::block_on(task::unconstrained(async {
+        let buffer = block_on(task::unconstrained(async {
             source.to_hbm(&mut device.pdma).await
         }))
         .map_err(device_error)?;
@@ -409,7 +420,7 @@ impl Tensor<Hbm> {
         let source = self.buffer();
         let mut host = vec![0u8; source.size()];
         if !host.is_empty() {
-            futures_executor::block_on(task::unconstrained(async {
+            block_on(task::unconstrained(async {
                 source
                     .slice(0, ..)?
                     .to_host(&mut device.pdma)
@@ -432,11 +443,9 @@ fn check_size(dtype: Dtype, shape: &[usize], size: usize) -> Result<(), Error> {
         .iter()
         .try_fold(dtype.size(), |bytes, &axis| bytes.checked_mul(axis));
     if bytes != Some(size) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{size} bytes do not hold {dtype:?} elements of shape {shape:?}"),
-        )
-        .into());
+        return Err(Error::InvalidInput(format!(
+            "{size} bytes do not hold {dtype} elements of shape {shape:?}"
+        )));
     }
     Ok(())
 }
@@ -495,7 +504,7 @@ mod tests {
             BOOL, U8, I8, U16, I16, U32, I32, U64, I64, F8_E4M3, F8_E5M2, F16, BF16, F32, F64,
         ] {
             let dtype = Dtype::from_safetensors(stored)?;
-            assert_eq!(format!("{dtype:?}"), format!("{stored:?}"));
+            assert_eq!(dtype.to_string(), format!("{stored:?}"));
             assert_eq!(dtype.size(), stored.size());
         }
         Ok(())
@@ -533,12 +542,21 @@ mod tests {
         }
         for (bytes, shape) in [(16, &[3][..]), (8, &[3]), (4, &[0]), (0, &[usize::MAX, 2])] {
             for built in build(bytes, shape, Dtype::I32)? {
-                match built {
-                    Err(Error::Io(error)) => assert_eq!(error.kind(), io::ErrorKind::InvalidInput),
-                    other => panic!("{bytes} bytes of {shape:?}: {other:?}"),
-                }
+                assert!(
+                    matches!(built, Err(Error::InvalidInput(_))),
+                    "{bytes} bytes of {shape:?}: {built:?}"
+                );
             }
         }
         Ok(())
+    }
+
+    /// A tensor declared without values has none to stage.
+    #[test]
+    fn refuses_to_stage_a_declared_tensor() {
+        assert!(matches!(
+            Tensor::<Storage>::declared(Dtype::BF16, vec![2]).to_host(),
+            Err(Error::InvalidInput(_))
+        ));
     }
 }

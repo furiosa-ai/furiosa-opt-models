@@ -13,7 +13,7 @@
 use crate::Error;
 use crate::Hbm;
 use crate::checkpoint::{self, Checkpoint, Load, Transfer};
-use crate::tensor::{Dtype, Host, Storage, alias};
+use crate::tensor::{Dtype, Host, Lazy, Staged, Storage, alias};
 use furiosa_opt_kernels::modules::lora::RANK;
 use furiosa_opt_std::prelude::*;
 use serde_json::Value;
@@ -199,10 +199,10 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
 pub(super) fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, Error>
 where
     T: Transfer<In<Hbm> = T>,
-    T::In<Storage>: Load,
+    T::In<Lazy>: Load,
 {
     let source = scaled(checkpoint)?;
-    let staged = checkpoint::load::<T::In<Storage>>(&source)?;
+    let staged = checkpoint::load::<T::In<Lazy>>(&source)?;
     checkpoint::to_hbm::<T>(&staged, device)
 }
 
@@ -222,7 +222,7 @@ trait ErasedAdapter: Send + Sync {
 
 enum AdapterState<T: Transfer> {
     Storage(Checkpoint),
-    Host(T::In<Host>),
+    Host(T::In<Staged>),
     Hbm(T),
 }
 
@@ -234,8 +234,8 @@ struct OpaqueHbm<A>(A);
 impl<T> ErasedAdapter for TypedAdapter<T>
 where
     T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
-    T::In<Storage>: Load,
-    T::In<Host>: Send + Sync + 'static,
+    T::In<Lazy>: Load,
+    T::In<Staged>: Send + Sync + 'static,
 {
     fn memory(&self) -> &'static str {
         match &self.0 {
@@ -250,7 +250,7 @@ where
             unreachable!("storage memory holds a checkpoint");
         };
         let source = scaled(checkpoint)?;
-        let staged = checkpoint::load::<T::In<Storage>>(&source)?;
+        let staged = checkpoint::load::<T::In<Lazy>>(&source)?;
         let tree = checkpoint::to_host::<T>(&staged)?;
         Ok(Arc::new(Self(AdapterState::Host(tree))))
     }
@@ -356,8 +356,8 @@ impl Adapter<Storage> {
     pub(super) fn open_typed<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
     where
         T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
-        T::In<Storage>: Load,
-        T::In<Host>: Send + Sync + 'static,
+        T::In<Lazy>: Load,
+        T::In<Staged>: Send + Sync + 'static,
     {
         let _ = LoraConfig::try_from(checkpoint.config())?;
         Ok(Self {
@@ -406,8 +406,8 @@ impl Adapter<Hbm> {
     pub(super) fn from_typed<T>(tree: T) -> Self
     where
         T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
-        T::In<Storage>: Load,
-        T::In<Host>: Send + Sync + 'static,
+        T::In<Lazy>: Load,
+        T::In<Staged>: Send + Sync + 'static,
     {
         Self {
             backing: Arc::new(TypedAdapter::<T>(AdapterState::Hbm(tree))),

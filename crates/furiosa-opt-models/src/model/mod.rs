@@ -73,10 +73,8 @@ impl<T> HbmWeights<T> {
         })
     }
 
-    pub(crate) fn overwrite(
-        &mut self,
-        write: impl FnOnce(&mut T) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    /// Refuses torn weights and weights another handle shares, which no overwrite may write.
+    pub(crate) fn check_exclusive(&self) -> Result<(), Error> {
         self.check()?;
         if Arc::strong_count(&self.ownership) > 1 {
             return Err(Error::InvalidData {
@@ -84,6 +82,16 @@ impl<T> HbmWeights<T> {
                 reason: "HBM weights are shared with another handle; use replace instead".into(),
             });
         }
+        Ok(())
+    }
+
+    /// Writes the weights in place. An error of `write` poisons them, so `write` only transfers:
+    /// its caller parses the update before this call.
+    pub(crate) fn overwrite(
+        &mut self,
+        write: impl FnOnce(&mut T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.check_exclusive()?;
         write(&mut self.inner).inspect_err(|_| self.poisoned = true)
     }
 }

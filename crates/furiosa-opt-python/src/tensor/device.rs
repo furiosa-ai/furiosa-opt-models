@@ -361,7 +361,7 @@ fn owner_index(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::tests::context;
     use pyo3::types::PyDict;

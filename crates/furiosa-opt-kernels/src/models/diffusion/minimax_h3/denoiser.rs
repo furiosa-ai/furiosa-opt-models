@@ -72,7 +72,7 @@ pub(super) type Readout<X> = Named<
 >;
 
 /// Loads the paired head's common weights once while preserving its execution types.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct TiedHeads<T>(pub T);
 
 impl<T> TiedHeads<T> {
@@ -86,7 +86,7 @@ impl<T> TiedHeads<T> {
 /// Owning composition of the stages; all weight names stay relative to the transformer root.
 /// Callers borrow the children for separately launched embeddings, blocks and heads,
 /// including TeaCache's first-block probe, from this one weight tree.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct Model<Embeddings, Refiner, Blocks, Heads> {
     pub embeddings: Embeddings,
     pub refiner: Refiner,

@@ -6,7 +6,7 @@ use crate::checkpoint::{self, Checkpoint, Load, Transfer};
 use crate::model::decoder::Rows;
 use crate::model::{HbmWeights, forward};
 use crate::registry::ErasedEncoder;
-use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias};
+use crate::tensor::{Delta, Dtype, Lazy, Staged, Tensor, alias};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::vision_language::media as encoder_model;
 use furiosa_opt_kernels::ops::index::copy;
@@ -60,9 +60,9 @@ where
         + Send
         + Sync
         + 'static,
-    E::In<Storage>: Load,
+    E::In<Lazy>: Load,
     E::In<Delta>: Load,
-    E::In<Host>: Send + Sync + 'static,
+    E::In<Staged>: Send + Sync + 'static,
     for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
     for<'a, 'x, 's> E::In<&'a Hbm>: Module<VisionInput<'x, 's, E, <E as encoder_model::Vision>::SmallRows>, Output = ()>
         + Module<VisionInput<'x, 's, E, <E as encoder_model::Vision>::LargeRows>, Output = ()>,
@@ -102,9 +102,9 @@ where
         + Send
         + Sync
         + 'static,
-    E::In<Storage>: Load,
+    E::In<Lazy>: Load,
     E::In<Delta>: Load,
-    E::In<Host>: Send + Sync + 'static,
+    E::In<Staged>: Send + Sync + 'static,
     for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
     for<'a, 'x, 's> E::In<&'a Hbm>: Module<AudioInput<'x, 's, E, <E as encoder_model::Audio>::SmallRows>, Output = ()>
         + Module<AudioInput<'x, 's, E, <E as encoder_model::Audio>::LargeRows>, Output = ()>,
@@ -134,7 +134,7 @@ where
 
 enum EncoderState<E: Transfer> {
     Storage(Checkpoint),
-    Host(E::In<Host>),
+    Host(E::In<Staged>),
     Hbm(HbmWeights<E>),
 }
 
@@ -159,9 +159,9 @@ impl<E: Transfer, I> TypedEncoder<E, I> {
 impl<E, I> ErasedEncoder<I> for TypedEncoder<E, I>
 where
     E: encoder_model::Encoder + Transfer<In<Hbm> = E> + Send + Sync + 'static,
-    E::In<Storage>: Load,
+    E::In<Lazy>: Load,
     E::In<Delta>: Load,
-    E::In<Host>: Send + Sync + 'static,
+    E::In<Staged>: Send + Sync + 'static,
     I: 'static,
 {
     fn input_width(&self) -> usize {
@@ -175,7 +175,7 @@ where
     fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedEncoder<I>>, Error> {
         let encoder = match (&self.state, device) {
             (EncoderState::Storage(checkpoint), None) => {
-                let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, self.scope)?;
+                let storage = checkpoint::load_at::<E::In<Lazy>>(checkpoint, self.scope)?;
                 checkpoint::to_host::<E>(&storage)?
             }
             (EncoderState::Hbm(weights), Some(device)) => {
@@ -189,7 +189,7 @@ where
     fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<I>>, Error> {
         let encoder = match &self.state {
             EncoderState::Storage(checkpoint) => {
-                let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, self.scope)?;
+                let storage = checkpoint::load_at::<E::In<Lazy>>(checkpoint, self.scope)?;
                 checkpoint::to_hbm::<E>(&storage, device)?
             }
             EncoderState::Host(encoder) => checkpoint::upload::<E>(encoder, device)?,
@@ -230,10 +230,11 @@ where
                 *encoder = checkpoint::replace_host::<E>(encoder, &patch)?;
                 Ok(())
             }
-            (EncoderState::Hbm(weights), Some(device)) => weights.overwrite(|encoder| {
+            (EncoderState::Hbm(weights), Some(device)) => {
+                weights.check_exclusive()?;
                 let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, scope)?;
-                checkpoint::overwrite::<E>(encoder, &patch, device)
-            }),
+                weights.overwrite(|encoder| checkpoint::overwrite::<E>(encoder, &patch, device))
+            }
             _ => unreachable!("overwrite expects Host without a device or Hbm with a device"),
         }
     }
@@ -282,7 +283,7 @@ where
         )?;
         let patches = (images.iter())
             .map(Image::patches::<Symbol<<E as encoder_model::Vision>::Patch>>)
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         let counts: Vec<_> = patches.iter().map(Rows::len).collect();
         let packed = launches(
             counts.iter().copied(),
@@ -326,7 +327,7 @@ where
     Box::pin(async move {
         let frames = (clips.iter())
             .map(Clip::frames::<Symbol<<E as encoder_model::Audio>::Samples>>)
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         let counts: Vec<_> = frames.iter().map(Rows::len).collect();
         let packed = launches(
             counts.iter().copied(),
@@ -574,12 +575,82 @@ fn output_tensors<Text: M>(
 #[cfg(test)]
 mod tests {
     use super::super::plan::launches;
-    use super::{keep_rows, output_buffers, output_tensors};
+    use super::{
+        EncoderState, Image, TypedEncoder, encoder_model, keep_rows, output_buffers, output_tensors,
+    };
     use crate::Error;
+    use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer};
     use crate::model::decoder::Rows;
+    use crate::registry::ErasedEncoder;
     use crate::tensor::Dtype;
+    use furiosa_opt_kernels::tensor::memory::Memory;
+    use furiosa_opt_kernels::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
     use std::io;
+
+    axes![Width = 8];
+    type Weight = HbmTensor<f32, Chip, m![Width]>;
+
+    /// An encoder of one weight, which no test launches.
+    struct Single<W = Weight>(W);
+
+    impl encoder_model::Encoder for Single {
+        type Text = Width;
+    }
+
+    impl<W: Load> Load for Single<W> {
+        fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+            W::load(loader).map(Self)
+        }
+    }
+
+    impl Transfer for Single {
+        type In<X: Memory> = Single<<Weight as Transfer>::In<X>>;
+
+        fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+            from: &'a Self::In<From>,
+            op: &mut O,
+            path: &mut Path,
+        ) -> Result<Self::In<To>, Error> {
+            <Weight as Transfer>::map::<From, To, O>(&from.0, op, path).map(Single)
+        }
+
+        fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
+            target: &mut Self::In<Target>,
+            patch: &'a Self::In<Patch>,
+            op: &mut O,
+            path: &mut Path,
+        ) -> Result<(), Error> {
+            <Weight as Transfer>::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
+        }
+    }
+
+    /// A delta refused before any transfer leaves the HBM weights readable and writable.
+    #[test]
+    fn a_refused_delta_does_not_poison_hbm_weights() -> Result<(), Error> {
+        let checkpoint = |len: usize| {
+            let mut checkpoint = Checkpoint::default();
+            let bytes = vec![0; len * size_of::<f32>()];
+            checkpoint.insert("weight", Dtype::F32, &[len], bytes)?;
+            Ok::<_, Error>(checkpoint)
+        };
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let valid = checkpoint(Width::SIZE)?;
+        let mut encoder = TypedEncoder::<Single, Image> {
+            state: EncoderState::Storage(valid.clone()),
+            scope: "weight",
+            input_width: Width::SIZE,
+            embed: |_, _, _| unreachable!("no input is embedded"),
+        }
+        .to_hbm(&mut device)?;
+
+        assert!(matches!(
+            encoder.overwrite(Some(&mut device), &checkpoint(Width::SIZE / 2)?),
+            Err(Error::InvalidData { name, .. }) if name == "weight"
+        ));
+        encoder.to_host(Some(&mut device))?;
+        encoder.overwrite(Some(&mut device), &valid)
+    }
 
     #[test]
     fn skips_launch_for_zero_rows() -> Result<(), Error> {

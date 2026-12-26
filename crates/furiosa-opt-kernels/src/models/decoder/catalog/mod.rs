@@ -7,7 +7,7 @@
 //!   then runs the body on the call's tokens.
 //! - A causal model has no call of its own: its body runs, then its head reads the kept rows.
 
-use std::marker::PhantomData;
+use std::{fmt, marker::PhantomData};
 
 use super::qwen3::Qwen3ForCausalLM;
 use crate::Module;
@@ -295,6 +295,18 @@ pub struct ForCausalLM<G: Geometry, Model, Head, P = form::Affine> {
     pub lm_head: Head,
 }
 
+impl<G: Geometry, Model: fmt::Debug, Head: fmt::Debug, P> fmt::Debug
+    for ForCausalLM<G, Model, Head, P>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ForCausalLM")
+            .field("model", &self.model)
+            .field("lm_head", &self.lm_head)
+            .finish()
+    }
+}
+
 /// The base model of size `G` whose projections hold form `P`: the body, and the constants that
 /// prepare each call's attention context.
 #[derive(DeviceSend)]
@@ -306,6 +318,18 @@ pub struct Model<G: Geometry, Body, Rotary, P = form::Affine> {
     pub rotary_emb: Rotary,
 }
 
+impl<G: Geometry, Body: fmt::Debug, Rotary: fmt::Debug, P> fmt::Debug
+    for Model<G, Body, Rotary, P>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Model")
+            .field("body", &self.body)
+            .field("rotary_emb", &self.rotary_emb)
+            .finish()
+    }
+}
+
 /// A sequence classifier of size `G` whose projections hold form `P`: the base model, then the
 /// scores of its last row.
 #[derive(DeviceSend)]
@@ -315,6 +339,18 @@ pub struct ForSequenceClassification<G: Geometry, Model, Score, P = form::Affine
     pub form: PhantomData<P>,
     pub model: Model,
     pub score: Score,
+}
+
+impl<G: Geometry, Model: fmt::Debug, Score: fmt::Debug, P> fmt::Debug
+    for ForSequenceClassification<G, Model, Score, P>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ForSequenceClassification")
+            .field("model", &self.model)
+            .field("score", &self.score)
+            .finish()
+    }
 }
 
 impl<G: Geometry, Model, Projection, Select, P>

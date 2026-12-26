@@ -17,7 +17,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, TryLockError};
 
 pub(super) mod diffusion;
 pub(crate) use diffusion::Diffusion;
@@ -163,15 +163,23 @@ impl<T: Placed> ModelMemory<T> {
         PyTypeError::new_err(format!("{} {detail}", T::KIND)).into()
     }
 
-    fn with_config<R>(&self, read: impl FnOnce(&T::Config) -> R) -> R {
+    /// The model in `inner`, for a thread that holds the GIL: while another thread overwrites the
+    /// model, this one waits for it without the GIL.
+    fn read<'a, M: Send + Sync>(inner: &'a RwLock<M>, py: Python<'_>) -> RwLockReadGuard<'a, M> {
+        loop {
+            match inner.try_read() {
+                Ok(model) => return model,
+                Err(TryLockError::Poisoned(model)) => return model.into_inner(),
+                Err(TryLockError::WouldBlock) => py.detach(|| drop(inner.read())),
+            }
+        }
+    }
+
+    fn with_config<R>(&self, py: Python<'_>, read: impl FnOnce(&T::Config) -> R) -> R {
         match self {
             Self::Storage(model) => read(T::storage_config(model)),
-            Self::Host(inner) => read(T::host_config(
-                &inner.read().unwrap_or_else(PoisonError::into_inner),
-            )),
-            Self::Hbm { inner, .. } => read(T::hbm_config(
-                &inner.read().unwrap_or_else(PoisonError::into_inner),
-            )),
+            Self::Host(inner) => read(T::host_config(&Self::read(inner, py))),
+            Self::Hbm { inner, .. } => read(T::hbm_config(&Self::read(inner, py))),
         }
     }
 
@@ -290,17 +298,11 @@ impl<M> Adapted for models::Classifier<M> {
 }
 
 impl<T: Placed<Storage: Adapted, Host: Adapted, Hbm: Adapted>> ModelMemory<T> {
-    fn adapters(&self) -> Option<AdapterSpec> {
+    fn adapters(&self, py: Python<'_>) -> Option<AdapterSpec> {
         match self {
             Self::Storage(model) => model.adapters(),
-            Self::Host(inner) => inner
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .adapters(),
-            Self::Hbm { inner, .. } => inner
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .adapters(),
+            Self::Host(inner) => Self::read(inner, py).adapters(),
+            Self::Hbm { inner, .. } => Self::read(inner, py).adapters(),
         }
     }
 }
@@ -441,74 +443,74 @@ impl Decoder {
 
     /// The upstream architecture name the decoder implements.
     #[getter]
-    fn architecture(&self) -> &'static str {
-        self.0.with_config(|config| config.architecture)
+    fn architecture(&self, py: Python<'_>) -> &'static str {
+        self.0.with_config(py, |config| config.architecture)
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
-    fn size(&self) -> &'static str {
-        self.0.with_config(|config| config.size)
+    fn size(&self, py: Python<'_>) -> &'static str {
+        self.0.with_config(py, |config| config.size)
     }
 
     /// The dtype of the projection weights.
     #[getter]
-    fn precision(&self) -> Element {
-        self.0.with_config(|config| Element(config.precision))
+    fn precision(&self, py: Python<'_>) -> Element {
+        self.0.with_config(py, |config| Element(config.precision))
     }
 
     /// The chips the model runs on.
     #[getter]
-    fn chips(&self) -> usize {
-        self.0.with_config(|config| config.chips)
+    fn chips(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.chips)
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
-    fn kv_cache(&self) -> Element {
-        self.0.with_config(|config| Element(config.kv_cache))
+    fn kv_cache(&self, py: Python<'_>) -> Element {
+        self.0.with_config(py, |config| Element(config.kv_cache))
     }
 
     /// The cache the model's calls read.
     #[getter]
-    fn cache(&self) -> CacheSpec {
-        self.0.with_config(CacheSpec::of)
+    fn cache(&self, py: Python<'_>) -> CacheSpec {
+        self.0.with_config(py, CacheSpec::of)
     }
 
     /// Positions a request reaches at most: the context the model attends.
     #[getter]
-    fn window(&self) -> usize {
-        self.0.with_config(|config| config.limits.window)
+    fn window(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.limits.window)
     }
 
     /// Rows of one call at most, across its requests.
     #[getter]
-    fn rows(&self) -> usize {
-        self.0.with_config(|config| config.limits.rows)
+    fn rows(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.limits.rows)
     }
 
     /// Multi-row requests per call, or None when only the row budget applies.
     #[getter]
-    fn prompt_slots(&self) -> Option<usize> {
-        self.0.with_config(|config| config.limits.prompt_slots)
+    fn prompt_slots(&self, py: Python<'_>) -> Option<usize> {
+        self.0.with_config(py, |config| config.limits.prompt_slots)
     }
 
     /// What a call returns of each kept row.
     #[getter]
-    fn output(&self) -> Output {
-        self.0.with_config(|config| config.output.into())
+    fn output(&self, py: Python<'_>) -> Output {
+        self.0.with_config(py, |config| config.output.into())
     }
 
     /// Number of score labels when this decoder has a sequence score head, or None.
     #[getter]
-    fn num_labels(&self) -> Option<usize> {
-        self.0.with_config(|config| config.num_labels)
+    fn num_labels(&self, py: Python<'_>) -> Option<usize> {
+        self.0.with_config(py, |config| config.num_labels)
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
-    fn adapters(&self) -> Option<AdapterSpec> {
-        self.0.adapters()
+    fn adapters(&self, py: Python<'_>) -> Option<AdapterSpec> {
+        self.0.adapters(py)
     }
 
     /// Stage this decoder's weights from `Storage` or download them from `Hbm` into host memory.
@@ -640,68 +642,68 @@ impl CausalLM {
 
     /// The upstream architecture name the causal language model implements.
     #[getter]
-    fn architecture(&self) -> &'static str {
-        self.0.with_config(|config| config.architecture)
+    fn architecture(&self, py: Python<'_>) -> &'static str {
+        self.0.with_config(py, |config| config.architecture)
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
-    fn size(&self) -> &'static str {
-        self.0.with_config(|config| config.size)
+    fn size(&self, py: Python<'_>) -> &'static str {
+        self.0.with_config(py, |config| config.size)
     }
 
     /// The dtype of the projection weights.
     #[getter]
-    fn precision(&self) -> Element {
-        self.0.with_config(|config| Element(config.precision))
+    fn precision(&self, py: Python<'_>) -> Element {
+        self.0.with_config(py, |config| Element(config.precision))
     }
 
     /// The chips the model runs on.
     #[getter]
-    fn chips(&self) -> usize {
-        self.0.with_config(|config| config.chips)
+    fn chips(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.chips)
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
-    fn kv_cache(&self) -> Element {
-        self.0.with_config(|config| Element(config.kv_cache))
+    fn kv_cache(&self, py: Python<'_>) -> Element {
+        self.0.with_config(py, |config| Element(config.kv_cache))
     }
 
     /// The cache the model's calls read.
     #[getter]
-    fn cache(&self) -> CacheSpec {
-        self.0.with_config(CacheSpec::of)
+    fn cache(&self, py: Python<'_>) -> CacheSpec {
+        self.0.with_config(py, CacheSpec::of)
     }
 
     /// Positions a sequence reaches at most: the context the model attends.
     #[getter]
-    fn window(&self) -> usize {
-        self.0.with_config(|config| config.limits.window)
+    fn window(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.limits.window)
     }
 
     /// Rows of one call at most, across its sequences.
     #[getter]
-    fn rows(&self) -> usize {
-        self.0.with_config(|config| config.limits.rows)
+    fn rows(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.limits.rows)
     }
 
     /// Multi-row sequences per call, or None when only the row budget applies.
     #[getter]
-    fn prompt_slots(&self) -> Option<usize> {
-        self.0.with_config(|config| config.limits.prompt_slots)
+    fn prompt_slots(&self, py: Python<'_>) -> Option<usize> {
+        self.0.with_config(py, |config| config.limits.prompt_slots)
     }
 
     /// What a call returns of each kept row.
     #[getter]
-    fn output(&self) -> Output {
-        self.0.with_config(|config| config.output.into())
+    fn output(&self, py: Python<'_>) -> Output {
+        self.0.with_config(py, |config| config.output.into())
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
-    fn adapters(&self) -> Option<AdapterSpec> {
-        self.0.adapters()
+    fn adapters(&self, py: Python<'_>) -> Option<AdapterSpec> {
+        self.0.adapters(py)
     }
 
     /// Stage this causal language model's weights from `Storage` or download them from `Hbm` into
@@ -831,76 +833,76 @@ impl Classifier {
 
     /// The upstream architecture name the sequence classifier implements.
     #[getter]
-    fn architecture(&self) -> &'static str {
-        self.0.with_config(|config| config.architecture)
+    fn architecture(&self, py: Python<'_>) -> &'static str {
+        self.0.with_config(py, |config| config.architecture)
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
-    fn size(&self) -> &'static str {
-        self.0.with_config(|config| config.size)
+    fn size(&self, py: Python<'_>) -> &'static str {
+        self.0.with_config(py, |config| config.size)
     }
 
     /// The dtype of the projection weights.
     #[getter]
-    fn precision(&self) -> Element {
-        self.0.with_config(|config| Element(config.precision))
+    fn precision(&self, py: Python<'_>) -> Element {
+        self.0.with_config(py, |config| Element(config.precision))
     }
 
     /// The chips the model runs on.
     #[getter]
-    fn chips(&self) -> usize {
-        self.0.with_config(|config| config.chips)
+    fn chips(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.chips)
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
-    fn kv_cache(&self) -> Element {
-        self.0.with_config(|config| Element(config.kv_cache))
+    fn kv_cache(&self, py: Python<'_>) -> Element {
+        self.0.with_config(py, |config| Element(config.kv_cache))
     }
 
     /// The cache the model's calls read.
     #[getter]
-    fn cache(&self) -> CacheSpec {
-        self.0.with_config(CacheSpec::of)
+    fn cache(&self, py: Python<'_>) -> CacheSpec {
+        self.0.with_config(py, CacheSpec::of)
     }
 
     /// Positions a sequence reaches at most: the context the model attends.
     #[getter]
-    fn window(&self) -> usize {
-        self.0.with_config(|config| config.limits.window)
+    fn window(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.limits.window)
     }
 
     /// Rows of one call at most, across its sequences.
     #[getter]
-    fn rows(&self) -> usize {
-        self.0.with_config(|config| config.limits.rows)
+    fn rows(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.limits.rows)
     }
 
     /// Multi-row sequences per call, or None when only the row budget applies.
     #[getter]
-    fn prompt_slots(&self) -> Option<usize> {
-        self.0.with_config(|config| config.limits.prompt_slots)
+    fn prompt_slots(&self, py: Python<'_>) -> Option<usize> {
+        self.0.with_config(py, |config| config.limits.prompt_slots)
     }
 
     /// What a call returns of each kept row.
     #[getter]
-    fn output(&self) -> Output {
-        self.0.with_config(|config| config.output.into())
+    fn output(&self, py: Python<'_>) -> Output {
+        self.0.with_config(py, |config| config.output.into())
     }
 
     /// Number of score labels.
     #[getter]
-    fn num_labels(&self) -> usize {
+    fn num_labels(&self, py: Python<'_>) -> usize {
         self.0
-            .with_config(|config| config.num_labels)
+            .with_config(py, |config| config.num_labels)
             .expect("classifier has num_labels")
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
-    fn adapters(&self) -> Option<AdapterSpec> {
-        self.0.adapters()
+    fn adapters(&self, py: Python<'_>) -> Option<AdapterSpec> {
+        self.0.adapters(py)
     }
 
     /// Stage this sequence classifier's weights from `Storage` or download them from `Hbm` into
@@ -1003,20 +1005,20 @@ impl Vision {
 
     /// The number of BF16 values in each image or video patch row.
     #[getter]
-    fn input_width(&self) -> usize {
-        self.0.with_config(|config| config.input)
+    fn input_width(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.input)
     }
 
     /// The number of BF16 values in each output row.
     #[getter]
-    fn output_width(&self) -> usize {
-        self.0.with_config(|config| config.output)
+    fn output_width(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.output)
     }
 
     /// The chips the vision encoder runs on.
     #[getter]
-    fn chips(&self) -> usize {
-        self.0.with_config(|config| config.chips)
+    fn chips(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.chips)
     }
 
     /// Stage this vision encoder's weights from `Storage` or download them from `Hbm` into host
@@ -1134,20 +1136,20 @@ impl Audio {
 
     /// The number of BF16 values in each audio frame.
     #[getter]
-    fn input_width(&self) -> usize {
-        self.0.with_config(|config| config.input)
+    fn input_width(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.input)
     }
 
     /// The number of BF16 values in each output row.
     #[getter]
-    fn output_width(&self) -> usize {
-        self.0.with_config(|config| config.output)
+    fn output_width(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.output)
     }
 
     /// The chips the audio encoder runs on.
     #[getter]
-    fn chips(&self) -> usize {
-        self.0.with_config(|config| config.chips)
+    fn chips(&self, py: Python<'_>) -> usize {
+        self.0.with_config(py, |config| config.chips)
     }
 
     /// Stage this audio encoder's weights from `Storage` or download them from `Hbm` into host

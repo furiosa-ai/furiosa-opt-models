@@ -1,7 +1,7 @@
 //! Stage-1 leaf parsers (`Source`, `Option<Source>`) and Stage-2 leaf & stacked-layer transfers.
 //!
 //! - Stage 1 validates checkpoint headers without copying bytes and records tie groups.
-//! - Stage 2 streams `Storage -> Hbm` one leaf at a time, performs direct PDMA for `Host <-> Hbm`,
+//! - Stage 2 streams `Lazy -> Hbm` one leaf at a time, performs direct PDMA for `Staged <-> Hbm`,
 //!   deduplicates tied leaves through [`TieCache`], and manages contiguous `StackedTensor`
 //!   backings for rolled layer stacks.
 
@@ -19,7 +19,8 @@ use tokio::task;
 
 use super::{LeafOp, Load, Loader, PatchOp, Path, Transfer};
 use crate::Error;
-use crate::tensor::{Delta, Host, Source, Storage};
+use crate::model::diffusion::block_on;
+use crate::tensor::{Delta, Lazy, Source, Staged};
 
 /// Stage 1: validates the tensor or config at `loader`'s current name and captures a lazy
 /// [`Source`], resolving tied leaves through `loader`'s tie table.
@@ -199,7 +200,7 @@ pub(crate) fn host_to_hbm<D: MaterializableScalar, C: M, S: M>(
     path: &str,
 ) -> Result<HbmTensor<D, C, S>, Error> {
     let transfer = host.to_hbm::<C, S>(&mut device.pdma).into_future();
-    futures_executor::block_on(task::unconstrained(transfer)).map_err(|source| Error::Device {
+    block_on(task::unconstrained(transfer)).map_err(|source| Error::Device {
         path: path.into(),
         source,
     })
@@ -216,7 +217,7 @@ pub(crate) fn write_hbm<D: MaterializableScalar, C: M, S: M>(
         .to_hbm::<C, S>(&mut device.pdma)
         .output(into)
         .into_future();
-    futures_executor::block_on(task::unconstrained(write)).map_err(|source| Error::Device {
+    block_on(task::unconstrained(write)).map_err(|source| Error::Device {
         path: path.into(),
         source,
     })
@@ -231,7 +232,7 @@ pub(crate) fn hbm_to_host<D: MaterializableScalar, C: M, S: M>(
     let read = hbm
         .to_host::<m![{ C }, { S }]>(&mut device.pdma)
         .into_future();
-    futures_executor::block_on(task::unconstrained(read))
+    block_on(task::unconstrained(read))
         .map(Arc::new)
         .map_err(|source| Error::Device {
             path: path.into(),
@@ -273,7 +274,7 @@ fn copy_hbm_into<D: MaterializableScalar, C: M, S: M>(
         let host = src.to_host::<m![{ C }, { S }]>(&mut device.pdma).await?;
         host.to_hbm::<C, S>(&mut device.pdma).output(dst).await
     };
-    futures_executor::block_on(task::unconstrained(transfer)).map_err(|source| Error::Device {
+    block_on(task::unconstrained(transfer)).map_err(|source| Error::Device {
         path: path.into(),
         source,
     })
@@ -324,7 +325,7 @@ impl StorageToHost {
     }
 }
 
-impl<'a> LeafOp<'a, Storage, Host> for StorageToHost {
+impl<'a> LeafOp<'a, Lazy, Staged> for StorageToHost {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         from: &'a Source<D, C, S>,
@@ -373,7 +374,7 @@ impl<'d> StorageToHbm<'d> {
     }
 }
 
-impl<'a> LeafOp<'a, Storage, Hbm> for StorageToHbm<'_> {
+impl<'a> LeafOp<'a, Lazy, Hbm> for StorageToHbm<'_> {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         from: &'a Source<D, C, S>,
@@ -414,7 +415,7 @@ impl<'d> HostToHbm<'d> {
     }
 }
 
-impl<'a> LeafOp<'a, Host, Hbm> for HostToHbm<'_> {
+impl<'a> LeafOp<'a, Staged, Hbm> for HostToHbm<'_> {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         from: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
@@ -462,7 +463,7 @@ impl<'d> HbmToHost<'d> {
     }
 }
 
-impl<'a> LeafOp<'a, Hbm, Host> for HbmToHost<'_> {
+impl<'a> LeafOp<'a, Hbm, Staged> for HbmToHost<'_> {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         from: &'a HbmTensor<D, C, S>,
@@ -511,7 +512,7 @@ impl<'a> LeafOp<'a, Hbm, &'a Hbm> for BorrowOp {
 
 pub(super) struct BorrowHostOp;
 
-impl<'a> LeafOp<'a, Host, &'a Host> for BorrowHostOp {
+impl<'a> LeafOp<'a, Staged, &'a Staged> for BorrowHostOp {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         from: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
@@ -554,7 +555,7 @@ impl<'a> LeafOp<'a, Hbm, Hbm> for CloneHbmOp {
 
 pub(super) struct CloneHostOp;
 
-impl<'a> LeafOp<'a, Host, Host> for CloneHostOp {
+impl<'a> LeafOp<'a, Staged, Staged> for CloneHostOp {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         from: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
@@ -690,7 +691,7 @@ pub(super) struct OverwriteHost {
     stage: StorageToHost,
 }
 
-impl<'a> PatchOp<'a, Host, Delta> for OverwriteHost {
+impl<'a> PatchOp<'a, Staged, Delta> for OverwriteHost {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         target: &mut Arc<HostTensor<D, m![{ C }, { S }]>>,

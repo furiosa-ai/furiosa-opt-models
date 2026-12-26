@@ -12,7 +12,6 @@ use crate::{Error, Hbm};
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
 use std::fmt;
-use std::io;
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::{Mutex, PoisonError};
@@ -139,8 +138,8 @@ impl Spec {
 
     /// Bytes one layer of each group occupies for `blocks` blocks. Refuses no blocks, a
     /// group of no pool, a pool of empty blocks, and a page whose byte offset passes I32.
-    fn sizes(&self, blocks: usize) -> io::Result<Vec<usize>> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    fn sizes(&self, blocks: usize) -> Result<Vec<usize>, Error> {
+        let invalid = |message: &str| Error::InvalidInput(message.into());
         if blocks == 0 {
             return Err(invalid("cache blocks must be positive"));
         }
@@ -201,20 +200,16 @@ impl Cache {
             let count = group.layers.len();
             if group.kind == Kind::Paged && count > 1 {
                 // A layer entry offsets an indexed DMA from a single, constant-stride block table.
-                let bytes = size.checked_mul(count).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "paged cache size overflow")
-                })?;
-                let backing = HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?;
+                let bytes = size
+                    .checked_mul(count)
+                    .ok_or_else(|| Error::InvalidInput("paged cache size overflow".into()))?;
+                let backing = HbmBuffer::alloc(device, bytes).map_err(device_error)?;
                 for start in (0..bytes).step_by(size) {
-                    layers.push(
-                        backing
-                            .alias(start..start + size)
-                            .map_err(io::Error::other)?,
-                    );
+                    layers.push(backing.alias(start..start + size).map_err(device_error)?);
                 }
             } else {
                 for _ in 0..count {
-                    layers.push(HbmBuffer::alloc(device, size).map_err(io::Error::other)?);
+                    layers.push(HbmBuffer::alloc(device, size).map_err(device_error)?);
                 }
             }
         }
@@ -268,11 +263,7 @@ impl Cache {
         let mut slot = self.views.lock().unwrap_or_else(PoisonError::into_inner);
         let views = match mem::replace(&mut *slot, Views::Lent) {
             Views::Lent => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cache is already borrowed",
-                )
-                .into());
+                return Err(Error::InvalidInput("cache is already borrowed".into()));
             }
             Views::Free(views) => views.downcast::<V>().ok(),
             Views::Empty => None,
@@ -283,6 +274,13 @@ impl Cache {
             lent.views = Some(Box::new(build(&self.layers)?));
         }
         Ok(lent)
+    }
+}
+
+pub(super) fn device_error(source: furiosa_opt_std::Error) -> Error {
+    Error::Device {
+        path: "cache".into(),
+        source,
     }
 }
 
@@ -402,7 +400,7 @@ mod tests {
         ];
         for (spec, blocks, message) in cases {
             let error = spec.sizes(blocks).expect_err(message);
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{message}");
+            assert!(matches!(error, Error::InvalidInput(_)), "{message}");
             assert_eq!(error.to_string(), message);
         }
         assert!(paged(64, 0..1).sizes(1 << 25).is_ok());
@@ -415,11 +413,10 @@ mod tests {
         let cache = detached();
         let mut lent = cache.lend(|_| Ok(7u8))?;
         *lent += 1;
-        let Some(Error::Io(error)) = cache.lend(|_| Ok(0u8)).err() else {
+        let Some(Error::InvalidInput(reason)) = cache.lend(|_| Ok(0u8)).err() else {
             panic!("a lent cache is refused");
         };
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(error.to_string(), "cache is already borrowed");
+        assert_eq!(reason, "cache is already borrowed");
         drop(lent);
         let built = |_: &[HbmBuffer]| -> Result<u8, Error> { unreachable!("the views exist") };
         assert_eq!(*cache.lend(built)?, 8);
@@ -436,7 +433,7 @@ mod tests {
             pes: 8,
         });
         let rows = Tensor::<Hbm>::new(
-            HbmBuffer::alloc(&device, 64).map_err(io::Error::other)?,
+            HbmBuffer::alloc(&device, 64).map_err(device_error)?,
             vec![2, 16],
             Dtype::BF16,
         )?;
@@ -566,7 +563,7 @@ mod tests {
         assert_eq!(cache.bytes(), 3 * 2 * 64);
         assert!(matches!(
             Cache::new(&device, &spec, 0),
-            Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
+            Err(Error::InvalidInput(_))
         ));
         Ok(())
     }

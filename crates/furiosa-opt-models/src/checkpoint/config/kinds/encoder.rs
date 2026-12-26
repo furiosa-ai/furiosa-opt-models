@@ -1,6 +1,6 @@
 //! Hugging Face configuration schemas and [`Family`] implementations for encoder model families.
 
-pub mod bert {
+pub(crate) mod bert {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::ops::pointwise::activation::Activation;
     use serde::{Deserialize, de::IgnoredAny};
@@ -8,7 +8,7 @@ pub mod bert {
 
     /// Prediction contract selected by the checkpoint's caller.
     #[derive(Clone, Copy)]
-    pub enum Head {
+    pub(crate) enum Head {
         /// Hidden features, with a pooler when its checkpoint weights exist.
         Hidden,
         /// Masked-token vocabulary logits.
@@ -21,7 +21,7 @@ pub mod bert {
 
     /// Parsed encoder geometry and prediction-head settings.
     #[derive(Clone)]
-    pub struct Config {
+    pub(crate) struct Config {
         /// Requested prediction contract.
         pub head: Head,
         /// Hidden feature width.
@@ -62,7 +62,7 @@ pub mod bert {
 
     /// A bidirectional encoder's checkpoint configuration.
     #[derive(Deserialize)]
-    pub struct Hf {
+    pub(crate) struct Hf {
         architectures: Option<Vec<String>>,
         model_type: Option<String>,
         pad_token_id: Option<i64>,
@@ -160,7 +160,7 @@ pub mod bert {
     }
 }
 
-pub mod bge_m3 {
+pub(crate) mod bge_m3 {
     use super::bert;
     use crate::checkpoint::config::{Constant, Family, Literal, flattened};
     use furiosa_opt_kernels::modules::language;
@@ -169,7 +169,7 @@ pub mod bge_m3 {
 
     /// XLM-RoBERTa encoder configuration and retrieval output choice.
     #[derive(Clone)]
-    pub struct Config {
+    pub(crate) struct Config {
         /// Shared bidirectional encoder geometry.
         pub encoder: bert::Config,
         /// Requested retrieval heads.
@@ -186,7 +186,7 @@ pub mod bge_m3 {
 
     /// An XLM-RoBERTa encoder's checkpoint configuration.
     #[derive(Deserialize)]
-    pub struct Hf {
+    pub(crate) struct Hf {
         #[serde(flatten, deserialize_with = "flattened")]
         encoder: bert::Hf,
         #[serde(flatten, deserialize_with = "flattened")]
@@ -225,7 +225,7 @@ pub mod bge_m3 {
     }
 }
 
-pub mod clip {
+pub(crate) mod clip {
     use crate::checkpoint::config::{self, Family};
     use furiosa_opt_kernels::ops::pointwise::activation::Activation;
     use serde::Deserialize;
@@ -233,7 +233,7 @@ pub mod clip {
 
     /// Parsed text encoder dimensions, normalization and projection choice.
     #[derive(Clone)]
-    pub struct Config {
+    pub(crate) struct Config {
         /// Hidden feature width.
         pub hidden: usize,
         /// Feed-forward expansion width.
@@ -264,7 +264,7 @@ pub mod clip {
 
     /// A text encoder's checkpoint configuration.
     #[derive(Deserialize)]
-    pub struct Hf {
+    pub(crate) struct Hf {
         architectures: Option<Vec<String>>,
         model_type: Option<String>,
         projection_dim: Option<usize>,
@@ -385,14 +385,14 @@ pub mod clip {
     }
 }
 
-pub mod vision {
+pub(crate) mod vision {
     use crate::checkpoint::config;
     use serde::Deserialize;
     use std::io;
 
     /// Image tower family and its embedding and pooling conventions.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Family {
+    pub(crate) enum Family {
         /// Class-token image encoding.
         Clip,
         /// Patch-only encoding with optional attention pooling.
@@ -401,7 +401,7 @@ pub mod vision {
 
     /// Parsed image geometry and feature-readout settings.
     #[derive(Clone)]
-    pub struct Config {
+    pub(crate) struct Config {
         /// Image tower family.
         pub family: Family,
         /// Input pixel channels.
@@ -436,7 +436,7 @@ pub mod vision {
 
     /// An image tower's checkpoint configuration.
     #[derive(Deserialize)]
-    pub struct Hf {
+    pub(crate) struct Hf {
         architectures: Option<Vec<String>>,
         model_type: Option<String>,
         projection_dim: Option<usize>,
@@ -577,13 +577,13 @@ pub mod vision {
 
     impl Config {
         /// Whether the parsed head flag or projection requests a pooled output.
-        pub fn pooled(&self) -> bool {
+        pub(crate) fn pooled(&self) -> bool {
             self.pool || self.projection.is_some()
         }
     }
 }
 
-pub mod contrastive {
+pub(crate) mod contrastive {
     use super::{clip, vision};
     use crate::checkpoint::config::{Family, flattened};
     use serde::{Deserialize, de::IgnoredAny};
@@ -591,7 +591,7 @@ pub mod contrastive {
 
     /// Text and image tower configurations with their shared retrieval family.
     #[derive(Clone)]
-    pub struct Config {
+    pub(crate) struct Config {
         /// Checkpoint family selecting both towers and the logit head.
         pub family: vision::Family,
         /// Text tower configuration.
@@ -612,7 +612,7 @@ pub mod contrastive {
 
     /// A full contrastive checkpoint's configuration: its family and both towers.
     #[derive(Deserialize)]
-    pub struct Hf {
+    pub(crate) struct Hf {
         #[serde(flatten, deserialize_with = "flattened")]
         pair: Pair,
         #[serde(flatten, deserialize_with = "flattened")]

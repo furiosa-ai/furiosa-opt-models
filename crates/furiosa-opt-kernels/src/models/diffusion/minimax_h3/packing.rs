@@ -5,6 +5,7 @@
 //! runtime work stride. This descriptor specifies addresses, not a kernel or exchange dispatch.
 //! Padding has no semantic position. Consumers must initialize computed padding before reading it.
 
+use crate::Error;
 use crate::ops::index::packed::{RowPlan, SpanPlan};
 use crate::tensor::{axis::Rows, live::BlockPrefix};
 use furiosa_opt_std::prelude::AxisName;
@@ -51,22 +52,23 @@ impl Plan {
 
     /// Runtime modulation work for one local residual allocation. Refuse an envelope from a
     /// different compiled capacity before it can change the gather stride or allocation tail.
-    pub fn span_plan<R: AxisName>(&self) -> io::Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>> {
+    pub fn span_plan<R: AxisName>(&self) -> Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>, Error> {
         self.capacity.check_rows::<R>()?;
         self.spans()
     }
 
-    pub(super) fn spans<R: AxisName>(&self) -> io::Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>> {
+    pub(super) fn spans<R: AxisName>(&self) -> Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>, Error> {
         SpanPlan::try_packed([self.work.text, AUDIO_ROWS, VIDEO_ROWS], self.work.computed)
     }
 
     /// Projection/FFN work for the same local allocation and interval as [`Self::span_plan`].
     /// Derive both from this request before upload; neither text length nor allocation capacity
     /// is a projection block count. No rounding occurs at this boundary.
-    pub fn block_prefix<R: AxisName>(&self) -> io::Result<BlockPrefix<(), R, Rows<ROW_BLOCK>>> {
+    pub fn block_prefix<R: AxisName>(&self) -> Result<BlockPrefix<(), R, Rows<ROW_BLOCK>>, Error> {
         self.capacity.check_rows::<R>()?;
-        BlockPrefix::try_over(self.work.computed)
-            .ok_or_else(|| invalid("block_prefix: work must consist of whole projection blocks"))
+        BlockPrefix::try_over(self.work.computed).ok_or_else(|| {
+            Error::invalid("block_prefix: work must consist of whole projection blocks")
+        })
     }
 
     /// Pack prepared per-chip text and media rows into the same allocation used by the blocks.
@@ -74,7 +76,7 @@ impl Plan {
     /// tokens. Join clears the final work guard; The heads extract the same media spans for the heads.
     pub(super) fn row_plan<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
         &self,
-    ) -> io::Result<RowPlan<R, T, A, V>> {
+    ) -> Result<RowPlan<R, T, A, V>, Error> {
         let spans = [Modality::Text, Modality::Audio, Modality::Video]
             .map(|modality| self.coordinates(modality));
         RowPlan::try_new(
@@ -193,20 +195,20 @@ pub struct Capacity {
 
 impl Capacity {
     /// Derive the smallest allocation holding a 256-row first gather and 1024-row bodies.
-    pub fn new(max_text: usize) -> io::Result<Self> {
+    pub fn new(max_text: usize) -> Result<Self, Error> {
         Self::checked(max_text, None)
     }
 
     /// Check a caller's compiled per-part allocation against its maximum text limit and gather
     /// equation. The allocation may exceed the minimum, but may not truncate computed rows.
     #[cfg(test)]
-    pub(super) fn with_gather_rows(max_text: usize, gather_rows: usize) -> io::Result<Self> {
+    pub(super) fn with_gather_rows(max_text: usize, gather_rows: usize) -> Result<Self, Error> {
         Self::checked(max_text, Some(gather_rows))
     }
 
-    pub(super) fn check_rows<R: AxisName>(&self) -> io::Result<()> {
+    pub(super) fn check_rows<R: AxisName>(&self) -> Result<(), Error> {
         if R::SIZE != self.gather_rows {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "compiled allocation {} differs from packing allocation {}",
                 R::SIZE,
                 self.gather_rows
@@ -236,8 +238,12 @@ impl Capacity {
 
     /// Reject empty or over-capacity requests before deriving any row addresses.
     pub fn plan(&self, text_tokens: usize) -> io::Result<Plan> {
+        self.try_plan(text_tokens).map_err(Error::into_io)
+    }
+
+    pub(super) fn try_plan(&self, text_tokens: usize) -> Result<Plan, Error> {
         if text_tokens == 0 || text_tokens > self.max_text {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "text_tokens: {text_tokens} is outside 1..={}",
                 self.max_text
             )));
@@ -252,9 +258,9 @@ impl Capacity {
         })
     }
 
-    fn checked(max_text: usize, gather_rows: Option<usize>) -> io::Result<Self> {
+    fn checked(max_text: usize, gather_rows: Option<usize>) -> Result<Self, Error> {
         if max_text == 0 {
-            return Err(invalid("max_text: must be greater than zero"));
+            return Err(Error::invalid("max_text: must be greater than zero"));
         }
         let key_count = add(media_tokens(), max_text, "maximum valid key count")?;
         let max_work = Work::new(max_text)?;
@@ -266,13 +272,13 @@ impl Capacity {
         let minimum = add(GATHER_HEAD, bodies, "gather allocation rows")?;
         let gather_rows = gather_rows.unwrap_or(minimum);
         if gather_rows < max_work.computed {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "gather_rows: {gather_rows} cannot hold {} computed rows per part",
                 max_work.computed
             )));
         }
         if !(gather_rows - GATHER_HEAD).is_multiple_of(GATHER_BODY) {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "gather_rows: {gather_rows} must be {GATHER_HEAD} + n * {GATHER_BODY}"
             )));
         }
@@ -300,7 +306,7 @@ struct Work {
 }
 
 impl Work {
-    fn new(text_tokens: usize) -> io::Result<Self> {
+    fn new(text_tokens: usize) -> Result<Self, Error> {
         let text = multiply(
             text_tokens.div_ceil(PARTS * TEXT_STRIP),
             TEXT_STRIP,
@@ -444,22 +450,18 @@ fn media_tokens() -> usize {
     AUDIO_TOKENS + VIDEO_TOKENS
 }
 
-fn add(left: usize, right: usize, field: &str) -> io::Result<usize> {
+fn add(left: usize, right: usize, field: &str) -> Result<usize, Error> {
     left.checked_add(right)
-        .ok_or_else(|| invalid(format!("{field}: row arithmetic overflows usize")))
+        .ok_or_else(|| Error::invalid(format!("{field}: row arithmetic overflows usize")))
 }
 
-fn multiply(left: usize, right: usize, field: &str) -> io::Result<usize> {
+fn multiply(left: usize, right: usize, field: &str) -> Result<usize, Error> {
     left.checked_mul(right)
-        .ok_or_else(|| invalid(format!("{field}: row arithmetic overflows usize")))
+        .ok_or_else(|| Error::invalid(format!("{field}: row arithmetic overflows usize")))
 }
 
-fn round_up(rows: usize, alignment: usize, field: &str) -> io::Result<usize> {
+fn round_up(rows: usize, alignment: usize, field: &str) -> Result<usize, Error> {
     multiply(rows.div_ceil(alignment), alignment, field)
-}
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
 #[cfg(test)]
@@ -689,7 +691,7 @@ pub(super) mod tests {
                 plan.span_plan::<axis::Rows<9984>>().unwrap_err(),
                 plan.span_plan::<axis::Rows<11520>>().unwrap_err(),
             ] {
-                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert!(matches!(error, Error::Invalid(_)));
                 assert!(error.to_string().contains("compiled allocation"));
             }
         }
@@ -717,7 +719,7 @@ pub(super) mod tests {
             plan.block_prefix::<axis::Rows<9984>>().map(|_| ()),
             plan.block_prefix::<axis::Rows<11520>>().map(|_| ()),
         ] {
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert!(matches!(result, Err(Error::Invalid(_))));
         }
         let plan = Capacity::with_gather_rows(513, 11520)
             .unwrap()
@@ -772,19 +774,16 @@ pub(super) mod tests {
         assert_eq!(beyond_default.plan(4096).unwrap().query_rows(), 41984);
         assert_eq!(beyond_default.key_rows(), 43008);
         for rows in [0, 9472, 9952, 9984, 10495] {
-            assert_eq!(
-                Capacity::with_gather_rows(2048, rows).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput
-            );
+            assert!(matches!(
+                Capacity::with_gather_rows(2048, rows),
+                Err(Error::Invalid(_))
+            ));
         }
     }
 
     #[test]
     fn refuses_invalid_lengths_and_row_arithmetic_overflow() {
-        assert_eq!(
-            Capacity::new(0).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert!(matches!(Capacity::new(0), Err(Error::Invalid(_))));
         for tokens in [0, 2049, usize::MAX] {
             let error = Capacity::default().plan(tokens).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);

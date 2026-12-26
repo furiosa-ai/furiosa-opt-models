@@ -42,10 +42,10 @@ impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> Blocks<Heads, Di
             .collect::<Result<Vec<Vec<_>>, _>>()?;
         let entries = layers.first().map_or(0, Vec::len);
         if layers.iter().any(|layer| layer.len() != entries) {
-            return Err(crate::Error::Invalid("cache layers hold unequal blocks"));
+            return Err(crate::Error::invalid("cache layers hold unequal blocks"));
         }
         if entries > Self::MAX_BLOCKS {
-            return Err(crate::Error::Invalid(
+            return Err(crate::Error::invalid(
                 "cache blocks exceed signed byte offsets",
             ));
         }

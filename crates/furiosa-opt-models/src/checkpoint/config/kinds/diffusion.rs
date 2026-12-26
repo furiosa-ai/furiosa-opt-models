@@ -1,7 +1,7 @@
 //! Hugging Face / Diffusers configuration schemas and [`Family`] implementations for diffusion
 //! model families.
 
-pub mod autoencoder {
+pub(crate) mod autoencoder {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::diffusion::autoencoder::{Geometry, Size};
     use furiosa_opt_std::prelude::AxisName;
@@ -114,7 +114,7 @@ pub mod autoencoder {
     }
 }
 
-pub mod dit {
+pub(crate) mod dit {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::diffusion::dit::{Classes, Heads, Size, Width};
     use furiosa_opt_std::prelude::AxisName;
@@ -272,7 +272,7 @@ pub mod dit {
     }
 }
 
-pub mod flux {
+pub(crate) mod flux {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::diffusion::flux::{Geometry, Guidance, Size, Width};
     use furiosa_opt_std::prelude::AxisName;

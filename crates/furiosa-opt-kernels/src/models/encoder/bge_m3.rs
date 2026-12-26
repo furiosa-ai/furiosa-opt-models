@@ -13,7 +13,6 @@ use crate::{
     tensor::axis::Single,
 };
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 /// Shared encoder with the requested retrieval heads.
 pub type Model<B, W, V> = language::Pooler<

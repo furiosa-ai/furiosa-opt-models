@@ -5,7 +5,7 @@ use crate::checkpoint::config::kinds::minimax_h3::TextEncoder;
 use crate::checkpoint::{borrow, upload};
 use crate::model::diffusion::{SharedDevice, block_on};
 use crate::model::forward;
-use crate::tensor::{Host, alias};
+use crate::tensor::{Staged, alias};
 use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
 use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
@@ -32,7 +32,7 @@ pub(crate) struct Encoder {
     rotation: RotationTable,
     mask: DiagonalMask,
     resident: Vec<text::Layer<P, Hbm>>,
-    streamed: Vec<text::Layer<P, Host>>,
+    streamed: Vec<text::Layer<P, Staged>>,
     device: SharedDevice,
     capacity: usize,
     fit: Fit,

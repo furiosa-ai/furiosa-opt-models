@@ -17,7 +17,7 @@ use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer};
 use crate::model::decoder;
 use crate::model::diffusion::minimax_h3;
 use crate::model::encoder;
-use crate::tensor::{Delta, Host, Storage};
+use crate::tensor::{Delta, Lazy, Staged};
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::decoder::{Base, Classifier, Model, form, llama, qwen3};
 use furiosa_opt_kernels::models::vision_language::gemma4_unified;
@@ -909,9 +909,9 @@ impl Implementation {
     const fn of<D>(size: &'static str, match_checkpoint: Matcher) -> Self
     where
         D: Transfer<In<Hbm> = D> + decoder::Root + 'static,
-        D::In<Storage>: Load,
+        D::In<Lazy>: Load,
         D::In<Delta>: Load,
-        D::In<Host>: Send + Sync + 'static,
+        D::In<Staged>: Send + Sync + 'static,
     {
         Self::tiled::<D, D>(size, match_checkpoint)
     }
@@ -920,13 +920,13 @@ impl Implementation {
     const fn tiled<A, F>(size: &'static str, match_checkpoint: Matcher) -> Self
     where
         A: Transfer<In<Hbm> = A> + decoder::Root + 'static,
-        A::In<Storage>: Load,
+        A::In<Lazy>: Load,
         A::In<Delta>: Load,
-        A::In<Host>: Send + Sync + 'static,
+        A::In<Staged>: Send + Sync + 'static,
         F: Transfer<In<Hbm> = F> + decoder::Root + 'static,
-        F::In<Storage>: Load,
+        F::In<Lazy>: Load,
         F::In<Delta>: Load,
-        F::In<Host>: Send + Sync + 'static,
+        F::In<Staged>: Send + Sync + 'static,
     {
         const {
             assert!(A::ADAPTERS == F::ADAPTERS);

@@ -23,7 +23,6 @@ use crate::ops::pointwise::multiply;
 use crate::tensor::cache::Blocks;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData, num::NonZeroUsize};
 
 /// Scaled embedding, `S` sliding and `F` full attention layers in order `O`, final norm and
 /// softcapped vocabulary logits, at geometry `G` with attention projections in form `P` and

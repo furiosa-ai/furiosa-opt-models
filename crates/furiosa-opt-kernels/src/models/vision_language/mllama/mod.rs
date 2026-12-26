@@ -8,7 +8,6 @@
 //! - The text model's token table has eight rows past its vocabulary, one an image token.
 
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 use crate::modules::generic::{Branch, Interleave};
 use crate::modules::{language, multimodal, residual, transformer};

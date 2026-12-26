@@ -4,10 +4,10 @@ use super::{DEFAULT_MAX_TEXT, P, text};
 use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::{Load, Loader, clone_host, to_host};
-use crate::tensor::{Host, Storage};
+use crate::tensor::{Lazy, Staged};
 
 pub(crate) struct Weights {
-    pub(super) body: text::Body<P, Host>,
+    pub(super) body: text::Body<P, Staged>,
     pub(super) capacity: usize,
 }
 
@@ -74,11 +74,7 @@ impl Weights {
                     for at in text::LAYERS..config.checkpoint_layers() {
                         l.ignore(&format!("model.language_model.layers.{at}"));
                     }
-                    l.field(
-                        "body",
-                        "model.language_model",
-                        text::Body::<P, Storage>::load,
-                    )
+                    l.field("body", "model.language_model", text::Body::<P, Lazy>::load)
                 })
             })
         })?;

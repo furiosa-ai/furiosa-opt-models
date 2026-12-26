@@ -25,7 +25,6 @@ use crate::tensor::Weight;
 use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 pub type Model<
     Vocabulary,

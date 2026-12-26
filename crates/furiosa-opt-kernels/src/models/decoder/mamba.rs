@@ -25,7 +25,6 @@ use crate::ops::{
 use crate::tensor::Weight;
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
-use std::io;
 use std::marker::PhantomData;
 
 /// A published size of a recurrent decoder: its axes and the config values its type fixes.

@@ -28,16 +28,16 @@ type TextHead = <TextLanguage as Geometry>::Head;
 
 /// Noise schedule shifts read from the pipeline configuration, not a scheduler component.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Shifts {
+pub(crate) struct Shifts {
     video: f64,
     audio: f64,
 }
 
 impl Shifts {
-    pub fn video(&self) -> f64 {
+    pub(crate) fn video(&self) -> f64 {
         self.video
     }
-    pub fn audio(&self) -> f64 {
+    pub(crate) fn audio(&self) -> f64 {
         self.audio
     }
 }
@@ -45,16 +45,16 @@ impl Shifts {
 /// Finite latent means and positive finite deviations, retained at their checkpoint precision.
 /// These values do not imply an additional normalization operation or a parameter fold.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Statistics<const CHANNELS: usize> {
+pub(crate) struct Statistics<const CHANNELS: usize> {
     mean: [f64; CHANNELS],
     std: [f64; CHANNELS],
 }
 
 impl<const CHANNELS: usize> Statistics<CHANNELS> {
-    pub fn mean(&self) -> &[f64; CHANNELS] {
+    pub(crate) fn mean(&self) -> &[f64; CHANNELS] {
         &self.mean
     }
-    pub fn std(&self) -> &[f64; CHANNELS] {
+    pub(crate) fn std(&self) -> &[f64; CHANNELS] {
         &self.std
     }
 }
@@ -93,19 +93,19 @@ impl<const CHANNELS: usize> TryFrom<StatisticsHf> for Statistics<CHANNELS> {
 
 /// Checked pipeline settings from the actual merged pipeline document.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Config {
+pub(crate) struct Config {
     shifts: Shifts,
 }
 
 impl Config {
-    pub fn shifts(&self) -> &Shifts {
+    pub(crate) fn shifts(&self) -> &Shifts {
         &self.shifts
     }
 }
 
 /// The pipeline index fields retained by the public checkpoint's merged configuration.
 #[derive(Deserialize)]
-pub struct PipelineHf {
+pub(crate) struct PipelineHf {
     #[serde(rename = "_class_name")]
     class: Literal<"MiniMaxH3Pipeline">,
     #[serde(rename = "_minimax_h3")]
@@ -167,19 +167,19 @@ impl Family for Config {
 
 /// Checked joint-transformer geometry and rotary base.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Transformer {
+pub(crate) struct Transformer {
     rope_theta: f32,
 }
 
 impl Transformer {
-    pub fn rope_theta(&self) -> f32 {
+    pub(crate) fn rope_theta(&self) -> f32 {
         self.rope_theta
     }
 }
 
 /// The transformer's checkpoint configuration, checked against the compiled composition.
 #[derive(Deserialize)]
-pub struct TransformerHf {
+pub(crate) struct TransformerHf {
     hidden_size: Size<embeddings::Width>,
     num_layers: Constant<{ denoiser::DEPTH }>,
     token_refiner_num_layers: Constant<REFINER_DEPTH>,
@@ -255,25 +255,25 @@ impl Family for Transformer {
 
 /// Qwen3-VL language configuration for the first 50 layers, before final normalization.
 #[derive(Clone, Debug, PartialEq)]
-pub struct TextEncoder {
+pub(crate) struct TextEncoder {
     layers: usize,
     positions: Option<NonZeroUsize>,
 }
 
 impl TextEncoder {
-    pub const READ_LAYERS: usize = 50;
-    pub const ROPE_THETA: f32 = 5e6;
-    pub fn checkpoint_layers(&self) -> usize {
+    pub(crate) const READ_LAYERS: usize = 50;
+    pub(crate) const ROPE_THETA: f32 = 5e6;
+    pub(crate) fn checkpoint_layers(&self) -> usize {
         self.layers
     }
-    pub fn positions(&self) -> Option<NonZeroUsize> {
+    pub(crate) fn positions(&self) -> Option<NonZeroUsize> {
         self.positions
     }
 }
 
 /// The actual text component, with the language model nested or flattened as public config handles.
 #[derive(Deserialize)]
-pub struct TextHf {
+pub(crate) struct TextHf {
     #[serde(flatten, deserialize_with = "schema::text")]
     language: LanguageHf,
     quantization_config: Option<Value>,
@@ -365,19 +365,19 @@ impl Family for TextEncoder {
 
 /// Video wrapper settings and latent statistics. Source architecture is checked independently.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Video {
+pub(crate) struct Video {
     statistics: Statistics<24>,
 }
 
 impl Video {
-    pub fn statistics(&self) -> &Statistics<24> {
+    pub(crate) fn statistics(&self) -> &Statistics<24> {
         &self.statistics
     }
 }
 
 /// Configuration of the video wrapper, distinct from its source model's configuration.
 #[derive(Deserialize)]
-pub struct VideoHf {
+pub(crate) struct VideoHf {
     latent_channels: Constant<24>,
     vae_tile_size: Constant<{ video::tiling::TILE_SIZE }>,
     vae_tile_overlap_min: Constant<{ video::tiling::MIN_OVERLAP }>,
@@ -439,19 +439,19 @@ struct VitHf {
 
 /// Stereo 32 kHz audio wrapper settings and latent statistics.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Audio {
+pub(crate) struct Audio {
     statistics: Statistics<32>,
 }
 
 impl Audio {
-    pub fn statistics(&self) -> &Statistics<32> {
+    pub(crate) fn statistics(&self) -> &Statistics<32> {
         &self.statistics
     }
 }
 
 /// Configuration of the audio wrapper, separate from its decoder metadata.
 #[derive(Deserialize)]
-pub struct AudioHf {
+pub(crate) struct AudioHf {
     latent_channels: Size<embeddings::Latent>,
     sample_rate: Constant<32000>,
     output_channel: Size<Stereo>,
@@ -586,7 +586,7 @@ fn unsupported(message: impl Into<String>) -> io::Error {
 /// A component's physical folder and weight prefix in the public checkpoint.
 /// Both are relative to the checkpoint root, including a wrapper's optional `source_path`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Component {
+pub(crate) struct Component {
     directory: PathBuf,
     weights: PathBuf,
     prefix: String,
@@ -594,14 +594,14 @@ pub struct Component {
 }
 
 impl Component {
-    pub fn directory(&self) -> &Path {
+    pub(crate) fn directory(&self) -> &Path {
         &self.directory
     }
     #[cfg(test)]
     fn weights_directory(&self) -> &Path {
         &self.weights
     }
-    pub fn tensor_prefix(&self) -> &str {
+    pub(crate) fn tensor_prefix(&self) -> &str {
         &self.prefix
     }
 
@@ -628,7 +628,7 @@ impl Component {
 
 /// Required component paths resolved from original index declarations and merged wrapper configs.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Layout {
+pub(crate) struct Layout {
     transformer: Component,
     text_encoder: Component,
     video_vae: Component,
@@ -636,16 +636,16 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn transformer(&self) -> &Component {
+    pub(crate) fn transformer(&self) -> &Component {
         &self.transformer
     }
-    pub fn text_encoder(&self) -> &Component {
+    pub(crate) fn text_encoder(&self) -> &Component {
         &self.text_encoder
     }
-    pub fn video_vae(&self) -> &Component {
+    pub(crate) fn video_vae(&self) -> &Component {
         &self.video_vae
     }
-    pub fn audio_vae(&self) -> &Component {
+    pub(crate) fn audio_vae(&self) -> &Component {
         &self.audio_vae
     }
 
@@ -670,7 +670,7 @@ struct DeclaredIndex {
 /// Text is required; separate stages receiving precomputed text are not full pipeline inputs.
 /// Construction checks the video source config and audio decoder metadata as well as the wrappers.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Inputs {
+pub(crate) struct Inputs {
     config: Config,
     transformer: Transformer,
     text_encoder: TextEncoder,
@@ -683,7 +683,7 @@ impl Inputs {
     /// Read the original index and audio metadata once, leaving the checkpoint's tensor/config
     /// ownership and strict loading rules intact. This method runs only on the host, outside
     /// kernels.
-    pub fn read(source: &Checkpoint) -> Result<Self, Error> {
+    pub(crate) fn read(source: &Checkpoint) -> Result<Self, Error> {
         let index = source.document(Path::new("model_index.json"))?;
         let prepared = prepare(source.config(), &index)?;
         let path = prepared.layout.audio_vae.weights.join("metadata.json");
@@ -694,7 +694,7 @@ impl Inputs {
     /// Check explicit borrowed documents without reading files or inventing merged sidecar keys.
     /// `merged` is the public checkpoint's config, `index` the original model_index.json, and
     /// `audio_metadata` the document beside the resolved audio weights. Values are owned on return.
-    pub fn from_documents(
+    pub(crate) fn from_documents(
         merged: &Value,
         index: &Value,
         audio_metadata: &Value,
@@ -702,22 +702,22 @@ impl Inputs {
         prepare(merged, index)?.finish(audio_metadata)
     }
 
-    pub fn config(&self) -> &Config {
+    pub(crate) fn config(&self) -> &Config {
         &self.config
     }
-    pub fn transformer(&self) -> &Transformer {
+    pub(crate) fn transformer(&self) -> &Transformer {
         &self.transformer
     }
-    pub fn text_encoder(&self) -> &TextEncoder {
+    pub(crate) fn text_encoder(&self) -> &TextEncoder {
         &self.text_encoder
     }
-    pub fn video(&self) -> &Video {
+    pub(crate) fn video(&self) -> &Video {
         &self.video
     }
-    pub fn audio(&self) -> &Audio {
+    pub(crate) fn audio(&self) -> &Audio {
         &self.audio
     }
-    pub fn layout(&self) -> &Layout {
+    pub(crate) fn layout(&self) -> &Layout {
         &self.layout
     }
 }

@@ -1,6 +1,6 @@
 //! Hugging Face configuration schemas and [`Family`] implementations for decoder model families.
 
-pub mod qwen3 {
+pub(crate) mod qwen3 {
     use crate::checkpoint::config::{self, Family, scaling::Spectrum};
     use furiosa_opt_kernels::models::decoder::{catalog::Geometry, qwen3::Size};
     use furiosa_opt_std::prelude::AxisName;
@@ -113,7 +113,7 @@ pub mod qwen3 {
         }
     }
 
-    pub mod fp8 {
+    pub(crate) mod fp8 {
         use crate::checkpoint::config::decoder::Rotary;
         use crate::checkpoint::config::{
             self, Exclusions, Family, Quantization, Scheme, compiled, decoder, scaling::Spectrum,
@@ -192,7 +192,7 @@ pub mod qwen3 {
     }
 }
 
-pub mod llama {
+pub(crate) mod llama {
     use crate::checkpoint::config::{self, Family};
     use furiosa_opt_kernels::models::decoder::{catalog::Geometry, llama::Size};
     use furiosa_opt_std::prelude::AxisName;
@@ -431,7 +431,7 @@ pub mod llama {
     }
 }
 
-pub mod mistral {
+pub(crate) mod mistral {
     use crate::checkpoint::config::decoder::{Required, Requirement};
     use crate::checkpoint::config::{
         self, Absent, Constant, Disabled, Family, Quantization, Scheme, Size, compiled, flattened,
@@ -598,10 +598,13 @@ pub mod mistral {
             } = decoder.rotary;
             let frequencies = spectrum.bind::<<First<G> as Attention>::Head, Rotated<G>>()?;
             let query = Q::bind(temperature).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("{}: {error}", scaling::TEMPERATURE),
-                )
+                let (kind, reason) = match error {
+                    furiosa_opt_kernels::Error::Unsupported(reason) => {
+                        (io::ErrorKind::Unsupported, reason)
+                    }
+                    error => (io::ErrorKind::InvalidData, error.to_string()),
+                };
+                io::Error::new(kind, format!("{}: {reason}", scaling::TEMPERATURE))
             })?;
             let quantization = decoder.quantization_config;
             match (F::REQUIREMENT, &quantization) {
@@ -659,7 +662,7 @@ pub mod mistral {
     }
 }
 
-pub mod mixtral {
+pub(crate) mod mixtral {
     use crate::checkpoint::config::{self, Family};
     use furiosa_opt_kernels::models::decoder::{
         Chunks,
@@ -788,7 +791,7 @@ pub mod mixtral {
     }
 }
 
-pub mod olmoe {
+pub(crate) mod olmoe {
     use crate::checkpoint::config::{self, Family};
     use furiosa_opt_kernels::models::decoder::{
         Chunks,
@@ -934,7 +937,7 @@ pub mod olmoe {
     }
 }
 
-pub mod qwen3_moe {
+pub(crate) mod qwen3_moe {
     use crate::checkpoint::config::{self, Family};
     use furiosa_opt_kernels::models::decoder::{
         Chunks,
@@ -1093,7 +1096,7 @@ pub mod qwen3_moe {
     }
 }
 
-pub mod deepseek_v2 {
+pub(crate) mod deepseek_v2 {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::decoder::{
         catalog::Geometry,
@@ -1353,7 +1356,7 @@ pub mod deepseek_v2 {
     }
 }
 
-pub mod gemma4 {
+pub(crate) mod gemma4 {
     use crate::checkpoint::config::decoder::{Language, Required, Requirement, bind_spectrum};
     use crate::checkpoint::config::{
         self, Constant, Disabled, Enabled, Family, Literal, Positive, Quantization, Scheme, Size,
@@ -1604,7 +1607,7 @@ pub mod gemma4 {
     }
 }
 
-pub mod bamba {
+pub(crate) mod bamba {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::decoder::bamba::{
         ATTENTION_LAYERS, Size,
@@ -1801,7 +1804,7 @@ pub mod bamba {
     }
 }
 
-pub mod mamba {
+pub(crate) mod mamba {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::decoder::mamba::{Geometry, Size, axis};
     use furiosa_opt_std::prelude::AxisName;
@@ -1938,7 +1941,7 @@ pub mod mamba {
     }
 }
 
-pub mod mamba2 {
+pub(crate) mod mamba2 {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::decoder::mamba::Geometry;
     use furiosa_opt_kernels::models::decoder::mamba2::{Size, TIME_STEP_LIMIT, axis};

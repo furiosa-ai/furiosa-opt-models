@@ -19,7 +19,7 @@ use crate::ops::{
     pointwise::{activation::Silu, add::Add},
 };
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 
 /// Spatial KL autoencoder; defaults use RGB pixels and four-channel latents.
 pub enum Model<

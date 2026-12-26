@@ -34,7 +34,7 @@ use crate::Error;
 use crate::checkpoint::{self, Checkpoint, Load, Transfer};
 use crate::model::{HbmWeights, forward};
 use crate::registry::{self, ErasedDecoder, Implementation};
-use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias, dtype};
+use crate::tensor::{Delta, Dtype, Host, Lazy, Staged, Storage, Tensor, alias, dtype};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::decoder::qwen3::{LmHead, fp8};
@@ -203,9 +203,9 @@ pub(crate) fn serve<D>(
 ) -> Box<dyn ErasedDecoder>
 where
     D: Root + Transfer<In<Hbm> = D> + 'static,
-    D::In<Storage>: Load,
+    D::In<Lazy>: Load,
     D::In<Delta>: Load,
-    D::In<Host>: Send + Sync + 'static,
+    D::In<Staged>: Send + Sync + 'static,
 {
     Box::new(TypedDecoder::<D> {
         state: DecoderState::Storage(checkpoint),
@@ -217,7 +217,7 @@ where
 
 enum DecoderState<D: Transfer> {
     Storage(Checkpoint),
-    Host(D::In<Host>),
+    Host(D::In<Staged>),
     Hbm(HbmWeights<D>),
 }
 
@@ -242,9 +242,9 @@ impl<D: Transfer> TypedDecoder<D> {
 impl<D> ErasedDecoder for TypedDecoder<D>
 where
     D: Root + Transfer<In<Hbm> = D> + 'static,
-    D::In<Storage>: Load,
+    D::In<Lazy>: Load,
     D::In<Delta>: Load,
-    D::In<Host>: Send + Sync + 'static,
+    D::In<Staged>: Send + Sync + 'static,
 {
     fn limits(&self) -> Limits {
         limits::<D::Size>(D::ADAPTERS, self.tiling)
@@ -266,7 +266,7 @@ where
         let decoder = match (&self.state, device) {
             (DecoderState::Storage(checkpoint), None) => {
                 checkpoint::read_quantized(checkpoint, self.quantization, |source| {
-                    let storage = checkpoint::load_at::<D::In<Storage>>(source, self.scope)?;
+                    let storage = checkpoint::load_at::<D::In<Lazy>>(source, self.scope)?;
                     checkpoint::to_host::<D>(&storage)
                 })?
             }
@@ -282,7 +282,7 @@ where
         let decoder = match &self.state {
             DecoderState::Storage(checkpoint) => {
                 checkpoint::read_quantized(checkpoint, self.quantization, |source| {
-                    let storage = checkpoint::load_at::<D::In<Storage>>(source, self.scope)?;
+                    let storage = checkpoint::load_at::<D::In<Lazy>>(source, self.scope)?;
                     checkpoint::to_hbm::<D>(&storage, device)
                 })?
             }
@@ -333,12 +333,13 @@ where
                 *decoder = next;
                 Ok(())
             }
-            (DecoderState::Hbm(weights), Some(device)) => weights.overwrite(|decoder| {
-                checkpoint::read_quantized(delta, quantization, |source| {
-                    let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, scope)?;
-                    checkpoint::overwrite::<D>(decoder, &patch, device)
-                })
-            }),
+            (DecoderState::Hbm(weights), Some(device)) => {
+                weights.check_exclusive()?;
+                let patch = checkpoint::read_quantized(delta, quantization, |source| {
+                    checkpoint::load_delta_at::<D::In<Delta>>(source, scope)
+                })?;
+                weights.overwrite(|decoder| checkpoint::overwrite::<D>(decoder, &patch, device))
+            }
             _ => unreachable!("overwrite expects Host without a device or Hbm with a device"),
         }
     }
@@ -359,8 +360,8 @@ where
             let plan = Plan::new(device, batch, &limits, cache)?;
             let mut blocks = cache.lend(|layers| {
                 let layers = (layers.iter())
-                    .map(|layer| layer.alias(..).map_err(io::Error::other))
-                    .collect::<io::Result<Vec<_>>>()?;
+                    .map(|layer| layer.alias(..).map_err(cache::device_error))
+                    .collect::<Result<Vec<_>, _>>()?;
                 CacheBlocks::<KvHeads, Head>::from_buffers(layers).map_err(Error::from)
             })?;
             let rows = decoder.call(device, &mut blocks, plan, tiling).await?;
@@ -946,8 +947,8 @@ pub(crate) trait Adapting<S: Geometry + Decode + 'static> {
 impl<S: Geometry + Decode + 'static> Adapting<S> for form::Affine
 where
     decoder::Adapter<S, Hbm>: Transfer<In<Hbm> = decoder::Adapter<S, Hbm>> + Send + Sync + 'static,
-    <decoder::Adapter<S, Hbm> as Transfer>::In<Storage>: Load,
-    <decoder::Adapter<S, Hbm> as Transfer>::In<Host>: Send + Sync + 'static,
+    <decoder::Adapter<S, Hbm> as Transfer>::In<Lazy>: Load,
+    <decoder::Adapter<S, Hbm> as Transfer>::In<Staged>: Send + Sync + 'static,
     <S as Geometry>::Layers<decoder::Terms<S, Hbm>>: AsRef<[decoder::Terms<S, Hbm>]>,
 {
     type Adapter = decoder::Adapter<S, Hbm>;
@@ -1468,6 +1469,63 @@ mod tests {
             Err(Error::Unsupported { name, .. }) if name == "score.weight"
         ));
         assert_eq!(decoder.config().num_labels, Some(2));
+    }
+
+    axes![Width = 8];
+    type Weight = HbmTensor<f32, Chip, m![Width]>;
+
+    /// A decoder of one weight, which no test calls.
+    impl Root for Weight {
+        type Size = Size8B;
+        type Scalar = i32;
+        type Row = m![1];
+        type Selected = m![1];
+        type Adapting = Infallible;
+        const OUTPUT: Output = Output::Tokens;
+        const CHIPS: usize = 1;
+
+        async fn call(
+            &self,
+            _: &mut Device,
+            _: &mut CacheBlocks<KvHeads, Head>,
+            _: Plan<'_, Infallible>,
+            _: Tiling,
+        ) -> io::Result<Rows<i32, m![1]>> {
+            unreachable!("no call is launched")
+        }
+    }
+
+    /// A delta refused before any transfer leaves the HBM weights readable and writable.
+    #[test]
+    fn a_refused_delta_does_not_poison_hbm_weights() -> Result<(), Error> {
+        let checkpoint = |tensors: &[(&str, usize)]| {
+            let mut checkpoint = Checkpoint::default();
+            for &(name, len) in tensors {
+                let bytes = vec![0; len * size_of::<f32>()];
+                checkpoint.insert(name, Dtype::F32, &[len], bytes)?;
+            }
+            Ok::<_, Error>(checkpoint)
+        };
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let valid = checkpoint(&[("weight", Width::SIZE)])?;
+        let mut decoder =
+            serve::<Weight>(Tiling::Adaptive, valid.clone(), "weight", None).to_hbm(&mut device)?;
+
+        let misshapen = checkpoint(&[("weight", Width::SIZE / 2)])?;
+        assert!(matches!(
+            decoder.overwrite(Some(&mut device), &misshapen),
+            Err(Error::InvalidData { name, .. }) if name == "weight"
+        ));
+        decoder.to_host(Some(&mut device))?;
+
+        let unread = checkpoint(&[("weight", Width::SIZE), ("weight.extra", 1)])?;
+        assert!(matches!(
+            decoder.overwrite(Some(&mut device), &unread),
+            Err(Error::Unexpected(names)) if names == ["weight.extra"]
+        ));
+        decoder.to_host(Some(&mut device))?;
+
+        decoder.overwrite(Some(&mut device), &valid)
     }
 
     /// Flat batch operands and sequences share host/device storage on clone.
