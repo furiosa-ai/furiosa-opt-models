@@ -175,6 +175,16 @@ impl<E: M + 'static> AxisName for SwiGluVrf<E> {
     };
 }
 
+/// Elements a pass that zips two sources takes of one before the other: a pass that changes source
+/// at every packet runs at a third of its rate.
+#[derive(Clone, Debug)]
+struct Run<E>(PhantomData<E>);
+
+impl<E: M + 'static> AxisName for Run<E> {
+    const NAME: Ident = Ident::new("Run");
+    const SIZE: usize = if E::SIZE.is_multiple_of(64) { 64 } else { 8 };
+}
+
 impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
     Module<(
         &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
@@ -191,7 +201,7 @@ impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
             &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        swiglu_vrf(device, gate, up)
+        swiglu_vrf::<{ Tu::Main }, D, _, _, _, _>(device, |device| &mut device.main, gate, up)
     }
 }
 
@@ -211,7 +221,7 @@ impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
             &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        swiglu_vrf(device, gate, up)
+        swiglu_vrf::<{ Tu::Main }, D, _, _, _, _>(device, |device| &mut device.main, gate, up)
     }
 }
 
@@ -231,7 +241,7 @@ impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
             &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        swiglu_stream(&mut device.sub, gate, up)
+        swiglu_vrf::<{ Tu::Sub }, D, _, _, _, _>(device, |device| &mut device.sub, gate, up)
     }
 }
 
@@ -289,8 +299,9 @@ pub(crate) fn product_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time
         .commit_view(output.view_mut());
 }
 
-fn swiglu_vrf<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
+fn swiglu_vrf<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
     device: &mut Device,
+    unit: impl Fn(&mut Device) -> &mut TuContext<T>,
     gate: &DmTensor<D, Chips, Cluster, Slice, Elem>,
     up: &DmTensor<D, Chips, Cluster, Slice, Elem>,
 ) -> DmTensor<D, Chips, Cluster, Slice, Elem> {
@@ -308,7 +319,7 @@ fn swiglu_vrf<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
         SwiGluVrf::<Elem>::SIZE <= 1536
             && Elem::SIZE.is_multiple_of(SwiGluVrf::<Elem>::SIZE)
             && SwiGluVrf::<Elem>::SIZE.is_multiple_of(8)
-            && Elem::SIZE / SwiGluVrf::<Elem>::SIZE <= 4
+            && Elem::SIZE / SwiGluVrf::<Elem>::SIZE <= if matches!(T, Tu::Sub) { 8 } else { 4 }
     } {
         // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
         let gate = unsafe {
@@ -342,8 +353,7 @@ fn swiglu_vrf<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
                 .view_mut()
                 .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 #{!} ({ Chunks<Elem> }), { Chunk<Elem> }]>(c);
             D::commit_view(
-                device
-                    .main
+                unit(device)
                     .begin(gate_c)
                     .fetch::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
                     .fetch_cast::<f32>()
@@ -362,7 +372,7 @@ fn swiglu_vrf<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
         // SAFETY: inverse of the local flattening above.
         return unsafe { out.reshape() };
     }
-    swiglu_stream(&mut device.main, gate, up)
+    swiglu_stream(unit(device), gate, up)
 }
 
 fn swiglu_stream<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
@@ -377,6 +387,7 @@ fn swiglu_stream<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M 
         );
     }
     type Elements<E> = m![{ Symbol<Flat<E>> }];
+    type Runs<E> = m![{ Elements<E> } / ({ Symbol<Run<E>> })];
     // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
     let gate = unsafe {
         gate.view()
@@ -397,14 +408,20 @@ fn swiglu_stream<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M 
     );
     let product: DmTensor<D, Chips, Cluster, Slice, Elements<Elem>> = D::commit(
         tu.begin_interleaved::<PairAxis, _, _, _, _, _>(activated.view(), up)
-            .fetch::<m![{ Elements<Elem> } / 8, PairAxis], m![{ Elements<Elem> } % 8]>()
+            .fetch::<
+                m![{ Runs<Elem> }, PairAxis, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8],
+                m![{ Elements<Elem> } % 8],
+            >()
             .fetch_cast::<f32>()
-            .collect::<m![{ Elements<Elem> } / 8, PairAxis], m![{ Elements<Elem> } % 8]>()
+            .collect::<
+                m![{ Runs<Elem> }, PairAxis, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8],
+                m![{ Elements<Elem> } % 8],
+            >()
             .vector_init()
             .vector_zip::<
                 PairAxis,
-                m![{ Elements<Elem> } / 8],
-                m![{ Elements<Elem> } / 4],
+                m![{ Runs<Elem> }, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8],
+                m![{ Runs<Elem> }, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 4],
                 m![{ Elements<Elem> } % 4],
             >(FpBinaryOp::MulF(FpMulAlu::Mul0))
             .vector_final(),

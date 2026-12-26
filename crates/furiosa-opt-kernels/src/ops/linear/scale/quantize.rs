@@ -6,22 +6,24 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Encode, Scale};
 use crate::Module;
-use crate::ops::method::{Direct, Sub};
+use crate::ops::method::{Direct, Main, Sub};
 use crate::ops::transfer::Transfer;
 use crate::tensor::scaled::{ScaleFormat, Scaled};
 
 /// Scales each row by its largest magnitude and encodes it: `Codes` and `Scales` of format `F`.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct Quantize<F: ScaleFormat, Codes, Scales>(PhantomData<fn() -> (F, Codes, Scales)>);
+pub struct Quantize<F: ScaleFormat, Codes, Scales, Exec = Direct<Main>>(
+    PhantomData<fn() -> (F, Codes, Scales, Exec)>,
+);
 
-impl<F: ScaleFormat, Codes, Scales> Quantize<F, Codes, Scales> {
+impl<F: ScaleFormat, Codes, Scales, Exec> Quantize<F, Codes, Scales, Exec> {
     pub const fn new() -> Self {
         Self(PhantomData)
     }
 }
 
-impl<'a, F, D, X, C, S, Lead, K, ScaleS> Module<&'a DmTensor<bf16, X, C, S, Pair<Lead, K>>>
-    for Quantize<F, DmTensor<D, X, C, S, Pair<Lead, K>>, DmTensor<f32, X, C, ScaleS, Lead>>
+impl<'a, F, D, X, C, S, Lead, K, ScaleS, Exec> Module<&'a DmTensor<bf16, X, C, S, Pair<Lead, K>>>
+    for Quantize<F, DmTensor<D, X, C, S, Pair<Lead, K>>, DmTensor<f32, X, C, ScaleS, Lead>, Exec>
 where
     F: ScaleFormat,
     D: MaterializableScalar,
@@ -31,7 +33,7 @@ where
     Lead: M,
     K: M,
     ScaleS: M,
-    Scale<F, DmTensor<f32, X, C, ScaleS, Lead>>: Module<
+    Scale<F, DmTensor<f32, X, C, ScaleS, Lead>, Exec>: Module<
             &'a DmTensor<bf16, X, C, S, Pair<Lead, K>>,
             Output = DmTensor<f32, X, C, ScaleS, Lead>,
         >,
@@ -39,7 +41,7 @@ where
             &'b DmTensor<f32, X, C, ScaleS, Lead>,
             Output = VrfTensor<f32, X, C, S, Lead>,
         >,
-    Encode<F, DmTensor<D, X, C, S, Pair<Lead, K>>>: for<'b> Module<
+    Encode<F, DmTensor<D, X, C, S, Pair<Lead, K>>, Exec>: for<'b> Module<
             (
                 &'a DmTensor<bf16, X, C, S, Pair<Lead, K>>,
                 &'b VrfTensor<f32, X, C, S, Lead>,
@@ -55,10 +57,11 @@ where
         device: &mut Device,
         rows: &'a DmTensor<bf16, X, C, S, Pair<Lead, K>>,
     ) -> Self::Output {
-        let scales = Scale::<F, DmTensor<f32, X, C, ScaleS, Lead>>::new().forward(device, rows);
+        let scales =
+            Scale::<F, DmTensor<f32, X, C, ScaleS, Lead>, Exec>::new().forward(device, rows);
         let register =
             Transfer::<VrfTensor<f32, X, C, S, Lead>, Direct<Sub>>::new().forward(device, &scales);
-        let codes = Encode::<F, DmTensor<D, X, C, S, Pair<Lead, K>>>::new()
+        let codes = Encode::<F, DmTensor<D, X, C, S, Pair<Lead, K>>, Exec>::new()
             .forward(device, (rows, &register));
         Scaled::new(codes, scales)
     }

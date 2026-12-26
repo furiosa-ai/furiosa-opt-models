@@ -102,6 +102,40 @@ pub(super) fn magnitude_compact<const T: Tu, A: AxisName, X: M, C: M, S: M, Lead
         .commit()
 }
 
+/// The largest magnitude of rows whose features lie in `Parts`, each part's rows in one run.
+pub(super) fn magnitude_parts<
+    const T: Tu,
+    A: AxisName,
+    X: M,
+    C: M,
+    S: M,
+    Parts: M + 'static,
+    Lead: M + 'static,
+    K: M + 'static,
+>(
+    tu: &mut TuContext<T>,
+    input: DmTensorView<'_, bf16, X, C, S, Pair<Parts, Pair<Lead, K>>>,
+) -> Dm<f32, X, C, S, Lead> {
+    const {
+        assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
+        assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(2));
+    }
+    tu.begin(input)
+        .fetch::<m![{ Lead }, { Parts }, { K } / 8], m![{ K } % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ Lead }, { Parts }, { K } / 8], m![{ K } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
+        .vector_narrow_split::<m![{ Lead }, { Parts }, { K } / 4], m![{ K } % 4]>()
+        .vector_intra_slice_reduce::<A, Lead, m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .transpose::<m![{ Lead } / 2], m![{ Lead } % 2 # 8]>()
+        .commit_trim::<m![{ Lead } % 2]>()
+        .commit()
+}
+
 pub(super) fn scale_amax<const T: Tu, F: QuantLaw, X: M, C: M, S: M, E: M + 'static>(
     tu: &mut TuContext<T>,
     amax: &Dm<f32, X, C, S, E>,

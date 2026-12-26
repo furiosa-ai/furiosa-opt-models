@@ -19,7 +19,11 @@ use furiosa_opt_std::prelude::*;
 
 use crate::models::decoder::{attention::Head, form::BlockScaled};
 use crate::modules::attention::NormalizedQkv;
-use crate::ops::{method::Tdma, normalization::RmsNorm, transfer::Transfer};
+use crate::ops::{
+    method::{Direct, Sub, Target, Tdma},
+    normalization::RmsNorm,
+    transfer::Transfer,
+};
 use crate::tensor::{
     memory::{Hbm, Layered},
     parallel::Chip,
@@ -72,6 +76,17 @@ where
     let key = qkv.key_norm.0.weight.tensor.layer(layer);
     let key = Transfer::<HeadGain<K>, Tdma>::new().forward(device, &key);
     (query, key)
+}
+
+/// The head norm on `Sub`, beside a contraction.
+#[inline]
+fn normalize_aside<T, G>(device: &mut Device, rows: T, gain: &G) -> T
+where
+    Target<RmsNorm<Head, EPSILON, Chip, ()>, T, Direct<Sub>>:
+        for<'a> Module<(&'a T, &'a G), Output = T>,
+{
+    Target::<_, T, Direct<Sub>>::new(RmsNorm::<Head, EPSILON, Chip, ()>::new(()))
+        .forward(device, (&rows, gain))
 }
 
 #[inline]

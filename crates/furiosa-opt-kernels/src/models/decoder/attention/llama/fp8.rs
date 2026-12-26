@@ -65,6 +65,11 @@ fn head_gains<Q, K, const L: usize>(
 }
 
 #[inline]
+fn normalize_aside<T, G>(_: &mut Device, rows: T, _: &G) -> T {
+    rows
+}
+
+#[inline]
 fn normalize_head<T, G>(_: &mut Device, rows: T, _: &G) -> T {
     rows
 }

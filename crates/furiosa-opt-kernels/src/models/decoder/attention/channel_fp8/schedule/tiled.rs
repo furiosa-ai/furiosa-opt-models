@@ -16,7 +16,7 @@ use crate::ops::{index::scatter::Scatter, method::Main, rotary::Rotary};
 type ByHead<S> = RowFactors<ClRep, S, R>;
 type ByOut<S> = RowFactors<ClO, S, R>;
 
-mod pair;
+pub(super) mod pair;
 
 pub(super) struct Tiled;
 
@@ -251,7 +251,7 @@ impl Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Tiled {
                 Move::<RowScalesHbm>::new().forward(device, (scales_hbm, last, &stored));
 
             // # Down projection
-            let mut rows = Fill::<DownTrf>::new().forward(device, &down_codes);
+            let mut rows = Load::<DownTrf>::new().forward(device, &down_codes);
             for t in 0..before {
                 let by = Fill::<ByOut<OutHiddenS<R>>>::new().forward(device, &down_scales);
                 let out = Fill::<OOutFactors<R>>::new().forward(device, &w_down);
@@ -259,7 +259,7 @@ impl Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Tiled {
                 let scales_next = Move::<DownScales>::new().forward(device, (&scales_hbm, t + 1));
                 let down =
                     Project::<OutHidden<R>>::new().forward(device, (&rows, &by, &w_down, &out));
-                rows = Fill::<DownTrf>::new().forward(device, &down_codes_next);
+                rows = Load::<DownTrf>::new().forward(device, &down_codes_next);
                 let sum =
                     Residual::<OutHidden<R>, Main>::default().forward(device, (&residual, &down));
                 x_hbm = Move::<HiddenHbm>::new().forward(device, (x_hbm, t, &sum));
@@ -285,7 +285,7 @@ impl Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Tiled {
                 )
             };
             let down = Project::<OutHidden<R>>::new().forward(device, (&rows, &by, &w_down, &out));
-            let rows = Fill::<DownTrf>::new().forward(device, &down_codes_next);
+            let rows = Load::<DownTrf>::new().forward(device, &down_codes_next);
             let sum = Residual::<OutHidden<R>, Main>::default()
                 .forward(device, (&residual_before, &down));
             x_hbm = Move::<HiddenHbm>::new().forward(device, (x_hbm, before, &sum));

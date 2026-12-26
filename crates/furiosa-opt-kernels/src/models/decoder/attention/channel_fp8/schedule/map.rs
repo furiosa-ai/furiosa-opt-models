@@ -32,6 +32,8 @@ use crate::tensor::{
 pub(super) type Move<Dst> = Transfer<Dst, Tdma>;
 /// A slice's own rows into its register or memory.
 pub(super) type Fill<Dst> = Transfer<Dst, Direct<Sub>>;
+/// A slice's own rows into its register by `Main`, idle while it fills.
+pub(super) type Load<Dst> = Transfer<Dst, Direct<Main>>;
 /// Rows into the register or memory of other slices.
 pub(super) type Spread<Dst> = Transfer<Dst, Switch<Sub>>;
 pub(super) type Project<Dst> = Contract<Dst, Direct<Main>>;

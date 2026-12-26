@@ -7,9 +7,10 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::{DEPTH, HiddenHbm, Launch, Stack};
+use super::{Capacity, DEPTH, HiddenHbm, Launch, Stack};
 use crate::Module;
 
+mod full;
 mod map;
 mod single;
 mod tiled;
@@ -39,8 +40,10 @@ impl Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Layers {
             single::Single::<Rows64>::new().forward(device, args)
         } else if rows <= Rows128::SIZE {
             whole::Whole.forward(device, args)
-        } else {
+        } else if rows <= Capacity::SIZE - Rows128::SIZE {
             tiled::Tiled.forward(device, args)
+        } else {
+            full::Full.forward(device, args)
         }
     }
 }

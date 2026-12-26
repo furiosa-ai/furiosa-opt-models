@@ -12,6 +12,9 @@ use crate::tensor::map::{AxisFactor, ConstMapping, SizeOf};
 use crate::tensor::scaled::{Fp8Channel, Scaled};
 
 mod act;
+mod stationary;
+
+pub use stationary::Descale;
 
 pub(super) const FP8_BYTES: usize = 1;
 pub(super) const FP8_CHUNK: usize = 64;

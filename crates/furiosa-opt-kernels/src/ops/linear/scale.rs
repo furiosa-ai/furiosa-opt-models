@@ -10,7 +10,7 @@ use crate::ops::pointwise::cast::Finite;
 use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::scaled::{Fp8Channel, ScaleFormat};
 
-use pass::{encode_bf16, encode_f32, magnitude_compact, scale_amax, scale_bf16};
+use pass::{encode_bf16, encode_f32, magnitude_compact, magnitude_parts, scale_amax, scale_bf16};
 
 mod pass;
 mod quantize;
@@ -84,6 +84,22 @@ impl<'a, A: AxisName, P: Count, X: M, C: M, S: M, Lead: M>
     }
 }
 
+/// [`Magnitude`] of rows whose features lie in `Parts`, each part's rows in one run.
+impl<'a, A: AxisName, P: Count + 'static, X: M, C: M, S: M, Parts: M + 'static, Lead: M + 'static>
+    Module<&'a Dm<bf16, X, C, S, Pair<Parts, Pair<Lead, Modulo<Symbol<A>, P>>>>>
+    for Magnitude<A, Dm<f32, X, C, S, Lead>, Direct<Sub>>
+{
+    type Output = Dm<f32, X, C, S, Lead>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'a Dm<bf16, X, C, S, Pair<Parts, Pair<Lead, Modulo<Symbol<A>, P>>>>,
+    ) -> Self::Output {
+        magnitude_parts::<{ Tu::Sub }, A, _, _, _, _, _, _>(&mut device.sub, input.view())
+    }
+}
+
 impl<'a, F: QuantLaw, X: M, C: M, S: M, E: M + 'static> Module<&'a Dm<f32, X, C, S, E>>
     for Scale<F, Dm<f32, X, C, S, E>, Direct<Main>>
 {
@@ -91,6 +107,16 @@ impl<'a, F: QuantLaw, X: M, C: M, S: M, E: M + 'static> Module<&'a Dm<f32, X, C,
 
     fn forward(&self, device: &mut Device, amax: &'a Dm<f32, X, C, S, E>) -> Self::Output {
         scale_amax::<{ Tu::Main }, F, _, _, _, _>(&mut device.main, amax)
+    }
+}
+
+impl<'a, F: QuantLaw, X: M, C: M, S: M, E: M + 'static> Module<&'a Dm<f32, X, C, S, E>>
+    for Scale<F, Dm<f32, X, C, S, E>, Direct<Sub>>
+{
+    type Output = Dm<f32, X, C, S, E>;
+
+    fn forward(&self, device: &mut Device, amax: &'a Dm<f32, X, C, S, E>) -> Self::Output {
+        scale_amax::<{ Tu::Sub }, F, _, _, _, _>(&mut device.sub, amax)
     }
 }
 
