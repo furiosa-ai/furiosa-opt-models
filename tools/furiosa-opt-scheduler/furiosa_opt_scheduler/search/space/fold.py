@@ -30,7 +30,12 @@ def verify_shards(graph: Graph, plan: Plan[Undecided], loop: Loop[Undecided]) ->
         if t.id in scattered:
             axis = next((a for a, n in reversed(t.axes.items()) if n % plan.chips == 0), None)
         expected = frozenset([axis]) if axis and axis in t.axes else frozenset[str]()
-        if chip.axes() != expected or expected and chip.allocated(t.axes) != plan.chips:
+        axes = (
+            t.axes
+            if t.memory == MemorySpace.HBM
+            else {a: loop.step.get(a) or loop.tile.get(a) or size for a, size in t.axes.items()}
+        )
+        if chip.axes() != expected or expected and chip.allocated(axes) != plan.chips:
             raise PlanError(f"{t.id}: inconsistent chip shard")
         if loop.cluster and t.memory != MemorySpace.HBM:
             cluster = t.space.cluster
