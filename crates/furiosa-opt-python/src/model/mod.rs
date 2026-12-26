@@ -17,7 +17,9 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::PoisonError;
 
+pub(super) mod asr_mel_rs;
 pub(super) mod minimax_h3;
+pub(super) mod qwen3_asr;
 
 /// The tensors of a checkpoint directory, mapped or read into host memory, and the config of its
 /// model.
