@@ -1,7 +1,20 @@
 from pathlib import Path
 
 import pytest
-from test_visa_program import DRAM, MAIN, Json, W, alias, dma, document, fresh, modulo, parsed, stmt
+from test_visa_program import (
+    DRAM,
+    MAIN,
+    Json,
+    W,
+    alias,
+    dma,
+    document,
+    fresh,
+    modulo,
+    parsed,
+    stmt,
+    write,
+)
 
 from furiosa_opt_scheduler.cli.direct import DirectOpts
 from furiosa_opt_scheduler.cost.visa_events import build_event_graph
@@ -95,3 +108,34 @@ def test_peer_exchange() -> None:
         3 * 8192,
         Engine.TDMA,
     )
+
+
+def test_shuffle_payload() -> None:
+    swap = {"source_chips": [1, 0], "input": 4, "result": 5, "dma_engine_type": "Pdma"}
+    body = [
+        stmt({"Decl": {"var": 1, "shape": DRAM, "element_type": "RawInt32"}}),
+        alias(2, 1),
+        dma(0, write(3, 2), (MAIN, DRAM)),
+        alias(4, 3),
+        stmt({"TensorOp": {"TensorDmaDramChipShuffle": swap}}),
+    ]
+    graph = build_event_graph(parsed(document(body, chip=2)), {})
+    assert isinstance(graph, Ok)
+    store, exchange = graph.value.events
+    assert isinstance(store.item, Hbm) and isinstance(exchange.item, Link)
+    assert exchange.item.bytes_count == 8192
+    assert graph.value.edges == ((0, 1),)
+
+
+def test_unique_store() -> None:
+    lane = modulo(W, 64)
+    source: Json = {
+        "region": "Sram",
+        "mappings": {"Partitioning": {"Broadcast": {"size": 32}}, "InSlice": lane},
+    }
+    store = dma(1, fresh(2), (source, {"region": "Dram", "mappings": {"InSlice": lane}}))
+    graph = build_event_graph(parsed(document([store])), {})
+    assert isinstance(graph, Ok)
+    (event,) = graph.value.events
+    assert isinstance(event.item, Hbm)
+    assert (event.item.bytes_count, event.item.replicas) == (256, 1)

@@ -60,6 +60,7 @@ class Parser:
     loops: set[int] = field(default_factory=set)
     enclosing: set[int] = field(default_factory=set)
     roots: Roots = field(default_factory=dict)
+    declarations: dict[int, vs.RawDecl] = field(default_factory=dict)
     choice_vars: dict[int, str] = field(default_factory=dict)
     choices: dict[str, None] = field(default_factory=dict)
     next_id: int = 0
@@ -112,6 +113,8 @@ class Parser:
                 self.roots[var] = rooted(self.roots, (src,))
                 return Ok(())
             case vs.RawDecl(var=var, shape=shape, element_type=dtype):
+                if var is not None and shape and shape.region == vs.VisaRegion.DRAM:
+                    self.declarations[var] = st.kind
                 alloc = sram_alloc(cmd.origin, shape, dtype)
                 return Ok((self.create(cmd, var, alloc),))
             case vs.RawScalarExpr():
@@ -143,6 +146,12 @@ class Parser:
         if len(ops) != 1:
             return Err(f"TensorOp at statement {cmd.stmt_id} holds {len(ops)} operations")
         tag, op = next(iter(ops.items()))
+        if tag is vs.VisaOpKind.TENSOR_DMA_DRAM_CHIP_SHUFFLE and not op.args.input_shape:
+            sources = rooted(self.roots, (op.input,))
+            if len(sources) != 1 or (decl := self.declarations.get(sources[0])) is None:
+                return Err(f"shuffle at statement {cmd.stmt_id} lacks a DRAM declaration")
+            args = vs.RawOpArgs(input_shape=decl.shape, input_element_type=decl.element_type or "")
+            op = op.model_copy(update={"args": args})
         if isinstance(items := lower_op_strict(tag, op, cmd.origin, self.chips), Err):
             return items
         out = op.output_var()

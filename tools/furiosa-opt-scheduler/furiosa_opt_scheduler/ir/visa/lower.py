@@ -110,7 +110,11 @@ def lower_op_strict(
             ax = shape_axes(args.input_shape, args.output_shape)
             ch = resolve_dma_engine(eng, wk.Engine.TDMA)
             n_chips = max(chips, len(op.source_chips), 1)
-            return Ok((wk.Link(origin, total_b, n_chips, wk.LinkKind.PCIE, ch, ax),))
+            if total_b <= 0:
+                return Err(f"chip shuffle at {origin} lacks a payload shape")
+            swap = n_chips == 2 and op.source_chips == (1, 0)
+            kind = wk.LinkKind.ALL_TO_ALL if swap else wk.LinkKind.PCIE
+            return Ok((wk.Link(origin, total_b, n_chips, kind, ch, ax),))
         case VisaOpKind.TENSOR_DMA_SRAM_REDISTRIBUTE:
             return Ok(lower_redist(op, origin, chips))
         case VisaOpKind.MEMSET:

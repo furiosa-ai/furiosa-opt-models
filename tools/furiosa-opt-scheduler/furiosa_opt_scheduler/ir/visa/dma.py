@@ -129,13 +129,13 @@ def lower_dma(op: RawTensorOp, origin: str, chips: int) -> tuple[wk.Item, ...]:
             ),)  # fmt: skip
         case (_, VisaRegion.DRAM):
             pl = Placement.of(args.input_shape)
-            reps = max(1, total_b // out_b) if out_b > 0 and total_b > out_b else 1
+            stored = min(total_b, out_b) if out_b else total_b
             burst = write_burst(
                 args.input_shape, args.output_shape, args.input_element_type, slice_b
             )
             local = wk.Hbm(
-                origin, total_b, burst, wk.HbmDirection.WRITE, hbm_ch,
-                pl.clusters, pl.pes, pl.slices, reps, axes=ax,
+                origin, stored, min(burst, max(1, stored)), wk.HbmDirection.WRITE, hbm_ch,
+                pl.clusters, pl.pes, pl.slices, axes=ax,
             )  # fmt: skip
             if gather:
                 return local, wk.Link(
