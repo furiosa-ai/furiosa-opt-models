@@ -408,7 +408,8 @@ where
     }
 }
 
-/// Native BF16 `Switch<Main>` contraction (`Broadcast01` routing across query/key slice groups).
+/// Native BF16 `Switch<Main>` contraction (`Broadcast01` routing across query/key slice groups),
+/// keeping unrounded FP32 sums so downstream softmax exponents preserve full precision.
 impl<Chips, Cl, QSl, QSub, KSl, R, KBlk, Head>
     Module<(
         &DmTensor<bf16, Chips, Cl, Pair<QSl, QSub>, m![R, Head]>,
@@ -420,7 +421,7 @@ impl<Chips, Cl, QSl, QSub, KSl, R, KBlk, Head>
             m![KBlk % 8],
             m![KBlk / 16, Head / 16, KBlk % 16 / 8, Head % 16],
         >,
-    )> for Contract<DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>, Switch<Main>>
+    )> for Contract<DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>, Switch<Main>>
 where
     Chips: M,
     Cl: M,
@@ -431,7 +432,7 @@ where
     KBlk: AxisName,
     Head: AxisName,
 {
-    type Output = DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>;
+    type Output = DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>;
 
     fn forward(
         &self,
@@ -487,7 +488,6 @@ where
                 LaneMode::Interleaved,
             )
             .commit_trim::<m![KBlk % 8]>()
-            .commit_cast::<bf16>()
             .commit_view(out.view_mut());
         out
     }

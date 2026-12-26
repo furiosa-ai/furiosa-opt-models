@@ -269,7 +269,35 @@ fn broadcast_valid<X: M, C: M, S: M, Lead: M, V: AxisName, Tail: M>(
 
 impl<'a, 'b, Chips, Cl, QSl, QSub, KSl, R, KBlk, const SCALE: usize>
     Module<(
-        &'a DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
+        &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
+        &'b VrfTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>,
+    )> for RaiseMax<SCALE, DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>, Direct<Main>>
+where
+    Chips: M,
+    Cl: M,
+    QSl: M,
+    QSub: M,
+    KSl: M,
+    R: AxisName,
+    KBlk: AxisName,
+{
+    type Output = DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (scores, prev): (
+            &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
+            &'b VrfTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>,
+        ),
+    ) -> Self::Output {
+        raise_max::<{ Tu::Main }, SCALE, _, _, _, _, _, _, _>(&mut device.main, scores, prev)
+    }
+}
+
+impl<'a, 'b, Chips, Cl, QSl, QSub, KSl, R, KBlk, const SCALE: usize>
+    Module<(
+        &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
         &'b VrfTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>,
     )> for RaiseMax<SCALE, DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>, Direct<Sub>>
 where
@@ -283,45 +311,56 @@ where
 {
     type Output = DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>;
 
-    /// The slices reduce first, eight scores a cycle, and spread the rows, so the four-lane float
-    /// stage scales and reduces one slice's share of them.
     fn forward(
         &self,
         device: &mut Device,
         (scores, prev): (
-            &'a DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
+            &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
             &'b VrfTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>,
         ),
     ) -> Self::Output {
-        device
-            .sub
-            .begin(scores.view())
-            .fetch::<m![{ QSub }, R, KBlk / 16], m![KBlk % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ QSub }, R, KBlk / 8], m![KBlk % 8]>()
-            .vector_init()
-            .vector_inter_slice_reduce::<Pair<QSl, QSub>, m![R, KBlk / 8]>(
-                InterSliceReduceOpF32::Max,
-            )
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R, KBlk / 4], m![KBlk % 4]>()
-            .vector_fp_binary(
-                FpBinaryOp::MulF(FpMulAlu::Mul0),
-                const { f32::from_bits(SCALE as u32) },
-            )
-            .vector_intra_slice_reduce::<KBlk, m![R], m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, prev)
-            .vector_final()
-            .transpose::<m![R / 2], m![R % 2 # 8]>()
-            .commit_trim::<m![R % 2]>()
-            .commit()
+        raise_max::<{ Tu::Sub }, SCALE, _, _, _, _, _, _, _>(&mut device.sub, scores, prev)
     }
+}
+
+fn raise_max<
+    const T: Tu,
+    const SCALE: usize,
+    Chips: M,
+    Cl: M,
+    QSl: M,
+    QSub: M,
+    KSl: M,
+    R: AxisName,
+    KBlk: AxisName,
+>(
+    tu: &mut TuContext<T>,
+    scores: &DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
+    prev: &VrfTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>,
+) -> DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]> {
+    tu.begin(scores.view())
+        .fetch::<m![{ QSub }, R, KBlk / 8], m![KBlk % 8]>()
+        .collect::<m![{ QSub }, R, KBlk / 8], m![KBlk % 8]>()
+        .vector_init()
+        .vector_inter_slice_reduce::<Pair<QSl, QSub>, m![R, KBlk / 8]>(InterSliceReduceOpF32::Max)
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![R, KBlk / 4], m![KBlk % 4]>()
+        .vector_fp_binary(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            const { f32::from_bits(SCALE as u32) },
+        )
+        .vector_intra_slice_reduce::<KBlk, m![R], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(ClipBinaryOpF32::Max, prev)
+        .vector_final()
+        .transpose::<m![R / 2], m![R % 2 # 8]>()
+        .commit_trim::<m![R % 2]>()
+        .commit()
 }
 
 impl<'a, 'b, Chips, Cl, QSl, QSub, KSl, R, KBlk, const SCALE: usize>
     Module<(
-        &'a DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
+        &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
         &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
     )>
     for ShiftExp<
@@ -344,7 +383,7 @@ where
         &self,
         device: &mut Device,
         (scores, peak): (
-            &'a DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
+            &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
             &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
         ),
     ) -> Self::Output {
@@ -359,7 +398,7 @@ where
 
 impl<'a, 'b, Chips, Cl, QSl, QSub, KSl, R, KBlk, const SCALE: usize>
     Module<(
-        &'a DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
+        &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
         &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
     )>
     for ShiftExp<
@@ -382,7 +421,7 @@ where
         &self,
         device: &mut Device,
         (scores, peak): (
-            &'a DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
+            &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
             &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
         ),
     ) -> Self::Output {
@@ -499,13 +538,12 @@ fn scaled_weights<
     KBlk: AxisName,
 >(
     tu: &mut TuContext<T>,
-    scores: &DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
+    scores: &DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
     peak_vrf: &VrfTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
 ) -> DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]> {
     let neg_scale = const { -f32::from_bits(SCALE as u32) };
     tu.begin(scores.view())
-        .fetch::<m![{ QSub }, R, KBlk / 16], m![KBlk % 16]>()
-        .fetch_cast::<f32>()
+        .fetch::<m![{ QSub }, R, KBlk / 8], m![KBlk % 8]>()
         .collect::<m![{ QSub }, R, KBlk / 8], m![KBlk % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
