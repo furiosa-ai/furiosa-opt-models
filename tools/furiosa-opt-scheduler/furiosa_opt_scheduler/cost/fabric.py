@@ -100,8 +100,13 @@ def simulate_fluid(
 
         rem_p = list(indeg)
         ready_m: dict[int, list[tuple[int, int]]] = {}
+        pending: list[tuple[float, int]] = []
+        t = 0.0
 
         def enqueue(i: int) -> None:
+            if events[i].release > t:
+                heapq.heappush(pending, (events[i].release, i))
+                return
             heapq.heappush(
                 ready_m.setdefault(profs[i].locks, []), (priorities[i] if priorities else i, i)
             )
@@ -136,6 +141,8 @@ def simulate_fluid(
             return best_m
 
         while done < count:
+            while pending and pending[0][0] <= t:
+                enqueue(heapq.heappop(pending)[1])
             progress = True
             while progress:
                 progress, eps = False, max(1e-15, 1e-12 * max(1.0, t))
@@ -184,6 +191,8 @@ def simulate_fluid(
 
             # Compute delta directly to avoid catastrophic cancellation at large clocks.
             dt, eps = math.inf, max(1e-15, 1e-12 * max(1.0, t))
+            if pending:
+                dt = min(dt, pending[0][0] - t)
             if cp_end > t + eps and next_mask() is not None:
                 dt = min(dt, cp_end - t)
             if launching:
