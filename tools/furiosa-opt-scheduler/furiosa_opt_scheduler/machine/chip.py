@@ -85,6 +85,11 @@ class Dpe:
     peak_fp8: float = 256e12
     peak_bf16: float = 128e12
     launch: Overhead = field(default_factory=lambda: Overhead(Duration(0.25), Duration(0.05)))
+    # Completion minus array cycles includes issue; the CP is free before drain.
+    broadcast_tail: Duration = Duration(0.560)
+    reduce_tail: Duration = Duration(0.800)
+    narrow_tail: Duration = Duration(0.848)
+    fp8_reduce_tail: Duration = Duration(1.184)
     mac_rows: int = 8
     fp8_cols: int = 64
     bf16_cols: int = 32

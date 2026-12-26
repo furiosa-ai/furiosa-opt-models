@@ -74,6 +74,7 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
             inter_slice=bool(va and va.is_inter_slice()),
             fetch=fused,
             uses_ve=bool(va and (va.vau is not None or va.is_inter_slice())),
+            output=parse_dtype(args.output_element_type) if args.output_element_type else None,
         )
         if c_sh and (rows := c_sh.mappings.get(VisaAxisLevel.TRF_MAC_ROWS)) and rows.active_size():
             dpe = dpe.mapped(chip, rows.active_size())

@@ -50,6 +50,7 @@ class Dpe:
     uses_ve: bool | None = None
     fetch_packets: int = 0
     read_bytes: int | None = None
+    output: Scalar | None = None
 
     def mapped(self, chip: Chip, rows: int) -> Dpe:
         fetch, packets = self.fetch, 0

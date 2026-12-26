@@ -6,8 +6,8 @@ import math
 from dataclasses import dataclass
 
 from ..ir import work
-from ..ir.mapping import DpePrecision
-from ..machine import Interval, Machine, MemoryContention, Rate
+from ..ir.mapping import DpePrecision, Scalar
+from ..machine import Interval, Machine, MemoryContention, Overhead, Rate
 from . import hbm
 
 __all__ = ["Pricing", "duration"]
@@ -27,9 +27,21 @@ class Pricing:
     def dpe(self, item: work.Dpe) -> Interval:
         chip, dpe = self.machine.chip, self.machine.chip.cluster.pe.tu.dpe
         is_fp8 = item.dtype.dpe_precision == DpePrecision.FP8
+        slices = min(item.active_slices or chip.slices, chip.slices)
         rate = (dpe.fp8 if is_fp8 else dpe.bf16).capped(dpe.peak_fp8 if is_fp8 else dpe.peak_bf16)
-        if item.active_slices is not None and 0 < item.active_slices < chip.slices:
-            rate = rate * (item.active_slices / chip.slices)
+        rate = rate * (slices / chip.slices)
+        tail = dpe.launch.nominal
+        if item.read_bytes is not None:
+            cols = dpe.fp8_cols if is_fp8 else dpe.bf16_cols
+            peak = slices * dpe.mac_rows * cols * chip.tcp_clock
+            rate = Rate(peak, chip.clock_tolerance, peak)
+            if item.dtype is Scalar.F8E4M3 and item.inter_slice:
+                tail = dpe.fp8_reduce_tail
+            elif item.dtype is Scalar.BF16 and item.inter_slice:
+                tail = dpe.reduce_tail if item.output is Scalar.F32 else dpe.narrow_tail
+            elif item.dtype is Scalar.BF16 and item.fetch_packets and not item.occupies_ve:
+                tail = dpe.broadcast_tail
+        completion = Overhead(tail, dpe.launch.tolerance).interval
         padding = self.pad(item.rows, dpe.mac_rows) if item.rows and item.rows > 0 else 1.0
         body, ft = (item.macs * padding) / rate, item.fetch
         if ft is not None and ft.config == "Broadcast1" and ft.slice0 is not None:
@@ -38,8 +50,8 @@ class Pricing:
             ring = ft.slice1 * ft.slice0 if ft.slice1 is not None else ft.ring_size
             clk = Rate(chip.tcp_clock, chip.clock_tolerance, chip.tcp_clock)
             body = body.max((max(1, (per_sl + pkt_b - 1) // pkt_b) * max(1, ring)) / clk)
-            return body + dpe.launch.interval
-        comp = body + dpe.launch.interval
+            return body + completion
+        comp = body + completion
         return comp.max(self.switch(ft)) if ft is not None else comp
 
     def ve(self, item: work.Ve) -> Interval:
@@ -177,13 +189,10 @@ class Pricing:
                 dma.tdma_peer_small_burst_floor.interval
             )
             return body + dma.sync.interval * max(0, item.chips - 2)
-        if item.kind is work.LinkKind.ALL_TO_ALL:
+        if item.kind in (work.LinkKind.ALL_TO_ALL, work.LinkKind.ALL_GATHER):
             return item.bytes_count / link.rate.capped(link.peak) + link.sync.interval
         extra = dma.pdma_hop_overhead_us * max(0, item.chips - 2)
-        if (
-            item.kind is not work.LinkKind.ALL_GATHER
-            and item.bytes_count <= dma.pdma_small_swap_threshold
-        ):
+        if item.bytes_count <= dma.pdma_small_swap_threshold:
             return (item.bytes_count / dma.pdma_small_swap_bw).max(link.sync.interval) + extra
         return item.bytes_count / link.rate.capped(link.peak) + link.sync.interval + extra
 

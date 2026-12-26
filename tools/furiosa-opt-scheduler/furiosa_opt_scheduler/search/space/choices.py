@@ -199,6 +199,7 @@ class Choices:
                             active_slices=slices,
                             inter_slice=inter,
                             fetch=fetch,
+                            output=out.tensor.dtype,
                         ).mapped(machine.chip, rows)
                         if not regs:
                             reg = inputs[0]
@@ -226,6 +227,7 @@ class Choices:
                                 unit,
                                 active_slices=slices,
                                 inter_slice=inter,
+                                output=out.tensor.dtype,
                             ).mapped(machine.chip, rows)
                             prefix += (fill, body) * (parts - 1) + (fill,)
                         elif op.strip:
