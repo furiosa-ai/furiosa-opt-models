@@ -303,265 +303,93 @@ impl DecoderMeta {
     }
 }
 
-struct DecoderModel;
+macro_rules! impl_placed {
+    ($name:ident, $root:ident, $kind:literal, $meta:ty, |$model:ident| $read:expr) => {
+        struct $name;
 
-impl Placed for DecoderModel {
-    const KIND: &'static str = "decoder";
-    type Storage = models::Decoder<models::Storage>;
-    type Host = models::Decoder<models::Host>;
-    type Hbm = models::Decoder<models::Hbm>;
-    type Meta = DecoderMeta;
+        impl Placed for $name {
+            const KIND: &'static str = $kind;
+            type Storage = models::$root<models::Storage>;
+            type Host = models::$root<models::Host>;
+            type Hbm = models::$root<models::Hbm>;
+            type Meta = $meta;
 
-    fn storage_meta(model: &Self::Storage) -> Self::Meta {
-        DecoderMeta::of(model)
-    }
-    fn host_meta(model: &Self::Host) -> Self::Meta {
-        DecoderMeta::of(model)
-    }
-    fn hbm_meta(model: &Self::Hbm) -> Self::Meta {
-        DecoderMeta::of(model)
-    }
-    fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
-        model.to_host()
-    }
-    fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
-        model.to_host(device)
-    }
-    fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
-        model.to_hbm(device)
-    }
-    fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
-        model.to_hbm(device)
-    }
-    fn replace_host(model: &Self::Host, delta: &models::Checkpoint) -> Load<Self::Host> {
-        model.replace(delta)
-    }
-    fn replace_hbm(
-        model: &Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<Self::Hbm> {
-        model.replace(device, delta)
-    }
-    fn overwrite_host(model: &mut Self::Host, delta: &models::Checkpoint) -> Load<()> {
-        model.overwrite(delta)
-    }
-    fn overwrite_hbm(
-        model: &mut Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<()> {
-        model.overwrite(device, delta)
-    }
+            fn storage_meta($model: &Self::Storage) -> Self::Meta {
+                $read
+            }
+            fn host_meta($model: &Self::Host) -> Self::Meta {
+                $read
+            }
+            fn hbm_meta($model: &Self::Hbm) -> Self::Meta {
+                $read
+            }
+            fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
+                model.to_host()
+            }
+            fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
+                model.to_host(device)
+            }
+            fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
+                model.to_hbm(device)
+            }
+            fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
+                model.to_hbm(device)
+            }
+            fn replace_host(model: &Self::Host, delta: &models::Checkpoint) -> Load<Self::Host> {
+                model.replace(delta)
+            }
+            fn replace_hbm(
+                model: &Self::Hbm,
+                device: &mut NpuDevice,
+                delta: &models::Checkpoint,
+            ) -> Load<Self::Hbm> {
+                model.replace(device, delta)
+            }
+            fn overwrite_host(model: &mut Self::Host, delta: &models::Checkpoint) -> Load<()> {
+                model.overwrite(delta)
+            }
+            fn overwrite_hbm(
+                model: &mut Self::Hbm,
+                device: &mut NpuDevice,
+                delta: &models::Checkpoint,
+            ) -> Load<()> {
+                model.overwrite(device, delta)
+            }
+        }
+    };
 }
 
-struct CausalModel;
-
-impl Placed for CausalModel {
-    const KIND: &'static str = "causal language model";
-    type Storage = models::CausalLM<models::Storage>;
-    type Host = models::CausalLM<models::Host>;
-    type Hbm = models::CausalLM<models::Hbm>;
-    type Meta = DecoderMeta;
-
-    fn storage_meta(model: &Self::Storage) -> Self::Meta {
-        DecoderMeta::of(model.model())
-    }
-    fn host_meta(model: &Self::Host) -> Self::Meta {
-        DecoderMeta::of(model.model())
-    }
-    fn hbm_meta(model: &Self::Hbm) -> Self::Meta {
-        DecoderMeta::of(model.model())
-    }
-    fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
-        model.to_host()
-    }
-    fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
-        model.to_host(device)
-    }
-    fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
-        model.to_hbm(device)
-    }
-    fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
-        model.to_hbm(device)
-    }
-    fn replace_host(model: &Self::Host, delta: &models::Checkpoint) -> Load<Self::Host> {
-        model.replace(delta)
-    }
-    fn replace_hbm(
-        model: &Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<Self::Hbm> {
-        model.replace(device, delta)
-    }
-    fn overwrite_host(model: &mut Self::Host, delta: &models::Checkpoint) -> Load<()> {
-        model.overwrite(delta)
-    }
-    fn overwrite_hbm(
-        model: &mut Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<()> {
-        model.overwrite(device, delta)
-    }
-}
-
-struct ClassifierModel;
-
-impl Placed for ClassifierModel {
-    const KIND: &'static str = "sequence classifier";
-    type Storage = models::Classifier<models::Storage>;
-    type Host = models::Classifier<models::Host>;
-    type Hbm = models::Classifier<models::Hbm>;
-    type Meta = DecoderMeta;
-
-    fn storage_meta(model: &Self::Storage) -> Self::Meta {
-        DecoderMeta::of(model.model())
-    }
-    fn host_meta(model: &Self::Host) -> Self::Meta {
-        DecoderMeta::of(model.model())
-    }
-    fn hbm_meta(model: &Self::Hbm) -> Self::Meta {
-        DecoderMeta::of(model.model())
-    }
-    fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
-        model.to_host()
-    }
-    fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
-        model.to_host(device)
-    }
-    fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
-        model.to_hbm(device)
-    }
-    fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
-        model.to_hbm(device)
-    }
-    fn replace_host(model: &Self::Host, delta: &models::Checkpoint) -> Load<Self::Host> {
-        model.replace(delta)
-    }
-    fn replace_hbm(
-        model: &Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<Self::Hbm> {
-        model.replace(device, delta)
-    }
-    fn overwrite_host(model: &mut Self::Host, delta: &models::Checkpoint) -> Load<()> {
-        model.overwrite(delta)
-    }
-    fn overwrite_hbm(
-        model: &mut Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<()> {
-        model.overwrite(device, delta)
-    }
-}
-
-struct VisionModel;
-
-impl Placed for VisionModel {
-    const KIND: &'static str = "vision encoder";
-    type Storage = models::Vision<models::Storage>;
-    type Host = models::Vision<models::Host>;
-    type Hbm = models::Vision<models::Hbm>;
-    type Meta = models::encoder::Config;
-
-    fn storage_meta(model: &Self::Storage) -> Self::Meta {
-        *model.config()
-    }
-    fn host_meta(model: &Self::Host) -> Self::Meta {
-        *model.config()
-    }
-    fn hbm_meta(model: &Self::Hbm) -> Self::Meta {
-        *model.config()
-    }
-    fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
-        model.to_host()
-    }
-    fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
-        model.to_host(device)
-    }
-    fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
-        model.to_hbm(device)
-    }
-    fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
-        model.to_hbm(device)
-    }
-    fn replace_host(model: &Self::Host, delta: &models::Checkpoint) -> Load<Self::Host> {
-        model.replace(delta)
-    }
-    fn replace_hbm(
-        model: &Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<Self::Hbm> {
-        model.replace(device, delta)
-    }
-    fn overwrite_host(model: &mut Self::Host, delta: &models::Checkpoint) -> Load<()> {
-        model.overwrite(delta)
-    }
-    fn overwrite_hbm(
-        model: &mut Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<()> {
-        model.overwrite(device, delta)
-    }
-}
-
-struct AudioModel;
-
-impl Placed for AudioModel {
-    const KIND: &'static str = "audio encoder";
-    type Storage = models::Audio<models::Storage>;
-    type Host = models::Audio<models::Host>;
-    type Hbm = models::Audio<models::Hbm>;
-    type Meta = models::encoder::Config;
-
-    fn storage_meta(model: &Self::Storage) -> Self::Meta {
-        *model.config()
-    }
-    fn host_meta(model: &Self::Host) -> Self::Meta {
-        *model.config()
-    }
-    fn hbm_meta(model: &Self::Hbm) -> Self::Meta {
-        *model.config()
-    }
-    fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
-        model.to_host()
-    }
-    fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
-        model.to_host(device)
-    }
-    fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
-        model.to_hbm(device)
-    }
-    fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
-        model.to_hbm(device)
-    }
-    fn replace_host(model: &Self::Host, delta: &models::Checkpoint) -> Load<Self::Host> {
-        model.replace(delta)
-    }
-    fn replace_hbm(
-        model: &Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<Self::Hbm> {
-        model.replace(device, delta)
-    }
-    fn overwrite_host(model: &mut Self::Host, delta: &models::Checkpoint) -> Load<()> {
-        model.overwrite(delta)
-    }
-    fn overwrite_hbm(
-        model: &mut Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<()> {
-        model.overwrite(device, delta)
-    }
-}
+impl_placed!(DecoderModel, Decoder, "decoder", DecoderMeta, |model| {
+    DecoderMeta::of(model)
+});
+impl_placed!(
+    CausalModel,
+    CausalLM,
+    "causal language model",
+    DecoderMeta,
+    |model| DecoderMeta::of(model.model())
+);
+impl_placed!(
+    ClassifierModel,
+    Classifier,
+    "sequence classifier",
+    DecoderMeta,
+    |model| DecoderMeta::of(model.model())
+);
+impl_placed!(
+    VisionModel,
+    Vision,
+    "vision encoder",
+    models::encoder::Config,
+    |model| *model.config()
+);
+impl_placed!(
+    AudioModel,
+    Audio,
+    "audio encoder",
+    models::encoder::Config,
+    |model| *model.config()
+);
 
 /// Decoder root (`Decoder[Storage]`, `Decoder[Host]`, or `Decoder[Hbm]`): validates config in
 /// `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and serves requests
@@ -751,7 +579,7 @@ impl Decoder {
     #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
     fn forward(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
         let (inner, context) = self.0.hbm()?;
-        decoder::forward(py, inner, context, cache, batch)
+        decoder::forward_with(py, inner, context, cache, batch, |model| model)
     }
 
     /// Alias for `forward(cache, batch)`.
@@ -942,7 +770,7 @@ impl CausalLM {
     #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
     fn forward(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
         let (inner, context) = self.0.hbm()?;
-        decoder::forward_causal(py, inner, context, cache, batch)
+        decoder::forward_with(py, inner, context, cache, batch, models::CausalLM::model)
     }
 
     /// Alias for `forward(cache, batch)`.
@@ -1073,17 +901,7 @@ impl Classifier {
     /// Number of score labels.
     #[getter]
     fn num_labels(&self) -> usize {
-        match &self.0 {
-            ModelMemory::Storage(model) => model.num_labels(),
-            ModelMemory::Host(inner) => inner
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .num_labels(),
-            ModelMemory::Hbm { inner, .. } => inner
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .num_labels(),
-        }
+        self.0.meta().num_labels.expect("classifier has num_labels")
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
@@ -1149,7 +967,7 @@ impl Classifier {
     #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
     fn forward(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
         let (inner, context) = self.0.hbm()?;
-        decoder::forward_classifier(py, inner, context, cache, batch)
+        decoder::forward_with(py, inner, context, cache, batch, models::Classifier::model)
     }
 
     /// Alias for `forward(cache, batch)`.

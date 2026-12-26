@@ -62,15 +62,23 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<tensor::Submitted>()?;
     module.add_class::<tensor::Tensor>()?;
     // Calls
-    submodule(module, "decoder", decoder::register)?;
-    submodule(module, "encoder", encoder::register)?;
-    package_submodule(module, "diffusion", model::diffusion::register)?;
+    let native = module.name()?;
+    let native = native.to_str()?;
+    let package = native
+        .rsplit_once('.')
+        .map_or(native, |(package, _)| package);
+    add_submodule(module, package, "decoder", decoder::register)?;
+    add_submodule(module, package, "encoder", encoder::register)?;
+    // The wheel ships a Python package `diffusion`, which a child of the same name would hide.
+    add_submodule(module, native, "diffusion", model::diffusion::register)?;
     Ok(())
 }
 
-/// Adds the submodule `name`, whose classes `classes` adds, to `module`.
-fn submodule(
+/// Adds the submodule `name`, whose classes `classes` adds, to `module`; Python imports it as
+/// `parent.name`.
+fn add_submodule(
     module: &Bound<'_, PyModule>,
+    parent: &str,
     name: &str,
     classes: impl FnOnce(&Bound<'_, PyModule>) -> PyResult<()>,
 ) -> PyResult<()> {
@@ -79,32 +87,8 @@ fn submodule(
     classes(&child)?;
     module.add_submodule(&child)?;
     // PyO3's `add_submodule` makes no package, so an import finds the child only through
-    // `sys.modules`, under the package that re-exports this private module.
-    let parent = module.name()?;
-    let parent = parent.to_str()?;
-    let package = parent
-        .rsplit_once('.')
-        .map_or(parent, |(package, _)| package);
-    let qualified = format!("{package}.{name}");
-    child.setattr("__name__", &qualified)?;
-    py.import("sys")?
-        .getattr("modules")?
-        .set_item(qualified, child)
-}
-
-/// Adds the native submodule `name` under `module`'s own name so a Python package of the same
-/// name can re-export its symbols without losing `__path__`.
-fn package_submodule(
-    module: &Bound<'_, PyModule>,
-    name: &str,
-    classes: impl FnOnce(&Bound<'_, PyModule>) -> PyResult<()>,
-) -> PyResult<()> {
-    let py = module.py();
-    let child = PyModule::new(py, name)?;
-    classes(&child)?;
-    module.add_submodule(&child)?;
-    let parent = module.name()?;
-    let qualified = format!("{}.{name}", parent.to_str()?);
+    // `sys.modules`.
+    let qualified = format!("{parent}.{name}");
     child.setattr("__name__", &qualified)?;
     py.import("sys")?
         .getattr("modules")?

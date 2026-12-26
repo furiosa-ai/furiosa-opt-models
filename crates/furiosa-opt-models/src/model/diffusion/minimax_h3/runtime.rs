@@ -490,6 +490,11 @@ impl Encoded {
         self.rows.wait().await
     }
 
+    /// Values in each encoder row.
+    pub fn width(&self) -> usize {
+        Condition::SIZE
+    }
+
     pub async fn to_host(self) -> Result<Vec<bf16>, Error> {
         let Self { rows, call } = self;
         call.owner.core.download_encoded(rows.finish().await?)

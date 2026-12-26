@@ -6,6 +6,7 @@ use crate::tensor::{Device, Tensor};
 use furiosa_opt_models::diffusion::{self, SharedDevice, block_on};
 use furiosa_opt_models::{self as root, Dtype};
 use numpy::IntoPyArray;
+use pyo3::PyClass;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -89,8 +90,7 @@ enum DiffusionMemory {
     Host(root::Diffusion<root::Host>),
     Hbm {
         inner: root::Diffusion<root::Hbm>,
-        device: Device,
-        callers: Arc<Mutex<HashSet<ThreadId>>>,
+        component: Component,
     },
 }
 
@@ -110,23 +110,21 @@ impl Diffusion {
         }
     }
 
-    fn hbm(
-        &self,
-    ) -> PyResult<(
-        &root::Diffusion<root::Hbm>,
-        &Device,
-        &Arc<Mutex<HashSet<ThreadId>>>,
-    )> {
+    fn hbm(&self) -> PyResult<(&root::Diffusion<root::Hbm>, &Component)> {
         match &self.0 {
-            DiffusionMemory::Hbm {
-                inner,
-                device,
-                callers,
-            } => Ok((inner, device, callers)),
+            DiffusionMemory::Hbm { inner, component } => Ok((inner, component)),
             DiffusionMemory::Storage(_) | DiffusionMemory::Host(_) => Err(PyTypeError::new_err(
                 "diffusion pipeline is not in HBM; call to_hbm(device) first",
             )),
         }
+    }
+
+    fn wrap_component<T>(&self, py: Python<'_>, view: T) -> PyResult<Py<T>>
+    where
+        T: PyClass<BaseType = Component>,
+    {
+        let (_, component) = self.hbm()?;
+        Py::new(py, (view, component.clone()))
     }
 }
 
@@ -209,73 +207,45 @@ impl Diffusion {
         };
         Ok(Self(DiffusionMemory::Hbm {
             inner: loaded,
-            device: device.clone(),
-            callers: Arc::default(),
+            component: Component {
+                device: device.clone(),
+                callers: Arc::default(),
+            },
         }))
     }
 
     /// Text encoder view retaining this placed pipeline and its device context.
     #[gen_stub(override_return_type(type_repr = "diffusion.Text"))]
     fn text(&self, py: Python<'_>) -> PyResult<Py<Text>> {
-        let (inner, device, callers) = self.hbm()?;
-        Py::new(
-            py,
-            (
-                Text(inner.text()),
-                Component {
-                    device: device.clone(),
-                    callers: Arc::clone(callers),
-                },
-            ),
-        )
+        let (inner, _) = self.hbm()?;
+        self.wrap_component(py, Text(inner.text()))
     }
 
     /// Named denoiser expert views retaining this placed pipeline and its device context.
     #[gen_stub(override_return_type(type_repr = "dict[str, diffusion.Denoiser]"))]
     fn experts(&self, py: Python<'_>) -> PyResult<BTreeMap<String, Py<Denoiser>>> {
-        let (inner, device, callers) = self.hbm()?;
+        let (inner, _) = self.hbm()?;
         inner
             .experts()
             .into_iter()
-            .map(|(name, denoiser)| {
-                let component = Component {
-                    device: device.clone(),
-                    callers: Arc::clone(callers),
-                };
-                Ok((name, Py::new(py, (Denoiser(denoiser), component))?))
-            })
+            .map(|(name, denoiser)| Ok((name, self.wrap_component(py, Denoiser(denoiser))?)))
             .collect()
     }
 
     /// Video VAE decoder view retaining this placed pipeline and its device context.
     #[gen_stub(override_return_type(type_repr = "diffusion.VideoVae"))]
     fn video(&self, py: Python<'_>) -> PyResult<Py<VideoVae>> {
-        let (inner, device, callers) = self.hbm()?;
-        Py::new(
-            py,
-            (
-                VideoVae(inner.video()),
-                Component {
-                    device: device.clone(),
-                    callers: Arc::clone(callers),
-                },
-            ),
-        )
+        let (inner, _) = self.hbm()?;
+        self.wrap_component(py, VideoVae(inner.video()))
     }
 
     /// Optional audio VAE decoder view retaining this placed pipeline and its device context.
     #[gen_stub(override_return_type(type_repr = "diffusion.AudioVae | None"))]
     fn audio(&self, py: Python<'_>) -> PyResult<Option<Py<AudioVae>>> {
-        let (inner, device, callers) = self.hbm()?;
+        let (inner, _) = self.hbm()?;
         inner
             .audio()
-            .map(|audio| {
-                let component = Component {
-                    device: device.clone(),
-                    callers: Arc::clone(callers),
-                };
-                Py::new(py, (AudioVae(audio), component))
-            })
+            .map(|audio| self.wrap_component(py, AudioVae(audio)))
             .transpose()
     }
 }
@@ -300,6 +270,16 @@ impl Component {
             callers: Arc::clone(&self.callers),
             thread,
         })
+    }
+
+    /// Admits this thread, then runs `prepare` without the GIL.
+    fn prepare<T: Send>(
+        &self,
+        py: Python<'_>,
+        prepare: impl FnOnce() -> Result<T, root::Error> + Send,
+    ) -> Result<Slot<T>, Error> {
+        let admission = self.admit()?;
+        Ok(Slot::new(py.detach(prepare)?, admission))
     }
 }
 
@@ -340,19 +320,60 @@ struct Admitted<T> {
     admission: Admission,
 }
 
-type AdmittedStep<T> = Admitted<(T, diffusion::Denoiser)>;
+/// A prepared call or device result, which its Python handle gives out once.
+struct Slot<T>(Mutex<Option<Admitted<T>>>);
 
-impl<T> Admitted<T> {
-    fn submit<U>(
-        mut self,
-        forward: impl FnOnce(T) -> Result<U, Error>,
-    ) -> Result<Admitted<U>, Error> {
-        self.admission.transfer()?;
-        let Self { work, admission } = self;
-        Ok(Admitted {
-            work: forward(work)?,
-            admission,
+impl<T> Slot<T> {
+    fn new(work: T, admission: Admission) -> Self {
+        Self(Mutex::new(Some(Admitted { work, admission })))
+    }
+
+    fn take(&self) -> PyResult<Admitted<T>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(consumed)
+    }
+
+    /// Runs `wait` on the held work without the GIL, leaving the work in place.
+    fn wait(
+        &self,
+        py: Python<'_>,
+        wait: impl FnOnce(&T) -> Result<(), root::Error> + Send,
+    ) -> Result<(), Error>
+    where
+        T: Send,
+    {
+        py.detach(|| {
+            let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            wait(&slot.as_ref().ok_or_else(consumed)?.work).map_err(Error::from)
         })
+    }
+
+    /// Takes the work and runs `forward` on it without the GIL, under this thread's admission.
+    fn submit<U: Send, E: Into<Error> + Send>(
+        &self,
+        py: Python<'_>,
+        forward: impl FnOnce(T) -> Result<U, E> + Send,
+    ) -> Result<Slot<U>, Error>
+    where
+        T: Send,
+    {
+        let mut call = self.take()?;
+        call.admission.transfer()?;
+        let Admitted { work, admission } = call;
+        let work = py.detach(|| forward(work)).map_err(Into::<Error>::into)?;
+        Ok(Slot::new(work, admission))
+    }
+
+    /// Takes the work and holds its admission until `read` returns.
+    fn consume<U>(&self, read: impl FnOnce(T) -> Result<U, Error>) -> Result<U, Error> {
+        let Admitted {
+            work,
+            admission: _admission,
+        } = self.take()?;
+        read(work)
     }
 }
 
@@ -469,15 +490,10 @@ impl Denoiser {
             audio_mask,
         };
         let denoiser = slf.0.clone();
-        let component = slf.into_super();
-        let admission = component.admit()?;
-        let call = py.detach(|| block_on(denoiser.prepare(values)))?;
-        Ok(PreparedStep {
-            call: Mutex::new(Some(Admitted {
-                work: (call, denoiser),
-                admission,
-            })),
-        })
+        let call = slf.into_super().prepare(py, || {
+            block_on(denoiser.prepare(values)).map(|call| (call, denoiser))
+        })?;
+        Ok(PreparedStep(call))
     }
 
     /// Start a new generation after the preceding call/result has retired.
@@ -494,19 +510,16 @@ impl Denoiser {
 /// Uploaded denoiser operands. Each prepared call can be consumed exactly once.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct PreparedStep {
-    call: Mutex<Option<AdmittedStep<diffusion::PreparedStep>>>,
-}
+pub(super) struct PreparedStep(Slot<(diffusion::PreparedStep, diffusion::Denoiser)>);
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PreparedStep {
     fn forward(&self, py: Python<'_>) -> Result<StepOutput, Error> {
-        let result = take(&self.call)?
-            .submit(|(call, denoiser)| Ok((py.detach(|| block_on(call.forward()))?, denoiser)))?;
-        Ok(StepOutput {
-            result: Mutex::new(Some(result)),
-        })
+        let result = self.0.submit(py, |(call, denoiser)| {
+            block_on(call.forward()).map(|output| (output, denoiser))
+        })?;
+        Ok(StepOutput(result))
     }
 
     /// Callback errors retain their Python identity and leave no published cache.
@@ -520,66 +533,53 @@ impl PreparedStep {
         if !decide.bind(py).is_callable() {
             return Err(PyTypeError::new_err("TeaCache decision must be callable").into());
         }
-        let result = take(&self.call)?.submit(|(call, denoiser)| {
+        let result = self.0.submit(py, |(call, denoiser)| -> Result<_, Error> {
             let mut callback_error = None;
-            let result = py.detach(|| {
-                block_on(call.forward_cached(|means| {
-                    Python::attach(|py| decide.call1(py, (means,))?.extract::<bool>(py)).map_err(
-                        |error| {
-                            callback_error = Some(error);
-                            root::Error::Io(std::io::Error::other(
-                                "TeaCache decision callback failed",
-                            ))
-                        },
-                    )
-                }))
-            });
+            let result = block_on(call.forward_cached(|means| {
+                Python::attach(|py| decide.call1(py, (means,))?.extract::<bool>(py)).map_err(
+                    |error| {
+                        callback_error = Some(error);
+                        root::Error::Io(std::io::Error::other("TeaCache decision callback failed"))
+                    },
+                )
+            }));
             if let Some(error) = callback_error {
                 return Err(error.into());
             }
             Ok((result?, denoiser))
         })?;
-        Ok(StepOutput {
-            result: Mutex::new(Some(result)),
-        })
+        Ok(StepOutput(result))
     }
 }
 
 /// Accepted device velocities; waiting retains both staging admission and unpublished cache.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct StepOutput {
-    result: Mutex<Option<AdmittedStep<diffusion::StepOutput>>>,
-}
+pub(super) struct StepOutput(Slot<(diffusion::StepOutput, diffusion::Denoiser)>);
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl StepOutput {
     fn wait(&self, py: Python<'_>) -> Result<(), Error> {
-        py.detach(|| {
-            let result = self.result.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on(result.as_ref().ok_or_else(consumed)?.work.0.wait()).map_err(Error::from)
-        })
+        self.0.wait(py, |(output, _)| block_on(output.wait()))
     }
 
     /// Consume device results into host FP32 NumPy tensors using the Rust gather contract.
     #[gen_stub(override_return_type(type_repr = "tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.float32]]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<(Py<PyAny>, Py<PyAny>), Error> {
-        let Admitted {
-            work: (output, denoiser),
-            admission: _admission,
-        } = take(&self.result)?;
-        let output = py.detach(|| block_on(output.to_host()))?;
-        let result = (|| {
-            Ok((
-                fp32(py, output.video, &output.video_shape)?,
-                fp32(py, output.audio, &output.audio_shape)?,
-            ))
-        })();
-        if result.is_err() {
-            let _ = py.detach(|| block_on(denoiser.reset_cache()));
-        }
-        result
+        self.0.consume(|(output, denoiser)| {
+            let output = py.detach(|| block_on(output.to_host()))?;
+            let result = (|| {
+                Ok((
+                    fp32(py, output.video, &output.video_shape)?,
+                    fp32(py, output.audio, &output.audio_shape)?,
+                ))
+            })();
+            if result.is_err() {
+                let _ = py.detach(|| block_on(denoiser.reset_cache()));
+            }
+            result
+        })
     }
 }
 
@@ -636,14 +636,11 @@ fn prepare_text(
         })
         .collect::<PyResult<Vec<_>>>()?;
     let text = slf.0.clone();
-    let component = slf.into_super();
-    let admission = component.admit()?;
-    let call = py.detach(|| block_on(text.prepare(&tokens)))?;
+    let call = slf
+        .into_super()
+        .prepare(py, || block_on(text.prepare(&tokens)))?;
     Ok(PreparedText {
-        call: Mutex::new(Some(Admitted {
-            work: call,
-            admission,
-        })),
+        call,
         tokens: tokens.len(),
     })
 }
@@ -651,7 +648,7 @@ fn prepare_text(
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
 pub(super) struct PreparedText {
-    call: Mutex<Option<Admitted<diffusion::PreparedText>>>,
+    call: Slot<diffusion::PreparedText>,
     tokens: usize,
 }
 
@@ -659,10 +656,8 @@ pub(super) struct PreparedText {
 #[pymethods]
 impl PreparedText {
     fn forward(&self, py: Python<'_>) -> Result<Encoded, Error> {
-        let rows = take(&self.call)?
-            .submit(|call| py.detach(|| block_on(call.forward())).map_err(Error::from))?;
         Ok(Encoded {
-            rows: Mutex::new(Some(rows)),
+            rows: self.call.submit(py, |call| block_on(call.forward()))?,
             tokens: self.tokens,
         })
     }
@@ -672,7 +667,7 @@ impl PreparedText {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
 pub(super) struct Encoded {
-    rows: Mutex<Option<Admitted<diffusion::Encoded>>>,
+    rows: Slot<diffusion::Encoded>,
     tokens: usize,
 }
 
@@ -680,25 +675,21 @@ pub(super) struct Encoded {
 #[pymethods]
 impl Encoded {
     fn wait(&self, py: Python<'_>) -> Result<(), Error> {
-        py.detach(|| {
-            let rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on(rows.as_ref().ok_or_else(consumed)?.work.wait()).map_err(Error::from)
-        })
+        self.rows.wait(py, |rows| block_on(rows.wait()))
     }
 
     /// Consume into a uint16 NumPy tensor of BF16 bits, preserving every bit for the framework.
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.uint16]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        let Admitted {
-            work: rows,
-            admission: _admission,
-        } = take(&self.rows)?;
-        let rows = py.detach(|| block_on(rows.to_host()))?;
-        let bits: Vec<u16> = rows.into_iter().map(|value| value.to_bits()).collect();
-        Ok(bits
-            .into_pyarray(py)
-            .call_method1("reshape", ((self.tokens, 5120),))?
-            .unbind())
+        self.rows.consume(|rows| {
+            let width = rows.width();
+            let rows = py.detach(|| block_on(rows.to_host()))?;
+            let bits: Vec<u16> = rows.into_iter().map(|value| value.to_bits()).collect();
+            Ok(bits
+                .into_pyarray(py)
+                .call_method1("reshape", ((self.tokens, width),))?
+                .unbind())
+        })
     }
 }
 
@@ -723,16 +714,10 @@ impl VideoVae {
         let shape = shape.to_vec();
         let values = floats(py, &host)?;
         let video = slf.0.clone();
-        let component = slf.into_super();
-        let admission = component.admit()?;
-        let call =
-            py.detach(|| block_on(video.prepare(&shape, values, frame_num, process_image)))?;
-        Ok(PreparedVideo {
-            call: Mutex::new(Some(Admitted {
-                work: call,
-                admission,
-            })),
-        })
+        let call = slf.into_super().prepare(py, || {
+            block_on(video.prepare(&shape, values, frame_num, process_image))
+        })?;
+        Ok(PreparedVideo(call))
     }
 }
 
@@ -751,108 +736,81 @@ impl AudioVae {
         let shape = shape.to_vec();
         let values = floats(py, &host)?;
         let audio = slf.0.clone();
-        let component = slf.into_super();
-        let admission = component.admit()?;
-        let call = py.detach(|| block_on(audio.prepare(&shape, &values)))?;
-        Ok(PreparedAudio {
-            call: Mutex::new(Some(Admitted {
-                work: call,
-                admission,
-            })),
-        })
+        let call = slf
+            .into_super()
+            .prepare(py, || block_on(audio.prepare(&shape, &values)))?;
+        Ok(PreparedAudio(call))
     }
 }
 
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct PreparedAudio {
-    call: Mutex<Option<Admitted<diffusion::PreparedAudio>>>,
-}
+pub(super) struct PreparedAudio(Slot<diffusion::PreparedAudio>);
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PreparedAudio {
     fn forward(&self, py: Python<'_>) -> Result<AudioOutput, Error> {
-        let waveform = take(&self.call)?
-            .submit(|call| py.detach(|| block_on(call.forward())).map_err(Error::from))?;
-        Ok(AudioOutput {
-            waveform: Mutex::new(Some(waveform)),
-        })
+        self.0
+            .submit(py, |call| block_on(call.forward()))
+            .map(AudioOutput)
     }
 }
 
 /// Accepted device waveform; host conversion removes only the original per-channel padding.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct AudioOutput {
-    waveform: Mutex<Option<Admitted<diffusion::AudioOutput>>>,
-}
+pub(super) struct AudioOutput(Slot<diffusion::AudioOutput>);
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl AudioOutput {
     fn wait(&self, py: Python<'_>) -> Result<(), Error> {
-        py.detach(|| {
-            let waveform = self.waveform.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on(waveform.as_ref().ok_or_else(consumed)?.work.wait()).map_err(Error::from)
-        })
+        self.0.wait(py, |waveform| block_on(waveform.wait()))
     }
 
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.float32]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        let Admitted {
-            work: waveform,
-            admission: _admission,
-        } = take(&self.waveform)?;
-        let decoded = py.detach(|| block_on(waveform.to_host()))?;
-        fp32(py, decoded.values, &decoded.shape).map_err(Into::into)
+        self.0.consume(|waveform| {
+            let decoded = py.detach(|| block_on(waveform.to_host()))?;
+            fp32(py, decoded.values, &decoded.shape).map_err(Into::into)
+        })
     }
 }
 
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct PreparedVideo {
-    call: Mutex<Option<Admitted<diffusion::PreparedVideo>>>,
-}
+pub(super) struct PreparedVideo(Slot<diffusion::PreparedVideo>);
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PreparedVideo {
     fn forward(&self, py: Python<'_>) -> Result<VideoDecoding, Error> {
-        let stream = take(&self.call)?
-            .submit(|call| py.detach(|| block_on(call.forward())).map_err(Error::from))?;
-        Ok(VideoDecoding {
-            stream: Mutex::new(Some(stream)),
-        })
+        self.0
+            .submit(py, |call| block_on(call.forward()))
+            .map(VideoDecoding)
     }
 }
 
 /// Ongoing two-slot video decoding. Final frames require ordered CPU download and stitching.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct VideoDecoding {
-    stream: Mutex<Option<Admitted<diffusion::VideoDecoding>>>,
-}
+pub(super) struct VideoDecoding(Slot<diffusion::VideoDecoding>);
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl VideoDecoding {
     /// Wait for the currently submitted group; this does not produce or advance final frames.
     fn wait(&self, py: Python<'_>) -> Result<(), Error> {
-        py.detach(|| {
-            let stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on(stream.as_ref().ok_or_else(consumed)?.work.wait()).map_err(Error::from)
-        })
+        self.0.wait(py, |stream| block_on(stream.wait()))
     }
 
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.float32]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        let Admitted {
-            work: stream,
-            admission: _admission,
-        } = take(&self.stream)?;
-        let decoded = py.detach(|| block_on(stream.to_host()))?;
-        fp32(py, decoded.values, &decoded.shape).map_err(Into::into)
+        self.0.consume(|stream| {
+            let decoded = py.detach(|| block_on(stream.to_host()))?;
+            fp32(py, decoded.values, &decoded.shape).map_err(Into::into)
+        })
     }
 }
 
@@ -866,27 +824,14 @@ fn reentry() -> PyErr {
     )
 }
 
-fn take<T>(slot: &Mutex<Option<T>>) -> PyResult<T> {
-    slot.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-        .ok_or_else(consumed)
-}
-
-fn host(value: &Bound<'_, PyAny>) -> PyResult<Tensor> {
-    let py = value.py();
-    let host = if let Ok(host) = value.extract::<PyRef<'_, Tensor>>() {
-        let (_, shape, dtype) = host.as_host()?;
-        Tensor::from_host_buffer(host.read_host_bytes(py)?.into(), shape.to_vec(), dtype)
+/// `value` itself when it is a tensor already, or a tensor holding a copy of its DLPack values.
+fn host<'py>(value: &Bound<'py, PyAny>) -> PyResult<PyRef<'py, Tensor>> {
+    let host = if let Ok(host) = value.extract::<PyRef<'py, Tensor>>() {
+        host
     } else {
-        Tensor::from_dlpack(value)?
+        Bound::new(value.py(), Tensor::from_dlpack(value)?)?.borrow()
     };
-    let (buffer, shape, dtype) = host.as_host()?;
-    let bytes = shape
-        .iter()
-        .try_fold(dtype.size(), |size, &axis| size.checked_mul(axis));
-    let len = buffer.lock().unwrap_or_else(PoisonError::into_inner).len();
-    if bytes != Some(len) {
+    if !contiguous(&host)? {
         return Err(PyValueError::new_err(
             "host tensor bytes must match its shape and dtype",
         ));
@@ -894,13 +839,19 @@ fn host(value: &Bound<'_, PyAny>) -> PyResult<Tensor> {
     Ok(host)
 }
 
-fn tensor_shape<const N: usize>(tensor: &Tensor, dtype: Dtype, name: &str) -> PyResult<[usize; N]> {
-    let (buffer, shape, tensor_dtype) = tensor.as_host()?;
+/// Whether a host tensor holds exactly the bytes its shape and dtype span.
+fn contiguous(tensor: &Tensor) -> PyResult<bool> {
+    let (buffer, shape, dtype) = tensor.as_host()?;
     let bytes = shape
         .iter()
         .try_fold(dtype.size(), |size, &axis| size.checked_mul(axis));
     let len = buffer.lock().unwrap_or_else(PoisonError::into_inner).len();
-    if tensor_dtype != dtype || bytes != Some(len) {
+    Ok(bytes == Some(len))
+}
+
+fn tensor_shape<const N: usize>(tensor: &Tensor, dtype: Dtype, name: &str) -> PyResult<[usize; N]> {
+    let (_, shape, tensor_dtype) = tensor.as_host()?;
+    if tensor_dtype != dtype || !contiguous(tensor)? {
         return Err(PyValueError::new_err(format!(
             "{name} must hold contiguous {dtype:?} values"
         )));

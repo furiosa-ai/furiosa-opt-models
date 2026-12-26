@@ -12,7 +12,7 @@
 use super::model::Checkpoint;
 use super::tensor::{Device, HbmBuffer, Tensor};
 use super::{Context, Error, Shared};
-use furiosa_opt_models::{Dtype, decoder};
+use furiosa_opt_models::{Dtype, Hbm, decoder};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -46,60 +46,24 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-fn prepare_batch(context: &Shared, cache: &Cache, batch: &Batch) -> Result<decoder::Batch, Error> {
+/// Runs `batch` on `cache` with the decoder that `decoder` reads from `model`.
+pub(super) fn forward_with<M: Send + Sync>(
+    py: Python<'_>,
+    model: &RwLock<M>,
+    context: &Shared,
+    cache: &Cache,
+    batch: &Batch,
+    decoder: impl FnOnce(&M) -> &decoder::Decoder<Hbm> + Send,
+) -> Result<Tensor, Error> {
     if !Arc::ptr_eq(&cache.context, context) {
         return Err(PyValueError::new_err("the cache lies on another device").into());
     }
-    batch.on(context)
-}
-
-pub(super) fn forward(
-    py: Python<'_>,
-    model: &RwLock<decoder::Decoder<furiosa_opt_models::Hbm>>,
-    context: &Shared,
-    cache: &Cache,
-    batch: &Batch,
-) -> Result<Tensor, Error> {
-    let batch = prepare_batch(context, cache, batch)?;
+    let batch = batch.on(context)?;
     let rows = py.detach(|| {
         let model = model.read().unwrap_or_else(PoisonError::into_inner);
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward(device, &cache.inner, &batch))
-    })?;
-    Ok(Tensor::from_engine(rows, context))
-}
-
-pub(super) fn forward_causal(
-    py: Python<'_>,
-    model: &RwLock<decoder::CausalLM<furiosa_opt_models::Hbm>>,
-    context: &Shared,
-    cache: &Cache,
-    batch: &Batch,
-) -> Result<Tensor, Error> {
-    let batch = prepare_batch(context, cache, batch)?;
-    let rows = py.detach(|| {
-        let model = model.read().unwrap_or_else(PoisonError::into_inner);
-        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
-        let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward(device, &cache.inner, &batch))
-    })?;
-    Ok(Tensor::from_engine(rows, context))
-}
-
-pub(super) fn forward_classifier(
-    py: Python<'_>,
-    model: &RwLock<decoder::Classifier<furiosa_opt_models::Hbm>>,
-    context: &Shared,
-    cache: &Cache,
-    batch: &Batch,
-) -> Result<Tensor, Error> {
-    let batch = prepare_batch(context, cache, batch)?;
-    let rows = py.detach(|| {
-        let model = model.read().unwrap_or_else(PoisonError::into_inner);
-        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
-        let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward(device, &cache.inner, &batch))
+        runtime.block_on(decoder(&model).forward(device, &cache.inner, &batch))
     })?;
     Ok(Tensor::from_engine(rows, context))
 }
