@@ -1,23 +1,18 @@
 from __future__ import annotations
 
-import os
-from concurrent.futures import Future, ProcessPoolExecutor
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from math import ceil, prod
-from multiprocessing import get_context
 
 from ..cost.logical import Floor
-from ..ir.graph import Graph, Order
+from ..ir.graph import Graph
 from ..ir.plan import Decided, Factors, Kind, Partition, Plan, Tensor, Undecided
 from ..ir.work import MemorySpace as Mem
 from ..machine import Machine
 from ..optimization.csp.benders import SearchError
-from ..optimization.csp.partition import Arc, partition
 from .certificate import Certificate, serial
 from .space.legality import DM_ALIGNMENT_BYTES, Limits
 from .space.projection import Projection
-from .space.sequence import sequences
+from .space.sequence import Binding, Frontier
 from .space.tiles import Block, blocks
 from .space.topology import Region
 
@@ -33,8 +28,9 @@ class Search:
     limits: Limits
     split: Factors
     memo: Memo = field(default_factory=dict)
+    frontier: Frontier = field(default_factory=Frontier)
 
-    def price(self, region: Region) -> Block | None:
+    def price(self, region: Region, budget: int) -> Block | None:
         best: Block | None = None
         chip = self.limits.machine.chip
         floor = Floor.of(region.plan)
@@ -55,9 +51,9 @@ class Search:
         )
 
         def ceiling() -> int:
-            return best.cost if best else 1 << 60
+            return best.cost if best else budget
 
-        for loop in region.tiles(self.graph.extents):
+        for loop in region.tiles(self.graph.extents, next(iter(self.split), None)):
             dims = {a: n for t in region.plan.tensors for a, n in t.axes.items()}
             counts = {a: ceil(dims[a] / n) for a, n in loop.tile.items() if n}
             signature = (
@@ -79,7 +75,9 @@ class Search:
             traffic = 0.0
             for t in tensors.values():
                 if t.memory != Mem.HBM or not any(
-                    o.kind != Kind.TRANSFER and t.id in (*o.inputs, *o.outputs)
+                    o.kind != Kind.TRANSFER
+                    and t.id in (*o.inputs, *o.outputs)
+                    and not (o.kind == Kind.GATHER and t.id == o.inputs[0])
                     for o in region.plan.ops
                 ):
                     continue
@@ -92,18 +90,22 @@ class Search:
             padded = prod(
                 n * counts[a] / dims[a] for a, n in loop.tile.items() if n and a in region.common
             )
-            array = floor.array_us * padded
+            array = floor.array_us * padded * (1 + 1 / (1 - chip.clock_tolerance)) / 2
             vector = floor.vector_us * padded
             for op in region.plan.ops:
+                repeat = outer * (
+                    trips if any(loop.axis in tensors[n].axes for n in op.inputs) else 1
+                )
                 if op.kind == Kind.CONTRACT:
-                    array += trips * outer * tu.dpe.launch.interval.lower.microseconds
-                elif op.kind in (Kind.REDUCE, Kind.INDEX, Kind.POINTWISE):
-                    vector += trips * outer * tu.ve.reduction_latency.interval.lower.microseconds
+                    array += repeat * tu.dpe.launch.interval.lower.microseconds
+                elif op.kind not in (Kind.VIEW, Kind.TRANSFER, Kind.GATHER):
+                    vector += repeat * tu.ve.reduction_latency.interval.lower.microseconds
             bound = max(
                 traffic,
                 array + vector if fp8 else max(array, vector),
             )
             if int(bound * 1e6) >= ceiling():
+                self.frontier.counts["bounded"] += 1
                 continue
             seen: set[str] = set()
             initial = best
@@ -112,107 +114,109 @@ class Search:
                 for stage in region.stages(loop)
                 for p in Projection(stage, self.limits, region.common, self.split).layouts()
             ):
-                if trips == 1 and outer == 1:
-                    plan = plan.model_copy(
-                        update={
-                            "ops": tuple(o.model_copy(update={"shifts": (0,)}) for o in plan.ops)
-                        }
-                    )
                 key = plan.model_dump_json()
                 if key in seen:
                     continue
                 seen.add(key)
-                for b in blocks(plan, loop, self.limits, sequences, ceiling):
-                    if best is None or b.cost < best.cost:
+                for b in blocks(plan, loop, self.limits, self.frontier, ceiling):
+                    self.frontier.counts["replayed"] += 1
+                    if b.cost < ceiling():
                         best = b
             if reusable:
                 self.memo[signature] = best if best and best is not initial else ceiling()
         return best
 
-    def evaluate(self, ids: Key) -> str | None:
-        ops = {o.id: o for o in self.graph.bind(self.point).ops}
-        region = Region.cut(self.graph, tuple(ops[n] for n in ids), self.limits, self.point)
-        assert region
-        b = self.price(region)
-        if not b:
-            return None
-        return Plan[Decided](
-            chips=self.graph.chips,
-            tensors=tuple(b.tensors.values()),
-            ops=tuple(r.op for r in b.rows),
-            loops=(b.loop,),
-        ).model_dump_json()
+    def winner(self, incumbent: int) -> list[Block]:
+        source = self.graph.bind(self.point)
+        writer = {n: o.id for o in source.ops for n in o.outputs}
+        deps = {o.id: {writer[n] for n in o.inputs if n in writer} for o in source.ops}
+        empty: frozenset[str] = frozenset()
+        cuts = {empty}
+        for op in source.ops:
+            cuts.update([s | {op.id} for s in cuts if deps[op.id] <= s])
+        full = frozenset(deps)
+        ordered = sorted(cuts, key=lambda s: (len(s), sorted(s)))
+        future = {s: {n for o in source.ops if o.id not in s for n in o.inputs} for s in cuts}
+        tensors = {t.id: t for t in source.tensors}
 
-    def winner(self, pool: ProcessPoolExecutor | None) -> list[Block]:
-        cache: dict[Key, Block | None] = {}
-        pending: dict[Key, Future[str | None]] = {}
-        best: list[Block] = []
-        for order in self.graph.orders():
-            regions: dict[Arc, Region] = {}
-            bounds: dict[Arc, int] = {}
-            for start in range(len(order)):
-                for end in range(start + 1, len(order) + 1):
-                    arc = Arc(start, end)
-                    region = Region.cut(self.graph, order[start:end], self.limits, self.point)
-                    if region:
-                        regions[arc] = region
-                        bounds[arc] = int(Floor.of(region.plan).us * 1e6)
+        def compulsory(done: frozenset[str]) -> int:
+            ops = tuple(o for o in source.ops if o.id not in done)
+            floor = Floor.of(source.model_copy(update={"ops": ops}))
+            if any(o.kind == Kind.CONTRACT and tensors[o.inputs[0]].dtype.bits > 8 for o in ops):
+                return int(floor.us * 1e6)
+            clock = self.limits.machine.chip.clock_tolerance
+            array = floor.array_us * (1 + 1 / (1 - clock)) / 2
+            return int(max(floor.hbm_us, array + floor.vector_us) * 1e6)
 
-            def key(arc: Arc, ops: Order = order) -> Key:
-                return tuple(o.id for o in ops[arc.start : arc.end])
-
-            if pool:
-                for a in sorted(regions, key=lambda a: len(regions[a].common), reverse=True):
-                    ids = key(a)
-                    if ids not in pending and ids not in cache:
-                        pending[ids] = pool.submit(self.evaluate, ids)
-
-            def price(arc: Arc, candidates: dict[Arc, Region] = regions) -> int | None:
-                ids = key(arc)
-                if ids not in cache:
-                    if ids in pending:
-                        data = pending.pop(ids).result()
-                        if data:
-                            plan = Plan[Undecided].model_validate_json(data)
-                            cache[ids] = next(blocks(plan, plan.loops[0], self.limits))
-                        else:
-                            cache[ids] = None
-                    else:
-                        cache[ids] = self.price(candidates[arc])
-                chosen = cache[ids]
-                return chosen.cost if chosen else None
-
-            path = partition(bounds, price, len(order))
-            selected = [b for a in path if (b := cache[key(a)]) is not None]
-            if selected and (not best or sum(b.cost for b in selected) < sum(b.cost for b in best)):
-                best = selected
-        return best
+        lower = {s: compulsory(s) for s in cuts}
+        states: dict[frozenset[str], dict[frozenset[tuple[str, Binding]], list[Block]]] = {
+            s: {} for s in cuts
+        }
+        states[empty][frozenset()] = []
+        for start in ordered:
+            for key, path in states[start].items():
+                live = dict(key)
+                prefix = sum(b.cost for b in path)
+                for end in reversed(ordered):
+                    if not start < end:
+                        continue
+                    members = tuple(o for o in source.ops if o.id in end - start)
+                    region = Region.cut(self.graph, members, self.limits, self.point)
+                    if not region:
+                        continue
+                    budget = incumbent - prefix - lower[end]
+                    if states[end]:
+                        budget = min(
+                            budget,
+                            min(sum(b.cost for b in p) for p in states[end].values()) - prefix,
+                        )
+                    if int(Floor.of(region.plan).us * 1e6) >= budget:
+                        self.frontier.counts["cut_bound"] += 1
+                        continue
+                    block = self.price(region, budget)
+                    if not block:
+                        continue
+                    bound = {
+                        n: Binding(t.memory, t.space)
+                        for n, t in block.tensors.items()
+                        if t.memory and t.space
+                    }
+                    if any(live[n] != bound[n] for n in live.keys() & bound.keys()):
+                        continue
+                    at = frozenset((n, v) for n, v in (live | bound).items() if n in future[end])
+                    previous = states[end].get(at)
+                    if previous and sum(b.cost for b in previous) <= prefix + block.cost:
+                        self.frontier.counts["cut_dominated"] += 1
+                        continue
+                    states[end][at] = [*path, block]
+                    if end == full:
+                        incumbent = prefix + block.cost
+        return states[full].get(frozenset(), [])
 
 
 def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certificate:
-    floor = Floor.of(graph.bind(point))
+    floor = Floor.of(graph.bind(point), graph.layers.count if graph.layers else 1)
     limits = Limits(Machine(chips=graph.chips))
     splits: list[Factors] = [{}]
     if graph.chips > 1 and not any(t.space for t in graph.tensors):
         written = {n for o in graph.ops for n in o.outputs}
         shared = set(graph.axes).intersection(*(t.axes for t in graph.tensors if t.id in written))
+        shared.update(
+            a for op in graph.bind(point).ops for a in op.reduce_axes if a not in graph.carries
+        )
+        if graph.layers:
+            shared.difference_update(
+                a for t in graph.tensors if t.id in graph.layers.feedback for a in t.axes
+            )
         splits.extend(
             {a: graph.chips} for a in sorted(shared) if not graph.extents[a] % graph.chips
         )
-    workers = min(os.cpu_count() or 1, 16)
-    parallel = not point and not graph.scans and len(graph.ops) > 1 and workers > 1
-    with (
-        ProcessPoolExecutor(workers, mp_context=get_context("spawn")) if parallel else nullcontext()
-    ) as pool:
-        paths = (
-            Search(graph, point, limits, split, memo if memo is not None else {}).winner(pool)
-            for split in splits
-        )
-        selected = min(
-            (path for path in paths if path),
-            key=lambda path: sum(b.cost for b in path),
-            default=None,
-        )
+    frontier = Frontier()
+    selected: list[Block] = []
+    for split in splits:
+        search = Search(graph, point, limits, split, memo if memo is not None else {}, frontier)
+        if path := search.winner(sum(b.cost for b in selected) or 1 << 60):
+            selected = path
     if not selected:
         raise SearchError("no feasible graph partition")
     tensors: dict[str, Tensor[Decided]] = {}
@@ -234,4 +238,4 @@ def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certif
     result = serial(fixed, (0,) * len(selected), floor)
     if result.proof.upper_us != sum(b.cost for b in selected) / 1e6:
         raise SearchError("selected price differs from fixed replay")
-    return result
+    return result.model_copy(update={"counts": dict(frontier.counts)})

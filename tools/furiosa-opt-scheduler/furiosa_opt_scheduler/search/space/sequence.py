@@ -1,69 +1,84 @@
-from collections.abc import Iterator
-from dataclasses import replace
-from itertools import product
+from __future__ import annotations
 
-from ...ir import mapping as mp
-from ...ir.plan import Kind, Method
-from ...ir.work import Engine
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+from ...ir.plan import Layout, Method
+from ...ir.work import MemorySpace
+from ...optimization.csp.modulo import Infeasible, Unresolved, schedule
+from ...structures.cycle import Clock, Cycle
+from .resources import Resources
 from .tiles import Rows
 
-__all__ = ["sequences"]
+__all__ = ["Frontier", "Binding"]
 
 
-def sequences(groups: list[Rows]) -> Iterator[Rows]:
-    classes = {Kind.CONTRACT, Kind.TRANSFER}
-    variable = sorted(
-        {
-            g[0].op.kind if g[0].op.kind in classes else Kind.POINTWISE
-            for g in groups
-            if len({r.op.method for r in g}) > 1
-        }
-    )
-    for units in product((Engine.MAIN, Engine.SUB), repeat=len(variable)):
-        assignment = dict(zip(variable, units, strict=True))
-        selected: list[Rows] = []
+class Binding(NamedTuple):
+    memory: MemorySpace
+    space: Layout
+
+
+class Prefix(NamedTuple):
+    live: dict[str, Binding]
+    rows: Rows
+    demand: Resources
+
+
+@dataclass(slots=True)
+class Frontier:
+    counts: Counter[str] = field(default_factory=Counter)
+    clocks: dict[str, Clock | None] = field(default_factory=dict)
+
+    def schedule(self, cycle: Cycle) -> Clock | None:
+        key = cycle.model_dump_json()
+        if key not in self.clocks:
+            try:
+                self.clocks[key] = schedule(cycle, 0.003)
+            except Infeasible:
+                self.counts["infeasible"] += 1
+                self.clocks[key] = None
+            except Unresolved:
+                self.counts["unresolved"] += 1
+                self.clocks[key] = None
+            self.counts["cycles"] += 1
+        return self.clocks[key]
+
+    def sequences(self, groups: list[Rows]) -> Iterator[Rows]:
+        future = Counter(n for g in groups for n in g[0].op.inputs)
+        states = [Prefix({}, (), Resources._make([0] * len(Resources._fields)))]
         for group in groups:
-            kind = group[0].op.kind
-            unit = assignment.get(kind if kind in classes else Kind.POINTWISE)
-            methods = {r.op.method for r in group}
-            if len(methods) > 1 and unit:
-                target = {Method(unit.value), Method(f"Switch<{unit.value}>")}
-                if not methods & target:
-                    target = {Method.TDMA if unit == Engine.MAIN else Method.PDMA}
-                group = tuple(r for r in group if r.op.method in target)
-            selected.append(group)
-        if not all(selected):
-            continue
-        for rows in product(
-            *(tuple(r for r in g if isinstance(r.op.sequence, mp.At)) for g in selected)
-        ):
-            yield rows
-            advanced = list(rows)
-            deferred = {
-                i: replace(
-                    row,
-                    op=row.op.model_copy(
-                        update={"sequence": mp.Shift(axis=mp.At(index=i), offset=1)}
-                    ),
-                )
-                for i, row in enumerate(rows)
-                if row.op.phase == "before"
-            }
-            for i, (row, group) in enumerate(zip(rows, selected, strict=True)):
-                if row.op.phase != "body" or row.op.kind == Kind.VIEW:
-                    continue
-                shifted = next(
-                    (
-                        r
-                        for r in group
-                        if isinstance(r.op.sequence, mp.Shift)
-                        and r.op.method == row.op.method
-                        and r.op.routes == row.op.routes
-                    ),
-                    None,
-                )
-                if shifted:
-                    advanced[i] = shifted
-                    yield tuple(advanced)
-                    if deferred:
-                        yield tuple(deferred.get(j, r) for j, r in enumerate(advanced))
+            future.subtract(group[0].op.inputs)
+            following: dict[frozenset[tuple[str, Binding]], list[Prefix]] = {}
+            for prefix in states:
+                for row in group:
+                    if row.op.method in (Method.MAIN, Method.SUB) and any(
+                        prev.op.kind == row.op.kind
+                        and prev.op.method in (Method.MAIN, Method.SUB)
+                        and prev.op.method != row.op.method
+                        for prev in prefix.rows
+                    ):
+                        continue
+                    live = prefix.live.copy()
+                    for p in (*row.inputs, *row.outputs):
+                        binding = Binding(p.memory, p.space)
+                        if live.setdefault(p.tensor.id, binding) != binding:
+                            break
+                    else:
+                        live = {n: b for n, b in live.items() if future[n]}
+                        peers = following.setdefault(frozenset(live.items()), [])
+                        cost = Resources._make(
+                            [a + b for a, b in zip(prefix.demand, row.resources, strict=True)]
+                        )
+                        if any(s.demand == cost or s.demand.dominates(cost) for s in peers):
+                            self.counts["dominated"] += 1
+                            continue
+                        kept = [s for s in peers if not cost.dominates(s.demand)]
+                        self.counts["dominated"] += len(peers) - len(kept)
+                        peers[:] = [*kept, Prefix(live, (*prefix.rows, row), cost)]
+            states = [s for peers in following.values() for s in peers]
+            self.counts["states"] += len(states)
+        ranked = sorted(states, key=lambda s: (max(*s.demand[:6], s.demand.ve), s.demand.sub))
+        for state in ranked:
+            yield state.rows

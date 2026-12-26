@@ -4,12 +4,15 @@ from itertools import product
 from math import prod
 from typing import Literal, NamedTuple
 
+from pydantic import Field
+
 from ..cost.logical import Floor
 from ..ir.graph import Graph
 from ..ir.plan import Decided, Kind, Op, Plan, PlanError, Undecided
 from ..ir.schema import StrictModel
 from ..machine import Machine
 from .space.domain import Choice, Domain, Timing, ticks
+from .space.fold import verify_shards
 from .space.legality import Limits
 from .space.tiles import Table
 from .space.topology import Region
@@ -46,6 +49,7 @@ class Proof(Timing):
 class Certificate(StrictModel):
     plan: Plan[Decided]
     proof: Proof
+    counts: dict[str, int] = Field(default_factory=dict)
 
     @staticmethod
     def array_floor(source: Plan[Decided]) -> float:
@@ -70,24 +74,33 @@ class Certificate(StrictModel):
             point = {a: n for t in fixed.tensors for a, n in t.axes.items() if a in source.runtime}
             logical = source.bind(point)
             ops = {o.id: o for o in logical.ops}
-            order = tuple(ops[o.id] for o in fixed.ops if o.id in ops)
             if (
                 not fixed.loops
                 or fixed.chips != logical.chips
-                or {o.id for o in order} != ops.keys()
+                or not ops.keys() <= {o.id for o in fixed.ops}
             ):
                 raise PlanError("invalid graph order")
             limits = Limits(Machine(chips=fixed.chips))
             tensors = {t.id: t for t in fixed.tensors}
             for loop in fixed.loops:
                 rows = tuple(o for o in fixed.ops if o.loop == loop.id)
+                verify_shards(source, fixed, loop)
+                if not loop.clock and (
+                    loop.repeat > 1
+                    or any(o.carry for o in rows)
+                    and any(
+                        (loop.tile[loop.axis] or 0) < t.axes.get(loop.axis, 0)
+                        for t in fixed.tensors
+                    )
+                ):
+                    raise PlanError("missing periodic schedule")
                 members = tuple(ops[o.id] for o in rows if o.id in ops)
                 if not members:
                     raise PlanError("empty logical region")
                 region = Region.cut(source, members, limits, point)
-                if not region or loop.model_copy(update={"boundary": None}) not in region.tiles(
-                    source.extents
-                ):
+                if not region or loop.model_copy(
+                    update={"boundary": None, "clock": None}
+                ) not in region.tiles(source.extents, loop.shard):
                     raise PlanError("invalid fusion or tile")
 
                 def matches(
@@ -108,10 +121,9 @@ class Certificate(StrictModel):
                         o.model_copy(
                             update={
                                 "method": None,
-                                "sequence": None,
+                                "sequence": s.sequence,
                                 "routes": {},
                                 "port_partitions": {},
-                                "shifts": s.shifts,
                             }
                         )
                         == s
@@ -120,7 +132,8 @@ class Certificate(StrictModel):
 
                 if not any(matches(stage) for stage in region.stages(loop)):
                     raise PlanError("logical dataflow differs from graph")
-            replay = serial(fixed, self.proof.choice, Floor.of(logical))
+            floor = Floor.of(logical, source.layers.count if source.layers else 1)
+            replay = serial(fixed, self.proof.choice, floor)
             if self.plan != replay.plan or self.proof != replay.proof:
                 raise PlanError("graph certificate differs from replay")
             return
