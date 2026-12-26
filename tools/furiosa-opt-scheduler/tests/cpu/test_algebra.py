@@ -14,7 +14,10 @@ from furiosa_opt_scheduler.search.certificate import Certificate
 from furiosa_opt_scheduler.search.solve import solve
 from furiosa_opt_scheduler.search.space.legality import Limits
 from furiosa_opt_scheduler.search.space.pipeline import Pipeline
-from furiosa_opt_scheduler.search.space.tiles import Table
+from furiosa_opt_scheduler.search.space.projection import Projection
+from furiosa_opt_scheduler.search.space.sequence import Frontier
+from furiosa_opt_scheduler.search.space.tiles import Table, blocks
+from furiosa_opt_scheduler.search.space.topology import Region
 
 
 def test_neutral_element() -> None:
@@ -79,6 +82,7 @@ def test_weight_streaming(size: int) -> None:
     assert loop.clock and loop.axis == "F" and 0 < (loop.tile["F"] or 0) < 12288
     assert result.proof.upper_us < 2588 and result.proof.peak_dm <= 224 * 1024**2
     assert result.counts["bounded"] and result.counts["cut_bound"]
+    assert not result.counts.get("unresolved")
     assert all(
         t.memory == work.MemorySpace.DM
         for t in result.plan.tensors
@@ -90,9 +94,10 @@ def test_weight_streaming(size: int) -> None:
     assert solve(fixed).proof.upper_us == result.proof.upper_us
 
 
-def test_layer_prefetch() -> None:
+@pytest.mark.parametrize("rows", [256, 512])
+def test_layer_prefetch(rows: int) -> None:
     data = json.loads(Path(__file__).with_name("mlp.json").read_bytes())
-    data["axes"]["M"] = 256
+    data["axes"]["M"] = rows
     data.update(chips=2, layers=dict(count=36, feedback={"x": "out"}))
     data["tensors"].extend(
         dict(id=name, axes=list(axes), dtype=dtype)
@@ -112,23 +117,33 @@ def test_layer_prefetch() -> None:
         dict(data["ops"][7], id="O", inputs=["qkv", "w_o"], outputs=["proj"]),
     ]
     graph = Graph.model_validate_json(json.dumps(data))
-    result = solve(graph)
-    assert isinstance(result, Certificate)
-    result.verify(graph)
-    (loop,) = result.plan.loops
-    assert loop.clock and loop.repeat == 36 and loop.shard == "F"
-    assert sum(o.collective == Collective.ALL_REDUCE for o in result.plan.ops) == 2
-    assert all(
-        t.space and t.space.chip.axes() == {"F"} for t in result.plan.tensors if "F" in t.axes
-    )
-    load = next(o.id for o in result.plan.ops if o.inputs == ("w_qkv",))
-    clock = loop.clock
-    down = clock.positions["Down"].start(clock.ii)
-    prefetch = clock.positions[load].start(clock.ii) + clock.ii
-    fixed = Plan[Undecided].model_validate_json(result.plan.model_dump_json())
-    block = Table.of(fixed).groups[0][0]
     machine = Machine(chips=2)
-    pipe = Pipeline(block.rows, loop.repeat, Limits(machine), clock=clock)
+    limits = Limits(machine)
+    region = Region.cut(graph, graph.bind({}).ops, limits, {})
+    assert region
+    layout = next(loop for loop in region.tiles(graph.extents, "F") if loop.tile["M"] == 256)
+    frontier = Frontier()
+    block = min(
+        (
+            b
+            for stage in region.stages(layout)
+            if any(o.collective == Collective.ALL_REDUCE for o in stage.ops)
+            for plan in Projection(stage, limits, region.common, {"F": 2}).layouts()
+            for b in blocks(plan, layout, limits, frontier)
+        ),
+        key=lambda b: b.cost,
+    )
+    assert not frontier.counts["unresolved"]
+    loop = block.loop
+    assert loop.clock and loop.repeat == 36 and loop.shard == "F"
+    assert sum(r.op.collective == Collective.ALL_REDUCE for r in block.rows) == 2
+    assert all(
+        t.space and t.space.chip.axes() == {"F"} for t in block.tensors.values() if "F" in t.axes
+    )
+    load = next(r.op.id for r in block.rows if r.op.inputs == ("w_qkv",))
+    clock = loop.clock
+    tiles = rows // 256
+    pipe = Pipeline(block.rows, loop.repeat * tiles, limits, clock=clock, tiles=tiles)
     memory = pipe.memory()
     assert memory
     events, priority = pipe.graph(memory)
@@ -136,12 +151,21 @@ def test_layer_prefetch() -> None:
     replay = simulate_fluid(events, machine, priority)
     assert isinstance(replay, Ok)
     spans, total = replay.value
-    assert total.midpoint.microseconds == pytest.approx(result.proof.upper_us)
+    assert total.midpoint.microseconds == pytest.approx(block.timing.us)
     times = {
         (event.item.origin, dict(event.coord)["trip"]): span
         for event, span in zip(events.events, spans, strict=True)
     }
-    assert down == prefetch
     for i in range(loop.repeat - 1):
-        a, b = times["Down", i], times[load, i + 1]
+        boundary = (i + 1) * tiles
+        a, b = times["Down", boundary - 1], times[load, boundary]
         assert max(a.start.midpoint, b.start.midpoint) < min(a.end.midpoint, b.end.midpoint)
+    first = next(r.op.id for r in block.rows if r.op.inputs == ("x",))
+    store = next(r.op.id for r in block.rows if r.op.outputs == ("out",))
+    for trip in range(tiles, loop.repeat * tiles):
+        assert times[store, trip - tiles].end.midpoint <= times[first, trip].start.midpoint
+    result = solve(graph)
+    assert isinstance(result, Certificate)
+    result.verify(graph)
+    assert result.proof.upper_us <= block.timing.us + 1e-6
+    assert not result.counts.get("unresolved")

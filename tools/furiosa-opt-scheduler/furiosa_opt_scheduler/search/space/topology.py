@@ -72,16 +72,9 @@ class Region:
     def tiles(self, envelope: Factors, shard: str | None = None) -> Iterator[Loop[Undecided]]:
         if self.layers:
             if not self.carries and self.common:
-                axis = min(self.common)
-                yield Loop[Undecided](
-                    id=self.plan.ops[0].id,
-                    axis=axis,
-                    tile={axis: envelope[axis]},
-                    sizes={axis: (envelope[axis],)},
-                    repeat=self.layers.count,
-                    shard=shard,
-                    boundary=None,
-                )
+                for loop in self.domain_tiles(envelope, shard, None):
+                    if all(n == envelope[a] for a, n in loop.tile.items() if a != loop.axis):
+                        yield loop.model_copy(update={"repeat": self.layers.count})
             return
         yield from self.domain_tiles(envelope, shard, None)
         if self.carries or not self.common:
@@ -128,6 +121,9 @@ class Region:
             choices[a] = [n]
             if a in self.common or a in self.carries or a == reduction:
                 choices[a] = self.domain(n, quantum)
+            if self.carries and a in self.common and n > chip.slices:
+                padded = {1 << i for i in range(chip.slices.bit_length(), n.bit_length())}
+                choices[a] = sorted(padded.union(choices[a]), reverse=True)
             if a == reduction:
                 choices[a] = choices[a][1:]
         for sizes in product(*choices.values()):
@@ -204,7 +200,9 @@ class Region:
             if t.memory != Mem.HBM:
                 continue
             if all(
-                o.kind == Kind.TRANSFER or (o.kind == Kind.GATHER and name == o.inputs[0])
+                o.kind == Kind.TRANSFER
+                or o.windows
+                or (o.kind == Kind.GATHER and name == o.inputs[0])
                 for o in self.plan.ops
                 if name in (*o.inputs, *o.outputs)
             ):
@@ -239,7 +237,7 @@ class Region:
             carry = {
                 aliases.get(s, s): aliases.get(v, v) for s, v in state.items() if s in op.inputs
             }
-            windows = {}
+            windows = op.windows.copy()
             if op.kind == Kind.GATHER and values[args[0]].memory == Mem.HBM:
                 windows = {args[0]: aliases.get(op.outputs[0], op.outputs[0])}
             body.append(
