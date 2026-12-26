@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from math import prod
 
@@ -10,6 +10,7 @@ from ...ir import mapping as mp
 from ...ir import work
 from ...ir.plan import Decided, Kind, Method, Op, PlanError, Undecided
 from ...ir.work import MemorySpace as Mem
+from .fold import exchange
 from .legality import Limits, Placement
 from .resources import Candidate, Resources
 
@@ -22,19 +23,15 @@ class Choices:
     op: Op[Undecided]
     order: int
 
-    def generate(self, places: dict[str, tuple[Placement, ...]]) -> Iterator[Candidate]:
+    def generate(
+        self, places: dict[str, tuple[Placement, ...]], storage: bool = False
+    ) -> Iterator[Candidate]:
         op = self.op
         for row in product(*(places[n] for n in (*op.inputs, *op.outputs))):
             inputs, outputs = row[: len(op.inputs)], row[len(op.inputs) :]
             for method, items, routes in self.methods(inputs, outputs):
                 if op.method and method != op.method or not op.routes.items() <= routes.items():
                     continue
-                order = mp.At(index=self.order)
-                sequences = (
-                    (op.sequence,)
-                    if op.sequence
-                    else tuple(mp.Shift(axis=order, offset=k) if k else order for k in op.shifts)
-                )
                 peak = sum(
                     p.dm
                     if p.memory != Mem.HBM or op.kind == Kind.TRANSFER
@@ -42,17 +39,18 @@ class Choices:
                     for p in (inputs if op.kind == Kind.VIEW else row)
                 )
                 resources = Resources.measure(items, self.limits.machine, peak)
-                for seq in sequences:
-                    if not isinstance(seq, mp.At) and not (
-                        isinstance(seq, mp.Shift) and isinstance(seq.axis, mp.At)
-                    ):
-                        raise PlanError(f"{op.id}: expected At(order) with optional Shift")
-                    fixed = Op[Decided].model_validate(
-                        op.model_copy(
-                            update={"method": method, "sequence": seq, "routes": routes}
-                        ).model_dump()
-                    )
-                    yield Candidate(fixed, inputs, outputs, items, resources)
+                seq = op.sequence or mp.At(index=self.order)
+                if not isinstance(seq, mp.At) and not (
+                    isinstance(seq, mp.Shift) and isinstance(seq.axis, mp.At)
+                ):
+                    raise PlanError(f"{op.id}: expected At(order) with optional Shift")
+                fixed = Op[Decided].model_validate(
+                    op.model_dump() | {"method": method, "sequence": seq, "routes": routes}
+                )
+                candidate = Candidate(fixed, inputs, outputs, items, resources)
+                yield candidate
+                if storage and not op.sequence and op.kind == Kind.TRANSFER:
+                    yield replace(candidate, op=fixed.model_copy(update={"buffers": 2}))
 
     def methods(
         self, inputs: tuple[Placement, ...], outputs: tuple[Placement, ...]
@@ -60,6 +58,9 @@ class Choices:
         op = self.op
         machine = self.limits.machine
         out = outputs[0]
+        if op.collective:
+            yield from exchange(op, out, machine)
+            return
 
         if op.kind == Kind.VIEW:
             if inputs[0].contains(out, op.offsets):
@@ -73,19 +74,17 @@ class Choices:
             if window:
                 target = ports[window]
             volume = target.volume if window else p.volume
-            direction = (
-                work.HbmDirection.WRITE
-                if write
-                else work.HbmDirection.GATHER
-                if op.kind == Kind.INDEX and not window
-                else work.HbmDirection.READ
-            )
+            gather = op.kind == Kind.GATHER and p.tensor.id == op.inputs[0]
+            direction = work.HbmDirection.WRITE if write else work.HbmDirection.READ
+            if gather:
+                direction = work.HbmDirection.GATHER
             return work.Hbm(
                 op.id,
                 volume,
                 min(p.per_slice, target.per_slice),
                 direction,
                 work.Engine.TDMA,
+                requests=inputs[1].tensor.elements if gather else None,
                 active_slices=target.slices if target.memory != Mem.HBM else machine.chip.slices,
                 replicas=max(1, target.per_slice * target.slices // volume)
                 if (window or target.tensor.axes == p.tensor.axes) and not write
@@ -133,13 +132,15 @@ class Choices:
             for axis, n in p.tensor.axes.items():
                 if sizes.setdefault(axis, n) != n:
                     raise PlanError(f"{op.id}: inconsistent axis {axis}")
-        if op.kind != Kind.INDEX and any(
+        if op.kind not in (Kind.GATHER, Kind.ROUTE, Kind.SCATTER) and any(
             p.tensor.axes != {a: n for a, n in sizes.items() if a not in op.reduce_axes}
             for p in outputs
         ):
             raise PlanError(f"{op.id}: output axes do not match operation")
         offers: list[dict[Method, tuple[work.Item, ...]]] = []
-        if op.kind == Kind.REDUCE and not self.limits.reduces(inputs[0], out, op.reduce_axes):
+        if op.kind == Kind.REDUCE and not self.limits.reduces(
+            inputs[0], out, op.reduce_axes, op.local
+        ):
             return
         for p in inputs:
             name = p.tensor.id
@@ -151,10 +152,10 @@ class Choices:
                     return
                 port = target
             offers.append(routes(p, Placement(p.tensor, p.memory, port)))
-        chip = out.space.chip
-        count = (prod(sizes.values()) if op.kind != Kind.INDEX else out.tensor.elements) // (
-            chip.allocated(out.tensor.axes) if chip.axes() else 1
-        )
+        chips = max(p.tensor.volume // p.volume for p in (*inputs, out))
+        count = (
+            out.tensor.elements if op.kind in (Kind.GATHER, Kind.ROUTE) else prod(sizes.values())
+        ) // chips
         slices = max(p.slices for p in (*inputs, *outputs))
         if slices == 1 and all(p.memory == Mem.HBM for p in (*inputs, *outputs)):
             slices = machine.chip.slices
@@ -220,19 +221,18 @@ class Choices:
                                 slice_bytes=size,
                                 unit=work.ComputeUnit.SUB,
                             )
-                            body = work.Dpe(
-                                op.id,
-                                count // parts,
-                                reg.tensor.dtype,
-                                unit,
-                                active_slices=slices,
-                                inter_slice=inter,
-                                output=out.tensor.dtype,
-                            ).mapped(machine.chip, rows)
+                            body = replace(body, macs=count // parts).mapped(machine.chip, rows)
                             prefix += (fill, body) * (parts - 1) + (fill,)
                         elif op.strip:
                             continue
-                    case Kind.POINTWISE | Kind.REDUCE | Kind.INDEX:
+                    case (
+                        Kind.POINTWISE
+                        | Kind.REDUCE
+                        | Kind.GATHER
+                        | Kind.SCATTER
+                        | Kind.ROUTE
+                        | Kind.TRANSPOSE
+                    ):
                         if any(p.memory == Mem.TRF for p in (*inputs, *outputs)):
                             continue
                         body = work.Ve(
