@@ -69,11 +69,13 @@ class Pipeline:
         return work.Memory(dm, local, trf, vrf)
 
     def buffers(self, op: Op[Decided]) -> int:
-        if op.phase in ("body", "window") and isinstance(op.sequence, mp.Shift):
-            return min(self.trips, 1 + abs(op.sequence.offset))
-        return 1
+        trips = self.trips // self.batch if op.phase == "window" else self.trips
+        offset = abs(op.sequence.offset) if isinstance(op.sequence, mp.Shift) else 0
+        if op.phase not in ("body", "window"):
+            return 1
+        return min(trips, 1 + offset)
 
-    def graph(self, memory: work.Memory) -> tuple[EventGraph, tuple[int, ...]]:
+    def graph(self, memory: work.Memory, groups: int = 1) -> tuple[EventGraph, tuple[int, ...]]:
         events: list[Event] = []
         edges: list[tuple[int, int]] = []
         priority: list[int] = []
@@ -81,7 +83,14 @@ class Pipeline:
         readers: dict[tuple[str, int], set[int]] = defaultdict(set)
         last: dict[str, tuple[str, int]] = {}
         count = len(self.rows)
-        for trip in range(-1, self.trips + 1):
+        for step in range(groups * (self.trips + 2)):
+            group, phase_index = divmod(step, self.trips + 2)
+            trip = phase_index - 1
+            time = group * self.trips + trip
+            if trip < 0:
+                # Carry resets, but the physical slots still owe reads to the preceding group.
+                writers.clear()
+                last.clear()
             phase = "before" if trip < 0 else "after" if trip == self.trips else "body"
             previous = writers.copy()
             old_slots = last.copy()
@@ -94,11 +103,11 @@ class Pipeline:
                 if isinstance(seq, mp.Shift):
                     assert isinstance(seq.axis, mp.At)
                     rank = (
-                        trip + seq.offset * (self.batch if window else 1)
+                        time + seq.offset * (self.batch if window else 1)
                     ) * count + seq.axis.index
                 else:
                     assert isinstance(seq, mp.At)
-                    rank = trip * count + seq.index
+                    rank = time * count + seq.index
                 deps: set[int] = set()
                 used: set[tuple[str, int]] = set()
                 for name in op.inputs:
@@ -108,14 +117,15 @@ class Pipeline:
                     slot = (old_slots if carry else last).get(source)
                     if slot is not None:
                         used.add(slot)
-                slot_index = (trip // self.batch if window else trip) % self.buffers(op)
+                slot_index = (time // self.batch if window else time) % self.buffers(op)
                 for name in op.outputs:
                     output = (name, slot_index)
                     deps.update(readers.pop(output, ()))
                 for item in row.items:
                     idx = len(events)
                     edges.extend((j, idx) for j in deps)
-                    events.append(Event(OpId(i), (("trip", trip),), item, (op.stage or op.id,)))
+                    coord = (("group", group), ("trip", trip))
+                    events.append(Event(OpId(i), coord, item, (op.stage or op.id,)))
                     priority.append(rank)
                     deps = {idx}
                 for slot in used:

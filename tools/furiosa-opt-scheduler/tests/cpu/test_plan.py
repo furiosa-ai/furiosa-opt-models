@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from furiosa_opt_scheduler.cli import ExitCode, run_cli
+from furiosa_opt_scheduler.cost.fabric import simulate_fluid
 from furiosa_opt_scheduler.ir import work
 from furiosa_opt_scheduler.ir.plan import (
     Decided,
@@ -14,9 +15,12 @@ from furiosa_opt_scheduler.ir.plan import (
     Undecided,
 )
 from furiosa_opt_scheduler.machine import Machine
+from furiosa_opt_scheduler.result import Ok
 from furiosa_opt_scheduler.search.certificate import Certificate, certify
 from furiosa_opt_scheduler.search.solve import solve
 from furiosa_opt_scheduler.search.space.legality import Limits
+from furiosa_opt_scheduler.search.space.pipeline import Pipeline
+from furiosa_opt_scheduler.search.space.tiles import Table
 
 
 def test_decides_slots(tmp_path: Path) -> None:
@@ -123,3 +127,90 @@ def test_pipeline_optimum() -> None:
     fake = best.proof.model_copy(update={"lower_us": 0.0})
     with pytest.raises(PlanError):
         best.model_copy(update={"proof": fake}).verify(plan)
+
+
+def stream(groups: int, *, view: bool = False) -> Plan[Undecided]:
+    axes = {"m": groups, "k": 256}
+    ops: list[dict[str, str | list[str] | dict[str, str] | dict[str, int] | None]] = [
+        dict(id="load", kind="Transfer", inputs=["x"], outputs=["a"], method="Tdma"),
+        dict(
+            id="sum",
+            kind="Pointwise",
+            inputs=["a", "seed"],
+            outputs=["b"],
+            method="Main",
+            carry={"seed": "b"},
+        ),
+        dict(
+            id="finish", kind="Pointwise", inputs=["b"], outputs=["y"], method="Main", phase="after"
+        ),
+    ]
+    shapes = {name: axes for name in ("x", "a", "seed", "b", "y")}
+    if view:
+        shapes["a"] = shapes["x"] = {"part": 2, **axes}
+        shapes["slice"] = axes
+        ops[1]["inputs"] = ["slice", "seed"]
+        ops.insert(
+            1,
+            dict(
+                id="alias",
+                kind="View",
+                inputs=["a"],
+                outputs=["slice"],
+                offsets={"part": 1},
+                method=None,
+            ),
+        )
+    return Plan[Undecided].model_validate_json(
+        json.dumps(
+            {
+                "chips": 1,
+                "loops": [
+                    dict(
+                        id="loop",
+                        axis="k",
+                        sizes={"m": [1], "k": [128]},
+                        tile={"m": 1, "k": 128},
+                        boundary="Pipeline",
+                    )
+                ],
+                "tensors": [
+                    dict(
+                        id=n,
+                        axes=s,
+                        memory="Hbm" if n == "x" else "Dm",
+                        dtype="bf16",
+                        space=None,
+                        partitions=[Partition().model_dump()],
+                    )
+                    for n, s in shapes.items()
+                ],
+                "ops": [
+                    dict(
+                        **op,
+                        dtype="bf16",
+                        loop="loop",
+                        reduce_axes=[],
+                        sequence=dict(kind="At", index=i),
+                    )
+                    for i, op in enumerate(ops)
+                ],
+            }
+        )
+    )
+
+
+def test_group_overlap() -> None:
+    """A fresh group can load early but cannot overwrite a pending epilogue's input."""
+    plan = stream(7)
+    best = solve(plan)
+    best.verify(plan)
+    assert best.proof.events == 35
+    assert best.proof.us < 7 * solve(stream(1)).proof.us
+    assert best.proof.peak_dm == 4 * 256
+    rows = Table.of(plan).groups[0][0].rows
+    graph, priorities = Pipeline(rows, 2, Limits(Machine())).graph(work.Memory(), 7)
+    assert (4, 5) not in graph.edges and (4, 6) in graph.edges
+    replay = simulate_fluid(graph, Machine(), priorities)
+    assert isinstance(replay, Ok)
+    assert best.proof.us == pytest.approx(replay.value[1].midpoint.microseconds)

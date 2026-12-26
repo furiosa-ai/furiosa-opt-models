@@ -6,11 +6,12 @@ from itertools import product
 from math import prod
 
 from ...cost.fabric import simulate_fluid
+from ...cost.visa_fold import MAX_REPLAY_EVENTS
 from ...ir import mapping as mp
 from ...ir import work
 from ...ir.plan import Decided, Layout, Loop, Plan, PlanError, Tensor, Undecided
 from ...ir.work import Engine, MemorySpace
-from ...machine import Machine
+from ...machine import Duration, Interval, Machine
 from ...result import Err
 from .choices import Choices
 from .domain import Timing, ticks
@@ -96,7 +97,6 @@ def blocks(source: Plan[Undecided], loop: Loop[Undecided], limits: Limits) -> It
     domains = [((fixed,) if (fixed := loop.tile[a]) else sizes) for a, sizes in loop.sizes.items()]
     for sizes in product(*domains):
         tile = dict(zip(loop.sizes, sizes, strict=True))
-        fixed = Loop[Decided].model_validate(loop.model_copy(update={"tile": tile}).model_dump())
         counts = {a: (n + tile[a] - 1) // tile[a] for a, n in extents.items()}
         outer = prod(c for a, c in counts.items() if a != loop.axis and a not in loop.pack)
         if loop.pack:
@@ -147,9 +147,20 @@ def blocks(source: Plan[Undecided], loop: Loop[Undecided], limits: Limits) -> It
         groups = [tuple(Choices(limits, op, i).generate(places)) for i, op in enumerate(ops)]
         if not all(groups):
             continue
+        modes = (
+            (loop.boundary,)
+            if loop.boundary
+            else ("Drain", "Pipeline")
+            if outer > 1
+            else ("Drain",)
+        )
+        variants = [
+            Loop[Decided].model_validate(loop.model_dump() | {"tile": tile, "boundary": mode})
+            for mode in modes
+        ]
         prices: dict[
             tuple[work.Memory, tuple[tuple[mp.Mapping | None, tuple[work.Item, ...]], ...]],
-            tuple[Timing, Resources],
+            list[tuple[Timing, Resources]],
         ] = {}
         for rows in compatible(groups, {}):
             pipeline = Pipeline(rows, counts[loop.axis] * batch, limits, batch)
@@ -157,34 +168,8 @@ def blocks(source: Plan[Undecided], loop: Loop[Undecided], limits: Limits) -> It
             if memory is None:
                 continue
             key = memory, tuple((r.op.sequence, r.items) for r in rows)
-            if key in prices:
-                timing, resources = prices[key]
-            else:
-                graph, priorities = pipeline.graph(memory)
-                result = simulate_fluid(graph, limits.machine, priorities)
-                if isinstance(result, Err):
-                    raise PlanError(result.error.reason)
-                spans, interval = result.value
-                total = interval * outer
-                busy = dict.fromkeys(Engine, 0.0)
-                for span in spans:
-                    busy[span.engine] += (span.end.midpoint - span.start.midpoint).microseconds
-                timing = Timing(
-                    us=total.midpoint.microseconds,
-                    fast_us=total.lower.microseconds,
-                    slow_us=total.upper.microseconds,
-                    peak_dm=graph.memory.dm,
-                    peak_ppn=max(
-                        limits.pages(graph.memory.dm),
-                        limits.pages(graph.memory.slice_dm * limits.machine.chip.slices),
-                    ),
-                    bottleneck=max(busy, key=busy.__getitem__),
-                    stages={stage: total.midpoint.microseconds},
-                    events=len(spans) * outer,
-                )
-                items = tuple(e.item for e in graph.events)
-                resources = Resources.measure(items, limits.machine, graph.memory.dm).repeat(outer)
-                prices[key] = timing, resources
+            if key not in prices:
+                prices[key] = [Replay(pipeline, memory, outer, stage).price(v) for v in variants]
             layout = {p.tensor.id: p for row in rows for p in (*row.inputs, *row.outputs)}
             decided = {
                 t.id: Tensor[Decided](
@@ -196,4 +181,67 @@ def blocks(source: Plan[Undecided], loop: Loop[Undecided], limits: Limits) -> It
                 )
                 for t in tensors
             }
-            yield Block(fixed, rows, decided, timing, resources)
+            for fixed, (timing, resources) in zip(variants, prices[key], strict=True):
+                yield Block(fixed, rows, decided, timing, resources)
+
+
+@dataclass(frozen=True, slots=True)
+class Replay:
+    pipeline: Pipeline
+    memory: work.Memory
+    outer: int
+    stage: str
+
+    def price(self, loop: Loop[Decided]) -> tuple[Timing, Resources]:
+        limits = self.pipeline.limits
+        groups = self.outer if loop.boundary == "Pipeline" else 1
+        sample = min(groups, 4)
+        while True:
+            graph, priorities = self.pipeline.graph(self.memory, sample)
+            result = simulate_fluid(graph, limits.machine, priorities)
+            if isinstance(result, Err):
+                raise PlanError(result.error.reason)
+            spans, total = result.value
+            size = len(spans) // sample
+            if sample == groups or not size:
+                break
+
+            # Only fold interior groups whose entire start/end traces translate at both rates.
+            middle = (sample - 2) * size
+            a, b = spans[middle - size].start, spans[middle].start
+            lo = b.lower.microseconds - a.lower.microseconds
+            hi = b.upper.microseconds - a.upper.microseconds
+            if min(lo, hi) >= 0 and all(
+                ticks(y.lower.microseconds - x.lower.microseconds - lo) == 0
+                and ticks(y.upper.microseconds - x.upper.microseconds - hi) == 0
+                for left, right in zip(
+                    spans[middle - size : middle], spans[middle : middle + size], strict=True
+                )
+                for x, y in ((left.start, right.start), (left.end, right.end))
+            ):
+                fast = total.lower + Duration(lo) * (groups - sample)
+                slow = total.upper + Duration(hi) * (groups - sample)
+                total = Interval(min(fast, slow), max(fast, slow))
+                break
+            if sample >= MAX_REPLAY_EVENTS // size:
+                raise PlanError(f"{loop.id}: boundary did not stabilize within replay budget")
+            sample = min(groups, 2 * sample, MAX_REPLAY_EVENTS // size)
+        total *= self.outer // groups
+        busy = dict.fromkeys(Engine, 0.0)
+        for span in spans:
+            busy[span.engine] += (span.end.midpoint - span.start.midpoint).microseconds
+        timing = Timing(
+            us=total.midpoint.microseconds,
+            fast_us=total.lower.microseconds,
+            slow_us=total.upper.microseconds,
+            peak_dm=self.memory.dm,
+            peak_ppn=max(
+                limits.pages(self.memory.dm),
+                limits.pages(self.memory.slice_dm * limits.machine.chip.slices),
+            ),
+            bottleneck=max(busy, key=busy.__getitem__),
+            stages={self.stage: total.midpoint.microseconds},
+            events=size * self.outer,
+        )
+        items = tuple(e.item for e in graph.events[:size])
+        return timing, Resources.measure(items, limits.machine, self.memory.dm).repeat(self.outer)

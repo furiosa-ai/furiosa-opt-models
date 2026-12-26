@@ -90,6 +90,7 @@ class Loop(StrictModel, Generic[State]):
     tile: dict[Name, Slot[PositiveInt, State]]
     pack: tuple[Name, ...] = ()
     step: Factors = Field(default_factory=dict)
+    boundary: Slot[Literal["Drain", "Pipeline"], State] = "Drain"
 
     @model_validator(mode="after")
     def choices(self) -> Self:
