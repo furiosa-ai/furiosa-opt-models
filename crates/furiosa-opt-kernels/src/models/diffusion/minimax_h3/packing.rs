@@ -9,7 +9,7 @@ use crate::Error;
 use crate::ops::index::packed::{RowPlan, SpanPlan};
 use crate::tensor::{axis::Rows, live::BlockPrefix};
 use furiosa_opt_std::prelude::AxisName;
-use std::{io, ops::Range};
+use std::ops::Range;
 
 pub use geometry::{AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS, ROW_BLOCK, TEXT_STRIP, VIDEO_ROWS};
 pub(crate) use geometry::{FIRST_TRANSFER, LAST_TRANSFER};
@@ -237,11 +237,7 @@ impl Capacity {
     }
 
     /// Reject empty or over-capacity requests before deriving any row addresses.
-    pub fn plan(&self, text_tokens: usize) -> io::Result<Plan> {
-        self.try_plan(text_tokens).map_err(Error::into_io)
-    }
-
-    pub(super) fn try_plan(&self, text_tokens: usize) -> Result<Plan, Error> {
+    pub fn plan(&self, text_tokens: usize) -> Result<Plan, Error> {
         if text_tokens == 0 || text_tokens > self.max_text {
             return Err(Error::invalid(format!(
                 "text_tokens: {text_tokens} is outside 1..={}",
@@ -786,7 +782,7 @@ pub(super) mod tests {
         assert!(matches!(Capacity::new(0), Err(Error::Invalid(_))));
         for tokens in [0, 2049, usize::MAX] {
             let error = Capacity::default().plan(tokens).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(matches!(error, Error::Invalid(_)), "{error:?}");
             assert!(error.to_string().contains("text_tokens"));
         }
         for max_text in [usize::MAX, usize::MAX - 37710] {

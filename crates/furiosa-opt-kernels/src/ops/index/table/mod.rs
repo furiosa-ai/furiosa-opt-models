@@ -10,7 +10,9 @@ use crate::tensor::scalar::{self, Value};
 use crate::tensor::{
     axis::{Lanes, Single},
     live::Live,
-    mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices, Packets, Rows as Layout},
+    mapping::{
+        BroadcastClusters as Cluster, BroadcastSlices as Slices, Packets, RowGroups as Layout,
+    },
     parallel::Chip,
 };
 pub use derive::Derive;

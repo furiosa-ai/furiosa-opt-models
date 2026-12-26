@@ -721,7 +721,7 @@ impl Staging {
     ) -> Result<(), Error> {
         let target = bytemuck::try_cast_slice_mut::<u8, f32>(&mut self.rows)
             .map_err(|error| io::Error::other(format!("pinned FP32 staging: {error:?}")))?;
-        Ok(layout.split_into::<R>(source, modality, width, target)?)
+        layout.split_into::<R>(source, modality, width, target)
     }
 
     fn upload<R: AxisName, W: AxisName>(
@@ -806,5 +806,5 @@ fn upload_times(device: &SharedDevice, times: [f32; 2]) -> Result<denoiser::Time
 }
 
 fn invalid(message: impl Into<String>) -> Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into()).into()
+    Error::InvalidInput(message.into())
 }

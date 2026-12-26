@@ -16,7 +16,7 @@ use crate::ops::linear::Groups;
 use crate::ops::attention::{RowGroups, TileGroups};
 use crate::ops::vector;
 use crate::tensor::{axis::Lanes, parallel::Chip};
-use crate::tensor::{live::Live, mapping::Rows as Layout};
+use crate::tensor::{live::Live, mapping::RowGroups as Layout};
 
 use crate::ops::pointwise::multiply::QueryScale;
 use crate::tensor::axis;

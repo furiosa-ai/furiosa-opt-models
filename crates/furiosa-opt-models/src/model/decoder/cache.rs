@@ -435,7 +435,7 @@ mod tests {
         let rows = Tensor::<Hbm>::new(
             HbmBuffer::alloc(&device, 64).map_err(device_error)?,
             vec![2, 16],
-            Dtype::BF16,
+            Dtype::Bf16,
         )?;
         let rows_addr = rows.buffer().addr();
 

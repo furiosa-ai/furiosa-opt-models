@@ -1,4 +1,4 @@
-use std::io;
+use crate::Error;
 use std::ops::Range;
 
 /// A consecutive part of one input item's rows.
@@ -19,15 +19,14 @@ pub(super) struct PackedLaunch {
 pub(super) fn validate_positions<'a>(
     positions: impl IntoIterator<Item = &'a [i32; 2]>,
     limit: usize,
-) -> io::Result<()> {
+) -> Result<(), Error> {
     if positions
         .into_iter()
         .any(|xy| xy.iter().any(|&at| at as usize >= limit))
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("a patch position reaches past the {limit} positions"),
-        ));
+        return Err(Error::InvalidInput(format!(
+            "a patch position reaches past the {limit} positions"
+        )));
     }
     Ok(())
 }
@@ -84,7 +83,7 @@ pub(super) fn launches(
 #[cfg(test)]
 mod tests {
     use super::{ItemRows, PackedLaunch, launches, validate_positions};
-    use std::io;
+    use crate::Error;
 
     #[test]
     fn packs_ordered_items_at_small_and_large_boundaries() {
@@ -218,7 +217,7 @@ mod tests {
 
         let error = validate_positions([&[1120, 0]], 1120).unwrap_err();
 
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
         assert_eq!(
             error.to_string(),
             "a patch position reaches past the 1120 positions"

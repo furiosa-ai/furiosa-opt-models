@@ -1,5 +1,5 @@
 use crate::Module;
-use crate::tensor::{axis::Lanes, live::Live, mapping::Rows as Layout};
+use crate::tensor::{axis::Lanes, live::Live, mapping::RowGroups as Layout};
 use furiosa_opt_std::prelude::*;
 
 use super::{Attention, Chip, KeyValue, Strategy, TileGroups};

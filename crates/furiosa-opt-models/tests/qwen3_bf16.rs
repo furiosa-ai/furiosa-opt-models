@@ -221,7 +221,7 @@ async fn token(device: &mut Device, tokens: Tensor<Hbm>) -> i32 {
 
 /// The values of a call's kept BF16 rows, read back once the call completed, a vector a row.
 async fn hidden(device: &mut Device, rows: Tensor<Hbm>) -> Vec<Vec<f32>> {
-    assert_eq!(rows.dtype(), Dtype::BF16);
+    assert_eq!(rows.dtype(), Dtype::Bf16);
     let width = rows.shape()[1];
     let mut host = vec![0; rows.buffer().size()];
     rows.buffer()
@@ -806,7 +806,7 @@ fn refusals_read_no_weight() {
             ),
         ),
         (
-            open(decoder::Options::new().kv_cache(Dtype::F8_E4M3)),
+            open(decoder::Options::new().kv_cache(Dtype::F8E4M3)),
             (
                 "unsupported",
                 "kv_cache",

@@ -12,7 +12,7 @@ use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quant::fp8;
 use furiosa_opt_kernels::tensor::quant::nvfp4::{self, Early, Held, Late, Summed, W4A4, W4A16};
 use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
-use furiosa_opt_kernels::tensor::quant::{BlockScaled, Part};
+use furiosa_opt_kernels::tensor::quant::{BlockScaled, ProjectionPart};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
@@ -267,25 +267,25 @@ where
                         let codes = pair.ask(l.field("weight", "weight", |l| {
                             l.source().host::<
                                 f8e4m3,
-                                m![{ Symbol<Part<Out, N>> }, In],
-                                m![{ Chips }, { m![{ Symbol<Part<Out, N>> }, In] }],
+                                m![{ Symbol<ProjectionPart<Out, N>> }, In],
+                                m![{ Chips }, { m![{ Symbol<ProjectionPart<Out, N>> }, In] }],
                             >(l)
                         }))?;
                         let scales = pair.ask(l.field("weight_scale", "weight_scale", |l| {
                             l.source().host::<
                                 f32,
-                                m![{ Symbol<Part<Out, N>> }, 1 # 8],
-                                m![{ Chips }, { m![{ Symbol<Part<Out, N>> }, 1 # 8] }],
+                                m![{ Symbol<ProjectionPart<Out, N>> }, 1 # 8],
+                                m![{ Chips }, { m![{ Symbol<ProjectionPart<Out, N>> }, 1 # 8] }],
                             >(l)
                         }))?;
                         pair.node(codes.zip(scales))
                     }
                     Some(_) => {
                         let weight = l.field("weight", "weight", |l| {
-                            l.source().unquantized::<In, Part<Out, N>>(l)
+                            l.source().unquantized::<In, ProjectionPart<Out, N>>(l)
                         })?;
                         l.source()
-                            .channel_scaled::<In, Part<Out, N>, Chips>(l, weight)
+                            .channel_scaled::<In, ProjectionPart<Out, N>, Chips>(l, weight)
                     }
                 });
                 children.ask(item)
@@ -296,7 +296,7 @@ where
             .into_iter()
             .map(|(codes, scales)| (codes.into_vec(), scales.into_vec()))
             .unzip();
-        let rows = Part::<Out, N>::SIZE;
+        let rows = ProjectionPart::<Out, N>::SIZE;
         Ok((
             ready_vec::<f8e4m3, m![{ Chips }, { m![Out, In] }]>(joined(
                 &codes,
@@ -478,8 +478,10 @@ impl Transfer for fp8::Cancelled {
     }
 }
 
-impl<In, Out, W: Transfer, S: Transfer, Format> Transfer for fp8::Rows<In, Out, W, S, Format> {
-    type In<X: Memory> = fp8::Rows<In, Out, W::In<X>, S::In<X>, Format>;
+impl<In, Out, W: Transfer, S: Transfer, Format> Transfer
+    for fp8::ChannelScaled<In, Out, W, S, Format>
+{
+    type In<X: Memory> = fp8::ChannelScaled<In, Out, W::In<X>, S::In<X>, Format>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -488,7 +490,7 @@ impl<In, Out, W: Transfer, S: Transfer, Format> Transfer for fp8::Rows<In, Out, 
     ) -> Result<Self::In<To>, Error> {
         let codes = path.push("0", |p| W::map::<From, To, O>(&from.0, op, p))?;
         let scales = path.push("1", |p| S::map::<From, To, O>(&from.1, op, p))?;
-        Ok(fp8::Rows::new(codes, scales))
+        Ok(fp8::ChannelScaled::new(codes, scales))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
@@ -557,7 +559,7 @@ fn folded_pair_reader<In: M + 'static, Out: M + 'static>(
     ))
 }
 
-impl<In: M + 'static, Out: M + 'static, W> Load for fp8::Rows<In, Out, W, (), fp8::Block>
+impl<In: M + 'static, Out: M + 'static, W> Load for fp8::ChannelScaled<In, Out, W, (), fp8::Block>
 where
     W: Target<HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>>,
 {
@@ -568,7 +570,7 @@ where
 }
 
 impl<In: M + 'static, Heads: AxisName, Head: AxisName, W> Load
-    for fp8::Rows<In, m![Heads, Head], W, fp8::Cancelled, fp8::Block>
+    for fp8::ChannelScaled<In, m![Heads, Head], W, fp8::Cancelled, fp8::Block>
 where
     W: Target<HostReader<f8e4m3, m![{ Chip }, { m![{ m![Heads, Head] }, { In }] }]>>,
 {
@@ -579,7 +581,7 @@ where
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::Rows<In, Out, W, Source<f32, Chip, L>, fp8::Block>
+    for fp8::ChannelScaled<In, Out, W, Source<f32, Chip, L>, fp8::Block>
 where
     (W, Source<f32, Chip, L>): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -593,7 +595,7 @@ where
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::Rows<In, Out, W, Option<Source<f32, Chip, L>>, fp8::Block>
+    for fp8::ChannelScaled<In, Out, W, Option<Source<f32, Chip, L>>, fp8::Block>
 where
     (W, Option<Source<f32, Chip, L>>): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -607,7 +609,7 @@ where
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
-    for fp8::Rows<In, Out, W, [Source<f32, Chip, L>; N], fp8::Block>
+    for fp8::ChannelScaled<In, Out, W, [Source<f32, Chip, L>; N], fp8::Block>
 where
     (W, [Source<f32, Chip, L>; N]): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -621,7 +623,7 @@ where
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
-    for fp8::Rows<In, Out, W, [Option<Source<f32, Chip, L>>; N], fp8::Block>
+    for fp8::ChannelScaled<In, Out, W, [Option<Source<f32, Chip, L>>; N], fp8::Block>
 where
     (W, [Option<Source<f32, Chip, L>>; N]): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -667,7 +669,7 @@ fn channel_bf16_reader<In: M + 'static, Out: M + 'static>(
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::Rows<In, Out, W, Source<f32, Chip, L>, fp8::Channel>
+    for fp8::ChannelScaled<In, Out, W, Source<f32, Chip, L>, fp8::Channel>
 where
     (W, Source<f32, Chip, L>): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -681,7 +683,7 @@ where
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::Rows<In, Out, W, Option<Source<f32, Chip, L>>, fp8::Channel>
+    for fp8::ChannelScaled<In, Out, W, Option<Source<f32, Chip, L>>, fp8::Channel>
 where
     (W, Option<Source<f32, Chip, L>>): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -695,7 +697,7 @@ where
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
-    for fp8::Rows<In, Out, W, [Source<f32, Chip, L>; N], fp8::Channel>
+    for fp8::ChannelScaled<In, Out, W, [Source<f32, Chip, L>; N], fp8::Channel>
 where
     (W, [Source<f32, Chip, L>; N]): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -709,7 +711,7 @@ where
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
-    for fp8::Rows<In, Out, W, [Option<Source<f32, Chip, L>>; N], fp8::Channel>
+    for fp8::ChannelScaled<In, Out, W, [Option<Source<f32, Chip, L>>; N], fp8::Channel>
 where
     (W, [Option<Source<f32, Chip, L>>; N]): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -723,7 +725,7 @@ where
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::Rows<In, Out, W, Source<bf16, Chip, L>, fp8::Channel>
+    for fp8::ChannelScaled<In, Out, W, Source<bf16, Chip, L>, fp8::Channel>
 where
     (W, Source<bf16, Chip, L>): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -737,7 +739,7 @@ where
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::Rows<In, Out, W, Option<Source<bf16, Chip, L>>, fp8::Channel>
+    for fp8::ChannelScaled<In, Out, W, Option<Source<bf16, Chip, L>>, fp8::Channel>
 where
     (W, Option<Source<bf16, Chip, L>>): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -751,7 +753,7 @@ where
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
-    for fp8::Rows<In, Out, W, [Source<bf16, Chip, L>; N], fp8::Channel>
+    for fp8::ChannelScaled<In, Out, W, [Source<bf16, Chip, L>; N], fp8::Channel>
 where
     (W, [Source<bf16, Chip, L>; N]): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -765,7 +767,7 @@ where
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
-    for fp8::Rows<In, Out, W, [Option<Source<bf16, Chip, L>>; N], fp8::Channel>
+    for fp8::ChannelScaled<In, Out, W, [Option<Source<bf16, Chip, L>>; N], fp8::Channel>
 where
     (W, [Option<Source<bf16, Chip, L>>; N]): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,

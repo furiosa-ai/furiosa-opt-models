@@ -449,7 +449,7 @@ impl Denoiser {
         video_mask: Vec<bool>,
         audio_mask: Vec<bool>,
     ) -> Result<PreparedStep, Error> {
-        let prompt_shape = tensor_shape::<2>(prompt, Dtype::BF16, "prompt")?;
+        let prompt_shape = tensor_shape::<2>(prompt, Dtype::Bf16, "prompt")?;
         let video_shape = tensor_shape::<2>(video, Dtype::F32, "video")?;
         let audio_shape = tensor_shape::<2>(audio, Dtype::F32, "audio")?;
         let [sequence, _] = video_shape;
@@ -856,7 +856,7 @@ fn tensor_shape<const N: usize>(tensor: &Tensor, dtype: Dtype, name: &str) -> Py
     let (_, shape, tensor_dtype) = tensor.as_host()?;
     if tensor_dtype != dtype || !contiguous(tensor)? {
         return Err(PyValueError::new_err(format!(
-            "{name} must hold contiguous {dtype:?} values"
+            "{name} must hold contiguous {dtype} values"
         )));
     }
     shape

@@ -2,7 +2,6 @@
 //! embedding, transformer, and text projection wrappers.
 
 use furiosa_opt_kernels::tensor::memory::Memory;
-use std::marker::PhantomData;
 
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, TiedHeads, WithSpans};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
@@ -485,7 +484,7 @@ impl<Projection: Load, View> Load for BlockedHeadProjection<Projection, View> {
             l.field("projection", "", Projection::load)
                 .map(|projection| Self {
                     projection,
-                    reshape: Reshape(PhantomData),
+                    reshape: Reshape::new(),
                 })
         })
     }
@@ -504,7 +503,7 @@ impl<Projection: Transfer, View> Transfer for BlockedHeadProjection<Projection, 
         })?;
         Ok(BlockedHeadProjection {
             projection,
-            reshape: Reshape(PhantomData),
+            reshape: Reshape::new(),
         })
     }
 

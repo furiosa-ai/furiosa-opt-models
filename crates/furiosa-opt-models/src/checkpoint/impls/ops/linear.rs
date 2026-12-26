@@ -20,7 +20,7 @@ use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Layered, Memory, StackedTensor};
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quant::split::{Sides, Stacked};
-use furiosa_opt_kernels::tensor::quant::{BlockScaled, Part, fp8, nvfp4};
+use furiosa_opt_kernels::tensor::quant::{BlockScaled, ProjectionPart, fp8, nvfp4};
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
@@ -613,12 +613,12 @@ fn modulation_weight<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName>
 ) -> Result<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, In] }]>, Error> {
     let (name, view) = loader.tensor()?;
     let shape = [Modulations::<W>::SIZE, In::SIZE];
-    let float = matches!(view.dtype(), Dtype::BF16 | Dtype::F32);
+    let float = matches!(view.dtype(), Dtype::Bf16 | Dtype::F32);
     if !float || view.shape() != shape {
         return Err(Error::InvalidData {
             name,
             reason: format!(
-                "{:?} of shape {:?}, the leaf holds BF16 of shape {shape:?}",
+                "{} of shape {:?}, the leaf holds BF16 of shape {shape:?}",
                 view.dtype(),
                 view.shape()
             ),
@@ -768,7 +768,7 @@ fn tiled_blocks_reader<I: AxisName, O: AxisName>(
         name: name.clone(),
         reason,
     };
-    if tensor.dtype() != Dtype::F8_E4M3 || tensor.shape() != [O::SIZE, I::SIZE / 16] {
+    if tensor.dtype() != Dtype::F8E4M3 || tensor.shape() != [O::SIZE, I::SIZE / 16] {
         return Err(invalid(format!(
             "expected F8_E4M3 [{}, {}]",
             O::SIZE,
@@ -1394,7 +1394,7 @@ fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
         .map(|name| {
             let item = loader.field(name, name, |l| {
                 l.field("weight", "weight", |l| {
-                    type Rows<Out, const N: usize> = Symbol<Part<Out, N>>;
+                    type Rows<Out, const N: usize> = Symbol<ProjectionPart<Out, N>>;
                     l.source().host::<
                         bf16,
                         m![{ Rows<Out, N> }, In],
@@ -1407,7 +1407,7 @@ fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
         .collect::<Result<Vec<_>, _>>()?;
     let parts = children.node(parts.into_iter().collect::<Option<Vec<_>>>())?;
     let parts: Vec<Vec<bf16>> = parts.into_iter().map(HostTensor::into_vec).collect();
-    let share = Part::<Out, N>::SIZE * In::SIZE;
+    let share = ProjectionPart::<Out, N>::SIZE * In::SIZE;
     let rows: Vec<bf16> = (0..Chips::SIZE)
         .flat_map(|chip| parts.iter().map(move |part| &part[chip * share..][..share]))
         .flatten()
@@ -1943,8 +1943,8 @@ impl<H: AxisName, I: AxisName, WF, SF, WD0, WD1, SD> Load
     for swiglu::Mlp<
         H,
         I,
-        fp8::Rows<m![H], m![Term, I], WF, SF, fp8::Channel>,
-        fp8::Rows<m![I], m![H], (WD0, WD1), SD, fp8::Channel>,
+        fp8::ChannelScaled<m![H], m![Term, I], WF, SF, fp8::Channel>,
+        fp8::ChannelScaled<m![I], m![H], (WD0, WD1), SD, fp8::Channel>,
     >
 where
     swiglu::Down<I>: AxisName,
@@ -1980,7 +1980,7 @@ where
                         ),
                     ))
                 })?;
-                Ok(fp8::Rows::new(codes, scales))
+                Ok(fp8::ChannelScaled::new(codes, scales))
             },
             |l| {
                 let (full, tail, scales) = load_triple(l, |l| {
@@ -1997,7 +1997,7 @@ where
                         ready_vec::<bf16, m![{ Chip }, H]>(scales.repeat(Chip::SIZE)),
                     ))
                 })?;
-                Ok(fp8::Rows::new((full, tail), scales))
+                Ok(fp8::ChannelScaled::new((full, tail), scales))
             },
         )
     }

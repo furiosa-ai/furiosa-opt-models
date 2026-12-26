@@ -1,10 +1,7 @@
 //! Validate framework denoising metadata and normalize it to the engine's input contract.
 
 use crate::Error;
-use std::{
-    collections::HashSet,
-    io::{self, ErrorKind},
-};
+use std::collections::HashSet;
 
 /// Framework-independent metadata needed to form one H3 denoising request.
 #[derive(Clone, Debug, PartialEq)]
@@ -186,14 +183,13 @@ impl FrameworkMetadata {
 }
 
 fn invalid(message: impl Into<String>) -> Error {
-    io::Error::new(ErrorKind::InvalidInput, message.into()).into()
+    Error::InvalidInput(message.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::FrameworkMetadata;
     use crate::Error;
-    use std::io::ErrorKind;
 
     #[test]
     fn validates_bounds_and_selected_video_rows() {
@@ -218,17 +214,14 @@ mod tests {
             has_rope_table: false,
         };
         let refusal = |metadata: FrameworkMetadata| match metadata.normalize() {
-            Err(Error::Io(error)) => (error.kind(), error.to_string()),
+            Err(Error::InvalidInput(reason)) => reason,
             other => panic!("{other:?} is not refused input"),
         };
         let mut invalid_bounds = metadata(vec![2]);
         invalid_bounds.bounds = vec![0, 3, 4];
         assert_eq!(
             refusal(invalid_bounds),
-            (
-                ErrorKind::InvalidInput,
-                "packed bounds: actual [0, 3, 4], expected [0, 4, 4] for one request".into()
-            )
+            "packed bounds: actual [0, 3, 4], expected [0, 4, 4] for one request"
         );
         let mut descending = metadata(vec![0]);
         descending.sequence = 2;
@@ -239,19 +232,13 @@ mod tests {
         descending.token_tags = vec![0, 2];
         assert_eq!(
             refusal(descending),
-            (
-                ErrorKind::InvalidInput,
-                "packed bounds: live rows 3 exceed upstream sequence 2".into()
-            )
+            "packed bounds: live rows 3 exceed upstream sequence 2"
         );
         // Reject a row outside S and a valid sequence row belonging to another modality.
         for selected in [vec![4], vec![0]] {
             assert_eq!(
                 refusal(metadata(selected)),
-                (
-                    ErrorKind::InvalidInput,
-                    "selected video output must index valid video rows".into()
-                )
+                "selected video output must index valid video rows"
             );
         }
         // Layout permits arbitrary selection order and repeated video rows.

@@ -7,7 +7,7 @@ use crate::tensor::axis;
 use crate::tensor::memory::Memory;
 use crate::tensor::quant::BlockScaled;
 use crate::tensor::quant::nvfp4::{Held, Late, Scale, Scales};
-use crate::tensor::{axis::Lanes, live::Live, mapping::Rows as Layout, parallel::Chip};
+use crate::tensor::{axis::Lanes, live::Live, mapping::RowGroups as Layout, parallel::Chip};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;

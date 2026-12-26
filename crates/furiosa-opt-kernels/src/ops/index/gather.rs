@@ -5,7 +5,7 @@ use crate::ops::index::table::{self, Access, Offsets};
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
 use crate::tensor::{
-    axis::Tile, live::Live, mapping::Rows as Layout, parallel::Chip, scalar::Value,
+    axis::Tile, live::Live, mapping::RowGroups as Layout, parallel::Chip, scalar::Value,
 };
 use furiosa_opt_std::prelude::*;
 use std::{io, marker::PhantomData};

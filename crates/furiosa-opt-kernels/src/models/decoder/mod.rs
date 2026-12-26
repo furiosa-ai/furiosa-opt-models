@@ -111,7 +111,16 @@ impl<const N: usize> Envelope for axis::Rows<N> {
 #[derive(DeviceSend)]
 pub struct GatheredLogits<Projection, P = Parallel<1>> {
     pub projection: Projection,
-    pub placement: PhantomData<P>,
+    placement: PhantomData<P>,
+}
+
+impl<Projection, P> GatheredLogits<Projection, P> {
+    pub const fn new(projection: Projection) -> Self {
+        Self {
+            projection,
+            placement: PhantomData,
+        }
+    }
 }
 
 impl<Projection: Debug, P> Debug for GatheredLogits<Projection, P> {
@@ -425,7 +434,7 @@ pub mod form {
     use crate::tensor::memory::Hbm;
     use crate::tensor::parallel::Chip;
     use crate::tensor::quant::BlockScaled as BlockWeight;
-    use crate::tensor::quant::fp8::{Block, Cancelled, Rows, Scales};
+    use crate::tensor::quant::fp8::{Block, Cancelled, Scales};
     use crate::tensor::quant::nvfp4::{self, Early, Late, Summed, W4A4, W4A16};
     use furiosa_opt_std::prelude::*;
 
@@ -680,7 +689,7 @@ pub mod form {
         type Stored = f8e4m3;
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             linear::Affine<
-                tensor::quant::fp8::Rows<
+                tensor::quant::fp8::ChannelScaled<
                     m![In],
                     m![Out],
                     V,
@@ -715,7 +724,7 @@ pub mod form {
             index: usize,
         ) -> Self::Query<Hidden, Heads, Head, Hbm> {
             linear::Affine::new(
-                Rows::new(
+                tensor::quant::fp8::ChannelScaled::new(
                     X::slice(&from.weight.0, index),
                     X::slice(&from.weight.1, index),
                 ),
@@ -754,7 +763,7 @@ pub mod form {
             index: usize,
         ) -> Self::Output<Queries, Hidden, Hbm> {
             linear::Affine::new(
-                Rows::new(
+                tensor::quant::fp8::ChannelScaled::new(
                     X::slice(&from.weight.0, index),
                     X::slice(&from.weight.1, index),
                 ),
@@ -766,14 +775,17 @@ pub mod form {
             from: &Self::GateUp<Hidden, Intermediate, Layered<N, X>>,
             index: usize,
         ) -> Self::GateUp<Hidden, Intermediate, Hbm> {
-            Rows::new(X::slice(&from.0, index), X::slice(&from.1, index))
+            tensor::quant::fp8::ChannelScaled::new(
+                X::slice(&from.0, index),
+                X::slice(&from.1, index),
+            )
         }
 
         fn down<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
             from: &Self::Down<Hidden, Intermediate, Layered<N, X>>,
             index: usize,
         ) -> Self::Down<Hidden, Intermediate, Hbm> {
-            Rows::new(
+            tensor::quant::fp8::ChannelScaled::new(
                 (X::slice(&from.0.0, index), X::slice(&from.0.1, index)),
                 X::slice(&from.1, index),
             )
@@ -828,7 +840,10 @@ pub mod form {
             from: &Self::Query<Hidden, Heads, Head, Layered<N, X>>,
             index: usize,
         ) -> Self::Query<Hidden, Heads, Head, Hbm> {
-            linear::Affine::new(Rows::new(X::slice(&from.weight.0, index), Cancelled), ())
+            linear::Affine::new(
+                tensor::quant::fp8::ChannelScaled::new(X::slice(&from.weight.0, index), Cancelled),
+                (),
+            )
         }
 
         fn key<
@@ -842,7 +857,13 @@ pub mod form {
             index: usize,
         ) -> Self::Key<Hidden, Heads, Head, Hbm> {
             linear::Affine::new(
-                (Rows::new(X::slice(&from.weight.0.0, index), Cancelled), ()),
+                (
+                    tensor::quant::fp8::ChannelScaled::new(
+                        X::slice(&from.weight.0.0, index),
+                        Cancelled,
+                    ),
+                    (),
+                ),
                 (),
             )
         }
@@ -858,7 +879,7 @@ pub mod form {
             index: usize,
         ) -> Self::Value<Hidden, Heads, Head, Hbm> {
             linear::Affine::new(
-                Rows::new(
+                tensor::quant::fp8::ChannelScaled::new(
                     X::slice(&from.weight.0, index),
                     X::slice(&from.weight.1, index),
                 ),
@@ -871,7 +892,7 @@ pub mod form {
             index: usize,
         ) -> Self::Output<Queries, Hidden, Hbm> {
             linear::Affine::new(
-                Rows::new(
+                tensor::quant::fp8::ChannelScaled::new(
                     X::slice(&from.weight.0, index),
                     X::slice(&from.weight.1, index),
                 ),
@@ -983,7 +1004,16 @@ marker!(
 #[derive(DeviceSend)]
 pub struct ProjectedHeads<Projection, View> {
     pub projection: Projection,
-    pub view: PhantomData<View>,
+    view: PhantomData<View>,
+}
+
+impl<Projection, View> ProjectedHeads<Projection, View> {
+    pub const fn new(projection: Projection) -> Self {
+        Self {
+            projection,
+            view: PhantomData,
+        }
+    }
 }
 
 impl<Projection: Debug, View> Debug for ProjectedHeads<Projection, View> {

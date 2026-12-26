@@ -104,11 +104,11 @@ where
 }
 
 /// The output rows of one of the `N` projections a weight of `Out` rows holds in order.
-pub struct Part<Out, const N: usize>(PhantomData<Out>);
+pub struct ProjectionPart<Out, const N: usize>(PhantomData<Out>);
 
-marker!([Out, const N: usize] Part<Out, N>);
+marker!([Out, const N: usize] ProjectionPart<Out, N>);
 
-impl<Out: AxisName, const N: usize> AxisName for Part<Out, N> {
+impl<Out: AxisName, const N: usize> AxisName for ProjectionPart<Out, N> {
     const NAME: Ident = Ident::new("Part");
     const SIZE: usize = {
         assert!(Out::SIZE.is_multiple_of(N));

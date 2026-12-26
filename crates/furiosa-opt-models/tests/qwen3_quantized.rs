@@ -155,17 +155,17 @@ fn selects_the_line_of_the_quantization_from_the_config() {
     ] {
         assert_eq!(
             precision(decoder::Options::new(), &stored),
-            ("0.6B", Dtype::BF16)
+            ("0.6B", Dtype::Bf16)
         );
         for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
             let quantized = stored.quantized(quantization).unwrap();
             assert_eq!(
                 precision(decoder::Options::new(), &quantized),
-                ("0.6B", Dtype::F8_E4M3)
+                ("0.6B", Dtype::F8E4M3)
             );
             assert_eq!(
                 precision(online(quantization), &stored),
-                ("0.6B", Dtype::F8_E4M3)
+                ("0.6B", Dtype::F8E4M3)
             );
             for architecture in ["Qwen3Model", "Qwen3ForSequenceClassification"] {
                 let other = online(quantization).architecture(architecture).unwrap();

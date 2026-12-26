@@ -160,7 +160,7 @@ impl<'a, A> Plan<'a, A> {
         let mut id_overrides: Vec<(Range<usize>, &HbmBuffer)> = Vec::new();
         for item in overrides {
             match item.rows.dtype() {
-                Dtype::BF16 => {
+                Dtype::Bf16 => {
                     let [count, width] = match item.rows.shape() {
                         &[count, width] => [count, width],
                         _ => return Err(invalid("BF16 override rows must be two-dimensional")),
@@ -264,7 +264,7 @@ impl<'a, A> Plan<'a, A> {
                 Mask::Full => return Err(unsupported("full visibility masks are not served")),
                 Mask::Spans(_) => return Err(unsupported("span visibility masks are not served")),
                 Mask::Custom(mask) => {
-                    if !matches!(mask.dtype(), Dtype::U8 | Dtype::BOOL) {
+                    if !matches!(mask.dtype(), Dtype::U8 | Dtype::Bool) {
                         return Err(invalid("custom mask must have BOOL or U8 dtype"));
                     }
                     if mask.shape() != [sequence.len, sequence.len] {
@@ -801,7 +801,7 @@ mod tests {
                 ids: ids(&device, 1)?,
                 overrides: vec![Override {
                     offset: 0,
-                    rows: hbm(&device, 32, vec![1, 16], Dtype::BF16)?,
+                    rows: hbm(&device, 32, vec![1, 16], Dtype::Bf16)?,
                 }],
             },
             position: Position::Sequential,

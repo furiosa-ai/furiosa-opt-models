@@ -4,12 +4,12 @@
 //! text/audio/video sequence and preserves selected video order, including repeated indices.
 //! All device addresses come from `Plan`; a media axis supplies its actual allocation stride.
 
+use crate::Error;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::host::filled;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{
     AUDIO_TOKENS, Capacity, Modality, PARTS, Plan, VIDEO_TOKENS,
 };
 use furiosa_opt_std::prelude::AxisName;
-use std::io;
 
 /// One request's canonical framework indices and the plan shared with request preparation.
 /// No index list or count can change after parsing.
@@ -33,7 +33,7 @@ impl Layout {
         rows: (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>),
         bounds: &[usize],
         sequence: usize,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         let (text, audio, video, output) = rows;
         let plan = capacity.plan(text.len())?;
         for (modality, rows, count) in [
@@ -105,7 +105,7 @@ impl Layout {
     /// `Positions::new`. Coordinates are never synthesized or reordered into attention-key
     /// order here. Every coordinate must be finite, including padding coordinates.
     /// `Positions` additionally validates FP32 phases and rotation values for valid triples.
-    pub(super) fn positions(&self, upstream: &[[f64; 3]]) -> io::Result<Vec<[f64; 3]>> {
+    pub(super) fn positions(&self, upstream: &[[f64; 3]]) -> Result<Vec<[f64; 3]>, Error> {
         if upstream.len() != self.sequence {
             return Err(invalid("position triples must cover the upstream sequence"));
         }
@@ -127,7 +127,7 @@ impl Layout {
         source: &[f32],
         modality: Modality,
         width: usize,
-    ) -> io::Result<Vec<f32>> {
+    ) -> Result<Vec<f32>, Error> {
         // Keep the allocating host adapter and reusable pinned staging on the same mapping.
         let (_, count) = self.split_geometry::<R>(source, modality, width)?;
         let mut parts = filled(count, 0.0)?;
@@ -144,7 +144,7 @@ impl Layout {
         modality: Modality,
         width: usize,
         parts: &mut [f32],
-    ) -> io::Result<()> {
+    ) -> Result<(), Error> {
         let (start, count) = self.split_geometry::<R>(source, modality, width)?;
         if parts.len() != count {
             return Err(invalid(
@@ -169,7 +169,7 @@ impl Layout {
         source: &[f32],
         modality: Modality,
         width: usize,
-    ) -> io::Result<(usize, usize)> {
+    ) -> Result<(usize, usize), Error> {
         let start = self.media_start::<R>(modality)?;
         let input = elements(self.sequence, width)?;
         if source.len() != input {
@@ -192,7 +192,7 @@ impl Layout {
         modality: Modality,
         width: usize,
         mask: &[bool],
-    ) -> io::Result<Vec<f32>> {
+    ) -> Result<Vec<f32>, Error> {
         let start = self.media_start::<R>(modality)?;
         let input = self.media_elements::<R>(width)?;
         if parts.len() != input {
@@ -227,7 +227,7 @@ impl Layout {
 
     /// Media buffers contain a modality alone; remove only its local offset in the packed
     /// sequence. The checked logical span is a minimum extent, never an allocation stride.
-    fn media_start<R: AxisName>(&self, modality: Modality) -> io::Result<usize> {
+    fn media_start<R: AxisName>(&self, modality: Modality) -> Result<usize, Error> {
         if modality == Modality::Text {
             return Err(invalid("FP32 media conversion requires Audio or Video"));
         }
@@ -247,7 +247,7 @@ impl Layout {
         Ok(rows.start)
     }
 
-    fn media_elements<R: AxisName>(&self, width: usize) -> io::Result<usize> {
+    fn media_elements<R: AxisName>(&self, width: usize) -> Result<usize, Error> {
         let rows = PARTS
             .checked_mul(R::SIZE)
             .ok_or_else(|| invalid("chip media row count overflows usize"))?;
@@ -255,7 +255,7 @@ impl Layout {
     }
 }
 
-fn elements(rows: usize, width: usize) -> io::Result<usize> {
+fn elements(rows: usize, width: usize) -> Result<usize, Error> {
     if width == 0 {
         return Err(invalid("media width must be positive"));
     }
@@ -263,8 +263,8 @@ fn elements(rows: usize, width: usize) -> io::Result<usize> {
         .ok_or_else(|| invalid("media element count overflows usize"))
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+fn invalid(message: impl Into<String>) -> Error {
+    Error::InvalidInput(message.into())
 }
 
 #[cfg(test)]
@@ -297,9 +297,9 @@ mod tests {
         .unwrap()
     }
 
-    fn refused(result: io::Result<Layout>, reason: &str) {
+    fn refused(result: Result<Layout, Error>, reason: &str) {
         let error = result.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
         assert!(error.to_string().contains(reason), "{error}");
     }
 
@@ -395,7 +395,7 @@ mod tests {
         assert!(error.to_string().contains("cover the upstream sequence"));
         positions.last_mut().unwrap()[1] = f64::NAN;
         let error = layout.positions(&positions).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
         assert!(error.to_string().contains("finite"));
     }
 
@@ -494,7 +494,7 @@ mod tests {
             ),
         ] {
             let error = result.unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
             assert!(error.to_string().contains(reason), "{error}");
         }
         let capacity = Capacity::default();

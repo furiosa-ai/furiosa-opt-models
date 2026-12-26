@@ -364,7 +364,7 @@ mod tests {
                 checkpoint
                     .insert(
                         "score.weight",
-                        crate::Dtype::BF16,
+                        crate::Dtype::Bf16,
                         shape,
                         vec![0; elems * 2],
                     )

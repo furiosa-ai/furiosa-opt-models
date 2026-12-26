@@ -1,6 +1,6 @@
 //! Fixed-profile tile geometry and latent packing for H3's video decoder.
 
-use super::super::host::try_filled;
+use super::super::host::filled;
 use super::{Parts, Patch, Rows, TOKENS};
 use crate::Error;
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
@@ -35,7 +35,7 @@ impl Latents {
     /// token 1,791 are finite positive zero, including register and class-token input rows.
     /// Values are packed directly, without latent mean or standard-deviation transforms.
     pub fn pack(&self, group: GroupIndex) -> Result<Packed, Error> {
-        let mut values = try_filled(Chips::SIZE * Rows::SIZE * Parts::SIZE, bf16::from_f32(0.0))?;
+        let mut values = filled(Chips::SIZE * Rows::SIZE * Parts::SIZE, bf16::from_f32(0.0))?;
         for chip in 0..Chips::SIZE {
             let tile = group.spatial() * Chips::SIZE + chip;
             let top = LATENT_TOPS[tile / LATENT_LEFTS.len()];

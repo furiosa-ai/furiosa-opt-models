@@ -325,5 +325,5 @@ struct Metadata<const N: usize> {
 }
 
 fn invalid(message: &str) -> Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message).into()
+    Error::InvalidInput(message.into())
 }

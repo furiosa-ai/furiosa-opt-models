@@ -883,8 +883,8 @@ fn qkv_weights(
         )));
     }
     let dtype = view.dtype();
-    if !matches!(dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) {
-        return Err(invalid(format!("stored as {dtype:?}, the leaf holds BF16")));
+    if !matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16) {
+        return Err(invalid(format!("stored as {dtype}, the leaf holds BF16")));
     }
     let src = view.data();
     let (src_row, dst_row) = (
@@ -898,7 +898,7 @@ fn qkv_weights(
                 &mut dst[to * dst_row..][..dst_row],
                 &src[from * src_row..][..src_row],
                 dtype,
-                Dtype::BF16,
+                Dtype::Bf16,
             );
         }
     });

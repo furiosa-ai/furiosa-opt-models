@@ -567,7 +567,7 @@ fn output_tensors<Text: M>(
                 OutputSlot::Split(buffer) => buffer,
             };
             let rows = Rows::<bf16, Text>::new(&buffer, 0..count)?;
-            Tensor::<Hbm>::new(rows.into_buffer(), vec![count, Text::SIZE], Dtype::BF16)
+            Tensor::<Hbm>::new(rows.into_buffer(), vec![count, Text::SIZE], Dtype::Bf16)
         })
         .collect()
 }
@@ -664,7 +664,7 @@ mod tests {
 
         assert_eq!(tensors.len(), 1);
         assert_eq!(tensors[0].shape(), [0, 4]);
-        assert_eq!(tensors[0].dtype(), Dtype::BF16);
+        assert_eq!(tensors[0].dtype(), Dtype::Bf16);
         assert_eq!(tensors[0].buffer().size(), 0);
         Ok(())
     }
@@ -685,10 +685,10 @@ mod tests {
 
         assert_eq!(tensors.len(), 2);
         assert_eq!(tensors[0].shape(), [0, 4]);
-        assert_eq!(tensors[0].dtype(), Dtype::BF16);
+        assert_eq!(tensors[0].dtype(), Dtype::Bf16);
         assert_eq!(tensors[0].buffer().size(), 0);
         assert_eq!(tensors[1].shape(), [5, 4]);
-        assert_eq!(tensors[1].dtype(), Dtype::BF16);
+        assert_eq!(tensors[1].dtype(), Dtype::Bf16);
         assert_eq!(tensors[1].buffer().size(), 5 * Rows::<bf16, m![4]>::bytes());
         Ok(())
     }

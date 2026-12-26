@@ -167,7 +167,7 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
         reason,
     };
     let values = Checkpoint::floats(&view)
-        .ok_or_else(|| invalid(&name, format!("stored as {:?}", view.dtype())))?;
+        .ok_or_else(|| invalid(&name, format!("stored as {}", view.dtype())))?;
     if view.shape().len() != 2 || view.shape()[1] != H::SIZE {
         return Err(invalid(
             &name,
@@ -253,7 +253,7 @@ fn classifier_bias(
         _ => {}
     }
     let values = Checkpoint::floats(&view)
-        .ok_or_else(|| invalid(format!("stored as {:?}, not a float", view.dtype())))?;
+        .ok_or_else(|| invalid(format!("stored as {}, not a float", view.dtype())))?;
     Ok(Some(
         values
             .into_iter()
@@ -499,7 +499,7 @@ impl StoredLora {
         }
         let floats = |name: String, view: &TensorView<'_>| {
             Checkpoint::floats(view)
-                .ok_or_else(|| invalid(name, format!("stored as {:?}, not a float", view.dtype())))
+                .ok_or_else(|| invalid(name, format!("stored as {}, not a float", view.dtype())))
         };
         Ok(Some(Self {
             rank,

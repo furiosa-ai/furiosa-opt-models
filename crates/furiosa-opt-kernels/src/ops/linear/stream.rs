@@ -13,7 +13,7 @@ use crate::ops::linear::kernel::{self, Unrounded};
 use crate::ops::linear::{Affine, Groups};
 use crate::ops::normalization::{self, FeatureSlices, Spread};
 use crate::ops::reduction::Candidates;
-use crate::tensor::{axis::Tile, mapping::Rows as Layout, parallel::Chip};
+use crate::tensor::{axis::Tile, mapping::RowGroups as Layout, parallel::Chip};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;

@@ -12,7 +12,7 @@ use crate::tensor::cache::{Block, KeyValue, Layer};
 use crate::tensor::{
     axis::{self, Lanes, Single, Tile},
     live::{BlockPrefix, Live},
-    mapping::Rows as Layout,
+    mapping::RowGroups as Layout,
     parallel::Chip,
 };
 use furiosa_opt_std::prelude::*;

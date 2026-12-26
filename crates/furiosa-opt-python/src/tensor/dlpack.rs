@@ -98,7 +98,7 @@ impl Tensor {
         let ndim =
             usize::try_from(self.ndim).map_err(|_| PyValueError::new_err("negative rank"))?;
         // SAFETY: a non-null `shape` holds `ndim` axes, by this function's contract.
-        let shape = unsafe { self.axes(self.shape, ndim) }?
+        let shape = unsafe { Self::axes(self.shape, ndim) }?
             .iter()
             .map(|&axis| usize::try_from(axis).map_err(|_| PyValueError::new_err("negative axis")))
             .collect::<PyResult<Vec<_>>>()?;
@@ -133,7 +133,7 @@ impl Tensor {
             contiguous.as_slice()
         } else {
             // SAFETY: a non-null `strides` holds `ndim` axes, by this function's contract.
-            unsafe { self.axes(self.strides, ndim) }?
+            unsafe { Self::axes(self.strides, ndim) }?
         };
         // The last element's end bounds every element's offset, so the copies cannot overflow.
         shape
@@ -179,15 +179,15 @@ impl Tensor {
     /// The `ndim` values at `pointer`, which a scalar may leave null.
     ///
     /// # Safety
-    /// `pointer` is null or points at `ndim` live values.
-    unsafe fn axes(&self, pointer: *const i64, ndim: usize) -> PyResult<&[i64]> {
+    /// `pointer` is null, unaligned, or points at `ndim` values that live for `'a`.
+    unsafe fn axes<'a>(pointer: *const i64, ndim: usize) -> PyResult<&'a [i64]> {
         if ndim == 0 {
             return Ok(&[]);
         }
-        if pointer.is_null() {
-            return Err(PyValueError::new_err("null dlpack shape"));
+        if pointer.is_null() || !pointer.is_aligned() {
+            return Err(PyValueError::new_err("invalid dlpack pointer"));
         }
-        // SAFETY: `pointer` is not null, so it points at `ndim` live values.
+        // SAFETY: `pointer` is not null and is aligned, so it points at `ndim` live values.
         Ok(unsafe { slice::from_raw_parts(pointer, ndim) })
     }
 }
@@ -304,6 +304,9 @@ def lanes(tensor):
     tensor.lanes = 2
 def shape(tensor):
     tensor.shape = None
+def unaligned(tensor):
+    address = ctypes.addressof(tensor.shape.contents) + 1
+    tensor.shape = ctypes.cast(address, ctypes.POINTER(ctypes.c_int64))
 def data(tensor):
     tensor.data = None
 def offset(tensor):
@@ -320,7 +323,8 @@ for exporter, reason in (
     (Exporter(rank), 'negative rank'),
     (Exporter(axis), 'negative axis'),
     (Exporter(lanes), 'unsupported tensor dtype'),
-    (Exporter(shape), 'null dlpack shape'),
+    (Exporter(shape), 'invalid dlpack pointer'),
+    (Exporter(unaligned), 'invalid dlpack pointer'),
     (Exporter(data), 'null dlpack data'),
     (Exporter(offset), 'invalid dlpack byte offset'),
     (Exporter(backward), 'invalid dlpack strides'),

@@ -213,7 +213,7 @@ mod tests {
             signal.store(true, Ordering::Release);
             waker.wake();
         });
-        futures_executor::block_on(async { assert_eq!(work.wait(), Ok(())) });
+        block_on(async { assert_eq!(work.wait(), Ok(())) });
         worker.join().unwrap();
     }
 
@@ -261,7 +261,7 @@ mod tests {
         let first = work.wait().unwrap_err();
         assert!(first.contains("accepted launch failed"));
         assert_eq!(work.result(), Some(Err(first.clone())));
-        assert_eq!(futures_executor::block_on(work.ended()), Err(first));
+        assert_eq!(block_on(work.ended()), Err(first));
     }
 
     /// Dropping a waiter leaves the accepted launch observable to later waiters.

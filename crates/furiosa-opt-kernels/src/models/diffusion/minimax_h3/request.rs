@@ -65,7 +65,7 @@ impl<R: AxisName, K: AxisName> Envelope<R, K> {
 
     /// Check the largest request geometry before the engine places any weights.
     pub fn check_maximum<T: AxisName, A: AxisName, V: AxisName>(&self) -> Result<Plan, Error> {
-        let plan = self.capacity.try_plan(self.capacity.max_text())?;
+        let plan = self.capacity.plan(self.capacity.max_text())?;
         BlockPlan::<R, K>::from_checked(plan)?;
         plan.row_plan::<R, T, A, V>()?;
         Ok(plan)

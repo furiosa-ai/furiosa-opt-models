@@ -728,9 +728,9 @@ fn head_gain<Head: AxisName, Rotated: AxisName, Chips: M>(
             [Head::SIZE]
         )));
     }
-    if !matches!(dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) {
+    if !matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16) {
         return Err(invalid(format!(
-            "stored as {dtype:?}, the leaf holds FP32 values"
+            "stored as {dtype}, the leaf holds FP32 values"
         )));
     }
     let stored = loader
@@ -1145,12 +1145,12 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
     }
     for (part, stored_dtype, _) in &parts {
         match held {
-            Dtype::BF16 => Checkpoint::admit_bf16(*stored_dtype, part)?,
+            Dtype::Bf16 => Checkpoint::admit_bf16(*stored_dtype, part)?,
             _ if *stored_dtype == held => {}
             _ => {
                 return Err(Error::InvalidData {
                     name: part.clone(),
-                    reason: format!("stored as {stored_dtype:?}, the leaf holds {held:?}"),
+                    reason: format!("stored as {stored_dtype}, the leaf holds {held}"),
                 });
             }
         }
@@ -1165,7 +1165,7 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
             .iter()
             .zip(&stored)
             .map(|(view, (part, _))| match held {
-                Dtype::BF16 => Checkpoint::bf16(view, part),
+                Dtype::Bf16 => Checkpoint::bf16(view, part),
                 _ => Ok(Cow::Borrowed(view.data())),
             })
             .collect::<Result<Vec<_>, _>>()?;

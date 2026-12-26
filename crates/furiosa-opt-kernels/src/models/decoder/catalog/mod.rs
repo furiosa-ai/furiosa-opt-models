@@ -288,11 +288,22 @@ pub trait Geometry {
 /// head that reads its rows.
 #[derive(DeviceSend)]
 pub struct ForCausalLM<G: Geometry, Model, Head, P = form::Affine> {
-    pub size: PhantomData<G>,
+    size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
-    pub form: PhantomData<P>,
+    form: PhantomData<P>,
     pub model: Model,
     pub lm_head: Head,
+}
+
+impl<G: Geometry, Model, Head, P> ForCausalLM<G, Model, Head, P> {
+    pub const fn new(model: Model, lm_head: Head) -> Self {
+        Self {
+            size: PhantomData,
+            form: PhantomData,
+            model,
+            lm_head,
+        }
+    }
 }
 
 impl<G: Geometry, Model: fmt::Debug, Head: fmt::Debug, P> fmt::Debug
@@ -311,11 +322,22 @@ impl<G: Geometry, Model: fmt::Debug, Head: fmt::Debug, P> fmt::Debug
 /// prepare each call's attention context.
 #[derive(DeviceSend)]
 pub struct Model<G: Geometry, Body, Rotary, P = form::Affine> {
-    pub size: PhantomData<G>,
+    size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
-    pub form: PhantomData<P>,
+    form: PhantomData<P>,
     pub body: Body,
     pub rotary_emb: Rotary,
+}
+
+impl<G: Geometry, Body, Rotary, P> Model<G, Body, Rotary, P> {
+    pub const fn new(body: Body, rotary_emb: Rotary) -> Self {
+        Self {
+            size: PhantomData,
+            form: PhantomData,
+            body,
+            rotary_emb,
+        }
+    }
 }
 
 impl<G: Geometry, Body: fmt::Debug, Rotary: fmt::Debug, P> fmt::Debug
@@ -334,11 +356,22 @@ impl<G: Geometry, Body: fmt::Debug, Rotary: fmt::Debug, P> fmt::Debug
 /// scores of its last row.
 #[derive(DeviceSend)]
 pub struct ForSequenceClassification<G: Geometry, Model, Score, P = form::Affine> {
-    pub size: PhantomData<G>,
+    size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
-    pub form: PhantomData<P>,
+    form: PhantomData<P>,
     pub model: Model,
     pub score: Score,
+}
+
+impl<G: Geometry, Model, Score, P> ForSequenceClassification<G, Model, Score, P> {
+    pub const fn new(model: Model, score: Score) -> Self {
+        Self {
+            size: PhantomData,
+            form: PhantomData,
+            model,
+            score,
+        }
+    }
 }
 
 impl<G: Geometry, Model: fmt::Debug, Score: fmt::Debug, P> fmt::Debug

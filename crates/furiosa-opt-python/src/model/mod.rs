@@ -97,8 +97,8 @@ impl Checkpoint {
 
     /// This checkpoint with every tensor copied into host memory, where neither the page cache's
     /// eviction nor a later change to its files reaches them.
-    fn read(&self, py: Python<'_>) -> Self {
-        Self(py.detach(|| self.0.read()))
+    fn read(&self, py: Python<'_>) -> Result<Self, Error> {
+        Ok(Self(py.detach(|| self.0.read())?))
     }
 
     /// Tensor names in the checkpoint, in order.

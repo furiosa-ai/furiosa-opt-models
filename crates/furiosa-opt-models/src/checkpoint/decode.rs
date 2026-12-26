@@ -34,12 +34,12 @@ impl Checkpoint {
         Ok(match view.dtype() {
             Dtype::F32 => {
                 let src = view.data();
-                let mut bytes = vec![0; src.len() / Dtype::F32.size() * Dtype::BF16.size()];
-                let chunk = (CHUNK_BYTES / Dtype::BF16.size()).max(1);
+                let mut bytes = vec![0; src.len() / Dtype::F32.size() * Dtype::Bf16.size()];
+                let chunk = (CHUNK_BYTES / Dtype::Bf16.size()).max(1);
                 bytes
-                    .par_chunks_mut(chunk * Dtype::BF16.size())
+                    .par_chunks_mut(chunk * Dtype::Bf16.size())
                     .zip(src.par_chunks(chunk * Dtype::F32.size()))
-                    .for_each(|(dst, src)| convert(dst, src, Dtype::F32, Dtype::BF16));
+                    .for_each(|(dst, src)| convert(dst, src, Dtype::F32, Dtype::Bf16));
                 Cow::Owned(bytes)
             }
             _ => Cow::Borrowed(view.data()),
@@ -49,10 +49,10 @@ impl Checkpoint {
     /// Validates that `dtype` converts to BF16 as [`Self::bf16`] does: BF16 itself, or FP32.
     pub(crate) fn admit_bf16(dtype: Dtype, name: &str) -> Result<(), Error> {
         match dtype {
-            Dtype::BF16 | Dtype::F32 => Ok(()),
+            Dtype::Bf16 | Dtype::F32 => Ok(()),
             dtype => Err(Error::InvalidData {
                 name: name.into(),
-                reason: format!("stored as {dtype:?}, the leaf holds BF16"),
+                reason: format!("stored as {dtype}, the leaf holds BF16"),
             }),
         }
     }
@@ -171,12 +171,10 @@ impl Checkpoint {
             name: name.into(),
             reason: error.to_string(),
         })?;
-        let float = |dtype| matches!(dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16);
+        let float = |dtype| matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16);
         match from == to || (float(from) && float(to)) {
             true => Ok(to),
-            false => Err(invalid(format!(
-                "stored as {from:?}, the leaf holds {to:?}"
-            ))),
+            false => Err(invalid(format!("stored as {from}, the leaf holds {to}"))),
         }
     }
 
@@ -274,7 +272,7 @@ impl Checkpoint {
                     .map(|&b| f32::from_le_bytes(b))
                     .collect(),
             ),
-            Dtype::BF16 => Some(
+            Dtype::Bf16 => Some(
                 data.as_chunks::<2>()
                     .0
                     .iter()
@@ -337,7 +335,7 @@ pub(crate) fn convert(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
         return;
     }
     match (from, to) {
-        (Dtype::F32, Dtype::BF16) => {
+        (Dtype::F32, Dtype::Bf16) => {
             for (out, &inp) in dst
                 .as_chunks_mut::<2>()
                 .0
@@ -357,7 +355,7 @@ pub(crate) fn convert(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
                 *out = half::f16::from_f32(f32::from_le_bytes(inp)).to_le_bytes();
             }
         }
-        (Dtype::BF16, Dtype::F32) => {
+        (Dtype::Bf16, Dtype::F32) => {
             for (out, &inp) in dst
                 .as_chunks_mut::<4>()
                 .0
@@ -377,7 +375,7 @@ pub(crate) fn convert(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
                 *out = half::f16::from_le_bytes(inp).to_f32().to_le_bytes();
             }
         }
-        (Dtype::BF16, Dtype::F16) => {
+        (Dtype::Bf16, Dtype::F16) => {
             for (out, &inp) in dst
                 .as_chunks_mut::<2>()
                 .0
@@ -387,7 +385,7 @@ pub(crate) fn convert(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
                 *out = half::f16::from_f32(half::bf16::from_le_bytes(inp).to_f32()).to_le_bytes();
             }
         }
-        (Dtype::F16, Dtype::BF16) => {
+        (Dtype::F16, Dtype::Bf16) => {
             for (out, &inp) in dst
                 .as_chunks_mut::<2>()
                 .0

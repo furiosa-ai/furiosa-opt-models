@@ -27,12 +27,11 @@ use crate::model::diffusion::block_on;
 type LeafReader<D, C, S> =
     Arc<dyn Fn() -> Result<HostTensor<D, m![{ C }, { S }]>, Error> + Send + Sync>;
 
-/// The type of a tensor's elements, spelled as a safetensors header spells it.
+/// The type of a tensor's elements, displayed as a safetensors header spells it.
 #[non_exhaustive]
-#[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dtype {
-    BOOL,
+    Bool,
     U8,
     I8,
     U16,
@@ -41,10 +40,10 @@ pub enum Dtype {
     I32,
     U64,
     I64,
-    F8_E4M3,
-    F8_E5M2,
+    F8E4M3,
+    F8E5M2,
     F16,
-    BF16,
+    Bf16,
     F32,
     F64,
 }
@@ -53,8 +52,8 @@ impl Dtype {
     /// Bytes one element spans.
     pub const fn size(self) -> usize {
         match self {
-            Self::BOOL | Self::U8 | Self::I8 | Self::F8_E4M3 | Self::F8_E5M2 => 1,
-            Self::U16 | Self::I16 | Self::F16 | Self::BF16 => 2,
+            Self::Bool | Self::U8 | Self::I8 | Self::F8E4M3 | Self::F8E5M2 => 1,
+            Self::U16 | Self::I16 | Self::F16 | Self::Bf16 => 2,
             Self::U32 | Self::I32 | Self::F32 => 4,
             Self::U64 | Self::I64 | Self::F64 => 8,
         }
@@ -63,7 +62,7 @@ impl Dtype {
     /// The element type a safetensors header declares; one this crate does not name is refused.
     pub(crate) fn from_safetensors(dtype: safetensors::Dtype) -> io::Result<Self> {
         Ok(match dtype {
-            safetensors::Dtype::BOOL => Self::BOOL,
+            safetensors::Dtype::BOOL => Self::Bool,
             safetensors::Dtype::U8 => Self::U8,
             safetensors::Dtype::I8 => Self::I8,
             safetensors::Dtype::U16 => Self::U16,
@@ -72,10 +71,10 @@ impl Dtype {
             safetensors::Dtype::I32 => Self::I32,
             safetensors::Dtype::U64 => Self::U64,
             safetensors::Dtype::I64 => Self::I64,
-            safetensors::Dtype::F8_E4M3 => Self::F8_E4M3,
-            safetensors::Dtype::F8_E5M2 => Self::F8_E5M2,
+            safetensors::Dtype::F8_E4M3 => Self::F8E4M3,
+            safetensors::Dtype::F8_E5M2 => Self::F8E5M2,
             safetensors::Dtype::F16 => Self::F16,
-            safetensors::Dtype::BF16 => Self::BF16,
+            safetensors::Dtype::BF16 => Self::Bf16,
             safetensors::Dtype::F32 => Self::F32,
             safetensors::Dtype::F64 => Self::F64,
             dtype => {
@@ -90,7 +89,23 @@ impl Dtype {
 
 impl fmt::Display for Dtype {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self, formatter)
+        formatter.write_str(match self {
+            Self::Bool => "BOOL",
+            Self::U8 => "U8",
+            Self::I8 => "I8",
+            Self::U16 => "U16",
+            Self::I16 => "I16",
+            Self::U32 => "U32",
+            Self::I32 => "I32",
+            Self::U64 => "U64",
+            Self::I64 => "I64",
+            Self::F8E4M3 => "F8_E4M3",
+            Self::F8E5M2 => "F8_E5M2",
+            Self::F16 => "F16",
+            Self::Bf16 => "BF16",
+            Self::F32 => "F32",
+            Self::F64 => "F64",
+        })
     }
 }
 
@@ -467,13 +482,13 @@ pub(crate) fn share(buffer: &HbmBuffer) -> HbmBuffer {
 /// Return the storage dtype for supported device scalar types; refuse unsupported scalars.
 pub(crate) fn dtype<D: Scalar>() -> io::Result<Dtype> {
     [
-        (Dtype::BF16, TypeId::of::<bf16>()),
+        (Dtype::Bf16, TypeId::of::<bf16>()),
         (Dtype::F16, TypeId::of::<half::f16>()),
         (Dtype::F32, TypeId::of::<f32>()),
         (Dtype::I32, TypeId::of::<i32>()),
         (Dtype::I64, TypeId::of::<i64>()),
         (Dtype::U8, TypeId::of::<u8>()),
-        (Dtype::F8_E4M3, TypeId::of::<f8e4m3>()),
+        (Dtype::F8E4M3, TypeId::of::<f8e4m3>()),
     ]
     .into_iter()
     .find_map(|(dtype, scalar)| (scalar == TypeId::of::<D>()).then_some(dtype))
@@ -532,9 +547,9 @@ mod tests {
         };
         for (bytes, shape, dtype) in [
             (4, &[][..], Dtype::F32),
-            (0, &[0, 4], Dtype::BF16),
-            (12, &[2, 3], Dtype::BF16),
-            (6, &[2, 3], Dtype::F8_E4M3),
+            (0, &[0, 4], Dtype::Bf16),
+            (12, &[2, 3], Dtype::Bf16),
+            (6, &[2, 3], Dtype::F8E4M3),
         ] {
             for built in build(bytes, shape, dtype)? {
                 built?;
@@ -555,7 +570,7 @@ mod tests {
     #[test]
     fn refuses_to_stage_a_declared_tensor() {
         assert!(matches!(
-            Tensor::<Storage>::declared(Dtype::BF16, vec![2]).to_host(),
+            Tensor::<Storage>::declared(Dtype::Bf16, vec![2]).to_host(),
             Err(Error::InvalidInput(_))
         ));
     }

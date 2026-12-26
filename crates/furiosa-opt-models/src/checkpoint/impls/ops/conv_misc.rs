@@ -226,7 +226,7 @@ fn learned_registers<
     }
     let mut values = Checkpoint::floats(&view).ok_or_else(|| {
         invalid(format!(
-            "stored as {:?}, the leaf holds FP32 values",
+            "stored as {}, the leaf holds FP32 values",
             view.dtype()
         ))
     })?;
@@ -1355,7 +1355,7 @@ impl<F: Transfer> Transfer for PointwiseSum<F> {
 
 impl<Output> Load for Reshape<Output> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self(PhantomData)))
+        loader.strict(|_| Ok(Self::new()))
     }
 }
 
@@ -1367,7 +1367,7 @@ impl<Output> Transfer for Reshape<Output> {
         _: &mut O,
         _: &mut Path,
     ) -> Result<Self, Error> {
-        Ok(Self(PhantomData))
+        Ok(Self::new())
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(

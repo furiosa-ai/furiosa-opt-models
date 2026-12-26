@@ -11,7 +11,7 @@ use crate::ops::linear::Groups;
 use crate::ops::linear::{Affine, Linear, Matrix};
 use crate::tensor::axis;
 use crate::tensor::live::Live;
-use crate::tensor::mapping::Rows as Layout;
+use crate::tensor::mapping::RowGroups as Layout;
 
 /// A projection's tiling: the measured choices and the geometry they fix.
 struct Config {

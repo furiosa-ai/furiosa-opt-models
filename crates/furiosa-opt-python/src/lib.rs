@@ -176,7 +176,9 @@ impl From<Error> for PyErr {
                     }
                     // Raised by its kind, as a bare `io::Error` is.
                     models::Error::Io(error) => error.into(),
-                    // A device failure, or a cause this module does not list.
+                    // Raised by its source, as a bare runtime error is.
+                    models::Error::Device { source, .. } => source.into(),
+                    // A cause this module does not list.
                     _ => return PyRuntimeError::new_err(message),
                 },
                 Err(error) => error,
@@ -234,7 +236,7 @@ mod tests {
                 reason: "b".into(),
             };
             let other = |source: Runtime| io::Error::new(ErrorKind::Other, source);
-            let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 18] = [
+            let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 20] = [
                 (
                     models::Error::missing(["a".to_owned()]).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
@@ -272,6 +274,24 @@ mod tests {
                     .into(),
                     |py, error| error.is_instance_of::<PyRuntimeError>(py),
                     &format!("a: {}", Runtime::Poisoned),
+                ),
+                (
+                    models::Error::Device {
+                        path: "cache".into(),
+                        source: Runtime::Invalid("d"),
+                    }
+                    .into(),
+                    |py, error| error.is_instance_of::<PyValueError>(py),
+                    "cache: invalid request: d",
+                ),
+                (
+                    models::Error::Device {
+                        path: "a".into(),
+                        source: Runtime::Device(DeviceError::ForeignBuffer),
+                    }
+                    .into(),
+                    |py, error| error.is_instance_of::<PyValueError>(py),
+                    &format!("a: {}", Runtime::Device(DeviceError::ForeignBuffer)),
                 ),
                 (
                     io::Error::new(ErrorKind::InvalidInput, "c").into(),

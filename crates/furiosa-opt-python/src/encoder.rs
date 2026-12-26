@@ -108,9 +108,9 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 fn rows(tensor: &Bound<'_, Tensor>, count: usize) -> PyResult<()> {
     let (_, shape, dtype, _) = tensor.get().as_hbm()?;
     match (dtype, shape) {
-        (Dtype::BF16, &[rows, _]) if rows == count => Ok(()),
+        (Dtype::Bf16, &[rows, _]) if rows == count => Ok(()),
         _ => Err(PyValueError::new_err(format!(
-            "media are {count} BF16 rows, not {dtype:?} {shape:?}",
+            "media are {count} BF16 rows, not {dtype} {shape:?}",
         ))),
     }
 }

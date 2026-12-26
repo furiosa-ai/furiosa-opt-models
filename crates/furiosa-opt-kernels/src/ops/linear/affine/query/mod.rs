@@ -268,7 +268,7 @@ mod tests {
                 .unwrap();
             Projection {
                 query: Affine::new(
-                    crate::tensor::quant::fp8::Rows::new(
+                    crate::tensor::quant::fp8::ChannelScaled::new(
                         upload::<QueryHeads>(device, &self.codes[0]).await,
                         Cancelled,
                     ),
@@ -276,7 +276,7 @@ mod tests {
                 ),
                 key: Affine::new(
                     (
-                        crate::tensor::quant::fp8::Rows::new(
+                        crate::tensor::quant::fp8::ChannelScaled::new(
                             upload::<KvHeads>(device, &self.codes[1]).await,
                             Cancelled,
                         ),
@@ -285,7 +285,7 @@ mod tests {
                     (),
                 ),
                 value: Affine::new(
-                    crate::tensor::quant::fp8::Rows::new(
+                    crate::tensor::quant::fp8::ChannelScaled::new(
                         upload::<KvHeads>(device, &self.codes[2]).await,
                         scales,
                     ),

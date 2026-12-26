@@ -43,7 +43,7 @@ fn selects_nvfp4_with_bf16_cache_from_config_alone() {
     );
     assert_eq!(
         (config.precision, config.kv_cache),
-        (Dtype::U8, Dtype::BF16)
+        (Dtype::U8, Dtype::Bf16)
     );
 }
 
@@ -52,7 +52,7 @@ fn refuses_unsupported_cache_and_adapter_choices() {
     let source = source(config());
     for (options, field, expected) in [
         (
-            decoder::Options::new().kv_cache(Dtype::F8_E4M3),
+            decoder::Options::new().kv_cache(Dtype::F8E4M3),
             "kv_cache",
             "every implementation caches keys and values in BF16",
         ),

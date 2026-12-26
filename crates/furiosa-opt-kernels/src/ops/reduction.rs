@@ -4,7 +4,7 @@ use crate::Module;
 use crate::ops::linear::Groups;
 use crate::ops::linear::stream::{self, Block, Column, Columns, Logits, PassRows, ToDm};
 use crate::ops::pointwise;
-use crate::tensor::mapping::Rows as Layout;
+use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::{axis::Single, mapping::BroadcastClusters as Cluster, parallel::Chip, scalar};
 use core::borrow::Borrow;
 use core::marker::PhantomData;

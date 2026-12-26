@@ -146,7 +146,7 @@ impl Tensor {
             .map(|leaf| {
                 let integer = || leaf.extract::<i64>();
                 Ok(match dtype {
-                    Dtype::BOOL => vec![u8::from(leaf.extract::<bool>()?)],
+                    Dtype::Bool => vec![u8::from(leaf.extract::<bool>()?)],
                     Dtype::U8 => vec![u8::try_from(integer()?).map_err(range)?],
                     Dtype::I8 => i8::try_from(integer()?)
                         .map_err(range)?
@@ -162,7 +162,7 @@ impl Tensor {
                         .to_vec(),
                     Dtype::I64 => integer()?.to_le_bytes().to_vec(),
                     Dtype::F16 => half::f16::from_f64(leaf.extract()?).to_le_bytes().to_vec(),
-                    Dtype::BF16 => bf16::from_f64(leaf.extract()?).to_le_bytes().to_vec(),
+                    Dtype::Bf16 => bf16::from_f64(leaf.extract()?).to_le_bytes().to_vec(),
                     Dtype::F32 => (leaf.extract::<f64>()? as f32).to_le_bytes().to_vec(),
                     Dtype::F64 => leaf.extract::<f64>()?.to_le_bytes().to_vec(),
                     _ => return Err(PyValueError::new_err("use from_dlpack for this dtype")),
@@ -294,7 +294,7 @@ impl Tensor {
     fn numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let (_, shape, dtype) = self.as_host()?;
         let bytes = self.read_host_bytes(py)?;
-        if dtype == Dtype::BF16 {
+        if dtype == Dtype::Bf16 {
             return bytes
                 .chunks_exact(2)
                 .map(|chunk| bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32())
@@ -668,18 +668,18 @@ pub(super) struct Element(pub(super) Dtype);
 /// Every element type with its PyTorch name and its DLPack `(code, bits)`; the dtypes vLLM
 /// exchanges with a platform.
 const ELEMENTS: [(&str, Dtype, [u8; 2]); 12] = [
-    ("bool", Dtype::BOOL, [6, 8]),
+    ("bool", Dtype::Bool, [6, 8]),
     ("uint8", Dtype::U8, [1, 8]),
     ("int8", Dtype::I8, [0, 8]),
     ("int16", Dtype::I16, [0, 16]),
     ("int32", Dtype::I32, [0, 32]),
     ("int64", Dtype::I64, [0, 64]),
     ("float16", Dtype::F16, [2, 16]),
-    ("bfloat16", Dtype::BF16, [4, 16]),
+    ("bfloat16", Dtype::Bf16, [4, 16]),
     ("float32", Dtype::F32, [2, 32]),
     ("float64", Dtype::F64, [2, 64]),
-    ("float8_e4m3fn", Dtype::F8_E4M3, [10, 8]),
-    ("float8_e5m2", Dtype::F8_E5M2, [12, 8]),
+    ("float8_e4m3fn", Dtype::F8E4M3, [10, 8]),
+    ("float8_e5m2", Dtype::F8E5M2, [12, 8]),
 ];
 
 impl Element {

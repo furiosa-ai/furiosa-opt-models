@@ -572,7 +572,7 @@ impl Decoder<Storage> {
                     reason: "every implementation runs on one chip".into(),
                 });
             }
-            if options.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) {
+            if options.kv_cache.is_some_and(|dtype| dtype != Dtype::Bf16) {
                 return Err(Error::Unsupported {
                     name: "kv_cache".into(),
                     reason: "every implementation caches keys and values in BF16".into(),
@@ -608,7 +608,7 @@ impl Decoder<Storage> {
                 architecture,
                 size: implementation.size(),
                 precision,
-                kv_cache: Dtype::BF16,
+                kv_cache: Dtype::Bf16,
                 chips,
                 tiling: options.tiling,
                 limits: backend.limits(),
@@ -1284,8 +1284,8 @@ mod tests {
         let decoder = Decoder::<Storage>::open(&checkpoint, Options::new()).unwrap();
         assert_eq!(decoder.config().architecture, "Qwen3ForCausalLM");
         assert_eq!(decoder.config().size, "0.6B");
-        assert_eq!(decoder.config().precision, Dtype::BF16);
-        assert_eq!(decoder.config().kv_cache, Dtype::BF16);
+        assert_eq!(decoder.config().precision, Dtype::Bf16);
+        assert_eq!(decoder.config().kv_cache, Dtype::Bf16);
         assert_eq!(decoder.config().chips, 1);
         assert_eq!(decoder.config().tiling, Tiling::Adaptive);
         assert_eq!(decoder.config().output, Output::Tokens);
@@ -1306,7 +1306,7 @@ mod tests {
                 .batch_invariant(),
         )
         .unwrap();
-        assert_eq!(quantized.config().precision, Dtype::F8_E4M3);
+        assert_eq!(quantized.config().precision, Dtype::F8E4M3);
         assert_eq!(quantized.config().tiling, Tiling::Fixed);
         assert!(quantized.adapters().is_none());
         assert!(matches!(
@@ -1323,7 +1323,7 @@ mod tests {
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            Decoder::<Storage>::open(&checkpoint, Options::new().kv_cache(Dtype::F8_E4M3)),
+            Decoder::<Storage>::open(&checkpoint, Options::new().kv_cache(Dtype::F8E4M3)),
             Err(Error::Unsupported { name, .. }) if name == "kv_cache"
         ));
         assert!(matches!(
@@ -1443,8 +1443,8 @@ mod tests {
             config: Config {
                 architecture: "Qwen3ForSequenceClassification",
                 size: "8B",
-                precision: Dtype::BF16,
-                kv_cache: Dtype::BF16,
+                precision: Dtype::Bf16,
+                kv_cache: Dtype::Bf16,
                 chips: 1,
                 tiling: Tiling::Adaptive,
                 limits: Untouched.limits(),
@@ -1459,7 +1459,7 @@ mod tests {
         delta
             .insert(
                 "score.weight",
-                Dtype::BF16,
+                Dtype::Bf16,
                 &[labels, 1],
                 vec![0; labels * 2],
             )
@@ -1557,7 +1557,7 @@ mod tests {
         assert_eq!(cloned_ids.shape(), [4]);
         assert_eq!(cloned_ids.dtype(), Dtype::I32);
 
-        let rows = make(64, vec![2, 16], Dtype::BF16)?;
+        let rows = make(64, vec![2, 16], Dtype::Bf16)?;
         let rows_addr = rows.buffer().addr();
         let override_rows = Override { offset: 3, rows };
         let mixed = Input::Mixed {
@@ -1576,7 +1576,7 @@ mod tests {
             Input::Ids(ref tensor) if tensor.buffer().addr() == ids_addr
         ));
         assert!(matches!(
-            Input::Embeds(make(64, vec![2, 16], Dtype::BF16)?).clone(),
+            Input::Embeds(make(64, vec![2, 16], Dtype::Bf16)?).clone(),
             Input::Embeds(_)
         ));
 
@@ -1750,8 +1750,8 @@ mod tests {
         let ids = hbm(&device, 28, vec![7], Dtype::I32)?;
         let pos = hbm(&device, 28, vec![7], Dtype::I32)?;
         let mask0 = hbm(&device, 9, vec![3, 3], Dtype::U8)?;
-        let ov0 = hbm(&device, 64, vec![2, 16], Dtype::BF16)?;
-        let ov1 = hbm(&device, 64, vec![2, 16], Dtype::BF16)?;
+        let ov0 = hbm(&device, 64, vec![2, 16], Dtype::Bf16)?;
+        let ov1 = hbm(&device, 64, vec![2, 16], Dtype::Bf16)?;
 
         let unserved_mixed = Batch {
             input: Input::Mixed {
@@ -1786,7 +1786,7 @@ mod tests {
                 ids: ids.clone(),
                 overrides: vec![Override {
                     offset: 2,
-                    rows: hbm(&device, 64, vec![2, 16], Dtype::BF16)?,
+                    rows: hbm(&device, 64, vec![2, 16], Dtype::Bf16)?,
                 }],
             },
             position: Position::Sequential,
@@ -1836,7 +1836,7 @@ mod tests {
         );
 
         let embeds = Batch {
-            input: Input::Embeds(hbm(&device, 64, vec![2, 16], Dtype::BF16)?),
+            input: Input::Embeds(hbm(&device, 64, vec![2, 16], Dtype::Bf16)?),
             position: Position::Sequential,
             sequences: vec![seq(2, Mask::Causal, cache::Slot::Paged(vec![0]))],
         };
@@ -1952,7 +1952,7 @@ mod tests {
             let base_ids = upload_i32(&mut device, &[10, 20, 30, 40, 50, 60]).await?;
             let patch = upload_i32(&mut device, &[91, 92, 93]).await?;
             let embed_buf = HbmBuffer::alloc(&device, 64).map_err(io::Error::other)?;
-            let embed = Tensor::<Hbm>::new(embed_buf, vec![2, 16], Dtype::BF16)?;
+            let embed = Tensor::<Hbm>::new(embed_buf, vec![2, 16], Dtype::Bf16)?;
 
             let mixed_hbm = Batch {
                 input: Input::Mixed {
@@ -2073,7 +2073,7 @@ mod tests {
                     rows: Tensor::<Hbm>::new(
                         HbmBuffer::alloc(&device, 4).map_err(io::Error::other)?,
                         vec![2],
-                        Dtype::BF16,
+                        Dtype::Bf16,
                     )?,
                 },
             ];

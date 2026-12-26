@@ -152,7 +152,7 @@ impl Checkpoint {
         if Self::floats(&view).is_none() {
             return Err(Error::InvalidData {
                 name,
-                reason: format!("stored as {:?}, a load quantizes BF16", view.dtype()),
+                reason: format!("stored as {}, a load quantizes BF16", view.dtype()),
             });
         }
         let values = Self::value::<f32, m![Out, In], m![Out, In]>(&view, &name)?.into_vec();
@@ -182,7 +182,7 @@ impl Checkpoint {
         let (codes, scales) = quantization.quantize(&weight, fused);
         let name = loader.name();
         let codes = f8e4m3::to_buf(&codes);
-        let codes = TensorView::new(Dtype::F8_E4M3, vec![Out::SIZE, In::SIZE], &codes);
+        let codes = TensorView::new(Dtype::F8E4M3, vec![Out::SIZE, In::SIZE], &codes);
         let scales: Vec<u8> = scales
             .iter()
             .flat_map(|scale| scale.to_le_bytes())
@@ -210,7 +210,7 @@ impl Checkpoint {
                 .ok_or_else(|| Error::Missing(vec![name.clone()]))?;
             let invalid = || Error::InvalidData {
                 name: name.clone(),
-                reason: format!("stored as {:?}, a load quantizes BF16", view.dtype()),
+                reason: format!("stored as {}, a load quantizes BF16", view.dtype()),
             };
             let values = Self::floats(&view).ok_or_else(invalid)?;
             let inputs = view.shape().last().copied().unwrap_or(1).max(1);
@@ -225,7 +225,7 @@ pub(crate) fn fp8_channels<In: M, Out: M>(
 ) -> Result<(Vec<f8e4m3>, Vec<f32>), Error> {
     let (name, weight) = loader.tensor()?;
     let shape = [Out::SIZE, In::SIZE];
-    if weight.dtype() != Dtype::F8_E4M3 || weight.shape() != shape {
+    if weight.dtype() != Dtype::F8E4M3 || weight.shape() != shape {
         return Err(Error::InvalidData {
             name,
             reason: format!("expected E4M3 codes of shape {shape:?}"),
@@ -248,7 +248,7 @@ pub(crate) fn fp8_channels<In: M, Out: M>(
         .source()
         .get(&scale_name)
         .ok_or_else(|| Error::Missing(vec![scale_name.clone()]))?;
-    if scale.shape() != [Out::SIZE, 1] || !matches!(scale.dtype(), Dtype::BF16 | Dtype::F32) {
+    if scale.shape() != [Out::SIZE, 1] || !matches!(scale.dtype(), Dtype::Bf16 | Dtype::F32) {
         return Err(Error::InvalidData {
             name: scale_name,
             reason: format!(
@@ -317,7 +317,7 @@ pub(crate) fn fp8_grid<In: M, Out: M>(
         )));
     }
     let values = match view.dtype() {
-        Dtype::F32 | Dtype::BF16 => Checkpoint::floats(&view),
+        Dtype::F32 | Dtype::Bf16 => Checkpoint::floats(&view),
         _ => None,
     };
     let values = values.ok_or_else(|| invalid("expected FP32 or BF16 scales"))?;
@@ -337,7 +337,7 @@ pub(crate) fn fp8_folded<In: M, Out: M>(
         loader
             .tensor()
             .and_then(|(name, view)| match (view.dtype(), view.shape() == shape) {
-                (Dtype::F8_E4M3, true) => Ok(view.data().to_vec()),
+                (Dtype::F8E4M3, true) => Ok(view.data().to_vec()),
                 _ => Err(Error::InvalidData {
                     name,
                     reason: format!("expected E4M3 codes of shape {shape:?}"),
@@ -444,18 +444,18 @@ pub(crate) fn read_quantized<R>(
 /// rather than taken for BF16; the encoder reads no weight the language model's quantization covers.
 pub(crate) fn precision(checkpoint: &Checkpoint, is_encoder: bool) -> Result<Dtype, Error> {
     if is_encoder {
-        return Ok(Dtype::BF16);
+        return Ok(Dtype::Bf16);
     }
     let declaration = checkpoint.declaration()?;
     if declaration.is_none() && checkpoint.quantization().is_none() {
-        return Ok(Dtype::BF16);
+        return Ok(Dtype::Bf16);
     }
     let algo = declaration
         .and_then(|declared| declared.get("quant_algo"))
         .and_then(Value::as_str);
     Ok(match algo {
         Some("NVFP4" | "W4A16_NVFP4") => Dtype::U8,
-        _ => Dtype::F8_E4M3,
+        _ => Dtype::F8E4M3,
     })
 }
 

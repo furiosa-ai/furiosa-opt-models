@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::tensor::memory::{Hbm, Memory};
-use crate::tensor::quant::fp8::Rows;
+use crate::tensor::quant::fp8::ChannelScaled;
 pub(crate) use to_dm::ToDm;
 
 pub use quantize::Tokens;
@@ -73,7 +73,7 @@ axes![Replicas = 16];
 
 pub type Blocked<Hidden, QWidth> = m![QWidth / 128, Hidden, QWidth % 128];
 pub type Stored<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f32> = Affine<
-    Rows<
+    ChannelScaled<
         m![QWidth],
         m![Hidden],
         HbmTensor<f8e4m3, Chip, Blocked<Hidden, QWidth>>,
@@ -84,7 +84,7 @@ pub type Stored<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f
 >;
 pub type StoredIn<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f32, X = Hbm> =
     Affine<
-        Rows<
+        ChannelScaled<
             m![QWidth],
             m![Hidden],
             <X as Memory>::Tensor<f8e4m3, Chip, Blocked<Hidden, QWidth>>,

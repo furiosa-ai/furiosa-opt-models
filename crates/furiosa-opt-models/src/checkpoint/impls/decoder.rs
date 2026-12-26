@@ -55,12 +55,7 @@ impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Hea
                 })?;
                 children
                     .node(model.zip(lm_head))
-                    .map(|(model, lm_head)| Self {
-                        size: PhantomData,
-                        form: PhantomData,
-                        model,
-                        lm_head,
-                    })
+                    .map(|(model, lm_head)| Self::new(model, lm_head))
             })
         })
     }
@@ -78,12 +73,7 @@ impl<G: Geometry, Inner: Transfer, Head: Transfer, P> Transfer for ForCausalLM<G
         let lm_head = path.push("lm_head", |p| {
             Head::map::<From, To, O>(&from.lm_head, op, p)
         })?;
-        Ok(ForCausalLM {
-            size: PhantomData,
-            form: PhantomData,
-            model,
-            lm_head,
-        })
+        Ok(ForCausalLM::new(model, lm_head))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
@@ -111,12 +101,7 @@ impl<G: Geometry, Body: Load, Rotary: Load, P> Load for Model<G, Body, Rotary, P
             let rotary_emb = children.ask(l.field("rotary_emb", "rotary_emb", Rotary::load))?;
             children
                 .node(body.zip(rotary_emb))
-                .map(|(body, rotary_emb)| Self {
-                    size: PhantomData,
-                    form: PhantomData,
-                    body,
-                    rotary_emb,
-                })
+                .map(|(body, rotary_emb)| Self::new(body, rotary_emb))
         })
     }
 }
@@ -133,12 +118,7 @@ impl<G: Geometry, Body: Transfer, Rotary: Transfer, P> Transfer for Model<G, Bod
         let rotary_emb = path.push("rotary_emb", |p| {
             Rotary::map::<From, To, O>(&from.rotary_emb, op, p)
         })?;
-        Ok(Model {
-            size: PhantomData,
-            form: PhantomData,
-            body,
-            rotary_emb,
-        })
+        Ok(Model::new(body, rotary_emb))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
@@ -166,12 +146,9 @@ impl<G: Geometry, Inner: Load, Score: Load, P> Load
             let mut children = Children::default();
             let model = children.ask(l.field("model", "model", Inner::load))?;
             let score = children.ask(l.field("score", "score", Score::load))?;
-            children.node(model.zip(score)).map(|(model, score)| Self {
-                size: PhantomData,
-                form: PhantomData,
-                model,
-                score,
-            })
+            children
+                .node(model.zip(score))
+                .map(|(model, score)| Self::new(model, score))
         })
     }
 }
@@ -188,12 +165,7 @@ impl<G: Geometry, Inner: Transfer, Score: Transfer, P> Transfer
     ) -> Result<Self::In<To>, Error> {
         let model = path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))?;
         let score = path.push("score", |p| Score::map::<From, To, O>(&from.score, op, p))?;
-        Ok(ForSequenceClassification {
-            size: PhantomData,
-            form: PhantomData,
-            model,
-            score,
-        })
+        Ok(ForSequenceClassification::new(model, score))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
@@ -215,13 +187,7 @@ impl<G: Geometry, Inner: Transfer, Score: Transfer, P> Transfer
 
 impl<Projection: Load, P> Load for GatheredLogits<Projection, P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("projection", "", Projection::load)
-                .map(|projection| Self {
-                    projection,
-                    placement: PhantomData,
-                })
-        })
+        loader.strict(|l| l.field("projection", "", Projection::load).map(Self::new))
     }
 }
 
@@ -236,10 +202,7 @@ impl<Projection: Transfer, P> Transfer for GatheredLogits<Projection, P> {
         let projection = path.push("projection", |p| {
             Projection::map::<From, To, O>(&from.projection, op, p)
         })?;
-        Ok(GatheredLogits {
-            projection,
-            placement: PhantomData,
-        })
+        Ok(GatheredLogits::new(projection))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
@@ -258,13 +221,7 @@ impl<Projection: Transfer, P> Transfer for GatheredLogits<Projection, P> {
 
 impl<Projection: Load, View> Load for ProjectedHeads<Projection, View> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("projection", "", Projection::load)
-                .map(|projection| Self {
-                    projection,
-                    view: PhantomData,
-                })
-        })
+        loader.strict(|l| l.field("projection", "", Projection::load).map(Self::new))
     }
 }
 
@@ -279,10 +236,7 @@ impl<Projection: Transfer, View> Transfer for ProjectedHeads<Projection, View> {
         let projection = path.push("projection", |p| {
             Projection::map::<From, To, O>(&from.projection, op, p)
         })?;
-        Ok(ProjectedHeads {
-            projection,
-            view: PhantomData,
-        })
+        Ok(ProjectedHeads::new(projection))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(

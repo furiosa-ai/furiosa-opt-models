@@ -90,7 +90,7 @@ where
         self.affine.forward(
             device,
             (Live::all().with(PhantomData), input.view(), |at| {
-                mapping::Rows::<Rows>::group(input.view(), at)
+                mapping::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -117,7 +117,7 @@ where
         self.affine.forward(
             device,
             (live.with(PhantomData), input.view(), |at| {
-                mapping::Rows::<Rows>::group(input.view(), at)
+                mapping::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -348,7 +348,7 @@ where
         self.affine.forward(
             device,
             (Live::all().with(PhantomData), input.view(), |at| {
-                mapping::Rows::<Rows>::group(input.view(), at)
+                mapping::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -374,7 +374,7 @@ where
             (
                 input.with(PhantomData::<Rows>),
                 input.value().view(),
-                |at| mapping::Rows::<Rows>::group(input.value().view(), at),
+                |at| mapping::RowGroups::<Rows>::group(input.value().view(), at),
             ),
         )
         .view()

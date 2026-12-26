@@ -334,7 +334,7 @@ impl<'a> Loader<'a> {
         }
         Checkpoint::floats(&view).ok_or_else(|| {
             let stored = view.dtype();
-            invalid(format!("stored as {stored:?}, the leaf holds FP32 values"))
+            invalid(format!("stored as {stored}, the leaf holds FP32 values"))
         })
     }
 

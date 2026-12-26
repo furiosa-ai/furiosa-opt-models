@@ -41,7 +41,7 @@ fn selects_native_fp8_with_bf16_cache() {
     );
     assert_eq!(
         (config.precision, config.kv_cache),
-        (Dtype::F8_E4M3, Dtype::BF16)
+        (Dtype::F8E4M3, Dtype::Bf16)
     );
 }
 

@@ -6,7 +6,7 @@ use crate::tensor::cache::KeyValue;
 use crate::tensor::scalar::F32;
 use crate::tensor::{
     axis::{Single, Tile},
-    mapping::Rows as Layout,
+    mapping::RowGroups as Layout,
     parallel::Chip,
 };
 use furiosa_opt_std::prelude::*;

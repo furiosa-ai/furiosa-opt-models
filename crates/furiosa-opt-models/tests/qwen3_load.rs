@@ -22,7 +22,7 @@ fn qwen3_8b_loads_strictly() {
     let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     assert_eq!(
         (model.config().size, model.config().precision),
-        ("8B", Dtype::BF16)
+        ("8B", Dtype::Bf16)
     );
 }
 
@@ -34,11 +34,11 @@ fn one_line_serves_each_precision() {
     let model = Decoder::<Storage>::open(&bf16, decoder::Options::new()).unwrap();
     assert_eq!(
         (model.config().size, model.config().precision),
-        ("8B", Dtype::BF16)
+        ("8B", Dtype::Bf16)
     );
     let quantized = Decoder::<Storage>::open(&fp8, decoder::Options::new()).unwrap();
     assert_eq!(
         (quantized.config().size, quantized.config().precision),
-        ("8B", Dtype::F8_E4M3)
+        ("8B", Dtype::F8E4M3)
     );
 }

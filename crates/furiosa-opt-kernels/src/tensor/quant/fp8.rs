@@ -44,22 +44,27 @@ impl<In: AxisName> AxisName for Blocks<In> {
 /// `Channel` preserves native checkpoint codes and scales. A form without row scales (`S = ()`)
 /// holds each row's scale in its codes, exactly.
 #[derive(DeviceSend)]
-pub struct Rows<In, Out, W, S = (), Format = Block>(
+pub struct ChannelScaled<In, Out, W, S = (), Format = Block>(
     pub W,
     pub S,
     PhantomData<fn() -> (In, Out, Format)>,
 );
 
-impl<In, Out, W, S, Format> Rows<In, Out, W, S, Format> {
+impl<In, Out, W, S, Format> ChannelScaled<In, Out, W, S, Format> {
     /// Holds `codes` and their `scales`, both already in the device form.
     pub const fn new(codes: W, scales: S) -> Self {
         Self(codes, scales, PhantomData)
     }
 }
 
-impl<In, Out, W: fmt::Debug, S: fmt::Debug, Format> fmt::Debug for Rows<In, Out, W, S, Format> {
+impl<In, Out, W: fmt::Debug, S: fmt::Debug, Format> fmt::Debug
+    for ChannelScaled<In, Out, W, S, Format>
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Rows").field(&self.0).field(&self.1).finish()
+        f.debug_tuple("ChannelScaled")
+            .field(&self.0)
+            .field(&self.1)
+            .finish()
     }
 }
 

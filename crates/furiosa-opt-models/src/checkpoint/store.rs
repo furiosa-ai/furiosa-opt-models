@@ -98,10 +98,18 @@ impl Checkpoint {
     }
 
     /// This checkpoint with every tensor's bytes copied into host memory, where neither the page
-    /// cache's eviction nor a later change to its files reaches them.
-    pub fn read(&self) -> Self {
+    /// cache's eviction nor a later change to its files reaches them. A checkpoint declared without
+    /// values is refused.
+    pub fn read(&self) -> Result<Self, Error> {
         let read = |(name, stored): (&String, &Tensor<Storage>)| {
-            let bytes = stored.view(name).data().to_vec();
+            let bytes = stored
+                .bytes()
+                .ok_or_else(|| {
+                    Error::InvalidInput(
+                        "cannot read tensors from a declared-only checkpoint".into(),
+                    )
+                })?
+                .to_vec();
             let range = 0..bytes.len();
             let stored = Tensor::<Storage>::from_mapped(
                 stored.dtype(),
@@ -109,19 +117,23 @@ impl Checkpoint {
                 Arc::new(bytes),
                 range,
             );
-            (name.clone(), stored)
+            Ok((name.clone(), stored))
         };
-        Self {
+        Ok(Self {
             config: self.config.clone(),
-            tensors: self.tensors.iter().map(read).collect(),
+            tensors: self
+                .tensors
+                .iter()
+                .map(read)
+                .collect::<Result<_, Error>>()?,
             directory: self.directory.clone(),
             quantization: self.quantization,
-        }
+        })
     }
 
     /// The checkpoint of a model's or a pipeline's `directory` without values: its config, and each
     /// tensor's dtype and shape from the header of each of its files, as `open` finds them; a file
-    /// may hold its header alone, and a read of values panics.
+    /// may hold its header alone, and a load of values panics.
     #[doc(hidden)]
     pub fn declared(directory: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_with(directory.as_ref(), None, |path| {
@@ -496,5 +508,18 @@ impl Checkpoint {
             directory: directory.into(),
             quantization: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A checkpoint declared without values has none to copy into host memory.
+    #[test]
+    fn refuses_to_read_a_declared_checkpoint() {
+        let stored = Tensor::<Storage>::declared(Dtype::Bf16, vec![2]);
+        let checkpoint = Checkpoint::from_tensors([("weight".to_owned(), stored)].into());
+        assert!(matches!(checkpoint.read(), Err(Error::InvalidInput(_))));
     }
 }
