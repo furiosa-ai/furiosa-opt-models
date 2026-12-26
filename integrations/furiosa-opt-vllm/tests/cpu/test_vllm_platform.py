@@ -35,7 +35,7 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm import offload
 from furiosa_opt_vllm.additional import Placement, Section
 from furiosa_opt_vllm.admission import Draft, Method, Refused, encoder_options, quantization
@@ -883,7 +883,7 @@ def test_refuses_kernels(served: Path) -> None:
         # and asks one with a checkpoint loader for its fields.
         checkpoint = engine.Checkpoint(served, config={"architectures": [architecture]})
         try:
-            _ = engine.Decoder(checkpoint)
+            _ = engine.Decoder.open(checkpoint)
         except NotImplementedError:
             return True
         except ValueError:

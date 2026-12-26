@@ -12,7 +12,7 @@ from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator, paged
 from sglang.srt.mem_cache.memory_pool import KVCache
 from typing_extensions import override
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder import RELEASED
 
 if TYPE_CHECKING:

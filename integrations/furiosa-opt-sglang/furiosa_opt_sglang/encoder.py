@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 @final
@@ -35,16 +35,39 @@ class EncoderModel:
 
     def __init__(
         self,
-        encoder: engine.Encoder,
-        weights: engine.Weights,
+        vision: engine.Vision[engine.Hbm] | None,
+        audio: engine.Audio[engine.Hbm] | None,
         device: engine.Device,
         adapter: Adapter,
     ) -> None:
-        self.encoder = encoder
-        self.weights = weights
+        self.vision = vision
+        self.audio = audio
         self.device = device
         self.adapter = adapter
         self._parameter = torch.empty((), dtype=torch.bfloat16)
+
+    @staticmethod
+    def open(
+        checkpoint: engine.Checkpoint,
+    ) -> tuple[engine.Vision[engine.Storage] | None, engine.Audio[engine.Storage] | None]:
+        """Open the vision and audio encoders supported by `checkpoint` in `Storage`."""
+        import furiosa_opt_models as engine
+
+        vision: engine.Vision[engine.Storage] | None = None
+        audio: engine.Audio[engine.Storage] | None = None
+        error: NotImplementedError | None = None
+        try:
+            vision = engine.Vision.open(checkpoint)
+        except NotImplementedError as err:
+            error = err
+        try:
+            audio = engine.Audio.open(checkpoint)
+        except NotImplementedError as err:
+            error = error or err
+        if vision is None and audio is None:
+            assert error is not None
+            raise error
+        return vision, audio
 
     def parameters(self) -> Iterator[torch.Tensor]:
         # SGLang reads only the dtype here; encoder weights live on the NPU.
@@ -57,32 +80,33 @@ class EncoderModel:
         return self._vision_feature(items, "video")
 
     def get_audio_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        input_width = self.encoder.audio_input_width
-        if input_width is None:
+        if self.audio is None:
             raise NotImplementedError("the loaded encoder has no audio capability")
         if not isinstance(self.adapter, AudioAdapter):
             raise NotImplementedError("the SGLang adapter cannot prepare audio inputs")
-        clips = [self.adapter.prepare_audio(item, input_width, self.device) for item in items]
-        rows = self.encoder.audio(self.weights, clips)
-        return _host_rows(rows, self.encoder.output_width)
+        clips = [
+            self.adapter.prepare_audio(item, self.audio.input_width, self.device) for item in items
+        ]
+        rows = self.audio.forward(clips)
+        return _host_rows(rows, self.audio.output_width)
 
     def _vision_feature(
         self,
         items: list[MultimodalDataItem],
         modality: Literal["image", "video"],
     ) -> torch.Tensor:
-        input_width = self.encoder.vision_input_width
-        if input_width is None:
+        if self.vision is None:
             raise NotImplementedError("the loaded encoder has no vision capability")
         if not isinstance(self.adapter, VisionAdapter):
             raise NotImplementedError("the SGLang adapter cannot prepare vision inputs")
         images = [
-            self.adapter.prepare_vision(item, modality, input_width, self.device) for item in items
+            self.adapter.prepare_vision(item, modality, self.vision.input_width, self.device)
+            for item in items
         ]
-        rows = self.encoder.vision(self.weights, images)
+        rows = self.vision.forward(images)
         # Engine returns one tensor per item; MMEncoder.slice_embedding checks
         # the flattened row count against preprocessing token_counts.
-        return _host_rows(rows, self.encoder.output_width)
+        return _host_rows(rows, self.vision.output_width)
 
 
 def load_encoder_model(
@@ -102,7 +126,7 @@ def load_encoder_model(
             device_config=device_config,
         )
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import checkout
     from furiosa_opt_sglang.decoder import PES, Location
 
@@ -113,10 +137,11 @@ def load_encoder_model(
     config = json.loads((Path(directory) / "config.json").read_bytes())
     config.update(model_config.model_override_args or {})
     checkpoint = Location(directory, config).mapped()
-    encoder = engine.Encoder(checkpoint)
+    vision_storage, audio_storage = EncoderModel.open(checkpoint)
     device = engine.Device(engine.Placement.visible([int(device_config.gpu_id)], PES))
-    weights = encoder.load(checkpoint, device)
-    return EncoderModel(encoder, weights, device, adapter)
+    vision = vision_storage.to_hbm(device) if vision_storage is not None else None
+    audio = audio_storage.to_hbm(device) if audio_storage is not None else None
+    return EncoderModel(vision, audio, device, adapter)
 
 
 def allow_encoder_disaggregation(original: Callable[..., object], server_args: object) -> object:
@@ -163,10 +188,10 @@ async def preprocess_media(
     return await original(preprocessor, items, modality)
 
 
-def _host_rows(rows: Sequence[engine.HbmTensor], width: int) -> torch.Tensor:
-    import furiosa_opt_engine as engine
+def _host_rows(rows: Sequence[engine.Tensor[engine.Hbm]], width: int) -> torch.Tensor:
+    import furiosa_opt_models as engine
 
-    # Engine Encoder guarantees BF16 [rows, output_width] tensors.
+    # Vision and Audio encoders guarantee BF16 [rows, output_width] tensors.
     parts = [(row.buffer, len(row.buffer), row.shape[0]) for row in rows]
     row_count = sum(rows for _, _, rows in parts)
     total_size = sum(size for _, size, _ in parts)

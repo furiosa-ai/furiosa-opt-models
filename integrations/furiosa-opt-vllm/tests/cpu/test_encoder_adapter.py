@@ -10,7 +10,7 @@ import pytest
 def test_video_adapter_uses_processor_position_field(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_vllm.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
     data = {
@@ -28,15 +28,15 @@ def test_video_adapter_uses_processor_position_field(monkeypatch: pytest.MonkeyP
     device = object()
     uploaded = object()
     built = object()
-    real_host_tensor = engine.HostTensor
+    real_tensor = engine.Tensor
 
-    class HostTensor:
-        def __init__(self, tensor: engine.HostTensor) -> None:
-            self.tensor: engine.HostTensor = tensor
+    class Tensor:
+        def __init__(self, tensor: engine.Tensor[engine.Host]) -> None:
+            self.tensor: engine.Tensor[engine.Host] = tensor
 
         @classmethod
-        def from_dlpack(cls, rows: object) -> HostTensor:
-            return cls(real_host_tensor.from_dlpack(rows))
+        def from_dlpack(cls, rows: object) -> Tensor:
+            return cls(real_tensor.from_dlpack(rows))
 
         def to_hbm(self, actual_device: object) -> object:
             captured["tensor"] = self.tensor
@@ -48,13 +48,13 @@ def test_video_adapter_uses_processor_position_field(monkeypatch: pytest.MonkeyP
         captured["positions"] = positions
         return built
 
-    monkeypatch.setattr(engine, "HostTensor", HostTensor)
+    monkeypatch.setattr(engine, "Tensor", Tensor)
     monkeypatch.setattr(engine.encoder, "Image", image)
 
     result = PositionedEncoderAdapter().prepare_vision(feature, device)
 
     tensor = captured["tensor"]
-    assert isinstance(tensor, real_host_tensor)
+    assert isinstance(tensor, real_tensor)
     assert tensor.dtype == "bfloat16"
     assert tensor.numpy().tolist() == [[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]]
     assert captured["device"] is device
@@ -66,7 +66,7 @@ def test_video_adapter_uses_processor_position_field(monkeypatch: pytest.MonkeyP
 def test_audio_adapter_filters_padded_frames(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_vllm.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
     data = {
@@ -82,32 +82,32 @@ def test_audio_adapter_filters_padded_frames(monkeypatch: pytest.MonkeyPatch) ->
     device = object()
     uploaded = object()
     built = object()
-    real_host_tensor = engine.HostTensor
+    real_tensor = engine.Tensor
 
-    class HostTensor:
-        def __init__(self, tensor: engine.HostTensor) -> None:
-            self.tensor: engine.HostTensor = tensor
+    class Tensor:
+        def __init__(self, tensor: engine.Tensor[engine.Host]) -> None:
+            self.tensor: engine.Tensor[engine.Host] = tensor
 
         @classmethod
-        def from_dlpack(cls, rows: object) -> HostTensor:
-            return cls(real_host_tensor.from_dlpack(rows))
+        def from_dlpack(cls, rows: object) -> Tensor:
+            return cls(real_tensor.from_dlpack(rows))
 
         def to_hbm(self, actual_device: object) -> object:
             captured["tensor"] = self.tensor
             captured["device"] = actual_device
             return uploaded
 
-    def audio(frames: object) -> object:
+    def clip(frames: object) -> object:
         captured["frames"] = frames
         return built
 
-    monkeypatch.setattr(engine, "HostTensor", HostTensor)
-    monkeypatch.setattr(engine.encoder, "Audio", audio)
+    monkeypatch.setattr(engine, "Tensor", Tensor)
+    monkeypatch.setattr(engine.encoder, "Clip", clip)
 
     result = PositionedEncoderAdapter().prepare_audio(feature, device)
 
     tensor = captured["tensor"]
-    assert isinstance(tensor, real_host_tensor)
+    assert isinstance(tensor, real_tensor)
     assert tensor.dtype == "bfloat16"
     assert tensor.numpy().tolist() == [[1.0, 10.0], [3.0, 30.0]]
     assert captured["device"] is device

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
 if TYPE_CHECKING:
@@ -33,7 +33,7 @@ class AudioAdapter(Protocol):
         self,
         feature: MultiModalFeatureSpec,
         device: engine.Device,
-    ) -> engine.encoder.Audio: ...
+    ) -> engine.encoder.Clip: ...
 
 
 _ADAPTERS: dict[str, type[Adapter]] = {

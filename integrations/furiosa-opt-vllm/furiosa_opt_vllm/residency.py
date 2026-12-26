@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm.admission import Refused
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.drafting import Drafter, Drafting
@@ -83,8 +83,8 @@ def release(runner: Runner, tags: Collection[str], copy: engine.Checkpoint | Non
             case "weights":
                 if draft is not None:
                     kept = draft.decoder.copy if copy is not None else None
-                    draft.decoder = replace(draft.decoder, weights=None, copy=kept)
-                runner.model = replace(served, weights=None, copy=None)
+                    draft.decoder = replace(draft.decoder, loaded=None, copy=kept)
+                runner.model = replace(served, loaded=None, copy=None)
                 runner.asleep[tag] = Weights(copy)
             case "kv_cache":
                 if runner.cache is None:
@@ -106,13 +106,13 @@ def wake_up(runner: Runner, tags: Collection[str] | None) -> None:
             case Weights(copy):
                 released = decoder(runner)
                 copy = released.checkpoint.mapped().read() if copy is None else copy
-                weights = released.model.load(copy, released.device)
-                restored = replace(released, weights=weights, copy=copy)
+                loaded = engine.Decoder.open(copy, **released.options).to_hbm(released.device)
+                restored = replace(released, loaded=loaded, copy=copy)
                 if (draft := drafter(runner)) is not None:
                     source = draft.decoder.copy
                     source = draft.decoder.checkpoint.mapped().read() if source is None else source
                     draft.decoder = replace(draft.decoder, copy=source)
-                    draft.loaded(restored, source)
+                    draft.loaded(restored, engine.Decoder.open(source, **draft.decoder.options))
                 runner.model = restored
             case Storage(spec, blocks):
                 runner.cache = engine.decoder.Cache(spec, decoder(runner).device, blocks)
@@ -145,34 +145,34 @@ def reload(runner: Runner) -> None:
     # The load takes the served weights' memory: their calls end (vLLM does not pause its steps
     # for reload_weights), then their last reference drops.
     synchronize(runner)
-    runner.model = released = replace(served, weights=None)
+    runner.model = released = replace(served, loaded=None)
     del served
     if draft is not None:
-        draft.decoder = replace(draft.decoder, weights=None)
+        draft.decoder = replace(draft.decoder, loaded=None)
     if isinstance(runner.selection, Speculation) and isinstance(
         proposer := runner.selection.proposer, Drafting
     ):
         if proposer.session is not None:
             proposer.session.reset()
-    weights = released.model.load(target_source, released.device)
-    loaded = replace(released, weights=weights, copy=target_copy)
+    target_loaded = target_source.to_hbm(released.device)
+    loaded = replace(released, loaded=target_loaded, copy=target_copy)
     if draft is not None and draft_source is not None:
         try:
             draft.loaded(loaded, draft_source)
         except BaseException:
             # The target's new weights leave with the draft's: the runner keeps the released
             # decoder and the draft its previous copy.
-            del loaded, weights
+            del loaded, target_loaded
             raise
         draft.decoder = replace(draft.decoder, copy=draft_copy)
     runner.model = loaded
 
 
-def read(runner: Runner, served: Decoder) -> tuple[engine.Checkpoint, engine.Checkpoint | None]:
-    """The checkpoint files `served` loads again from, and under sleep mode their copy, which the
+def read(
+    runner: Runner, served: Decoder
+) -> tuple[engine.Decoder[engine.Storage], engine.Checkpoint | None]:
+    """The `Storage` decoder `served` loads again from, and under sleep mode its copy, which the
     load reads instead."""
     mapped = served.checkpoint.mapped()
-    if not runner.vllm_config.model_config.enable_sleep_mode:
-        return mapped, None
-    copy = mapped.read()
-    return copy, copy
+    copy = mapped.read() if runner.vllm_config.model_config.enable_sleep_mode else None
+    return engine.Decoder.open(mapped if copy is None else copy, **served.options), copy

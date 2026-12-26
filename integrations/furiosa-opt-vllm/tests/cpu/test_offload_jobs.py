@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 @final
 class Copies:
-    """A stand-in for the engine's `Transfer` whose copies end, or fail, when the test says."""
+    """A stand-in for the engine's `Submitted` whose copies end, or fail, when the test says."""
 
     def __init__(self, failure: RuntimeError | None = None) -> None:
         self.ended = False

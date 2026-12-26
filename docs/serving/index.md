@@ -161,7 +161,7 @@ Both servers reuse the cache rows of a prompt prefix they computed before, as lo
 
 ## Offload the KV cache to host memory
 
-Both servers copy the cache blocks of computed prompts to a tier of host memory, and copy them back into the device cache when a later prompt shares a prefix whose blocks the device has evicted, instead of computing it again:
+Both servers copy the cache blocks of computed prompts to host memory, and copy them back into the device cache when a later prompt shares a prefix whose blocks the device has evicted, instead of computing it again:
 
 === "vLLM"
 
@@ -169,12 +169,12 @@ Both servers copy the cache blocks of computed prompts to a tier of host memory,
     vllm serve Qwen/Qwen3-0.6B --kv-offloading-size 16
     ```
 
-    `--kv-offloading-size` sets the host tier in GiB, as on a GPU.
+    `--kv-offloading-size` sets the host cache in GiB, as on a GPU.
     The platform serves it through the plugin's `RNGDOffloadingConnector` instead of vLLM's `OffloadingConnector`, which copies with CUDA streams; vLLM's scheduler still decides what to store, load and evict.
     Options of vLLM's CPU offloading, such as `blocks_per_chunk` and `eviction_policy`, go in `--kv-transfer-config '{"kv_connector_extra_config": {...}}'` beside the size.
     vLLM completes a transfer once the worker of each rank reports it, and one worker drives every chip, so offloading serves one chip a replica.
     It also serves one replica: with data parallelism vLLM ranks each replica's worker among all of them.
-    Sleep mode frees the cache storage the host tier copies, so startup refuses `--enable-sleep-mode` beside offloading.
+    Sleep mode frees the cache storage the host cache copies, so startup refuses `--enable-sleep-mode` beside offloading.
     The `vllm:kv_offload_store_bytes` and `vllm:kv_offload_load_bytes` metrics count the bytes moved each way.
 
 === "SGLang"
@@ -183,9 +183,9 @@ Both servers copy the cache blocks of computed prompts to a tier of host memory,
     python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B --enable-hierarchical-cache --hicache-ratio 2
     ```
 
-    `--hicache-ratio` sizes the host tier as a multiple of the device cache, `--hicache-size` in GB; SGLang sizes it from the free host memory only for the device pools it builds itself, so one of them is required.
-    The memory saver frees the cache storage the host tier copies, so startup refuses `--enable-memory-saver` beside the hierarchical cache.
-    A `/generate` response reports reused tokens by tier in `meta_info.cached_tokens_details`.
+    `--hicache-ratio` sizes the host cache as a multiple of the device cache, `--hicache-size` in GB; SGLang sizes it from the free host memory only for the device pools it builds itself, so one of them is required.
+    The memory saver frees the cache storage the host cache copies, so startup refuses `--enable-memory-saver` beside the hierarchical cache.
+    A `/generate` response reports reused tokens by cache level in `meta_info.cached_tokens_details`.
 
 Only the attention cache moves, so both servers refuse offloading at startup for a model with recurrent state, and vLLM also for one with encoder memory; the [vLLM](vllm.md#options) and [SGLang](sglang.md#options) option pages name the other refused settings.
 A failed copy poisons the memory it touched, and neither server recovers once it observes the failure, so vLLM's `kv_load_failure_policy` takes only `fail`.
@@ -246,7 +246,7 @@ Without the copy, waking reads the checkpoint's files as they are then.
     Resume released weights before reloading.
     Reload frees the old device weights before loading new ones and replaces the host copy, if enabled, only after the load succeeds.
     If the device load fails, no weights remain on the device; retry the reload after fixing the cause.
-    The engine does not load weights from tensors, distributed updates, or IPC, and does not expose its device weights for inspection or export.
+    furiosa-opt-models does not load weights from tensors, distributed updates, or IPC, and does not expose its device weights for inspection or export.
 
 ## Quantize a BF16 checkpoint at load
 
@@ -294,7 +294,7 @@ To set one, override the checkpoint's `rope_parameters`; Qwen3-0.6B, trained on 
 
 The override replaces the checkpoint's whole `rope_parameters`, so it repeats `rope_theta`.
 A checkpoint whose own config names the scaling serves the same way, without an override; one that keeps its `max_position_embeddings`, as Qwen's model card edits it, serves a longer context under the context length options of [Serve long contexts](#serve-long-contexts).
-The engine turns each rotary pair as Transformers does for the same configuration, and the context the server takes depends on the rope type:
+furiosa-opt-models turns each rotary pair as Transformers does for the same configuration, and the context the server takes depends on the rope type:
 
 | `rope_type` | Context | Also set |
 | --- | --- | --- |
@@ -306,7 +306,7 @@ With SGLang, a `yarn` override without `original_max_position_embeddings` takes 
 YaRN scales every rotation by its attention factor, the one the parameters give or the one `factor` and `mscale` imply.
 As in Transformers, a missing `original_max_position_embeddings` is `max_position_embeddings`, and a null YaRN `factor` is `max_position_embeddings` over `original_max_position_embeddings`.
 The compiled window bounds the context as for any checkpoint ([Serve long contexts](#serve-long-contexts)): 131072 positions for Qwen3 0.6B, 1.7B and 4B, and 40960 for Qwen3 8B.
-Startup refuses a rope type the engine does not compute, such as `dynamic` or `longrope`, naming the ones it does.
+Startup refuses a rope type furiosa-opt-models does not compute, such as `dynamic` or `longrope`, naming the ones it does.
 
 ## Run data-parallel replicas
 
@@ -341,7 +341,7 @@ Each response can carry its own timings beside the server's aggregated metrics:
 ## Serve LoRA adapters
 
 With vLLM, each request may name a LoRA adapter of the served model, saved as PEFT saves it; requests of different adapters and of the base model share a step.
-The engine adds an adapter's updates to the attention projections `q_proj`, `k_proj`, `v_proj` and `o_proj` and the MLP projections `gate_proj`, `up_proj` and `down_proj`, up to rank 32, at most two adapters a step.
+furiosa-opt-models adds an adapter's updates to the attention projections `q_proj`, `k_proj`, `v_proj` and `o_proj` and the MLP projections `gate_proj`, `up_proj` and `down_proj`, up to rank 32, at most two adapters a step.
 [Qwen3 0.6B](../models/qwen3-0.6b.md) on one chip runs them, its tokens those of Transformers with each adapter merged by PEFT; `--enable-lora` with a quantized checkpoint, such as the block-scaled FP8 [Qwen3 8B](../models/qwen3-8b.md), or with an online quantization is refused at startup, as those loads run no adapter.
 
 ```python
@@ -389,7 +389,7 @@ Measured on Qwen3-0.6B and Qwen3-8B, a call takes within 5% of the default time 
 
 An encoder-only instance embeds image, video and audio features on the device, then sends each item's rows to a language-only instance. Both plugins support Gemma 4 unified as the producer; neither plugin serves the consumer.
 
-The batching, cache and transfer paths are model-neutral. A framework-specific processor adapter maps each model's inputs and placeholder counts to the engine's media API. Adding a model requires an engine encoder and one adapter in each framework plugin; Gemma 4 is the only registered adapter today.
+The batching, cache and transfer paths are model-neutral. A framework-specific processor adapter maps each model's inputs and placeholder counts to furiosa-opt-models' media API. Adding a model requires a furiosa-opt-models encoder and one adapter in each framework plugin; Gemma 4 is the only registered adapter today.
 
 See the [vLLM encoder-only producer](vllm.md#gemma-4-encoder-only-producer) and [SGLang encoder-only server](sglang.md#gemma-4-encoder-only-server) instructions for framework-specific setup.
 
@@ -400,14 +400,14 @@ Set `FURIOSA_VISIBLE_CHIPS` to a comma-separated list of chip indices, such as `
 ## What both plugins accept
 
 - Each plugin overrides or checks some framework options and refuses unsupported values at startup: [vLLM options](vllm.md), [SGLang options](sglang.md). Other options keep the framework's behavior.
-- The engine accepts a tensor degree of 1 or a chip count the model is compiled to split over, and a pipeline degree of 1; startup refuses any other with the engine's reason.
+- furiosa-opt-models accepts a tensor degree of 1 or a chip count the model is compiled to split over, and a pipeline degree of 1; startup refuses any other with furiosa-opt-models' reason.
 - The commands name checkpoints as examples; [Models](../models/index.md) lists every checkpoint that runs.
 
 ## Features not supported yet
 
 Asking for a feature that is not supported yet has one of three outcomes:
 
-- **Refused** before it runs, with the reason: an option the [vLLM](vllm.md#options) or [SGLang](sglang.md#options) page names stops startup, and so does a checkpoint config no served decoder holds, such as a rope type the engine does not compute; a request field [SGLang requests](sglang.md#requests) names fails its request with HTTP 400, and vLLM refuses a request that is not greedy or holds prompt embeddings.
+- **Refused** before it runs, with the reason: an option the [vLLM](vllm.md#options) or [SGLang](sglang.md#options) page names stops startup, and so does a checkpoint config no served decoder holds, such as a rope type furiosa-opt-models does not compute; a request field [SGLang requests](sglang.md#requests) names fails its request with HTTP 400, and vLLM refuses a request that is not greedy or holds prompt embeddings.
 - **Not verified**: tool calling and reasoning outputs with vLLM and `tool_choice` `auto` may work, as its parsers read the greedy answer, but no test runs them on RNGD yet.
 - **Not refused**: any other way to ask may fail with an internal error or not take effect.
 
@@ -420,7 +420,7 @@ Why each feature is not served yet:
 - **Speculative methods other than ngram, suffix, draft model and parallel drafting** (vLLM) or NGRAM and STANDALONE (SGLang).
 - **FP8 KV cache**: every served model caches keys and values in BF16.
 - **Other native quantized checkpoints**: each checkpoint format and geometry needs a decoder; the currently supported configurations are [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md) and [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) as W4A16. NVFP4 activations (W4A4) are refused.
-- **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and SGLang's `fp8` quantizes the activations or keeps channel scales, neither of which the engine's per-tensor weight-only load computes.
+- **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and SGLang's `fp8` quantizes the activations or keeps channel scales, neither of which furiosa-opt-models' per-tensor weight-only load computes.
 - **Pipeline, expert and context parallelism**, and serving across nodes.
 - **LoRA with SGLang**: `--enable-lora` and `--lora-paths` are refused; the SGLang plugin runs no adapter yet.
 - **Disaggregated prefill, KV connectors and a disaggregated encoder**: no cache row moves to another instance, and of a disaggregated encoder only the [encoder-only instance](#embed-media-on-an-encoder-only-instance) runs.

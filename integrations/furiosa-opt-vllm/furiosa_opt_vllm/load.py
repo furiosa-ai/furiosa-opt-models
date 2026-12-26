@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from vllm.platforms import current_platform
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm import checkpoint, lora, selection
 from furiosa_opt_vllm.admission import encoder_options
 from furiosa_opt_vllm.decoder import PES, Decoder
@@ -35,12 +35,13 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
         adapter = adapter_for(config.model_config.architectures)
         located = checkpoint.located(config.model_config, config.load_config.download_dir)
         mapped = located.mapped()
-        encoder = engine.Encoder(mapped, **encoder_options(config))
+        vision_storage, audio_storage = Encoder.open(mapped, **encoder_options(config))
         device = engine.Device(
             engine.Placement([current_platform.device_id_to_physical_device_id(0)], PES)
         )
-        weights = encoder.load(mapped, device)
-        runner.model = Encoder(encoder, weights, device, adapter)
+        vision = vision_storage.to_hbm(device) if vision_storage is not None else None
+        audio = audio_storage.to_hbm(device) if audio_storage is not None else None
+        runner.model = Encoder(vision, audio, device, adapter)
         runner.selection = selection.choose(config, runner.speculative, None, runner.requests)
         return
     decoder = Decoder.load(config)

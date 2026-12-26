@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence, Sized
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, runtime_checkable
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
 if TYPE_CHECKING:
@@ -77,7 +77,7 @@ class AudioAdapter(Protocol):
         item: MultimodalDataItem,
         input_width: int,
         device: engine.Device,
-    ) -> engine.encoder.Audio: ...
+    ) -> engine.encoder.Clip: ...
 
 
 _BY_ARCHITECTURE: dict[str, type[Adapter]] = {

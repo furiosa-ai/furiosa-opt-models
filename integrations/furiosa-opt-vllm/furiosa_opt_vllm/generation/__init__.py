@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import KVConnectorOutput, LogprobsLists, SamplingMaskLists
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +45,7 @@ class Scored:
 class Sampled:
     """Rows' greedy tokens from the device argmax, before the model call that writes them ends."""
 
-    tokens: engine.HbmTensor
+    tokens: engine.Tensor[engine.Hbm]
 
 
 @final
@@ -267,8 +267,8 @@ def record(
 
 
 def device_argmax(
-    runner: Runner, model: engine.Decoder | None, scheduled: Iterable[str]
-) -> engine.Decoder | None:
+    runner: Runner, model: engine.Decoder[engine.Storage] | None, scheduled: Iterable[str]
+) -> engine.Decoder[engine.Storage] | None:
     """`model` when its tokens may replace vLLM's sampler and greedy rejection: no pooling and an
     unmodified distribution."""
     unmodified = all(

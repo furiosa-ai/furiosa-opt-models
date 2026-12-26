@@ -9,10 +9,10 @@ import torch
 from torch import nn
 from typing_extensions import override
 
-from furiosa_opt_engine.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
+from furiosa_opt_models.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
 
 if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 host_to_torch = partial(
@@ -155,9 +155,7 @@ class _TransformerModule(_EngineModule):
                 f"Furiosa MiniMax H3 does not accept SGLang transformer options {unsupported}"
             )
         call = {name: value for name, value in kwargs.items() if name in supported}
-        prepared = prepare_transformer(
-            cast("engine.minimax_h3.Transformer", self.component), **call
-        )
+        prepared = prepare_transformer(cast("engine.diffusion.Denoiser", self.component), **call)
         return cast(tuple[torch.Tensor, torch.Tensor], host_to_torch(prepared.forward().to_host()))
 
     def _resolve_attention_backend_once(self) -> None:

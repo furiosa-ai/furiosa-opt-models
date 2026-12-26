@@ -25,7 +25,7 @@ def test_encoder_matches_transformers() -> None:
     """The adapter filters padding and returns live BF16 rows matching Transformers' embedders."""
     from transformers import AutoConfig
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     directory = INVENTORY.snapshot(MODEL)
     config = AutoConfig.from_pretrained(directory)
@@ -37,19 +37,19 @@ def test_encoder_matches_transformers() -> None:
         tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     ]:
         checkpoint = engine.Checkpoint(directory)
-        encoder = engine.Encoder(checkpoint)
-        assert isinstance(encoder, engine.Encoder)
-        assert encoder.vision_input_width is not None
-        assert encoder.audio_input_width is not None
+        vision_storage = engine.Vision.open(checkpoint)
+        audio_storage = engine.Audio.open(checkpoint)
+        assert isinstance(vision_storage, engine.Vision)
+        assert isinstance(audio_storage, engine.Audio)
         device = engine.Device(engine.Placement.visible([0], PES))
-        weights = encoder.load(checkpoint, device)
-        assert isinstance(weights, engine.Weights)
+        vision = vision_storage.to_hbm(device)
+        audio = audio_storage.to_hbm(device)
         adapter = require_adapter(config.architectures or ())
-        model = EncoderModel(encoder, weights, device, adapter)
+        model = EncoderModel(vision, audio, device, adapter)
 
         generator = torch.Generator().manual_seed(0)
-        vision_width = encoder.vision_input_width
-        audio_width = encoder.audio_input_width
+        vision_width = vision.input_width
+        audio_width = audio.input_width
 
         image_inputs = [
             (

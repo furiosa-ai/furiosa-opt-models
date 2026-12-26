@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
     from transformers import PretrainedConfig
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.load import Options
 
 CacheDtype = Literal["auto", "bf16", "bfloat16", "fp8", "fp8_e4m3"]
@@ -252,7 +252,7 @@ class DraftPlacement(BaseModel):
 
     def engine(self) -> engine.Placement:
         """These chips and PEs as the engine's placement."""
-        import furiosa_opt_engine as engine
+        import furiosa_opt_models as engine
 
         return engine.Placement(list(self.chips), range(*self.pes))
 
@@ -511,8 +511,8 @@ class Platform(SRTPlatform):
         )
         try:
             if loads is None:
-                import furiosa_opt_engine as engine
                 from furiosa_opt_sglang.checkpoint import configured
+                from furiosa_opt_sglang.encoder import EncoderModel
                 from furiosa_opt_sglang.encoder_adapter import require_adapter
 
                 overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
@@ -520,7 +520,7 @@ class Platform(SRTPlatform):
                 architectures = getattr(hf_config, "architectures", ()) or ()
                 _ = require_adapter(architectures)
                 # The encoder reads no weight the language model's quantization covers.
-                _ = engine.Encoder(checkpoint)
+                _ = EncoderModel.open(checkpoint)
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
         if loads is not None:

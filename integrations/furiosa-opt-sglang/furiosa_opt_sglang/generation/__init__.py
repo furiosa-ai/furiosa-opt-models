@@ -18,8 +18,8 @@ import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import Batch
+import furiosa_opt_models as engine
+from furiosa_opt_models.batch import Batch
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
 from furiosa_opt_sglang.generation import sequence
 from furiosa_opt_sglang.generation.model import Model
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.runner import Runner
 
     # One engine call's output rows, with the (request, row) pair each holds.
-    Output = tuple[list[tuple[int, int]], engine.HbmTensor]
+    Output = tuple[list[tuple[int, int]], engine.Tensor[engine.Hbm]]
 
 # PyTorch erases element types from tensor list conversion.
 integers = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
@@ -86,10 +86,10 @@ class Schedule:
 class Token:
     """A request slot's next token: a row of the tokens a greedy step selected on the device."""
 
-    tokens: engine.HbmTensor
+    tokens: engine.Tensor[engine.Hbm]
     row: int
 
-    def operand(self) -> engine.HbmTensor:
+    def operand(self) -> engine.Tensor[engine.Hbm]:
         return self.tokens[self.row : self.row + 1]
 
 
@@ -164,11 +164,11 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
 
 def device_argmax(
     model: Model, sampling: SamplingBatchInfo, *, logprob: bool
-) -> engine.Decoder | None:
+) -> engine.Decoder[engine.Storage] | None:
     """The causal model whose device argmax selects the tokens SGLang's sampler would, if any: a
     greedy step without logprobs, penalties, grammar, logit bias or sampling masks."""
     match model:
-        case Model(core=Decoder(weights=None)):
+        case Model(core=Decoder(loaded=None)):
             raise RuntimeError(RELEASED)
         case Model(
             core=Decoder(model=engine.Decoder(output=engine.decoder.Output.TOKENS) as causal)

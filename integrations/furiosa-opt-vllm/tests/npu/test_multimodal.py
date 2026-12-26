@@ -115,7 +115,7 @@ def test_encoder_embeds_each_item_as_transformers_does(
     from huggingface_hub import snapshot_download
     from transformers import AutoProcessor
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     directory = snapshot_download(
         model, revision=revision, allow_patterns=["*.json", "*.safetensors"]
@@ -129,28 +129,28 @@ def test_encoder_embeds_each_item_as_transformers_does(
 
         def run() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
             checkpoint = engine.Checkpoint(directory)
-            encoder = engine.Encoder(checkpoint)
+            vision_storage = engine.Vision.open(checkpoint)
+            audio_storage = engine.Audio.open(checkpoint)
             device = engine.Device(engine.Placement.visible([0], range(8)))
-            weights = encoder.load(checkpoint, device)
+            vision_encoder = vision_storage.to_hbm(device)
+            audio_encoder = audio_storage.to_hbm(device)
 
-            def host(call: list[engine.HbmTensor]) -> list[torch.Tensor]:
+            def host(call: list[engine.Tensor[engine.Hbm]]) -> list[torch.Tensor]:
                 return [torch.from_numpy(rows.to_host().numpy()) for rows in call]
 
-            vision = encoder.vision(
-                weights,
+            vision = vision_encoder.forward(
                 [
                     engine.encoder.Image(
-                        engine.HostTensor.from_dlpack(p.to(torch.bfloat16)).to_hbm(device),
+                        engine.Tensor.from_dlpack(p.to(torch.bfloat16)).to_hbm(device),
                         xy.tolist(),
                     )
                     for p, xy in images
                 ],
             )
-            audio = encoder.audio(
-                weights,
+            audio = audio_encoder.forward(
                 [
-                    engine.encoder.Audio(
-                        engine.HostTensor.from_dlpack(frames.to(torch.bfloat16)).to_hbm(device)
+                    engine.encoder.Clip(
+                        engine.Tensor.from_dlpack(frames.to(torch.bfloat16)).to_hbm(device)
                     )
                     for frames in clips
                 ],

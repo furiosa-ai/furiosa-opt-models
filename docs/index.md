@@ -56,13 +56,13 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
     [Performance :octicons-arrow-right-24:](models/index.md#how-availability-is-kept)
 
--   :octicons-cpu-24:{ .lg .middle } __Call the engine__
+-   :octicons-cpu-24:{ .lg .middle } __Call furiosa-opt-models__
 
     ---
 
     Load a checkpoint and run it from Python without a serving framework.
 
-    [Using the engine :octicons-arrow-right-24:](engine/python.md)
+    [Using furiosa-opt-models from Python :octicons-arrow-right-24:](serving/python.md)
 
 -   :octicons-plus-circle-24:{ .lg .middle } __Add a model__
 
@@ -78,9 +78,9 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
 <div class="features" markdown>
 
-- **Framework agnostic.** The models and the engine know no serving framework; a thin plugin adapts each one, which keeps its own APIs, scheduling and sampling.
+- **Framework agnostic.** The models and furiosa-opt-models know no serving framework; a thin plugin adapts each one, which keeps its own APIs, scheduling and sampling.
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](models/index.md) lists the ones that do.
-- **One engine underneath.** The same compiled functions are callable from Python without a framework.
+- **One package underneath.** The same compiled functions are callable from Python without a framework.
 - **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request ([Models](models/index.md#how-availability-is-kept)).
 
 </div>
@@ -89,8 +89,8 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
 <div class="fit" markdown>
 
-![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on the engine directly. The plugins, the engine and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](assets/stack-light.svg#only-light)
-![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on the engine directly. The plugins, the engine and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](assets/stack-dark.svg#only-dark)
+![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. The plugins, the Python package and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](assets/stack-light.svg#only-light)
+![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. The plugins, the Python package and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](assets/stack-dark.svg#only-dark)
 
 <div markdown>
 

@@ -10,7 +10,7 @@ from integrations.conftest import INVENTORY
 from vllm import tokenizers
 from vllm.engine.arg_utils import EngineArgs
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Draft, Refused, speculative
@@ -49,7 +49,7 @@ def test_refuses_different_token_to_id_mappings_before_opening_device(
         pytest.fail("tokenizer mismatch must be refused before opening or loading the draft")
 
     monkeypatch.setattr(engine, "Device", fail_if_loaded)
-    monkeypatch.setattr(engine, "Decoder", fail_if_loaded)
+    monkeypatch.setattr(engine, "Decoder", SimpleNamespace(open=fail_if_loaded))
     monkeypatch.setattr(checkpoint, "located", fail_if_loaded)
     placement = engine.Placement([0], range(8))
     device = SimpleNamespace(placement=placement)
@@ -59,7 +59,7 @@ def test_refuses_different_token_to_id_mappings_before_opening_device(
             object,
             SimpleNamespace(
                 model=object(),
-                weights=object(),
+                loaded=object(),
                 vocabulary=2,
                 device=device,
             ),

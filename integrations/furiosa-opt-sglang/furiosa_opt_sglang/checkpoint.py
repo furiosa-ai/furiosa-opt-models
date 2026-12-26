@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, cast
 from pydantic import JsonValue, TypeAdapter
 
 if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.decoder import Decoder
     from furiosa_opt_sglang.generation.model import Model
 
@@ -22,7 +22,7 @@ def configured(
     overrides: no weight is mapped or downloaded."""
     import huggingface_hub
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     path = Path(directory) / "config.json"
     if not path.parent.is_dir():

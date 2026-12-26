@@ -1,55 +1,63 @@
 # Python reference
 
-The engine is the `furiosa_opt_engine` package, which both plugins install as a dependency.
+furiosa-opt-models is the `furiosa_opt_models` package, which both plugins install as a dependency.
 This page documents the public Python API and groups its symbols by task.
-For a walkthrough, see [Using the engine](../engine/python.md).
+For a walkthrough, see [Using furiosa-opt-models from Python](../serving/python.md).
 
 ## Load a checkpoint
 
-`Checkpoint` maps a directory's config and tensors without reading weights. `Decoder` and `Encoder` check their keyword choices against a `Checkpoint` without a device, then load caller-owned `Weights` onto a `Device`.
+`Checkpoint` maps a directory's config and tensors without reading weights. `Decoder.open`, `CausalLM.open`, `Classifier.open`, `Diffusion.open`, `Vision.open`, and `Audio.open` validate their choices against a `Checkpoint` in `Storage` without a device, then `to_host()` stages weights in `Host` or `to_hbm(device)` loads weights onto a `Device`.
 
-::: furiosa_opt_engine.Checkpoint
+::: furiosa_opt_models.Checkpoint
 
-::: furiosa_opt_engine.Weights
+::: furiosa_opt_models.Storage
+
+::: furiosa_opt_models.Host
+
+::: furiosa_opt_models.Hbm
 
 ## Device memory
 
-::: furiosa_opt_engine.Placement
+::: furiosa_opt_models.Placement
 
-::: furiosa_opt_engine.Device
+::: furiosa_opt_models.Device
 
 `Device.placement` is the immutable physical placement used to open that device.
 
-::: furiosa_opt_engine.HbmBuffer
+::: furiosa_opt_models.HbmBuffer
 
-::: furiosa_opt_engine.HostBuffer
+::: furiosa_opt_models.HostBuffer
 
-::: furiosa_opt_engine.Transfer
+::: furiosa_opt_models.Submitted
 
-::: furiosa_opt_engine.HostTensor
-
-::: furiosa_opt_engine.HbmTensor
+::: furiosa_opt_models.Tensor
 
 ## Loaded models
 
-Constructing `Decoder(checkpoint, ...)` selects a stateless text model executable without opening a device, and `load(checkpoint, device)` returns caller-owned `Weights`.
-Each decoder's `forward(weights, cache, requests, adapters=None)` returns its device outputs once the device accepted the call; a copy of pinned `HostBuffer` memory may return before it ends, and only `Transfer.wait`, every other copy, `HbmTensor.wait` and `Device.synchronize` wait for the device ([asynchronous calls](../engine/python.md#run-calls-asynchronously)).
+`Decoder.open(checkpoint, ...)`, `CausalLM.open(checkpoint, ...)`, and `Classifier.open(checkpoint, ...)` validate text models in `Storage` without opening a device; `to_host()` stages weights in `Host`, `to_hbm(device)` loads weights into `Hbm`, and `replace(delta)` and `overwrite(delta)` apply checkpoint deltas in `Host` or `Hbm`.
+Each `Hbm` model's `forward(cache, batch)` (or `__call__`) takes `Tensor[Hbm]` inputs in `Batch` and returns its device outputs directly once the device accepts the call; in-place `out=` transfers and batched `device.to_host(pairs)` / `device.to_hbm(pairs)` return a `Submitted` handle (`.done()`, `.wait()`), while `Submitted.wait`, `to_host()`, `Tensor.wait`, and `Device.synchronize` wait for the device ([asynchronous calls](../serving/python.md#run-calls-asynchronously)).
 
-::: furiosa_opt_engine.Decoder
+::: furiosa_opt_models.Decoder
 
-`Encoder(checkpoint, ...)` selects a stateless media encoder directly without a device. Its `load(checkpoint, device)` returns caller-owned `Weights`, and `vision` and `audio` turn media below into rows of the language model's width.
+::: furiosa_opt_models.CausalLM
 
-::: furiosa_opt_engine.Encoder
+::: furiosa_opt_models.Classifier
 
-::: furiosa_opt_engine.encoder.Image
+`Vision.open(checkpoint, ...)` and `Audio.open(checkpoint, ...)` validate media encoders in `Storage` without a device. Their `to_host()` stages weights in `Host`, `to_hbm(device)` loads weights into `Hbm`, `replace(delta)` and `overwrite(delta)` apply checkpoint deltas in `Host` or `Hbm`, and `forward` turns media below into rows of the language model's width.
 
-::: furiosa_opt_engine.encoder.Audio
+::: furiosa_opt_models.Vision
+
+::: furiosa_opt_models.Audio
+
+::: furiosa_opt_models.encoder.Image
+
+::: furiosa_opt_models.encoder.Clip
 
 ## Diffusion pipelines
 
-`Pipeline.check(checkpoint)` validates a MiniMax H3 checkpoint without reading weights or opening a device, and `Pipeline.load(checkpoint, device)` returns one four-chip `Pipeline` whose component views retain the same pipeline and device.
+`Diffusion.open(checkpoint)` validates a diffusion checkpoint in `Storage` without reading weights or opening a device, `to_host()` stages weights in `Host`, and `to_hbm(device)` loads the pipeline onto `device` where `text()`, `experts()`, `video()`, and `audio()` return component views retaining the same pipeline and device.
 A component's `prepare` checks and uploads host operands, and its prepared call's `forward` submits device work and returns an owned result.
-`Transformer.prepare` takes explicit prompt and media tensors, row indices, positions, timesteps and update masks.
+`Denoiser.prepare` takes explicit prompt and media tensors, row indices, positions, timesteps and update masks.
 Use `wait` to wait without converting, or `to_host` to consume the result into NumPy arrays; the framework adapter converts those arrays into framework tensors.
 The video result is an ongoing two-buffer decode: `wait` waits for the current group, while `to_host` advances the remaining groups and performs the original ordered stitching.
 On the thread that prepares a call or receives its result, consume or drop the handle before another call on the same pipeline. The pipeline raises `RuntimeError` if a handle still holds admission on that thread. Calling `wait()` leaves the handle active. Calls from other threads wait for admission.
@@ -58,94 +66,114 @@ The synchronous callback passed to `PreparedStep.forward_cached` runs while the 
 
 See [Diffusion serving](../serving/diffusion.md) for the supported serving profile.
 
-::: furiosa_opt_engine.minimax_h3.Component
+::: furiosa_opt_models.Diffusion
 
-::: furiosa_opt_engine.minimax_h3.Pipeline
+::: furiosa_opt_models.diffusion.Component
 
-::: furiosa_opt_engine.minimax_h3.Transformer
+::: furiosa_opt_models.diffusion.Denoiser
 
-::: furiosa_opt_engine.minimax_h3.TextEncoder
+::: furiosa_opt_models.diffusion.Text
 
-::: furiosa_opt_engine.minimax_h3.VideoDecoder
+::: furiosa_opt_models.diffusion.VideoVae
 
-::: furiosa_opt_engine.minimax_h3.AudioDecoder
+::: furiosa_opt_models.diffusion.AudioVae
 
-::: furiosa_opt_engine.minimax_h3.PreparedStep
+::: furiosa_opt_models.diffusion.PreparedStep
 
-::: furiosa_opt_engine.minimax_h3.Output
+::: furiosa_opt_models.diffusion.StepOutput
 
-::: furiosa_opt_engine.minimax_h3.PreparedText
+::: furiosa_opt_models.diffusion.PreparedText
 
-::: furiosa_opt_engine.minimax_h3.Encoded
+::: furiosa_opt_models.diffusion.Encoded
 
-::: furiosa_opt_engine.minimax_h3.PreparedVideo
+::: furiosa_opt_models.diffusion.PreparedVideo
 
-::: furiosa_opt_engine.minimax_h3.VideoDecoding
+::: furiosa_opt_models.diffusion.VideoDecoding
 
-::: furiosa_opt_engine.minimax_h3.PreparedAudio
+::: furiosa_opt_models.diffusion.PreparedAudio
 
-::: furiosa_opt_engine.minimax_h3.AudioOutput
+::: furiosa_opt_models.diffusion.AudioOutput
 
-## Requests and cache
+::: furiosa_opt_models.diffusion.normalize_metadata
 
-A call takes one `Request` per sequence and the `Cache` they append to; `Cache(spec, device, blocks)` allocates on `device` the `CacheSpec` that a `Decoder` describes.
+## Batches and cache
 
-::: furiosa_opt_engine.decoder.Request
+A call takes one flat `Batch` of `Tensor[Hbm]` inputs and the `Cache` its sequences append to; `Cache(spec, device, blocks)` allocates on `device` the `CacheSpec` that a `Decoder` describes.
 
-::: furiosa_opt_engine.decoder.Keep
+::: furiosa_opt_models.decoder.Batch
 
-::: furiosa_opt_engine.decoder.Output
+::: furiosa_opt_models.decoder.Sequence
 
-::: furiosa_opt_engine.decoder.CacheSpec
+::: furiosa_opt_models.decoder.History
 
-::: furiosa_opt_engine.decoder.Cache
+::: furiosa_opt_models.decoder.Slot
 
-::: furiosa_opt_engine.decoder.Pool
+::: furiosa_opt_models.decoder.Input
 
-::: furiosa_opt_engine.decoder.Group
+::: furiosa_opt_models.decoder.Override
 
-::: furiosa_opt_engine.decoder.Kind
+::: furiosa_opt_models.decoder.Position
+
+::: furiosa_opt_models.decoder.Mask
+
+::: furiosa_opt_models.decoder.Keep
+
+::: furiosa_opt_models.decoder.Output
+
+::: furiosa_opt_models.decoder.CacheSpec
+
+::: furiosa_opt_models.decoder.Cache
+
+::: furiosa_opt_models.decoder.Pool
+
+::: furiosa_opt_models.decoder.Group
+
+::: furiosa_opt_models.decoder.Kind
+
+::: furiosa_opt_models.decoder.AdapterSpec
+
+::: furiosa_opt_models.decoder.Adapter
 
 ## Batch planning
 
-[Plan framework batches](../engine/python.md#plan-framework-batches) explains these helpers.
+[Plan framework batches](../serving/python.md#plan-framework-batches) explains these helpers.
 
-::: furiosa_opt_engine.batch.Batch
+::: furiosa_opt_models.batch.Batch
 
-::: furiosa_opt_engine.batch.Framing
+::: furiosa_opt_models.batch.Framing
 
-::: furiosa_opt_engine.batch.Call
+::: furiosa_opt_models.batch.Call
 
-::: furiosa_opt_engine.batch.Row
+::: furiosa_opt_models.batch.Row
 
-::: furiosa_opt_engine.batch.Request
+::: furiosa_opt_models.batch.Request
 
-::: furiosa_opt_engine.batch.admit
+::: furiosa_opt_models.batch.admit
 
-::: furiosa_opt_engine.batch.operand
+::: furiosa_opt_models.batch.operand
 
 ## Speculative drafting
 
-[Draft with another decoder](../engine/python.md#draft-with-another-decoder) explains the session.
+[Draft with another decoder](../serving/python.md#draft-with-another-decoder) explains the session.
 
-::: furiosa_opt_engine.speculative.TokenSource
+::: furiosa_opt_models.speculative.TokenSource
 
-::: furiosa_opt_engine.placement.draft_device
+::: furiosa_opt_models.placement.draft_device
 
-::: furiosa_opt_engine.speculative.resolve_mask_token
+::: furiosa_opt_models.speculative.resolve_mask_token
 
-::: furiosa_opt_engine.speculative.validate_draft_vocabulary
+::: furiosa_opt_models.speculative.validate_draft_vocabulary
 
-::: furiosa_opt_engine.speculative.validate_draft_decoder
+::: furiosa_opt_models.speculative.validate_draft_decoder
 
-::: furiosa_opt_engine.speculative.validate_mask_token
+::: furiosa_opt_models.speculative.validate_mask_token
 
-::: furiosa_opt_engine.speculative.cache_memory_budget
+::: furiosa_opt_models.speculative.cache_memory_budget
 
-::: furiosa_opt_engine.speculative.cache_blocks_for_memory
+::: furiosa_opt_models.speculative.cache_blocks_for_memory
 
-::: furiosa_opt_engine.speculative.draft_blocks_for_shared_budget
+::: furiosa_opt_models.speculative.draft_blocks_for_shared_budget
 
-::: furiosa_opt_engine.speculative.DraftRequest
+::: furiosa_opt_models.speculative.DraftRequest
 
-::: furiosa_opt_engine.speculative.DraftSession
+::: furiosa_opt_models.speculative.DraftSession

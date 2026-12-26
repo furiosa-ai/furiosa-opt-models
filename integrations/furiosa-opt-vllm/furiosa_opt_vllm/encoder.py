@@ -21,7 +21,7 @@ from vllm.v1.outputs import make_empty_encoder_model_runner_output
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
 from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm.encoder_adapter import Adapter, AudioAdapter, VisionAdapter
 
 if TYPE_CHECKING:
@@ -33,17 +33,40 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Encoder:
-    """A stateless media encoder, its loaded weights, processor adapter, and host rows vLLM has
-    not freed."""
+    """Loaded media encoders, processor adapter, and host rows vLLM has not freed."""
 
-    encoder: engine.Encoder
-    weights: engine.Weights
+    vision: engine.Vision[engine.Hbm] | None
+    audio: engine.Audio[engine.Hbm] | None
     device: engine.Device
     adapter: Adapter
     # Host rows by hash are both the processed-hash set and the connector's source.
     transfers: dict[str, torch.Tensor] = field(default_factory=dict)
     # An encoder-only instance holds no cache and allocates as it runs.
     workspace: ClassVar[int] = 0
+
+    @staticmethod
+    def open(
+        checkpoint: engine.Checkpoint,
+        *,
+        chips: int | None = None,
+        architecture: str | None = None,
+    ) -> tuple[engine.Vision[engine.Storage] | None, engine.Audio[engine.Storage] | None]:
+        """Open the vision and audio encoders supported by `checkpoint` in `Storage`."""
+        vision: engine.Vision[engine.Storage] | None = None
+        audio: engine.Audio[engine.Storage] | None = None
+        error: NotImplementedError | None = None
+        try:
+            vision = engine.Vision.open(checkpoint, chips=chips, architecture=architecture)
+        except NotImplementedError as err:
+            error = err
+        try:
+            audio = engine.Audio.open(checkpoint, chips=chips, architecture=architecture)
+        except NotImplementedError as err:
+            error = error or err
+        if vision is None and audio is None:
+            assert error is not None
+            raise error
+        return vision, audio
 
 
 def step(
@@ -88,23 +111,27 @@ def step(
         return make_empty_encoder_model_runner_output(scheduler)
 
 
-def _embed(model: Encoder, features: Sequence[MultiModalFeatureSpec]) -> list[engine.HbmTensor]:
+def _embed(
+    model: Encoder, features: Sequence[MultiModalFeatureSpec]
+) -> list[engine.Tensor[engine.Hbm]]:
     """Embed one nonempty, single-modality group from the scheduler."""
     modality = features[0].modality
     match modality:
         case "image" | "video":
             if not isinstance(model.adapter, VisionAdapter):
                 raise NotImplementedError("the vLLM adapter cannot prepare vision inputs")
-            # The engine call reports if this loaded model has no vision capability.
+            if model.vision is None:
+                raise NotImplementedError("the loaded encoder has no vision capability")
             # vLLM passes sampled video frames here; soundtrack has its own audio feature.
             items = [model.adapter.prepare_vision(feature, model.device) for feature in features]
-            rows = model.encoder.vision(model.weights, items)
+            rows = model.vision.forward(items)
         case "audio":
             if not isinstance(model.adapter, AudioAdapter):
                 raise NotImplementedError("the vLLM adapter cannot prepare audio inputs")
-            # The engine call reports if this loaded model has no audio capability.
+            if model.audio is None:
+                raise NotImplementedError("the loaded encoder has no audio capability")
             items = [model.adapter.prepare_audio(feature, model.device) for feature in features]
-            rows = model.encoder.audio(model.weights, items)
+            rows = model.audio.forward(items)
         case modality:
             raise NotImplementedError(f"the media encoder embeds no {modality}")
     # vLLM's helper checks item count and rank; it does not compare rows with each PlaceholderRange.
@@ -114,10 +141,10 @@ def _embed(model: Encoder, features: Sequence[MultiModalFeatureSpec]) -> list[en
     return rows
 
 
-def _host_rows(items: Sequence[engine.HbmTensor]) -> list[torch.Tensor]:
+def _host_rows(items: Sequence[engine.Tensor[engine.Hbm]]) -> list[torch.Tensor]:
     """Expose BF16 host rows without widening through NumPy, overlapping multi-item transfers."""
     buffers: list[tuple[tuple[int, ...], engine.HostBuffer | None]] = []
-    transfers: list[engine.Transfer] = []
+    transfers: list[engine.Submitted] = []
     for rows in items:
         shape = tuple(rows.shape)
         buffer = rows.buffer

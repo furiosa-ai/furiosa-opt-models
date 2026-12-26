@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import huggingface_hub
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig

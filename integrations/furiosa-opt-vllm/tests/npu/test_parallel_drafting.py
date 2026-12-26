@@ -125,7 +125,7 @@ def _propose_parallel_drafts(
         max_num_blocks_per_req=[128],
     )
     drafter = Drafter.load(draft, target, config.model_config)
-    assert drafter.decoder.weights is not None
+    assert drafter.decoder.loaded is not None
     drafting = Drafting(drafter, 256, runner.requests)
     match AutoTokenizer.from_pretrained(DRAFT, revision=INVENTORY.revisions[DRAFT]):
         case PreTrainedTokenizerBase() as tokenizer:
@@ -202,9 +202,9 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
         proposer = selection.proposer
         assert isinstance(proposer, Drafting)
         return (
-            target_model.weights is None,
+            target_model.loaded is None,
             runner.cache is None,
-            proposer.drafter.decoder.weights is None,
+            proposer.drafter.decoder.loaded is None,
             proposer.session is None,
         )
 

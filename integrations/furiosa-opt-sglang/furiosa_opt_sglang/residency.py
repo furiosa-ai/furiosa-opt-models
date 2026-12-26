@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Final, assert_never, cast
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from typing_extensions import override
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.cache import Cache
 from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.generation.model import Model
@@ -95,12 +95,13 @@ def reload(module: Module) -> None:
     model, decoder, _ = served(module)
     mapped = decoder.checkpoint.mapped()
     copy = mapped.read() if decoder.copy is not None else None
+    source = engine.Decoder.open(mapped if copy is None else copy, **decoder.options)
     decoder.device.synchronize()
-    released = replace(decoder, weights=None)
+    released = replace(decoder, loaded=None)
     module.loaded = replace(model, core=released)
     del model, decoder
-    loaded = replace(released, copy=copy).loaded(mapped if copy is None else copy)
-    module.loaded = replace(module.loaded, core=loaded)
+    loaded = source.to_hbm(released.device)
+    module.loaded = replace(module.loaded, core=replace(released, loaded=loaded, copy=copy))
 
 
 def release(module: Module, tags: Collection[str] | None, flush: Callable[[], bool]) -> None:
@@ -121,7 +122,7 @@ def release(module: Module, tags: Collection[str] | None, flush: Callable[[], bo
                 module.asleep[tag] = Storage(cache.storage.spec, cache.storage.blocks)
                 cache.storage = None
             case "weights":
-                module.loaded = replace(model, core=replace(decoder, weights=None, copy=None))
+                module.loaded = replace(model, core=replace(decoder, loaded=None, copy=None))
                 module.asleep[tag] = Weights(decoder.copy)
                 # Resumed from the files, the weights may no longer be those the cached rows hold.
                 if decoder.copy is None and "kv_cache" not in module.asleep and not flush():
@@ -140,7 +141,8 @@ def resume(module: Module, tags: Collection[str] | None) -> None:
         match released:
             case Weights(copy):
                 source = decoder.checkpoint.mapped() if copy is None else copy
-                module.loaded = replace(model, core=replace(decoder, copy=copy).loaded(source))
+                loaded = engine.Decoder.open(source, **decoder.options).to_hbm(decoder.device)
+                module.loaded = replace(model, core=replace(decoder, loaded=loaded, copy=copy))
             case Storage(spec, blocks):
                 cache.storage = engine.decoder.Cache(spec, decoder.device, blocks)
             case None:

@@ -18,7 +18,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, final
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Set

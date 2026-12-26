@@ -1,26 +1,27 @@
-//! The engine's Python binding, the extension module `furiosa_opt_engine._native` that the
-//! `furiosa_opt_engine` wheel installs: devices, the tensors a framework moves between its host and
-//! a device, checkpoints, stateless executables (`Decoder`, `Encoder`) and their device `Weights`,
-//! and the requests and cache of a decoder's calls.
+//! The Python binding of the models crate: the extension module `furiosa_opt_models._native` that
+//! the `furiosa_opt_models` wheel installs. It holds devices, tensors and buffers across
+//! `Storage`, `Host`, and `Hbm`, checkpoints, model roots (`Decoder`, `CausalLM`, `Classifier`,
+//! `Diffusion`, `Vision`, `Audio`), and decoder batches and caches.
 //!
 //! - `Device(placement)` opens chips and retains that placement; every tensor, buffer, cache and
-//!   weight set on it keeps the device open. Any thread may use and drop them; the transfers and
+//!   loaded model on it keeps the device open. Any thread may use and drop them; the transfers and
 //!   calls on one device run one at a time.
-//! - `Decoder(checkpoint, ...)` and `Encoder(checkpoint, ...)` select and validate a stateless
-//!   executable from config alone; `load(checkpoint, device)` loads its `Weights` into HBM, and
-//!   each call borrows those weights.
-//! - The submodule `decoder` holds the requests and cache a decoder's calls take, and what they
-//!   return; `encoder` holds the image and audio inputs an `Encoder` takes.
-//! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what the
-//!   engine does not serve, `RuntimeError` for a device failure and `OSError` for a file that
-//!   cannot be read.
+//! - `Decoder.open`, `CausalLM.open`, `Classifier.open`, `Diffusion.open`, `Vision.open`, and
+//!   `Audio.open` validate a checkpoint in `Storage` without a device; `to_host()` stages weights
+//!   in `Host`, and `to_hbm(device)` loads weights into `Hbm`.
+//! - The submodule `decoder` holds the batches and cache a decoder's calls take, and what they
+//!   return; `encoder` holds the image and clip inputs `Vision` and `Audio` take; `diffusion`
+//!   holds the component views and prepared step handles a `Diffusion` pipeline returns.
+//! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what
+//!   the models crate does not serve, `RuntimeError` for a device failure and `OSError` for a
+//!   file that cannot be read.
 //!
 //! # Implementation
 //!
 //! Every object on one device holds the same `Shared` context: the opened device and the runtime
 //! that drives it, behind one lock.
 
-use furiosa_opt_models::load::LoadError;
+use furiosa_opt_models::LoadError;
 use furiosa_opt_std::prelude::Device;
 use furiosa_opt_std::runtime::{DeviceError, ToPlacements};
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
@@ -43,22 +44,27 @@ pub use stub::stub_info;
 fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = pyo3_log::try_init();
     // Model
+    module.add_class::<model::Storage>()?;
+    module.add_class::<model::Host>()?;
+    module.add_class::<model::Hbm>()?;
     module.add_class::<model::Checkpoint>()?;
-    module.add_class::<model::Weights>()?;
     module.add_class::<model::Decoder>()?;
-    module.add_class::<model::Encoder>()?;
+    module.add_class::<model::CausalLM>()?;
+    module.add_class::<model::Classifier>()?;
+    module.add_class::<model::Diffusion>()?;
+    module.add_class::<model::Vision>()?;
+    module.add_class::<model::Audio>()?;
     module.add_class::<tensor::Placement>()?;
     // Memory
     module.add_class::<tensor::Device>()?;
     module.add_class::<tensor::HbmBuffer>()?;
     module.add_class::<tensor::HostBuffer>()?;
-    module.add_class::<tensor::Transfer>()?;
-    module.add_class::<tensor::HostTensor>()?;
-    module.add_class::<tensor::HbmTensor>()?;
+    module.add_class::<tensor::Submitted>()?;
+    module.add_class::<tensor::Tensor>()?;
     // Calls
     submodule(module, "decoder", decoder::register)?;
     submodule(module, "encoder", encoder::register)?;
-    submodule(module, "minimax_h3", model::minimax_h3::register)?;
+    package_submodule(module, "diffusion", model::diffusion::register)?;
     Ok(())
 }
 
@@ -86,16 +92,29 @@ fn submodule(
         .set_item(qualified, child)
 }
 
+/// Adds the native submodule `name` under `module`'s own name so a Python package of the same
+/// name can re-export its symbols without losing `__path__`.
+fn package_submodule(
+    module: &Bound<'_, PyModule>,
+    name: &str,
+    classes: impl FnOnce(&Bound<'_, PyModule>) -> PyResult<()>,
+) -> PyResult<()> {
+    let py = module.py();
+    let child = PyModule::new(py, name)?;
+    classes(&child)?;
+    module.add_submodule(&child)?;
+    let parent = module.name()?;
+    let qualified = format!("{}.{name}", parent.to_str()?);
+    child.setattr("__name__", &qualified)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item(qualified, child)
+}
+
 /// The opened device and the runtime that drives its transfers and calls.
 struct Context {
     device: Device,
     runtime: Runtime,
-}
-
-impl furiosa_opt_engine::residency::DeviceContext for Context {
-    fn device(&mut self) -> &mut Device {
-        &mut self.device
-    }
 }
 
 impl Context {
@@ -202,7 +221,7 @@ mod tests {
 
     /// The context of a one-chip device, for objects that need a device but run no entry.
     pub(super) fn context() -> Shared {
-        Context::with_device(furiosa_opt_models::tests::open(Topology {
+        Context::with_device(furiosa_opt_kernels::tests::open(Topology {
             chips: 1,
             pes: 8,
         }))

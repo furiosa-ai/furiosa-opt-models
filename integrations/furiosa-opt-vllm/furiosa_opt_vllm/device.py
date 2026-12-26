@@ -7,12 +7,12 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    import furiosa_opt_engine as engine
-    from furiosa_opt_engine.batch import Identity
+    import furiosa_opt_models as engine
+    from furiosa_opt_models.batch import Identity
 
 
 def read(
-    tokens: Mapping[Identity, Sequence[tuple[engine.HbmTensor, int]]],
+    tokens: Mapping[Identity, Sequence[tuple[engine.Tensor[engine.Hbm], int]]],
 ) -> dict[Identity, list[int]]:
     """Each sequence's `tokens` on the host, in order; each call output is copied once."""
     outputs = {id(output): output for rows in tokens.values() for output, _ in rows}

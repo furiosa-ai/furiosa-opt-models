@@ -1,0 +1,139 @@
+//! Mistral NeMo's dense decoder of separate query, key and value projections, sized by type data;
+//! every default is the served checkpoint, whose projections are independently scaled FP8.
+
+use crate::models::decoder::catalog::Qwen2ForCausalLM;
+use crate::models::decoder::{self, Attention, Envelope, Query, Shape, form};
+use crate::modules::attention;
+use crate::ops::embedding::Embedding;
+use crate::ops::index::scatter::Scatter;
+use crate::ops::pointwise::activation::Silu;
+use crate::ops::pointwise::add::Add;
+use crate::ops::swiglu;
+use crate::ops::{attention::geometry, normalization::RmsNorm};
+use crate::tensor::{
+    axis::Single,
+    parallel::{Parallel, Parallelism},
+};
+use furiosa_opt_std::prelude::*;
+
+// --8<-- [start:composition]
+/// Mistral's decoder: cache scalar `D`, placement `P`, geometry `G`, projection form `F`, `N`
+/// layers, norm `EPSILON` and score `SCALE` as FP32 bits, query pass `Q` and call rows `R`.
+pub type Model<
+    D = bf16,
+    P = Parallel<1>,
+    G = Sizes,
+    F = Quantized,
+    const N: usize = LAYERS,
+    const EPSILON: usize = NORM_EPSILON,
+    const SCALE: usize = SCORE_SCALE,
+    Q = (),
+    R = Single,
+> = Qwen2ForCausalLM<
+    Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden, <P as Parallelism>::Chip>,
+    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, F, D, P, R>,
+    <Q as Query>::Position<decoder::Position<<G as Shape>::First, D, <P as Parallelism>::Chip>>,
+    Scatter,
+    (),
+    decoder::Attend<<G as Shape>::First, SCALE, P>,
+    decoder::Output<F, <G as Shape>::Hidden, <G as Shape>::First, P>,
+    decoder::FeedForward<F, F, <G as Shape>::Hidden, <G as Shape>::Intermediate, Silu, P>,
+    Norm<<G as Shape>::Hidden, P, EPSILON>,
+    Add,
+    <R as Envelope>::Head<G, P>,
+    N,
+>;
+
+/// Token embedding and decoder layers followed by final RMS normalization.
+pub type Body<
+    D = bf16,
+    P = Parallel<1>,
+    G = Sizes,
+    F = Quantized,
+    const N: usize = LAYERS,
+    const EPSILON: usize = NORM_EPSILON,
+    const SCALE: usize = SCORE_SCALE,
+    Q = (),
+    R = Single,
+> = Model<D, P, G, F, N, EPSILON, SCALE, Q, R>::Body;
+// --8<-- [end:composition]
+
+type Qkv<Hidden, Queries, A, F, D, P, R> = attention::Projection<
+    decoder::Heads<
+        F,
+        Hidden,
+        <A as Attention>::QueryWidth,
+        <R as Envelope>::Queries<
+            <P as Parallelism>::Local<Queries>,
+            <P as Parallelism>::Local<<A as Attention>::Heads>,
+            <A as Attention>::Groups,
+            <A as Attention>::Head,
+        >,
+        bf16,
+        P,
+    >,
+    decoder::Heads<
+        F,
+        Hidden,
+        <A as Attention>::KvWidth,
+        decoder::HeadView<
+            <P as Parallelism>::Local<<A as Attention>::Heads>,
+            <A as Attention>::Head,
+        >,
+        bf16,
+        P,
+    >,
+    decoder::Heads<
+        F,
+        Hidden,
+        <A as Attention>::KvWidth,
+        decoder::HeadView<
+            <P as Parallelism>::Local<<A as Attention>::Heads>,
+            <A as Attention>::Head,
+        >,
+        D,
+        P,
+    >,
+>;
+
+type Norm<Hidden, P = Parallel<1>, const EPSILON: usize = NORM_EPSILON> =
+    RmsNorm<Hidden, EPSILON, <P as Parallelism>::Chip>;
+
+/// Decoder layer count in checkpoint order.
+pub const LAYERS: usize = 40;
+
+/// FP32 bits of the served checkpoint's norm epsilon.
+pub const NORM_EPSILON: usize = 1e-5_f32.to_bits() as usize;
+
+/// FP32 bits of the score multiplier of 128-wide heads.
+pub const SCORE_SCALE: usize = geometry::scale(Head::SIZE);
+
+/// Hidden feature width.
+pub type Hidden = geometry::Hidden<5120>;
+
+/// SwiGLU intermediate width per gate and up projection.
+pub type Intermediate = swiglu::Intermediate<14336>;
+
+/// Combined query projection width before head reshaping.
+pub type QueryWidth = geometry::QueryWidth<4096>;
+
+// The combined key or value projection width before head reshaping, the scalar coordinates in
+// one attention head, and the key/value head count before tensor-parallel splitting.
+axes![KvWidth = 1024, Head = 128, KvHeads = 8];
+
+/// Key/value head count before tensor-parallel splitting.
+pub type Heads = KvHeads;
+
+/// Query heads sharing each key/value head.
+pub type Groups = geometry::QueryGroups<4>;
+
+axes![Queries = 32, Vocabulary = 131072, Windows = 32];
+
+/// The served checkpoint's attention group.
+pub type Group = decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Head, Windows>;
+
+/// The served checkpoint's geometry.
+pub type Sizes = decoder::Geometry<Hidden, Intermediate, Vocabulary, Queries, Group>;
+
+/// Static per-tensor FP8 projections, as the served checkpoint stores them.
+pub type Quantized = form::TensorScaled;

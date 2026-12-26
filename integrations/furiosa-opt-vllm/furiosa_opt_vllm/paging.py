@@ -7,8 +7,8 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.sample.logits_processor import build_logitsprocs
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.speculative import cache_memory_budget
+import furiosa_opt_models as engine
+from furiosa_opt_models.speculative import cache_memory_budget
 from furiosa_opt_vllm.cache import assigned
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.encoder import Encoder

@@ -9,15 +9,15 @@ Test a model and run the framework tests. You need an RNGD device, `uv` (fixture
 Run the model type's tests on a chip. They load the checkpoint, decode on the device and check the output against Transformers:
 
 ```bash
-cargo furiosa-opt test -p furiosa-opt-engine --release --test qwen3_bf16 \
+cargo furiosa-opt test -p furiosa-opt-models --release --test qwen3_bf16 \
   -- --test-threads 1
 ```
 
 The first build on a new compiler revision is slow.
-To test one numerical operation, run a models test such as `adds_elementwise` with `-p furiosa-opt-models`.
-A test that opens several chips needs that many free RNGD chips; Rust tests open devices through `furiosa_opt_models::tests::open` and `.config/nextest.toml` caps default nextest concurrency to 10 workers, matching CI's single-pass [dynamic chip leasing](../design/ci.md#2-cost).
+To test one numerical operation, run a kernels test such as `adds_elementwise` with `-p furiosa-opt-kernels`.
+A test that opens several chips needs that many free RNGD chips; Rust tests open devices through `furiosa_opt_kernels::tests::open` and `.config/nextest.toml` caps default nextest concurrency to 10 workers, matching CI's single-pass [dynamic chip leasing](../design/ci.md#2-cost).
 
-The engine's tests of a published checkpoint's config and strict load fetch no weights: the first run reads each checkpoint's `config.json` and safetensors headers from the Hugging Face hub, at the revision the test names, into the hub's cache (`$HF_HOME`, else `~/.cache/huggingface`).
+furiosa-opt-models' tests of a published checkpoint's config and strict load fetch no weights: the first run reads each checkpoint's `config.json` and safetensors headers from the Hugging Face hub, at the revision the test names, into the hub's cache (`$HF_HOME`, else `~/.cache/huggingface`).
 Later runs read the cache and need no network.
 A gated checkpoint needs the token that `hf auth login` stores there.
 
@@ -43,7 +43,7 @@ A test that compares with [reference outputs](#reference-outputs) reads them fro
 
 Shared test setup lives in `integrations/conftest.py`, `checkpoints.py`, and `features.py`: chip leases, inventory and reference selection, explicit local inputs, and feature marks are common to both frameworks.
 `integrations/vllm_test_support.py` supplies vLLM's typed `LLM` options, process shutdown, and server fixtures. SGLang's tests use its own runtime APIs and need only their feature-mark hook; they do not need a second copy of the vLLM support module.
-Shared engine input contracts are tested in the engine Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
+Shared input contracts are tested in the furiosa-opt-models Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
 
 ## Reference outputs
 
@@ -89,7 +89,7 @@ A new recording gets a new tag, and the row moves to it.
 To reproduce kernel and forward figures, run a checkpoint's forward test with `FURIOSA_OPT_PROFILE=info`, which kernel spans need:
 
 ```bash
-FURIOSA_OPT_PROFILE=info cargo furiosa-opt test -p furiosa-opt-engine \
+FURIOSA_OPT_PROFILE=info cargo furiosa-opt test -p furiosa-opt-models \
   --release --test forward {{ served.forward }} -- --include-ignored --test-threads 1
 ```
 

@@ -1,0 +1,44 @@
+//! Qwen3-8B in BF16 and FP8 select their compiled decoder lines from published checkpoints.
+
+mod common;
+
+use furiosa_opt_models::{Decoder, Dtype, Storage, decoder};
+
+use common::Published;
+
+const QWEN3_8B: Published =
+    Published::new("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218");
+
+/// Qwen3-8B in block-scaled E4M3, as the hub publishes it.
+const QWEN3_8B_FP8: Published = Published::new(
+    "furiosa-ai/Qwen3-8B-FP8",
+    "6124ba90c39c8e2299ddd57f4b4f0df5845480c8",
+);
+
+/// Qwen3-8B opens from its declared header-only checkpoint as its size in BF16.
+#[test]
+fn qwen3_8b_loads_strictly() {
+    let checkpoint = QWEN3_8B.declared();
+    let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
+    assert_eq!(
+        (model.config().size, model.config().precision),
+        ("8B", Dtype::BF16)
+    );
+}
+
+/// The BF16 Qwen3-8B causal line serves only a BF16 checkpoint, and the block-FP8 tree only a
+/// block-FP8 one.
+#[test]
+fn one_line_serves_each_precision() {
+    let (bf16, fp8) = (QWEN3_8B.checkpoint(), QWEN3_8B_FP8.checkpoint());
+    let model = Decoder::<Storage>::open(&bf16, decoder::Options::new()).unwrap();
+    assert_eq!(
+        (model.config().size, model.config().precision),
+        ("8B", Dtype::BF16)
+    );
+    let quantized = Decoder::<Storage>::open(&fp8, decoder::Options::new()).unwrap();
+    assert_eq!(
+        (quantized.config().size, quantized.config().precision),
+        ("8B", Dtype::F8_E4M3)
+    );
+}

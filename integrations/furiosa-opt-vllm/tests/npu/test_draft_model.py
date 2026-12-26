@@ -120,7 +120,7 @@ def test_proposes_greedy_drafts(
         max_num_blocks_per_req=[128],
     )
     drafter = Drafter.load(draft, target, config.model_config)
-    assert drafter.decoder.weights is not None
+    assert drafter.decoder.loaded is not None
     drafting = Drafting(drafter, 256, runner.requests)
     match AutoTokenizer.from_pretrained(
         "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]

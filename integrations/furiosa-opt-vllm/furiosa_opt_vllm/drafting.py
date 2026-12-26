@@ -18,9 +18,9 @@ from typing import TYPE_CHECKING, Protocol, cast, final
 import numpy as np
 from vllm import envs
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.placement import draft_device
-from furiosa_opt_engine.speculative import (
+import furiosa_opt_models as engine
+from furiosa_opt_models.placement import draft_device
+from furiosa_opt_models.speculative import (
     DraftRequest,
     DraftSession,
     cache_blocks_for_memory,
@@ -79,7 +79,7 @@ class Drafter:
         target_config: ModelConfig | None,
     ) -> Drafter:
         """Load `draft` beside token-input `target` after matching tokenizer IDs and cache shape."""
-        if target is None or target.weights is None:
+        if target is None or target.loaded is None:
             raise Refused(
                 "speculative_config.model",
                 "speculative_config.model requires a target whose attention cache takes token IDs",
@@ -104,10 +104,10 @@ class Drafter:
             loads["batch_invariant"] = True
         location = checkpoint.located(draft.model, draft.download_dir)
         mapped = location.mapped()
-        # The stateless decoder is selected from the config alone, so a draft model whose cache
+        # The Storage decoder is selected from the config alone, so a draft model whose cache
         # cannot follow the target's is refused before a device opens or a weight is read.
         try:
-            model = engine.Decoder(mapped, **loads)
+            model = engine.Decoder.open(mapped, **loads)
             validate_draft_decoder(target.model, model, draft.max_model_len)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_config.model", str(error)) from None
@@ -120,17 +120,18 @@ class Drafter:
         except ValueError as error:
             raise Refused("additional_config.furiosa.draft_placement", str(error)) from None
         copy = mapped.read() if target_config.enable_sleep_mode else None
-        released = Decoder(model, None, copy, location, device, draft_vocabulary)
+        source = model if copy is None else engine.Decoder.open(copy, **loads)
+        released = Decoder(model, None, loads, copy, location, device, draft_vocabulary)
         drafter = cls(released, target.device, draft)
-        drafter.loaded(target, mapped if copy is None else copy)
+        drafter.loaded(target, source)
         return drafter
 
-    def loaded(self, target: Decoder, source: engine.Checkpoint) -> None:
+    def loaded(self, target: Decoder, source: engine.Decoder[engine.Storage]) -> None:
         """Load the draft weights from `source` beside the awake `target`."""
-        if target.weights is None:
+        if target.loaded is None:
             raise RuntimeError("target weights must be awake before draft weights")
-        weights = self.decoder.model.load(source, self.decoder.device)
-        self.decoder = replace(self.decoder, weights=weights)
+        loaded = source.to_hbm(self.decoder.device)
+        self.decoder = replace(self.decoder, loaded=loaded)
 
     def capacity(self, blocks: int, target_bytes_per_block: int) -> int:
         """Target blocks that fit beside draft KV under each placement's cache budget.
@@ -216,11 +217,11 @@ class Drafting:
             )
             indices.append(index)
         decoder, session = self.drafter.decoder, self.session
-        if decoder.weights is None:
+        if decoder.loaded is None:
             raise RuntimeError(RELEASED)
         if session is None:
             raise RuntimeError("draft KV cache must be awake before drafting")
-        proposals = session.propose(decoder.model, decoder.weights, requests)
+        proposals = session.propose(decoder.loaded, requests)
         result: list[list[int]] = [[] for _ in sampled]
         for index, proposal in zip(indices, proposals, strict=True):
             result[index] = list(proposal)

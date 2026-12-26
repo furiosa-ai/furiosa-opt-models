@@ -8,7 +8,7 @@ from typing import cast
 
 import pytest
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder import Decoder, Location
 from furiosa_opt_sglang.paging import cache_blocks
 from furiosa_opt_sglang.platform import DRAFT_PLACEMENT_ENV, DraftPlacement, Refused, Standalone
@@ -104,7 +104,7 @@ def test_sizes_cache_from_saved_spec_after_weights_are_released() -> None:
     )
     released = cast(
         Decoder,
-        cast(object, SimpleNamespace(model=SimpleNamespace(cache=spec), weights=None)),
+        cast(object, SimpleNamespace(model=SimpleNamespace(cache=spec), loaded=None)),
     )
 
     assert Decoder.blocks(released, 64) == 4
@@ -204,7 +204,7 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
         selected.append(loads)
         return causal_model()
 
-    monkeypatch.setattr(engine, "Decoder", select)
+    monkeypatch.setattr(engine, "Decoder", SimpleNamespace(open=select))
     opened_devices: list[engine.Device] = []
     opened_placements: list[engine.Placement] = []
 
@@ -260,7 +260,10 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
         _checkpoint: object,
         device: engine.Device,
         _vocabulary: int,
+        *,
+        options: object = None,
     ) -> Decoder:
+        _ = options
         loads.append(device)
         return loaded
 

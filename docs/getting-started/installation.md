@@ -1,7 +1,7 @@
 # Installation
 
 This page installs the compiler and then the vLLM or SGLang plugin.
-Installing a plugin also builds the engine and compiles every model function.
+Installing a plugin also builds furiosa-opt-models and compiles every model function.
 
 ## Prerequisites
 
@@ -66,7 +66,7 @@ CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu ./
 <!-- --8<-- [end:sglang] -->
 
 Installation registers the platform and worker through SGLang's plugin entry points.
-The plugin requires CPU torch for framework operations; the engine owns RNGD execution and memory.
+The plugin requires CPU torch for framework operations; furiosa-opt-models owns RNGD execution and memory.
 The `diffusion` extra installs SGLang's native [diffusion serving](../serving/diffusion.md) APIs:
 
 ```bash
@@ -77,10 +77,10 @@ CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu '.
 
 ## Verify the installation
 
-To check that the compiled engine loads, run this command; it imports the engine types without opening a device:
+To check that the compiled furiosa-opt-models loads, run this command; it imports its types without opening a device:
 
 ```bash
-python -c "import furiosa_opt_engine as engine; print(engine.Decoder, engine.Encoder)"
+python -c "import furiosa_opt_models; print(furiosa_opt_models.Decoder, furiosa_opt_models.Vision, furiosa_opt_models.Audio)"
 ```
 
 [Quickstart](quickstart.md) checks that a server runs on RNGD.
@@ -91,7 +91,7 @@ python -c "import furiosa_opt_engine as engine; print(engine.Decoder, engine.Enc
 !!! note
     The first build compiles the model functions. Build time depends on the kernel cache and available parallelism; add `-v` to see compilation progress.
 
-uv builds each install in a fresh Python environment, so reinstalling recompiles pyo3 and the engine.
+uv builds each install in a fresh Python environment, so reinstalling recompiles pyo3 and furiosa-opt-models.
 To reuse the previous build, install `maturin` into your environment and add `--no-build-isolation`.
 
 ## Next steps

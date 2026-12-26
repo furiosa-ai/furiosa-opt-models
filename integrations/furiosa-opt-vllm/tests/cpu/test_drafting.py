@@ -17,7 +17,7 @@ from vllm.config import LoadConfig, ModelConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm import admission
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Draft, Refused, speculative

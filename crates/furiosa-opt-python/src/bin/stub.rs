@@ -23,12 +23,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
     }
     let info = furiosa_opt_python::stub_info()?;
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // The wheel's pyproject sits in the engine's directory and builds this package.
-    let project = PyProject::parse_toml(
-        manifest
-            .with_file_name("furiosa-opt-engine")
-            .join("pyproject.toml"),
-    )?;
+    let project = PyProject::parse_toml(manifest.join("pyproject.toml"))?;
     let (package, _) = project
         .module_name()
         .rsplit_once('.')
@@ -67,27 +62,90 @@ fn main() -> pyo3_stub_gen::Result<()> {
             None => {
                 text = patch(
                     text,
+                    "def __getitem__(self, name: builtins.str)",
+                    "def __getitem__(self, name: builtins.str, /)",
+                );
+                text = patch(
+                    text,
                     "def __getitem__(self, rows: slice)",
                     "def __getitem__(self, rows: slice, /)",
                 );
+                text = patch(
+                    text,
+                    "\n    def to_host(self, out: HostBuffer | None = None) -> HostBuffer | Submitted:\n",
+                    "\n    @typing.overload\n    def to_host(self, out: None = None) -> HostBuffer: ...\n    @typing.overload\n    def to_host(self, out: HostBuffer) -> Submitted:\n",
+                );
+                text = patch(
+                    text,
+                    "\n    def to_host(self, out: Tensor[Host] | None = None) -> Tensor[Host] | Submitted:\n",
+                    "\n    @typing.overload\n    def to_host(self, out: None = None) -> Tensor[Host]: ...\n    @typing.overload\n    def to_host(self, out: Tensor[Host]) -> Submitted:\n",
+                );
+                text = patch(
+                    text,
+                    "\n    def to_hbm(self, device: Device | HbmBuffer | None = None, *, out: HbmBuffer | None = None) -> HbmBuffer | Submitted:\n",
+                    "\n    @typing.overload\n    def to_hbm(self, device: Device, *, out: None = None) -> HbmBuffer: ...\n    @typing.overload\n    def to_hbm(self, device: HbmBuffer, *, out: None = None) -> Submitted: ...\n    @typing.overload\n    def to_hbm(self, device: None = None, *, out: HbmBuffer) -> Submitted:\n",
+                );
+                text = patch(
+                    text,
+                    "\n    def to_hbm(self, device: Device | Tensor[Hbm] | None = None, *, out: Tensor[Hbm] | None = None) -> Tensor[Hbm] | Submitted:\n",
+                    "\n    @typing.overload\n    def to_hbm(self, device: Device, *, out: None = None) -> Tensor[Hbm]: ...\n    @typing.overload\n    def to_hbm(self, device: Tensor[Hbm], *, out: None = None) -> Submitted: ...\n    @typing.overload\n    def to_hbm(self, device: None = None, *, out: Tensor[Hbm]) -> Submitted:\n",
+                );
+                text = patch(
+                    text,
+                    "\n@typing.final\nclass Audio:",
+                    "\n_M = typing_extensions.TypeVar(\"_M\", default=\"Hbm\")\n\n@typing.final\nclass Audio:",
+                );
+                for class in [
+                    "Audio",
+                    "CausalLM",
+                    "Classifier",
+                    "Decoder",
+                    "Diffusion",
+                    "Tensor",
+                    "Vision",
+                ] {
+                    let header = format!("\n@typing.final\nclass {class}:\n");
+                    let start = text
+                        .find(&header)
+                        .ok_or_else(|| io::Error::other(format!("missing {class} class")))?;
+                    let after = start + header.len();
+                    let prop = text[after..]
+                        .find("\n    @property\n")
+                        .ok_or_else(|| io::Error::other(format!("missing {class} properties")))?;
+                    text.insert_str(
+                        after + prop,
+                        "\n    @classmethod\n    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...",
+                    );
+                    text = patch(
+                        text,
+                        &header,
+                        &format!("\n@typing.final\nclass {class}(typing.Generic[_M]):\n"),
+                    );
+                }
                 "__init__.pyi".to_string()
             }
             Some(submodule) => {
                 text = text.replace("import engine\n", &format!("import {package} as engine\n"));
                 text = text.replace("from engine import ", &format!("from {package} import "));
-                format!("{submodule}.pyi")
+                if directory.join(submodule).is_dir() {
+                    format!("{submodule}/__init__.pyi")
+                } else {
+                    format!("{submodule}.pyi")
+                }
             }
         };
         if name == "engine.decoder" {
-            // The stub writes enums last, but a request's default `keep` names one.
+            // `pyo3-stub-gen` qualifies `Sequence` as `decoder.Sequence` alongside `typing.Sequence`.
+            text = text.replace("decoder.Sequence", "Sequence");
+            // The stub writes enums last, but a sequence's default `keep` names one.
             let start = text
                 .find("\n@typing.final\nclass Keep(")
                 .ok_or_else(|| io::Error::other("missing Keep enum"))?;
             let enums = text.split_off(start);
             text = patch(
                 text,
-                "\n@typing.final\nclass Request:",
-                &format!("{enums}\n@typing.final\nclass Request:"),
+                "\n@typing.final\nclass Sequence:",
+                &format!("{enums}\n@typing.final\nclass Sequence:"),
             );
         }
         let path = directory.join(file);

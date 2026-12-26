@@ -1,0 +1,25 @@
+[package]
+name = "furiosa-opt-kernels"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Device kernels for FuriosaAI NPUs"
+repository = "https://github.com/furiosa-ai/furiosa-opt-models"
+homepage = "https://developer.furiosa.ai/furiosa-opt-models/"
+readme = "README.md"
+
+[package.metadata.furiosa-opt]
+
+[dependencies]
+furiosa-opt-std = { workspace = true }
+half = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
+
+[features]
+# Test helpers shared with downstream crates: editable checkpoints and gated device opening.
+test-support = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(backend, values("npu"))'] }

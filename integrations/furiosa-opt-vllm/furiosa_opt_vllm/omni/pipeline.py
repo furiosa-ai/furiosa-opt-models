@@ -15,10 +15,12 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
-from .components import compose, construct
+from furiosa_opt_models.diffusion.minimax_h3 import COMPONENTS, REVISION
+
+from .components import Component, compose, construct
 
 if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
@@ -27,40 +29,44 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     One framework worker drives all four chips. The engine streams the text encoder beside
     resident denoiser/decoders; component views keep this same pipeline and context alive.
     """
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     assert od_config.model is not None
     if od_config.model_class_name == "MiniMaxH3Pipeline":
         normalize_and_validate_options(od_config)
     path = directory(od_config)
     remote = not Path(od_config.model).is_dir()
-    profile = engine.minimax_h3.Pipeline
-    # Metadata suffices for registry selection and H3's component-document checks.
+    # Metadata suffices for registry selection and component-document checks.
     # Preserve the registry's refusal for other architectures before fetching weights.
     context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
     with context as checkpoint:
-        profile.check(checkpoint)
+        staged = engine.Diffusion.open(checkpoint)
     if od_config.model_class_name != "MiniMaxH3Pipeline":
         raise NotImplementedError(f"{od_config.model_class_name}: the engine loads no pipeline")
     if remote:
         fetch(od_config, path)
-        checkpoint = engine.Checkpoint(path)
-    served = [name for name in profile.names if od_config.model_loaded.get(name, True)]
+        staged = engine.Diffusion.open(engine.Checkpoint(path))
+    served = [name for name in COMPONENTS if od_config.model_loaded.get(name, True)]
     registered = construct(od_config, path, served)
-    device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
-    pipeline = profile.load(checkpoint, device)
+    device = engine.Device(engine.Placement.visible(range(staged.chips), range(8)))
+    pipeline = staged.to_hbm(device)
+    assert pipeline.max_num_seqs is not None
     od_config.max_num_seqs = pipeline.max_num_seqs
-    return compose(registered, {name: getattr(pipeline, name) for name in served})
+    available: dict[str, Component] = {
+        "transformer": pipeline.experts()["default"],
+        "text_encoder": pipeline.text(),
+        "video_vae": pipeline.video(),
+    }
+    if (audio := pipeline.audio()) is not None:
+        available["audio_vae"] = audio
+    return compose(registered, {name: available[name] for name in served})
 
 
 def normalize_and_validate_options(od_config: OmniDiffusionConfig) -> None:
     """Pin the H3 revision and reject unsupported choices before fetching checkpoint weights."""
-    import furiosa_opt_engine as engine
-
-    revision = engine.minimax_h3.Pipeline.revision
-    if od_config.revision not in (None, revision):
-        raise NotImplementedError(f"H3 requires revision={revision}")
-    od_config.revision = revision
+    if od_config.revision not in (None, REVISION):
+        raise NotImplementedError(f"H3 requires revision={REVISION}")
+    od_config.revision = REVISION
     if od_config.parallel_config.world_size != 1:
         raise NotImplementedError("one Omni worker drives the H3 pipeline's four RNGD chips")
     if od_config.enable_sleep_mode:
@@ -158,7 +164,7 @@ def fetch(od_config: OmniDiffusionConfig, path: Path) -> None:
 @contextmanager
 def configured(path: Path) -> Generator[engine.Checkpoint, None, None]:
     """The pipeline's JSON configuration, isolated from any cached weight files or indexes."""
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     with tempfile.TemporaryDirectory() as temporary:
         metadata = Path(temporary)

@@ -1,8 +1,8 @@
 """Translate framework load options into engine decoder options.
 
-- `options` builds the keyword options for constructing a stateless `engine.Decoder` from SGLang's
-  checkpoint, which the platform checks at startup and the scheduler loads with, so the engine
-  alone decides which chips, cache dtypes and models load.
+- `options` builds the keyword options for `engine.Decoder.open` from SGLang's checkpoint, which
+  the platform checks at startup and the scheduler loads with, so the engine alone decides which
+  chips, cache dtypes and models load.
 - `verify_checkpoint` refuses at startup, from its config alone, a target or draft checkpoint the
   engine does not load as SGLang reads it; `verify_draft` also the operator's quantization of a
   draft.
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 
 class Options(TypedDict, total=False):
-    """Keyword options for constructing a stateless `engine.Decoder`."""
+    """Keyword options for `engine.Decoder.open`."""
 
     chips: int
     kv_cache: str
@@ -101,12 +101,12 @@ def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) ->
     """Refuse under `option` the checkpoint of `model_config` if the engine cannot construct its
     decoder with `loads`, or would load as BF16 what SGLang found quantized. The config alone
     decides, so a refused checkpoint downloads no weight."""
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import configured
 
     overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
     try:
-        _ = engine.Decoder(
+        _ = engine.Decoder.open(
             configured(model_config.model_path, model_config.revision, overrides), **loads
         )
     except (NotImplementedError, ValueError) as error:
@@ -150,7 +150,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     from sglang.srt.environ import envs
     from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import checkout, text
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 
@@ -184,7 +184,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
         quantization=cast("str | None", settings.quantization),
     )
     try:
-        model = engine.Decoder(checkpoint.mapped(), **loads)
+        model = engine.Decoder.open(checkpoint.mapped(), **loads)
     except (NotImplementedError, ValueError) as error:
         raise Refused("model_path", str(error)) from None
     match model:
@@ -204,7 +204,9 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     # Only the memory saver releases the weights, so only it keeps the backup they resume from.
     backup = cast("bool", features.enable_memory_saver and features.enable_weights_cpu_backup)
     try:
-        decoder = Decoder.load(model, checkpoint, device, model_config.vocab_size, backup=backup)
+        decoder = Decoder.load(
+            model, checkpoint, device, model_config.vocab_size, options=loads, backup=backup
+        )
     except NotImplementedError as error:
         raise Refused("model_path", str(error)) from None
     return text(decoder)

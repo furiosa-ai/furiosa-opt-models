@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 @final

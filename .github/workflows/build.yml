@@ -160,10 +160,6 @@ jobs:
         uses: ./.github/actions/cache/sccache
         with: {compilers: aarch64-linux-gnu-gcc, write: '${{ inputs.write }}'}
 
-      - name: Run proc-macro unit tests
-        if: inputs.suites
-        run: cargo test -p furiosa-opt-models-macros --locked
-
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Archive Rust device tests
         if: inputs.suites
@@ -173,23 +169,23 @@ jobs:
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
 
-          cargo furiosa-opt nextest archive -p furiosa-opt-models -p furiosa-opt-engine \
+          cargo furiosa-opt nextest archive -p furiosa-opt-kernels -p furiosa-opt-models \
             -p furiosa-opt-python --release --locked --archive-file rust.tar.zst
 
       - name: Run Rust doc tests
         if: inputs.suites
-        run: cargo furiosa-opt test -p furiosa-opt-engine -p furiosa-opt-models --release --doc --locked
+        run: cargo furiosa-opt test -p furiosa-opt-models -p furiosa-opt-kernels --release --doc --locked
 
+      - name: Build kernels rustdoc
+        run: cargo furiosa-opt doc -p furiosa-opt-kernels --no-deps
+
+      # The models reference is optional because neither rustdoc solver builds it reliably.
       - name: Build models rustdoc
-        run: cargo furiosa-opt doc -p furiosa-opt-models --no-deps
-
-      # The engine reference is optional because neither rustdoc solver builds it reliably.
-      - name: Build engine rustdoc
         if: inputs.reference
         continue-on-error: true
         timeout-minutes: 10
-        # The engine's interface is its Python module, so its Rust reference documents internal items.
-        run: RUSTDOCFLAGS=--document-private-items cargo furiosa-opt doc -p furiosa-opt-engine --no-deps
+        # The models crate's interface is its Python module, so its Rust reference documents internal items.
+        run: RUSTDOCFLAGS=--document-private-items cargo furiosa-opt doc -p furiosa-opt-models --no-deps
 
       - name: Upload Rust reference
         if: inputs.reference
@@ -202,9 +198,9 @@ jobs:
           export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}"
           cargo furiosa-opt run -p furiosa-opt-python --release --bin stub --locked
 
-          if [[ -n $(git status --porcelain -- crates/furiosa-opt-engine/python) ]]; then
-            git status --short -- crates/furiosa-opt-engine/python
-            git diff -- crates/furiosa-opt-engine/python
+          if [[ -n $(git status --porcelain -- crates/furiosa-opt-python/python) ]]; then
+            git status --short -- crates/furiosa-opt-python/python
+            git diff -- crates/furiosa-opt-python/python
             exit 1
           fi
 
@@ -295,14 +291,14 @@ jobs:
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
 
-          uv build crates/furiosa-opt-engine --wheel --out-dir products
+          uv build crates/furiosa-opt-python --wheel --out-dir products
 
       - name: Build and verify framework wheels
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
 
-          for pkg in furiosa_opt_engine furiosa_opt_vllm furiosa_opt_sglang; do
+          for pkg in furiosa_opt_models furiosa_opt_vllm furiosa_opt_sglang; do
             test -s products/"$pkg"-*.whl
           done
 
@@ -312,7 +308,7 @@ jobs:
           uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy
           uv pip install --no-deps products/*.whl
 
-          python -m mypy.stubtest furiosa_opt_engine
+          python -m mypy.stubtest furiosa_opt_models
 
       - name: Save kernels
         if: ${{ !cancelled() && steps.restore.outcome == 'success' }}

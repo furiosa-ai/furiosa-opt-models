@@ -1,0 +1,40 @@
+//! Per-head `[query, key, value]` projection composition.
+
+use core::borrow::Borrow;
+
+use super::{AttentionWidth, Chips, HeadWidth, Hidden, Major, Normalized};
+use crate::Module;
+use crate::modules::attention;
+use crate::ops::linear::PerHead;
+use crate::tensor::memory::{Hbm, Memory};
+use furiosa_opt_std::prelude::*;
+
+/// Three projections replicated on `C`, each retained in the memory selected by `X`.
+pub type Projection<C = Chips, X = Hbm> = Fused<
+    C,
+    <X as Memory>::Tensor<bf16, C, WeightLayout>,
+    <X as Memory>::Tensor<f32, C, BiasLayout>,
+>;
+
+/// Conversion owns no alternate numerical path: the children are public `PerHead` leaves.
+#[derive(DeviceSend)]
+pub struct Fused<C: M, T, B> {
+    pub projection: attention::Projection<Part<C, T, B>>,
+}
+
+impl<C: M, T, B> Module<&Normalized<C>> for Fused<C, T, B>
+where
+    T: Borrow<HbmTensor<bf16, C, WeightLayout>>,
+    B: Borrow<HbmTensor<f32, C, BiasLayout>>,
+{
+    type Output = (Major<C>, Major<C>, Major<C>);
+
+    fn forward(&self, device: &mut Device, input: &Normalized<C>) -> Self::Output {
+        self.projection.forward(device, input)
+    }
+}
+
+type Part<C, T, B> = PerHead<Hidden, AttentionWidth, HeadWidth, C, T, B>;
+
+pub type WeightLayout = m![AttentionWidth, Hidden];
+pub type BiasLayout = m![AttentionWidth];

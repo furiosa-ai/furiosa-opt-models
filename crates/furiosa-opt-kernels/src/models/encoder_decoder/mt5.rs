@@ -1,0 +1,60 @@
+//! mT5, by published size: the T5 tree over a 250112-token vocabulary, each [`Size`] a
+//! [`Geometry`] of it.
+//!
+//! - mT5 reads no tying from its config: its published checkpoints hold a head of their own, and
+//!   its decoder's rows are never scaled before it.
+
+use super::t5::{FORMS, Geometry, Heads};
+use crate::ops::attention::geometry::{self, QueryWidth};
+use crate::ops::swiglu;
+use furiosa_opt_std::prelude::*;
+
+/// A published mT5 checkpoint size, by its hub spelling: `"small"` is google/mt5-small.
+pub struct Size<const N: &'static str>;
+
+axes![Vocabulary = 250112];
+
+impl Geometry for Size<"small"> {
+    type Hidden = geometry::Hidden<512>;
+    type Intermediate = swiglu::Intermediate<1024>;
+    type Heads = Heads<6>;
+    type Queries = QueryWidth<384>;
+    type Vocabulary = Vocabulary;
+
+    const SIZE: &'static str = "small";
+    const MODEL_TYPE: &'static str = "mt5";
+    const LAYERS: usize = 8;
+    const DECODER_LAYERS: usize = 8;
+    const FEED_FORWARD: &'static str = FORMS[1];
+    const TIED_EMBEDDINGS: bool = false;
+}
+
+impl Geometry for Size<"base"> {
+    type Hidden = geometry::Hidden<768>;
+    type Intermediate = swiglu::Intermediate<2048>;
+    type Heads = Heads<12>;
+    type Queries = QueryWidth<768>;
+    type Vocabulary = Vocabulary;
+
+    const SIZE: &'static str = "base";
+    const MODEL_TYPE: &'static str = "mt5";
+    const LAYERS: usize = 12;
+    const DECODER_LAYERS: usize = 12;
+    const FEED_FORWARD: &'static str = FORMS[1];
+    const TIED_EMBEDDINGS: bool = false;
+}
+
+impl Geometry for Size<"large"> {
+    type Hidden = geometry::Hidden<1024>;
+    type Intermediate = swiglu::Intermediate<2816>;
+    type Heads = Heads<16>;
+    type Queries = QueryWidth<1024>;
+    type Vocabulary = Vocabulary;
+
+    const SIZE: &'static str = "large";
+    const MODEL_TYPE: &'static str = "mt5";
+    const LAYERS: usize = 24;
+    const DECODER_LAYERS: usize = 24;
+    const FEED_FORWARD: &'static str = FORMS[1];
+    const TIED_EMBEDDINGS: bool = false;
+}

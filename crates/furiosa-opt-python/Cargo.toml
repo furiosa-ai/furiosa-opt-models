@@ -1,16 +1,15 @@
 # The engine's Python binding, which maturin builds as the extension module
-# `furiosa_opt_engine._native`: a package of its own, so the engine stays a plain library that
+# `furiosa_opt_models._native`: a package of its own, so the engine stays a plain library that
 # links no Python.
 [package]
 name = "furiosa-opt-python"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-# The extension module maturin builds into the furiosa-opt-engine wheel; no Rust crate depends on it.
+# The extension module maturin builds into the furiosa-opt-models wheel; no Rust crate depends on it.
 publish = false
 
 [dependencies]
-furiosa-opt-engine = { path = "../furiosa-opt-engine" }
 furiosa-opt-models = { path = "../furiosa-opt-models" }
 furiosa-opt-std = { workspace = true }
 half = "2"
@@ -24,4 +23,4 @@ tokio = { version = "1", features = ["rt"] }
 tracing = { version = "0.1", features = ["log"] }
 
 [dev-dependencies]
-furiosa-opt-models = { path = "../furiosa-opt-models", features = ["test-support"] }
+furiosa-opt-kernels = { path = "../furiosa-opt-kernels", features = ["test-support"] }

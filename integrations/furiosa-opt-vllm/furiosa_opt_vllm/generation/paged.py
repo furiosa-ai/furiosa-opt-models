@@ -10,14 +10,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import operand
+import furiosa_opt_models as engine
+from furiosa_opt_models.batch import operand
 from furiosa_opt_vllm.decoder import RELEASED
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from furiosa_opt_engine.batch import Call
+    from furiosa_opt_models.batch import Call
     from furiosa_opt_vllm.decoder import Decoder
     from furiosa_opt_vllm.runner import Runner
 
@@ -28,58 +28,69 @@ class Feed:
     row's token, in an uncollected call's output at its row there; `every` keeps the rows before
     such a token. A sequence's rows run with the adapter of its slot in `slots`, or none."""
 
-    operand: engine.HbmTensor | None
-    fed: Mapping[int, tuple[engine.HbmTensor, int]]
+    operand: engine.Tensor[engine.Hbm] | None
+    fed: Mapping[int, tuple[engine.Tensor[engine.Hbm], int]]
     every: bool
     slots: Mapping[str, int]
 
 
 def upload(
-    decoder: Decoder, ids: list[int], fed: Mapping[int, tuple[engine.HbmTensor, int]]
-) -> engine.HbmTensor | None:
+    decoder: Decoder, ids: list[int], fed: Mapping[int, tuple[engine.Tensor[engine.Hbm], int]]
+) -> engine.Tensor[engine.Hbm] | None:
     """A call's token IDs on the decoder's device in one copy, none when every row takes a `fed`
     token instead."""
     if len(fed) >= len(ids):
         return None
-    return engine.HostTensor.from_dlpack(operand(ids, decoder.vocabulary)).to_hbm(decoder.device)
+    return engine.Tensor.from_dlpack(operand(ids, decoder.vocabulary)).to_hbm(decoder.device)
 
 
-def forward(runner: Runner, decoder: Decoder, call: Call[str], feed: Feed) -> engine.HbmTensor:
-    """`decoder`'s output of `call`'s rows, appended to the runner's cache with one engine request
-    per run of a sequence's rows and one more for a run's device token, each with its sequence's
-    adapter slot."""
+def forward(
+    runner: Runner, decoder: Decoder, call: Call[str], feed: Feed
+) -> engine.Tensor[engine.Hbm]:
+    """`decoder`'s output of `call`'s rows, appended to the runner's cache in one flat engine
+    batch with device-side token overrides for uncollected decoding runs and per-sequence
+    adapters."""
     cache = runner.cache
     if cache is None:
         raise RuntimeError("initialize_kv_cache must precede paged execution")
-    weights = decoder.weights
-    if weights is None:
+    loaded = decoder.loaded
+    if loaded is None:
         raise RuntimeError(RELEASED)
     # --8<-- [start:execute]
     kept = set(call.kept)
-    requests: list[engine.decoder.Request] = []
+    adapters = runner.adapters.slots if runner.adapters is not None else ()
+    total = sum(len(request.rows) for request in call.requests)
+    sequences: list[engine.decoder.Sequence] = []
+    overrides: list[engine.decoder.Override] = []
     for request in call.requests:
-        run = list(request.rows)
+        run = request.rows
         blocks = runner.requests[request.sequence].block_ids
-        last = engine.decoder.Keep.LAST if request.complete else engine.decoder.Keep.NONE
+        history = engine.decoder.History(
+            request.cached, [engine.decoder.Slot.paged(group) for group in blocks]
+        )
         slot = feed.slots.get(request.sequence)
+        adapter = adapters[slot] if slot is not None else None
+        last = engine.decoder.Keep.LAST if request.complete else engine.decoder.Keep.NONE
         # Kept rows end a run, so a run kept from its first row returns every row.
         keep = engine.decoder.Keep.ALL if run[0] in kept else last
-        # The last row of a decoding request may take its token from the device.
-        tail = feed.fed.get(run[-1])
-        head = run[:-1] if tail is not None else run
-        if head:
-            if feed.operand is None:
-                raise RuntimeError("rows with known tokens need the uploaded IDs")
-            head_keep = keep if tail is None or feed.every else engine.decoder.Keep.NONE
-            tokens = feed.operand[head[0] : head[-1] + 1]
-            requests.append(
-                engine.decoder.Request(blocks, request.cached, tokens, head_keep, adapter=slot)
+        sequences.append(engine.decoder.Sequence(len(run), history, keep, adapter=adapter))
+        for row in run:
+            if (fed := feed.fed.get(row)) is not None:
+                selector, index = fed
+                overrides.append(engine.decoder.Override(row, selector[index : index + 1]))
+    if feed.operand is None:
+        if len(overrides) < total:
+            raise RuntimeError("rows with known tokens need the uploaded IDs")
+        if total == 1 and len(overrides) == 1:
+            batch_input = engine.decoder.Input.ids(overrides[0].rows)
+        else:
+            base = engine.Tensor.from_buffer(
+                engine.HbmBuffer(decoder.device, total * 4), [total], "int32"
             )
-        if tail is not None:
-            selector, index = tail
-            token = selector[index : index + 1]
-            cached = request.cached + len(head)
-            requests.append(engine.decoder.Request(blocks, cached, token, keep, adapter=slot))
-    adapters = runner.adapters.slots if runner.adapters is not None else None
-    return decoder.model.forward(weights, cache, requests, adapters)
+            batch_input = engine.decoder.Input.mixed(base, overrides)
+    elif overrides:
+        batch_input = engine.decoder.Input.mixed(feed.operand, overrides)
+    else:
+        batch_input = engine.decoder.Input.ids(feed.operand)
+    return loaded.forward(cache, engine.decoder.Batch(batch_input, sequences))
     # --8<-- [end:execute]
