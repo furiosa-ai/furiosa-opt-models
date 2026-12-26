@@ -189,6 +189,31 @@ def test_indexed_write() -> None:
     assert event.item.requests == 2048
 
 
+@pytest.mark.parametrize(("main", "cycles"), [(True, 16384), (False, 32768)])
+def test_fetch_width(main: bool, cycles: int) -> None:
+    """A reduced output still requires every input packet on the selected DM port."""
+    op = RawTensorOp.model_validate(
+        {
+            "args": {
+                "fetch_args": {
+                    "is_main_context": main,
+                    "sram_input_shape": {
+                        "region": "Sram",
+                        "mappings": {"InSlice": {"Symbol": {"symbol": "N", "size": 32768}}},
+                    },
+                    "sram_input_element_type": "Float32",
+                },
+                "output_shape": MAIN,
+                "output_element_type": "Float32",
+                "ve_args": {"inter_slice": True},
+            }
+        }
+    )
+    result = simulate_fluid(make_graph(lower_tu(op, "reduce")), Machine())
+    assert isinstance(result, Ok)
+    assert result.value[1].lower.microseconds == pytest.approx(cycles / 2000)
+
+
 def test_cast_width() -> None:
     op = RawTensorOp.model_validate(
         {

@@ -161,6 +161,8 @@ class Sram:
     slice_bw_bytes_per_cycle: int = 32
     banks: int = 16
     bank_bytes: int = 8
+    main_fetch: int = 8
+    sub_fetch: int = 4
     sub_commit_bytes_per_cycle: int = 8
 
     @property
