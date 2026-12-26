@@ -1,7 +1,7 @@
 //! Text encoding with caller-owned visibility, intermediate features and a pooling readout.
 use super::{NormalizedEncoder, Unpositioned};
 use crate::Module;
-pub use crate::models::{Ids, Scalar};
+pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::{attention, feedforward, language, transformer};
 use crate::ops::attention::Attention;
 use crate::ops::{
@@ -142,7 +142,7 @@ pub type Embeddings<Vocabulary, Positions, Width> = language::ConditionedEmbeddi
 pub type Layer<Width, Intermediate, Heads, Activation> = transformer::PreNorm<
     attention::Full<
         attention::Positioned<attention::Projection<Linear<Width, Width>>, Unpositioned>,
-        Attention<PhantomData<Heads>, Scalar>,
+        Attention<PhantomData<Heads>, ScalarTensor>,
         Linear<Width, Width>,
     >,
     feedforward::Mlp<Linear<Width, Intermediate>, Activation, Linear<Intermediate, Width>>,
@@ -152,7 +152,7 @@ pub type Layer<Width, Intermediate, Heads, Activation> = transformer::PreNorm<
 
 pub type Linear<In, Out, const BIAS: usize = 1> = Coefficients<f32, In, Out, BIAS>;
 
-pub type Norm<Width> = LayerNorm<Vector<Width>, Scalar>;
+pub type Norm<Width> = LayerNorm<Vector<Width>, ScalarTensor>;
 
 type Vector<Width> = HbmTensor<f32, m![1], m![Width]>;
 

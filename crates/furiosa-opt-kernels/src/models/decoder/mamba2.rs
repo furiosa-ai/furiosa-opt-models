@@ -8,7 +8,7 @@
 
 use super::mamba::{Body, CastEmbedding, Geometry, Head, ResidualBranch};
 use crate::Module;
-use crate::models::Scalar;
+use crate::models::ScalarTensor;
 use crate::modules::recurrent::{Channels, Convolution, History, Projected, Projection};
 use crate::modules::recurrent::{GateFirst, RmsNormGated};
 use crate::modules::{language, recurrent, residual};
@@ -150,7 +150,7 @@ type Layer<
     Add,
 >;
 
-type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar>;
+type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, ScalarTensor>;
 
 /// The time steps are `clamp(softplus(dt + dt_bias), LOWER, UPPER)` of the `dt` rows of `in_proj`,
 /// the bounds [`F32`] bits.
@@ -178,7 +178,7 @@ pub type Mixer<
             CONVOLUTION_BIAS],
     >,
     SelectiveScan<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>,
-    RmsNormGated<HbmTensor<bf16, m![1], m![Intermediate]>, Scalar, Order>,
+    RmsNormGated<HbmTensor<bf16, m![1], m![Intermediate]>, ScalarTensor, Order>,
     Linear<Intermediate, Width, BIAS>,
 >;
 

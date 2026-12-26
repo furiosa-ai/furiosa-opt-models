@@ -8,7 +8,7 @@
 
 use crate::Module;
 pub use crate::models::Ids;
-use crate::models::Scalar;
+use crate::models::ScalarTensor;
 use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::recurrent::Gate;
 use crate::modules::recurrent::{Convolution, Projection};
@@ -216,7 +216,7 @@ type Layer<
     Add,
 >;
 
-pub type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar>;
+pub type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, ScalarTensor>;
 
 /// The time steps are `softplus(dt_proj(x_proj(x)))`, as HF's slow path computes them.
 pub type Mixer<

@@ -11,7 +11,7 @@
 use crate::Module;
 use crate::models::encoder::NormalizedEncoder;
 use crate::models::encoder::Unpositioned;
-pub use crate::models::{Ids, Scalar};
+pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::attention::relative;
 use crate::modules::multimodal;
 use crate::modules::{attention, feedforward, feedforward::glu::Glu, transformer};
@@ -286,7 +286,7 @@ pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<f32, m![1], m![Vocabula
 type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
     attention::Full<
         attention::Positioned<attention::Projection<Linear<Width, KvWidth>>, Unpositioned>,
-        Attention<PhantomData<Heads>, Scalar>,
+        Attention<PhantomData<Heads>, ScalarTensor>,
         Linear<KvWidth, Width>,
     >,
     F,
@@ -298,7 +298,7 @@ type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
 pub type Linear<In, Out> = Coefficients<f32, In, Out, 0>;
 
 /// Per-row RMS normalization with a placed epsilon.
-pub type Norm<Width> = Rms<HbmTensor<f32, m![1], m![Width]>, Scalar>;
+pub type Norm<Width> = Rms<HbmTensor<f32, m![1], m![Width]>, ScalarTensor>;
 
 /// Two-projection feed-forward residual branch.
 pub type Dense<Width, Inner, A> = feedforward::Mlp<Linear<Width, Inner>, A, Linear<Inner, Width>>;

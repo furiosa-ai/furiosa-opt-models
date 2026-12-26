@@ -128,11 +128,11 @@ trait Placed {
     type Storage: Send + Sync;
     type Host: Send + Sync;
     type Hbm: Send + Sync;
-    type Meta;
+    type Config;
 
-    fn storage_meta(model: &Self::Storage) -> Self::Meta;
-    fn host_meta(model: &Self::Host) -> Self::Meta;
-    fn hbm_meta(model: &Self::Hbm) -> Self::Meta;
+    fn storage_config(model: &Self::Storage) -> &Self::Config;
+    fn host_config(model: &Self::Host) -> &Self::Config;
+    fn hbm_config(model: &Self::Hbm) -> &Self::Config;
     fn storage_to_host(model: &Self::Storage) -> Load<Self::Host>;
     fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host>;
     fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm>;
@@ -165,15 +165,15 @@ impl<T: Placed> ModelMemory<T> {
         PyTypeError::new_err(format!("{} {detail}", T::KIND)).into()
     }
 
-    fn meta(&self) -> T::Meta {
+    fn with_config<R>(&self, read: impl FnOnce(&T::Config) -> R) -> R {
         match self {
-            Self::Storage(model) => T::storage_meta(model),
-            Self::Host(inner) => {
-                T::host_meta(&inner.read().unwrap_or_else(PoisonError::into_inner))
-            }
-            Self::Hbm { inner, .. } => {
-                T::hbm_meta(&inner.read().unwrap_or_else(PoisonError::into_inner))
-            }
+            Self::Storage(model) => read(T::storage_config(model)),
+            Self::Host(inner) => read(T::host_config(
+                &inner.read().unwrap_or_else(PoisonError::into_inner),
+            )),
+            Self::Hbm { inner, .. } => read(T::hbm_config(
+                &inner.read().unwrap_or_else(PoisonError::into_inner),
+            )),
         }
     }
 
@@ -268,43 +268,47 @@ impl<T: Placed> ModelMemory<T> {
     }
 }
 
-struct DecoderMeta {
-    architecture: &'static str,
-    size: &'static str,
-    precision: Element,
-    chips: usize,
-    kv_cache: Element,
-    cache: CacheSpec,
-    window: usize,
-    rows: usize,
-    prompt_slots: Option<usize>,
-    output: Output,
-    num_labels: Option<usize>,
-    adapters: Option<AdapterSpec>,
+/// A model root whose calls may run LoRA adapters.
+trait Adapted {
+    fn adapters(&self) -> Option<AdapterSpec>;
 }
 
-impl DecoderMeta {
-    fn of<M>(model: &models::Decoder<M>) -> Self {
-        let config = model.config();
-        Self {
-            architecture: config.architecture,
-            size: config.size,
-            precision: Element(config.precision),
-            chips: config.chips,
-            kv_cache: Element(config.kv_cache),
-            cache: CacheSpec::of(model),
-            window: config.limits.window,
-            rows: config.limits.rows,
-            prompt_slots: config.limits.prompt_slots,
-            output: config.output.into(),
-            num_labels: config.num_labels,
-            adapters: AdapterSpec::of(model),
+impl<M> Adapted for models::Decoder<M> {
+    fn adapters(&self) -> Option<AdapterSpec> {
+        AdapterSpec::of(self)
+    }
+}
+
+impl<M> Adapted for models::CausalLM<M> {
+    fn adapters(&self) -> Option<AdapterSpec> {
+        AdapterSpec::of(self.model())
+    }
+}
+
+impl<M> Adapted for models::Classifier<M> {
+    fn adapters(&self) -> Option<AdapterSpec> {
+        AdapterSpec::of(self.model())
+    }
+}
+
+impl<T: Placed<Storage: Adapted, Host: Adapted, Hbm: Adapted>> ModelMemory<T> {
+    fn adapters(&self) -> Option<AdapterSpec> {
+        match self {
+            Self::Storage(model) => model.adapters(),
+            Self::Host(inner) => inner
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .adapters(),
+            Self::Hbm { inner, .. } => inner
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .adapters(),
         }
     }
 }
 
 macro_rules! impl_placed {
-    ($name:ident, $root:ident, $kind:literal, $meta:ty, |$model:ident| $read:expr) => {
+    ($name:ident, $root:ident, $kind:literal, $config:ty) => {
         struct $name;
 
         impl Placed for $name {
@@ -312,16 +316,16 @@ macro_rules! impl_placed {
             type Storage = models::$root<models::Storage>;
             type Host = models::$root<models::Host>;
             type Hbm = models::$root<models::Hbm>;
-            type Meta = $meta;
+            type Config = $config;
 
-            fn storage_meta($model: &Self::Storage) -> Self::Meta {
-                $read
+            fn storage_config(model: &Self::Storage) -> &Self::Config {
+                model.config()
             }
-            fn host_meta($model: &Self::Host) -> Self::Meta {
-                $read
+            fn host_config(model: &Self::Host) -> &Self::Config {
+                model.config()
             }
-            fn hbm_meta($model: &Self::Hbm) -> Self::Meta {
-                $read
+            fn hbm_config(model: &Self::Hbm) -> &Self::Config {
+                model.config()
             }
             fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
                 model.to_host()
@@ -359,37 +363,26 @@ macro_rules! impl_placed {
     };
 }
 
-impl_placed!(DecoderModel, Decoder, "decoder", DecoderMeta, |model| {
-    DecoderMeta::of(model)
-});
+impl_placed!(DecoderModel, Decoder, "decoder", models::decoder::Config);
 impl_placed!(
     CausalModel,
     CausalLM,
     "causal language model",
-    DecoderMeta,
-    |model| DecoderMeta::of(model.model())
+    models::decoder::Config
 );
 impl_placed!(
     ClassifierModel,
     Classifier,
     "sequence classifier",
-    DecoderMeta,
-    |model| DecoderMeta::of(model.model())
+    models::decoder::Config
 );
 impl_placed!(
     VisionModel,
     Vision,
     "vision encoder",
-    models::encoder::Config,
-    |model| *model.config()
+    models::encoder::Config
 );
-impl_placed!(
-    AudioModel,
-    Audio,
-    "audio encoder",
-    models::encoder::Config,
-    |model| *model.config()
-);
+impl_placed!(AudioModel, Audio, "audio encoder", models::encoder::Config);
 
 /// Decoder root (`Decoder[Storage]`, `Decoder[Host]`, or `Decoder[Hbm]`): validates config in
 /// `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and serves requests
@@ -451,73 +444,73 @@ impl Decoder {
     /// The upstream architecture name the decoder implements.
     #[getter]
     fn architecture(&self) -> &'static str {
-        self.0.meta().architecture
+        self.0.with_config(|config| config.architecture)
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
     fn size(&self) -> &'static str {
-        self.0.meta().size
+        self.0.with_config(|config| config.size)
     }
 
     /// The dtype of the projection weights.
     #[getter]
     fn precision(&self) -> Element {
-        self.0.meta().precision
+        self.0.with_config(|config| Element(config.precision))
     }
 
     /// The chips the model runs on.
     #[getter]
     fn chips(&self) -> usize {
-        self.0.meta().chips
+        self.0.with_config(|config| config.chips)
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
     fn kv_cache(&self) -> Element {
-        self.0.meta().kv_cache
+        self.0.with_config(|config| Element(config.kv_cache))
     }
 
     /// The cache the model's calls read.
     #[getter]
     fn cache(&self) -> CacheSpec {
-        self.0.meta().cache
+        self.0.with_config(CacheSpec::of)
     }
 
     /// Positions a request reaches at most: the context the model attends.
     #[getter]
     fn window(&self) -> usize {
-        self.0.meta().window
+        self.0.with_config(|config| config.limits.window)
     }
 
     /// Rows of one call at most, across its requests.
     #[getter]
     fn rows(&self) -> usize {
-        self.0.meta().rows
+        self.0.with_config(|config| config.limits.rows)
     }
 
     /// Multi-row requests per call, or None when only the row budget applies.
     #[getter]
     fn prompt_slots(&self) -> Option<usize> {
-        self.0.meta().prompt_slots
+        self.0.with_config(|config| config.limits.prompt_slots)
     }
 
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self) -> Output {
-        self.0.meta().output
+        self.0.with_config(|config| config.output.into())
     }
 
     /// Number of score labels when this decoder has a sequence score head, or None.
     #[getter]
     fn num_labels(&self) -> Option<usize> {
-        self.0.meta().num_labels
+        self.0.with_config(|config| config.num_labels)
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
     fn adapters(&self) -> Option<AdapterSpec> {
-        self.0.meta().adapters
+        self.0.adapters()
     }
 
     /// Stage this decoder's weights from `Storage` or download them from `Hbm` into host memory.
@@ -650,67 +643,67 @@ impl CausalLM {
     /// The upstream architecture name the causal language model implements.
     #[getter]
     fn architecture(&self) -> &'static str {
-        self.0.meta().architecture
+        self.0.with_config(|config| config.architecture)
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
     fn size(&self) -> &'static str {
-        self.0.meta().size
+        self.0.with_config(|config| config.size)
     }
 
     /// The dtype of the projection weights.
     #[getter]
     fn precision(&self) -> Element {
-        self.0.meta().precision
+        self.0.with_config(|config| Element(config.precision))
     }
 
     /// The chips the model runs on.
     #[getter]
     fn chips(&self) -> usize {
-        self.0.meta().chips
+        self.0.with_config(|config| config.chips)
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
     fn kv_cache(&self) -> Element {
-        self.0.meta().kv_cache
+        self.0.with_config(|config| Element(config.kv_cache))
     }
 
     /// The cache the model's calls read.
     #[getter]
     fn cache(&self) -> CacheSpec {
-        self.0.meta().cache
+        self.0.with_config(CacheSpec::of)
     }
 
     /// Positions a sequence reaches at most: the context the model attends.
     #[getter]
     fn window(&self) -> usize {
-        self.0.meta().window
+        self.0.with_config(|config| config.limits.window)
     }
 
     /// Rows of one call at most, across its sequences.
     #[getter]
     fn rows(&self) -> usize {
-        self.0.meta().rows
+        self.0.with_config(|config| config.limits.rows)
     }
 
     /// Multi-row sequences per call, or None when only the row budget applies.
     #[getter]
     fn prompt_slots(&self) -> Option<usize> {
-        self.0.meta().prompt_slots
+        self.0.with_config(|config| config.limits.prompt_slots)
     }
 
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self) -> Output {
-        self.0.meta().output
+        self.0.with_config(|config| config.output.into())
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
     fn adapters(&self) -> Option<AdapterSpec> {
-        self.0.meta().adapters
+        self.0.adapters()
     }
 
     /// Stage this causal language model's weights from `Storage` or download them from `Hbm` into
@@ -841,73 +834,75 @@ impl Classifier {
     /// The upstream architecture name the sequence classifier implements.
     #[getter]
     fn architecture(&self) -> &'static str {
-        self.0.meta().architecture
+        self.0.with_config(|config| config.architecture)
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
     fn size(&self) -> &'static str {
-        self.0.meta().size
+        self.0.with_config(|config| config.size)
     }
 
     /// The dtype of the projection weights.
     #[getter]
     fn precision(&self) -> Element {
-        self.0.meta().precision
+        self.0.with_config(|config| Element(config.precision))
     }
 
     /// The chips the model runs on.
     #[getter]
     fn chips(&self) -> usize {
-        self.0.meta().chips
+        self.0.with_config(|config| config.chips)
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
     fn kv_cache(&self) -> Element {
-        self.0.meta().kv_cache
+        self.0.with_config(|config| Element(config.kv_cache))
     }
 
     /// The cache the model's calls read.
     #[getter]
     fn cache(&self) -> CacheSpec {
-        self.0.meta().cache
+        self.0.with_config(CacheSpec::of)
     }
 
     /// Positions a sequence reaches at most: the context the model attends.
     #[getter]
     fn window(&self) -> usize {
-        self.0.meta().window
+        self.0.with_config(|config| config.limits.window)
     }
 
     /// Rows of one call at most, across its sequences.
     #[getter]
     fn rows(&self) -> usize {
-        self.0.meta().rows
+        self.0.with_config(|config| config.limits.rows)
     }
 
     /// Multi-row sequences per call, or None when only the row budget applies.
     #[getter]
     fn prompt_slots(&self) -> Option<usize> {
-        self.0.meta().prompt_slots
+        self.0.with_config(|config| config.limits.prompt_slots)
     }
 
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self) -> Output {
-        self.0.meta().output
+        self.0.with_config(|config| config.output.into())
     }
 
     /// Number of score labels.
     #[getter]
     fn num_labels(&self) -> usize {
-        self.0.meta().num_labels.expect("classifier has num_labels")
+        self.0
+            .with_config(|config| config.num_labels)
+            .expect("classifier has num_labels")
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
     fn adapters(&self) -> Option<AdapterSpec> {
-        self.0.meta().adapters
+        self.0.adapters()
     }
 
     /// Stage this sequence classifier's weights from `Storage` or download them from `Hbm` into
@@ -1011,19 +1006,19 @@ impl Vision {
     /// The number of BF16 values in each image or video patch row.
     #[getter]
     fn input_width(&self) -> usize {
-        self.0.meta().input
+        self.0.with_config(|config| config.input)
     }
 
     /// The number of BF16 values in each output row.
     #[getter]
     fn output_width(&self) -> usize {
-        self.0.meta().output
+        self.0.with_config(|config| config.output)
     }
 
     /// The chips the vision encoder runs on.
     #[getter]
     fn chips(&self) -> usize {
-        self.0.meta().chips
+        self.0.with_config(|config| config.chips)
     }
 
     /// Stage this vision encoder's weights from `Storage` or download them from `Hbm` into host
@@ -1142,19 +1137,19 @@ impl Audio {
     /// The number of BF16 values in each audio frame.
     #[getter]
     fn input_width(&self) -> usize {
-        self.0.meta().input
+        self.0.with_config(|config| config.input)
     }
 
     /// The number of BF16 values in each output row.
     #[getter]
     fn output_width(&self) -> usize {
-        self.0.meta().output
+        self.0.with_config(|config| config.output)
     }
 
     /// The chips the audio encoder runs on.
     #[getter]
     fn chips(&self) -> usize {
-        self.0.meta().chips
+        self.0.with_config(|config| config.chips)
     }
 
     /// Stage this audio encoder's weights from `Storage` or download them from `Hbm` into host

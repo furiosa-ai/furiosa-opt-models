@@ -1,6 +1,6 @@
 //! Causal decoding appends self history and either creates or reads immutable encoder memory.
 
-use super::{Embedding, Ids, Linear, Mask, Norm, Positions, Rows, Scalar};
+use super::{Embedding, Ids, Linear, Mask, Norm, Positions, Rows, ScalarTensor};
 use crate::Module;
 use crate::models::encoder::Unpositioned;
 use crate::modules::attention::relative;
@@ -106,7 +106,7 @@ type Attention<Width, KvWidth, Heads> = attention::Cached<
     Unpositioned,
     Scatter,
     Gather,
-    ops::attention::Attention<PhantomData<Heads>, Scalar>,
+    ops::attention::Attention<PhantomData<Heads>, ScalarTensor>,
     Linear<KvWidth, Width>,
 >;
 
@@ -115,7 +115,7 @@ type CrossAttention<Width, KvWidth, Heads> = attention::Cross<
     KeyValueProjection<Width, KvWidth>,
     Scatter,
     Gather,
-    ops::attention::Attention<PhantomData<Heads>, Scalar>,
+    ops::attention::Attention<PhantomData<Heads>, ScalarTensor>,
     Linear<KvWidth, Width>,
 >;
 

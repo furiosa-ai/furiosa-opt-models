@@ -47,11 +47,12 @@ impl<In: AxisName> AxisName for Blocks<In> {
 pub struct Rows<In, Out, W, S = (), Format = Block>(
     pub W,
     pub S,
-    pub PhantomData<fn() -> (In, Out, Format)>,
+    PhantomData<fn() -> (In, Out, Format)>,
 );
 
 impl<In, Out, W, S, Format> Rows<In, Out, W, S, Format> {
-    pub fn new(codes: W, scales: S) -> Self {
+    /// Holds `codes` and their `scales`, both already in the device form.
+    pub const fn new(codes: W, scales: S) -> Self {
         Self(codes, scales, PhantomData)
     }
 }

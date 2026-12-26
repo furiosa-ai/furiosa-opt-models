@@ -6,7 +6,7 @@
 //! - [`Model`] is the catalog's composition, a call's attention and recurrent state as its input.
 
 use crate::Module;
-use crate::models::Scalar;
+use crate::models::ScalarTensor;
 use crate::models::decoder::catalog::{Chunks, Geometry};
 use crate::models::decoder::mamba::{self, Ids, Rows};
 use crate::models::decoder::mamba2;
@@ -101,14 +101,14 @@ type Mlp = Glu<
 type Linear<In, Out> =
     Affine<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; 0]>;
 
-type Norm = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar>;
+type Norm = Rms<HbmTensor<bf16, m![1], m![Width]>, ScalarTensor>;
 
 pub type Attention = attention::Cached<
     attention::Projection<Linear<Width, Width>, Linear<Width, KvWidth>>,
     prefix::Rotary<AttentionHead, Rotated>,
     Scatter,
     Gather,
-    ops::attention::Attention<PhantomData<AttentionHeads>, Scalar>,
+    ops::attention::Attention<PhantomData<AttentionHeads>, ScalarTensor>,
     Linear<Width, Width>,
 >;
 

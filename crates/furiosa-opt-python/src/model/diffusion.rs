@@ -351,7 +351,8 @@ impl<T> Slot<T> {
         })
     }
 
-    /// Takes the work and runs `forward` on it without the GIL, under this thread's admission.
+    /// Takes the work and runs `forward` on it without the GIL, under this thread's admission. A
+    /// thread refused admission leaves the work in place.
     fn submit<U: Send, E: Into<Error> + Send>(
         &self,
         py: Python<'_>,
@@ -360,9 +361,11 @@ impl<T> Slot<T> {
     where
         T: Send,
     {
-        let mut call = self.take()?;
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let call = slot.as_mut().ok_or_else(consumed)?;
         call.admission.transfer()?;
-        let Admitted { work, admission } = call;
+        let Admitted { work, admission } = slot.take().expect("slot checked non-empty");
+        drop(slot);
         let work = py.detach(|| forward(work)).map_err(Into::<Error>::into)?;
         Ok(Slot::new(work, admission))
     }
@@ -880,4 +883,33 @@ fn fp32(py: Python<'_>, values: Vec<f32>, shape: &[usize]) -> PyResult<Py<PyAny>
         .into_pyarray(py)
         .call_method1("reshape", (shape.to_vec(),))
         .map(Bound::unbind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call stays with its owner when a thread that already holds one is refused it.
+    #[test]
+    fn keeps_call_refused_on_reentry() {
+        Python::initialize();
+        let callers = Arc::new(Mutex::new(HashSet::new()));
+        let admit = || {
+            let thread = thread::current().id();
+            callers.lock().unwrap().insert(thread);
+            Admission {
+                callers: Arc::clone(&callers),
+                thread,
+            }
+        };
+        let slot = Slot::new((), admit());
+        let submit = || Python::attach(|py| slot.submit(py, Ok::<(), Error>).map(drop));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _held = admit();
+                assert!(submit().is_err());
+            });
+        });
+        assert!(submit().is_ok());
+    }
 }

@@ -11,7 +11,7 @@ use furiosa_opt_std::prelude::*;
 #[derive(DeviceSend)]
 pub struct Weight<S: M, Chips: M = m![1], T = HbmTensor<bf16, Chips, S>> {
     pub tensor: T,
-    pub shape: PhantomData<fn() -> (S, Chips)>,
+    shape: PhantomData<fn() -> (S, Chips)>,
 }
 
 impl<S: M, Chips: M, T> Weight<S, Chips, T> {

@@ -14,7 +14,9 @@
 
 extern crate self as furiosa_opt_kernels;
 
+mod error;
 mod module;
+pub use error::Error;
 pub use module::Module;
 
 /// Implements the common traits of a `PhantomData` marker for every parameter, where a derive

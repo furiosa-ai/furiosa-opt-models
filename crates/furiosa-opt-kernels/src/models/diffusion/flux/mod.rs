@@ -4,7 +4,7 @@
 //! - A size's [`Geometry`] is what its checkpoints declare beyond the transformer all sizes share:
 //!   `"dev"` embeds learned guidance, `"schnell"` does not.
 use crate::Module;
-use crate::models::Scalar;
+use crate::models::ScalarTensor;
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::{attention, diffusion, feedforward};
@@ -101,13 +101,15 @@ pub struct Conditioning<G> {
     pub text: Mlp<Pooled, Width<3072>, Silu>,
 }
 
-impl<T: AxisName, G: Guidance> Module<((&Scalar, &G::Input), &Encoded<T>)> for Conditioning<G> {
+impl<T: AxisName, G: Guidance> Module<((&ScalarTensor, &G::Input), &Encoded<T>)>
+    for Conditioning<G>
+{
     type Output = Vector;
 
     fn forward(
         &self,
         device: &mut Device,
-        ((time, guidance), text): ((&Scalar, &G::Input), &Encoded<T>),
+        ((time, guidance), text): ((&ScalarTensor, &G::Input), &Encoded<T>),
     ) -> Vector {
         let time = self.time.forward(&mut *device, time);
         let time = self.guidance.add(&mut *device, (time, guidance));
@@ -150,7 +152,7 @@ pub trait Guidance: DeviceSend {
     fn add(&self, device: &mut Device, input: (Vector, &Self::Input)) -> Vector;
 
     /// Applies `op` to a guidance value; an absent value stays absent.
-    fn map<O: for<'x> crate::Module<&'x Scalar, Output = Scalar>>(
+    fn map<O: for<'x> crate::Module<&'x ScalarTensor, Output = ScalarTensor>>(
         op: &O,
         device: &mut Device,
         input: &Self::Input,
@@ -166,24 +168,29 @@ impl Guidance for () {
         time
     }
 
-    fn map<O: for<'x> crate::Module<&'x Scalar, Output = Scalar>>(_: &O, _: &mut Device, (): &()) {}
+    fn map<O: for<'x> crate::Module<&'x ScalarTensor, Output = ScalarTensor>>(
+        _: &O,
+        _: &mut Device,
+        (): &(),
+    ) {
+    }
 }
 
 impl Guidance for TimeEmbedding {
-    type Input = Scalar;
+    type Input = ScalarTensor;
 
     const PRESENT: bool = true;
 
-    fn add(&self, device: &mut Device, (time, input): (Vector, &Scalar)) -> Vector {
+    fn add(&self, device: &mut Device, (time, input): (Vector, &ScalarTensor)) -> Vector {
         let guidance = self.forward(&mut *device, input);
         Add.forward(device, (&time, &guidance))
     }
 
-    fn map<O: for<'x> crate::Module<&'x Scalar, Output = Scalar>>(
+    fn map<O: for<'x> crate::Module<&'x ScalarTensor, Output = ScalarTensor>>(
         op: &O,
         device: &mut Device,
-        input: &Scalar,
-    ) -> Scalar {
+        input: &ScalarTensor,
+    ) -> ScalarTensor {
         op.forward(device, input)
     }
 }
@@ -268,7 +275,7 @@ impl<A: AxisName, B: AxisName> Module<(&Qkv<A>, &Qkv<B>)> for JoinQkv {
     }
 }
 
-type Attend = Attention<PhantomData<Heads>, Scalar>;
+type Attend = Attention<PhantomData<Heads>, ScalarTensor>;
 
 /// Projects QKV from hidden rows and applies joint rotary positions to the projected triple.
 #[derive(Clone, DeviceSend)]
@@ -365,7 +372,7 @@ pub struct Context<I: AxisName, T: AxisName, G: Guidance> {
     /// Token-level and pooled text features.
     pub encoded: Encoded<T>,
     /// Training timestep rather than an unscaled scheduler sigma.
-    pub time: Scalar,
+    pub time: ScalarTensor,
     /// The learned-guidance input, independent of classifier-free guidance.
     pub guidance: G::Input,
     /// Position phases in text-then-image row order.

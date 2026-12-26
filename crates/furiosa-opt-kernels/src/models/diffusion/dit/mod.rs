@@ -3,7 +3,7 @@
 //!
 //! - The size fixes every value its compiled transformer holds.
 use crate::Module;
-use crate::models::Scalar;
+use crate::models::ScalarTensor;
 use crate::modules::diffusion::{AdaptiveNorm, SplitGates, SplitModulation};
 use crate::modules::vision::{Patch, SinCos};
 use crate::modules::{attention, diffusion, feedforward, language};
@@ -45,7 +45,7 @@ pub struct Model {
     >,
 }
 
-impl<T: Borrow<Scalar>> Module<(&Sample, (&Label, T))> for Model {
+impl<T: Borrow<ScalarTensor>> Module<(&Sample, (&Label, T))> for Model {
     type Output = Prediction;
 
     fn forward(
@@ -111,10 +111,10 @@ pub struct TimeEmbedding {
     pub mlp: Mlp<Width<256>, Hidden, Hidden, Silu>,
 }
 
-impl<'x> Module<&'x Scalar> for TimeEmbedding {
+impl<'x> Module<&'x ScalarTensor> for TimeEmbedding {
     type Output = Vector<Hidden>;
 
-    fn forward(&self, device: &mut Device, input: &'x Scalar) -> Vector<Hidden> {
+    fn forward(&self, device: &mut Device, input: &'x ScalarTensor) -> Vector<Hidden> {
         let embedded = self.time.forward(&mut *device, input);
         self.mlp.forward(device, &embedded)
     }
@@ -141,7 +141,7 @@ pub type Linear<In, Out> = Coefficients<f32, In, Out, 1>;
 
 type Attention = attention::Full<
     attention::Projection<Linear<Hidden, Hidden>>,
-    ops::attention::Attention<PhantomData<Heads>, Scalar>,
+    ops::attention::Attention<PhantomData<Heads>, ScalarTensor>,
     Linear<Hidden, Hidden>,
 >;
 
@@ -164,10 +164,10 @@ pub type Patches =
 /// Class index, including the unconditional embedding-table entry.
 pub type Label = HbmTensor<i32, m![1], m![Single]>;
 
-type Condition = (Scalar, Label);
+type Condition = (ScalarTensor, Label);
 
 struct ConditioningInput<'a> {
-    time: &'a Scalar,
+    time: &'a ScalarTensor,
     label: &'a Label,
 }
 
@@ -190,8 +190,8 @@ impl Module<&mut Context> for Model {
     }
 }
 
-impl From<(Sample, Scalar, Label)> for Context {
-    fn from((sample, time, label): (Sample, Scalar, Label)) -> Self {
+impl From<(Sample, ScalarTensor, Label)> for Context {
+    fn from((sample, time, label): (Sample, ScalarTensor, Label)) -> Self {
         Self {
             sample,
             condition: (time, label),

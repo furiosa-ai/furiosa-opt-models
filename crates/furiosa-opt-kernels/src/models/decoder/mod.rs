@@ -4,14 +4,18 @@
 //!   each attention group, and [`Projections`] holds each projection's parameter [`Form`].
 //! - A [`Group`]'s `Rotated` axis is the leading coordinates of each head its positions turn.
 //! - [`catalog`] holds the decoder families' shared catalog types and architecture aliases.
-//! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and [`State`].
+//! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and its state.
 
 use crate::Module;
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::language::Greedy;
+#[doc(inline)]
+pub use crate::modules::lora::RANK;
 use crate::modules::parallel::RowParallel;
 use crate::ops;
 use crate::ops::attention::Strategy;
+#[doc(inline)]
+pub use crate::ops::attention::full::paged::Tiling;
 use crate::ops::collective::AllGather;
 use crate::ops::linear::{self, fp8};
 use crate::ops::pointwise::multiply::Multiply;
@@ -33,11 +37,12 @@ pub use catalog::{
 use furiosa_opt_std::prelude::*;
 use std::fmt::Debug;
 use std::{io, marker::PhantomData};
+#[doc(hidden)]
 pub use step::{
-    Adapted, Adapter, Base, Body, Capacity, Classifier, Context, Ids, Input, Layer, Model,
-    Operands, Over, Positions, Scores, Selection, Selections, Stack, State, Terms, Tokens, Values,
-    Waves, Work, adapted,
+    Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Selection, Selections,
+    Stack, State, Terms, Waves, Work, adapted,
 };
+pub use step::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
 
 pub mod bamba;
 pub mod catalog;
@@ -325,7 +330,8 @@ where
 /// memory `X`. A form without a scalar or chip choice ignores them.
 ///
 /// A head-major decoder layer binds its six projections through the form's own items, each over
-/// the axes it projects and the memory `X` of its leaves; a form without them leaves [`Absent`].
+/// the axes it projects and the memory `X` of its leaves; a form without them leaves an
+/// uninhabited type.
 pub trait Form: 'static {
     /// The scalar a weight stores its values in: BF16 values, or the codes its scales restore.
     type Stored: MaterializableScalar;
@@ -352,6 +358,7 @@ pub trait Form: 'static {
 }
 
 /// The projection a [`Form`] does not provide: no value has this type, so no tree holds one.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Absent {}
 

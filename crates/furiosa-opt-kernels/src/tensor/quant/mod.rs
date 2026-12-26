@@ -51,7 +51,8 @@ impl<
     W: M + 'static,
 > BlockScaled<In, Out, E, S, B, C, Chips, X, W>
 {
-    pub fn new(
+    /// Holds `weight` codes and their scales with the `contract` that restores them.
+    pub const fn new(
         weight: X::Tensor<E, Chips, W>,
         weight_scale: X::Tensor<S, Chips, B>,
         contract: C,

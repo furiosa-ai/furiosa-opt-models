@@ -2,7 +2,7 @@
 
 use super::Unpositioned;
 use crate::Module;
-pub use crate::models::{Ids, Scalar};
+pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::{attention, feedforward, language, transformer};
 use crate::ops::attention::Attention;
 use crate::ops::index::gather::Gather;
@@ -106,12 +106,12 @@ pub type Embeddings<Vocabulary, Positions, Segments, Width> = language::Embeddin
 
 pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>;
 
-pub type Norm<Width, D = bf16> = LayerNorm<HbmTensor<D, m![1], m![Width]>, Scalar>;
+pub type Norm<Width, D = bf16> = LayerNorm<HbmTensor<D, m![1], m![Width]>, ScalarTensor>;
 
 pub type Layer<Width, Intermediate, Heads> = transformer::PostNorm<
     attention::Full<
         attention::Positioned<attention::Projection<Linear<Width, Width>>, Unpositioned>,
-        Attention<PhantomData<Heads>, Scalar>,
+        Attention<PhantomData<Heads>, ScalarTensor>,
         Linear<Width, Width>,
     >,
     feedforward::Mlp<Linear<Width, Intermediate>, Gelu, Linear<Intermediate, Width>>,

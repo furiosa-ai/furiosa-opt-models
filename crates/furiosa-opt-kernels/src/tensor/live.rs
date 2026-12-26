@@ -337,14 +337,14 @@ impl<R: AxisName> Live<(), R> {
         Self::first(R::SIZE)
     }
 
+    /// The first `rows` rows of a count the host holds, or `None` when they exceed `R`.
+    pub fn try_over(rows: usize) -> Option<Self> {
+        (rows <= R::SIZE).then(|| Self::first(rows))
+    }
+
     /// The first `rows` rows of a count the host holds, which must be at most `R`.
     pub fn over(rows: usize) -> Self {
-        assert!(
-            rows <= R::SIZE,
-            "{rows} live rows exceed the {} of the envelope",
-            R::SIZE
-        );
-        Self::first(rows)
+        Self::try_over(rows).expect("live rows fit the envelope")
     }
 
     /// The first `rows` rows, `rows` at most `R`.

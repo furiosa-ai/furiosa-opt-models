@@ -1,7 +1,7 @@
 //! Text-conditioned flow matching with caller-owned noise and sigma schedules.
 use super::{AXES, Head, Width};
 use crate::Module;
-use crate::models::Scalar;
+use crate::models::ScalarTensor;
 use crate::models::diffusion::flux::FluxPipeline;
 use crate::ops::index::sequence::Sum;
 use crate::ops::index::table::Offset;
@@ -209,7 +209,7 @@ pub mod predict {
     #[derive(DeviceSend)]
     pub struct Context<G: Guidance> {
         /// Training timestep (1000 * sigma); the schedule chooses sigma.
-        pub time: Scalar,
+        pub time: ScalarTensor,
         /// Learned guidance, distinct from classifier-free guidance.
         pub guidance: G::Input,
     }

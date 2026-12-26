@@ -654,10 +654,10 @@ pub(super) struct CacheSpec {
 }
 
 impl CacheSpec {
-    /// The cache the calls of `model` read.
-    pub(super) fn of<M>(model: &decoder::Decoder<M>) -> Self {
+    /// The cache the calls of a decoder with `config` read.
+    pub(super) fn of(config: &decoder::Config) -> Self {
         Self {
-            inner: model.config().limits.cache.clone(),
+            inner: config.limits.cache.clone(),
         }
     }
 }

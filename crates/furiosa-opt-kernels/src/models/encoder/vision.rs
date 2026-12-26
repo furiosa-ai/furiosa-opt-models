@@ -1,7 +1,7 @@
 //! CLIP and SigLIP image encoders with independently callable feature readouts.
 use crate::Module;
 use crate::models;
-use crate::models::Scalar;
+use crate::models::ScalarTensor;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language, residual::Residual, transformer, vision};
 use crate::ops;
@@ -122,7 +122,7 @@ where
 
 type Prefix<W> = vision::Prepend<Rows<W, Single>, Concat>;
 
-pub type Norm<W> = LayerNorm<Vector<W>, Scalar>;
+pub type Norm<W> = LayerNorm<Vector<W>, ScalarTensor>;
 
 type Vector<W> = HbmTensor<f32, m![1], m![W]>;
 
@@ -130,7 +130,7 @@ pub type Layer<W, I, H, A> = transformer::PreNorm<Attention<W, H>, Mlp<W, I, A>,
 
 type Attention<W, H> = attention::Full<
     attention::Projection<Linear<W, W>>,
-    ops::attention::Attention<PhantomData<H>, Scalar>,
+    ops::attention::Attention<PhantomData<H>, ScalarTensor>,
     Linear<W, W>,
 >;
 
@@ -199,7 +199,7 @@ pub type SiglipHead<D, I, A> = vision::Pool<
     Linear<D, D>,
     Linear<D, D>,
     Linear<D, D>,
-    ops::attention::Attention<PhantomData<A>, Scalar>,
+    ops::attention::Attention<PhantomData<A>, ScalarTensor>,
     Linear<D, D>,
     Residual<Norm<D>, Mlp<D, I, NewGelu>, Add>,
 >;
