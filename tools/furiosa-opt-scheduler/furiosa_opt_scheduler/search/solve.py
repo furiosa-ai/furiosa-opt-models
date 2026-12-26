@@ -1,17 +1,32 @@
+from typing import overload
+
+from ..ir.graph import Graph
 from ..ir.plan import Plan, Undecided
 from ..optimization.csp import solve_benders
 from ..optimization.csp.benders import solve_serial
 from .certificate import Certificate, certify
+from .curve import Curve
 from .space.domain import Choice, Domain, ticks
 from .space.frontier import frontier, serial
 from .space.legality import Placement
 from .space.resources import Candidate
 from .space.tiles import Table
+from .synthesis import synthesize
 
 __all__ = ["solve"]
 
 
-def solve(source: Plan[Undecided]) -> Certificate:
+@overload
+def solve(source: Plan[Undecided]) -> Certificate: ...
+
+
+@overload
+def solve(source: Graph) -> Certificate | Curve: ...
+
+
+def solve(source: Plan[Undecided] | Graph) -> Certificate | Curve:
+    if isinstance(source, Graph):
+        return Curve.of(source) if source.runtime else synthesize(source, {})
     if source.loops:
         table = Table.of(source)
         reduced_table = serial(table)
