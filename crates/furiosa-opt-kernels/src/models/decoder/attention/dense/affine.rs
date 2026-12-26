@@ -59,23 +59,9 @@ pub type Constants = ();
 #[inline]
 pub fn constants<const L: usize>(_: &mut Device, _: &Stack<L>) -> Constants {}
 
-/// The weights as a contraction multiplies them, whatever its rows: as they landed.
+/// BF16 is multiplied as it landed, whatever its rows.
 pub mod plain {
-    use core::marker::PhantomData;
-
-    use furiosa_opt_std::prelude::*;
-
     use super::*;
-    use crate::ops::{
-        linear::contract::Contract,
-        method::{Direct, Main},
-    };
-
-    pub type Query = Staged<ClQ, QueryS, QueryE>;
-    pub type Key = Staged<ClQ, KeyS, KeyE>;
-    pub type Output = Staged<ClO, OutputS, OutputE>;
-    pub type Gate = Staged<ClInter, GateS, GateE>;
-    pub type Down = Staged<ClO, DownWS, DownE>;
 
     #[inline]
     pub fn ready<C: M, S: M, E: M>(
@@ -85,31 +71,6 @@ pub mod plain {
         weight: Staged<C, S, E>,
     ) -> Staged<C, S, E> {
         weight
-    }
-
-    /// Rows by a weight.
-    pub struct Multiply<Dst>(PhantomData<fn() -> Dst>);
-
-    impl<Dst> Multiply<Dst> {
-        pub const fn new() -> Self {
-            Self(PhantomData)
-        }
-    }
-
-    impl<'a, Dst, Rows, W> Module<(&'a Rows, &'a W, &'a Constants, usize)> for Multiply<Dst>
-    where
-        Contract<Dst, Direct<Main>>: Module<(&'a Rows, &'a W), Output = Dst>,
-    {
-        type Output = Dst;
-
-        #[inline]
-        fn forward(
-            &self,
-            device: &mut Device,
-            (rows, weight, (), _): (&'a Rows, &'a W, &'a Constants, usize),
-        ) -> Dst {
-            Contract::<Dst, Direct<Main>>::new().forward(device, (rows, weight))
-        }
     }
 }
 pub use plain::{self as few, self as many};

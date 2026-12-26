@@ -8,6 +8,11 @@
 //! - `RowsIn` are the features of a row one slice holds between two projections.
 //! - A `Pad` spreads a projection of few slices over the cluster.
 
+#![allow(
+    clippy::duplicate_mod,
+    reason = "device code is compiled for one size and one weight form at a time"
+)]
+
 use furiosa_opt_std::prelude::*;
 
 use super::EPSILON;
@@ -48,16 +53,8 @@ where
 #[path = "."]
 pub mod b0_6 {
     #[path = "../dense/mod.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod stack;
     #[path = "../dense/affine.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod weights;
 
     use furiosa_opt_std::prelude::*;
@@ -94,16 +91,8 @@ pub mod b0_6 {
 #[path = "."]
 pub mod b1_7 {
     #[path = "../dense/mod.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod stack;
     #[path = "../dense/affine.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod weights;
 
     use furiosa_opt_std::prelude::*;
@@ -140,16 +129,8 @@ pub mod b1_7 {
 #[path = "."]
 pub mod b4 {
     #[path = "../dense/mod.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod stack;
     #[path = "../dense/affine.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod weights;
 
     use furiosa_opt_std::prelude::*;
@@ -186,16 +167,8 @@ pub mod b4 {
 #[path = "."]
 pub mod b8 {
     #[path = "../dense/mod.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod stack;
     #[path = "../dense/affine.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod weights;
 
     use furiosa_opt_std::prelude::*;

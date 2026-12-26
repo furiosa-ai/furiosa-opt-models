@@ -1,4 +1,4 @@
-//! A launch of at most one [`RowTile`] of rows, its layers in one straight line.
+//! A launch of at most one tile of `R` rows, its layers in one straight line.
 //!
 //! - Weights are most of a layer's transfer time, so the next weight tile is always queued before
 //!   the tile in hand is multiplied.
@@ -6,146 +6,143 @@
 //!   group's slices.
 
 use super::{
-    super::*,
-    RowTile,
-    form::{self, ready},
-    rows::*,
+    super::{rows::*, *},
+    form::ready,
 };
 
-/// Runs the stack's `L` layers over a launch whose live rows fill at most one tile.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub fn run<const L: usize>(
-    device: &mut Device,
-    stack: &Stack<L>,
-    input: HiddenHbm,
-    rot_low: &RotHbm,
-    rot_high: &RotHbm,
-    mut cache: LayerCache<'_>,
-    work: &LayerWork<'_>,
-) -> HiddenHbm {
-    let t = 0;
-    let constants = constants(device, stack);
-    let x = Transfer::<Act, Tdma>::new().forward(device, (&input, t));
-    let mut x: Residual = Convert::<f32>::new().forward(device, &x);
-    let first = layer(stack, 0);
-    let mut ahead = stage_heads(device, &first);
-    for l in 0..L {
-        let this = layer(stack, l);
-        let next = layer(stack, (l + 1) % L);
-        let entry = |kind: Kind| kind as usize * L + l;
-        let (w_q, w_k, w_v) = ahead;
-        let mut spread = HiddenHbm::new();
+pub struct Single<R>(PhantomData<fn() -> R>);
 
-        let gain =
-            Transfer::<NormGain, Tdma>::new().forward(device, &this.input_layernorm.weight.tensor);
-        let gains = head_gains::<QStoreS, KvStoreS>(device, &this);
-        let xn = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x, &gain));
-        spread = Transfer::<HiddenHbm, Tdma>::new().forward(device, (spread, t, &xn));
-        let in_q = Transfer::<QueryRows, Tdma>::new().forward(device, (&spread, t));
-        let in_k = apart(device, |device| -> KeyRows {
-            Transfer::<KeyRows, Tdma>::new().forward(device, (&spread, t))
-        });
-        let gain = Transfer::<NormGain, Tdma>::new()
-            .forward(device, &this.post_attention_layernorm.weight.tensor);
-
-        let weights = (
-            ready(device, &constants, entry(Kind::Query), w_q),
-            ready(device, &constants, entry(Kind::Key), w_k),
-            ready(device, &constants, entry(Kind::Value), w_v),
-        );
-        let registers = fill_heads(device, &in_q, &in_k);
-        let (q, k, v) = heads(
-            device,
-            &registers,
-            (&weights.0, &weights.1, &weights.2),
-            entry,
-            &constants,
-            &gains,
-            (rot_low, rot_high, t),
-        );
-        let q_all = Transfer::<QRowsHbm, Tdma>::new().forward(device, (QRowsHbm::new(), t, &q));
-        let k_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (KvRowsHbm::new(), t, &k));
-        let v_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (KvRowsHbm::new(), t, &v));
-
-        cache = Scatter.forward(device, (cache, (&k_all, &v_all), work, l));
-        let history = paged::Retained {
-            pool: Slot {
-                blocks: &*cache.blocks,
-                entry: l * cache.stride,
-            },
-            key: &k_all,
-            value: &v_all,
-            read: &Gather,
-        };
-        let mut w_o = Guest::place();
-        let mut att = QRowsHbm::new();
-        PagedAttn::default().forward(
-            device,
-            (&q_all, &history, work, (&Guest(&this), &mut w_o), &mut att),
-        );
-        // SAFETY: a row's query heads in turn are its features.
-        let att = unsafe { att.reshape::<Chip, m![Reach, QWidth]>() };
-
-        let in_o = Transfer::<OutputRows, Tdma>::new().forward(device, (&att, t));
-        let mut pending = stage_gate_up(device, &this, 0);
-        let w_o = ready(device, &constants, entry(Kind::Output), w_o);
-        let register = Transfer::<OutputTrf, Direct<Sub>>::new().forward(device, &in_o);
-        let o = output(device, &register, (&w_o, &constants, entry(Kind::Output)));
-        let m = add(device, &x, &o);
-        let mn = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&m, &gain));
-        spread = Transfer::<HiddenHbm, Tdma>::new().forward(device, (spread, t, &mn));
-        let in_m = Transfer::<GateRows, Tdma>::new().forward(device, (&spread, t));
-        let register = Transfer::<GateTrf, Direct<Sub>>::new().forward(device, &in_m);
-        let mut inter = InterHbm::<m![1]>::new();
-        #[unroll]
-        for tile in 0..const { InterPart::SIZE / InterTile::SIZE - 1 } {
-            let following = stage_gate_up(device, &this, tile + 1);
-            let held = (
-                ready(device, &constants, entry(Kind::Gate), pending.0),
-                ready(device, &constants, entry(Kind::Up), pending.1),
-            );
-            let product = gated(device, &register, (&held.0, &held.1), entry, &constants);
-            store_inter(device, &mut inter, &product, (0, tile));
-            pending = following;
-        }
-        let mut lowering = stage_down(device, &this, 0);
-        let held = (
-            ready(device, &constants, entry(Kind::Gate), pending.0),
-            ready(device, &constants, entry(Kind::Up), pending.1),
-        );
-        let product = gated(device, &register, (&held.0, &held.1), entry, &constants);
-        let last = const { InterPart::SIZE / InterTile::SIZE - 1 };
-        store_inter(device, &mut inter, &product, (0, last));
-        let in_d: DownRows = inter.to_dm(&mut device.tdma);
-        let register = Transfer::<DownTrf, Direct<Sub>>::new().forward(device, &in_d);
-        let mut lowered = DownOut::<m![1]>::new();
-        #[unroll]
-        for tile in 0..const { DownPart::SIZE / DownTile::SIZE - 1 } {
-            let following = stage_down(device, &this, tile + 1);
-            let held = ready(device, &constants, entry(Kind::Down), lowering);
-            lower(
-                device,
-                &register,
-                (&held, &constants, entry(Kind::Down)),
-                &mut lowered,
-                (0, tile),
-            );
-            lowering = following;
-        }
-        ahead = stage_heads(device, &next);
-        let last = const { DownPart::SIZE / DownTile::SIZE - 1 };
-        let held = ready(device, &constants, entry(Kind::Down), lowering);
-        lower(
-            device,
-            &register,
-            (&held, &constants, entry(Kind::Down)),
-            &mut lowered,
-            (0, last),
-        );
-        let d = Transfer::<Act, Tdma>::new().forward(device, &lowered);
-        x = add(device, &m, &d);
+impl<R> Single<R> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
     }
-    let x: Act = Convert::<bf16>::new().forward(device, &x);
-    Transfer::<HiddenHbm, Tdma>::new().forward(device, (input, t, &x))
+}
+
+impl<R: AxisName> Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Single<R> {
+    type Output = HiddenHbm;
+
+    #[inline]
+    fn forward(
+        &self,
+        device: &mut Device,
+        (stack, input, launch): (&Stack<DEPTH>, HiddenHbm, Launch<'_>),
+    ) -> HiddenHbm {
+        let Launch {
+            rotation,
+            mut cache,
+            work,
+            ..
+        } = launch;
+        let t = 0;
+        let constants = constants(device, stack);
+        let x = Move::<Act<R>>::new().forward(device, (&input, t));
+        let mut x: Residual<R> = Convert::<f32>::new().forward(device, &x);
+        let mut ahead = stage_heads(device, &layer(stack, 0));
+        for l in 0..DEPTH {
+            let this = layer(stack, l);
+            let next = layer(stack, (l + 1) % DEPTH);
+            let steps = Steps::<R>::new(&constants, l);
+            let (w_q, w_k, w_v) = ahead;
+            let mut spread = HiddenHbm::new();
+
+            let gain =
+                Move::<NormGain<R>>::new().forward(device, &this.input_layernorm.weight.tensor);
+            let gains = head_gains(device, &this);
+            let rows = HiddenNorm::new(()).forward(device, (&x, &gain));
+            spread = Move::<HiddenHbm>::new().forward(device, (spread, t, &rows));
+            let query = Move::<QueryRows<R>>::new().forward(device, (&spread, t));
+            let key = apart(device, |device| {
+                Move::<KeyRows<R>>::new().forward(device, (&spread, t))
+            });
+            let gain = Move::<NormGain<R>>::new()
+                .forward(device, &this.post_attention_layernorm.weight.tensor);
+            let weights = (
+                ready(device, &constants, steps.entry(Kind::Query), w_q),
+                ready(device, &constants, steps.entry(Kind::Key), w_k),
+                ready(device, &constants, steps.entry(Kind::Value), w_v),
+            );
+            let rows = steps.fill_heads(device, &query, &key);
+            let (q, k, v) = steps.heads(device, &rows, &weights, &gains, (rotation, t));
+            let q_hbm = Move::<QRowsHbm>::new().forward(device, (QRowsHbm::new(), t, &q));
+            let k_hbm = Move::<KvRowsHbm>::new().forward(device, (KvRowsHbm::new(), t, &k));
+            let v_hbm = Move::<KvRowsHbm>::new().forward(device, (KvRowsHbm::new(), t, &v));
+
+            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), work, l));
+            let history = paged::Retained {
+                pool: Slot {
+                    blocks: &*cache.blocks,
+                    entry: l * cache.stride,
+                },
+                key: &k_hbm,
+                value: &v_hbm,
+                read: &Gather,
+            };
+            let mut w_o = Guest::place();
+            let mut attended = QRowsHbm::new();
+            PagedAttn::default().forward(
+                device,
+                (
+                    &q_hbm,
+                    &history,
+                    work,
+                    (&Guest(&this), &mut w_o),
+                    &mut attended,
+                ),
+            );
+            // SAFETY: a row's query heads in turn are its features.
+            let attended = unsafe { attended.reshape::<Chip, m![Reach, QWidth]>() };
+
+            let rows = Move::<OutputRows<R>>::new().forward(device, (&attended, t));
+            let mut pending = stage_gate_up(device, &this, 0);
+            let w_o = ready(device, &constants, steps.entry(Kind::Output), w_o);
+            let rows = Fill::<OutputTrf<R>>::new().forward(device, &rows);
+            let o = steps.output(device, &rows, &w_o);
+            let middle = steps.add(device, &x, &o);
+            let rows = HiddenNorm::new(()).forward(device, (&middle, &gain));
+            spread = Move::<HiddenHbm>::new().forward(device, (spread, t, &rows));
+            let rows = Move::<GateRows<R>>::new().forward(device, (&spread, t));
+            let rows = Fill::<GateTrf<R>>::new().forward(device, &rows);
+            let mut inter = InterHbm::<R, m![1]>::new();
+            let last = const { InterPart::SIZE / InterTile::SIZE - 1 };
+            #[unroll]
+            for tile in 0..const { InterPart::SIZE / InterTile::SIZE - 1 } {
+                let following = stage_gate_up(device, &this, tile + 1);
+                let weights = (
+                    ready(device, &constants, steps.entry(Kind::Gate), pending.0),
+                    ready(device, &constants, steps.entry(Kind::Up), pending.1),
+                );
+                let product = steps.gated(device, &rows, &weights);
+                steps.store_inter(device, &mut inter, &product, (0, tile));
+                pending = following;
+            }
+            let mut lowering = stage_down(device, &this, 0);
+            let weights = (
+                ready(device, &constants, steps.entry(Kind::Gate), pending.0),
+                ready(device, &constants, steps.entry(Kind::Up), pending.1),
+            );
+            let product = steps.gated(device, &rows, &weights);
+            steps.store_inter(device, &mut inter, &product, (0, last));
+
+            let rows: DownRows<R> = inter.to_dm(&mut device.tdma);
+            let rows = Fill::<DownTrf<R>>::new().forward(device, &rows);
+            let mut down = DownOut::<R, m![1]>::new();
+            let last = const { DownPart::SIZE / DownTile::SIZE - 1 };
+            #[unroll]
+            for tile in 0..const { DownPart::SIZE / DownTile::SIZE - 1 } {
+                let following = stage_down(device, &this, tile + 1);
+                let weight = ready(device, &constants, steps.entry(Kind::Down), lowering);
+                let lowered: Lowered<R> = steps.multiply(device, &rows, &weight, Kind::Down);
+                steps.store_lowered(device, &mut down, &lowered, (0, tile));
+                lowering = following;
+            }
+            ahead = stage_heads(device, &next);
+            let weight = ready(device, &constants, steps.entry(Kind::Down), lowering);
+            let lowered: Lowered<R> = steps.multiply(device, &rows, &weight, Kind::Down);
+            steps.store_lowered(device, &mut down, &lowered, (0, last));
+            let down = Move::<Act<R>>::new().forward(device, &down);
+            x = steps.add(device, &middle, &down);
+        }
+        let x: Act<R> = Convert::<bf16>::new().forward(device, &x);
+        Move::<HiddenHbm>::new().forward(device, (input, t, &x))
+    }
 }

@@ -10,7 +10,7 @@ pub(super) use super::head_gains;
 use super::{
     DownIn, DownPart, DownTile, GatePad, HeadsIn, HeadsPad, HiddenHalf, InterHalf, InterPart,
     InterTile, KeysIn, KeysPad, KvWidth, MlpIn, OPart, OutputIn, OutputPad, slice_layer,
-    stack::{ClInter, ClO, ClQ, Groups, Hidden, Intermediate, QWidth, schedule::Kind},
+    stack::{ClInter, ClO, ClQ, Groups, Hidden, Intermediate, Multiply, QWidth, schedule::Kind},
 };
 use crate::Module;
 use crate::models::decoder::attention::{Head, KvHeads};
@@ -167,22 +167,8 @@ fn factor<C: M, S: M>(
 
 /// More rows than one group: a weight tile restores to BF16 once for all of them.
 pub mod many {
-    use core::marker::PhantomData;
-
-    use furiosa_opt_std::prelude::*;
-
     use super::*;
-    use crate::ops::{
-        linear::{contract::Contract, restore::Restore},
-        method::{Direct, Main},
-    };
-
-    type Weight<C, S, E> = DmTensor<bf16, Chip, C, S, E>;
-    pub type Query = Weight<ClQ, QueryS, QueryE>;
-    pub type Key = Weight<ClQ, KeyS, KeyE>;
-    pub type Output = Weight<ClO, OutputS, OutputE>;
-    pub type Gate = Weight<ClInter, GateS, GateE>;
-    pub type Down = Weight<ClO, DownWS, DownE>;
+    use crate::ops::linear::restore::Restore;
 
     /// The BF16 values of a weight tile, each `code * block scale * tensor scale` rounded once.
     #[inline]
@@ -191,59 +177,24 @@ pub mod many {
         constants: &Constants,
         entry: usize,
         weight: Staged<C, S, E, B>,
-    ) -> Weight<C, S, E> {
+    ) -> DmTensor<bf16, Chip, C, S, E> {
         let factor: VrfTensor<f32, Chip, C, S, m![1 # 8]> = device
             .sub
             .begin(factor::<C, S>(constants, entry))
             .fetch::<m![1], m![1 # 8]>()
             .collect::<m![1], m![1 # 8]>()
             .to_vrf();
-        Restore::<Weight<C, S, E>>::new().forward(
+        Restore::<DmTensor<bf16, Chip, C, S, E>>::new().forward(
             device,
             ((weight.codes.view(), weight.scales.view()), &factor),
         )
-    }
-
-    /// Rows by a restored weight.
-    pub struct Multiply<Dst>(PhantomData<fn() -> Dst>);
-
-    impl<Dst> Multiply<Dst> {
-        pub const fn new() -> Self {
-            Self(PhantomData)
-        }
-    }
-
-    impl<'a, Dst, Rows, W> Module<(&'a Rows, &'a W, &'a Constants, usize)> for Multiply<Dst>
-    where
-        Contract<Dst, Direct<Main>>: Module<(&'a Rows, &'a W), Output = Dst>,
-    {
-        type Output = Dst;
-
-        #[inline]
-        fn forward(
-            &self,
-            device: &mut Device,
-            (rows, weight, _, _): (&'a Rows, &'a W, &'a Constants, usize),
-        ) -> Dst {
-            Contract::<Dst, Direct<Main>>::new().forward(device, (rows, weight))
-        }
     }
 }
 
 /// One group of rows: its partials take the block scales, which costs less than restoring.
 pub mod few {
-    use core::marker::PhantomData;
-
-    use furiosa_opt_std::prelude::*;
-
     use super::*;
     use crate::ops::linear::contract::blocks::ContractBlocks;
-
-    pub type Query = Staged<ClQ, QueryS, QueryE, QueryB>;
-    pub type Key = Staged<ClQ, KeyS, KeyE, KeyB>;
-    pub type Output = Staged<ClO, OutputS, OutputE, OutputB>;
-    pub type Gate = Staged<ClInter, GateS, GateE, GateB>;
-    pub type Down = Staged<ClO, DownWS, DownE, DownB>;
 
     #[inline]
     pub fn ready<C: M, S: M, E: M, B: M>(
@@ -253,15 +204,6 @@ pub mod few {
         weight: Staged<C, S, E, B>,
     ) -> Staged<C, S, E, B> {
         weight
-    }
-
-    /// Rows by codes and their scales.
-    pub struct Multiply<Dst>(PhantomData<fn() -> Dst>);
-
-    impl<Dst> Multiply<Dst> {
-        pub const fn new() -> Self {
-            Self(PhantomData)
-        }
     }
 
     impl<'a, Dst, Rows, C: M, S: M, E: M, B: M>

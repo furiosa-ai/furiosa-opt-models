@@ -8,6 +8,11 @@
 //! - `RowsIn` are the features of a row one slice holds between two projections.
 //! - A `Pad` spreads a projection of few slices over the cluster.
 
+#![allow(
+    clippy::duplicate_mod,
+    reason = "device code is compiled for one size and one weight form at a time"
+)]
+
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -31,16 +36,8 @@ fn normalize_head<T, G>(_: &mut Device, rows: T, _: &G) -> T {
 #[path = "."]
 pub mod llama3_8b {
     #[path = "../dense/mod.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod stack;
     #[path = "../dense/affine.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod weights;
 
     use furiosa_opt_std::prelude::*;
@@ -77,16 +74,8 @@ pub mod llama3_8b {
 #[path = "."]
 pub mod mistral_7b {
     #[path = "../dense/mod.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod stack;
     #[path = "../dense/affine.rs"]
-    #[allow(
-        clippy::duplicate_mod,
-        reason = "device code is compiled for one size at a time"
-    )]
     pub mod weights;
 
     use furiosa_opt_std::prelude::*;

@@ -5,63 +5,69 @@
 //!   sizes; `super` names its [`Size`], its layers and how their weights reach DM.
 //! - Every function that only a device runs is `#[inline]`, or the crate would generate host code for it.
 
-#[path = "entry.rs"]
-pub mod entry;
+#![allow(
+    clippy::duplicate_mod,
+    reason = "device code is compiled for one size and one weight form at a time"
+)]
+
 #[path = "schedule.rs"]
 pub mod schedule;
 #[path = "../serve.rs"]
-#[allow(
-    clippy::duplicate_mod,
-    reason = "device code is compiled for one model's sizes at a time"
-)]
-mod serve;
+pub mod serve;
+
+use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-pub use super::{ForCausalLM, Size};
-use super::{HiddenHalf, InterHalf, weights::Stack};
-use crate::models::decoder::{
-    attention::{Geometry, Head, KvHeads},
-    launch,
+pub use super::{ForCausalLM, Size, weights::Stack};
+use super::{HiddenHalf, InterHalf};
+use crate::Module;
+use crate::models::decoder::attention::KvHeads;
+use crate::ops::{
+    linear::contract::Contract,
+    method::{Direct, Main},
 };
-use crate::ops::attention::geometry;
-use crate::ops::normalization::RmsNorm;
-use crate::specialize::attention::Decode;
-use crate::tensor::{form::Weight, parallel::Chip};
+use crate::tensor::parallel::Chip;
 
-pub type Hidden = <Size as Geometry>::Hidden;
-pub type Intermediate = <Size as Geometry>::Intermediate;
-pub type Groups = <Size as Geometry>::Groups;
-pub type QWidth = <Size as Geometry>::Queries;
-pub type Capacity = launch::Capacity<Size>;
-pub type Reach = <Size as Decode>::Reach;
-pub type Sequences = <Size as Decode>::Sequences;
-pub type Slots = <Size as Decode>::Slots;
-pub type Windows = <Size as Decode>::Windows;
-pub type Waves = launch::Waves<Size>;
-
-pub const DEPTH: usize = <Size as Geometry>::LAYERS;
-pub const EPSILON: usize = <Size as Geometry>::EPSILON;
-pub const SCALE: usize = geometry::scale(Head::SIZE);
+pub use serve::*;
 
 pub type ClQ = m![KvHeads / 4];
 pub type ClO = m![Hidden / HiddenHalf];
 pub type ClInter = m![Intermediate / InterHalf];
 
-pub type Norm<W> = RmsNorm<W, EPSILON, Chip, Weight<m![W], Chip, HbmTensor<bf16, Chip, m![W]>>>;
+/// Rows by a weight tile, with what restoring the tile reads and where the launch holds it.
+pub struct Multiply<Dst>(PhantomData<fn() -> Dst>);
 
-/// Runs a launch's live `rows` through the layers.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn run(
-    device: &mut Device,
-    rows: usize,
-    stack: &Stack<DEPTH>,
-    input: schedule::HiddenHbm,
-    rot_low: &schedule::RotHbm,
-    rot_high: &schedule::RotHbm,
-    cache: schedule::LayerCache<'_>,
-    work: &schedule::LayerWork<'_>,
-) -> schedule::HiddenHbm {
-    schedule::run(device, rows, stack, input, rot_low, rot_high, cache, work)
+impl<Dst> Multiply<Dst> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<'a, Dst, Rows, C: M, S: M, E: M, Constants>
+    Module<(
+        &'a Rows,
+        &'a DmTensor<bf16, Chip, C, S, E>,
+        &'a Constants,
+        usize,
+    )> for Multiply<Dst>
+where
+    Contract<Dst, Direct<Main>>:
+        Module<(&'a Rows, &'a DmTensor<bf16, Chip, C, S, E>), Output = Dst>,
+{
+    type Output = Dst;
+
+    #[inline]
+    fn forward(
+        &self,
+        device: &mut Device,
+        (rows, weight, _, _): (
+            &'a Rows,
+            &'a DmTensor<bf16, Chip, C, S, E>,
+            &'a Constants,
+            usize,
+        ),
+    ) -> Dst {
+        Contract::<Dst, Direct<Main>>::new().forward(device, (rows, weight))
+    }
 }

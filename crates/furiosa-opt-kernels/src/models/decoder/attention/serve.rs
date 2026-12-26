@@ -1,27 +1,105 @@
-//! A launch of a decoder whose module gives the stack's `run`: embedded rows, the layers, the
-//! final norm and the greedy head.
+//! A launch of a decoder whose module gives [`Layers`](super::schedule::Layers): embedded rows, the
+//! layers, the final norm and the greedy head; and the names both schedules give a model's sizes.
 
 use furiosa_opt_std::prelude::*;
 
-use super::{
-    Capacity, DEPTH, EPSILON, ForCausalLM, Hidden, Norm, Size, Slots, run,
-    schedule::{HiddenHbm, RotHbm},
-};
+use super::{ForCausalLM, Size, Stack, schedule::Layers};
 use crate::Module;
-use crate::models::decoder::{attention::Head, launch};
+use crate::models::decoder::{
+    attention::{Geometry, Head, KvHeads},
+    launch,
+};
 use crate::modules::language::{Backbone, Normalized};
 use crate::ops::{
-    attention::full::paged,
+    attention::{full::paged, geometry},
     embedding,
     method::Tdma,
     normalization::{Blocked, Offset, Part, RmsNorm},
     rotary::{
-        self,
+        self, Rotation,
         group::{InputHalf, OutputHalf},
     },
     transfer::Transfer,
 };
-use crate::tensor::{live::Live, parallel::Chip};
+use crate::specialize::attention::Decode;
+use crate::tensor::{
+    cache::Blocks,
+    form::Weight,
+    live::Live,
+    memory::{Hbm, Memory},
+    parallel::Chip,
+    scalar::Value,
+};
+
+pub type Hidden = <Size as Geometry>::Hidden;
+pub type Intermediate = <Size as Geometry>::Intermediate;
+pub type Vocabulary = <Size as Geometry>::Vocabulary;
+pub type Groups = <Size as Geometry>::Groups;
+pub type QWidth = <Size as Geometry>::Queries;
+pub type Capacity = launch::Capacity<Size>;
+pub type Reach = <Size as Decode>::Reach;
+pub type Sequences = <Size as Decode>::Sequences;
+pub type Slots = <Size as Decode>::Slots;
+pub type Windows = <Size as Decode>::Windows;
+pub type Waves = launch::Waves<Size>;
+
+pub const DEPTH: usize = <Size as Geometry>::LAYERS;
+pub const EPSILON: usize = <Size as Geometry>::EPSILON;
+pub const SCALE: usize = geometry::scale(Head::SIZE);
+
+pub type Norm<W, X = Hbm> =
+    RmsNorm<W, EPSILON, Chip, Weight<m![W], Chip, <X as Memory>::Tensor<bf16, Chip, m![W]>>>;
+
+pub type HiddenHbm = HbmTensor<bf16, Chip, m![Capacity, Hidden]>;
+pub type RotHbm = HbmTensor<bf16, Chip, m![Capacity, Head]>;
+pub type LayerCache<'a> = paged::Cache<'a, KvHeads, Head, Reach, Capacity>;
+pub type LayerWork<'a> =
+    paged::Context<'a, Sequences, KvHeads, Groups, Head, Waves, Windows, Capacity>;
+
+/// What [`layers`] reads of a launch's paged attention.
+pub type Work = paged::Work<Sequences, KvHeads, Groups, Head, Waves, Windows>;
+
+/// What a launch's layers read beside their weights and its hidden rows.
+pub struct Launch<'a> {
+    /// The live rows.
+    pub rows: usize,
+    /// The low and the high half of each row's rotation.
+    pub rotation: (&'a RotHbm, &'a RotHbm),
+    pub cache: LayerCache<'a>,
+    pub work: &'a LayerWork<'a>,
+}
+
+/// The device entrypoint of the layer stack alone: the live `rows` of `input` through every layer.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn layers(
+    device: &mut Device,
+    stack: &Stack<DEPTH>,
+    rows: &Value,
+    input: &HiddenHbm,
+    rotation: &Rotation<Head, Chip, Capacity>,
+    blocks: &mut Blocks<KvHeads, Head>,
+    slots: &HbmTensor<i32, Chip, m![Reach]>,
+    work: &Work,
+) -> HiddenHbm {
+    let live = Live::<(), Capacity>::read(rows);
+    let work = work.read::<Capacity>();
+    // The stack updates its rows in place, and a launch may not write its input.
+    let hidden = Transfer::<HiddenHbm, Tdma>::new().forward(device, input);
+    let stride = blocks.tokens.len() / DEPTH;
+    let launch = Launch {
+        rows: live.rows(),
+        rotation: (&rotation.low, &rotation.high),
+        cache: paged::Cache {
+            blocks,
+            slots,
+            rows: live,
+            stride,
+        },
+        work: &work,
+    };
+    Layers.forward(device, (stack, hidden, launch))
+}
 
 axes![RowTile128 = 128];
 
@@ -39,33 +117,27 @@ fn split_rotary(
     type Tile = crate::ops::linear::query::Tile;
     type StageDm =
         DmTensor<bf16, Chip, m![Tile / 64], m![Tile % 64, OutputHalf, Half / 32], m![Half % 32]>;
-    let mut low: HbmTensor<bf16, Chip, m![Slots, Tile, OutputHalf, Half]> = HbmTensor::new();
-    let mut high: HbmTensor<bf16, Chip, m![Slots, Tile, OutputHalf, Half]> = HbmTensor::new();
+    type HalvesHbm = HbmTensor<bf16, Chip, m![Slots, Tile, OutputHalf, Half]>;
+    let (mut low, mut high) = (HalvesHbm::new(), HalvesHbm::new());
     for slot in 0..live.count::<Tile>() {
-        let lo_dm: StageDm = grouped
-            .view()
-            .tile::<m![Slots], 1, m![Slots = 1 # Slots, Tile, OutputHalf, InputHalf, Half]>(slot)
-            .tile::<m![InputHalf], 1, m![
-                Slots = 1 # Slots, Tile, OutputHalf, InputHalf = 1 # InputHalf, Half
-            ]>(0)
-            .to_dm(&mut device.tdma);
-        lo_dm.view().to_hbm_view(
-            &mut device.tdma,
-            low.view_mut()
-                .tile::<m![Slots], 1, m![Slots = 1 #{!} Slots, Tile, OutputHalf, Half]>(slot),
-        );
-        let hi_dm: StageDm = grouped
-            .view()
-            .tile::<m![Slots], 1, m![Slots = 1 # Slots, Tile, OutputHalf, InputHalf, Half]>(slot)
-            .tile::<m![InputHalf], 1, m![
-                Slots = 1 # Slots, Tile, OutputHalf, InputHalf = 1 # InputHalf, Half
-            ]>(1)
-            .to_dm(&mut device.tdma);
-        hi_dm.view().to_hbm_view(
-            &mut device.tdma,
-            high.view_mut()
-                .tile::<m![Slots], 1, m![Slots = 1 #{!} Slots, Tile, OutputHalf, Half]>(slot),
-        );
+        #[unroll]
+        for half in 0..InputHalf::SIZE {
+            let into = if half == 0 { &mut low } else { &mut high };
+            let staged: StageDm = grouped
+                .view()
+                .tile::<m![Slots], 1, m![Slots = 1 # Slots, Tile, OutputHalf, InputHalf, Half]>(
+                    slot,
+                )
+                .tile::<m![InputHalf], 1, m![
+                    Slots = 1 # Slots, Tile, OutputHalf, InputHalf = 1 # InputHalf, Half
+                ]>(half)
+                .to_dm(&mut device.tdma);
+            staged.view().to_hbm_view(
+                &mut device.tdma,
+                into.view_mut()
+                    .tile::<m![Slots], 1, m![Slots = 1 #{!} Slots, Tile, OutputHalf, Half]>(slot),
+            );
+        }
     }
     // SAFETY: `Slots * Tile == Capacity` and `OutputHalf * Half == Head` in contiguous row order.
     unsafe { (low.reshape(), high.reshape()) }
@@ -202,16 +274,13 @@ impl<'i, 'a, 's, 'b>
             rows: live,
             stride,
         };
-        let out = run(
-            &mut *device,
-            live.rows(),
-            &body.layers,
-            hidden,
-            &rot_low,
-            &rot_high,
+        let launch = Launch {
+            rows: live.rows(),
+            rotation: (&rot_low, &rot_high),
             cache,
-            &work_ctx,
-        );
+            work: &work_ctx,
+        };
+        let out = Layers.forward(&mut *device, (&body.layers, hidden, launch));
         let head = normalize_to_blocked(&mut *device, norm, &out, live);
         self.model.lm_head.read(device, &head, selected, tokens);
     }

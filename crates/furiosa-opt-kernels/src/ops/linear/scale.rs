@@ -10,6 +10,10 @@ use crate::ops::pointwise::{Flat, cast::Finite};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::scaled::{Fp8Block, Fp8Channel, NvFp4, ScaleFormat};
 
+mod quantize;
+
+pub use quantize::Quantize;
+
 /// Bitmask clearing the IEEE-754 FP32 sign bit.
 const MAGNITUDE: f32 = f32::from_bits(0x7fff_ffff);
 

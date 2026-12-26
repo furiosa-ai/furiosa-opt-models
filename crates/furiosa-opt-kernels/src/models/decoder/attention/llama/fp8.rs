@@ -4,18 +4,16 @@
 //! - The checkpoint's codes and channel scales load unchanged, and each token's activation is
 //!   scaled at launch, as the checkpoint declares.
 
+#![allow(
+    clippy::duplicate_mod,
+    reason = "device code is compiled for one size and one weight form at a time"
+)]
+
 #[path = "../channel_fp8/mod.rs"]
-#[allow(
-    clippy::duplicate_mod,
-    reason = "device code is compiled for one model's sizes at a time"
-)]
 mod channel;
-#[path = "../channel_fp8/entry.rs"]
-#[allow(
-    clippy::duplicate_mod,
-    reason = "device code is compiled for one model's sizes at a time"
-)]
-pub mod entry;
+// Beside the tree, not inside: a kernel is found by its path, which a private module would hide.
+#[path = "../serve.rs"]
+pub mod serve;
 
 use core::marker::PhantomData;
 
@@ -37,12 +35,6 @@ axes![
     Inter32nd = 448,
     Inter64th = 224
 ];
-
-const SELECTED: schedule::Plan = schedule::Plan {
-    prefetch_weights: true,
-    split_down_input: false,
-    quantize_on_sub: false,
-};
 
 /// The 8B geometry with Llama 3.1's scaled rotary spectrum and position table.
 pub struct Size;

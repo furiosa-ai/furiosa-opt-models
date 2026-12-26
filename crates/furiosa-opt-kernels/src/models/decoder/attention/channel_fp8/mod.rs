@@ -1,18 +1,15 @@
 //! An FP8 (`W8A8`) decoder of separate projections under channel scales: its catalog tree, the
 //! layer [`schedule`] and the launch that runs it.
 //!
-//! - Each model's module includes this one and its entrypoints by path, so device code is
-//!   compiled for that model's sizes; `super` names what differs, its [`Size`], query-key-value stage and [`Plan`].
-//!
-//! [`Plan`]: schedule::Plan
+//! - Each model's module includes this one by path, so device code is compiled for that model's
+//!   sizes; `super` names what differs, its [`Size`] and query-key-value stage.
+
+#![allow(
+    clippy::duplicate_mod,
+    reason = "device code is compiled for one size and one weight form at a time"
+)]
 
 pub mod schedule;
-#[path = "../serve.rs"]
-#[allow(
-    clippy::duplicate_mod,
-    reason = "device code is compiled for one model's sizes at a time"
-)]
-mod serve;
 
 use core::marker::PhantomData;
 
@@ -23,7 +20,7 @@ pub use super::{Inter16th, Inter32nd, Inter64th, InterHalf, Qkv, Size};
 use crate::Named;
 use crate::models::decoder::{
     attention::{
-        self, Geometry, Head, KvHeads, Qwen2Layer,
+        self, Head, KvHeads, Qwen2Layer,
         extra_large::QWidth as ExtraQWidth,
         qwen3::{LmHead, QueryHeads},
     },
@@ -31,14 +28,12 @@ use crate::models::decoder::{
 };
 use crate::modules::{attention::Projection, feedforward::glu::Glu, language};
 use crate::ops::{
-    attention::{full, geometry},
+    attention::full,
     embedding::Embedding,
     index::{gather::Gather, scatter::Scatter},
-    normalization::RmsNorm,
     pointwise::{activation::Silu, add::Add, multiply::Multiply},
     rotary::Rotary,
 };
-use crate::specialize::attention::Decode;
 use crate::tensor::{
     form::Weight,
     memory::{Hbm, Layered, Memory},
@@ -47,21 +42,7 @@ use crate::tensor::{
     scaled::{Fp8Channel, Scaled},
 };
 
-pub type Hidden = <Size as Geometry>::Hidden;
-pub type Intermediate = <Size as Geometry>::Intermediate;
-pub type Vocabulary = <Size as Geometry>::Vocabulary;
-pub type Groups = <Size as Geometry>::Groups;
-pub type QWidth = <Size as Geometry>::Queries;
-pub type Capacity = launch::Capacity<Size>;
-pub type Reach = <Size as Decode>::Reach;
-pub type Sequences = <Size as Decode>::Sequences;
-pub type Slots = <Size as Decode>::Slots;
-pub type Windows = <Size as Decode>::Windows;
-pub type Waves = launch::Waves<Size>;
-
-pub const DEPTH: usize = <Size as Geometry>::LAYERS;
-pub const EPSILON: usize = <Size as Geometry>::EPSILON;
-pub const SCALE: usize = geometry::scale(Head::SIZE);
+pub use super::serve::*;
 
 const _: () = assert!(QueryHeads::<Size>::SIZE * Head::SIZE == ExtraQWidth::SIZE);
 
@@ -112,9 +93,6 @@ pub type DownWeight<X = Hbm> = Scaled<
     Fp8Channel,
 >;
 
-pub type Norm<W, X = Hbm> =
-    RmsNorm<W, EPSILON, Chip, Weight<m![W], Chip, <X as Memory>::Tensor<bf16, Chip, m![W]>>>;
-
 /// The query, key and value projections of a layer.
 pub type Projections<X = Hbm> = Projection<
     Named<"q_proj", QWeight<X>>,
@@ -135,6 +113,8 @@ pub type Layer<X = Hbm> = Qwen2Layer<
     Norm<Hidden, X>,
     Add,
 >;
+
+pub type Stack<const L: usize> = Layer<Layered<L, Hbm>>;
 
 pub type Catalog<X = Hbm> = language::Decoder<
     Named<
@@ -168,23 +148,4 @@ pub struct ForCausalLM<
     >,
 > {
     pub model: Model,
-}
-
-/// Runs a launch's live `rows` through the layers.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn run(
-    device: &mut Device,
-    rows: usize,
-    stack: &Layer<Layered<DEPTH, Hbm>>,
-    input: schedule::HiddenHbm,
-    rot_low: &schedule::RotHbm,
-    rot_high: &schedule::RotHbm,
-    cache: schedule::LayerCache<'_>,
-    work: &schedule::LayerWork<'_>,
-) -> schedule::HiddenHbm {
-    let plan = schedule::Plan::SELECTED;
-    schedule::run(
-        device, rows, stack, input, rot_low, rot_high, cache, work, plan,
-    )
 }

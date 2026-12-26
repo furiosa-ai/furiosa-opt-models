@@ -4,18 +4,16 @@
 //!   blocks of 128. A load folds each output row's blocks into the row's largest scale, and a
 //!   launch scales a token's activation once.
 
+#![allow(
+    clippy::duplicate_mod,
+    reason = "device code is compiled for one size and one weight form at a time"
+)]
+
 #[path = "../channel_fp8/mod.rs"]
-#[allow(
-    clippy::duplicate_mod,
-    reason = "device code is compiled for one model's sizes at a time"
-)]
 mod channel;
-#[path = "../channel_fp8/entry.rs"]
-#[allow(
-    clippy::duplicate_mod,
-    reason = "device code is compiled for one model's sizes at a time"
-)]
-pub mod entry;
+// Beside the tree, not inside: a kernel is found by its path, which a private module would hide.
+#[path = "../serve.rs"]
+pub mod serve;
 
 use furiosa_opt_std::prelude::*;
 
@@ -23,7 +21,7 @@ use crate::models::decoder::{attention::Head, form::BlockScaled};
 use crate::modules::attention::NormalizedQkv;
 use crate::ops::{method::Tdma, normalization::RmsNorm, transfer::Transfer};
 use crate::tensor::{
-    memory::{Hbm, Layered, Memory},
+    memory::{Hbm, Layered},
     parallel::Chip,
 };
 use crate::{Module, Named};
@@ -40,12 +38,6 @@ axes![
     Inter32nd = 384,
     Inter64th = 192
 ];
-
-const SELECTED: schedule::Plan = schedule::Plan {
-    prefetch_weights: true,
-    split_down_input: false,
-    quantize_on_sub: false,
-};
 
 /// The projections, then the norms of each query and key head.
 pub type Qkv<X = Hbm> =

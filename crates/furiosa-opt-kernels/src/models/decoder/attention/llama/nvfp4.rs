@@ -4,16 +4,17 @@
 //! - A slice multiplies few inputs for many outputs, so that a row lands in few slices and fills
 //!   little of their registers.
 
+#![allow(
+    clippy::duplicate_mod,
+    reason = "device code is compiled for one size and one weight form at a time"
+)]
+
 use crate::Named;
 use crate::models::decoder::{
     attention::{self, Geometry, Head, KvHeads, qwen3},
     form, launch,
 };
 #[path = "../dense/mod.rs"]
-#[allow(
-    clippy::duplicate_mod,
-    reason = "device code is compiled for one size at a time"
-)]
 pub mod stack;
 #[path = "../dense/restored.rs"]
 pub mod weights;
