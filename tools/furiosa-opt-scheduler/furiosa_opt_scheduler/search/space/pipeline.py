@@ -23,11 +23,16 @@ class Pipeline:
 
     def memory(self) -> work.Memory | None:
         slots: dict[str, int] = {}
+        aliases: dict[str, str] = {}
         places: dict[str, Placement] = {}
         dm = local = trf = vrf = scratch = 0
         for row in self.rows:
             op = row.op
             count = self.buffers(op)
+            if op.kind == Kind.VIEW:
+                src = op.inputs[0]
+                aliases[op.outputs[0]] = aliases.get(src, src)
+                count = 0
             for p in (*row.inputs, *row.outputs):
                 if places.setdefault(p.tensor.id, p) != p:
                     return None
@@ -98,6 +103,12 @@ class Pipeline:
                 op = row.op
                 window = op.phase == "window" and phase == "body" and trip % self.batch == 0
                 if op.phase != phase and not window:
+                    continue
+                if op.kind == Kind.VIEW:
+                    src, dst = op.inputs[0], op.outputs[0]
+                    writers[dst] = writers.get(src, ())
+                    if src in last:
+                        last[dst] = last[src]
                     continue
                 seq = op.sequence
                 if isinstance(seq, mp.Shift):

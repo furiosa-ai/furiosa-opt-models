@@ -39,7 +39,7 @@ class Choices:
                     p.dm
                     if p.memory != Mem.HBM or op.kind == Kind.TRANSFER
                     else p.slices * p.per_slice
-                    for p in row
+                    for p in (inputs if op.kind == Kind.VIEW else row)
                 )
                 resources = Resources.measure(items, self.limits.machine, peak)
                 for seq in sequences:
@@ -60,6 +60,11 @@ class Choices:
         op = self.op
         machine = self.limits.machine
         out = outputs[0]
+
+        if op.kind == Kind.VIEW:
+            if inputs[0].contains(out, op.offsets):
+                yield Method.IDENTITY, (), {}
+            return
 
         ports = {p.tensor.id: p for p in (*inputs, *outputs)}
 

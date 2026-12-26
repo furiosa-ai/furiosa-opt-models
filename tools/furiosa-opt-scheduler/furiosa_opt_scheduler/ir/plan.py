@@ -4,7 +4,7 @@ import math
 from enum import StrEnum
 from typing import Annotated, Generic, Literal, Self, TypeAlias, TypeVar
 
-from pydantic import AfterValidator, Field, PositiveInt, model_validator
+from pydantic import AfterValidator, Field, NonNegativeInt, PositiveInt, model_validator
 
 from . import mapping as mp
 from .schema import StrictModel
@@ -38,6 +38,7 @@ class Kind(StrEnum):
     POINTWISE = "Pointwise"
     TRANSFER = "Transfer"
     INDEX = "Index"
+    VIEW = "View"
 
 
 class Method(StrEnum):
@@ -144,6 +145,7 @@ class Op(StrictModel, Generic[State]):
     port_partitions: dict[Name, Partition] = Field(default_factory=dict)
     strip: Factors = Field(default_factory=dict)
     windows: dict[Name, Name] = Field(default_factory=dict)
+    offsets: dict[Name, NonNegativeInt] = Field(default_factory=dict)
 
 
 class Capture(StrictModel):
@@ -180,6 +182,29 @@ class Plan(StrictModel, Generic[State]):
                 raise PlanError(f"{op.id}: unknown or forward reference")
             if not (op.ports.keys() | op.routes.keys()) <= set(op.inputs):
                 raise PlanError(f"{op.id}: unknown port")
+            if op.kind == Kind.VIEW:
+                parent, child = tensors[op.inputs[0]], tensors[op.outputs[0]]
+                if (
+                    self.capture
+                    or len(op.inputs) != 1
+                    or len(op.outputs) != 1
+                    or op.carry
+                    or op.ports
+                    or op.routes
+                    or op.port_partitions
+                    or op.strip
+                    or op.sfu
+                    or op.linear != 1
+                    or parent.dtype != child.dtype
+                    or not (child.axes.keys() | op.offsets.keys()) <= parent.axes.keys()
+                    or any(
+                        op.offsets.get(a, 0) + child.axes.get(a, 1) > n
+                        for a, n in parent.axes.items()
+                    )
+                ):
+                    raise PlanError(f"{op.id}: invalid sub-tensor view")
+            elif op.offsets:
+                raise PlanError(f"{op.id}: offsets require a view")
             for storage, view in op.windows.items():
                 if (
                     op.kind != Kind.INDEX

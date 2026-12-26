@@ -214,3 +214,29 @@ def test_group_overlap() -> None:
     replay = simulate_fluid(graph, Machine(), priorities)
     assert isinstance(replay, Ok)
     assert best.proof.us == pytest.approx(replay.value[1].midpoint.microseconds)
+
+
+def test_view_lifetime() -> None:
+    """The parent slot remains live through a slice read, with no extra copy or allocation."""
+    plan = stream(2, view=True)
+    rows = Table.of(plan).groups[0][0].rows
+    pipeline = Pipeline(rows, 2, Limits(Machine()))
+    memory = pipeline.memory()
+    assert memory and memory.dm == 5 * 256
+    graph, _ = pipeline.graph(memory)
+    assert len(graph.events) == 5 and (0, 1) in graph.edges and (1, 2) in graph.edges
+    assert sum(isinstance(e.item, work.Hbm) for e in graph.events) == 2
+    solve(plan).verify(plan)
+
+
+def test_invalid_view() -> None:
+    """A view must fit its parent and be contiguous in each slice."""
+    data = json.loads(stream(2, view=True).model_dump_json())
+    data["ops"][1]["offsets"] = {"part": 2}
+    with pytest.raises(ValidationError):
+        Plan[Undecided].model_validate_json(json.dumps(data))
+    data["ops"][1]["offsets"] = {"part": 0}
+    for tensor in data["tensors"][:2]:
+        tensor["partitions"] = [{"order": ["m", "k", "part"]}]
+    with pytest.raises(PlanError):
+        solve(Plan[Undecided].model_validate_json(json.dumps(data)))
