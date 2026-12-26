@@ -1,3 +1,5 @@
+from ortools.sat.python import cp_model
+
 from ...structures.cycle import Cycle, PlanError
 
 __all__ = ["Unresolved", "separate"]
@@ -8,13 +10,55 @@ class Unresolved(PlanError):
 
 
 def separate(cycle: Cycle, paths: dict[str, dict[str, int]], ii: int) -> dict[str, int] | None:
-    """Split a violated cyclic interval into the two possible precedence constraints."""
+    """Decide which periodic copies are adjacent before choosing individual starts."""
     jobs = cycle.jobs
     names = list(jobs)
     horizon = (cycle.depth + 1) * ii
     pairs = [
         (a, b) for i, a in enumerate(names) for b in names[:i] if jobs[a].locks & jobs[b].locks
     ]
+    model = cp_model.CpModel()
+    starts = {n: model.new_int_var(0, horizon - 1, n) for n in names}
+    for src, distances in paths.items():
+        for dst, delay in distances.items():
+            if src != dst:
+                model.add(starts[dst] >= starts[src] + delay)
+    # Each start must lie between the end of one conflicting copy and the next copy's start.
+    gaps: list[cp_model.IntVar] = []
+    for a, b in pairs:
+        gap = model.new_int_var(-cycle.depth - 1, cycle.depth, "")
+        gaps.append(gap)
+        model.add_linear_constraint(
+            starts[a] - starts[b] - gap * ii, jobs[b].duration, ii - jobs[a].duration
+        )
+    slots: dict[str, cp_model.IntVar] = {}
+    for n in names:
+        if not any(n in pool.sizes for pool in cycle.pools):
+            continue
+        users = {m: max(j.deps[n], int(n in j.previous)) for m, j in jobs.items() if n in j.deps}
+        limit = cycle.depth + 2 + max(users.values(), default=0)
+        copies = model.new_int_var(1, limit, n)
+        slots[n] = copies
+        for m, d in users.items():
+            model.add(starts[m] + jobs[m].duration <= starts[n] + (copies - d) * ii)
+    for pool in cycle.pools:
+        if pool.sizes:
+            model.add(sum(slots[n] * size for n, size in pool.sizes.items()) <= pool.capacity)
+    model.add_decision_strategy(gaps, cp_model.CHOOSE_MIN_DOMAIN_SIZE, cp_model.SELECT_MEDIAN_VALUE)
+    model.add_decision_strategy(
+        list(slots.values()), cp_model.CHOOSE_FIRST, cp_model.SELECT_MIN_VALUE
+    )
+    solver = cp_model.CpSolver()
+    solver.parameters.num_workers = 1
+    solver.parameters.max_deterministic_time = 10
+    solver.parameters.cp_model_presolve = False
+    solver.parameters.linearization_level = 0
+    solver.parameters.search_branching = cp_model.FIXED_SEARCH
+    status = solver.solve(model)
+    if status == cp_model.OPTIMAL:
+        return {n: solver.value(s) for n, s in starts.items()}
+    if status == cp_model.INFEASIBLE:
+        return None
     pending = [paths]
     for _ in range(1 << 16):
         if not pending:
