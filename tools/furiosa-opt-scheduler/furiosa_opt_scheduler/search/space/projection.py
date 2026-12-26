@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from math import gcd, prod
 
-from ...ir.plan import Factors, Kind, Layout, Partition, Plan, Tensor, Undecided
+from ...ir.plan import Collective, Factors, Kind, Layout, Partition, Plan, Tensor, Undecided
 from ...ir.work import MemorySpace as Mem
 from .legality import DM_ALIGNMENT_BYTES, Limits, Placement
 
@@ -52,7 +52,7 @@ class Projection:
                 sizes[a] //= count
         chip = self.limits.machine.chip
         shared = [a for a in sizes if a in self.common and sizes[a] % chip.clusters == 0]
-        for axis in shared or [""]:
+        for axis in [loop.cluster] if loop.cluster else shared or [""]:
             for reverse in (False, True):
                 yield from self.project(sizes, axis, reverse)
 
@@ -61,7 +61,7 @@ class Projection:
         chip = self.limits.machine.chip
         loop = plan.loops[0]
         inner = loop.axis
-        scan = any(o.carry for o in plan.ops)
+        recurrent = any(o.monoid and o.monoid.op == "OnlineSoftmax" for o in plan.ops)
         slices = chip.cluster.pe.slices * chip.cluster.pes
         rows = chip.cluster.pe.tu.dpe.mac_rows
         tensors = {t.id: t for t in plan.tensors}
@@ -74,11 +74,18 @@ class Projection:
         outer = [a for a in sizes if a in self.common and a != axis]
         stripe = next((a for a in outer if sizes[a] % slices == 0), None)
         fan = slices // rows
+        scattered = {o.outputs[0] for o in plan.ops if o.collective == Collective.REDUCE_SCATTER}
         for t in plan.tensors:
             if t.space:
                 continue
             shape = {a: sizes[a] for a in t.axes}
             split = {a: n for a, n in self.split.items() if a in shape}
+            if t.id in scattered:
+                dim = next((a for a, n in reversed(t.axes.items()) if n % plan.chips == 0), None)
+                if not dim or shape[dim] % plan.chips:
+                    return
+                split = {dim: plan.chips}
+                shape[dim] //= plan.chips
             if t.memory == Mem.HBM:
                 partition[t.id] = Partition(chip=split)
                 continue
@@ -89,14 +96,14 @@ class Projection:
                 cluster = {"_": chip.clusters}
             lane: Factors = {}
             sl: Factors = {}
-            if scan and stripe and inner in shape and sizes[inner] % fan == 0:
+            if recurrent and stripe and inner in shape and sizes[inner] % fan == 0:
                 if stripe in shape:
                     sl = {stripe: rows, inner: fan}
                 else:
                     sl = {"_": rows, inner: fan}
                     if t.id in regs:
                         lane = {inner: rows}
-            elif scan and stripe and stripe in shape:
+            elif recurrent and stripe and stripe in shape:
                 sl = {stripe: slices}
             else:
                 count = slices
@@ -138,7 +145,7 @@ class Projection:
                         )
             if ports:
                 ops[i] = op.model_copy(update={"port_partitions": ports})
-        vectors = {Kind.POINTWISE, Kind.REDUCE, Kind.INDEX}
+        vectors = {Kind.POINTWISE, Kind.REDUCE, Kind.GATHER, Kind.ROUTE, Kind.SCATTER}
         flexible = {
             t.id
             for t in plan.tensors
