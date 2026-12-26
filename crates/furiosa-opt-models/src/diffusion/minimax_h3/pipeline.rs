@@ -11,7 +11,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::{Chips, Cond
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{Capacity, PARTS, Plan};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::request::Envelope;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    audio as model_audio, denoiser as model_denoiser, video as model_video,
+    audio as model_audio, video as model_video,
 };
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};
@@ -57,14 +57,20 @@ impl<
         let weights::Prepared {
             inputs,
             denoiser: host_denoiser,
+            joint: host_joint,
             video: host_video,
             audio: host_audio,
             text,
         } = prepared;
         let denoiser_weights = Arc::new(device.with_device(|device| {
-            upload::<model_denoiser::Denoiser>(&host_denoiser, device).map_err(load_error_to_io)
+            upload::<weights::Denoiser>(&host_denoiser, device).map_err(load_error_to_io)
         })?);
         drop(host_denoiser);
+        let joint = host_joint
+            .iter()
+            .map(|block| device.with_device(|device| block.upload(device)))
+            .collect::<io::Result<Vec<_>>>()?;
+        drop(host_joint);
         let video_weights = Arc::new(device.with_device(|device| {
             upload::<model_video::Decoder>(&host_video, device).map_err(load_error_to_io)
         })?);
@@ -74,7 +80,7 @@ impl<
         })?);
         drop(host_audio);
         let conditioner = Conditioner::new(Arc::clone(&denoiser_weights), device.clone())?;
-        let denoiser = denoiser::Denoiser::new(denoiser_weights, device.clone())?;
+        let denoiser = denoiser::Denoiser::new(denoiser_weights, joint, device.clone())?;
         let video = video::Decoder::new(video_weights, device.clone())?;
         let audio = audio::Decoder::new(audio_weights, device.clone())?;
         let reserved = device.with_device(|device| {

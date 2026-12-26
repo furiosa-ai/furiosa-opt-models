@@ -4,13 +4,12 @@
 use super::{
     flight::{self, Flight},
     kernel,
+    weights::Denoiser,
 };
-use crate::Hbm;
 use crate::checkpoint::borrow;
 use crate::diffusion::{SharedDevice, block_on};
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    denoiser::Denoiser,
     embeddings::{self, Chips, Condition as Encoded, Width},
     packing::{Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Plan},
     transformer,
@@ -37,14 +36,14 @@ pub(super) struct Text<T: AxisName> {
 
 /// An internal view. External component views additionally retain the complete pipeline owner.
 pub(super) struct Conditioner<const N: usize, T: AxisName> {
-    model: Arc<Denoiser<Hbm>>,
+    model: Arc<Denoiser>,
     device: SharedDevice,
     shape: std::marker::PhantomData<T>,
 }
 
 impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     /// Validates text capacity and primes conditioning entries for already uploaded denoiser weights.
-    pub(super) fn new(model: Arc<Denoiser<Hbm>>, device: SharedDevice) -> io::Result<Self> {
+    pub(super) fn new(model: Arc<Denoiser>, device: SharedDevice) -> io::Result<Self> {
         let capacity = Capacity::new(N)?;
         if N > DEFAULT_MAX_TEXT
             || !N.is_multiple_of(64)

@@ -10,6 +10,7 @@ mod cache;
 mod condition;
 mod denoiser;
 mod flight;
+mod joint;
 mod kernel;
 mod layout;
 mod memory;

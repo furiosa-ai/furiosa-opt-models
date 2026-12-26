@@ -3,15 +3,19 @@
 use super::{
     cache, condition,
     flight::{self, Flight},
-    kernel, request,
+    kernel, request, weights,
 };
 use crate::Hbm;
 use crate::checkpoint::borrow;
-use crate::diffusion::SharedDevice;
+use crate::diffusion::{Completion, SharedDevice};
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{self as model, DEPTH},
     embeddings::{Chips, Latent, Patch, Width},
+    joint_v2::{
+        BlockWeights, EmbeddedTimeHbm, HIDDEN_BYTES, HiddenHbm, PackedHbm, TimeHbm, h3_v2_enter,
+        h3_v2_leave, h3_v2_prod,
+    },
 };
 use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_std::prelude::*;
@@ -44,28 +48,40 @@ impl<R: AxisName, K: AxisName, T: AxisName, A, V> State<R, K, T, A, V> {
 }
 
 pub(super) struct Denoiser<R, K, T, A, V> {
-    model: Arc<model::Denoiser<Hbm>>,
+    model: Arc<weights::Denoiser>,
+    joint: Vec<BlockWeights>,
     device: SharedDevice,
     shape: std::marker::PhantomData<(R, K, T, A, V)>,
 }
 
 type Hidden<R> = HbmTensor<bf16, Chips, m![R, Width]>;
 
-/// Caller-owned embedded timesteps, kept live by the step's workspace.
-pub(super) struct TimeBuffer(HbmBuffer);
+/// Launches of the block chain: one regroups the rows for the blocks and one returns them.
+pub(super) const CHAIN: usize = DEPTH + 2;
+
+/// Caller-owned timesteps, embedded and then activated for the blocks, kept live by the step's
+/// workspace.
+pub(super) struct TimeBuffer {
+    embedded: HbmBuffer,
+    active: HbmBuffer,
+}
 
 impl TimeBuffer {
     /// Allocate FP32 storage for the two embedded timesteps on the pipeline's chips.
     pub(super) fn allocate(device: &mut Device) -> io::Result<Self> {
-        kernel::EmbeddedTime::alloc(device)
-            .map(HbmTensor::into_buffer)
-            .map(Self)
-            .map_err(io::Error::other)
+        Ok(Self {
+            embedded: kernel::EmbeddedTime::alloc(device)
+                .map_err(io::Error::other)?
+                .into_buffer(),
+            active: TimeHbm::alloc(device)
+                .map_err(io::Error::other)?
+                .into_buffer(),
+        })
     }
 
-    /// Borrow the allocation for a fresh per-launch typed alias.
+    /// Borrow the embedded timesteps for a fresh per-launch typed alias.
     pub(super) fn buffer(&self) -> &HbmBuffer {
-        &self.0
+        &self.embedded
     }
 }
 
@@ -85,13 +101,13 @@ pub(super) struct EmbeddingSlots<'a, S, A: AxisName, V: AxisName> {
     pub(super) time: &'a mut TimeBuffer,
 }
 
-/// Borrowed row slots for one block, selected while the device lock is held.
+/// Borrowed row slots for one launch of the chain, selected while the device lock is held.
 pub(super) struct BlockSlots<'a, S> {
     /// Request metadata retained by the flight.
     pub(super) state: &'a S,
-    /// Hidden rows read by this block.
+    /// Hidden rows read by this launch.
     pub(super) input: &'a HbmBuffer,
-    /// Embedded timesteps read by this block.
+    /// Timesteps the chain activates once and every block reads.
     pub(super) time: &'a TimeBuffer,
     /// Separate hidden-row destination reused by the ordered block chain.
     pub(super) output: &'a mut HbmBuffer,
@@ -120,7 +136,11 @@ impl<
 > Denoiser<R, K, T, A, V>
 {
     /// Primes common and TeaCache denoising entries on `device` for already uploaded weights.
-    pub(super) fn new(model: Arc<model::Denoiser<Hbm>>, device: SharedDevice) -> io::Result<Self> {
+    pub(super) fn new(
+        model: Arc<weights::Denoiser>,
+        joint: Vec<BlockWeights>,
+        device: SharedDevice,
+    ) -> io::Result<Self> {
         device.with_device(|device| {
             Loadable::<(
                 &mut Device,
@@ -131,15 +151,9 @@ impl<
                 ),
             )>::load(kernel::embed, device)
             .map_err(io::Error::other)?;
-            Loadable::<(
-                &mut Device,
-                &kernel::Block<'_, '_>,
-                (
-                    (Hidden<R>, &kernel::EmbeddedTime),
-                    &request::Inputs<R, K, T, A, V>,
-                ),
-            )>::load(kernel::block, device)
-            .map_err(io::Error::other)?;
+            h3_v2_enter.load(device).map_err(io::Error::other)?;
+            h3_v2_prod.load(device).map_err(io::Error::other)?;
+            h3_v2_leave.load(device).map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
                 &kernel::Heads<'_, '_>,
@@ -153,6 +167,7 @@ impl<
         })?;
         Ok(Self {
             model,
+            joint,
             device,
             shape: std::marker::PhantomData,
         })
@@ -176,8 +191,8 @@ impl<
         let workspace = self
             .device
             .with_device(|device| Workspace::allocate(device, state, times, video, audio))?;
-        // One embedding, DEPTH blocks and one completion retained with each of two head outputs.
-        let mut flight = Flight::new(workspace, DEPTH + 3);
+        // One embedding, the block chain and one completion retained with each of two head outputs.
+        let mut flight = Flight::new(workspace, CHAIN + 3);
         self.submit_embeddings(&mut flight, |work| EmbeddingSlots {
             state: work.state.as_ref(),
             timesteps: &work.times,
@@ -202,7 +217,7 @@ impl<
         })?;
         self.submit_heads(&mut flight, |work| HeadSlots {
             state: work.state.as_ref(),
-            input: &work.hidden[DEPTH % 2],
+            input: &work.hidden[CHAIN % 2],
             time: &work.time,
             video: &mut work.velocities.0,
             audio: &mut work.velocities.1,
@@ -250,15 +265,17 @@ impl<
         })
     }
 
-    /// Submit all blocks in layer order using their selected input, time and output slots.
+    /// Submit the chain in order using its selected input, time and output slots: the rows' way
+    /// into the blocks' layout, all blocks, and the way back.
     pub(super) fn submit_blocks<W>(
         &self,
         flight: &mut Flight<W>,
         mut slots: impl for<'a> FnMut(usize, &'a mut W) -> BlockSlots<'a, State<R, K, T, A, V>>,
     ) -> io::Result<()> {
-        for at in 0..DEPTH {
+        // The blocks' rows take the front of a slot, which holds the packed rows' larger capacity.
+        let grouped = |slot: &HbmBuffer| alias(slot, ..HIDDEN_BYTES);
+        for at in 0..CHAIN {
             self.device.with_device(|device| {
-                let model = borrow::<model::Block>(&self.model.blocks.layers[at]);
                 let accepted = {
                     let BlockSlots {
                         state,
@@ -266,16 +283,33 @@ impl<
                         time,
                         output,
                     } = slots(at, flight.held_mut());
-                    let input: Hidden<R> = alias(input, ..)?;
-                    let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
-                    let mut output: Hidden<R> = alias(output, ..)?;
-                    flight::submit_into(
-                        device,
-                        kernel::Block { model: &model },
-                        kernel::block,
-                        ((input, &time), &state.request.inputs),
-                        &mut output,
-                    )?
+                    let request = &state.request.joint;
+                    let submitted = if at == 0 {
+                        let input: PackedHbm = alias(input, ..)?;
+                        let embedded: EmbeddedTimeHbm = alias(&time.embedded, ..)?;
+                        let mut output: (HiddenHbm, TimeHbm) =
+                            (grouped(output)?, alias(&time.active, ..)?);
+                        launch(h3_v2_enter, (device, request, &input, &embedded))
+                            .output(&mut output)
+                            .submit()
+                            .accepted()
+                    } else if let Some(weights) = self.joint.get(at - 1) {
+                        let input: HiddenHbm = grouped(input)?;
+                        let time: TimeHbm = alias(&time.active, ..)?;
+                        let mut output: HiddenHbm = grouped(output)?;
+                        launch(h3_v2_prod, (device, weights, request, &input, &time))
+                            .output(&mut output)
+                            .submit()
+                            .accepted()
+                    } else {
+                        let input: HiddenHbm = grouped(input)?;
+                        let mut output: PackedHbm = alias(output, ..)?;
+                        launch(h3_v2_leave, (device, request, &input))
+                            .output(&mut output)
+                            .submit()
+                            .accepted()
+                    };
+                    Arc::new(Completion::new(submitted.map_err(io::Error::other)?))
                 };
                 flight.submitted(accepted);
                 Ok(())
@@ -326,7 +360,7 @@ impl<
         call: impl for<'m, 'w> FnOnce(&mut Device, &'m model::Block<&'w Hbm>) -> io::Result<O>,
     ) -> io::Result<O> {
         self.device.with_device(|device| {
-            let first = borrow::<model::Block>(&self.model.blocks.layers[0]);
+            let first = borrow::<model::Block>(&self.model.blocks);
             call(device, &first)
         })
     }

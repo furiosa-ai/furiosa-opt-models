@@ -3,12 +3,12 @@
 use super::super::flight;
 use super::{
     Denoiser, Flight, Hidden, Retained, Statistics, Workspace,
-    denoiser::{self, Audio, BlockSlots, EmbeddingSlots, HeadSlots, Times, Video},
+    denoiser::{self, Audio, BlockSlots, CHAIN, EmbeddingSlots, HeadSlots, Times, Video},
     kernel, rows, stage,
 };
 use crate::diffusion::{Completion, block_on};
 use crate::tensor::alias;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{denoiser::DEPTH, embeddings::Chips};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};
 
@@ -47,9 +47,9 @@ impl<
         let workspace = self.device().with_device(|device| {
             Workspace::allocate(device, state, Arc::clone(&cache), times, video, audio)
         })?;
-        // One embedding, modulation, norm, optional L1, DEPTH blocks, residual, probe copy
+        // One embedding, modulation, norm, optional L1, the block chain, residual, probe copy
         // and two head-output records. The flight owns the cache even if this future is dropped.
-        let mut flight = Flight::new(workspace, DEPTH + 10);
+        let mut flight = Flight::new(workspace, CHAIN + 10);
 
         self.submit_embeddings(&mut flight, |work| EmbeddingSlots {
             state: work.state.as_ref(),
@@ -176,7 +176,7 @@ impl<
             })?;
             self.device().with_device(|device| {
                 let work = flight.held_mut();
-                let result: Hidden<R> = alias(&work.hidden[(DEPTH - 1) % 2], ..)?;
+                let result: Hidden<R> = alias(&work.hidden[(CHAIN - 1) % 2], ..)?;
                 let embedded: Hidden<R> = alias(&work.embedded, ..)?;
                 let mut residual: Hidden<R> = alias(&work.cache.residual, ..)?;
                 let accepted = Arc::new(
@@ -197,7 +197,7 @@ impl<
                 flight.submitted(accepted);
                 Ok(())
             })?;
-            (DEPTH - 1) % 2
+            (CHAIN - 1) % 2
         } else {
             // This branch is reachable only with a completed previous residual.
             self.device().with_device(|device| {
