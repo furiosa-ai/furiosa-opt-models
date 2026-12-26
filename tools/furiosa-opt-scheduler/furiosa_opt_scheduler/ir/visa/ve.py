@@ -168,6 +168,7 @@ class RawVauArgs(InputModel):
     """Parsed `ve_args.vau` pipeline stages: linear clusters, SFU/dividers, and reductions."""
 
     input_shape: RawVauShape | None = None
+    input_element_type: str = ""
     fp_div: RawVauOp | None = None
     float_cluster: tuple[RawVauOp, ...] = ()
     clip_cluster: tuple[RawVauOp, ...] = ()

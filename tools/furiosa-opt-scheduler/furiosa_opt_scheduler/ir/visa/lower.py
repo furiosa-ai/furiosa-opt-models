@@ -71,11 +71,12 @@ def lower_op_strict(
             if args.updates_shape is None or total_b <= 0:
                 return Ok(())
             pl = Placement.of(args.updates_shape)
+            reqs = args.indices_shape.elements()[0] if args.indices_shape is not None else 0
             ax = shape_axes(args.updates_shape, args.indices_shape)
             ch = resolve_dma_engine(eng, wk.Engine.TDMA)
             return Ok((wk.Hbm(
                 origin, total_b, max(slice_b, 1), wk.HbmDirection.WRITE, ch,
-                pl.clusters, pl.pes, pl.slices, axes=ax,
+                pl.clusters, pl.pes, pl.slices, requests=reqs or None, axes=ax,
             ),))  # fmt: skip
         case VisaOpKind.STO_TRF | VisaOpKind.STO_VRF:
             src = args.fetch or args.fetch_args or args

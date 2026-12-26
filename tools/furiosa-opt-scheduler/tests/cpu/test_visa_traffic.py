@@ -18,10 +18,11 @@ from test_visa_program import (
 
 from furiosa_opt_scheduler.cli.direct import DirectOpts
 from furiosa_opt_scheduler.cost.visa_events import build_event_graph
+from furiosa_opt_scheduler.ir.mapping import Scalar
 from furiosa_opt_scheduler.ir.visa.program import ProgCmd
 from furiosa_opt_scheduler.ir.visa.schema import RawTensorOp
 from furiosa_opt_scheduler.ir.visa.tu import lower_tu
-from furiosa_opt_scheduler.ir.work import Dpe, Engine, Hbm, Link, LinkKind
+from furiosa_opt_scheduler.ir.work import Dpe, Engine, Hbm, Link, LinkKind, Te, Ve
 from furiosa_opt_scheduler.result import Err, Ok
 
 
@@ -139,3 +140,43 @@ def test_unique_store() -> None:
     (event,) = graph.value.events
     assert isinstance(event.item, Hbm)
     assert (event.item.bytes_count, event.item.replicas) == (256, 1)
+
+
+def test_transpose_access() -> None:
+    shape = {"mappings": {"InSlice": W, "Access": modulo(W, 16)}}
+    op = RawTensorOp.model_validate(
+        {"args": {"transpose_args": {"te_input_shape": shape, "element_type": "Float8e4m3"}}}
+    )
+    (item,) = lower_tu(op, "transpose")
+    assert isinstance(item, Te)
+    assert item.slice_bytes == 2048 * 16
+
+
+def test_indexed_write() -> None:
+    scatter = {
+        "args": {"indices_shape": DRAM, "updates_shape": MAIN, "element_type": "RawInt32"},
+        "table": 1,
+        "indices": 2,
+        "updates": 3,
+        "result": 4,
+    }
+    graph = build_event_graph(parsed(document([stmt({"TensorOp": {"DmaScatter": scatter}})])), {})
+    assert isinstance(graph, Ok)
+    (event,) = graph.value.events
+    assert isinstance(event.item, Hbm)
+    assert event.item.requests == 2048
+
+
+def test_cast_width() -> None:
+    op = RawTensorOp.model_validate(
+        {
+            "args": {
+                "output_shape": MAIN,
+                "output_element_type": "Bfloat16",
+                "ve_args": {"vau": {"input_element_type": "Float32"}},
+            }
+        }
+    )
+    (item,) = lower_tu(op, "cast")
+    assert isinstance(item, Ve)
+    assert (item.dtype, item.commit_bytes) == (Scalar.F32, 8)

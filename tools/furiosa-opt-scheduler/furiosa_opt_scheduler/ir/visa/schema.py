@@ -61,10 +61,20 @@ class VisaAxisLevel(StrEnum):
     IN_SLICE, ELEMENT, PACKET, TIME, LANE = "InSlice", "Element", "Packet", "Time", "Lane"
     TRF_MAC_ROWS, CHIP, CLUSTER = "TrfMacRows", "Chip", "Cluster"
     PARTITIONING, SLICE = "Partitioning", "Slice"
+    ACCESS = "Access"
 
 
-IN_SLICE_AXES = frozenset({VisaAxisLevel.IN_SLICE, VisaAxisLevel.ELEMENT, VisaAxisLevel.PACKET,
-    VisaAxisLevel.TIME, VisaAxisLevel.LANE, VisaAxisLevel.TRF_MAC_ROWS})  # fmt: skip
+IN_SLICE_AXES = frozenset(
+    {
+        VisaAxisLevel.IN_SLICE,
+        VisaAxisLevel.ELEMENT,
+        VisaAxisLevel.PACKET,
+        VisaAxisLevel.TIME,
+        VisaAxisLevel.LANE,
+        VisaAxisLevel.TRF_MAC_ROWS,
+        VisaAxisLevel.ACCESS,
+    }
+)
 SLICE_AXES = frozenset({VisaAxisLevel.CLUSTER, VisaAxisLevel.PARTITIONING, VisaAxisLevel.SLICE})
 VisaOpField = Annotated[VisaOpKind | str, Field(union_mode="left_to_right")]
 VisaRegionField = Annotated[VisaRegion | str, Field(union_mode="left_to_right")]

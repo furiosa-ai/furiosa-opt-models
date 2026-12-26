@@ -87,8 +87,8 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
     if va is not None and ve_active:
         sig_sh = va.signature.input_shape if va.signature else None
         fb_ops = elems_of(sig_sh or args.output_shape)
-        o_et = args.output_element_type
-        ve_dt = parse_dtype(o_et) if o_et else Scalar.BF16
+        output = Scalar.parse_or(args.output_element_type, Scalar.BF16)
+        ve_dt = Scalar.parse_or(va.vau.input_element_type, output) if va.vau else output
         v_tot, v_sl, sfu_n, red_n, lin_n = (
             va.vau.profile() if va.vau is not None else (0, 0, 0, 0, 1)
         )
@@ -106,7 +106,7 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                 linear_stages=lin_n,
                 axes=shape_axes(sig_sh, args.output_shape),
                 commit_bytes=(
-                    bytes_of(args.output_shape, ve_dt)[1]
+                    bytes_of(args.output_shape, output)[1]
                     if args.output_shape
                     and args.output_shape.region in (VisaRegion.SRAM, VisaRegion.DM)
                     else 0
