@@ -19,6 +19,9 @@ pub mod stack;
 #[path = "../dense/restored.rs"]
 pub mod weights;
 
+pub use stack::DEPTH;
+use stack::{EPSILON, SCALE};
+
 use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::language;
@@ -29,7 +32,6 @@ use crate::ops::linear::nvfp4::tiled;
 use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
 use crate::ops::rotary::Rotary;
 use crate::ops::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
-use crate::specialize::attention::Decode;
 use crate::tensor::{
     form::{BlockScaled, Weight, nvfp4::W4A16},
     memory::{Hbm, Layered, Memory, StackedMemory},
@@ -94,14 +96,12 @@ pub type Norm<X = Hbm> = RmsNorm<
     Weight<m![Hidden], Chip, <X as Memory>::Tensor<bf16, Chip, m![Hidden]>>,
 >;
 
-/// The 8B geometry with Llama 3.1's scaled rotary spectrum and position table.
-pub struct Size;
-type Original = super::Size<"8B">;
-pub type Hidden = <Original as Geometry>::Hidden;
-pub type Intermediate = <Original as Geometry>::Intermediate;
-pub type Vocabulary = <Original as Geometry>::Vocabulary;
-pub type Groups = <Original as Geometry>::Groups;
-pub type QWidth = <Original as Geometry>::Queries;
+pub type Size = super::Size31<"NVFP4">;
+pub type Hidden = <Size as Geometry>::Hidden;
+pub type Intermediate = <Size as Geometry>::Intermediate;
+pub type Vocabulary = <Size as Geometry>::Vocabulary;
+pub type Groups = <Size as Geometry>::Groups;
+pub type QWidth = <Size as Geometry>::Queries;
 
 axes![
     KvWidth = 1024,
@@ -137,36 +137,6 @@ fn head_gains<Q: M, K: M>(_: &mut Device, _: &Layer<Hbm>) -> (HeadGain<Q>, HeadG
 #[inline]
 fn normalize_head<T, G>(_: &mut Device, rows: T, _: &G) -> T {
     rows
-}
-
-pub const DEPTH: usize = 32;
-pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
-const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
-
-impl Geometry for Size {
-    const SIZE: &'static str = "8B";
-    const MODEL_TYPE: &'static str = "llama";
-    type Queries = QWidth;
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type KvHeads = KvHeads;
-    type Groups = Groups;
-    type Head = Head;
-    type Layers<L> = [L; DEPTH];
-    type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
-    const LAYERS: usize = DEPTH;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
-}
-
-impl Decode for Size {
-    type Rows = <Original as Decode>::Rows;
-    type Windows = <Original as Decode>::Windows;
-    type Capacity = <Original as Decode>::Capacity;
-    type Reach = <Original as Decode>::Reach;
-    type Sequences = <Original as Decode>::Sequences;
-    type Slots = <Original as Decode>::Slots;
 }
 
 /// Marker for validated, unused cache calibration. BF16 KV uses neither scale.

@@ -62,6 +62,36 @@ impl Decode for Size<"8B"> {
     type Slots = <qwen3::Size<"8B"> as Decode>::Slots;
 }
 
+/// Llama 3.1 8B with weights in form `FORM`: Llama 3 8B's sizes, under a scaled rotary spectrum.
+pub struct Size31<const FORM: &'static str>;
+
+impl<const FORM: &'static str> Geometry for Size31<FORM> {
+    const SIZE: &'static str = "8B";
+    const MODEL_TYPE: &'static str = "llama";
+    type Queries = <Size<"8B"> as Geometry>::Queries;
+    type Hidden = <Size<"8B"> as Geometry>::Hidden;
+    type Intermediate = <Size<"8B"> as Geometry>::Intermediate;
+    type Vocabulary = Vocabulary;
+    type KvHeads = KvHeads;
+    type Groups = <Size<"8B"> as Geometry>::Groups;
+    type Head = Head;
+    type Layers<L> = <Size<"8B"> as Geometry>::Layers<L>;
+    type Norm<W: AxisName, X: Memory> = LlamaNorm<W, X>;
+
+    const LAYERS: usize = <Size<"8B"> as Geometry>::LAYERS;
+    const EPSILON: usize = EPSILON;
+    const TIED_EMBEDDINGS: bool = false;
+}
+
+impl<const FORM: &'static str> Decode for Size31<FORM> {
+    type Rows = <Size<"8B"> as Decode>::Rows;
+    type Windows = <Size<"8B"> as Decode>::Windows;
+    type Capacity = <Size<"8B"> as Decode>::Capacity;
+    type Reach = <Size<"8B"> as Decode>::Reach;
+    type Sequences = <Size<"8B"> as Decode>::Sequences;
+    type Slots = <Size<"8B"> as Decode>::Slots;
+}
+
 /// Mistral 7B, whose tree is Llama's: Llama 3 8B's geometry over a 32768-token vocabulary.
 impl Geometry for Size<"Mistral-7B"> {
     const SIZE: &'static str = "Mistral-7B";
@@ -92,6 +122,12 @@ impl Decode for Size<"Mistral-7B"> {
 
 /// Llama projects each row's query, key and value heads and rotates them unnormalized.
 impl<const N: &'static str> Front for Size<N> {
+    type HeadNorm<Norm> = ();
+
+    fn slice_head_norm<T, U>(_: &(), _: impl FnOnce(&T) -> U) {}
+}
+
+impl<const FORM: &'static str> Front for Size31<FORM> {
     type HeadNorm<Norm> = ();
 
     fn slice_head_norm<T, U>(_: &(), _: impl FnOnce(&T) -> U) {}
