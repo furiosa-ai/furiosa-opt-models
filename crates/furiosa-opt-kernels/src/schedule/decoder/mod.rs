@@ -60,7 +60,6 @@ use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-pub(crate) mod nvfp4;
 mod rows;
 
 /// The work between two attentions on one row tile: the end of `A`, then the start of `B`.

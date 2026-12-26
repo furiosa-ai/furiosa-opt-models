@@ -1136,7 +1136,7 @@ impl Root for fp8::ForCausalLM {
 }
 
 /// NVFP4 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
-impl<M: llama::nvfp4::Mode> Root for llama::nvfp4::ForCausalLM<M> {
+impl Root for llama::nvfp4::ForCausalLM {
     type Size = llama::nvfp4::Size;
     type Place = launch::Tokens<llama::nvfp4::Size>;
     type Row = m![1];

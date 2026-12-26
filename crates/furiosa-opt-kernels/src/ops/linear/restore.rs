@@ -10,10 +10,12 @@ use crate::ops::vector::{Restore as _, Scaled};
 
 /// Features under one block scale.
 const BLOCK: usize = 16;
+/// Lanes a tensor scale takes in the register.
+const LANES: usize = 8;
 
 type Codes<E> = Symbol<Flat<E>>;
 
-/// Codes whose block scales fill at most a register, as many as divide a slice's.
+/// Codes whose block scales and one tensor scale fit a register, as many as divide a slice's.
 #[derive(Clone, Debug)]
 struct Span<E>(PhantomData<fn() -> E>);
 
@@ -21,7 +23,7 @@ impl<E: M + 'static> AxisName for Span<E> {
     const NAME: Ident = Ident::new("Span");
     const SIZE: usize = {
         let mut tiles = 1;
-        while E::SIZE / tiles / BLOCK * size_of::<f32>() > crate::specialize::VRF
+        while (E::SIZE / tiles / BLOCK + LANES) * size_of::<f32>() > crate::specialize::VRF
             || !E::SIZE.is_multiple_of(tiles * 8 * BLOCK)
         {
             tiles += 1;

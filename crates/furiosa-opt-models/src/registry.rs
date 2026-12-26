@@ -188,10 +188,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "LlamaForCausalLM",
         &[
-            Implementation::tiled::<
-                llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive, Hbm>,
-                llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant, Hbm>,
-            >(implements::llama_nvfp4()),
+            Implementation::of::<llama::nvfp4::ForCausalLM>(implements::llama_nvfp4()),
             Implementation::of::<llama::fp8::ForCausalLM>(implements::llama_fp8()),
             Implementation::of::<llama3_8b::ForCausalLM>(implements::attention_causal::<
                 llama::Size<"8B">,

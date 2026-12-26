@@ -43,6 +43,7 @@ forward! {
     qwen3_8b_forward: ("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218");
     qwen3_8b_fp8_forward: ("furiosa-ai/Qwen3-8B-FP8", "187ef89f2eecd7685df013bebd2fe46108aecd12");
     llama31_8b_fp8_forward: ("RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "442e7f522277df12f53d63e8384087af31fbfc4b");
+    llama31_8b_nvfp4_forward: ("nvidia/Llama-3.1-8B-Instruct-NVFP4", "bdb54e24298451af785c0ac63c1b485e9b7400a2");
     llama3_8b_forward: ("NousResearch/Meta-Llama-3-8B", "315b20096dc791d381d514deb5f8bd9c8d6d3061");
     mistral_7b_v0_3_forward:
         ("mistralai/Mistral-7B-v0.3", "caa1feb0e54d415e2df31207e5f4e273e33509b1");
@@ -51,7 +52,9 @@ forward! {
 /// One call of each case the workloads reach on the decoder that the checkpoint of hub `repo` at
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
-    let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
+    let path = snapshot((repo, revision));
+    let config = repo.ends_with("NVFP4").then(|| weight_only(&path));
+    let checkpoint = Checkpoint::new(path, config).unwrap();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
     let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
         .unwrap()
@@ -195,6 +198,16 @@ fn trace(
         tracing::subscriber::set_default(tracing_subscriber::registry().with(layer)),
         trace,
     )
+}
+
+/// The config of the NVFP4 checkpoint at `path` with its activations left in BF16.
+fn weight_only(path: &std::path::Path) -> serde_json::Value {
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
+    config["quantization_config"]["quant_algo"] = "W4A16_NVFP4".into();
+    config["quantization_config"]["config_groups"]["group_0"]["input_activations"] =
+        serde_json::Value::Null;
+    config
 }
 
 /// The directory of the weights and configs of hub checkpoint `repo` at `revision`, fetched into

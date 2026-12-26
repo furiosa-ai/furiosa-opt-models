@@ -705,7 +705,7 @@ impl Tree for llama::nvfp4::Calibration {
     }
 }
 
-impl<Mode: llama::nvfp4::Mode, X: Memory> Load for llama::nvfp4::ForCausalLM<Mode, X>
+impl<X: Memory> Load for llama::nvfp4::ForCausalLM<X>
 where
     Nvfp4Inner<X>: Load,
 {
@@ -717,17 +717,13 @@ where
                 children.ask(l.field("calibration", "", llama::nvfp4::Calibration::load))?;
             children
                 .node(model.zip(calibration))
-                .map(|(model, calibration)| Self {
-                    model,
-                    calibration,
-                    mode: PhantomData,
-                })
+                .map(|(model, calibration)| Self { model, calibration })
         })
     }
 }
 
-impl<Mode: llama::nvfp4::Mode> Tree for llama::nvfp4::ForCausalLM<Mode, Hbm> {
-    type In<X: Memory> = llama::nvfp4::ForCausalLM<Mode, X>;
+impl Tree for llama::nvfp4::ForCausalLM<Hbm> {
+    type In<X: Memory> = llama::nvfp4::ForCausalLM<X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -740,11 +736,7 @@ impl<Mode: llama::nvfp4::Mode> Tree for llama::nvfp4::ForCausalLM<Mode, Hbm> {
         let calibration = path.push("calibration", |p| {
             llama::nvfp4::Calibration::map::<From, To, O>(&from.calibration, op, p)
         })?;
-        Ok(llama::nvfp4::ForCausalLM {
-            model,
-            calibration,
-            mode: PhantomData,
-        })
+        Ok(llama::nvfp4::ForCausalLM { model, calibration })
     }
 
     fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
@@ -764,11 +756,7 @@ impl<Mode: llama::nvfp4::Mode> Tree for llama::nvfp4::ForCausalLM<Mode, Hbm> {
                 p,
             )
         })?;
-        Ok(llama::nvfp4::ForCausalLM {
-            model,
-            calibration,
-            mode: PhantomData,
-        })
+        Ok(llama::nvfp4::ForCausalLM { model, calibration })
     }
 
     fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(

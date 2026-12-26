@@ -16,6 +16,7 @@ use crate::specialize::{TRF, VRF};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 
 mod batched;
+pub mod blocks;
 mod fp8_block;
 mod fp8_channel;
 mod layout;
