@@ -1,24 +1,18 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Self
+from typing import Annotated, Literal, Self
 
 from pydantic import Field, PositiveInt, model_validator
 
+from .algebra import Monoid
 from .plan import Factors, Kind, Layout, Name, Op, Plan, PlanError, Tensor, Undecided
 from .scalar import Scalar
 from .schema import StrictModel
 from .work import MemorySpace
 
-__all__ = ["Graph", "Order", "Scan"]
+__all__ = ["Graph", "Order", "Map", "ZipWith", "Contramap", "Fold", "FlatMap", "Monoid"]
 Order = tuple[Op[Undecided], ...]
-
-
-class Scan(StrictModel):
-    """A fold over consecutive segments, with seed -> update edges between segments."""
-
-    extent: PositiveInt
-    state: dict[Name, Name] = Field(min_length=1)
 
 
 class Value(StrictModel):
@@ -29,41 +23,184 @@ class Value(StrictModel):
     space: Layout | None = None
 
 
-class Node(StrictModel):
+class Operation(StrictModel):
     id: Name
-    kind: Kind
     inputs: tuple[Name, ...] = Field(min_length=1)
     outputs: tuple[Name, ...] = Field(min_length=1)
-    reduce_axes: tuple[Name, ...] = ()
     dtype: Scalar
     linear: PositiveInt = 1
     sfu: int = Field(default=0, ge=0)
 
 
+class Map(Operation):
+    kind: Literal["Map"]
+    inputs: tuple[Name, ...] = Field(min_length=1, max_length=1)
+
+
+class ZipWith(Operation):
+    kind: Literal["ZipWith"]
+    inputs: tuple[Name, ...] = Field(min_length=2)
+
+
+class Contramap(Operation):
+    kind: Literal["Contramap"]
+    mapping: Literal["View", "Transfer", "Gather", "Transpose"]
+    offsets: dict[Name, int] = Field(default_factory=dict)
+
+
+class Fold(Operation):
+    kind: Literal["Fold"]
+    monoid: Monoid
+    reduce_axes: tuple[Name, ...] = Field(min_length=1)
+    product: Literal["mul", "scatter"] | None = None
+
+
+class FlatMap(Operation):
+    kind: Literal["FlatMap"]
+    inputs: tuple[Name, ...] = Field(min_length=2)
+
+
+Node = Annotated[Map | ZipWith | Contramap | Fold | FlatMap, Field(discriminator="kind")]
+
+
+class Repetition(StrictModel):
+    count: PositiveInt
+    feedback: dict[Name, Name] = Field(min_length=1)
+
+
 class Graph(StrictModel):
     chips: PositiveInt
-    axes: dict[Name, PositiveInt | tuple[PositiveInt, ...] | Scan] = Field(min_length=1)
+    layers: Repetition | None = None
+    axes: dict[Name, PositiveInt | tuple[PositiveInt, ...]] = Field(min_length=1)
     tensors: tuple[Value, ...] = Field(min_length=1)
     ops: tuple[Node, ...] = Field(min_length=1)
 
     @property
     def extents(self) -> Factors:
-        return {
-            a: max(n) if isinstance(n, tuple) else n.extent if isinstance(n, Scan) else n
-            for a, n in self.axes.items()
-        }
+        return {a: max(n) if isinstance(n, tuple) else n for a, n in self.axes.items()}
 
     @property
     def runtime(self) -> dict[str, tuple[int, ...]]:
         return {a: n for a, n in self.axes.items() if isinstance(n, tuple)}
 
     @property
-    def scans(self) -> dict[str, Scan]:
-        return {a: n for a, n in self.axes.items() if isinstance(n, Scan)}
+    def carries(self) -> dict[str, dict[str, str]]:
+        return {
+            op.reduce_axes[0]: {f"{op.id}_seed_{n}": n for n in op.outputs}
+            for op in self.ops
+            if isinstance(op, Fold) and op.monoid.op == "OnlineSoftmax"
+        }
+
+    def expand(self) -> tuple[list[Value], Order]:
+        values = {t.id: t for t in self.tensors}
+        rows: list[Op[Undecided]] = []
+        for node in self.ops:
+            kind = Kind.POINTWISE
+            axes: tuple[str, ...] = ()
+            monoid = None
+            offsets: dict[str, int] = {}
+            match node:
+                case Fold() if node.monoid.op == "OnlineSoftmax":
+                    if (
+                        len(node.inputs) != 2
+                        or len(node.outputs) != 3
+                        or len(node.reduce_axes) != 1
+                    ):
+                        raise PlanError("online fold requires scores, values and three outputs")
+                    if not set((*node.inputs, *node.outputs)) <= values.keys():
+                        raise PlanError("unknown online operand")
+                    scores, data = node.inputs
+                    m, normalizer, o = node.outputs
+                    seeds = self.carries[node.reduce_axes[0]]
+                    if len(seeds) != 3 or seeds.keys() & values.keys():
+                        raise PlanError("ambiguous online state")
+                    for seed, target in seeds.items():
+                        values[seed] = values[target].model_copy(
+                            update={"id": seed, "memory": MemorySpace.DM, "space": None}
+                        )
+                    sm, sl, so = seeds
+                    decay, weights, total, part = (
+                        f"{node.id}_{n}" for n in ("decay", "weights", "total", "part")
+                    )
+                    for name, src in [
+                        (decay, m),
+                        (weights, scores),
+                        (total, normalizer),
+                        (part, o),
+                    ]:
+                        if name in values:
+                            raise PlanError(f"reserved fold temporary {name}")
+                        values[name] = Value(
+                            id=name, axes=values[src].axes, dtype=values[src].dtype
+                        )
+                    for name, k, args, dst, linear, sfu in (
+                        ("max", Kind.REDUCE, (scores, sm), m, 1, 0),
+                        ("decay", Kind.POINTWISE, (m, sm), decay, 1, 1),
+                        ("exp", Kind.POINTWISE, (scores, m), weights, 1, 1),
+                        ("sum", Kind.REDUCE, (weights,), total, 1, 0),
+                        ("normalizer", Kind.POINTWISE, (total, decay, sl), normalizer, 2, 0),
+                        ("weighted", Kind.CONTRACT, (weights, data), part, 1, 0),
+                        ("output", Kind.POINTWISE, (part, decay, so), o, 2, 0),
+                    ):
+                        rows.append(
+                            Op[Undecided](
+                                id=f"{node.id}_combine_{name}",
+                                kind=k,
+                                inputs=args,
+                                outputs=(dst,),
+                                dtype=values[dst].dtype,
+                                reduce_axes=() if k == Kind.POINTWISE else node.reduce_axes,
+                                linear=linear,
+                                sfu=sfu,
+                                monoid=node.monoid,
+                                method=None,
+                                sequence=None,
+                            )
+                        )
+                    continue
+                case Fold():
+                    axes, monoid = node.reduce_axes, node.monoid
+                    kind = Kind.CONTRACT if node.product == "mul" else Kind.REDUCE
+                    if node.product == "scatter":
+                        if len(node.inputs) < 2 or monoid.op != "+":
+                            raise PlanError("scatter requires indices and additive reduction")
+                        kind = Kind.SCATTER
+                    if node.product == "mul" and monoid.op != "+":
+                        raise PlanError("contraction requires additive reduction")
+                case Contramap():
+                    offsets = node.offsets
+                    kind = {
+                        "View": Kind.VIEW,
+                        "Transfer": Kind.TRANSFER,
+                        "Gather": Kind.GATHER,
+                        "Transpose": Kind.TRANSPOSE,
+                    }[node.mapping]
+                    if len(node.inputs) != (2 if node.mapping == "Gather" else 1):
+                        raise PlanError("invalid coordinate mapping arity")
+                case FlatMap():
+                    kind = Kind.ROUTE
+                case Map() | ZipWith():
+                    pass
+            rows.append(
+                Op[Undecided](
+                    id=node.id,
+                    kind=kind,
+                    inputs=node.inputs,
+                    outputs=node.outputs,
+                    dtype=node.dtype,
+                    linear=node.linear,
+                    sfu=node.sfu,
+                    reduce_axes=axes,
+                    monoid=monoid,
+                    offsets=offsets,
+                    method=None,
+                    sequence=None,
+                )
+            )
+        return list(values.values()), tuple(rows)
 
     def orders(self) -> Iterator[Order]:
-        nodes = sorted(self.ops, key=lambda o: o.id)
-        ops = tuple(Op[Undecided](**o.model_dump(), method=None, sequence=None) for o in nodes)
+        ops = tuple(sorted(self.expand()[1], key=lambda o: o.id))
 
         def visit(rest: Order) -> Iterator[Order]:
             if not rest:
@@ -79,9 +216,8 @@ class Graph(StrictModel):
 
     def bind(self, point: Factors) -> Plan[Undecided]:
         sizes = self.extents | point
-        internal = {n for o in self.ops for n in o.outputs} & {
-            n for o in self.ops for n in o.inputs
-        }
+        values, ops = self.expand()
+        internal = {n for o in ops for n in o.outputs} & {n for o in ops for n in o.inputs}
         tensors = tuple(
             Tensor[Undecided](
                 id=t.id,
@@ -90,7 +226,7 @@ class Graph(StrictModel):
                 memory=t.memory if t.id in internal else t.memory or MemorySpace.HBM,
                 space=t.space,
             )
-            for t in self.tensors
+            for t in values
         )
         order = next(self.orders(), None)
         if order is None:
@@ -107,6 +243,10 @@ class Graph(StrictModel):
             raise PlanError("unknown, reserved or unused axis")
         sizes = self.extents
         inputs = {n for op in self.ops for n in op.inputs}
+        if len({t.id for t in self.tensors}) != len(self.tensors) or len(
+            {o.id for o in self.ops}
+        ) != len(self.ops):
+            raise PlanError("duplicate logical identifier")
         written = {n for op in self.ops for n in op.outputs}
         for t in self.tensors:
             if len(set(t.axes)) != len(t.axes) or (
@@ -115,22 +255,23 @@ class Graph(StrictModel):
                 raise PlanError(f"{t.id}: inconsistent tensor axes")
             if t.id in written & inputs and (t.memory or t.space):
                 raise PlanError(f"{t.id}: intermediate placement must be undecided")
-        tensors = {t.id: t for t in self.bind({}).tensors}
-        for op in self.ops:
+        plan = self.bind({})
+        tensors = {t.id: t for t in plan.tensors}
+        if self.layers:
+            for src, dst in self.layers.feedback.items():
+                if src not in inputs - written or dst not in written - inputs:
+                    raise PlanError("feedback must join layer boundaries")
+                if (
+                    tensors[src].axes != tensors[dst].axes
+                    or tensors[src].dtype != tensors[dst].dtype
+                ):
+                    raise PlanError("incompatible layer feedback")
+        for op in plan.ops:
             axes = {a for n in op.inputs for a in tensors[n].axes} - set(op.reduce_axes)
-            if op.kind not in (Kind.INDEX, Kind.VIEW) and any(
+            if op.kind not in (Kind.GATHER, Kind.SCATTER, Kind.ROUTE, Kind.VIEW) and any(
                 tensors[n].axes.keys() != axes for n in op.outputs
             ):
                 raise PlanError(f"{op.id}: incompatible output axes")
             if op.kind == Kind.CONTRACT and len(op.inputs) != 2:
                 raise PlanError(f"{op.id}: expected two contraction inputs")
-        for axis, scan in self.scans.items():
-            if not any(axis in op.reduce_axes for op in self.ops):
-                raise PlanError(f"{axis}: scan requires a reduction")
-            for seed, update in scan.state.items():
-                if seed not in inputs - written or update not in written:
-                    raise PlanError(f"{axis}: unknown seed or update")
-                a, b = tensors[seed], tensors[update]
-                if axis in a.axes or a.axes != b.axes or a.dtype != b.dtype:
-                    raise PlanError(f"{axis}: incompatible state")
         return self

@@ -6,7 +6,9 @@ from typing import Annotated, Generic, Literal, Self, TypeAlias, TypeVar
 
 from pydantic import AfterValidator, Field, NonNegativeInt, PositiveInt, model_validator
 
+from ..structures.cycle import Clock, PlanError
 from . import mapping as mp
+from .algebra import Monoid
 from .schema import StrictModel
 from .work import MemorySpace
 
@@ -27,16 +29,15 @@ __all__ = [
 ]
 
 
-class PlanError(ValueError):
-    pass
-
-
 class Kind(StrEnum):
     CONTRACT = "Contract"
     REDUCE = "Reduce"
     POINTWISE = "Pointwise"
     TRANSFER = "Transfer"
-    INDEX = "Index"
+    GATHER = "Gather"
+    SCATTER = "ScatterAdd"
+    ROUTE = "Route"
+    TRANSPOSE = "Transpose"
     VIEW = "View"
 
 
@@ -48,6 +49,13 @@ class Method(StrEnum):
     SWITCH_MAIN = "Switch<Main>"
     SWITCH_SUB = "Switch<Sub>"
     IDENTITY = "Identity"
+
+
+class Collective(StrEnum):
+    ALL_REDUCE = "AllReduce"
+    REDUCE_SCATTER = "ReduceScatter"
+    ALL_GATHER = "AllGather"
+    CLUSTER_SWAP = "ClusterSwap"
 
 
 class Layout(StrictModel):
@@ -85,6 +93,10 @@ class Partition(StrictModel):
 
 class Loop(StrictModel, Generic[State]):
     id: Name
+    clock: Clock | None = None
+    repeat: PositiveInt = 1
+    shard: Name | None = None
+    cluster: Name | None = None
     axis: Name
     sizes: dict[Name, tuple[PositiveInt, ...]]
     tile: dict[Name, Slot[PositiveInt, State]]
@@ -126,6 +138,10 @@ class Tensor(StrictModel, Generic[State]):
 class Op(StrictModel, Generic[State]):
     id: Name
     kind: Kind
+    monoid: Monoid | None = None
+    collective: Collective | None = None
+    local: Name | None = None
+    buffers: PositiveInt = 1
     inputs: tuple[Name, ...] = Field(min_length=1)
     outputs: tuple[Name, ...] = Field(min_length=1)
     reduce_axes: tuple[Name, ...]
@@ -137,7 +153,6 @@ class Op(StrictModel, Generic[State]):
     routes: dict[Name, Method] = Field(default_factory=dict)
     loop: Name | None = None
     phase: Literal["before", "window", "body", "after"] = "body"
-    shifts: tuple[int, ...] = (0, -1)
     linear: PositiveInt = 1
     sfu: int = Field(default=0, ge=0)
     carry: dict[Name, Name] = Field(default_factory=dict)
@@ -198,7 +213,7 @@ class Plan(StrictModel, Generic[State]):
                 raise PlanError(f"{op.id}: offsets require a view")
             for storage, view in op.windows.items():
                 if (
-                    op.kind != Kind.INDEX
+                    op.kind not in (Kind.GATHER, Kind.SCATTER)
                     or storage not in (*op.inputs, *op.outputs)
                     or view not in (op.outputs if storage in op.inputs else op.inputs)
                     or tensors[storage].memory != MemorySpace.HBM
@@ -212,7 +227,7 @@ class Plan(StrictModel, Generic[State]):
             axes = {a for name in op.inputs for a in tensors[name].axes}
             if not set(op.reduce_axes) <= axes or len(set(op.reduce_axes)) != len(op.reduce_axes):
                 raise PlanError(f"{op.id}: unknown or repeated reduction axis")
-            if bool(op.reduce_axes) != (op.kind in (Kind.CONTRACT, Kind.REDUCE)):
+            if bool(op.reduce_axes) != (op.kind in (Kind.CONTRACT, Kind.REDUCE, Kind.SCATTER)):
                 raise PlanError(f"{op.id}: incompatible reduction")
         if used != tensors.keys():
             raise PlanError("unused tensor")
@@ -229,8 +244,8 @@ class Plan(StrictModel, Generic[State]):
                 if phases != sorted(phases) or 2 not in phases:
                     raise PlanError(f"{loop.id}: invalid loop phases")
                 for op in body:
-                    if not op.port_partitions.keys() <= set(op.inputs) or not op.shifts:
-                        raise PlanError(f"{op.id}: invalid input port or shift domain")
+                    if not op.port_partitions.keys() <= set(op.inputs):
+                        raise PlanError(f"{op.id}: invalid input port")
                     for initial, update in op.carry.items():
                         if (
                             initial not in op.inputs
