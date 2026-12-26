@@ -870,7 +870,7 @@ impl Decoder<Storage> {
                     ),
                 });
             }
-            let served = implementation.serve_decoder(options.tiling);
+            let served = implementation.serve_decoder(options.tiling, options.adapters);
             let num_labels = match served.output() {
                 Output::Scores => Some(score_labels(source, scope)?),
                 Output::Tokens | Output::Hidden => None,

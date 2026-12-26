@@ -357,16 +357,16 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3Model",
         &[
-            Implementation::of::<launch::Scheduled<launch::Base<qwen3::Size<"0.6B">, form::Affine>>>(
+            Implementation::base::<launch::Base<qwen3::Size<"0.6B">, form::Affine>>(
                 implements::attention_base::<qwen3::Size<"0.6B">, form::Affine>(),
             ),
-            Implementation::of::<launch::Scheduled<launch::Base<qwen3::Size<"1.7B">, form::Affine>>>(
+            Implementation::base::<launch::Base<qwen3::Size<"1.7B">, form::Affine>>(
                 implements::attention_base::<qwen3::Size<"1.7B">, form::Affine>(),
             ),
-            Implementation::of::<launch::Scheduled<launch::Base<qwen3::Size<"4B">, form::Affine>>>(
+            Implementation::base::<launch::Base<qwen3::Size<"4B">, form::Affine>>(
                 implements::attention_base::<qwen3::Size<"4B">, form::Affine>(),
             ),
-            Implementation::of::<launch::Scheduled<launch::Base<qwen3::Size<"8B">, form::Affine>>>(
+            Implementation::base::<launch::Base<qwen3::Size<"8B">, form::Affine>>(
                 implements::attention_base::<qwen3::Size<"8B">, form::Affine>(),
             ),
         ],
@@ -882,7 +882,8 @@ enum Entry {
     Decoder {
         kind: Kind,
         adapters: usize,
-        serve: fn(Tiling) -> Box<dyn decoder::Served>,
+        /// The decoder a tiling selects, in a load for adapters when the flag is set.
+        serve: fn(Tiling, bool) -> Box<dyn decoder::Served>,
     },
     Encoder {
         kind: Kind,
@@ -967,9 +968,37 @@ impl Implementation {
             entry: Entry::Decoder {
                 kind,
                 adapters: A::ADAPTERS,
-                serve: |tiling| match tiling {
+                serve: |tiling, _| match tiling {
                     Tiling::Adaptive => Box::new(decoder::Stateless::<A>::new(tiling)),
                     Tiling::Fixed => Box::new(decoder::Stateless::<F>::new(tiling)),
+                },
+            },
+        }
+    }
+
+    /// The base model `M` over its size's schedule. A load for adapters runs the family's loop in
+    /// every call, so a row keeps its bits beside rows that run with an adapter.
+    const fn base<M>(descriptor: implements::Descriptor) -> Self
+    where
+        M: Tree<In<Hbm> = M> + decoder::Model + 'static,
+        M::In<Storage>: Load,
+        M::In<Delta>: Load,
+        M::In<Host>: Send + Sync + 'static,
+        launch::Scheduled<M>: Tree<In<Hbm> = launch::Scheduled<M>> + decoder::Model,
+        <launch::Scheduled<M> as Tree>::In<Storage>: Load,
+        <launch::Scheduled<M> as Tree>::In<Delta>: Load,
+        <launch::Scheduled<M> as Tree>::In<Host>: Send + Sync + 'static,
+    {
+        Self {
+            size: descriptor.size,
+            class: descriptor.class,
+            scope: descriptor.scope,
+            entry: Entry::Decoder {
+                kind: Kind::Decoder,
+                adapters: M::ADAPTERS,
+                serve: |tiling, adapters| match adapters {
+                    true => Box::new(decoder::Stateless::<M>::new(tiling)),
+                    false => Box::new(decoder::Stateless::<launch::Scheduled<M>>::new(tiling)),
                 },
             },
         }
@@ -1135,9 +1164,9 @@ impl Implementation {
         }
     }
 
-    pub(crate) fn serve_decoder(&self, tiling: Tiling) -> Box<dyn decoder::Served> {
+    pub(crate) fn serve_decoder(&self, tiling: Tiling, adapters: bool) -> Box<dyn decoder::Served> {
         match self.entry {
-            Entry::Decoder { serve, .. } => serve(tiling),
+            Entry::Decoder { serve, .. } => serve(tiling, adapters),
             _ => unreachable!("choose_decoder selects a decoder implementation"),
         }
     }
@@ -1360,7 +1389,7 @@ mod tests {
         let (chosen, scope) = Implementation::choose_decoder("Causal", SIZES, &large).unwrap();
         assert_eq!((chosen.size(), scope), ("large", ""));
         assert_eq!(
-            chosen.serve_decoder(Tiling::Adaptive).output(),
+            chosen.serve_decoder(Tiling::Adaptive, false).output(),
             Output::Hidden
         );
         let refusal = |implementations, size| {
@@ -1423,10 +1452,13 @@ mod tests {
         let tiled =
             Implementation::tiled::<Fixture<false>, Fixture<true>>(fixture_descriptor::<false>());
         assert_eq!(
-            tiled.serve_decoder(Tiling::Adaptive).output(),
+            tiled.serve_decoder(Tiling::Adaptive, false).output(),
             Output::Tokens
         );
-        assert_eq!(tiled.serve_decoder(Tiling::Fixed).output(), Output::Hidden);
+        assert_eq!(
+            tiled.serve_decoder(Tiling::Fixed, false).output(),
+            Output::Hidden
+        );
     }
 
     /// Every registered implementation reports the root `Kind` matching its execution contract.
