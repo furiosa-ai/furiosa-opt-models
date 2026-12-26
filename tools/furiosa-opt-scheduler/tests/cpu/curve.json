@@ -7,6 +7,6 @@
     {"id":"y","axes":["M","N"],"dtype":"bf16"}
   ],
   "ops": [
-    {"id":"Project","kind":"Contract","inputs":["x","weight"],"outputs":["y"],"reduce_axes":["K"],"dtype":"bf16"}
+    {"id":"Project","kind":"Fold","monoid":{"op":"+","identity":0},"product":"mul","inputs":["x","weight"],"outputs":["y"],"reduce_axes":["K"],"dtype":"bf16"}
   ]
 }
