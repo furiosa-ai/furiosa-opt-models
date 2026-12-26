@@ -38,7 +38,7 @@ Four orthogonal terms classify models across code, registry, and docs:
 | Term | Meaning | Examples | Owner |
 | --- | --- | --- | --- |
 | `model_kind` | Engine execution contract (1:1 with public struct) | `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, `Diffusion` | `furiosa-opt-models`, `furiosa-opt-python` |
-| `model_type` | Upstream model lineage (`config.json:"model_type"`) | `qwen3`, `llama`, `deepseek_v4`, `gemma4`, `wan` | `furiosa-opt-kernels` |
+| `model_type` | Upstream model lineage (`config.json:"model_type"`) | `qwen3`, `llama`, `mistral`, `gemma4`, `wan` | `furiosa-opt-kernels` |
 | `architecture` | Upstream concrete class (`architectures` / `_class_name`) | `Qwen3ForCausalLM`, `ExaoneMoEForCausalLM`, `MiniMaxH3Pipeline` | `furiosa-opt-models` registry |
 | `task` | Serving or benchmark workload | `text`, `embedding`, `reranking`, `audio`, `video` | Frontends, docs, CI |
 
