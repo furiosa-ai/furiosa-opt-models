@@ -17,6 +17,8 @@ use crate::decoder;
 use crate::diffusion::minimax_h3;
 use crate::encoder;
 use crate::tensor::{Delta, Host, Storage};
+use furiosa_opt_kernels::models::decoder::attention::llama::dense::{llama3_8b, mistral_7b};
+use furiosa_opt_kernels::models::decoder::attention::qwen3::dense;
 use furiosa_opt_kernels::models::decoder::attention::{llama, qwen3};
 use furiosa_opt_kernels::models::decoder::form;
 use furiosa_opt_kernels::models::decoder::launch;
@@ -191,9 +193,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
                 llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant, Hbm>,
             >(implements::llama_nvfp4()),
             Implementation::of::<llama::fp8::ForCausalLM>(implements::llama_fp8()),
-            Implementation::of::<launch::Model<llama::Size<"8B">, form::Affine, Hbm>>(
-                implements::attention_causal::<llama::Size<"8B">, form::Affine>(),
-            ),
+            Implementation::of::<llama3_8b::ForCausalLM>(implements::attention_causal::<
+                llama::Size<"8B">,
+                form::Affine,
+            >()),
         ],
     ),
     ("LlamaForCausalLMEagle", &[]),
@@ -233,12 +236,9 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Ministral3ForCausalLM", &[]),
     (
         "MistralForCausalLM",
-        &[Implementation::of::<
-            launch::Model<llama::Size<"Mistral-7B">, form::Affine, Hbm>,
-        >(implements::attention_causal::<
-            llama::Size<"Mistral-7B">,
-            form::Affine,
-        >())],
+        &[Implementation::of::<mistral_7b::ForCausalLM>(
+            implements::attention_causal::<llama::Size<"Mistral-7B">, form::Affine>(),
+        )],
     ),
     ("MistralForCausalLMEagle", &[]),
     ("MistralLarge3ForCausalLM", &[]),
@@ -299,18 +299,22 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3ForCausalLM",
         &[
-            Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
-                implements::attention_causal::<qwen3::Size<"0.6B">, form::Affine>(),
-            ),
-            Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
-                implements::attention_causal::<qwen3::Size<"1.7B">, form::Affine>(),
-            ),
-            Implementation::of::<launch::Model<qwen3::Size<"4B">, form::Affine, Hbm>>(
-                implements::attention_causal::<qwen3::Size<"4B">, form::Affine>(),
-            ),
-            Implementation::of::<launch::Model<qwen3::Size<"8B">, form::Affine, Hbm>>(
-                implements::attention_causal::<qwen3::Size<"8B">, form::Affine>(),
-            ),
+            Implementation::of::<dense::b0_6::ForCausalLM>(implements::attention_causal::<
+                qwen3::Size<"0.6B">,
+                form::Affine,
+            >()),
+            Implementation::of::<dense::b1_7::ForCausalLM>(implements::attention_causal::<
+                qwen3::Size<"1.7B">,
+                form::Affine,
+            >()),
+            Implementation::of::<dense::b4::ForCausalLM>(implements::attention_causal::<
+                qwen3::Size<"4B">,
+                form::Affine,
+            >()),
+            Implementation::of::<dense::b8::ForCausalLM>(implements::attention_causal::<
+                qwen3::Size<"8B">,
+                form::Affine,
+            >()),
             Implementation::of::<qwen3::fp8::ForCausalLM>(implements::qwen3_fp8()),
             Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled, Hbm>>(
                 implements::attention_causal::<qwen3::Size<"0.6B">, form::ChannelScaled>(),

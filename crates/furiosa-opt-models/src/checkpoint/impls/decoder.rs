@@ -548,6 +548,53 @@ impl<Inner: Tree> Tree for qwen3::fp8::ForCausalLM<Inner> {
     }
 }
 
+// launch::Scheduled
+
+impl<Inner: Load> Load for launch::Scheduled<Inner> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        loader.strict(|l| {
+            l.field("model", "", Inner::load)
+                .map(|model| Self { model })
+        })
+    }
+}
+
+impl<Inner: Tree> Tree for launch::Scheduled<Inner> {
+    type In<X: Memory> = launch::Scheduled<Inner::In<X>>;
+
+    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+        from: &'a Self::In<From>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<Self::In<To>, LoadError> {
+        path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))
+            .map(|model| launch::Scheduled { model })
+    }
+
+    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
+        base: &'a Self::In<Base>,
+        patch: &'a Self::In<Patch>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<Self::In<Out>, LoadError> {
+        path.push("model", |p| {
+            Inner::zip::<Base, Patch, Out, O>(&base.model, &patch.model, op, p)
+        })
+        .map(|model| launch::Scheduled { model })
+    }
+
+    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+        target: &mut Self::In<Target>,
+        patch: &'a Self::In<Patch>,
+        op: &mut O,
+        path: &mut Path,
+    ) -> Result<(), LoadError> {
+        path.push("model", |p| {
+            Inner::overwrite::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
+        })
+    }
+}
+
 // llama::fp8::ForCausalLM
 
 impl<Inner: Load> Load for llama::fp8::ForCausalLM<Inner> {

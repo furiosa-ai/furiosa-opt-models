@@ -1094,6 +1094,14 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
     type Adapting = P;
 }
 
+/// The causal model over its size's own schedule is that model to a caller.
+impl<M: Root> Root for launch::Scheduled<M> {
+    type Size = M::Size;
+    type Place = M::Place;
+    type Row = M::Row;
+    type Adapting = M::Adapting;
+}
+
 /// The base model writes the selected rows' hidden values; its projections' form runs its
 /// adapters.
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for launch::Over<S, B, P> {

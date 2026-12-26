@@ -18,6 +18,7 @@ use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
+pub mod dense;
 pub mod fp8;
 pub mod nvfp4;
 
