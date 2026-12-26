@@ -82,7 +82,7 @@ class Search:
                 ):
                     continue
                 size = t.dtype.byte_size(prod(loop.tile.get(a) or n for a, n in t.axes.items()))
-                repeat = outer * (trips if loop.axis in t.axes else 1)
+                repeat = outer * (trips if loop.axis in t.axes or loop.repeat > 1 else 1)
                 traffic += repeat * (
                     chip.dma.launch.interval.lower.microseconds
                     + size * 1e6 / (chip.hbm.peak * self.graph.chips)
@@ -104,7 +104,7 @@ class Search:
                 traffic,
                 array + vector if fp8 else max(array, vector),
             )
-            if int(bound * 1e6) >= ceiling():
+            if int(bound * loop.repeat * 1e6) >= ceiling():
                 self.frontier.counts["bounded"] += 1
                 continue
             seen: set[str] = set()
@@ -165,11 +165,6 @@ class Search:
                     if not region:
                         continue
                     budget = incumbent - prefix - lower[end]
-                    if states[end]:
-                        budget = min(
-                            budget,
-                            min(sum(b.cost for b in p) for p in states[end].values()) - prefix,
-                        )
                     if int(Floor.of(region.plan).us * 1e6) >= budget:
                         self.frontier.counts["cut_bound"] += 1
                         continue
