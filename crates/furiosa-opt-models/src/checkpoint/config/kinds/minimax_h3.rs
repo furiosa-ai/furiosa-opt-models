@@ -824,7 +824,7 @@ fn component(merged: &Value, index: &Value, name: &str, class: &str) -> Result<C
                 .as_str()
                 .ok_or_else(|| invalid_load(&name, "expected one filename"))?;
             single_entry(entry, &name)?;
-            Ok(entry.to_owned())
+            Ok::<_, Error>(entry.to_owned())
         })
         .transpose()?;
     let directory = PathBuf::from(folder);

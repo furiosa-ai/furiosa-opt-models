@@ -690,7 +690,7 @@ impl<C: M, T: Transfer, E: Transfer> Transfer for FinalNorm<C, T, E> {
             let epsilon = p.push("epsilon", |p| {
                 E::map::<From, To, O>(&from.norm.epsilon, op, p)
             })?;
-            Ok(LayerNorm::new(weight, bias, epsilon))
+            Ok::<_, Error>(LayerNorm::new(weight, bias, epsilon))
         })?;
         Ok(FinalNorm {
             norm,
@@ -782,7 +782,7 @@ impl<C: M, T: Transfer, B: Transfer> Transfer for Fused<C, T, B> {
             let query = map_part("query", &from.projection.query, op, p)?;
             let key = map_part("key", &from.projection.key, op, p)?;
             let value = map_part("value", &from.projection.value, op, p)?;
-            Ok(attention::Projection { query, key, value })
+            Ok::<_, Error>(attention::Projection { query, key, value })
         })?;
         Ok(Fused { projection })
     }
