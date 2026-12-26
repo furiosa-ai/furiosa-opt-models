@@ -5,12 +5,8 @@ from functools import reduce
 from operator import or_
 from typing import Protocol
 
-from ...cost.duration import duration
-from ...cost.fabric_profile import ENG_BIT, ItemProfile
 from ...ir import work
-from ...machine import MemoryContention
-from ...structures.cycle import Clock, Cycle, Job
-from .domain import ticks
+from ...structures.cycle import Clock, Cycle, Job, Pool
 from .pipeline import Pipeline
 
 __all__ = ["periodic", "Scheduler"]
@@ -41,18 +37,12 @@ def periodic(
         if not r.items:
             continue
         previous = tuple(writers[n] for n in r.op.carry.values())
-        deps = dict.fromkeys(previous, 1) | {writers[n]: 0 for n in r.op.inputs if n in writers}
-        locks = reduce(or_, (ItemProfile.of(item, machine).locks for item in r.items))
-        for item in r.items:
-            if isinstance(item, work.Link):
-                locks |= ENG_BIT[item.channel]
-        us = sum(
-            duration(item, MemoryContention.UNCONTENDED, machine).midpoint.microseconds
-            for item in r.items
-        )
+        deps = dict.fromkeys(previous, pipeline.tiles) | {
+            writers[n]: 0 for n in r.op.inputs if n in writers
+        }
         jobs[r.op.id] = Job(
-            duration=max(1, ticks(us)),
-            locks=locks,
+            duration=sum(cmd.ps for cmd in r.commands),
+            locks=reduce(or_, (cmd.locks for cmd in r.commands)),
             deps=deps,
             previous=previous,
             size=sum(p.dm for p in r.outputs),
@@ -60,7 +50,24 @@ def periodic(
     fixed = memory.dm - sum(j.size for j in jobs.values())
     if not jobs:
         return pipeline
-    cycle = Cycle(jobs=jobs, capacity=pipeline.limits.compiler.dm_limit(machine) - fixed)
+    sram = machine.chip.cluster.pe.sram
+    registers: list[Pool] = []
+    for space, free in (
+        (work.MemorySpace.TRF, sram.trf - memory.trf),
+        (work.MemorySpace.VRF, sram.vrf_usable - memory.vrf),
+    ):
+        sizes = {
+            r.op.id: sum(p.per_slice for p in r.outputs if p.memory == space)
+            for r in rows
+            if r.items and any(p.memory == space for p in r.outputs)
+        }
+        if sizes:
+            registers.append(Pool(sizes=sizes, capacity=free + sum(sizes.values())))
+    cycle = Cycle(
+        jobs=jobs,
+        capacity=pipeline.limits.compiler.dm_limit(machine) - fixed,
+        registers=tuple(registers),
+    )
     if clock:
         cycle.verify(clock)
     elif scheduler:

@@ -22,6 +22,7 @@ class Pipeline:
     limits: Limits
     batch: int = 1
     clock: Clock | None = None
+    tiles: int = 1
 
     def memory(self) -> work.Memory | None:
         slots: dict[str, int] = {}
@@ -76,7 +77,7 @@ class Pipeline:
             not self.limits.fits(dm)
             or local > self.limits.compiler.slice_dm_limit(machine)
             or trf > sram.trf
-            or vrf > sram.vrf
+            or vrf > sram.vrf_usable
         ):
             return None
         return work.Memory(dm, local, trf, vrf)
@@ -99,6 +100,8 @@ class Pipeline:
         last: dict[str, tuple[str, int]] = {}
         count = len(self.rows)
         periodic = self.clock and all(r.op.phase == "body" for r in self.rows)
+        feedback = {n for row in self.rows for n in row.op.carry.values()}
+        boundary: dict[int, dict[str, tuple[int, ...]]] = {}
         for step in range(groups * (self.trips + 2)):
             group, phase_index = divmod(step, self.trips + 2)
             trip = phase_index - 1
@@ -108,7 +111,8 @@ class Pipeline:
                 writers.clear()
                 last.clear()
             phase = "before" if trip < 0 else "after" if trip == self.trips else "body"
-            previous = writers.copy()
+            layer, tile = divmod(trip, self.tiles)
+            previous = writers.copy() if self.tiles == 1 else boundary.get(tile, {})
             old_slots = last.copy()
             for i, row in enumerate(self.rows):
                 op = row.op
@@ -139,13 +143,17 @@ class Pipeline:
                 deps: set[int] = set()
                 used: set[tuple[str, int]] = set()
                 for name in op.inputs:
-                    carry = trip > 0 and name in op.carry
+                    carry = layer > 0 and name in op.carry
                     source = op.carry[name] if carry else name
                     deps.update((previous if carry else writers).get(source, ()))
                     slot = (old_slots if carry else last).get(source)
+                    if carry and self.tiles > 1:
+                        slot = (source, tile)
                     if slot is not None:
                         used.add(slot)
                 slot_index = (time // self.batch if window else time) % self.buffers(op)
+                if self.tiles > 1 and feedback.intersection(op.outputs):
+                    slot_index = tile
                 for name in op.outputs:
                     output = (name, slot_index)
                     deps.update(readers.pop(output, ()))
@@ -153,6 +161,8 @@ class Pipeline:
                     idx = len(events)
                     edges.extend((j, idx) for j in deps)
                     coord = (("group", group), ("trip", trip))
+                    if self.tiles > 1:
+                        coord += (("layer", layer), ("tile", tile))
                     release = rank / 1e6 if periodic else 0.0
                     events.append(Event(OpId(i), coord, item, (op.stage or op.id,), release))
                     priority.append(rank)
@@ -163,6 +173,8 @@ class Pipeline:
                     writers[name] = tuple(deps)
                     last[name] = (name, slot_index)
                     readers[last[name]].update(deps)
+            if self.tiles > 1 and phase == "body":
+                boundary[tile] = {name: writers[name] for name in feedback}
         return EventGraph(tuple(events), tuple(edges), memory), tuple(priority)
 
 
