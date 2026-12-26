@@ -8,18 +8,8 @@ Each concept has one owner. For API details, see [Python reference](../reference
 A serving call enters at the top and descends one layer at a time.
 Weights take the same path once, at load.
 
-```text
-Framework integrations    furiosa-opt-vllm, furiosa-opt-sglang
-        │  requests in, tokens out; checkpoint paths in
-        ▼
-Host serving              furiosa-opt-python (1:1 FFI) ──▶ furiosa-opt-models
-        │  launch(entry, (device, &module, args))
-        ▼
-Device kernels            furiosa-opt-kernels (Module<Args>, device vISA)
-        │
-        ▼
-RNGD SDK / Runtime
-```
+![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. The plugins, the Python package and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](../assets/stack-light.svg#only-light)
+![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. The plugins, the Python package and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](../assets/stack-dark.svg#only-dark)
 
 Dependencies point down only. No layer calls up, and each layer below works without the layers above it.
 A Rust caller can drive host serving directly, and a device kernel runs with no checkpoint at all.
@@ -102,7 +92,7 @@ Batch planning and root wiring belong here too.
   A directory is one model (`.safetensors` beside `config.json`) or a pipeline (`model_index.json` naming a folder per component, whose tensor names take the folder path as a prefix).
   No weight bytes are read until a load converts and stages them ([`checkpoint.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/checkpoint.rs)).
 - **Stage 1, `checkpoint::Load`** maps a checkpoint to a `Storage` tree. It parses unstructured tensors into kernel layouts (packing, sharding, tied storage, stacked layer backings, and online quantization), failing with `LoadError` ([Weights and loading](../develop/compose.md#weights-and-loading)).
-- **Stage 2, `checkpoint::Tree`** moves leaves between `Storage`, `Host`, and `Hbm`.
+- **Stage 2, `checkpoint::Transfer`** moves and patches leaves between `Storage`, `Host`, and `Hbm`.
   Both traits are crate-internal.
 
 #### Registry and pre-weight sizing
@@ -161,7 +151,7 @@ This layer has no checkpoint I/O, weight loading, host staging, serving, or Pyth
 
 ### Public surface and contracts
 
-- **`Module<Args>`:** the only public device trait. Its `forward` takes the device and one `args` value ([The `Module` contract](../develop/compose.md#the-module-contract)).
+- **`Module<Args>`:** the only public device trait. Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chip and PE topology it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **`Memory`:** implemented by `Hbm` (device tensors), by borrowed `&X` (kernel execution), and by `Layered<N, X>`, which stacks `N` layers as a `StackedTensor`.
 - **Module hierarchy:** `ops/` holds leaf operations, the scheduler's targets. `modules/` holds domain blocks such as `Attention`, `Residual`, `Layers`, and `Interleave`. `models/` holds sized definitions that fix constants and bind an upstream architecture to modules.
 - **Execution order:** `schedule/` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).

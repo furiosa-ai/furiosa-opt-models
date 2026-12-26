@@ -67,10 +67,6 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> fm
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>
     StackedTensor<D, C, S, N>
 {
-    pub fn new(backing: HbmBuffer) -> Self {
-        Self::from_backing(backing)
-    }
-
     pub fn from_backing(backing: HbmBuffer) -> Self {
         Self {
             tensor: HbmTensor::try_from(backing)
@@ -86,10 +82,6 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>
                 .alias::<C, m![{ Symbol<Depth<N>> }, { S }]>()
         }
         .into_buffer()
-    }
-
-    pub fn into_backing(self) -> HbmBuffer {
-        self.tensor.into_buffer()
     }
 
     pub fn layer(&self, index: usize) -> HbmTensor<D, C, S> {

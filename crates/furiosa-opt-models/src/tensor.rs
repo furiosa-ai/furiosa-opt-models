@@ -27,6 +27,7 @@ type LeafReader<D, C, S> =
     Arc<dyn Fn() -> Result<HostTensor<D, m![{ C }, { S }]>, LoadError> + Send + Sync>;
 
 /// Validated lazy recipe for one leaf tensor, holding no materialized weight bytes.
+// `pub` because `Storage`'s public `Memory` impl names it; its private module keeps it internal.
 pub struct Source<D: MaterializableScalar, C: M + 'static, S: M + 'static> {
     read: LeafReader<D, C, S>,
     tie: Option<u64>,
@@ -34,7 +35,7 @@ pub struct Source<D: MaterializableScalar, C: M + 'static, S: M + 'static> {
 
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Source<D, C, S> {
     /// Wraps a lazy reader that materializes this leaf's host tensor on demand.
-    pub fn new(
+    pub(crate) fn new(
         read: impl Fn() -> Result<HostTensor<D, m![{ C }, { S }]>, LoadError> + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -44,7 +45,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Source<D, C, S> {
     }
 
     /// Materializes this leaf's host tensor laid out as `m![{ C }, { S }]`.
-    pub fn read(&self) -> Result<HostTensor<D, m![{ C }, { S }]>, LoadError> {
+    pub(crate) fn read(&self) -> Result<HostTensor<D, m![{ C }, { S }]>, LoadError> {
         (self.read)()
     }
 
@@ -76,7 +77,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> fmt::Debug for Sou
     }
 }
 
-/// Unloaded checkpoint memory: each leaf is a validated lazy [`Source`] holding no weight bytes.
+/// Unloaded checkpoint memory: each leaf is a validated lazy `Source` holding no weight bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Storage;
 
@@ -95,7 +96,7 @@ impl Memory for Host {
 
 /// Partial update memory: each leaf is an optional validated [`Source`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Delta;
+pub(crate) struct Delta;
 
 impl Memory for Delta {
     type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = Option<Source<D, C, S>>;

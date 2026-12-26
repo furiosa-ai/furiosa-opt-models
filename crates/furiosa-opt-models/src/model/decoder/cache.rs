@@ -7,10 +7,8 @@
 //! - A cache serves the decoders whose spec it was allocated for. A decoder's first call builds
 //!   its views of the layers; every later call borrows them, one call at a time.
 
-use super::Model;
 use crate::Hbm;
 use crate::tensor::{Dtype, Tensor};
-use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
 use std::io;
@@ -171,11 +169,6 @@ pub enum Kind {
 }
 
 impl Spec {
-    /// The cache the calls of `D` read, however their rows' attention is tiled.
-    pub fn of<D: Model>() -> Self {
-        D::limits(Tiling::default()).cache
-    }
-
     /// Maximum blocks whose per-layer byte offsets fit within I32 across all groups, or zero when
     /// `chips` is zero or any group references an invalid or empty pool.
     pub fn capacity(&self, chips: usize) -> usize {

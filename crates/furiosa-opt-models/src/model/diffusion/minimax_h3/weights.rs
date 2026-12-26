@@ -1,7 +1,7 @@
 //! Host-staged weight trees for H3's denoiser, media decoders, and text encoder.
 
 use crate::checkpoint::config::minimax_h3::Inputs;
-use crate::checkpoint::{Checkpoint, Children, Load, LoadError, Loader, to_host};
+use crate::checkpoint::{Checkpoint, Children, Load, LoadError, Loader, clone_host, to_host};
 use crate::tensor::{Host, Storage};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
@@ -14,6 +14,19 @@ pub(super) struct Prepared {
     pub(super) video: video::Decoder<Chips, Host>,
     pub(super) audio: audio::Decoder<Chips, Host>,
     pub(super) text: super::text::Weights,
+}
+
+/// Shares every host leaf.
+impl Clone for Prepared {
+    fn clone(&self) -> Self {
+        Self {
+            inputs: self.inputs.clone(),
+            denoiser: clone_host::<Denoiser>(&self.denoiser),
+            video: clone_host::<video::Decoder>(&self.video),
+            audio: clone_host::<audio::Decoder>(&self.audio),
+            text: self.text.clone(),
+        }
+    }
 }
 
 impl Prepared {

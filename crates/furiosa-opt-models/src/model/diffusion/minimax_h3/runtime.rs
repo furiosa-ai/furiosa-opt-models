@@ -10,7 +10,6 @@ use super::{
 use crate::checkpoint::config::minimax_h3::Inputs;
 use crate::checkpoint::{Checkpoint, LoadError};
 use crate::model::diffusion::{SharedDevice, block_on};
-use crate::registry::Class;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::{Chips, Condition, Latent, Patch, Width},
     packing::{Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality},
@@ -25,6 +24,7 @@ use std::{
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// Strictly loaded host weights, before placement on the framework's existing device.
+#[derive(Clone)]
 pub struct Prepared(weights::Prepared);
 
 impl Prepared {
@@ -74,12 +74,32 @@ pub struct Pipeline {
 
 // SharedDevice locks only submissions and synchronous DMA boundaries; completion waits release it.
 impl Pipeline {
+    /// The size, as the hub spells it.
+    pub const SIZE: &'static str = "FL2VA";
+
     pub const CHIPS: usize = Chips::SIZE;
 
-    pub const CLASS: Class = Class {
-        model_type: "minimax_h3",
-        name: "Pipeline",
-    };
+    /// Checks that this pipeline serves `source` and returns the prefix its tensors are read under.
+    pub fn match_checkpoint(source: &Checkpoint) -> Result<&'static str, LoadError> {
+        if source.config()["_class_name"].as_str() != Some("MiniMaxH3Pipeline") {
+            return Err(LoadError::InvalidData {
+                name: "config.json:_class_name".into(),
+                reason: "expected MiniMaxH3Pipeline".into(),
+            });
+        }
+        Ok("")
+    }
+
+    /// Refuses a device placement before any host weight or device allocation is prepared.
+    pub fn check_placement(placement: &Placement) -> Result<(), LoadError> {
+        if placement.chips.len() != Self::CHIPS || placement.pes != (0..8) {
+            return Err(LoadError::Unsupported {
+                name: "placement".into(),
+                reason: "H3 requires four chips with all eight PEs per chip".into(),
+            });
+        }
+        Ok(())
+    }
 
     /// The same shared context used by all components; a view must also retain this facade.
     pub fn device(&self) -> &SharedDevice {

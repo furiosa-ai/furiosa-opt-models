@@ -71,8 +71,9 @@ A framework calls a model through the `Decoder` (or `Vision` / `Audio`) of `furi
 
 ## Add it to the registry
 
-In [the registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs), add an `Implementation::of::<Model>(...)` entry with its scope matcher for each concrete type, one per size, to the row of each upstream architecture name the model serves.
-A type is listed once the registry has its size, checkpoint scope matcher, and `decoder::Model` impl; a name without one stays refused, `&[]`.
+In [the registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs), add an `Implementation::of::<Model>(size, matcher)` entry for each concrete type, one per size, to the row of each upstream architecture name the model serves.
+The matcher, in the registry's `matchers` module, checks that the type serves a checkpoint and returns the prefix its tensors are read under.
+A type is listed once the registry has its size, matcher, and `decoder::Model` impl; a name without one stays refused, `&[]`.
 [The model registry](compose.md#the-model-registry) states how a load chooses among them.
 
 ## List the checkpoint

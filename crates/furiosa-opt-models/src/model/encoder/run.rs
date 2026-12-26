@@ -16,6 +16,9 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::pin::Pin;
 
+/// Chips an encoder launch's tensors span.
+pub(crate) const CHIPS: usize = Chip::SIZE;
+
 type EmbedFn<E, I> =
     for<'a> fn(
         &'a E,

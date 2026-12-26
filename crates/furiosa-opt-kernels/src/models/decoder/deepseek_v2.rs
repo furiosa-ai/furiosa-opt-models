@@ -2,7 +2,7 @@
 //! catalog composition.
 //!
 //! - Every size's attention is latent: keys and values are read from one compressed row a token
-//!   ([`Latent`]) and a shared rotated key ([`Rotary`]), rotated by the compiled [`Yarn`].
+//!   ([`Latent`]) and a shared rotated key ([`Rotary`]).
 //! - Its first layer's feed-forward is dense; every later one routes each row to 6 of 64 SwiGLU
 //!   experts, weighed by their router probabilities as they are, beside two shared experts.
 //! - [`Model`] is the catalog's composition, over the [`AXK1ForCausalLM`] template.
@@ -34,7 +34,6 @@ use crate::tensor::mapping::Reshape;
 use crate::tensor::mapping::Split;
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
-use std::f32::consts::PI;
 use std::io;
 use std::marker::PhantomData;
 
@@ -214,18 +213,6 @@ type ExpertMlp = feedforward::ExpertMlp<
 
 type Norm = RmsNorm<Hidden>;
 
-/// Compressed KV content and rotary-key storage for one latent attention layer.
-pub type Cache = latent::LatentKeyValue<Latent, Rotary>;
-
-/// Logical token history and its caller-supplied additive bias.
-pub type History<B = ()> = latent::History<latent::Table<Tokens>, B>;
-
-/// Write/read slots and logical history passed to latent attention.
-pub type AttentionContext<B = ()> = attention::Context<latent::Slot, latent::Slot, History<B>>;
-
-/// One token id, converted to an embedding byte offset by the body.
-pub type TokenId = HbmTensor<i32, m![1], m![1]>;
-
 pub const LAYERS: usize = 27;
 
 /// The leading layers whose feed-forward is dense: `first_k_dense_replace`.
@@ -278,44 +265,6 @@ axes![
     ExpertCount = 64,
     Selected = 6
 ];
-
-/// The compiled YaRN encoding; every latent attention layer reads its tables.
-pub struct Yarn;
-
-impl Yarn {
-    const POSITIONS: usize = 4096;
-    const THETA: f32 = 10000.0;
-    const FACTOR: f64 = 40.0;
-    const BETA_FAST: f64 = 32.0;
-    const BETA_SLOW: f64 = 1.0;
-    const MSCALE: f64 = 0.707;
-
-    /// Inverse rotary frequencies, attention scale and rotation amplitude, in that order.
-    pub fn tables() -> [Vec<f32>; 3] {
-        let correction = |rotations: f32| {
-            Rotary::SIZE as f32 * (Self::POSITIONS as f32 / (rotations * 2.0 * PI)).ln()
-                / (2.0 * Self::THETA.ln())
-        };
-        let low = correction(Self::BETA_FAST as f32).floor().max(0.0);
-        let high = correction(Self::BETA_SLOW as f32)
-            .ceil()
-            .min((Rotary::SIZE - 1) as f32);
-        let factor = Self::FACTOR as f32;
-        let inverse: Vec<f32> = (0..Rotary::SIZE / 2)
-            .map(|index| {
-                let frequency = Self::THETA.powf(-2.0 * index as f32 / Rotary::SIZE as f32);
-                let mask = 1.0 - ((index as f32 - low) / (high - low)).clamp(0.0, 1.0);
-                frequency / factor * (1.0 - mask) + frequency * mask
-            })
-            .collect();
-        let magnitude = 0.1 * Self::MSCALE as f32 * factor.ln() + 1.0;
-        [
-            inverse,
-            vec![magnitude * magnitude / (Content::SIZE as f32 + Rotary::SIZE as f32).sqrt()],
-            vec![1.0],
-        ]
-    }
-}
 
 /// A published DeepSeek-V2 checkpoint size, by its hub spelling.
 pub struct Size<const N: &'static str>;

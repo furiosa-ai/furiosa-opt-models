@@ -24,8 +24,8 @@
 
 pub mod checkpoint;
 pub mod model;
-pub mod registry;
-pub mod tensor;
+pub(crate) mod registry;
+pub(crate) mod tensor;
 
 pub use checkpoint::{Checkpoint, LoadError, Quantization};
 pub use furiosa_opt_kernels::modules::lora::RANK;

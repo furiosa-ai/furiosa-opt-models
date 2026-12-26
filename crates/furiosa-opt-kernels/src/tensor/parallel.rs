@@ -44,15 +44,6 @@ impl Parallelism for Parallel<4> {
     type Local<W: AxisName> = Part<W, 4>;
 }
 
-/// `N` chips, each holding a copy of every tensor and running the whole module.
-#[derive(Clone, Debug)]
-pub struct Replicated<const N: usize>;
-
-impl<const N: usize> Parallelism for Replicated<N> {
-    type Chip = m![{ Symbol<Shard<N>> }];
-    type Local<W: AxisName> = W;
-}
-
 /// One shard's equal share of a feature axis, retaining its axis name.
 #[derive(Clone, Debug)]
 pub struct Part<W, const N: usize>(PhantomData<W>);

@@ -507,7 +507,7 @@ mod tests {
     use crate::tensor::Weight;
     use crate::tensor::axis::{Eight, Single, Sixteen};
     use crate::tensor::live::Live;
-    use crate::tensor::parallel::{Parallelism, Replicated};
+    use crate::tensor::parallel::{Parallel, Parallelism};
     use crate::tensor::{live::tests::count, scalar::Value};
 
     use super::{Embedding, Ids};
@@ -519,7 +519,7 @@ mod tests {
 
     type Chip = m![1];
 
-    type Two = <Replicated<2> as Parallelism>::Chip;
+    type Two = <Parallel<2> as Parallelism>::Chip;
 
     axes![Model = 4096];
 

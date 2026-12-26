@@ -1,7 +1,7 @@
 //! Model-agnostic diffusion root types and pipeline execution adapters.
 
 use crate::checkpoint::{Checkpoint, LoadError};
-use crate::registry::{self, Implementation, Pipeline as RegistryPipeline};
+use crate::registry::{self, Implementation};
 use crate::{Hbm, Host, Storage};
 use furiosa_opt_std::prelude::{Device, Placement};
 use std::collections::BTreeMap;
@@ -107,63 +107,15 @@ impl<M> Diffusion<M> {
 
     /// Validate whether `placement` satisfies this pipeline's device topology.
     pub fn check_placement(&self, placement: &Placement) -> Result<(), LoadError> {
-        <minimax_h3::Pipeline as RegistryPipeline>::check_placement(placement)
-    }
-}
-
-impl Diffusion<Storage> {
-    /// Validate `checkpoint`'s diffusion pipeline architecture and component documents without
-    /// opening a device.
-    pub fn open(checkpoint: &Checkpoint) -> Result<Self, LoadError> {
-        let (architecture, implementations) = registry::resolve_architecture(checkpoint, None)?;
-        let implementation = Implementation::choose_pipeline::<minimax_h3::Pipeline>(
-            architecture,
-            implementations,
-            checkpoint,
-        )?;
-        implementation.check(checkpoint)?;
-        let inputs = <minimax_h3::Pipeline as RegistryPipeline>::inputs(checkpoint)?;
-        Ok(Self {
-            config: Config {
-                chips: implementation.chips(),
-                boundary: None,
-            },
-            backing: Backing::Storage {
-                checkpoint: checkpoint.clone(),
-                inputs,
-            },
-            _memory: PhantomData,
-        })
+        minimax_h3::Pipeline::check_placement(placement)
     }
 
-    /// Load and validate all pipeline weights into host memory without opening a device.
-    pub fn to_host(&self) -> Result<Diffusion<Host>, LoadError> {
-        let Backing::Storage { checkpoint, inputs } = &self.backing else {
-            unreachable!("Storage holds a checkpoint and checked documents")
-        };
-        let prepared =
-            <minimax_h3::Pipeline as RegistryPipeline>::prepare(checkpoint, inputs.clone())?;
-        Ok(Diffusion {
-            config: self.config,
-            backing: Backing::Host(prepared),
-            _memory: PhantomData,
-        })
-    }
-
-    /// Validate placement, load weights into host memory, and place the pipeline on `device`.
-    pub fn to_hbm(&self, device: SharedDevice) -> Result<Diffusion<Hbm>, LoadError> {
-        self.check_placement(device.placement())?;
-        self.to_host()?.to_hbm(device)
-    }
-}
-
-impl Diffusion<Host> {
-    /// Validate placement and move host-staged pipeline weights onto `device`.
-    pub fn to_hbm(self, device: SharedDevice) -> Result<Diffusion<Hbm>, LoadError> {
-        self.check_placement(device.placement())?;
-        let Backing::Host(prepared) = self.backing else {
-            unreachable!("Host holds prepared host weights")
-        };
+    /// Place `prepared` on `device`, releasing each component's handle once it is uploaded.
+    fn place(
+        &self,
+        prepared: minimax_h3::Prepared,
+        device: SharedDevice,
+    ) -> Result<Diffusion<Hbm>, LoadError> {
         let pipeline = block_on(prepared.place(device)).map_err(|error| match error.kind() {
             io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => LoadError::InvalidData {
                 name: "diffusion".into(),
@@ -195,6 +147,62 @@ impl Diffusion<Host> {
             backing: Backing::Hbm(pipeline),
             _memory: PhantomData,
         })
+    }
+}
+
+impl Diffusion<Storage> {
+    /// Validate `checkpoint`'s diffusion pipeline architecture and component documents without
+    /// opening a device.
+    pub fn open(checkpoint: &Checkpoint) -> Result<Self, LoadError> {
+        let (architecture, implementations) = registry::resolve_architecture(checkpoint, None)?;
+        let implementation =
+            Implementation::choose_diffusion(architecture, implementations, checkpoint)?;
+        implementation.check(checkpoint)?;
+        let inputs = minimax_h3::Inputs::read(checkpoint)?;
+        Ok(Self {
+            config: Config {
+                chips: implementation.chips(),
+                boundary: None,
+            },
+            backing: Backing::Storage {
+                checkpoint: checkpoint.clone(),
+                inputs,
+            },
+            _memory: PhantomData,
+        })
+    }
+
+    /// Load and validate all pipeline weights into host memory without opening a device.
+    pub fn to_host(&self) -> Result<Diffusion<Host>, LoadError> {
+        Ok(Diffusion {
+            config: self.config,
+            backing: Backing::Host(self.prepare()?),
+            _memory: PhantomData,
+        })
+    }
+
+    /// Validate placement, load weights into host memory, and place the pipeline on `device`.
+    pub fn to_hbm(&self, device: SharedDevice) -> Result<Diffusion<Hbm>, LoadError> {
+        self.check_placement(device.placement())?;
+        self.place(self.prepare()?, device)
+    }
+
+    fn prepare(&self) -> Result<minimax_h3::Prepared, LoadError> {
+        let Backing::Storage { checkpoint, inputs } = &self.backing else {
+            unreachable!("Storage holds a checkpoint and checked documents")
+        };
+        minimax_h3::Prepared::from_inputs(checkpoint, inputs.clone())
+    }
+}
+
+impl Diffusion<Host> {
+    /// Validate placement and upload this pipeline's host-staged weights onto `device`.
+    pub fn to_hbm(&self, device: SharedDevice) -> Result<Diffusion<Hbm>, LoadError> {
+        self.check_placement(device.placement())?;
+        let Backing::Host(prepared) = &self.backing else {
+            unreachable!("Host holds prepared host weights")
+        };
+        self.place(prepared.clone(), device)
     }
 }
 

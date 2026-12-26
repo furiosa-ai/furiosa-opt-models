@@ -3,7 +3,6 @@
 
 use furiosa_opt_kernels::ops::index::table::BlockIndex;
 use furiosa_opt_kernels::ops::index::table::FIELDS;
-use furiosa_opt_kernels::tensor::cache::Block;
 use furiosa_opt_std::prelude::AxisName;
 use std::{io, ops::Range};
 
@@ -13,15 +12,6 @@ pub(super) struct Segment<'a> {
     pub(super) rows: Range<usize>,
     pub(super) cached: usize,
     pub(super) blocks: &'a [u32],
-}
-
-/// How far into a call's block table its device preparation reads.
-#[derive(Clone, Copy, Debug)]
-pub enum Table {
-    /// Up to the table's capacity, so the words past the call's blocks are zeros.
-    Capacity,
-    /// Only the blocks the call names.
-    Blocks,
 }
 
 #[derive(Debug)]
@@ -90,24 +80,10 @@ impl Descriptor {
         })
     }
 
-    /// Each call row as a segment of its own, whose history is its request's cached positions
-    /// and the call's rows before it, and the block IDs the segments name.
-    pub(super) fn row_segments(&self) -> (Vec<[i32; FIELDS]>, &[i32]) {
-        let block = i32::try_from(Block::SIZE).unwrap_or_else(|_| unreachable!());
-        let rows = (self.segments.iter()).flat_map(|&[start, len, cached, table, _]| {
-            (0..len).map(move |row| {
-                let keys = cached + row + 1;
-                [start + row, 1, keys - 1, table, (keys + block - 1) / block]
-            })
-        });
-        (rows.collect(), &self.blocks)
-    }
-
-    /// The segments, the block IDs and the selected rows at the capacities of `S` segments, `B`
-    /// blocks (the words `table` reads) and `R` rows, then the three extents.
+    /// The segments at the capacity of `S` segments, the block IDs the call names, at most `B`, the
+    /// selected rows at the capacity of `R` rows, then the three extents.
     pub(super) fn arrays<S: AxisName, B: AxisName, R: AxisName>(
         &self,
-        table: Table,
     ) -> io::Result<[Vec<i32>; 4]> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         let pad = |mut values: Vec<i32>, capacity| {
@@ -117,17 +93,13 @@ impl Descriptor {
             values.resize(capacity, 0);
             Ok(values)
         };
-        let blocks = match table {
-            Table::Capacity => B::SIZE,
-            Table::Blocks => self.blocks.len().min(B::SIZE),
-        };
         let extents = [self.segments.len(), self.blocks.len(), self.selected.len()];
         Ok([
             pad(
                 self.segments.iter().flatten().copied().collect(),
                 S::SIZE * FIELDS,
             )?,
-            pad(self.blocks.clone(), blocks)?,
+            pad(self.blocks.clone(), self.blocks.len().min(B::SIZE))?,
             pad(self.selected.clone(), R::SIZE)?,
             (extents.into_iter())
                 .map(|len| i32::try_from(len).map_err(|_| invalid("descriptor extent exceeds I32")))

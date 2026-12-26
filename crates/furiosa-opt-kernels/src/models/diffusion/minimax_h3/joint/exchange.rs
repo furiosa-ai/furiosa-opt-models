@@ -5,7 +5,7 @@ use crate::modules::parallel::Exchanged;
 use crate::ops::collective::{Exchange, Pieces};
 use crate::tensor::axis::Rows;
 use crate::tensor::live::{BlockPrefix, Extents, Live, PrefixPlan};
-use crate::tensor::parallel::{Parallel, Parallelism as Placement, Part, Shard};
+use crate::tensor::parallel::{Parallel, Parallelism, Part, Shard};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -25,7 +25,7 @@ pub(super) struct ExchangedPrefix<'a, L, G, const N: usize> {
 
 impl<'a, L, G: Extents, const N: usize> ExchangedPrefix<'a, L, G, N>
 where
-    Parallel<N>: Placement,
+    Parallel<N>: Parallelism,
 {
     /// Lend the existing output projection to the request's checked compact exchange.
     pub(super) fn new(exchanged: &'a Exchanged<L, Parallel<N>>) -> Self {
@@ -39,7 +39,7 @@ where
 impl<'i, 'p, R: AxisName, W: AxisName, G: Extents, L, O, const N: usize>
     Module<&'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>> for ExchangedPrefix<'_, L, G, N>
 where
-    Parallel<N>: Placement,
+    Parallel<N>: Parallelism,
     L: for<'x, 'v> Module<&'v BlockPrefix<&'x Local<R, W, N>, R, Rows<256>>, Output = Live<O, R>>,
 {
     type Output = Live<O, R>;
@@ -67,7 +67,7 @@ impl<'i, 'p, R: AxisName, W: AxisName, G: Extents, L, E, State, O, const N: usiz
         State,
     )> for ExchangedPrefix<'_, L, G, N>
 where
-    Parallel<N>: Placement,
+    Parallel<N>: Parallelism,
     L: for<'x, 'v> Module<
             (&'v BlockPrefix<&'x Local<R, W, N>, R, Rows<256>>, E, State),
             Output = Live<O, R>,

@@ -6,7 +6,7 @@
 //!   whose axes this module declares.
 
 use crate::Module;
-use crate::models::decoder::{self, Attention, Forms, Rotation, Shape, form};
+use crate::models::decoder::{self, Attention, Forms, Shape, form};
 use crate::modules::attention;
 use crate::modules::generic::Branch;
 use crate::modules::{language, multimodal, transformer};

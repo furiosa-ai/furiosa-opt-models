@@ -10,7 +10,6 @@
 //! - `Decoder<Storage>` validates a checkpoint's config and `Options` without a device; `to_host`
 //!   stages kernel-layout weights in host memory as `Decoder<Host>`, and `to_hbm` loads weights
 //!   into HBM as `Decoder<Hbm>`, which runs calls against those weights.
-//! - An `Instance` pairs a typed `Model` with a tiling for direct Rust `forward` calls.
 //! - A call may run its requests with LoRA adapters: each `Sequence` carries an optional `Adapter`,
 //!   and `Plan::new` deduplicates shared adapters into the call's adapter slots.
 //! - A `Root` of the decoder family's catalog is a decoder of one launch a call: the host plans
@@ -22,14 +21,16 @@ mod batch;
 pub mod cache;
 mod kinds;
 
-pub use adapters::{Adapter, Binding, Loader, SLOTS};
-pub use batch::{Plan, Rows, Staged, Table};
+pub use adapters::{Adapter, Loader, SLOTS};
 pub use cache::{Cache, Group, Kind, Pool, Spec};
 pub use kinds::{CausalLM, Classifier, classifier};
 
+use adapters::Binding;
+pub(crate) use batch::{Plan, Rows};
+
 use crate::checkpoint::{self, Checkpoint, Load, LoadError, Quantization, Transfer};
 use crate::model::{HbmWeights, forward};
-use crate::registry::{self, Class, ErasedDecoder, Implementation};
+use crate::registry::{self, ErasedDecoder, Implementation};
 use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias, dtype};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::Decode;
@@ -191,11 +192,12 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor<Hbm> {
 }
 
 /// A decoder root a framework serves: what its calls hold and return, the views it keeps of its
-/// cache, the adapters its calls run with, and the launches of one call; an `Instance` of it
-/// serves requests on a cache, with adapters or without.
-pub trait Model: Send + Sync {
+/// cache, the adapters its calls run with, and the launches of one call.
+pub(crate) trait Model: Send + Sync {
     /// What a call returns of each kept row.
     const OUTPUT: Output;
+    /// Chips a call's launches run on.
+    const CHIPS: usize;
     /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections
     /// take no adapter terms.
     const ADAPTERS: usize = 0;
@@ -247,42 +249,6 @@ pub trait Model: Send + Sync {
         batch: Plan<'_, Self::Adapter>,
         tiling: Tiling,
     ) -> impl Future<Output = io::Result<Self::Output>> + Send;
-}
-
-/// A decoder and the tiling its load chose for its calls: the instance serves requests as that
-/// tiling says, so no caller passes one.
-pub struct Instance<D> {
-    decoder: D,
-    tiling: Tiling,
-}
-
-impl<D> Instance<D> {
-    pub fn new(decoder: D, tiling: Tiling) -> Self {
-        Self { decoder, tiling }
-    }
-
-    pub fn decoder(&self) -> &D {
-        &self.decoder
-    }
-}
-
-impl<D: Model> Instance<D> {
-    /// Appends each sequence's tokens to the cache and returns the rows it keeps, by sequence and
-    /// then position, once the device accepted the launches tiled as the instance says; an invalid
-    /// batch fails before any launch.
-    pub async fn forward(
-        &self,
-        device: &mut Device,
-        cache: &Cache,
-        batch: &Batch,
-    ) -> io::Result<D::Output> {
-        let limits = D::limits(self.tiling);
-        let plan = Plan::new(device, batch, &limits, cache)?;
-        let mut layers = cache.lend(D::layers)?;
-        self.decoder
-            .call(device, &mut layers, plan, self.tiling)
-            .await
-    }
 }
 
 pub(crate) fn serve<D>(tiling: Tiling) -> Box<dyn ErasedDecoder>
@@ -836,10 +802,6 @@ impl<M> Decoder<M> {
         self.implementation.size()
     }
 
-    pub fn class(&self) -> Class {
-        self.implementation.class()
-    }
-
     pub fn precision(&self) -> Dtype {
         self.precision
     }
@@ -954,7 +916,7 @@ impl Decoder<Hbm> {
 /// A root of the decoder family's catalog, which a call launches once: of the size `Size`, writing
 /// each selected row's output, `Row` elements, into `Place` in order, its projections running
 /// with the adapters `Adapting` gives.
-pub trait Root {
+pub(crate) trait Root {
     type Size: Geometry + Decode + 'static;
     type Place: Place;
     type Row: M;
@@ -1023,7 +985,7 @@ type Size8B = furiosa_opt_kernels::models::decoder::qwen3::Size<"8B">;
 
 /// The adapters a call of a root of the size `S` may run its rows with: LoRA terms of every dense
 /// BF16 projection, or none.
-pub trait Adapting<S: Geometry + Decode + 'static> {
+pub(crate) trait Adapting<S: Geometry + Decode + 'static> {
     /// An adapter: a PEFT checkpoint loaded as the root's adapter tree, or `Infallible`.
     type Adapter: Send + Sync + 'static;
     /// Each layer's projections' states in a call that runs [`SLOTS`] adapters.
@@ -1156,7 +1118,7 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for Infallible {
 
 /// What a launch writes of each selected row, named by its element type: a token in I32, hidden
 /// values in BF16, scores in FP32.
-pub trait Place: DeviceOutput {
+pub(crate) trait Place: DeviceOutput {
     /// The element type of the rows a call returns.
     type Scalar: Scalar;
     /// What a call returns of each kept row.
@@ -1239,6 +1201,16 @@ where
         >,
 {
     const OUTPUT: Output = <R::Place as Place>::OUTPUT;
+    const CHIPS: usize = <R as Module<(
+        &mut launch::Input<'_, R::Size>,
+        launch::State<
+            '_,
+            R::Size,
+            launch::Stack<'_, <R::Size as Geometry>::Layers<launch::Layer>>,
+            R::Place,
+        >,
+    )>>::TOPOLOGY
+        .chips as usize;
     const ADAPTERS: usize = <R::Adapting as Adapting<R::Size>>::ADAPTERS;
     type Output = Rows<<R::Place as Place>::Scalar, R::Row>;
     type Layers = CacheBlocks<KvHeads, Head>;
@@ -1302,7 +1274,7 @@ where
                     launch::Capacity<R::Size>,
                     Tables<launch::Capacity<R::Size>, <R::Size as Decode>::Windows>,
                     Chip,
-                >(device, &reads, (0, Table::Blocks))
+                >(device, &reads, 0)
                 .await?;
             let mut views = views.into_iter();
             let mut next =
@@ -2075,7 +2047,7 @@ mod tests {
             };
             let plan = Plan::<()>::new(&mut device, &mixed_hbm, &limits, &cache)?;
             let (staged, _) = plan
-                .stage::<Envelope, Tables, Chip>(&mut device, &[], (0, Table::Capacity))
+                .stage::<Envelope, Tables, Chip>(&mut device, &[], 0)
                 .await?;
             assert_eq!(
                 read_i32(&mut device, base_ids.buffer()).await?,
@@ -2138,7 +2110,7 @@ mod tests {
             };
             let plan = Plan::<()>::new(&mut device, &overlapping, &limits, &cache)?;
             let (staged, _) = plan
-                .stage::<Envelope, Tables, Chip>(&mut device, &[], (0, Table::Capacity))
+                .stage::<Envelope, Tables, Chip>(&mut device, &[], 0)
                 .await?;
             assert_eq!(
                 read_i32(&mut device, &staged.tokens).await?,

@@ -14,7 +14,7 @@
 mod plan;
 mod run;
 
-pub(crate) use run::{serve_audio, serve_vision};
+pub(crate) use run::{CHIPS, serve_audio, serve_vision};
 
 use crate::checkpoint::{Checkpoint, LoadError};
 use crate::model::HbmWeights;

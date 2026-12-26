@@ -392,7 +392,7 @@ impl Adapter<Host> {
 
 impl Adapter<Hbm> {
     /// Wraps a loaded model adapter tree for use in a [`super::Batch`] sequence.
-    pub fn new<A: Send + Sync + 'static>(tree: A) -> Self {
+    pub(super) fn new<A: Send + Sync + 'static>(tree: A) -> Self {
         Self {
             backing: Arc::new(OpaqueHbm(tree)),
             _memory: PhantomData,
@@ -432,7 +432,7 @@ impl Adapter<Hbm> {
 
 /// The adapters of a call that `Plan::new` checked, bound to the call: the adapter of each slot,
 /// a slot the caller left empty holding the first adapter it holds, and each call row's slot.
-pub struct Binding<'a, A> {
+pub(crate) struct Binding<'a, A> {
     held: [&'a A; SLOTS],
     rows: Vec<Option<usize>>,
 }
@@ -450,14 +450,14 @@ impl<'a, A> Binding<'a, A> {
     }
 
     /// The adapter of each slot.
-    pub fn held(&self) -> [&'a A; SLOTS] {
+    pub(crate) fn held(&self) -> [&'a A; SLOTS] {
         self.held
     }
 
     /// Each slot's selection of the call's rows as `[R, K]` BF16 values in I32 words: a row's `K`
     /// values are one when it runs with the slot's adapter and zero otherwise, and the rows past
     /// the call's are zero.
-    pub fn selections<R: AxisName, K: AxisName>(&self) -> [(Vec<i32>, usize); SLOTS] {
+    pub(crate) fn selections<R: AxisName, K: AxisName>(&self) -> [(Vec<i32>, usize); SLOTS] {
         const { assert!((R::SIZE * K::SIZE).is_multiple_of(2)) };
         std::array::from_fn(|slot| {
             let values: Vec<bf16> = (0..R::SIZE)

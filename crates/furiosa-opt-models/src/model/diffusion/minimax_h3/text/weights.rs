@@ -2,12 +2,22 @@
 
 use super::{DEFAULT_MAX_TEXT, P, text};
 use crate::checkpoint::config::minimax_h3::Inputs;
-use crate::checkpoint::{Load, LoadError, Loader, to_host};
+use crate::checkpoint::{Load, LoadError, Loader, clone_host, to_host};
 use crate::tensor::{Host, Storage};
 
 pub(crate) struct Weights {
     pub(super) body: text::Body<P, Host>,
     pub(super) capacity: usize,
+}
+
+/// Shares every host leaf.
+impl Clone for Weights {
+    fn clone(&self) -> Self {
+        Self {
+            body: clone_host::<text::Body<P>>(&self.body),
+            capacity: self.capacity,
+        }
+    }
 }
 
 impl Weights {

@@ -143,7 +143,7 @@ impl<A> Plan<'_, A> {
     /// the prompt chunks over at most `W` windows, the count of selected rows and the selected rows
     /// of cache group `group`; each as the values the launch uses and all its words. Its rows
     /// attend tiled as `tiling` says. Refuses a call the launch cannot hold before anything moves.
-    pub fn operands<
+    pub(crate) fn operands<
         Capacity: AxisName,
         Reach: AxisName,
         Sequences: AxisName,

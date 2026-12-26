@@ -2,10 +2,7 @@
 //!
 //! - A decoder's sizes are type data: a [`Geometry`] holds the model axes and the [`Group`] of
 //!   each attention group, and [`Projections`] holds each projection's parameter [`Form`].
-//! - [`Model`] declares a decoder of one attention group, [`Interleaved`] one whose layers
-//!   interleave two; a family's configuration names the declaration its checkpoint compiles to.
-//! - A group's [`Rotation`] is the coordinates its positions turn: the leading `R` of each head
-//!   for an axis `R`.
+//! - A [`Group`]'s `Rotated` axis is the leading coordinates of each head its positions turn.
 //! - [`catalog`] holds the decoder families' shared catalog types and architecture aliases.
 
 use crate::Module;
@@ -25,7 +22,7 @@ use crate::tensor::parallel::Chip;
 use crate::tensor::{
     axis::Single,
     memory::{Hbm, Layered, Memory, StackedMemory},
-    parallel::{Parallel, Parallelism as Placement},
+    parallel::{Parallel, Parallelism},
     scalar::F32,
 };
 pub use catalog::{
@@ -69,37 +66,6 @@ pub trait Decode {
     type Slots: AxisName;
 }
 
-/// A decoder's declaration, holding no parameters: its geometry, cache scalar, placement `P`, the
-/// [`Query`] pass, rotated coordinates, call [`Envelope`] and loaded `Composition`.
-pub struct Model<
-    Heads,
-    Head,
-    Windows,
-    const LAYERS: usize,
-    CacheScalar,
-    Hidden,
-    Vocabulary,
-    Composition,
-    P = Parallel<1>,
-    Query = (),
-    Rotated = Head,
-    Rows = Single,
->(
-    PhantomData<(
-        Heads,
-        Head,
-        Windows,
-        CacheScalar,
-        Hidden,
-        Vocabulary,
-        Composition,
-        P,
-        Query,
-        Rotated,
-        Rows,
-    )>,
-);
-
 /// The rows one call runs, one or an envelope whose live rows the call counts; it selects the views
 /// a composition's leaves take them in and the vocabulary head that reads them.
 pub trait Envelope: AxisName {
@@ -108,7 +74,7 @@ pub trait Envelope: AxisName {
     type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName>: M;
 
     /// The vocabulary head of a decoder of geometry `G` on the chips of `P`.
-    type Head<G: Shape, P: Placement>;
+    type Head<G: Shape, P: Parallelism>;
 }
 
 /// One row reads its query heads in projection order, and its head scores the checkpoint's tokens
@@ -117,7 +83,7 @@ impl Envelope for Single {
     type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName> =
         m![Queries, Head];
 
-    type Head<G: Shape, P: Placement> = Logits<<G as Shape>::Hidden, <G as Shape>::Vocabulary, P>;
+    type Head<G: Shape, P: Parallelism> = Logits<<G as Shape>::Hidden, <G as Shape>::Vocabulary, P>;
 }
 
 /// Several rows hold each key/value head's query heads together, as their attention reads them;
@@ -126,7 +92,7 @@ impl<const N: usize> Envelope for axis::Rows<N> {
     type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName> =
         m![Heads, Groups, Head];
 
-    type Head<G: Shape, P: Placement> = Greedy<<G as Shape>::Hidden, <G as Shape>::Compiled>;
+    type Head<G: Shape, P: Parallelism> = Greedy<<G as Shape>::Hidden, <G as Shape>::Compiled>;
 }
 
 /// Projects each chip's part of the vocabulary and gathers the parts on every chip of `P`.
@@ -155,8 +121,8 @@ pub type Logits<Hidden, Vocabulary, P = Parallel<1>> = GatheredLogits<
     linear::Affine<
         HbmTensor<
             bf16,
-            <P as Placement>::Chip,
-            m![{ Symbol<<P as Placement>::Local<Vocabulary>> }, Hidden],
+            <P as Parallelism>::Chip,
+            m![{ Symbol<<P as Parallelism>::Local<Vocabulary>> }, Hidden],
         >,
         (),
     >,
@@ -166,7 +132,7 @@ pub type Logits<Hidden, Vocabulary, P = Parallel<1>> = GatheredLogits<
 /// What each row's queries pass after their rotation: nothing, or [`QueryScale`], which
 /// multiplies them by the temperature of the row's position.
 pub trait Query: 'static {
-    /// The position op of a group whose [`Rotation`] positions its queries and keys with `Op`.
+    /// The position op of a group that positions its queries and keys with `Op`.
     type Position<Op>;
 
     /// What the op reads from the checkpoint: nothing, or the temperature of every position.
@@ -230,14 +196,8 @@ where
     }
 }
 
-/// Declares a decoder whose layers interleave `FIRST` layers of `G`'s first attention group and
-/// `SECOND` of its second, with cache scalar `Cache`; `Composition` is the loaded body/readout.
-pub struct Interleaved<G, const FIRST: usize, const SECOND: usize, Cache, Composition>(
-    PhantomData<(G, Cache, Composition)>,
-);
-
 /// One attention group: `Heads` key/value heads of `Head`, `Groups` query heads each, both
-/// projection widths, the heads' [`Rotation`] and the `Windows` of cache blocks a row reads.
+/// projection widths, each head's `Rotated` axis and the `Windows` of cache blocks a row reads.
 pub struct Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows>(
     PhantomData<(Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows)>,
 );
@@ -249,14 +209,15 @@ pub trait Attention: 'static {
     type Groups: AxisName;
     type QueryWidth: AxisName;
     type KvWidth: AxisName;
-    type Rotated: Rotation;
+    /// The leading coordinates of each head that rotary positions turn.
+    type Rotated: AxisName;
     type Windows: AxisName;
 
     /// Whether the widths are the head products the attention kernels assume.
     const CONSISTENT: bool = Self::Groups::SIZE * Self::Heads::SIZE * Self::Head::SIZE
         == Self::QueryWidth::SIZE
         && Self::Heads::SIZE * Self::Head::SIZE == Self::KvWidth::SIZE
-        && Self::Rotated::COORDINATES <= Self::Head::SIZE
+        && Self::Rotated::SIZE <= Self::Head::SIZE
         && Self::Windows::SIZE > 0;
 }
 
@@ -268,7 +229,7 @@ where
     Groups: AxisName,
     QueryWidth: AxisName,
     KvWidth: AxisName,
-    Rotated: Rotation,
+    Rotated: AxisName,
     Windows: AxisName,
 {
     type Heads = Heads;
@@ -278,23 +239,6 @@ where
     type KvWidth = KvWidth;
     type Rotated = Rotated;
     type Windows = Windows;
-}
-
-/// The coordinates of each head that a group's positions turn, which decide how its layers
-/// position queries and keys and what a call prepares for them.
-pub trait Rotation: 'static {
-    /// Rotated coordinates of each head.
-    const COORDINATES: usize;
-
-    /// The op that positions a group's queries and keys of `Head` coordinates.
-    type Position<Head: AxisName, D: Scalar, Chips: M>;
-}
-
-/// Rotary positions turn the leading `R` coordinates of each head.
-impl<R: AxisName> Rotation for R {
-    const COORDINATES: usize = R::SIZE;
-
-    type Position<Head: AxisName, D: Scalar, Chips: M> = rotary::Rotary<Head, R, D, Chips>;
 }
 
 /// A decoder's hidden, feed-forward and vocabulary widths, its query head count, its attention
@@ -389,10 +333,6 @@ pub trait Form: 'static {
 
     /// The projection of `Intermediate` features back to `Hidden` rows.
     type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> = Absent;
-
-    /// The KV-cache scalars a value projection of this form writes: `(bf16,)`, or
-    /// `(bf16, CacheScalar)` for a form that also writes `CacheScalar`.
-    type Caches;
 }
 
 /// The projection a [`Form`] does not provide: no value has this type, so no tree holds one.
@@ -468,8 +408,6 @@ pub mod form {
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             linear::Affine<linear::sharded::Sharded<In, Out, WholeIn, WholeOut, Chips, X>, ()>;
-
-        type Caches = (bf16,);
     }
 
     /// FP8 weights with one FP32 scale per output channel.
@@ -524,8 +462,6 @@ pub mod form {
             Chip,
             X::Tensor<bf16, Chip, m![Hidden, Intermediate]>,
         >;
-
-        type Caches = (bf16,);
     }
 
     impl SliceForm for Affine {
@@ -616,8 +552,6 @@ pub mod form {
             Chip,
             Projection<Self, Intermediate, Hidden, bf16, Chip, X>,
         >;
-
-        type Caches = (bf16,);
     }
 
     impl SliceForm for ChannelScaled {
@@ -723,7 +657,6 @@ pub mod form {
             swiglu::spans::fp8::channel::GateUpWeights<Hidden, Intermediate, X>;
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
             swiglu::spans::fp8::channel::DownWeights<Hidden, Intermediate, X>;
-        type Caches = (bf16,);
     }
 
     impl SliceForm for TokenScaled {
@@ -808,8 +741,6 @@ pub mod form {
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             fp8::TensorScaled<In, Out, D, Chips, V, X::Tensor<f32, Chips, m![1 # 8]>>;
-
-        type Caches = (bf16, f8e4m3);
     }
 
     impl Form for BlockScaled {
@@ -840,8 +771,6 @@ pub mod form {
             swiglu::spans::fp8::GateUpWeights<Hidden, Intermediate, X>;
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
             swiglu::spans::fp8::DownWeights<Hidden, Intermediate, X>;
-
-        type Caches = (bf16,);
     }
 
     impl SliceForm for BlockScaled {
@@ -938,8 +867,6 @@ pub mod form {
                 >,
                 (),
             >;
-
-        type Caches = (bf16,);
     }
 
     impl Form for Nvfp4Summed {
@@ -956,8 +883,6 @@ pub mod form {
                 Chip,
                 X,
             >;
-
-        type Caches = (bf16,);
     }
 
     impl Form for Nvfp4BlockScaled {
@@ -974,8 +899,6 @@ pub mod form {
                 Chip,
                 X,
             >;
-
-        type Caches = (bf16,);
     }
 
     impl Form for Nvfp4BlockScaled<W4A16> {
@@ -992,8 +915,6 @@ pub mod form {
                 Chip,
                 X,
             >;
-
-        type Caches = (bf16,);
     }
 }
 
@@ -1055,7 +976,7 @@ where
 /// `Hidden` rows projected in form `F` to `Width` features of scalar `D`, each chip of placement
 /// `P` holding its part of them, read as `View`.
 pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, X = Hbm> = ProjectedHeads<
-    Projection<F, Hidden, <P as Placement>::Local<Width>, D, <P as Placement>::Chip, X>,
+    Projection<F, Hidden, <P as Parallelism>::Local<Width>, D, <P as Parallelism>::Chip, X>,
     View,
 >;
 
@@ -1088,13 +1009,13 @@ pub type NormalizedHeads<F, Hidden, Width, Count, Head, Norm> =
 
 /// The op that positions group `A`'s queries and keys of scalar `D` on chips `Chips`.
 pub type Position<A, D = bf16, Chips = Chip> =
-    <<A as Attention>::Rotated as Rotation>::Position<<A as Attention>::Head, D, Chips>;
+    rotary::Rotary<<A as Attention>::Head, <A as Attention>::Rotated, D, Chips>;
 
 /// Grouped-query attention of group `A` over each chip's heads of placement `P`, its scores
 /// multiplied by `SCALE` (FP32 bits), over the windows of history a call pages.
 pub type Attend<A, const SCALE: usize, P = Parallel<1>> = ops::attention::Attention<
     PhantomData<(
-        <P as Placement>::Local<<A as Attention>::Heads>,
+        <P as Parallelism>::Local<<A as Attention>::Heads>,
         <A as Attention>::Groups,
         <A as Attention>::Head,
     )>,
@@ -1107,10 +1028,10 @@ pub type Attend<A, const SCALE: usize, P = Parallel<1>> = ops::attention::Attent
 pub type Output<F, Hidden, A, P = Parallel<1>, X = Hbm> = RowParallel<
     Projection<
         <F as Forms>::Output,
-        <P as Placement>::Local<<A as Attention>::QueryWidth>,
+        <P as Parallelism>::Local<<A as Attention>::QueryWidth>,
         Hidden,
         bf16,
-        <P as Placement>::Chip,
+        <P as Parallelism>::Chip,
         X,
     >,
     P,
@@ -1122,28 +1043,28 @@ pub type FeedForward<F, Hidden, Intermediate, Activation, P = Parallel<1>, X = H
     Projection<
         <F as Forms>::Gate,
         Hidden,
-        <P as Placement>::Local<Intermediate>,
+        <P as Parallelism>::Local<Intermediate>,
         bf16,
-        <P as Placement>::Chip,
+        <P as Parallelism>::Chip,
         X,
     >,
     Activation,
     Projection<
         <F as Forms>::Up,
         Hidden,
-        <P as Placement>::Local<Intermediate>,
+        <P as Parallelism>::Local<Intermediate>,
         bf16,
-        <P as Placement>::Chip,
+        <P as Parallelism>::Chip,
         X,
     >,
     Multiply,
     RowParallel<
         Projection<
             <F as Forms>::Down,
-            <P as Placement>::Local<Intermediate>,
+            <P as Parallelism>::Local<Intermediate>,
             Hidden,
             bf16,
-            <P as Placement>::Chip,
+            <P as Parallelism>::Chip,
             X,
         >,
         P,

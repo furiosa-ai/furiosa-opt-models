@@ -4,7 +4,6 @@
 #![feature(register_tool)]
 #![feature(proc_macro_hygiene, stmt_expr_attributes)]
 #![feature(inherent_associated_types)]
-#![feature(trait_alias)]
 #![feature(associated_type_defaults)]
 #![feature(adt_const_params, unsized_const_params)]
 #![feature(const_trait_impl)]

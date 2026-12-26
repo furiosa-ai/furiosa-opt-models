@@ -1,7 +1,7 @@
 //! A call's operands in device buffers of its own: its compact history, live row count and
 //! extra read arrays in one buffer and one transfer, and its token rows at the compiled envelope.
 
-use super::{Plan, Rows, compact::Table};
+use super::{Plan, Rows};
 use crate::tensor::alias;
 use furiosa_opt_kernels::modules::attention::key_value::History;
 use furiosa_opt_kernels::ops::index::{copy, table::FIELDS};
@@ -11,12 +11,16 @@ use std::{borrow::Cow, io, ops::Range};
 
 /// A call's staged operands for at most `R` rows, a copy on each chip of `Chips`: its history of
 /// block tables of `B` words, its live row count and its token rows.
-pub struct Staged<R: AxisName, B: AxisName, Chips: M> {
-    pub history: History<R, B, R, Chips>,
-    pub count: Value<Chips>,
+pub(crate) struct Staged<R: AxisName, B: AxisName, Chips: M> {
+    #[expect(
+        dead_code,
+        reason = "every launch reads its history from the call's read arrays"
+    )]
+    pub(crate) history: History<R, B, R, Chips>,
+    pub(crate) count: Value<Chips>,
     /// One I32 token ID for each of the `R` rows, which the call's entry reads; rows past the
     /// live ones hold token 0.
-    pub tokens: HbmBuffer,
+    pub(crate) tokens: HbmBuffer,
 }
 
 impl<R: AxisName, B: AxisName, Chips: M> Staged<R, B, Chips> {
@@ -29,16 +33,16 @@ impl<R: AxisName, B: AxisName, Chips: M> Staged<R, B, Chips> {
 
 impl<A> Plan<'_, A> {
     /// Stages the call for at most `R` rows, a copy on every chip of `Chips`, and `reads` (values
-    /// and capacities in words) in one transfer, with a view of each; `table` forms the history of
-    /// cache group `group`.
-    pub async fn stage<R: AxisName, B: AxisName, Chips: M>(
+    /// and capacities in words) in one transfer, with a view of each; the history is cache group
+    /// `group`'s.
+    pub(crate) async fn stage<R: AxisName, B: AxisName, Chips: M>(
         &self,
         device: &mut Device,
         reads: &[(Vec<i32>, usize)],
-        (group, table): (usize, Table),
+        group: usize,
     ) -> io::Result<(Staged<R, B, Chips>, Vec<HbmBuffer>)> {
         let compact = &self.compact[group];
-        let history = compact.arrays::<R, B, R>(table)?;
+        let history = compact.arrays::<R, B, R>()?;
         if compact.rows() > R::SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -309,11 +313,7 @@ mod tests {
             let plan = Plan::<()>::new(&mut device, &batch, &limits, &cache)?;
             let read = vec![5, 6, 7];
             let (staged, views) = plan
-                .stage::<Envelope, Tables, Chip>(
-                    &mut device,
-                    &[(read.clone(), 70)],
-                    (0, Table::Capacity),
-                )
+                .stage::<Envelope, Tables, Chip>(&mut device, &[(read.clone(), 70)], 0)
                 .await?;
             let tokens = words(&mut device, &staged.tokens).await?;
             assert_eq!(tokens, [11, 12, 13, 21, 22, 0, 0, 0]);

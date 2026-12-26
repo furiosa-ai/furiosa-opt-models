@@ -11,15 +11,12 @@ mod compact;
 mod operands;
 mod staging;
 
-pub use compact::Table;
-pub use staging::Staged;
-
 use super::{
     Adapter, Batch, Binding, Cache, Group, Input, Keep, Kind, Limits, Mask, Position, SLOTS,
     cache::Slot,
 };
 use crate::tensor::Dtype;
-use furiosa_opt_kernels::ops::index::{copy, table::FIELDS};
+use furiosa_opt_kernels::ops::index::copy;
 use furiosa_opt_std::prelude::*;
 use std::{collections::HashSet, io, marker::PhantomData, ops::Range};
 
@@ -28,7 +25,7 @@ const POSITIONS: usize = 1 << 24;
 
 /// Device rows of `Row`-mapped `D` elements stored one after another, as many as run time gives:
 /// a request's tokens, or the rows a call returns.
-pub struct Rows<D, Row> {
+pub(crate) struct Rows<D, Row> {
     /// Exactly the rows' bytes.
     buffer: HbmBuffer,
     row: PhantomData<fn() -> (D, Row)>,
@@ -46,13 +43,13 @@ impl<D, Row> Clone for Rows<D, Row> {
 
 impl<D: Scalar, Row: M> Rows<D, Row> {
     /// Bytes of one row.
-    pub fn bytes() -> usize {
+    pub(crate) fn bytes() -> usize {
         D::size_in_bytes_from_length(Row::SIZE)
     }
 
     /// Rows `rows` of the rows stored from the start of `buffer`, sharing storage; a reversed
     /// range, or one past the buffer, is invalid input.
-    pub fn new(buffer: &HbmBuffer, rows: Range<usize>) -> io::Result<Self> {
+    pub(crate) fn new(buffer: &HbmBuffer, rows: Range<usize>) -> io::Result<Self> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         if rows.start > rows.end {
             return Err(invalid("rows end before they start"));
@@ -68,22 +65,22 @@ impl<D: Scalar, Row: M> Rows<D, Row> {
         })
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.buffer.size() / Self::bytes()
     }
 
-    pub fn buffer(&self) -> &HbmBuffer {
+    pub(crate) fn buffer(&self) -> &HbmBuffer {
         &self.buffer
     }
 
-    pub fn into_buffer(self) -> HbmBuffer {
+    pub(crate) fn into_buffer(self) -> HbmBuffer {
         self.buffer
     }
 }
 
 /// The plan of one call: every request's appended rows, in request order, and the adapters `A`
 /// they run with.
-pub struct Plan<'a, A> {
+pub(crate) struct Plan<'a, A> {
     /// Each cache group's compact history, in spec order.
     compact: Vec<compact::Descriptor>,
     /// Each request's token IDs and the call rows they fill.
@@ -467,19 +464,13 @@ impl<'a, A> Plan<'a, A> {
     }
 
     /// The call rows the call returns, in order.
-    pub fn kept(&self) -> &[usize] {
+    pub(crate) fn kept(&self) -> &[usize] {
         &self.kept
     }
 
     /// The adapters the call runs, bound to its slots and rows; none when no row runs with one.
-    pub fn adapters(&self) -> Option<&Binding<'a, A>> {
+    pub(crate) fn adapters(&self) -> Option<&Binding<'a, A>> {
         self.adapters.as_ref()
-    }
-
-    /// Each call row as a segment of its own in cache group `group`, its history the request's
-    /// cached positions and the call's rows before it, with the block IDs the segments name.
-    pub fn row_segments(&self, group: usize) -> (Vec<[i32; FIELDS]>, &[i32]) {
-        self.compact[group].row_segments()
     }
 }
 
@@ -636,8 +627,7 @@ mod tests {
         let planned = plan(&mut device, &call, &limits, &cache)?;
         axes![Segments = 1, Blocks = 64, Kept = 1];
         for (group, ids) in [(0, [7, 5]), (1, [1, 6])] {
-            let [_, blocks, _, _] =
-                planned.compact[group].arrays::<Segments, Blocks, Kept>(Table::Capacity)?;
+            let [_, blocks, _, _] = planned.compact[group].arrays::<Segments, Blocks, Kept>()?;
             assert_eq!(blocks[..2], ids);
         }
         Ok(())
