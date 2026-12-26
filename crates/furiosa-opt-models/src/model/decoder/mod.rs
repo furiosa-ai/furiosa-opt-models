@@ -728,8 +728,8 @@ impl Decoder<Hbm> {
         device: &mut Device,
         cache: &Cache,
         batch: &Batch,
-    ) -> io::Result<Tensor<Hbm>> {
-        self.backend.forward(device, cache, batch).await
+    ) -> Result<Tensor<Hbm>, Error> {
+        Ok(self.backend.forward(device, cache, batch).await?)
     }
 }
 
@@ -1202,7 +1202,7 @@ mod tests {
     /// declares, up to the context its size is compiled for: decode rows and a prompt that end at
     /// its last position, under a fixed tiling as many as the launch admits.
     #[test]
-    fn launches_plan_the_compiled_context() -> io::Result<()> {
+    fn launches_plan_the_compiled_context() -> Result<(), Error> {
         type S = qwen3::Size<"4B">;
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         // A sequence of `rows` rows ending at position `end`: its history reads block 0, and its
@@ -1263,7 +1263,7 @@ mod tests {
     #[test]
     fn constructs_stateless_decoder_without_a_device() {
         let empty = tempfile::tempdir().unwrap();
-        let checkpoint = Checkpoint::new(
+        let checkpoint = Checkpoint::open(
             empty.path(),
             Some(serde_json::json!({
                 "architectures": ["Qwen3ForCausalLM"],
@@ -1296,7 +1296,7 @@ mod tests {
         assert!(decoder.adapters().is_some());
         assert_eq!(decoder.config().limits.cache.groups[0].layers, 0..28);
 
-        let peft = Checkpoint::new(
+        let peft = Checkpoint::open(
             empty.path(),
             Some(serde_json::json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8})),
         )
@@ -1349,7 +1349,7 @@ mod tests {
     #[test]
     fn reports_decoder_config() {
         let empty = tempfile::tempdir().unwrap();
-        let checkpoint = Checkpoint::new(
+        let checkpoint = Checkpoint::open(
             empty.path(),
             Some(serde_json::json!({
                 "architectures": ["Qwen3ForCausalLM"],
@@ -1501,7 +1501,7 @@ mod tests {
     /// Flat batch planning deduplicates shared adapters into unique slots and refuses more than
     /// `SLOTS` distinct adapters before any launch.
     #[test]
-    fn plans_batch_and_deduplicates_adapters() -> io::Result<()> {
+    fn plans_batch_and_deduplicates_adapters() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let limits = Limits {
             window: 64,
@@ -1574,7 +1574,7 @@ mod tests {
     /// Flat batch planning refuses token-count mismatches, cross-sequence overrides, and
     /// unsupported inputs, masks, positions, or cache slots before any launch.
     #[test]
-    fn refuses_invalid_and_unserved_batches() -> io::Result<()> {
+    fn refuses_invalid_and_unserved_batches() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let limits = Limits {
             window: 64,
@@ -1757,7 +1757,7 @@ mod tests {
     /// Flat batch planning copies 1D I32 overrides on-device without mutating shared HBM inputs
     /// and refuses invalid override dtypes, shapes, or bounds.
     #[test]
-    fn stages_i32_token_overrides_on_device() -> io::Result<()> {
+    fn stages_i32_token_overrides_on_device() -> Result<(), Error> {
         axes![Envelope = 8, Tables = 64];
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

@@ -25,6 +25,7 @@ fn load_error_to_io(error: Error) -> std::io::Error {
     match error {
         Error::InvalidData { .. } => std::io::Error::new(std::io::ErrorKind::InvalidData, error),
         Error::Unsupported { .. } => std::io::Error::new(std::io::ErrorKind::Unsupported, error),
+        Error::Io(error) => error,
         other => std::io::Error::other(other),
     }
 }

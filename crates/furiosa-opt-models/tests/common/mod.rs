@@ -59,7 +59,7 @@ impl Published {
     /// The folder's checkpoint of its config alone, holding no tensor: what a choice of model reads.
     pub fn checkpoint(&self) -> Checkpoint {
         let empty = tempfile::tempdir().unwrap();
-        Checkpoint::new(empty.path(), Some(self.config())).unwrap()
+        Checkpoint::open(empty.path(), Some(self.config())).unwrap()
     }
 
     /// The folder's checkpoint without values: its config, and the name, dtype and shape of every

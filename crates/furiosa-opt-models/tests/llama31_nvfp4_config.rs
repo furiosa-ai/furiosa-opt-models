@@ -30,7 +30,7 @@ fn config() -> Value {
     .unwrap()
 }
 fn source(config: Value) -> Checkpoint {
-    Checkpoint::new(tempfile::tempdir().unwrap().path(), Some(config)).unwrap()
+    Checkpoint::open(tempfile::tempdir().unwrap().path(), Some(config)).unwrap()
 }
 
 #[test]

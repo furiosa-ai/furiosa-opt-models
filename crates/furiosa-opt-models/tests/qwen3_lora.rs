@@ -142,26 +142,27 @@ impl Peft {
         std::fs::write(file, safetensors::serialize(views, &None).unwrap()).unwrap();
         let config = directory.join("adapter_config.json");
         std::fs::write(config, self.config.to_string()).unwrap();
-        Checkpoint::new(directory, Some(self.config.clone())).unwrap()
+        Checkpoint::open(directory, Some(self.config.clone())).unwrap()
     }
 
     /// `base` with this adapter merged into its weights: `W + scale * B A` of each adapted module
     /// in FP32, rounded once to BF16, every other tensor as `base` holds it.
     fn merged(&self, base: &Checkpoint, directory: &Path) -> Checkpoint {
         std::fs::write(directory.join("config.json"), base.config().to_string()).unwrap();
-        let mut merged = Checkpoint::new(directory, None).unwrap();
+        let mut merged = Checkpoint::open(directory, None).unwrap();
         for name in base.names() {
-            let view = base.get(&name).unwrap();
+            let stored = base.tensor(&name).unwrap();
+            let values = stored.bytes().unwrap();
             let module = name.strip_suffix(".weight");
             let update = (self.factors.iter()).find(|(path, _)| Some(path.as_str()) == module);
             let data = match update {
-                None => view.data().to_vec(),
+                None => values.to_vec(),
                 Some((_, [a, b])) => {
-                    let &[_, inputs] = view.shape() else {
+                    let &[_, inputs] = stored.shape() else {
                         panic!("{name} is a matrix")
                     };
                     let rank = a.len() / inputs;
-                    let weight = view.data().as_chunks::<2>().0.iter();
+                    let weight = values.as_chunks::<2>().0.iter();
                     (weight.enumerate())
                         .flat_map(|(at, &bytes)| {
                             let (row, column) = (at / inputs, at % inputs);
@@ -177,7 +178,7 @@ impl Peft {
                 }
             };
             merged
-                .insert(&name, view.dtype(), view.shape(), data)
+                .insert(&name, stored.dtype(), stored.shape(), data)
                 .unwrap();
         }
         merged
@@ -261,7 +262,7 @@ fn distance(left: &[f32], right: &[f32]) -> f32 {
 #[test]
 fn adapted_rows_match_merged_weights() {
     let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
-    let checkpoint = Checkpoint::new(directory, None).unwrap();
+    let checkpoint = Checkpoint::open(directory, None).unwrap();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
     let every = MODULES.map(|(path, ..)| path.split_once('.').unwrap().1);
     let pefts = [
@@ -331,7 +332,7 @@ fn adapted_rows_match_merged_weights() {
 #[test]
 fn loads_for_adapters_only_lines_that_take_them() {
     let config = |model: &str, revision: &str| {
-        Checkpoint::new(snapshot(model, revision, &["config.json"]), None).unwrap()
+        Checkpoint::open(snapshot(model, revision, &["config.json"]), None).unwrap()
     };
     let small = Decoder::<Storage>::open(
         &config("Qwen/Qwen3-0.6B", REVISION),

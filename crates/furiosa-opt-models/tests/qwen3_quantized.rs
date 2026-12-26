@@ -45,7 +45,7 @@ fn snapshot(include: &[&str]) -> PathBuf {
 }
 
 fn checkpoint() -> Checkpoint {
-    Checkpoint::new(snapshot(&["*.json", "*.safetensors"]), None).unwrap()
+    Checkpoint::open(snapshot(&["*.json", "*.safetensors"]), None).unwrap()
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -135,7 +135,7 @@ fn selects_the_line_of_the_quantization_from_the_config() {
     let declaring = |declared: serde_json::Value| {
         let mut config = config.clone();
         config["quantization_config"] = declared;
-        Checkpoint::new(directory.path(), Some(config)).unwrap()
+        Checkpoint::open(directory.path(), Some(config)).unwrap()
     };
     let online = |quantization| decoder::Options::new().quantization(quantization);
     let precision = |options: decoder::Options, checkpoint: &Checkpoint| {
@@ -150,7 +150,7 @@ fn selects_the_line_of_the_quantization_from_the_config() {
             other => panic!("{:?} is not `InvalidData`", other.map(drop)),
         };
     for stored in [
-        Checkpoint::new(directory.path(), Some(config.clone())).unwrap(),
+        Checkpoint::open(directory.path(), Some(config.clone())).unwrap(),
         declaring(serde_json::Value::Null),
     ] {
         assert_eq!(

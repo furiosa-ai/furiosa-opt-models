@@ -47,7 +47,7 @@ fn checkpoint() -> Checkpoint {
     config["quantization_config"]["quant_algo"] = "W4A16_NVFP4".into();
     config["quantization_config"]["config_groups"]["group_0"]["input_activations"] =
         serde_json::Value::Null;
-    Checkpoint::new(path, Some(config)).unwrap()
+    Checkpoint::open(path, Some(config)).unwrap()
 }
 fn sequence(len: usize, cached: usize, blocks: &[u32], keep: Keep) -> Sequence {
     Sequence {

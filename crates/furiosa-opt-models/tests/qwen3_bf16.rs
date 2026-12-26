@@ -155,7 +155,7 @@ fn snapshot((repo, revision): (&str, &str), include: &[&str]) -> PathBuf {
 
 /// The checkpoint of hub `repo` at `revision`, weights included.
 fn checkpoint(hub: (&str, &str)) -> Checkpoint {
-    Checkpoint::new(snapshot(hub, &["*.json", "*.safetensors"]), None).unwrap()
+    Checkpoint::open(snapshot(hub, &["*.json", "*.safetensors"]), None).unwrap()
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -542,7 +542,7 @@ macro_rules! scores {
                     config[key] = value.clone();
                 }
             }
-            let checkpoint = Checkpoint::new(directory, Some(config)).unwrap();
+            let checkpoint = Checkpoint::open(directory, Some(config)).unwrap();
             let mut device = device();
             let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
                 .unwrap()
@@ -735,7 +735,7 @@ fn refusals_read_no_weight() {
     )
     .unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
-    let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
+    let checkpoint = Checkpoint::open(directory.path(), None).unwrap();
 
     let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     let selected_config = selected.config();
@@ -758,7 +758,7 @@ fn refusals_read_no_weight() {
     let edited = |edit: fn(&mut serde_json::Value)| {
         let mut edited: serde_json::Value = serde_json::from_slice(&config).unwrap();
         edit(&mut edited);
-        let checkpoint = Checkpoint::new(directory.path(), Some(edited)).unwrap();
+        let checkpoint = Checkpoint::open(directory.path(), Some(edited)).unwrap();
         Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).map(drop)
     };
     // Every implementation of the name refuses the checkpoint, the BF16 sizes, the block-FP8

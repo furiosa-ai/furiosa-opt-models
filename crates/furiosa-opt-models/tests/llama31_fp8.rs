@@ -39,7 +39,7 @@ fn checkpoint() -> Checkpoint {
         .output()
         .expect("hf downloads the pinned checkpoint");
     assert!(output.status.success());
-    Checkpoint::new(String::from_utf8(output.stdout).unwrap().trim(), None).unwrap()
+    Checkpoint::open(String::from_utf8(output.stdout).unwrap().trim(), None).unwrap()
 }
 
 #[test]

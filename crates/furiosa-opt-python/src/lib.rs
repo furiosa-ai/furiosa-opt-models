@@ -180,15 +180,21 @@ impl From<Error> for PyErr {
             Ok(error) => return *error,
             Err(error) => error,
         };
-        if let Some(error) = error.downcast_ref::<models::Error>() {
-            return match error {
-                models::Error::Missing(_)
-                | models::Error::Unexpected(_)
-                | models::Error::InvalidData { .. } => PyValueError::new_err(message),
-                models::Error::Unsupported { .. } => PyNotImplementedError::new_err(message),
-                models::Error::Device { .. } => PyRuntimeError::new_err(message),
+        let error: Box<dyn std::error::Error + Send + Sync> =
+            match error.downcast::<models::Error>() {
+                Ok(error) => match *error {
+                    models::Error::Missing(_)
+                    | models::Error::Unexpected(_)
+                    | models::Error::InvalidData { .. } => return PyValueError::new_err(message),
+                    models::Error::Unsupported { .. } => {
+                        return PyNotImplementedError::new_err(message);
+                    }
+                    models::Error::Device { .. } => return PyRuntimeError::new_err(message),
+                    // Raised by its kind, as a bare `io::Error` is.
+                    models::Error::Io(error) => error.into(),
+                },
+                Err(error) => error,
             };
-        }
         let error = match error.downcast::<io::Error>() {
             Ok(error) => match error.kind() {
                 ErrorKind::InvalidInput | ErrorKind::InvalidData => {
@@ -242,7 +248,7 @@ mod tests {
                 reason: "b".into(),
             };
             let other = |source: Runtime| io::Error::new(ErrorKind::Other, source);
-            let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 14] = [
+            let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 17] = [
                 (
                     models::Error::missing(["a".to_owned()]).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
@@ -308,6 +314,21 @@ mod tests {
                 ),
                 (
                     io::Error::new(ErrorKind::NotFound, "e").into(),
+                    |py, error| error.is_instance_of::<PyFileNotFoundError>(py),
+                    "e",
+                ),
+                (
+                    models::Error::Io(io::Error::new(ErrorKind::InvalidInput, "c")).into(),
+                    |py, error| error.is_instance_of::<PyValueError>(py),
+                    "c",
+                ),
+                (
+                    models::Error::Io(other(Runtime::Invalid("d"))).into(),
+                    |py, error| error.is_instance_of::<PyValueError>(py),
+                    "invalid request: d",
+                ),
+                (
+                    models::Error::Io(io::Error::new(ErrorKind::NotFound, "e")).into(),
                     |py, error| error.is_instance_of::<PyFileNotFoundError>(py),
                     "e",
                 ),

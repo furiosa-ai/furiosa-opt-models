@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(copy, config);
 
         let empty = tempfile::tempdir().unwrap();
-        let decoder = Checkpoint::new(
+        let decoder = Checkpoint::open(
             empty.path(),
             Some(json!({"architectures": ["Qwen3ForCausalLM"]})),
         )
@@ -362,19 +362,19 @@ mod tests {
         ));
 
         let unimplemented =
-            Checkpoint::new(empty.path(), Some(json!({"_class_name": "FluxPipeline"}))).unwrap();
+            Checkpoint::open(empty.path(), Some(json!({"_class_name": "FluxPipeline"}))).unwrap();
         assert!(matches!(
             Diffusion::<Storage>::open(&unimplemented),
             Err(Error::Unsupported { name, .. }) if name == "FluxPipeline"
         ));
 
-        let missing = Checkpoint::new(empty.path(), Some(json!({}))).unwrap();
+        let missing = Checkpoint::open(empty.path(), Some(json!({}))).unwrap();
         assert!(matches!(
             Diffusion::<Storage>::open(&missing),
             Err(Error::InvalidData { name, .. }) if name == "config.json:architectures"
         ));
 
-        let unknown = Checkpoint::new(
+        let unknown = Checkpoint::open(
             empty.path(),
             Some(json!({"_class_name": "UnknownDiffusionPipeline"})),
         )

@@ -587,7 +587,7 @@ mod tests {
             if let Some(declared) = declared {
                 config["quantization_config"] = declared;
             }
-            Checkpoint::new(directory.path(), Some(config)).unwrap()
+            Checkpoint::open(directory.path(), Some(config)).unwrap()
         };
         let refused = |result: Result<(), Error>| match result {
             Err(Error::Unsupported { name, .. }) => name,
@@ -638,7 +638,7 @@ mod tests {
                     "targets": ["Linear"], "weights": values, "input_activations": inputs,
                 }},
             }});
-            Checkpoint::new(directory.path(), Some(config)).unwrap()
+            Checkpoint::open(directory.path(), Some(config)).unwrap()
         };
         let w4a4 = source("NVFP4", values.clone());
         let w4a16 = source("W4A16_NVFP4", serde_json::Value::Null);
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn refuses_undeclared_nvfp4() {
         let directory = tempfile::tempdir().unwrap();
-        let source = Checkpoint::new(directory.path(), Some(serde_json::json!({}))).unwrap();
+        let source = Checkpoint::open(directory.path(), Some(serde_json::json!({}))).unwrap();
         match Requirement::Declared(Scheme::Nvfp4).admits(&source) {
             Err(Error::Unsupported { name, reason }) => assert_eq!(
                 (name.as_str(), reason.as_str()),

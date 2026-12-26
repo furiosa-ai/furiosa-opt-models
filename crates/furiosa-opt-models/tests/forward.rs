@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Hbm, Storage, Tensor};
+use furiosa_opt_models::{Checkpoint, Decoder, Error, Hbm, Storage, Tensor};
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
 use safetensors::Dtype;
 use tracing::Instrument;
@@ -50,7 +50,7 @@ forward! {
 /// One call of each case the workloads reach on the decoder that the checkpoint of hub `repo` at
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
-    let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
+    let checkpoint = Checkpoint::open(snapshot((repo, revision)), None).unwrap();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
     let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
         .unwrap()
@@ -132,7 +132,7 @@ fn measure((repo, revision): (&str, &str)) {
                     let _rows = model.forward(&mut device, &cache, &batch).await?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
-                    device.synchronize().await.map_err(io::Error::other)
+                    (device.synchronize().await).map_err(|error| Error::Io(io::Error::other(error)))
                 }
                 .instrument(span)
                 .await

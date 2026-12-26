@@ -1,10 +1,12 @@
-//! Errors reported when parsing a checkpoint or transferring leaves between memory spaces.
+//! The one error of the crate: a checkpoint that does not parse, a leaf that does not transfer,
+//! or a file or call that fails.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io;
 
-/// Why a tree does not load. Checkpoint variants name checkpoint entries (`config.json:key` for a
-/// config value); the device variant names the tree path of the leaf that failed.
+/// Why a load, a transfer or a call fails. Checkpoint variants name checkpoint entries
+/// (`config.json:key` for a config value); the device variant names the leaf's tree path.
 #[derive(Debug)]
 pub enum Error {
     /// Every name the tree reads that the checkpoint lacks.
@@ -24,6 +26,14 @@ pub enum Error {
         path: String,
         source: furiosa_opt_std::Error,
     },
+    /// A file, a transfer or a call failed; the kind tells invalid input from unserved requests.
+    Io(io::Error),
+}
+
+impl From<io::Error> for Error {
+    fn from(source: io::Error) -> Self {
+        Self::Io(source)
+    }
 }
 
 impl Error {
@@ -53,6 +63,7 @@ impl fmt::Display for Error {
                 write!(formatter, "{name}: unsupported, {reason}")
             }
             Self::Device { path, source } => write!(formatter, "{path}: {source}"),
+            Self::Io(source) => fmt::Display::fmt(source, formatter),
         }
     }
 }
@@ -61,6 +72,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Device { source, .. } => Some(source),
+            Self::Io(source) => Some(source),
             Self::Missing(_)
             | Self::Unexpected(_)
             | Self::InvalidData { .. }

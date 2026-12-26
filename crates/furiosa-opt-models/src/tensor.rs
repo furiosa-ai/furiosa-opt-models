@@ -178,7 +178,7 @@ impl<M> Tensor<M> {
 
 impl Tensor<Storage> {
     /// Constructs a stored tensor from raw little-endian `bytes`, refusing a length mismatch.
-    pub fn from_bytes(dtype: Dtype, shape: Vec<usize>, bytes: Vec<u8>) -> io::Result<Self> {
+    pub fn from_bytes(dtype: Dtype, shape: Vec<usize>, bytes: Vec<u8>) -> Result<Self, Error> {
         TensorView::new(dtype, shape.clone(), &bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         let range = 0..bytes.len();
@@ -196,7 +196,7 @@ impl Tensor<Storage> {
     }
 
     /// Copies bytes into a page-locked [`HostBuffer`], refusing a header-only declared tensor.
-    pub fn to_host(&self) -> io::Result<Tensor<Host>> {
+    pub fn to_host(&self) -> Result<Tensor<Host>, Error> {
         let bytes = self.bytes().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -213,7 +213,7 @@ impl Tensor<Storage> {
     }
 
     /// Stages bytes into host memory and uploads them into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> io::Result<Tensor<Hbm>> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Tensor<Hbm>, Error> {
         self.to_host()?.to_hbm(device)
     }
 
@@ -276,7 +276,7 @@ impl Tensor<Host> {
     }
 
     /// Uploads this host tensor into HBM of `device`, replicating across chips when needed.
-    pub fn to_hbm(&self, device: &mut Device) -> io::Result<Tensor<Hbm>> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Tensor<Hbm>, Error> {
         let buffer = self.buffer();
         let copies;
         let source: &HostBuffer = match usize::from(device.topology().chips) {
@@ -321,7 +321,7 @@ impl Tensor<Hbm> {
     }
 
     /// Downloads this HBM tensor's first-chip elements into host memory.
-    pub fn to_host(&self, device: &mut Device) -> io::Result<Tensor<Host>> {
+    pub fn to_host(&self, device: &mut Device) -> Result<Tensor<Host>, Error> {
         let source = self.buffer().alias(..).map_err(io::Error::other)?;
         let mut host = vec![0u8; source.size()];
         if !host.is_empty() {

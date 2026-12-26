@@ -7,7 +7,6 @@ use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_std::prelude::Device;
-use std::io;
 
 /// Causal language model root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
 pub struct CausalLM<M = Hbm> {
@@ -112,7 +111,7 @@ impl CausalLM<Hbm> {
         device: &mut Device,
         cache: &Cache,
         batch: &Batch,
-    ) -> io::Result<Tensor<Hbm>> {
+    ) -> Result<Tensor<Hbm>, Error> {
         self.decoder.forward(device, cache, batch).await
     }
 }
@@ -282,7 +281,7 @@ impl Classifier<Hbm> {
         device: &mut Device,
         cache: &Cache,
         batch: &Batch,
-    ) -> io::Result<Tensor<Hbm>> {
+    ) -> Result<Tensor<Hbm>, Error> {
         self.decoder.forward(device, cache, batch).await
     }
 }
@@ -330,7 +329,8 @@ mod tests {
         assert_send_sync::<CausalLM<Hbm>>();
 
         let empty = tempfile::tempdir().unwrap();
-        let causal = Checkpoint::new(empty.path(), Some(qwen3_config("Qwen3ForCausalLM"))).unwrap();
+        let causal =
+            Checkpoint::open(empty.path(), Some(qwen3_config("Qwen3ForCausalLM"))).unwrap();
         let model = CausalLM::<Storage>::open(&causal, Options::new()).unwrap();
         let expected = Decoder::<Storage>::open(&causal, Options::new()).unwrap();
         assert_eq!(model.config(), expected.config());
@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(model.model().config().architecture, "Qwen3ForCausalLM");
 
         for architecture in ["Qwen3Model", "Qwen3ForSequenceClassification"] {
-            let other = Checkpoint::new(empty.path(), Some(qwen3_config(architecture))).unwrap();
+            let other = Checkpoint::open(empty.path(), Some(qwen3_config(architecture))).unwrap();
             assert!(matches!(
                 CausalLM::<Storage>::open(&other, Options::new()),
                 Err(Error::Unsupported { name, reason })
@@ -356,7 +356,7 @@ mod tests {
         assert_send_sync::<Classifier<Hbm>>();
 
         let empty = tempfile::tempdir().unwrap();
-        let scorer = Checkpoint::new(
+        let scorer = Checkpoint::open(
             empty.path(),
             Some(qwen3_config("Qwen3ForSequenceClassification")),
         )
@@ -376,7 +376,7 @@ mod tests {
         );
 
         for architecture in ["Qwen3ForCausalLM", "Qwen3Model"] {
-            let other = Checkpoint::new(empty.path(), Some(qwen3_config(architecture))).unwrap();
+            let other = Checkpoint::open(empty.path(), Some(qwen3_config(architecture))).unwrap();
             assert!(matches!(
                 Classifier::<Storage>::open(&other, Options::new()),
                 Err(Error::Unsupported { name, reason })
@@ -391,7 +391,7 @@ mod tests {
     fn resolves_classifier_labels() {
         let empty = tempfile::tempdir().unwrap();
         let open = |config: Value, score_shape: Option<&[usize]>| {
-            let mut checkpoint = Checkpoint::new(empty.path(), Some(config)).unwrap();
+            let mut checkpoint = Checkpoint::open(empty.path(), Some(config)).unwrap();
             if let Some(shape) = score_shape {
                 let elems: usize = shape.iter().product();
                 checkpoint

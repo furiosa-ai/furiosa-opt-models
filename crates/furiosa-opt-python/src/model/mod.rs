@@ -72,7 +72,7 @@ impl Checkpoint {
             }
             None => None,
         };
-        Ok(Self(py.detach(|| models::Checkpoint::new(path, config))?))
+        Ok(Self(py.detach(|| models::Checkpoint::open(path, config))?))
     }
 
     /// Build an in-memory checkpoint from named `Tensor[Storage]` entries, with no config.
@@ -1479,7 +1479,7 @@ fn forward_encoder<M, I>(
     inner: &RwLock<M>,
     context: &Shared,
     inputs: Vec<I>,
-    run: impl FnOnce(&M, &mut Context, &[I]) -> std::io::Result<Vec<models::Tensor<models::Hbm>>> + Send,
+    run: impl FnOnce(&M, &mut Context, &[I]) -> Load<Vec<models::Tensor<models::Hbm>>> + Send,
 ) -> Result<Vec<Tensor>, Error>
 where
     M: Send + Sync,

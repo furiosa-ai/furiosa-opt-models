@@ -10,9 +10,10 @@
 //!   whose `forward` calls launch compiled device work and return once the runtime accepted it.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and plans them, then
 //!   launches on the views the decoder keeps of the cache.
-//! - A load refuses with an [`Error`] and a call with an `io::Error`, the error the runtime's
-//!   calls fail with: each tells invalid data or input (`InvalidData`, `InvalidInput`) apart from
-//!   what no implementation serves (`Unsupported`).
+//! - Loads, transfers, caches, decoder calls and encoder calls all fail with [`Error`], so one `?`
+//!   chains them. A failed file, transfer or call is its `Io` variant, whose kind tells invalid
+//!   input (`InvalidData`, `InvalidInput`) apart from what nothing serves (`Unsupported`).
+//! - A [`Diffusion`] component call fails with that `io::Error` itself.
 //! - [`Vision`] and [`Audio`] turn images, video frames, and audio clips into rows of their
 //!   language model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the

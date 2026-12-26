@@ -37,7 +37,10 @@ pub struct Checkpoint {
 impl Checkpoint {
     /// The checkpoint of a model's or a pipeline's `directory`, its tensors mapped, and `config`,
     /// or the directory's own when it is `None`. A name in two files is refused.
-    pub fn new(directory: impl AsRef<Path>, config: Option<serde_json::Value>) -> io::Result<Self> {
+    pub fn open(
+        directory: impl AsRef<Path>,
+        config: Option<serde_json::Value>,
+    ) -> Result<Self, Error> {
         Self::open_with(directory.as_ref(), config, |path| {
             // SAFETY: nothing writes the checkpoint's files while it is open.
             let mapping = Arc::new(unsafe { Mmap::map(&File::open(path)?)? });
@@ -55,14 +58,7 @@ impl Checkpoint {
             });
             Ok(mapped.collect())
         })
-    }
-
-    /// Opens a model or pipeline checkpoint from `directory`, delegating to [`Self::new`].
-    pub fn open(
-        directory: impl AsRef<Path>,
-        config: Option<serde_json::Value>,
-    ) -> io::Result<Self> {
-        Self::new(directory, config)
+        .map_err(Error::Io)
     }
 
     /// An in-memory checkpoint built from validated stored [`Tensor`]s, with no config.
@@ -96,9 +92,10 @@ impl Checkpoint {
     }
 
     /// The checkpoint of a model's or a pipeline's `directory` without values: its config, and each
-    /// tensor's dtype and shape from the header of each of its files, as `new` finds them; a file
+    /// tensor's dtype and shape from the header of each of its files, as `open` finds them; a file
     /// may hold its header alone, and a read of values panics.
-    pub fn declared(directory: impl AsRef<Path>) -> io::Result<Self> {
+    #[doc(hidden)]
+    pub fn declared(directory: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_with(directory.as_ref(), None, |path| {
             let mut file = File::open(path)?;
             let mut length = [0; 8];
@@ -114,11 +111,13 @@ impl Checkpoint {
             });
             Ok(declared.collect())
         })
+        .map_err(Error::Io)
     }
 
     /// The same tensors and config, read as a framework quantizes a BF16 checkpoint online: each
     /// projection that holds E4M3 codes quantizes its BF16 weight under `granularity`. A config
     /// that declares a quantization is refused: such a checkpoint loads its own weights.
+    #[doc(hidden)]
     pub fn quantized(&self, granularity: Granularity) -> Result<Self, Error> {
         if self.declaration()?.is_some() {
             return Err(Error::InvalidData {
@@ -135,14 +134,14 @@ impl Checkpoint {
     }
 
     /// How a load quantizes the projections the checkpoint stores in BF16, if it does.
-    pub fn quantization(&self) -> Option<Granularity> {
+    pub(crate) fn quantization(&self) -> Option<Granularity> {
         self.quantization
     }
 
     /// The quantization the config declares for the stored weights: none when its
     /// `quantization_config` is absent or null, as Transformers reads it. A declaration only where
     /// frameworks also look, which a load would take for BF16, is refused.
-    pub fn declaration(&self) -> Result<Option<&serde_json::Value>, Error> {
+    pub(crate) fn declaration(&self) -> Result<Option<&serde_json::Value>, Error> {
         let declared = |key: &str| self.config.pointer(key).filter(|found| !found.is_null());
         if let Some(declaration) = declared("/quantization_config") {
             return Ok(Some(declaration));
@@ -169,7 +168,7 @@ impl Checkpoint {
     }
 
     /// The tensor `name`.
-    pub fn get(&self, name: &str) -> Option<TensorView<'_>> {
+    pub(crate) fn get(&self, name: &str) -> Option<TensorView<'_>> {
         self.tensors.get(name).map(|stored| stored.view(name))
     }
 
@@ -202,7 +201,7 @@ impl Checkpoint {
     ///
     /// Paths must be nonempty and root-relative, with normal components only. In-memory
     /// checkpoints have no document directory and refuse filesystem access.
-    pub fn document(&self, relative: &Path) -> Result<serde_json::Value, Error> {
+    pub(crate) fn document(&self, relative: &Path) -> Result<serde_json::Value, Error> {
         let name = relative.to_string_lossy().into_owned();
         if relative.as_os_str().is_empty()
             || !relative
@@ -236,7 +235,7 @@ impl Checkpoint {
 
     /// The id of the vocabulary entry `token` in the checkpoint's `tokenizer.json`, an added token
     /// or one of its model's.
-    pub fn token(&self, token: &str) -> Result<u32, Error> {
+    pub(crate) fn token(&self, token: &str) -> Result<u32, Error> {
         let name = format!("tokenizer.json:{token}");
         let path = self.directory.join("tokenizer.json");
         let invalid = |reason: String| Error::InvalidData {
@@ -263,6 +262,7 @@ impl Checkpoint {
 
     /// `bytes` parsed as a config, the JSON Python's `json` writes, which spells an infinite float
     /// as a bare `Infinity` or `-Infinity` outside strings; a bare `NaN` stays refused.
+    #[doc(hidden)]
     pub fn parse_config(bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
         let mut normalized = Vec::with_capacity(bytes.len());
         let (mut quoted, mut escaped, mut boundary, mut index) = (false, false, true, 0);
@@ -314,6 +314,7 @@ impl Checkpoint {
 
     /// Adds the tensor `name`; a second tensor of one name, or bytes that do not fill `shape`, are
     /// refused.
+    #[doc(hidden)]
     pub fn insert(
         &mut self,
         name: &str,
@@ -337,6 +338,7 @@ impl Checkpoint {
     }
 
     /// Removes the tensor `name`; whether the checkpoint held it.
+    #[doc(hidden)]
     pub fn remove(&mut self, name: &str) -> bool {
         self.tensors.remove(name).is_some()
     }

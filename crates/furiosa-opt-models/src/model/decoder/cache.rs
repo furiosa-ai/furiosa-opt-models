@@ -7,8 +7,8 @@
 //! - A cache serves the decoders whose spec it was allocated for. A decoder's first call builds
 //!   its views of the layers; every later call borrows them, one call at a time.
 
-use crate::Hbm;
 use crate::tensor::Tensor;
+use crate::{Error, Hbm};
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
 use std::io;
@@ -183,7 +183,7 @@ enum Views {
 impl Cache {
     /// Allocate `blocks` blocks of every layer `spec` lists on `device`; block `j` of a layer spans
     /// `j * page..(j + 1) * page`.
-    pub fn new(device: &Device, spec: &Spec, blocks: usize) -> io::Result<Self> {
+    pub fn new(device: &Device, spec: &Spec, blocks: usize) -> Result<Self, Error> {
         let mut layers = Vec::new();
         for (group, size) in spec.groups.iter().zip(spec.sizes(blocks)?) {
             let count = group.layers.len();
@@ -338,7 +338,7 @@ mod tests {
 
     /// Every layer of every group holds a page of its pool for each block, group by group.
     #[test]
-    fn sizes_each_layer_a_page_a_block() -> io::Result<()> {
+    fn sizes_each_layer_a_page_a_block() -> Result<(), Error> {
         let mut spec = paged(64, 0..2);
         spec.pools.push(Pool {
             block: 16,
@@ -472,7 +472,7 @@ mod tests {
 
     /// `layer` resolves each `(group, id)` to its exact backing buffer.
     #[test]
-    fn resolves_group_layers() -> io::Result<()> {
+    fn resolves_group_layers() -> Result<(), Error> {
         let mut spec = paged(64, 0..2);
         spec.pools.push(Pool {
             block: 16,
@@ -545,7 +545,7 @@ mod tests {
 
     /// `Cache::new` allocates every layer's blocks and refuses an empty cache.
     #[test]
-    fn allocates_every_layer() -> io::Result<()> {
+    fn allocates_every_layer() -> Result<(), Error> {
         let spec = paged(64, 0..2);
         let device = furiosa_opt_kernels::tests::open(furiosa_opt_std::prelude::Topology {
             chips: 1,
@@ -554,10 +554,10 @@ mod tests {
         let cache = Cache::new(&device, &spec, 3)?;
         assert_eq!(cache.blocks(), 3);
         assert_eq!(cache.bytes(), 3 * 2 * 64);
-        assert_eq!(
-            Cache::new(&device, &spec, 0).err().unwrap().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert!(matches!(
+            Cache::new(&device, &spec, 0),
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ));
         Ok(())
     }
 }

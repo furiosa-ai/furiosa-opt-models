@@ -67,7 +67,7 @@ fn snapshot((repository, revision): (&str, &str), include: &[&str]) -> PathBuf {
 
 /// A hub checkpoint, weights included.
 fn checkpoint(hub: (&str, &str)) -> Checkpoint {
-    Checkpoint::new(snapshot(hub, &["*.json", "*.safetensors"]), None).unwrap()
+    Checkpoint::open(snapshot(hub, &["*.json", "*.safetensors"]), None).unwrap()
 }
 
 /// One sequence a call: the token at `position` appended after the `position` cached ones.
@@ -170,7 +170,7 @@ fn the_config_selects_the_8b_implementation() {
     let directory = tempfile::tempdir().unwrap();
     let config = std::fs::read(snapshot(LLAMA, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
-    let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
+    let checkpoint = Checkpoint::open(directory.path(), None).unwrap();
     let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     let config = selected.config();
     assert_eq!(
@@ -185,7 +185,7 @@ fn the_config_selects_the_mistral_implementation() {
     let directory = tempfile::tempdir().unwrap();
     let config = std::fs::read(snapshot(MISTRAL, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
-    let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
+    let checkpoint = Checkpoint::open(directory.path(), None).unwrap();
     let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     let config = selected.config();
     assert_eq!(

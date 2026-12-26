@@ -114,8 +114,12 @@ impl<I> Encoder<I, Hbm> {
     }
 
     /// Embed `inputs` into rows of the language model's width.
-    pub async fn forward(&self, device: &mut Device, inputs: &[I]) -> io::Result<Vec<Tensor<Hbm>>> {
-        self.backend.embed(device, inputs).await
+    pub async fn forward(
+        &self,
+        device: &mut Device,
+        inputs: &[I],
+    ) -> Result<Vec<Tensor<Hbm>>, Error> {
+        Ok(self.backend.embed(device, inputs).await?)
     }
 }
 
@@ -129,12 +133,13 @@ pub struct Image {
 impl Image {
     /// The patches stored from the start of `patches`, one for each of `positions`; refuses a
     /// negative position, as a processor's padding patches are not an image's.
-    pub fn new(patches: HbmBuffer, positions: Vec<[i32; 2]>) -> io::Result<Self> {
+    pub fn new(patches: HbmBuffer, positions: Vec<[i32; 2]>) -> Result<Self, Error> {
         if positions.iter().flatten().any(|&coordinate| coordinate < 0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a patch position is negative: pass the image's valid patches only",
-            ));
+            )
+            .into());
         }
         Ok(Self { patches, positions })
     }
@@ -280,7 +285,7 @@ mod tests {
         assert_send_sync::<Audio<Hbm>>();
 
         let empty = tempfile::tempdir().unwrap();
-        let checkpoint = Checkpoint::new(
+        let checkpoint = Checkpoint::open(
             empty.path(),
             Some(json!({
                 "model_type": "gemma4_unified",
@@ -331,7 +336,7 @@ mod tests {
         ));
         let two_chips = Options::new().chips(2).unwrap();
         let qwen = Options::new().architecture("Qwen3ForCausalLM").unwrap();
-        let missing_arch = Checkpoint::new(empty.path(), Some(json!({}))).unwrap();
+        let missing_arch = Checkpoint::open(empty.path(), Some(json!({}))).unwrap();
         assert!(matches!(
             Vision::<Storage>::open(&checkpoint, two_chips.clone()),
             Err(Error::Unsupported { name, .. }) if name == "chips"

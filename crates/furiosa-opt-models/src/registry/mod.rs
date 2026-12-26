@@ -1422,7 +1422,7 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let source = |size: &str| {
             let config = Some(serde_json::json!({ "size": size }));
-            Checkpoint::new(empty.path(), config).unwrap()
+            Checkpoint::open(empty.path(), config).unwrap()
         };
         let large = source("large");
         let (chosen, scope) = Implementation::choose_decoder("Causal", SIZES, &large).unwrap();
@@ -1465,13 +1465,13 @@ mod tests {
             },
             "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
         });
-        let media = Checkpoint::new(empty.path(), Some(config)).unwrap();
+        let media = Checkpoint::open(empty.path(), Some(config)).unwrap();
         let (name, encoders) =
             Implementation::listed(&["Gemma4UnifiedForConditionalGeneration"]).unwrap();
         let (chosen, scope) = Implementation::choose_encoder(name, encoders, &media).unwrap();
         assert_eq!((chosen.size(), scope), ("12B", "model"));
         let small =
-            Checkpoint::new(empty.path(), Some(serde_json::json!({ "size": "small" }))).unwrap();
+            Checkpoint::open(empty.path(), Some(serde_json::json!({ "size": "small" }))).unwrap();
         let (chosen, scope) =
             Implementation::choose_decoder("Causal", &SIZES[..1], &small).unwrap();
         assert_eq!((chosen.size(), scope), ("small", ""));
@@ -1570,7 +1570,7 @@ mod tests {
         };
         let directory = tempfile::tempdir().unwrap();
         let scope = |config: Value, names: &[&str]| {
-            let mut source = Checkpoint::new(directory.path(), Some(config)).unwrap();
+            let mut source = Checkpoint::open(directory.path(), Some(config)).unwrap();
             for name in names {
                 let bytes = vec![0; 2];
                 source
@@ -1641,7 +1641,7 @@ mod tests {
         }"#,
         )
         .unwrap();
-        let source = Checkpoint::new(tempfile::tempdir().unwrap().path(), Some(config)).unwrap();
+        let source = Checkpoint::open(tempfile::tempdir().unwrap().path(), Some(config)).unwrap();
         assert_eq!(matchers::llama_nvfp4(&source).unwrap(), "");
     }
 
@@ -1660,7 +1660,7 @@ mod tests {
                 },
                 "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
             });
-            Checkpoint::new(empty.path(), Some(config)).unwrap()
+            Checkpoint::open(empty.path(), Some(config)).unwrap()
         };
         assert_eq!(matchers::gemma4_encoder(&config(3840)).unwrap(), "model");
         let other = matchers::gemma4_encoder(&config(2560));
@@ -1683,7 +1683,7 @@ mod tests {
     fn selects_the_first_listed_architecture() {
         let empty = tempfile::tempdir().unwrap();
         let refusal = |config| {
-            let checkpoint = Checkpoint::new(empty.path(), Some(config)).unwrap();
+            let checkpoint = Checkpoint::open(empty.path(), Some(config)).unwrap();
             match Decoder::<Storage>::open(&checkpoint, decoder::Options::new()) {
                 Err(Error::InvalidData { name, .. }) => ("invalid", name),
                 Err(Error::Unsupported { name, .. }) => ("unsupported", name),
@@ -1719,7 +1719,7 @@ mod tests {
     #[test]
     fn refuses_cross_interface_models_without_a_device() {
         let empty = tempfile::tempdir().unwrap();
-        let media = Checkpoint::new(
+        let media = Checkpoint::open(
             empty.path(),
             Some(json!({
                 "model_type": "gemma4_unified",
@@ -1752,7 +1752,7 @@ mod tests {
                 if name == "encoder" && reason == "a media encoder loads alone; use Vision or Audio"
         ));
 
-        let qwen3 = Checkpoint::new(
+        let qwen3 = Checkpoint::open(
             empty.path(),
             Some(json!({"architectures": ["Qwen3ForCausalLM"]})),
         )
@@ -1770,7 +1770,7 @@ mod tests {
                     && reason == "this architecture holds no media encoder that loads alone"
         ));
 
-        let h3 = Checkpoint::new(
+        let h3 = Checkpoint::open(
             empty.path(),
             Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
         )

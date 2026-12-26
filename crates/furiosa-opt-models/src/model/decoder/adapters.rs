@@ -538,7 +538,7 @@ mod tests {
         assert_send_sync::<Adapter<Hbm>>();
 
         let empty = tempfile::tempdir().unwrap();
-        let valid = Checkpoint::new(
+        let valid = Checkpoint::open(
             empty.path(),
             Some(serde_json::json!({
                 "peft_type": "LORA",
@@ -547,7 +547,7 @@ mod tests {
             })),
         )
         .unwrap();
-        let invalid = Checkpoint::new(
+        let invalid = Checkpoint::open(
             empty.path(),
             Some(serde_json::json!({
                 "peft_type": "LORA",

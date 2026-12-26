@@ -234,8 +234,8 @@ mod tests {
         Spec,
     };
     use super::*;
-    use crate::Hbm;
     use crate::tensor::{Dtype, Tensor};
+    use crate::{Error, Hbm};
     use furiosa_opt_kernels::tensor::parallel::Chip;
 
     axes![Envelope = 8, Tables = 64];
@@ -252,7 +252,7 @@ mod tests {
     /// Each request's token IDs fill its call rows of the staged tokens, the rows past them hold
     /// token 0, the live count is the call's rows, and a read array's view leads with its values.
     #[test]
-    fn stages_each_request_at_its_rows() -> io::Result<()> {
+    fn stages_each_request_at_its_rows() -> Result<(), Error> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

@@ -1468,7 +1468,7 @@ mod tests {
             &json!({"deliberately": "wrong location"}),
         );
         write(root.path(), "audio_vae/weights/metadata.json", &metadata);
-        let checkpoint = Checkpoint::new(root.path(), None).unwrap();
+        let checkpoint = Checkpoint::open(root.path(), None).unwrap();
         let expected = Inputs::from_documents(checkpoint.config(), &index, &metadata).unwrap();
         let inputs = Inputs::read(&checkpoint).unwrap();
         assert_eq!(inputs, expected);
@@ -1481,7 +1481,7 @@ mod tests {
         let mut override_config = checkpoint.config().clone();
         override_config["_minimax_h3"]["sigma_shift_scales"]["audio"] = json!(3.);
         write(root.path(), "audio_vae/weights/metadata.json", &metadata);
-        let checkpoint = Checkpoint::new(root.path(), Some(override_config)).unwrap();
+        let checkpoint = Checkpoint::open(root.path(), Some(override_config)).unwrap();
         assert_eq!(
             Inputs::read(&checkpoint).unwrap().config().shifts().audio(),
             3.

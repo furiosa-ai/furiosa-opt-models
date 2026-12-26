@@ -9,7 +9,7 @@ use serde_json::json;
 #[test]
 fn refuses_h3_checkpoint() {
     let empty = tempfile::tempdir().unwrap();
-    let source = Checkpoint::new(
+    let source = Checkpoint::open(
         empty.path(),
         Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
     )
@@ -32,7 +32,7 @@ fn refuses_h3_checkpoint() {
 #[test]
 fn requires_component_documents() {
     let empty = tempfile::tempdir().unwrap();
-    let source = Checkpoint::new(
+    let source = Checkpoint::open(
         empty.path(),
         Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
     )
@@ -175,7 +175,7 @@ fn checks_valid_documents() {
         }),
     );
 
-    let source = Checkpoint::new(root.path(), None).unwrap();
+    let source = Checkpoint::open(root.path(), None).unwrap();
     let diffusion = Diffusion::<Storage>::open(&source).unwrap();
     assert_eq!(diffusion.config().chips, 4);
 }

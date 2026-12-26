@@ -493,7 +493,7 @@ mod tests {
     use super::super::cache::Window;
     use super::super::{History, Override, Pool, Sequence, Spec};
     use super::*;
-    use crate::{Hbm, Tensor};
+    use crate::{Error, Hbm, Tensor};
 
     /// One paged group of one layer whose blocks hold `block` tokens, and no adapter.
     fn limits(block: usize) -> Limits {
@@ -592,7 +592,7 @@ mod tests {
     /// A request's blocks past those its positions use are not checked: a block ID outside the
     /// cache there, as a framework pads its block table, is accepted.
     #[test]
-    fn accepts_any_block_past_the_used_ones() -> io::Result<()> {
+    fn accepts_any_block_past_the_used_ones() -> Result<(), Error> {
         let mut device = device()?;
         let limits = limits(4);
         let cache = Cache::new(&device, &limits.cache, 8)?;
@@ -604,7 +604,7 @@ mod tests {
     /// A call over a whole-history group and a sliding-window group plans each group's history
     /// from its own blocks; a request must name blocks for every group.
     #[test]
-    fn plans_every_cache_group() -> io::Result<()> {
+    fn plans_every_cache_group() -> Result<(), Error> {
         let mut device = device()?;
         let mut limits = limits(4);
         limits.cache.groups.push(Group {
@@ -635,7 +635,7 @@ mod tests {
     /// `Last` returns the row of a request's last position, `All` its rows in position order,
     /// `Range` the ones it names and `None` none, with the rows of earlier requests first.
     #[test]
-    fn keeps_selected_rows_in_request_order() -> io::Result<()> {
+    fn keeps_selected_rows_in_request_order() -> Result<(), Error> {
         let mut device = device()?;
         let limits = limits(16);
         let cache = Cache::new(&device, &limits.cache, 8)?;
@@ -667,7 +667,7 @@ mod tests {
     /// Each rule refuses a call that breaks only it, as invalid input with its own message; a kept
     /// range may be empty but not reversed.
     #[test]
-    fn refuses_invalid_requests() -> io::Result<()> {
+    fn refuses_invalid_requests() -> Result<(), Error> {
         let mut device = device()?;
         let limits = limits(16);
         let cache = Cache::new(&device, &limits.cache, 64)?;
@@ -798,7 +798,7 @@ mod tests {
     /// A request that needs what the call does not serve is refused as unsupported, with the
     /// feature's own message, and so is a cache without paged groups or with another kind of group.
     #[test]
-    fn refuses_unserved_requests() -> io::Result<()> {
+    fn refuses_unserved_requests() -> Result<(), Error> {
         let mut device = device()?;
         let limits = limits(16);
         let cache = Cache::new(&device, &limits.cache, 8)?;
@@ -885,7 +885,7 @@ mod tests {
     /// A call deduplicates shared adapters into slots, refuses more distinct adapters than
     /// compiled, and refuses an adapter loaded for another model type.
     #[test]
-    fn refuses_excess_and_mismatched_adapters() -> io::Result<()> {
+    fn refuses_excess_and_mismatched_adapters() -> Result<(), Error> {
         let mut device = device()?;
         let limits = Limits {
             adapters: 2,
