@@ -10,7 +10,7 @@ use crate::ops::pointwise::cast::Finite;
 use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::scaled::{Fp8Channel, ScaleFormat};
 
-use pass::{encode_bf16, encode_f32, magnitude_compact, magnitude_parts, scale_amax, scale_bf16};
+use pass::{MAGNITUDE, encode_bf16, encode_f32, magnitude_compact, scale_amax, scale_bf16};
 
 mod pass;
 mod quantize;
@@ -96,7 +96,27 @@ impl<'a, A: AxisName, P: Count + 'static, X: M, C: M, S: M, Parts: M + 'static, 
         device: &mut Device,
         input: &'a Dm<bf16, X, C, S, Pair<Parts, Pair<Lead, Modulo<Symbol<A>, P>>>>,
     ) -> Self::Output {
-        magnitude_parts::<{ Tu::Sub }, A, _, _, _, _, _, _>(&mut device.sub, input.view())
+        type Part<A, P> = Modulo<Symbol<A>, P>;
+        const {
+            assert!(Part::<A, P>::SIZE > 0 && Part::<A, P>::SIZE.is_multiple_of(8));
+            assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(2));
+        }
+        device
+            .sub
+            .begin(input.view())
+            .fetch::<m![{ Lead }, { Parts }, { Part<A, P> } / 8], m![{ Part<A, P> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Lead }, { Parts }, { Part<A, P> } / 8], m![{ Part<A, P> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
+            .vector_narrow_split::<m![{ Lead }, { Parts }, { Part<A, P> } / 4], m![{ Part<A, P> } % 4]>()
+            .vector_intra_slice_reduce::<A, Lead, m![1 # 4]>(IntraSliceReduceOpF32::Max)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .transpose::<m![{ Lead } / 2], m![{ Lead } % 2 # 8]>()
+            .commit_trim::<m![{ Lead } % 2]>()
+            .commit()
     }
 }
 
