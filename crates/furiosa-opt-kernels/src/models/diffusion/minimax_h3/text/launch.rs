@@ -30,11 +30,12 @@ impl AxisName for ChunkRows {
     const SIZE: usize = DEFAULT_MAX_TEXT;
 }
 
-/// The replicated vocabulary IDs and checked panel count shared by the prompt launches.
+/// The replicated vocabulary IDs and checked panel count shared by the prompt launches. The
+/// count's chips broadcast, so every chip runs the same panels and their exchanges pair.
 #[derive(DeviceSend)]
 pub struct Tokens {
     pub(crate) ids: Ids<ChunkRows, Chips>,
-    pub(crate) blocks: Value<Chips>,
+    pub(crate) blocks: Value<m![4]>,
 }
 
 pub type HiddenChunk = Features<text::Hidden>;

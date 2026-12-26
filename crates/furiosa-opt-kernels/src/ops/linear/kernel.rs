@@ -240,7 +240,24 @@ type Lanes<In, Out, Rows, B, X = m![1]> = TrfTensor<
     m![{ Count<Rows, B> }, { Chunked<In, Out> }],
 >;
 
-type Packet<Rows> = m![(16, { Layout<Rows>::Lanes }) / 1];
+/// The chunk elements a slice stages for a transposed broadcast: a packet a lane, or the whole
+/// chunk of a shape such packets do not divide, which never takes that route.
+#[derive(Clone, Debug)]
+struct Strip<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Strip<In, Out, Rows> {
+    const NAME: Ident = Ident::new("Strip");
+    const SIZE: usize = {
+        let packets = 16 * <Layout<Rows>::Lanes as M>::SIZE;
+        let chunk = Contraction::<In, Out>::SIZE;
+        if chunk.is_multiple_of(packets) {
+            packets
+        } else {
+            chunk
+        }
+    };
+}
+
 /// The elements of `D` in one DMA packet.
 type Word<D> = Symbol<mapping::Packet<D>>;
 
@@ -260,8 +277,8 @@ type Transposed<In, Out, Rows, X = m![1]> = DmTensor<
     bf16,
     X,
     Cluster<In, Out>,
-    m![{ Parts<In, Out> }, { Layout<Rows>::Lanes }, { Chunked<In, Out> } / ({ Packet<Rows> })],
-    m![1, { Groups<Rows> }, In % ({ Packet<Rows> })],
+    m![{ Parts<In, Out> }, { Layout<Rows>::Lanes }, { Chunked<In, Out> } / ({ Symbol<Strip<In, Out, Rows>> })],
+    m![1, { Groups<Rows> }, In % ({ Symbol<Strip<In, Out, Rows>> })],
 >;
 
 type Ring<In, Out, Rows, X = m![1]> =
@@ -399,13 +416,13 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M, B: AxisName> Module<(usi
                 .begin(input.view().tile::<
                     Layout<Rows>::Groups,
                     1,
-                    m![1, { Layout<Rows>::Selected }, In % ({ Packet<Rows> })],
+                    m![1, { Layout<Rows>::Selected }, In % ({ Symbol<Strip<In, Out, Rows>> })],
                 >(at))
-                .fetch::<m![1], m![In % ({ Packet<Rows> })]>()
+                .fetch::<m![1], m![In % ({ Symbol<Strip<In, Out, Rows>> })]>()
                 .switch::<ProjectionSlices<In, Out>, m![
                     { Layout<Rows>::Lanes },
                     { Count<Rows, B> },
-                    { Chunked<In, Out> } / ({ Packet<Rows> })
+                    { Chunked<In, Out> } / ({ Symbol<Strip<In, Out, Rows>> })
                 ]>(SwitchConfig::TransposedBroadcast1 {
                     slice1: <Parts<In, Out> as M>::SIZE,
                     slice0: <Chunk<In, Out> as M>::SIZE / 16,
@@ -524,7 +541,7 @@ where
                             rows.view_mut().tile::<
                                 Layout<Rows>::Groups,
                                 1,
-                                m![1, { Layout<Rows>::SelectedMut }, In % ({ Packet<Rows> })],
+                                m![1, { Layout<Rows>::SelectedMut }, In % ({ Symbol<Strip<In, Out, Rows>> })],
                             >(at),
                         );
                     }
