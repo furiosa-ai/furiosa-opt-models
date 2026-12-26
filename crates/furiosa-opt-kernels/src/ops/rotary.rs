@@ -7,6 +7,7 @@ use crate::tensor::mapping::Packet;
 use core::borrow::Borrow;
 use core::f32::consts::FRAC_PI_2;
 use core::f32::consts::TAU;
+use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -1851,6 +1852,15 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Default
 pub struct Rotation<Rotated: AxisName, Chips: M = Chip, Rows: AxisName = axis::Single> {
     pub low: CoefficientRows<Rows, Rotated, Chips>,
     pub high: CoefficientRows<Rows, Rotated, Chips>,
+}
+
+impl<Rotated: AxisName, Chips: M, Rows: AxisName> fmt::Debug for Rotation<Rotated, Chips, Rows> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rotation")
+            .field("low", &self.low)
+            .field("high", &self.high)
+            .finish()
+    }
 }
 
 impl<Head: AxisName, Rotated: AxisName, Q: M, K: M, D: MaterializableScalar, Chip: M>

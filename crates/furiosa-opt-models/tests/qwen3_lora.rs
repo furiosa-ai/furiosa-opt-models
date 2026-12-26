@@ -200,7 +200,6 @@ fn runtime() -> tokio::runtime::Runtime {
 fn base(checkpoint: &Checkpoint, device: &mut Device) -> Decoder<Hbm> {
     let options = decoder::Options::new()
         .architecture("Qwen3Model")
-        .unwrap()
         .adapters();
     Decoder::<Storage>::open(checkpoint, options)
         .unwrap()

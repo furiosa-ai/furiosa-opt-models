@@ -96,7 +96,7 @@ mod tests {
     >;
     type Quantized = Projection<
         Affine<super::fp8::Weights<H, QueryHeads, Head, Cancelled>, ()>,
-        Affine<(super::fp8::Weights<H, KvHeads, Head, Cancelled>, ()), ()>,
+        Affine<super::fp8::Weights<H, KvHeads, Head, Cancelled>, ()>,
         Affine<super::fp8::Weights<H, KvHeads, Head, HeadScales<KvHeads, Head>>, ()>,
     >;
 
@@ -275,12 +275,9 @@ mod tests {
                     (),
                 ),
                 key: Affine::new(
-                    (
-                        crate::tensor::quant::fp8::ChannelScaled::new(
-                            upload::<KvHeads>(device, &self.codes[1]).await,
-                            Cancelled,
-                        ),
-                        (),
+                    crate::tensor::quant::fp8::ChannelScaled::new(
+                        upload::<KvHeads>(device, &self.codes[1]).await,
+                        Cancelled,
                     ),
                     (),
                 ),

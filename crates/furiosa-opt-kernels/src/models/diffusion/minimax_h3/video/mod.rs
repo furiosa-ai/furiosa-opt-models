@@ -35,7 +35,7 @@ pub mod rotation;
 pub mod tiling;
 
 /// Input embedding, rolled transformer layers, final normalization and FP32 patch readout.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct VideoDecoder<Embedding, Layers, Norm, Head> {
     pub embedding: Embedding,
     pub layers: Layers,
@@ -81,7 +81,7 @@ where
 }
 
 /// Folds the input projection, then overwrites learned registers and the zero class row.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct VideoEmbedding<Input, Registers> {
     pub input: Input,
     pub registers: Registers,
@@ -101,7 +101,7 @@ where
 }
 
 /// Pre-norm attention and feed-forward residuals with learned branch scales.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct VideoLayer<Attention, FeedForward, Norm, Scale> {
     pub norm1: Norm,
     pub attn: Attention,

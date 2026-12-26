@@ -313,7 +313,7 @@ continues! {
 fn a_call_of_requests_returns_each_alone() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
-    let options = decoder::Options::new().architecture("Qwen3Model").unwrap();
+    let options = decoder::Options::new().architecture("Qwen3Model");
     let body = Decoder::<Storage>::open(&checkpoint, options)
         .unwrap()
         .to_hbm(&mut device)
@@ -453,7 +453,7 @@ fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
 fn qwen3_model_returns_the_body_rows() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
-    let options = decoder::Options::new().architecture("Qwen3Model").unwrap();
+    let options = decoder::Options::new().architecture("Qwen3Model");
     let stored = Decoder::<Storage>::open(&checkpoint, options).unwrap();
     let base = stored.to_hbm(&mut device).unwrap();
     assert_eq!(base.config().num_labels, None);
@@ -592,7 +592,7 @@ macro_rules! embeds {
         fn $test() {
             let checkpoint = checkpoint(($embedder.repo, $embedder.revision));
             let mut device = device();
-            let options = decoder::Options::new().architecture("Qwen3Model").unwrap();
+            let options = decoder::Options::new().architecture("Qwen3Model");
             let model = Decoder::<Storage>::open(&checkpoint, options)
                 .unwrap()
                 .to_hbm(&mut device)
@@ -645,7 +645,9 @@ embeds! {
 fn batch_invariant_rows_keep_their_bits() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
-    let options = (decoder::Options::new().architecture("Qwen3Model").unwrap()).batch_invariant();
+    let options = decoder::Options::new()
+        .architecture("Qwen3Model")
+        .batch_invariant();
     let model = Decoder::<Storage>::open(&checkpoint, options)
         .unwrap()
         .to_hbm(&mut device)
@@ -757,8 +759,8 @@ fn refusals_read_no_weight() {
         Err(Error::Unsupported { name, reason }) => ("unsupported", name, reason),
         other => panic!("{other:?} is no refusal of a choice"),
     };
-    let named = |name| decoder::Options::new().architecture(name).map(drop);
     let open = |options: decoder::Options| Decoder::<Storage>::open(&checkpoint, options).map(drop);
+    let named = |name: &str| open(decoder::Options::new().architecture(name));
     let edited = |edit: fn(&mut serde_json::Value)| {
         let mut edited: serde_json::Value = serde_json::from_slice(&config).unwrap();
         edit(&mut edited);
@@ -794,7 +796,7 @@ fn refusals_read_no_weight() {
             ),
         ),
         (
-            decoder::Options::new().chips(0).map(drop),
+            open(decoder::Options::new().chips(0)),
             (
                 "input",
                 "chips",
@@ -802,7 +804,7 @@ fn refusals_read_no_weight() {
             ),
         ),
         (
-            open(decoder::Options::new().chips(4).unwrap()),
+            open(decoder::Options::new().chips(4)),
             (
                 "unsupported",
                 "chips",

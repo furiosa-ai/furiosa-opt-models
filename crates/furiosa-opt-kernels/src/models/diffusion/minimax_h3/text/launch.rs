@@ -20,6 +20,7 @@ use crate::tensor::{
     scalar::Value,
 };
 use furiosa_opt_std::prelude::*;
+use std::fmt;
 
 /// Prompt capacity of one launch, independent of the SRAM key panel.
 #[derive(Clone, Debug)]
@@ -31,7 +32,7 @@ impl AxisName for ChunkRows {
 }
 
 /// The replicated vocabulary IDs and checked panel count shared by the prompt launches.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct Tokens {
     pub(crate) ids: Ids<ChunkRows, Chips>,
     pub(crate) blocks: Value<Chips>,
@@ -46,12 +47,24 @@ pub type DiagonalMask = causal::DiagonalMask<Chips, ChunkRows>;
 #[derive(DeviceSend)]
 pub struct Embed<'a, 'w: 'a>(pub &'a text::Embedding<P, &'w Hbm>);
 
+impl fmt::Debug for Embed<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Embed").finish_non_exhaustive()
+    }
+}
+
 /// Apply one streamed layer to all prompt rows.
 #[derive(DeviceSend)]
 pub struct Layer<'a, 'w: 'a> {
     pub layer: &'a text::Layer<P, &'w Hbm>,
     pub rotation: &'a RotationTable,
     pub mask: &'a DiagonalMask,
+}
+
+impl fmt::Debug for Layer<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Layer").finish_non_exhaustive()
+    }
 }
 
 impl Module<&Tokens> for Embed<'_, '_> {

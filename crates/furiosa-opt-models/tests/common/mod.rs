@@ -175,7 +175,7 @@ impl Published {
 
 /// The size of the implementation a load of `checkpoint` chooses under `architecture`.
 pub fn size(architecture: &str, checkpoint: &Checkpoint) -> Result<&'static str, Error> {
-    let options = decoder::Options::new().architecture(architecture)?;
+    let options = decoder::Options::new().architecture(architecture);
     Ok(Decoder::<Storage>::open(checkpoint, options)?.config().size)
 }
 

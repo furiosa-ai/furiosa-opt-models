@@ -41,7 +41,7 @@ pub type Decoder<C = Chips, X = Hbm> =
     BigVGAN<Lift, input::Input<C, X>, Named<"decoder", Stages<C, X>>, Named<"decoder", Head<C, X>>>;
 
 /// Seven upsampling stages chained in sequence without adding checkpoint segments.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct StageChain<S0, S1, S2, S3, S4, S5, S6> {
     pub stage0: S0,
     pub stage1: S1,
@@ -195,7 +195,7 @@ pub type Activation<Channels, C = Chips, X = Hbm> = AntiAliased<
 >;
 
 /// Post activation followed by the output waveform convolution.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct WaveformHead<Activation, Waveform> {
     pub activation_post: Activation,
     pub conv_post: Waveform,

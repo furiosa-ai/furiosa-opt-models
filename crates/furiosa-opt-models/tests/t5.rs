@@ -96,8 +96,7 @@ fn mt5_is_refused_until_its_root_exists() {
 #[test]
 fn t5_encoder_is_refused_until_its_root_exists() {
     let options = decoder::Options::new().architecture("T5EncoderModel");
-    let parsed =
-        options.and_then(|options| Decoder::<Storage>::open(&T5_V1_1_SMALL.checkpoint(), options));
+    let parsed = Decoder::<Storage>::open(&T5_V1_1_SMALL.checkpoint(), options);
     assert_refused(parsed, "T5EncoderModel");
 }
 

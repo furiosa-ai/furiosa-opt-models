@@ -1,6 +1,7 @@
 //! Checkpoint conversions and compositions over existing video-decoder numerical leaves.
 
 use core::borrow::Borrow;
+use core::fmt;
 use core::marker::PhantomData;
 
 use super::{EPSILON, Hidden};
@@ -19,6 +20,12 @@ pub struct Dense<In: AxisName, Out: AxisName, C: M + 'static, X: Memory = Hbm> {
     pub weight: X::Tensor<bf16, C, m![Out, In]>,
     pub bias: Bf16Rounded<C, m![Out], X>,
     pub shape: PhantomData<fn() -> (In, Out, C)>,
+}
+
+impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> fmt::Debug for Dense<In, Out, C, X> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dense").finish_non_exhaustive()
+    }
 }
 
 type Borrowed<'a, In, Out, C> =
@@ -55,6 +62,12 @@ pub struct Readout<In: AxisName, Out: AxisName, C: M + 'static, X: Memory = Hbm>
     pub Dense<In, Out, C, X>,
 );
 
+impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> fmt::Debug for Readout<In, Out, C, X> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Readout").finish_non_exhaustive()
+    }
+}
+
 impl<In: AxisName, Out: AxisName, R: AxisName, C: M + 'static, X: Memory>
     Module<&HbmTensor<bf16, C, m![R, In]>> for Readout<In, Out, C, X>
 where
@@ -73,6 +86,12 @@ where
 #[derive(DeviceSend)]
 pub struct Scale<C: M + 'static, X: Memory = Hbm> {
     pub weight: Bf16Rounded<C, m![Hidden], X, Gate>,
+}
+
+impl<C: M + 'static, X: Memory> fmt::Debug for Scale<C, X> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scale").finish_non_exhaustive()
+    }
 }
 
 impl<C: M + 'static, X: Memory> Module<(&super::Residual<C>, &super::Normalized<C>)> for Scale<C, X>
@@ -95,6 +114,12 @@ where
 pub struct FinalNorm<C: M, T, E> {
     pub norm: LayerNorm<T, E, EPSILON>,
     pub shape: PhantomData<fn() -> C>,
+}
+
+impl<C: M, T, E> fmt::Debug for FinalNorm<C, T, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FinalNorm").finish_non_exhaustive()
+    }
 }
 
 impl<C: M, T, E> Module<&super::Residual<C>> for FinalNorm<C, T, E>

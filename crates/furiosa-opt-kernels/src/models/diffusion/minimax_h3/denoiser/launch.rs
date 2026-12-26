@@ -17,6 +17,7 @@ use crate::ops::{
 };
 use crate::tensor::{axis::Rows, memory::Hbm};
 use furiosa_opt_std::prelude::*;
+use std::fmt;
 
 /// Joined text/audio/video hidden rows on the pipeline's four chips.
 pub type Hidden<R> = HbmTensor<bf16, Chips, m![R, Width]>;
@@ -33,6 +34,12 @@ pub type Times = HbmTensor<f32, Chips, m![{ Symbol<Rows<64>> }, 1 # 8]>;
 pub struct Condition<'a, 'w: 'a> {
     /// Borrowed text projection weights.
     pub model: &'a embeddings::Text<Encoded, Width, Chips, &'w Hbm>,
+}
+
+impl fmt::Debug for Condition<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Condition").finish_non_exhaustive()
+    }
 }
 
 /// Encoder row storage and checked gather offsets, including a zero-padding row.
@@ -58,6 +65,12 @@ pub struct RefinerLayer<'a, 'w: 'a> {
     /// Borrowed weights for one text-refiner layer.
     pub model:
         &'a transformer::RefinerLayer<Width, transformer::Attended, transformer::Expanded, &'w Hbm>,
+}
+
+impl fmt::Debug for RefinerLayer<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefinerLayer").finish_non_exhaustive()
+    }
 }
 
 impl<'e, const N: usize, K: AxisName>
@@ -94,6 +107,12 @@ pub struct RefinerNorm<'a, 'w: 'a> {
     pub model: &'a transformer::Norm<Width, &'w Hbm>,
 }
 
+impl fmt::Debug for RefinerNorm<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefinerNorm").finish_non_exhaustive()
+    }
+}
+
 impl<'i, const N: usize> Module<&'i Hidden<crate::ops::index::packed::Span<N, N>>>
     for RefinerNorm<'_, '_>
 {
@@ -120,6 +139,12 @@ pub type StepInput<'a, T, A, V> = (&'a Times, (&'a Video<V>, &'a Audio<A>), &'a 
 pub struct Embed<'a, 'w: 'a> {
     /// Borrowed media and timestep projections.
     pub model: &'a denoiser::Embeddings<&'w Hbm>,
+}
+
+impl fmt::Debug for Embed<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Embed").finish_non_exhaustive()
+    }
 }
 
 impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
@@ -173,6 +198,12 @@ pub struct Block<'a, 'w: 'a> {
     pub model: &'a denoiser::Block<&'w Hbm>,
 }
 
+impl fmt::Debug for Block<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Block").finish_non_exhaustive()
+    }
+}
+
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
     Module<(
         (Hidden<R>, &'i EmbeddedTime),
@@ -210,6 +241,12 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 pub struct Heads<'a, 'w: 'a> {
     /// Borrowed video and audio readout weights.
     pub model: &'a denoiser::Readout<&'w Hbm>,
+}
+
+impl fmt::Debug for Heads<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Heads").finish_non_exhaustive()
+    }
 }
 
 impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>

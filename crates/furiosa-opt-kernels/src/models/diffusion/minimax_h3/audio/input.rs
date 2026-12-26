@@ -8,6 +8,7 @@
 //! the physical audio checkpoint scope.
 
 use core::borrow::Borrow;
+use core::fmt;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -35,6 +36,12 @@ pub type Input<C = Chip, X = Hbm> =
 pub struct Folded<C: M = Chip, T = HbmTensor<bf16, C, Layout>, B = Bias<C1024, C>> {
     pub weight: Coefficients<Lifted, C1024, K7, C, T>,
     pub bias: B,
+}
+
+impl<C: M, T, B> fmt::Debug for Folded<C, T, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Folded").finish_non_exhaustive()
+    }
 }
 
 /// Reuse the public dense convolution, including its FP32 accumulation and zero output pads.

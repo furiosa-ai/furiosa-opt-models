@@ -190,14 +190,14 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
     }
 }
 
-/// Nor the channel-scaled key or value projection.
+/// Nor the channel-scaled key or value projection, which lands as a pair like the dense one.
 impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
-    Module<(Begin<()>, Live<(), All>)> for (ChannelScaled<Hidden, Heads, Head>, ())
+    Module<(Begin<()>, Live<(), All>)> for ChannelScaled<Hidden, Heads, Head>
 {
     type Output = Affine<(Coded<Hidden, Heads, Head>, ()), ()>;
 
     fn forward(&self, _: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
-        Affine::new((self.0.held().clone(), ()), ())
+        Affine::new((self.held().clone(), ()), ())
     }
 }
 

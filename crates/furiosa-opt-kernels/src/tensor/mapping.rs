@@ -158,9 +158,15 @@ impl<D: Scalar> AxisName for Packet<D> {
 /// Split each row's consecutive feature columns into two owned tensors.
 #[doc(hidden)]
 #[derive(DeviceSend)]
-pub struct Split<Left, Right>(pub PhantomData<(Left, Right)>);
+pub struct Split<Left, Right>(PhantomData<(Left, Right)>);
 
 marker!([Left, Right] Split<Left, Right>);
+
+impl<Left, Right> Split<Left, Right> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
 
 impl<
     D: Scalar,

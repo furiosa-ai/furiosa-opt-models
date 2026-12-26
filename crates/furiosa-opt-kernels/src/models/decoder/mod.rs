@@ -594,7 +594,7 @@ pub mod form {
         type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             query::matrix::ChannelScaled<Hidden, Heads, Head, X>;
         type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            (Self::Query<Hidden, Heads, Head, X>, ());
+            Self::Query<Hidden, Heads, Head, X>;
         type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             Self::Key<Hidden, Heads, Head, X>;
         type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
@@ -641,7 +641,7 @@ pub mod form {
             from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
             index: usize,
         ) -> Self::Key<Hidden, Heads, Head, Hbm> {
-            (Self::query::<Hidden, Heads, Head, X, N>(&from.0, index), ())
+            Self::query::<Hidden, Heads, Head, X, N>(from, index)
         }
 
         fn value<
@@ -821,7 +821,7 @@ pub mod form {
         type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             linear::Affine<query::fp8::WeightsIn<Hidden, Heads, Head, Cancelled, X>, ()>;
         type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<(query::fp8::WeightsIn<Hidden, Heads, Head, Cancelled, X>, ()), ()>;
+            Self::Query<Hidden, Heads, Head, X>;
         type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = linear::Affine<
             query::fp8::WeightsIn<
                 Hidden,
@@ -867,16 +867,7 @@ pub mod form {
             from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
             index: usize,
         ) -> Self::Key<Hidden, Heads, Head, Hbm> {
-            linear::Affine::new(
-                (
-                    tensor::quant::fp8::ChannelScaled::new(
-                        X::slice(&from.weight.0.0, index),
-                        Cancelled,
-                    ),
-                    (),
-                ),
-                (),
-            )
+            Self::query::<Hidden, Heads, Head, X, N>(from, index)
         }
 
         fn value<

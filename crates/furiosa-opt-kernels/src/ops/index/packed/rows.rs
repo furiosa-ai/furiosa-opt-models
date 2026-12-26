@@ -182,6 +182,14 @@ pub struct RowInputs<R, First, Second, Third, Chips: M = m![1]> {
     shape: PhantomData<(R, First, Second, Third)>,
 }
 
+impl<R, T, A, V, C: M> fmt::Debug for RowInputs<R, T, A, V, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RowInputs")
+            .field("counts", &self.counts)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, C: M> RowInputs<R, T, A, V, C> {
     /// Validate transport sizes before any transfer. Retain the result until its launches finish.
     pub async fn upload(device: &mut Device, plan: &RowPlan<R, T, A, V>) -> Result<Self, Error> {

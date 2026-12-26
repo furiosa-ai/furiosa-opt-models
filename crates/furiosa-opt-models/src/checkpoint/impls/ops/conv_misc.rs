@@ -1384,7 +1384,7 @@ impl<Output> Transfer for Reshape<Output> {
 
 impl<Left, Right> Load for Split<Left, Right> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self(PhantomData)))
+        loader.strict(|_| Ok(Self::new()))
     }
 }
 
@@ -1396,7 +1396,7 @@ impl<Left, Right> Transfer for Split<Left, Right> {
         _: &mut O,
         _: &mut Path,
     ) -> Result<Self, Error> {
-        Ok(Self(PhantomData))
+        Ok(Self::new())
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(

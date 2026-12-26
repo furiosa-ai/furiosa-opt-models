@@ -48,9 +48,11 @@ where
 
 /// The failure of accepted work, of which a [`Completion`] retains the message alone.
 pub(super) fn failed(message: String) -> Error {
+    // A retained device failure already carries the prefix `DeviceError::Device` prints.
+    let message = message.strip_prefix("device error: ").unwrap_or(&message);
     Error::Device {
         path: "pipeline".into(),
-        source: furiosa_opt_std::Error::Device(DeviceError::Device(message)),
+        source: furiosa_opt_std::Error::Device(DeviceError::Device(message.to_owned())),
     }
 }
 
@@ -109,6 +111,20 @@ impl<T> Drop for Flight<T> {
             // Finish every accepted reader even when another reader failed. The normal path
             // already reports failures; cancellation cannot return one, but must drain safely.
             let _ = work.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeviceError, failed};
+
+    /// A retained failure prints the device prefix once, whether or not its text carries it.
+    #[test]
+    fn names_a_device_failure_once() {
+        let device = DeviceError::Device("lost".into()).to_string();
+        for message in [device, "lost".into()] {
+            assert_eq!(failed(message).to_string(), "pipeline: device error: lost");
         }
     }
 }

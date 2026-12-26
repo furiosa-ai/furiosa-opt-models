@@ -98,16 +98,16 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
     }
 }
 
-/// The key projection written to DM.
+/// The key projection written to DM. It lands as a pair, which copies each run of heads over the
+/// slices, where a query projection spreads it.
 impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
-    Module<(Begin<()>, Live<(), All>)>
-    for Affine<(Weights<Hidden, Heads, Head, Cancelled>, ()), ()>
+    Module<(Begin<()>, Live<(), All>)> for Affine<Weights<Hidden, Heads, Head, Cancelled>, ()>
 {
     type Output = Affine<(Weight<Hidden, Heads, Head>, ()), ()>;
 
     fn forward(&self, device: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
         let mut weight = DmTensor::new();
-        Panel(&self.weight.0.0).forward(device, &mut weight);
+        Panel(&self.weight.0).forward(device, &mut weight);
         Affine::new((weight, ()), ())
     }
 }

@@ -97,7 +97,7 @@ where
     fn forward(&self, device: &mut Device, input: I) -> O {
         let projected = self.projection.forward(&mut *device, input);
         let viewed = Reshape::<View>::default().forward(&mut *device, projected);
-        Split::<Content, Rotary>(PhantomData).forward(device, &viewed)
+        Split::<Content, Rotary>::new().forward(device, &viewed)
     }
 }
 
@@ -120,7 +120,7 @@ where
     fn forward(&self, device: &mut Device, input: I) -> O {
         let row = Reshape::<m![Single, Hidden]>::default().forward(&mut *device, input);
         let combined = self.matrix.forward(&mut *device, &row);
-        Split::<Latent, Rotary>(PhantomData).forward(device, &combined)
+        Split::<Latent, Rotary>::new().forward(device, &combined)
     }
 }
 

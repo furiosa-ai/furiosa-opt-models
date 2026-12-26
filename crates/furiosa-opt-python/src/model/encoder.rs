@@ -35,7 +35,7 @@ impl Vision {
         chips: Option<usize>,
         architecture: Option<String>,
     ) -> Result<Self, Error> {
-        let opts = encoder_options(chips, architecture)?;
+        let opts = encoder_options(chips, architecture);
         let inner = models::Vision::<models::Storage>::open(&checkpoint.0, opts)?;
         Ok(Self(ModelMemory::Storage(inner)))
     }
@@ -166,7 +166,7 @@ impl Audio {
         chips: Option<usize>,
         architecture: Option<String>,
     ) -> Result<Self, Error> {
-        let opts = encoder_options(chips, architecture)?;
+        let opts = encoder_options(chips, architecture);
         let inner = models::Audio::<models::Storage>::open(&checkpoint.0, opts)?;
         Ok(Self(ModelMemory::Storage(inner)))
     }
@@ -270,18 +270,15 @@ impl Audio {
     }
 }
 
-fn encoder_options(
-    chips: Option<usize>,
-    architecture: Option<String>,
-) -> Result<models::encoder::Options, Error> {
+fn encoder_options(chips: Option<usize>, architecture: Option<String>) -> models::encoder::Options {
     let mut opts = models::encoder::Options::new();
     if let Some(chips) = chips {
-        opts = opts.chips(chips)?;
+        opts = opts.chips(chips);
     }
     if let Some(name) = architecture {
-        opts = opts.architecture(&name)?;
+        opts = opts.architecture(name);
     }
-    Ok(opts)
+    opts
 }
 
 fn forward_encoder<M, I>(

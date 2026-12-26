@@ -7,7 +7,7 @@
 //! decoder parameters.
 
 #[doc(inline)]
-pub use crate::ops::index::packed::{RowInputs, Span};
+pub use crate::ops::index::packed::{RowInputs, RowPlan, Span};
 #[doc(inline)]
 pub use crate::ops::rotary::Rotation;
 use crate::tensor::parallel::Parallel;

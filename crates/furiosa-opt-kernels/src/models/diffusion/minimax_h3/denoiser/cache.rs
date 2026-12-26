@@ -14,12 +14,13 @@ use crate::ops::{
 };
 use crate::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
+use std::fmt;
 
 pub use super::launch::Hidden;
 
 /// The first block's existing modulation projection, borrowed without loading another tree.
 /// Obtain `model` from `first.0.modulation.0` of the admitted `denoiser::Block<&Hbm>`.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct LocalTables<'a, M> {
     /// Borrowed first-block modulation weights.
     pub model: &'a M,
@@ -66,6 +67,12 @@ pub struct Norm<'a, 'w: 'a> {
     pub model: &'a transformer::AdaptiveNorm<Width, &'w Hbm>,
 }
 
+impl fmt::Debug for Norm<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Norm").finish_non_exhaustive()
+    }
+}
+
 pub type NormInput<'a, R> = (&'a Hidden<R>, &'a NormTables);
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
@@ -96,7 +103,7 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 
 /// Each chip's rounded-difference L1 distance and the right operand's L1 norm.
 /// The caller must bind both operands to this request's initialized prefix before launching.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct L1;
 
 #[derive(DeviceSend)]
@@ -148,7 +155,7 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 }
 
 /// Add a retained residual to the current rows without reading allocation suffixes.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct Add;
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
@@ -170,7 +177,7 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 }
 
 /// Subtract the original embedded rows from a computed result to form its retained residual.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct Subtract;
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
@@ -192,7 +199,7 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 }
 
 /// Retain initialized probe or residual rows in the writable storage supplied by the caller.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct Copy;
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>

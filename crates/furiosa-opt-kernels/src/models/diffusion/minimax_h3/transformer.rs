@@ -83,7 +83,7 @@ pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> =
 /// The existing projection, gain loading, residency tree and three child state slots are reused.
 /// Both normalization children must preserve their input interval. Their tile-padding contracts
 /// still apply; this wrapper neither initializes nor exposes the allocation tail.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct LiveNormalizedQkv<M>(pub M);
 
 impl<X, Q, K, V, NQ, NK, P, QN, KN, R: AxisName> Module<&X>
@@ -136,7 +136,7 @@ pub type AdaptiveNorm<W = Width, X = Hbm> =
     AdaptiveRms<W, EPSILON, Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>;
 
 /// Unroll an explicit constant range when the device compiler cannot unroll enumeration.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct UnrolledRange;
 
 impl<X, C, Ctx: Copy> Module<(X, Ctx)> for Layers<C, UnrolledRange>
@@ -184,7 +184,7 @@ where
 }
 
 /// Refiner layer stack followed by its final normalization.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct RefinerStack<Blocks, FinalNorm>(pub Blocks, pub FinalNorm);
 
 impl<Args, Y, Z, Blocks, FinalNorm> Module<Args> for RefinerStack<Blocks, FinalNorm>
@@ -201,7 +201,7 @@ where
 }
 
 /// Pre-norm attention and feed-forward residuals with `norm1`/`attn`/`norm2`/`mlp` weights.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct RefinerBlock<Attention, FeedForward, Norm, Add> {
     pub norm1: Norm,
     pub attn: Attention,
@@ -233,7 +233,7 @@ where
 }
 
 /// Drops unused attention positions before delegating to the QKV projection.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, Debug, DeviceSend)]
 pub struct Unpositioned<Qkv>(pub Qkv);
 
 impl<X, P, O, Qkv> Module<(X, P)> for Unpositioned<Qkv>

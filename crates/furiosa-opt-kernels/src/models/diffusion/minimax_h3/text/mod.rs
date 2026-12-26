@@ -26,6 +26,7 @@ use crate::tensor::{
     parallel::{Parallel, Parallelism},
 };
 use furiosa_opt_std::prelude::*;
+use std::fmt;
 
 pub mod launch;
 pub mod request;
@@ -93,7 +94,7 @@ type Norm<W, P, X> = RmsNorm<
     Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
 >;
 /// Bridges borrowed attention inputs to owned Q/K normalization on panel-resident heads.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct DeferredQkv<Qkv>(pub Qkv);
 
 impl<X, O, Qkv> Module<&X> for DeferredQkv<Qkv>
@@ -112,6 +113,15 @@ where
 pub struct BlockedHeadProjection<Projection, View> {
     pub projection: Projection,
     pub reshape: Reshape<View>,
+}
+
+impl<Projection: fmt::Debug, View> fmt::Debug for BlockedHeadProjection<Projection, View> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockedHeadProjection")
+            .field("projection", &self.projection)
+            .field("reshape", &self.reshape)
+            .finish()
+    }
 }
 
 impl<I, Y, O, Projection, View> Module<I> for BlockedHeadProjection<Projection, View>

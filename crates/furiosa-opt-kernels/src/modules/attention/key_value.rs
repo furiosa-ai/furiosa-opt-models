@@ -22,6 +22,7 @@ use crate::tensor::scalar::Value;
 use crate::tensor::{live::Live, parallel::Chip};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
+use std::fmt;
 use std::marker::PhantomData;
 
 /// Logical history operands, a copy on each chip of `Chips`; extents name segments, stored blocks
@@ -32,6 +33,19 @@ pub struct History<Segments: AxisName, Blocks: AxisName, Selected: AxisName, Chi
     pub blocks: HbmTensor<i32, Chips, m![Blocks]>,
     pub selected: HbmTensor<i32, Chips, m![Selected]>,
     pub extents: HbmTensor<i32, Chips, m![3]>,
+}
+
+impl<Segments: AxisName, Blocks: AxisName, Selected: AxisName, Chips: M> fmt::Debug
+    for History<Segments, Blocks, Selected, Chips>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("History")
+            .field("segments", &self.segments)
+            .field("blocks", &self.blocks)
+            .field("selected", &self.selected)
+            .field("extents", &self.extents)
+            .finish()
+    }
 }
 
 /// One attention geometry's context of a one-row step, prepared from the step's compact history.

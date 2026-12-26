@@ -25,7 +25,6 @@ use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_std::prelude::*;
 use std::fmt;
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 
 /// Media encoder root of inputs `I`, parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
 pub struct Encoder<I, M = Hbm> {
@@ -203,12 +202,17 @@ fn open<I>(
     modality: &'static str,
     serve: fn(&Implementation, Checkpoint, &'static str) -> Option<Box<dyn ErasedEncoder<I>>>,
 ) -> Result<Encoder<I, Storage>, Error> {
-    let (architecture, implementations) =
-        registry::resolve_architecture(checkpoint, options.architecture)?;
+    let asked = options.chips.map(registry::non_zero_chips).transpose()?;
+    let named = options
+        .architecture
+        .as_deref()
+        .map(registry::listed_architecture)
+        .transpose()?;
+    let (architecture, implementations) = registry::resolve_architecture(checkpoint, named)?;
     let (implementation, scope) =
         Implementation::choose_encoder(architecture, implementations, checkpoint)?;
     let chips = implementation.chips();
-    if options.chips.is_some_and(|chosen| chosen.get() != chips) {
+    if asked.is_some_and(|asked| asked.get() != chips) {
         return Err(Error::Unsupported {
             name: "chips".into(),
             reason: "every implementation runs on one chip".into(),
@@ -243,8 +247,8 @@ pub struct Config {
 /// Choices for opening a [`Vision`] or [`Audio`] media encoder.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
-    chips: Option<NonZeroUsize>,
-    architecture: Option<&'static str>,
+    chips: Option<usize>,
+    architecture: Option<String>,
 }
 
 impl Options {
@@ -252,20 +256,22 @@ impl Options {
         Self::default()
     }
 
-    /// Run onto `chips` chips instead of the one count the selected encoder allows; refuses zero.
-    pub fn chips(self, chips: usize) -> Result<Self, Error> {
-        Ok(Self {
-            chips: Some(registry::non_zero_chips(chips)?),
+    /// Run onto `chips` chips instead of the one count the selected encoder allows; opening
+    /// refuses zero.
+    pub fn chips(self, chips: usize) -> Self {
+        Self {
+            chips: Some(chips),
             ..self
-        })
+        }
     }
 
-    /// Select the architecture `name` instead of the one the checkpoint's config names.
-    pub fn architecture(self, name: &str) -> Result<Self, Error> {
-        Ok(Self {
-            architecture: Some(registry::listed_architecture(name)?),
+    /// Select the architecture `name` instead of the one the checkpoint's config names; opening
+    /// refuses a name the registry does not serve.
+    pub fn architecture(self, name: impl Into<String>) -> Self {
+        Self {
+            architecture: Some(name.into()),
             ..self
-        })
+        }
     }
 }
 
@@ -351,15 +357,15 @@ mod tests {
         );
 
         assert!(matches!(
-            Options::new().chips(0),
+            Vision::<Storage>::open(&checkpoint, Options::new().chips(0)),
             Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
         ));
         assert!(matches!(
-            Options::new().architecture("UnknownEncoder"),
+            Vision::<Storage>::open(&checkpoint, Options::new().architecture("UnknownEncoder")),
             Err(Error::InvalidInput(reason)) if reason.starts_with("UnknownEncoder: ")
         ));
-        let two_chips = Options::new().chips(2).unwrap();
-        let qwen = Options::new().architecture("Qwen3ForCausalLM").unwrap();
+        let two_chips = Options::new().chips(2);
+        let qwen = Options::new().architecture("Qwen3ForCausalLM");
         let missing_arch = Checkpoint::open(empty.path(), Some(json!({}))).unwrap();
         assert!(matches!(
             Vision::<Storage>::open(&checkpoint, two_chips.clone()),

@@ -17,7 +17,7 @@ use furiosa_opt_std::prelude::*;
 /// This wrapper reuses [`Adaptive`]'s execution through borrowed children. It adds no tensor
 /// allocation or copy; the numerical leaves retain their ordinary output allocations and
 /// exact-zero guard policy. Loading and residency keep the wrapped tree's existing names.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct WithSpans<M>(pub M);
 
 type Hidden<R, W, C> = Live<Rows<R, W, C>, R>;

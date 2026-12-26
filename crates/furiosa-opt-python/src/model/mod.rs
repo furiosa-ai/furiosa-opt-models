@@ -15,12 +15,14 @@ use pyo3_stub_gen::derive::gen_stub_pyclass;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, TryLockError};
 
 mod checkpoint;
+mod classifier;
 mod decoder;
 pub(super) mod diffusion;
 mod encoder;
 
 pub(crate) use checkpoint::Checkpoint;
-pub(crate) use decoder::{CausalLM, Classifier, Decoder};
+pub(crate) use classifier::Classifier;
+pub(crate) use decoder::{CausalLM, Decoder};
 pub(crate) use diffusion::Diffusion;
 pub(crate) use encoder::{Audio, Vision};
 

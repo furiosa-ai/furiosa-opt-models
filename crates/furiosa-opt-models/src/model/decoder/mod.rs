@@ -55,7 +55,6 @@ use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::pin::Pin;
 
@@ -373,9 +372,9 @@ where
 /// any weight is read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
-    chips: Option<NonZeroUsize>,
+    chips: Option<usize>,
     kv_cache: Option<Dtype>,
-    architecture: Option<&'static str>,
+    architecture: Option<String>,
     layers: Option<Range<usize>>,
     tiling: Tiling,
     quantization: Option<Quantization>,
@@ -387,12 +386,13 @@ impl Options {
         Self::default()
     }
 
-    /// Run onto `chips` chips instead of the one count the selected decoder allows; refuses zero.
-    pub fn chips(self, chips: usize) -> Result<Self, Error> {
-        Ok(Self {
-            chips: Some(registry::non_zero_chips(chips)?),
+    /// Run onto `chips` chips instead of the one count the selected decoder allows; opening
+    /// refuses zero.
+    pub fn chips(self, chips: usize) -> Self {
+        Self {
+            chips: Some(chips),
             ..self
-        })
+        }
     }
 
     /// Cache keys and values as `dtype` instead of BF16.
@@ -403,12 +403,13 @@ impl Options {
         }
     }
 
-    /// Select the architecture `name` instead of the one the checkpoint's config names.
-    pub fn architecture(self, name: &str) -> Result<Self, Error> {
-        Ok(Self {
-            architecture: Some(registry::listed_architecture(name)?),
+    /// Select the architecture `name` instead of the one the checkpoint's config names; opening
+    /// refuses a name the registry does not serve.
+    pub fn architecture(self, name: impl Into<String>) -> Self {
+        Self {
+            architecture: Some(name.into()),
             ..self
-        })
+        }
     }
 
     /// Load only the layers `layers`, at their positions in the whole model.
@@ -558,14 +559,19 @@ impl Decoder<Storage> {
     /// Select and validate a decoder implementation from `checkpoint`'s config and `options`,
     /// reading no weights and requiring no device.
     pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
+        let asked = options.chips.map(registry::non_zero_chips).transpose()?;
+        let named = options
+            .architecture
+            .as_deref()
+            .map(registry::listed_architecture)
+            .transpose()?;
         checkpoint::read_quantized(checkpoint, options.quantization, |source| {
-            let (architecture, implementations) =
-                registry::resolve_architecture(source, options.architecture)?;
+            let (architecture, implementations) = registry::resolve_architecture(source, named)?;
             let precision = checkpoint::precision(source, false)?;
             let (implementation, scope) =
                 Implementation::choose_decoder(architecture, implementations, source)?;
             let chips = implementation.chips();
-            if options.chips.is_some_and(|chosen| chosen.get() != chips) {
+            if asked.is_some_and(|asked| asked.get() != chips) {
                 return Err(Error::Unsupported {
                     name: "chips".into(),
                     reason: "every implementation runs on one chip".into(),
@@ -1295,11 +1301,11 @@ mod tests {
         ));
 
         assert!(matches!(
-            Options::new().chips(0),
+            Decoder::<Storage>::open(&checkpoint, Options::new().chips(0)),
             Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
         ));
         assert!(matches!(
-            Decoder::<Storage>::open(&checkpoint, Options::new().chips(2).unwrap()),
+            Decoder::<Storage>::open(&checkpoint, Options::new().chips(2)),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(

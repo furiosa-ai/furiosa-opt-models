@@ -168,7 +168,7 @@ fn selects_the_line_of_the_quantization_from_the_config() {
                 ("0.6B", Dtype::F8E4M3)
             );
             for architecture in ["Qwen3Model", "Qwen3ForSequenceClassification"] {
-                let other = online(quantization).architecture(architecture).unwrap();
+                let other = online(quantization).architecture(architecture);
                 assert_eq!(refusal(other, &stored), architecture);
             }
         }
