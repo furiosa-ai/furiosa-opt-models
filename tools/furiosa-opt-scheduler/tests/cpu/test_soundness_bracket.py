@@ -153,8 +153,6 @@ def test_silicon_bracket(name: str) -> None:
         return
     folded, full = costs[0], costs[-1]
     detail = f"{name}: {case.measured} us vs {folded}, full replay {full}"
-    if name in ("qwen-d32", "qwen-p1024") and measured in full and measured < folded.lower:
-        pytest.xfail(f"Folded engine windows lose cross-trip overlap: {detail}")
     if name == "qwen-p128" and measured < full.lower <= folded.lower:
         pytest.xfail(f"Single TDMA lock cannot overlap queued transfers on disjoint PEs: {detail}")
     if name in ("nemo-2048", "nemo-2k", "nemo-4k") and measured > max(c.upper for c in costs):

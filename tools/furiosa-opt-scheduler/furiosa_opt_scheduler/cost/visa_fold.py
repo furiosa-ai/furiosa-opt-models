@@ -243,7 +243,24 @@ class Folder:
 
     def price(self, stmts: tuple[ProgStmt, ...]) -> Result[FoldedCost, str]:
         size = replay_size(stmts, FOLD_THRESHOLD)
-        if size <= self.replay_limit or (size <= MAX_REPLAY_EVENTS and shares_switch(stmts)):
+
+        # Engine windows discard the ready set transferred by loop phis.
+        def carries(body: tuple[ProgStmt, ...]) -> bool:
+            for st in body:
+                match st:
+                    case ProgCmd() | ProgFor(trips=0):
+                        continue
+                    case ProgFor(trips=n):
+                        if (n > FOLD_THRESHOLD and st.phis) or carries(st.body):
+                            return True
+                    case ProgBranch():
+                        if carries(st.then_body if takes_then(st) else st.else_body):
+                            return True
+            return False
+
+        if size <= self.replay_limit or (
+            size <= MAX_REPLAY_EVENTS and (shares_switch(stmts) or carries(stmts))
+        ):
             return self.run_flat(stmts).map(
                 lambda r: FoldedCost(
                     r[0], tuple((e, r[1][e].busy if e in r[1] else 0.0) for e in Engine), r[3]
