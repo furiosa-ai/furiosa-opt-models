@@ -25,21 +25,27 @@ use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
-/// Vision encoder root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
-pub struct Vision<M = Hbm> {
+/// Media encoder root of inputs `I`, parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
+pub struct Encoder<I, M = Hbm> {
     config: Config,
-    backend: Box<dyn ErasedEncoder<Image>>,
+    backend: Box<dyn ErasedEncoder<I>>,
     _memory: PhantomData<M>,
 }
 
-impl<M> Vision<M> {
-    /// Topology and input/output widths of this vision encoder.
+/// Vision encoder root, which embeds each [`Image`].
+pub type Vision<M = Hbm> = Encoder<Image, M>;
+
+/// Audio encoder root, which embeds each [`Clip`].
+pub type Audio<M = Hbm> = Encoder<Clip, M>;
+
+impl<I, M> Encoder<I, M> {
+    /// Topology and input/output widths of this encoder.
     pub fn config(&self) -> &Config {
         &self.config
     }
 
-    fn with_backend<N>(&self, backend: Box<dyn ErasedEncoder<Image>>) -> Vision<N> {
-        Vision {
+    fn with_backend<N>(&self, backend: Box<dyn ErasedEncoder<I>>) -> Encoder<I, N> {
+        Encoder {
             config: self.config,
             backend,
             _memory: PhantomData,
@@ -47,163 +53,68 @@ impl<M> Vision<M> {
     }
 }
 
-impl Vision<Storage> {
+impl Encoder<Image, Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
     pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
-        let (config, backend) = open(checkpoint, options, "vision", Implementation::serve_vision)?;
-        Ok(Self {
-            config,
-            backend,
-            _memory: PhantomData,
-        })
-    }
-
-    /// Stage this vision encoder's weights into host memory.
-    pub fn to_host(&self) -> Result<Vision<Host>, LoadError> {
-        Ok(self.with_backend(self.backend.to_host(None)?))
-    }
-
-    /// Load this vision encoder's weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Vision<Hbm>, LoadError> {
-        Ok(self.with_backend(self.backend.to_hbm(device)?))
+        open(checkpoint, options, "vision", Implementation::serve_vision)
     }
 }
 
-impl Vision<Host> {
-    /// Upload this vision encoder's host weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Vision<Hbm>, LoadError> {
-        Ok(self.with_backend(self.backend.to_hbm(device)?))
-    }
-
-    /// Build a new host vision encoder replacing leaves in `delta` zero-copy.
-    pub fn replace(&self, delta: &Checkpoint) -> Result<Vision<Host>, LoadError> {
-        Ok(self.with_backend(self.backend.replace(None, delta)?))
-    }
-
-    /// Overwrite this host vision encoder atomically from `delta`.
-    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), LoadError> {
-        self.backend.overwrite(None, delta)
-    }
-}
-
-impl Vision<Hbm> {
-    /// Download this vision encoder's HBM weights into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Vision<Host>, LoadError> {
-        Ok(self.with_backend(self.backend.to_host(Some(device))?))
-    }
-
-    /// Build a new HBM vision encoder replacing leaves in `delta` zero-copy.
-    pub fn replace(
-        &self,
-        device: &mut Device,
-        delta: &Checkpoint,
-    ) -> Result<Vision<Hbm>, LoadError> {
-        Ok(self.with_backend(self.backend.replace(Some(device), delta)?))
-    }
-
-    /// Overwrite this HBM vision encoder in place from `delta`, refusing shared aliases.
-    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
-        self.backend.overwrite(Some(device), delta)
-    }
-
-    /// Embed `images` into rows of the language model's width.
-    pub async fn forward(
-        &self,
-        device: &mut Device,
-        images: &[Image],
-    ) -> io::Result<Vec<Tensor<Hbm>>> {
-        self.backend.embed(device, images).await
-    }
-}
-
-/// Audio encoder root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
-pub struct Audio<M = Hbm> {
-    config: Config,
-    backend: Box<dyn ErasedEncoder<Clip>>,
-    _memory: PhantomData<M>,
-}
-
-impl<M> Audio<M> {
-    /// Topology and input/output widths of this audio encoder.
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
-    fn with_backend<N>(&self, backend: Box<dyn ErasedEncoder<Clip>>) -> Audio<N> {
-        Audio {
-            config: self.config,
-            backend,
-            _memory: PhantomData,
-        }
-    }
-}
-
-impl Audio<Storage> {
+impl Encoder<Clip, Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
     pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
-        let (config, backend) = open(checkpoint, options, "audio", Implementation::serve_audio)?;
-        Ok(Self {
-            config,
-            backend,
-            _memory: PhantomData,
-        })
+        open(checkpoint, options, "audio", Implementation::serve_audio)
     }
+}
 
-    /// Stage this audio encoder's weights into host memory.
-    pub fn to_host(&self) -> Result<Audio<Host>, LoadError> {
+impl<I> Encoder<I, Storage> {
+    /// Stage this encoder's weights into host memory.
+    pub fn to_host(&self) -> Result<Encoder<I, Host>, LoadError> {
         Ok(self.with_backend(self.backend.to_host(None)?))
     }
 
-    /// Load this audio encoder's weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Audio<Hbm>, LoadError> {
+    /// Load this encoder's weights into HBM of `device`.
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<I, Hbm>, LoadError> {
         Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 }
 
-impl Audio<Host> {
-    /// Upload this audio encoder's host weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Audio<Hbm>, LoadError> {
+impl<I> Encoder<I, Host> {
+    /// Upload this encoder's host weights into HBM of `device`.
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<I, Hbm>, LoadError> {
         Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 
-    /// Build a new host audio encoder replacing leaves in `delta` zero-copy.
-    pub fn replace(&self, delta: &Checkpoint) -> Result<Audio<Host>, LoadError> {
+    /// Build a new host encoder replacing leaves in `delta` zero-copy.
+    pub fn replace(&self, delta: &Checkpoint) -> Result<Self, LoadError> {
         Ok(self.with_backend(self.backend.replace(None, delta)?))
     }
 
-    /// Overwrite this host audio encoder atomically from `delta`.
+    /// Overwrite this host encoder atomically from `delta`.
     pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), LoadError> {
         self.backend.overwrite(None, delta)
     }
 }
 
-impl Audio<Hbm> {
-    /// Download this audio encoder's HBM weights into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Audio<Host>, LoadError> {
+impl<I> Encoder<I, Hbm> {
+    /// Download this encoder's HBM weights into host memory.
+    pub fn to_host(&self, device: &mut Device) -> Result<Encoder<I, Host>, LoadError> {
         Ok(self.with_backend(self.backend.to_host(Some(device))?))
     }
 
-    /// Build a new HBM audio encoder replacing leaves in `delta` zero-copy.
-    pub fn replace(
-        &self,
-        device: &mut Device,
-        delta: &Checkpoint,
-    ) -> Result<Audio<Hbm>, LoadError> {
+    /// Build a new HBM encoder replacing leaves in `delta` zero-copy.
+    pub fn replace(&self, device: &mut Device, delta: &Checkpoint) -> Result<Self, LoadError> {
         Ok(self.with_backend(self.backend.replace(Some(device), delta)?))
     }
 
-    /// Overwrite this HBM audio encoder in place from `delta`, refusing shared aliases.
+    /// Overwrite this HBM encoder in place from `delta`, refusing shared aliases.
     pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
         self.backend.overwrite(Some(device), delta)
     }
 
-    /// Embed `clips` into rows of the language model's width.
-    pub async fn forward(
-        &self,
-        device: &mut Device,
-        clips: &[Clip],
-    ) -> io::Result<Vec<Tensor<Hbm>>> {
-        self.backend.embed(device, clips).await
+    /// Embed `inputs` into rows of the language model's width.
+    pub async fn forward(&self, device: &mut Device, inputs: &[I]) -> io::Result<Vec<Tensor<Hbm>>> {
+        self.backend.embed(device, inputs).await
     }
 }
 
@@ -256,7 +167,7 @@ fn open<I>(
     options: Options,
     modality: &'static str,
     serve: fn(&Implementation, Checkpoint, &'static str) -> Option<Box<dyn ErasedEncoder<I>>>,
-) -> Result<(Config, Box<dyn ErasedEncoder<I>>), LoadError> {
+) -> Result<Encoder<I, Storage>, LoadError> {
     let (architecture, implementations) =
         registry::resolve_architecture(checkpoint, options.architecture)?;
     let (implementation, scope) =
@@ -278,7 +189,11 @@ fn open<I>(
         input: backend.input_width(),
         output: backend.output_width(),
     };
-    Ok((config, backend))
+    Ok(Encoder {
+        config,
+        backend,
+        _memory: PhantomData,
+    })
 }
 
 /// Topology and tensor widths of a media encoder modality.

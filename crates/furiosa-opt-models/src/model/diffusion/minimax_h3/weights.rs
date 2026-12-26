@@ -5,10 +5,11 @@ use crate::checkpoint::{Checkpoint, Children, Load, LoadError, Loader, clone_hos
 use crate::tensor::{Host, Storage};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::DEFAULT_MAX_TEXT;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, video};
 
 /// One strict traversal prepares all pipeline weights in host memory without opening a device.
-pub(super) struct Prepared {
+pub(crate) struct Prepared {
     pub(super) inputs: Inputs,
     pub(super) denoiser: Denoiser<Host>,
     pub(super) video: video::Decoder<Chips, Host>,
@@ -31,14 +32,10 @@ impl Clone for Prepared {
 
 impl Prepared {
     /// Reuses checked documents from the open boundary; no second sidecar read.
-    pub(super) fn load_with_inputs(
-        source: &Checkpoint,
-        capacity: usize,
-        inputs: Inputs,
-    ) -> Result<Self, LoadError> {
+    pub(crate) fn from_inputs(source: &Checkpoint, inputs: Inputs) -> Result<Self, LoadError> {
         Loader::new(source).strict(|loader| {
             // Check text capacity first so invalid capacities fail before reading larger trees.
-            let text = super::text::Weights::load(loader, &inputs, capacity)?;
+            let text = super::text::Weights::load(loader, &inputs, DEFAULT_MAX_TEXT)?;
             let layout = inputs.layout();
             let mut children = Children::default();
             let denoiser = children.ask(loader.field(

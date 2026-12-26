@@ -3,7 +3,7 @@
 
 use super::sharded::Sharded;
 use super::tiling;
-use crate::ops::vector::{Restore, Scaled};
+use crate::ops::vector::{self, Scaled};
 use crate::tensor::memory::Memory;
 use crate::tensor::quant::BlockScaled;
 use crate::tensor::quant::nvfp4::{Early, Held, Scale, Scales, W4A16};
@@ -121,7 +121,7 @@ where
                     .fetch::<T::Restored, m![1 # 8]>()
                     .collect::<T::Restored, m![1 # 8]>()
                     .to_vrf();
-            device
+            let stream = device
                 .main
                 .begin(decoded.view())
                 .fetch::<m![{ T::Restored }, { T::Inputs } / 16], m![In % 16]>()
@@ -129,14 +129,22 @@ where
                 .collect::<m![{ T::Restored }, { T::Inputs } / 8], m![In % 8]>()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![{ T::Restored }, { T::Inputs } / 4], m![In % 4]>()
-                .vector_restore::<m![{ T::Restored }, { T::Inputs } / 8], m![In % 8], _, _>(
-                    &scale,
-                    |values| values,
-                )
-                .commit_view(restored.view_mut().tile::<T::Restorations, 1, m![
-                    { SelectedMut<T::Restorations> }, { T::Restored }, { T::Inputs }
-                ]>(part));
+                .vector_narrow_split::<m![{ T::Restored }, { T::Inputs } / 4], m![In % 4]>();
+            vector::restore::<
+                m![{ T::Restored }, { T::Inputs } / 8],
+                m![In % 8],
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(stream, &scale, |values| values)
+            .commit_view(restored.view_mut().tile::<T::Restorations, 1, m![
+                { SelectedMut<T::Restorations> }, { T::Restored }, { T::Inputs }
+            ]>(part));
         }
         restored
     }
@@ -242,7 +250,7 @@ impl<In: AxisName, Out: AxisName, Contract, X: Memory>
                 .fetch_cast::<f32>()
                 .collect::<m![{ Part }, { Inputs } / 128], m![In / 16 % 8]>()
                 .to_vrf();
-            device
+            let stream = device
                 .main
                 .begin(codes.view().tile::<Parts, 1, m![
                     { Parts } = 1 # ({ Parts }), { Part }, { Inputs }
@@ -253,11 +261,13 @@ impl<In: AxisName, Out: AxisName, Contract, X: Memory>
                 .collect::<m![{ Part }, { Inputs } / 8], m![In % 8]>()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![{ Part }, { Inputs } / 4], m![In % 4]>()
-                .vector_restore::<m![{ Part }, { Inputs } / 8], m![In % 8], _, _>(&scale, placement)
-                .commit_view(restored.view_mut().tile::<Parts, 1, m![
-                    { Parts } = 1 #{!} ({ Parts }), { Part }, { Inputs }
-                ]>(part));
+                .vector_narrow_split::<m![{ Part }, { Inputs } / 4], m![In % 4]>();
+            vector::restore::<m![{ Part }, { Inputs } / 8], m![In % 8], _, _, _, _, _, _, _, _>(
+                stream, &scale, placement,
+            )
+            .commit_view(restored.view_mut().tile::<Parts, 1, m![
+                { Parts } = 1 #{!} ({ Parts }), { Part }, { Inputs }
+            ]>(part));
         }
         restored
     }

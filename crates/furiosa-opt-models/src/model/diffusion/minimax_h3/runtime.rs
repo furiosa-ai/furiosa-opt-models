@@ -7,7 +7,6 @@
 use super::{
     audio, cache, denoiser, flight::Flight, layout::Layout, pipeline, text, video, weights,
 };
-use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::{Checkpoint, LoadError};
 use crate::model::diffusion::{SharedDevice, block_on};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
@@ -23,19 +22,10 @@ use std::{
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-/// Strictly loaded host weights, before placement on the framework's existing device.
-#[derive(Clone)]
-pub struct Prepared(weights::Prepared);
-
-impl Prepared {
-    /// Load with already checked component documents, including an in-memory checkpoint.
-    pub fn from_inputs(source: &Checkpoint, inputs: Inputs) -> Result<Self, LoadError> {
-        weights::Prepared::load_with_inputs(source, DEFAULT_MAX_TEXT, inputs).map(Self)
-    }
-
+impl weights::Prepared {
     /// Prime component entries and measure their allocations before sizing the encoder.
     /// All components share the supplied four-chip `device` context.
-    pub async fn place(self, device: SharedDevice) -> io::Result<Arc<Pipeline>> {
+    pub(crate) async fn place(self, device: SharedDevice) -> io::Result<Arc<Pipeline>> {
         if device.placement().chips.len() != Chips::SIZE || device.placement().pes != (0..8) {
             return Err(invalid(
                 "H3 requires four chips with all eight PEs per chip",
@@ -49,7 +39,7 @@ impl Prepared {
             audio: Staging::new::<AudioRows, Latent>()?,
         };
         let core = Core::from_prepared(
-            self.0,
+            self,
             device,
             text::Limits {
                 bytes: usize::MAX,

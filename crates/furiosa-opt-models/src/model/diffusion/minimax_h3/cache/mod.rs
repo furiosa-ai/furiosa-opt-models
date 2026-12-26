@@ -3,14 +3,16 @@
 use super::{
     denoiser::{self, Denoiser, TimeBuffer},
     flight::Flight,
-    kernel as stage, request,
+    request,
 };
-use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::{Chips, Width};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{
+    denoiser::{cache as kernel, launch as stage},
+    embeddings::{Chips, Width},
+};
 use furiosa_opt_std::prelude::*;
 use std::{io, marker::PhantomData, sync::Arc};
 
 mod forward;
-mod kernel;
 mod rows;
 
 type Hidden<R> = HbmTensor<bf16, Chips, m![R, Width]>;
@@ -71,7 +73,7 @@ pub(super) fn prime<
         &mut Device,
         &kernel::Modulation<'_, '_>,
         (&stage::EmbeddedTime, &mut kernel::Modulations),
-    )>::load(kernel::modulate, device)
+    )>::load(crate::model::forward, device)
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,
@@ -81,13 +83,13 @@ pub(super) fn prime<
             &request::Inputs<R, K, T, A, V>,
             &mut Hidden<R>,
         ),
-    )>::load(kernel::norm, device)
+    )>::load(crate::model::forward, device)
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,
         &kernel::L1,
         ((&Hidden<R>, &Hidden<R>), &request::Inputs<R, K, T, A, V>),
-    )>::load(kernel::l1, device)
+    )>::load(crate::model::forward, device)
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,

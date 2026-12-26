@@ -2,30 +2,32 @@
 
 use super::{ChipMap, Exchange, O, Pieces, Rows};
 use crate::tensor::{
-    live::{Extents, Live, Next, PrefixPlan},
+    live::{ExtentRange, Live, Next, PrefixPlan},
     parallel::{Parallel, Part, Shard},
 };
 use furiosa_opt_std::prelude::*;
 
 impl<const N: usize> Exchange<Parallel<N>> {
     /// Exchange one initialized prefix with one whole TDMA copy, preserving destination tails.
-    /// The checked prefix guarantees a zero start and membership in `G`.
+    /// The checked prefix guarantees a zero start and one of the range's extents.
     /// Source parts use that compact row count as their stride, within allocation capacity `C`.
     /// Only the DMA mapping varies internally; callers use the same operation for every request.
     pub fn write_prefix<
         D: MaterializableScalar,
         C: AxisName,
         W: AxisName,
-        G: Extents,
+        First: AxisName,
+        Last: AxisName,
+        Step: AxisName,
         B: AxisName,
     >(
         &self,
         device: &mut Device,
-        input: &PrefixPlan<&Split<D, N, C, W>, C, G, B>,
+        input: &PrefixPlan<&Split<D, N, C, W>, C, ExtentRange<First, Last, Step>, B>,
         output: &mut Rows<D, N, C, W>,
     ) {
         let prefix = input.prefix();
-        self.write_selected::<D, C, W, G::First, G::Last, G::Step>(
+        self.write_selected::<D, C, W, First, Last, Step>(
             device,
             &prefix.interval().with(prefix.value()),
             output,

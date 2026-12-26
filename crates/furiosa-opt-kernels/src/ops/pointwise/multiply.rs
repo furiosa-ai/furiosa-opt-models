@@ -5,7 +5,7 @@ use super::{
 };
 use crate::Module;
 use crate::ops::normalization::{Chunk, Spread};
-use crate::ops::vector::Zip;
+use crate::ops::vector;
 use crate::tensor::{axis::Single, live::Live, scalar};
 use furiosa_opt_std::prelude::*;
 use std::num::NonZeroUsize;
@@ -182,23 +182,29 @@ impl<'x, 'y, W: AxisName, R: AxisName, Chips: M + 'static>
         ),
     ) -> Self::Output {
         type Time<W, R> = m![R, Factors, W % ({ Symbol<Chunk<W>> }) / 8];
-        let value = device
+        let stream = device
             .main
             .begin_interleaved::<Factors, _, _, _, _, _>(left.value().view(), right.value().view())
             .fetch::<Time<W, R>, SpreadPacket<W>>()
             .fetch_cast::<f32>()
             .collect::<Time<W, R>, SpreadPacket<W>>()
-            .vector_init()
-            .vector_zip::<
-                Factors,
-                SpreadTime<W, R>,
-                m![R, W % ({ Symbol<Chunk<W>> }) / 4],
-                m![W % 4],
-            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
-            .vector_final()
-            .cast::<bf16, m![W % 8 # 16]>()
-            .commit_trim::<m![W % 8]>()
-            .commit();
+            .vector_init();
+        let value = vector::zip::<
+            Factors,
+            SpreadTime<W, R>,
+            m![R, W % ({ Symbol<Chunk<W>> }) / 4],
+            m![W % 4],
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(stream, FpBinaryOp::MulF(FpMulAlu::Mul0))
+        .vector_final()
+        .cast::<bf16, m![W % 8 # 16]>()
+        .commit_trim::<m![W % 8]>()
+        .commit();
         left.with(value)
     }
 }

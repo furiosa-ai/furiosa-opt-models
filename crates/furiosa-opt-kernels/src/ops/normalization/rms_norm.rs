@@ -72,7 +72,7 @@ impl<X> Scaled<X> {
 }
 
 /// A norm's learned per-feature scale, in a form the norm reads into each feature slice.
-pub trait Learned<Width: AxisName, Chips: M> {
+pub(crate) trait Learned<Width: AxisName, Chips: M> {
     fn lanes(&self, device: &mut Device) -> Features<Width, Chips>;
 }
 
@@ -467,78 +467,14 @@ impl<
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero);
         if const { Narrow::SIZE == Time::SIZE } {
-            rows.vector_narrow_trim::<Half>()
-                .vector_mean_square::<Reduce, Rows, Parts, EPSILON>()
-        } else {
-            rows.vector_narrow_split::<Narrow, Half>()
-                .vector_mean_square::<Reduce, Rows, Parts, EPSILON>()
-        }
-    }
-}
-
-/// The statistic an RMS norm takes the square root of, from a stream narrowed to four lanes.
-trait MeanSquare<'l, const T: Tu, Chip: M, Cluster: M, Slice: M> {
-    /// `mean(x²) + epsilon` over `Reduce` into `Rows`, dividing by `Reduce::SIZE`; `EPSILON` holds
-    /// epsilon's FP32 bits, shared over `Slices` whose sums a later inter-slice reduction adds.
-    fn vector_mean_square<Reduce: AxisName, Rows: M, Slices: M, const EPSILON: usize>(
-        self,
-    ) -> VectorTensor<
-        'l,
-        T,
-        stage::Clip,
-        f32,
-        Chip,
-        Cluster,
-        Slice,
-        Rows,
-        m![1 # 8],
-        Spent,
-        { stage::VeOrder::IntraFirst },
-    >;
-}
-
-impl<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M>
-    MeanSquare<'l, T, Chip, Cluster, Slice>
-    for VectorTensor<
-        'l,
-        T,
-        stage::Narrow,
-        f32,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        Fresh,
-        { stage::VeOrder::IntraFirst },
-        stage::Standalone,
-        { stage::Way::Way4 },
-    >
-{
-    fn vector_mean_square<Reduce: AxisName, Rows: M, Slices: M, const EPSILON: usize>(
-        self,
-    ) -> VectorTensor<
-        'l,
-        T,
-        stage::Clip,
-        f32,
-        Chip,
-        Cluster,
-        Slice,
-        Rows,
-        m![1 # 8],
-        Spent,
-        { stage::VeOrder::IntraFirst },
-    > {
-        self.vector_stash()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-            .vector_intra_slice_reduce::<Reduce, Rows, m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_fp_div(const { Reduce::SIZE as f32 })
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(
-                ClipBinaryOpF32::Add,
-                const { f32::from_bits(EPSILON as u32) / Slices::SIZE as f32 },
+            mean_square::<Reduce, Rows, Parts, EPSILON, _, _, _, _, _, _>(
+                rows.vector_narrow_trim::<Half>(),
             )
+        } else {
+            mean_square::<Reduce, Rows, Parts, EPSILON, _, _, _, _, _, _>(
+                rows.vector_narrow_split::<Narrow, Half>(),
+            )
+        }
     }
 }
 
@@ -625,7 +561,7 @@ type SpreadLanes<Width, Rows> =
 /// The feature slices a row spans, whose sums the norm reduces.
 type Parts<Width> = m![Width / ({ Symbol<Chunk<Width>> })];
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Learned<Width, Chips>>
+impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
     RmsNorm<Width, EPSILON, Chips, Parameter>
 {
     /// Each of the `Rows` rows of every feature slice divided by its root mean square and scaled
@@ -634,7 +570,10 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Learned<Width, 
         &self,
         device: &'l mut Device,
         input: DmTensorView<'l, bf16, Chips, Cluster, FeatureSlices<Width>, E>,
-    ) -> Commit<'l, Width, Rows, Chips> {
+    ) -> Commit<'l, Width, Rows, Chips>
+    where
+        Parameter: Learned<Width, Chips>,
+    {
         let variance: DmTensor<f32, Chips, Cluster, Reduced, m![{ Rows }, 1 # 8]> =
             Squares::<SpreadLanes<Width, Rows>, Width, Rows, Parts<Width>, EPSILON>::of(
                 &mut device.main,
@@ -711,6 +650,46 @@ where
         .to_vrf();
     Scale::<SpreadLanes<Width, m![Rows]>>::of(&mut device.main, input.view(), &inverse, gain)
         .commit()
+}
+
+/// `mean(x²) + epsilon` over `Reduce` into `Rows`, dividing by `Reduce::SIZE`; `EPSILON` holds
+/// epsilon's FP32 bits, shared over `Slices` whose sums a later inter-slice reduction adds.
+fn mean_square<
+    'l,
+    Reduce: AxisName,
+    Rows: M,
+    Slices: M,
+    const EPSILON: usize,
+    const T: Tu,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Time: M,
+    Packet: M,
+>(
+    stream: VectorNarrowTensor<
+        'l,
+        T,
+        f32,
+        Chip,
+        Cluster,
+        Slice,
+        Time,
+        Packet,
+        Fresh,
+        { IntraFirst },
+    >,
+) -> VectorClipTensor<'l, T, f32, Chip, Cluster, Slice, Rows, m![1 # 8], Spent, { IntraFirst }> {
+    stream
+        .vector_stash()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
+        .vector_intra_slice_reduce::<Reduce, Rows, m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_fp_div(const { Reduce::SIZE as f32 })
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(
+            ClipBinaryOpF32::Add,
+            const { f32::from_bits(EPSILON as u32) / Slices::SIZE as f32 },
+        )
 }
 
 #[cfg(test)]

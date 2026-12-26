@@ -2,7 +2,7 @@ use super::{geometry, gqa};
 use crate::Module;
 use crate::ops::linear::{self, Groups, Linear};
 use crate::ops::normalization::{self, Spread};
-use crate::ops::vector::Zip;
+use crate::ops::vector;
 use crate::tensor::axis;
 use crate::tensor::memory::Memory;
 use crate::tensor::quant::BlockScaled;
@@ -230,7 +230,7 @@ where
                     }
                 }
                 let exchanged = partial.view().cluster_swap().to_dm(&mut device.tdma);
-                let result: Output<Rows> = device
+                let stream = device
                     .main
                     .begin_interleaved::<Term, _, _, _, _, _>(partial.view(), exchanged.view())
                     .fetch::<
@@ -242,17 +242,23 @@ where
                         m![{ linear::Groups<Rows> }, Term, { Layout<Rows>::Lanes }, Width % 16 / 8],
                         m![Width % 8],
                     >()
-                    .vector_init()
-                    .vector_zip::<
-                        Term,
-                        m![{ linear::Groups<Rows> }, { Layout<Rows>::Lanes }, Width % 16 / 8],
-                        m![{ linear::Groups<Rows> }, { Layout<Rows>::Lanes }, Width % 16 / 4],
-                        m![Width % 4],
-                    >(FpBinaryOp::AddF)
-                    .vector_final()
-                    .cast::<bf16, m![Width % 8 # 16]>()
-                    .commit_trim::<m![Width % 8]>()
-                    .commit();
+                    .vector_init();
+                let result: Output<Rows> = vector::zip::<
+                    Term,
+                    m![{ linear::Groups<Rows> }, { Layout<Rows>::Lanes }, Width % 16 / 8],
+                    m![{ linear::Groups<Rows> }, { Layout<Rows>::Lanes }, Width % 16 / 4],
+                    m![Width % 4],
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                >(stream, FpBinaryOp::AddF)
+                .vector_final()
+                .cast::<bf16, m![Width % 8 # 16]>()
+                .commit_trim::<m![Width % 8]>()
+                .commit();
                 // SAFETY: both clusters now contain the complete sum in the same row-major cells.
                 unsafe { result.reshape() }
             };

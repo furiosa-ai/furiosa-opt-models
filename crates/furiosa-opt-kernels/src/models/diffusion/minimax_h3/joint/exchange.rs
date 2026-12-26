@@ -4,7 +4,7 @@ use crate::Module;
 use crate::modules::parallel::Exchanged;
 use crate::ops::collective::{Exchange, Pieces};
 use crate::tensor::axis::Rows;
-use crate::tensor::live::{BlockPrefix, Extents, Live, PrefixPlan};
+use crate::tensor::live::{BlockPrefix, ExtentRange, Live, PrefixPlan};
 use crate::tensor::parallel::{Parallel, Parallelism, Part, Shard};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -23,7 +23,7 @@ pub(super) struct ExchangedPrefix<'a, L, G, const N: usize> {
     work: PhantomData<G>,
 }
 
-impl<'a, L, G: Extents, const N: usize> ExchangedPrefix<'a, L, G, N>
+impl<'a, L, G, const N: usize> ExchangedPrefix<'a, L, G, N>
 where
     Parallel<N>: Parallelism,
 {
@@ -36,8 +36,19 @@ where
     }
 }
 
-impl<'i, 'p, R: AxisName, W: AxisName, G: Extents, L, O, const N: usize>
-    Module<&'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>> for ExchangedPrefix<'_, L, G, N>
+impl<
+    'i,
+    'p,
+    R: AxisName,
+    W: AxisName,
+    First: AxisName,
+    Last: AxisName,
+    Step: AxisName,
+    L,
+    O,
+    const N: usize,
+> Module<&'p PrefixPlan<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>>
+    for ExchangedPrefix<'_, L, ExtentRange<First, Last, Step>, N>
 where
     Parallel<N>: Parallelism,
     L: for<'x, 'v> Module<&'v BlockPrefix<&'x Local<R, W, N>, R, Rows<256>>, Output = Live<O, R>>,
@@ -47,25 +58,39 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        input: &'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>,
+        input: &'p PrefixPlan<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
     ) -> Self::Output {
         let mut exchanged = Local::<R, W, N>::new();
-        Exchange::<Parallel<N>>::default().write_prefix::<bf16, R, W, G, Rows<256>>(
-            device,
-            input,
-            &mut exchanged,
-        );
+        Exchange::<Parallel<N>>::default()
+            .write_prefix::<bf16, R, W, First, Last, Step, Rows<256>>(
+                device,
+                input,
+                &mut exchanged,
+            );
         self.operation
             .forward(device, &input.prefix().with(&exchanged))
     }
 }
 
-impl<'i, 'p, R: AxisName, W: AxisName, G: Extents, L, E, State, O, const N: usize>
+impl<
+    'i,
+    'p,
+    R: AxisName,
+    W: AxisName,
+    First: AxisName,
+    Last: AxisName,
+    Step: AxisName,
+    L,
+    E,
+    State,
+    O,
+    const N: usize,
+>
     Module<(
-        &'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>,
+        &'p PrefixPlan<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
         E,
         State,
-    )> for ExchangedPrefix<'_, L, G, N>
+    )> for ExchangedPrefix<'_, L, ExtentRange<First, Last, Step>, N>
 where
     Parallel<N>: Parallelism,
     L: for<'x, 'v> Module<
@@ -79,17 +104,18 @@ where
         &self,
         device: &mut Device,
         (input, env, state): (
-            &'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>,
+            &'p PrefixPlan<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
             E,
             State,
         ),
     ) -> Self::Output {
         let mut exchanged = Local::<R, W, N>::new();
-        Exchange::<Parallel<N>>::default().write_prefix::<bf16, R, W, G, Rows<256>>(
-            device,
-            input,
-            &mut exchanged,
-        );
+        Exchange::<Parallel<N>>::default()
+            .write_prefix::<bf16, R, W, First, Last, Step, Rows<256>>(
+                device,
+                input,
+                &mut exchanged,
+            );
         self.operation
             .forward(device, (&input.prefix().with(&exchanged), env, state))
     }

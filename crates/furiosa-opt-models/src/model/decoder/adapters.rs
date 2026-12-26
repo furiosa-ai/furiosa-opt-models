@@ -227,6 +227,7 @@ enum AdapterState<T: Transfer> {
 
 struct TypedAdapter<T: Transfer>(AdapterState<T>);
 
+#[cfg(test)]
 struct OpaqueHbm<A>(A);
 
 impl<T> ErasedAdapter for TypedAdapter<T>
@@ -285,6 +286,7 @@ where
     }
 }
 
+#[cfg(test)]
 impl<A: Send + Sync + 'static> ErasedAdapter for OpaqueHbm<A> {
     fn memory(&self) -> &'static str {
         "Hbm"
@@ -391,7 +393,8 @@ impl Adapter<Host> {
 }
 
 impl Adapter<Hbm> {
-    /// Wraps a loaded model adapter tree for use in a [`super::Batch`] sequence.
+    /// Wraps any value as an adapter, for tests that bind adapters without weights.
+    #[cfg(test)]
     pub(super) fn new<A: Send + Sync + 'static>(tree: A) -> Self {
         Self {
             backing: Arc::new(OpaqueHbm(tree)),

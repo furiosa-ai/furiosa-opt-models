@@ -2,7 +2,7 @@
 //! whole 16-feature blocks; BF16 holds E2M1 code times E4M3 block scale exactly.
 use super::Scales;
 pub(crate) use crate::ops::pointwise::Flat;
-use crate::ops::vector::Restore as _;
+use crate::ops::vector;
 use crate::tensor::parallel::Chip;
 use crate::tensor::quant::nvfp4::Scale;
 use crate::tensor::scalar;
@@ -46,18 +46,27 @@ pub(crate) fn finish<C: M, S: M, E: M + 'static>(
     let factor = scalar::<C, S>(device, &scales.output);
     // SAFETY: flatten the same contiguous local elements without changing chip/slice ownership.
     let input = unsafe { input.reshape::<Chip, C, S, m![{ Symbol<Flat<E>> }]>() };
-    let output: DmTensor<bf16, Chip, C, S, m![{ Symbol<Flat<E>> }]> = device
+    let stream = device
         .main
         .begin(input.view())
         .fetch::<m![{ Symbol<Flat<E>> } / 8], m![{ Symbol<Flat<E>> } % 8]>()
         .collect::<m![{ Symbol<Flat<E>> } / 8], m![{ Symbol<Flat<E>> } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Symbol<Flat<E>> } / 4], m![{ Symbol<Flat<E>> } % 4]>()
-        .vector_restore::<m![{ Symbol<Flat<E>> } / 8], m![{ Symbol<Flat<E>> } % 8], _, _>(
-            &factor,
-            |stream| stream,
-        )
+        .vector_narrow_split::<m![{ Symbol<Flat<E>> } / 4], m![{ Symbol<Flat<E>> } % 4]>();
+    let output: DmTensor<bf16, Chip, C, S, m![{ Symbol<Flat<E>> }]> =
+        vector::restore::<
+            m![{ Symbol<Flat<E>> } / 8],
+            m![{ Symbol<Flat<E>> } % 8],
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(stream, &factor, |stream| stream)
         .commit();
     // SAFETY: restore the original local axes after the elementwise scale and cast.
     unsafe { output.reshape() }
@@ -89,7 +98,7 @@ pub(crate) fn restore_view<C: M, S: M, E: M + 'static, B: M>(
         .fetch_cast::<f32>()
         .collect::<m![{ Blocks<E> } / 8], m![{ Blocks<E> } % 8]>()
         .to_vrf();
-    let restored: DmTensor<bf16, Chip, C, S, m![{ Symbol<Flat<E>> }]> = device
+    let stream = device
         .main
         .begin(codes)
         .fetch::<m![{ Symbol<Flat<E>> } / 32], m![{ Symbol<Flat<E>> } % 32]>()
@@ -98,11 +107,20 @@ pub(crate) fn restore_view<C: M, S: M, E: M + 'static, B: M>(
         .collect::<m![{ Symbol<Flat<E>> } / 8], m![{ Symbol<Flat<E>> } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Symbol<Flat<E>> } / 4], m![{ Symbol<Flat<E>> } % 4]>()
-        .vector_restore::<m![{ Symbol<Flat<E>> } / 8], m![{ Symbol<Flat<E>> } % 8], _, _>(
-            &scales,
-            |stream| stream,
-        )
+        .vector_narrow_split::<m![{ Symbol<Flat<E>> } / 4], m![{ Symbol<Flat<E>> } % 4]>();
+    let restored: DmTensor<bf16, Chip, C, S, m![{ Symbol<Flat<E>> }]> =
+        vector::restore::<
+            m![{ Symbol<Flat<E>> } / 8],
+            m![{ Symbol<Flat<E>> } % 8],
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(stream, &scales, |stream| stream)
         .commit();
     // SAFETY: inverse of the local flattening above.
     unsafe { restored.reshape() }

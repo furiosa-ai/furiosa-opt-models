@@ -490,7 +490,7 @@ fn layout(lens: impl Iterator<Item = usize> + Clone) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::cache::{Distribution, Window};
+    use super::super::cache::Window;
     use super::super::{History, Override, Pool, Sequence, Spec};
     use super::*;
     use crate::{Hbm, Tensor};
@@ -509,7 +509,6 @@ mod tests {
                     kind: Kind::Paged,
                     window: Window::Full,
                 }],
-                distribution: Distribution::Shared,
             },
             adapters: 0,
         }

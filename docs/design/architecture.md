@@ -116,7 +116,7 @@ Batch planning and root wiring belong here too.
 - **Batch:** a decoder call takes a flat `Batch` of `Tensor<Hbm>` inputs with per-sequence history and LoRA adapter bindings (`Adapter<M>`).
   Batch rules are checked on the host, and only compact request metadata is uploaded, so one launch derives per-layer attention context on device.
 - **Async execution:** buffer dependencies order later launches without host stalls. In-place `out=` and batched transfers return `Submitted` for non-blocking polling.
-- **Cache:** `Cache` exposes semantic pools, groups, layer buffers, and block slices for offload and RDMA. Physical lane packing stays private.
+- **Cache:** `Cache` exposes semantic pools, groups, and layer buffers for offload and RDMA. Physical lane packing stays private.
 - **Media and diffusion:** `Vision` and `Audio` validate domain inputs (`Image`, `Clip`) into hidden rows.
   `Diffusion` validates, stages, and places a multi-component pipeline whose component views retain the shared owner and device.
 

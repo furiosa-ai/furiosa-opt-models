@@ -16,7 +16,10 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::{Duo, Head, KeyCount, Queries, Rows, Scattered, Span, TailRows, Term, Tokens, Visible};
+use super::{
+    Duo, Head, KeyCount, Queries, Rows, Scattered, Span, Tail, TailRows, Term, Tokens, Unit,
+    Visible, Whole,
+};
 use crate::Module;
 use crate::ops::attention::{Attention, Flash, Strategy};
 use crate::tensor::live::Live;
@@ -128,170 +131,6 @@ impl<Spans: AxisName, Chips: M> Visibility<Spans, Chips> for Scattered<'_, Spans
     ) {
         let (kept, seen) = Keep.forward(device, (value, self.0, span));
         VisibleValues.forward(device, ((&kept, &seen), transposed));
-    }
-}
-
-/// What one pass over the spans attends: the query rows of a tile's head pairs that fill the
-/// eight query groups, each group over its own pair's keys.
-trait Unit<Pairs: AxisName> {
-    /// Head pairs one unit holds.
-    const PAIRS: usize;
-
-    /// Unit `unit`'s query rows of the tile from row `from`, sixteen a slice.
-    fn queries<Q: AxisName, Chips: M>(
-        device: &mut Device,
-        query: &Queries<Q, Pairs, Chips>,
-        from: usize,
-        unit: usize,
-    ) -> Query<Chips>;
-
-    /// Span `span`'s keys or values of unit `unit`'s pairs, in their query groups.
-    fn tokens<Spans: AxisName, Chips: M>(
-        device: &mut Device,
-        tokens: &Tokens<Spans, Pairs, Chips>,
-        unit: usize,
-        span: usize,
-    ) -> Key<Chips>;
-
-    /// Unit `unit`'s attended rows into the tile from row `to` of `output`, given as
-    /// `(output, to)`.
-    fn store<O: AxisName, Chips: M>(
-        device: &mut Device,
-        attended: &Attended<Chips>,
-        output: (&mut Queries<O, Pairs, Chips>, usize),
-        unit: usize,
-    );
-}
-
-/// One head pair's whole 4,096-row tile, 512 rows a query group, every group over the pair's keys.
-struct Whole;
-
-impl<Pairs: AxisName> Unit<Pairs> for Whole {
-    const PAIRS: usize = 1;
-
-    fn queries<Q: AxisName, Chips: M>(
-        device: &mut Device,
-        query: &Queries<Q, Pairs, Chips>,
-        from: usize,
-        pair: usize,
-    ) -> Query<Chips> {
-        let tile = query
-            .view()
-            .tile::<m![Q], { Rows::SIZE }, m![Q = 4096 # Q, Pairs, Duo, Head]>(from);
-        // SAFETY: the tile's rows are the query tile's in order; only the row axis is renamed.
-        let tile = unsafe { tile.reshape::<Chips, m![Rows # Q, Pairs, Duo, Head]>() };
-        tile.tile::<m![Pairs], 1, m![Rows # Q, Pairs = 1 # Pairs, Duo, Head]>(pair)
-            .to_dm(&mut device.tdma)
-    }
-
-    fn tokens<Spans: AxisName, Chips: M>(
-        device: &mut Device,
-        tokens: &Tokens<Spans, Pairs, Chips>,
-        pair: usize,
-        span: usize,
-    ) -> Key<Chips> {
-        let landed: DmTensor<bf16, Chips, Cluster, Copies, m![Span % 64, Head]> = tokens
-            .view()
-            .tile::<m![Pairs], 1, m![Pairs = 1 # Pairs, Duo, Spans, Span, Head]>(pair)
-            .tile::<m![Spans], 1, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, Span, Head]>(span)
-            .to_dm(&mut device.tdma);
-        // SAFETY: every query group holds the same keys; only the broadcast axis is named.
-        unsafe { landed.reshape() }
-    }
-
-    fn store<O: AxisName, Chips: M>(
-        device: &mut Device,
-        attended: &Attended<Chips>,
-        (output, to): (&mut Queries<O, Pairs, Chips>, usize),
-        pair: usize,
-    ) {
-        let tile = output
-            .view_mut()
-            .tile::<m![O], { Rows::SIZE }, m![O = 4096 #{!} O, Pairs, Duo, Head]>(to);
-        // SAFETY: the tile's rows are the query tile's in order; only the row axis is renamed.
-        let tile = unsafe { tile.reshape::<Chips, m![Rows #{!} O, Pairs, Duo, Head]>() };
-        let heads =
-            tile.tile::<m![Pairs], 1, m![Rows #{!} O, Pairs = 1 #{!} Pairs, Duo, Head]>(pair);
-        attended.view().to_hbm_view(&mut device.tdma, heads);
-    }
-}
-
-/// The last 1,024 rows of four head pairs at once, so a quarter-tile tail takes a quarter of the
-/// trips; a last unit short of four pairs repeats pairs the unit before it attended.
-struct Tail;
-
-impl<Pairs: AxisName> Unit<Pairs> for Tail {
-    const PAIRS: usize = 4;
-
-    fn queries<Q: AxisName, Chips: M>(
-        device: &mut Device,
-        query: &Queries<Q, Pairs, Chips>,
-        from: usize,
-        unit: usize,
-    ) -> Query<Chips> {
-        let tile = query
-            .view()
-            .tile::<m![Q], { TailRows::SIZE }, m![Q = 1024 # Q, Pairs, Duo, Head]>(from);
-        // SAFETY: the tile's rows are the unit's rows of each pair in order; only axes are renamed.
-        let tile = unsafe { tile.reshape::<Chips, m![Rows % 1024 # Q, Pairs, Duo, Head]>() };
-        let tile = tile.tile::<m![Pairs], 4, m![Rows % 1024 # Q, Pairs = 4 # Pairs, Duo, Head]>(
-            (4 * unit).min(Pairs::SIZE - 4),
-        );
-        // SAFETY: row r of the unit's pair p is query row p * 1024 + r; only the axis is renamed.
-        let tile =
-            unsafe { tile.reshape::<Chips, m![Rows % 1024 # Q, Rows / 1024 # Pairs, Duo, Head]>() };
-        tile.to_dm(&mut device.tdma)
-    }
-
-    fn tokens<Spans: AxisName, Chips: M>(
-        device: &mut Device,
-        tokens: &Tokens<Spans, Pairs, Chips>,
-        unit: usize,
-        span: usize,
-    ) -> Key<Chips> {
-        let pairs = tokens
-            .view()
-            .tile::<m![Pairs], 4, m![Pairs = 4 # Pairs, Duo, Spans, Span, Head]>(
-                (4 * unit).min(Pairs::SIZE - 4),
-            );
-        // SAFETY: pair p of the unit serves query rows p * 1024..; only the axis is renamed.
-        let pairs =
-            unsafe { pairs.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans, Span, Head]>() };
-        let landed: DmTensor<
-            bf16,
-            Chips,
-            Cluster,
-            m![Rows / 1024, 2, Span / 64],
-            m![Span % 64, Head],
-        > = pairs
-            .tile::<m![Spans], 1, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, Span, Head]>(span)
-            .to_dm(&mut device.tdma);
-        // SAFETY: a pair's two query groups hold the same keys; only the broadcast axis is named.
-        unsafe { landed.reshape() }
-    }
-
-    fn store<O: AxisName, Chips: M>(
-        device: &mut Device,
-        attended: &Attended<Chips>,
-        (output, to): (&mut Queries<O, Pairs, Chips>, usize),
-        unit: usize,
-    ) {
-        let tile = output
-            .view_mut()
-            .tile::<m![O], { TailRows::SIZE }, m![O = 1024 #{!} O, Pairs, Duo, Head]>(to);
-        // SAFETY: as for the queries.
-        let tile = unsafe { tile.reshape::<Chips, m![Rows % 1024 #{!} O, Pairs, Duo, Head]>() };
-        let tile = tile.tile::<m![Pairs], 4, m![
-            Rows % 1024 #{!} O,
-            Pairs = 4 #{!} Pairs,
-            Duo,
-            Head
-        ]>((4 * unit).min(Pairs::SIZE - 4));
-        // SAFETY: as for the queries.
-        let tile = unsafe {
-            tile.reshape::<Chips, m![Rows % 1024 #{!} O, Rows / 1024 #{!} Pairs, Duo, Head]>()
-        };
-        attended.view().to_hbm_view(&mut device.tdma, tile);
     }
 }
 
@@ -498,7 +337,7 @@ impl<
     Chips: M,
     const SCALE: usize,
     const HALF: bool,
-    U: half::Halves<Pairs>,
+    U: Unit<Pairs>,
     F: FnOnce(&mut Device) -> Landed<Chips>,
     S: FnOnce(&mut Device, &Attended<Chips>),
 > Module<((Ready<Chips>, &mut Transposed<Chips>), (usize, F), S)>
@@ -542,8 +381,18 @@ impl<
         // them; after an odd count the loop's end copies them back.
         for step in 0..live - 3 {
             let landed = (
-                U::tokens(device, key, unit, (step + 2).min(Spans::SIZE - 1)),
-                U::tokens(device, value, unit, (step + 2).min(Spans::SIZE - 1)),
+                U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+                    device,
+                    key,
+                    unit,
+                    (step + 2).min(Spans::SIZE - 1),
+                ),
+                U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+                    device,
+                    value,
+                    unit,
+                    (step + 2).min(Spans::SIZE - 1),
+                ),
             );
             let staged = (visible, step + 1, &mut *transposed);
             trip = self
@@ -555,8 +404,8 @@ impl<
                 .forward(device, ((trip, rows, transposed), (unit, following), store));
         }
         let landed = (
-            U::tokens(device, key, unit, live - 1),
-            U::tokens(device, value, unit, live - 1),
+            U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, live - 1),
+            U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, live - 1),
         );
         let Trip {
             score,
@@ -710,10 +559,20 @@ impl<Chips: M, U: Unit<Pairs>, Q: AxisName, Spans: AxisName, Pairs: AxisName>
     ) -> Landed<Chips> {
         Landed {
             rows: U::queries(device, query, from, unit),
-            keys: U::tokens(device, key, unit, 0),
-            first: U::tokens(device, value, unit, 0),
-            later: U::tokens(device, key, unit, 1.min(Spans::SIZE - 1)),
-            values: U::tokens(device, value, unit, 1.min(Spans::SIZE - 1)),
+            keys: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, 0),
+            first: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, 0),
+            later: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+                device,
+                key,
+                unit,
+                1.min(Spans::SIZE - 1),
+            ),
+            values: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+                device,
+                value,
+                unit,
+                1.min(Spans::SIZE - 1),
+            ),
         }
     }
 }

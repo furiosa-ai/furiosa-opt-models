@@ -26,9 +26,9 @@ pub type Model<Vocabulary, Width, KvWidth, Heads, Buckets, F, const LAYERS: usiz
 
 /// Decoder body sharing one relative-position bias across its layers.
 #[derive(DeviceSend)]
-pub struct Body<Function, Norm, Bias> {
+pub struct Body<Backbone, Norm, Bias> {
     /// Token embedding and self/cross-attention decoder layers.
-    pub function: Function,
+    pub backbone: Backbone,
     /// Final RMS normalization.
     pub norm: Norm,
     /// Causal relative-position table and bucket distance.
@@ -36,16 +36,16 @@ pub struct Body<Function, Norm, Bias> {
 }
 
 /// Self attention takes the bias the step's positions and mask give, cross attention the source
-/// mask beside the call's memory access; the state is the function's slot.
+/// mask beside the call's memory access; the state is the backbone's slot.
 impl<
     's,
     'e,
     't,
-    Function,
+    Backbone,
     Norm,
     Bias,
     A: Copy,
-    FunctionState,
+    BackboneState,
     W: AxisName,
     Q: AxisName,
     H: AxisName,
@@ -55,15 +55,15 @@ impl<
     Module<(
         &'t Ids<Q>,
         ((&'e Positions<Q, H>, &'e Mask<Q, H>, &'e Mask<Q, S>), A),
-        &'s mut FunctionState,
-    )> for Body<Function, Norm, Bias>
+        &'s mut BackboneState,
+    )> for Body<Backbone, Norm, Bias>
 where
     Bias: Module<(&'e Positions<Q, H>, &'e Mask<Q, H>), Output = super::Bias<Heads, Q, H>>,
-    Function: for<'b> Module<
+    Backbone: for<'b> Module<
             (
                 &'t Ids<Q>,
                 ((&'b (), &'b super::Bias<Heads, Q, H>), (&'e Mask<Q, S>, A)),
-                &'s mut FunctionState,
+                &'s mut BackboneState,
             ),
             Output = Rows<W, Q>,
         >,
@@ -74,16 +74,16 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (tokens, ((positions, mask, cross_mask), access), function): (
+        (tokens, ((positions, mask, cross_mask), access), slot): (
             &'t Ids<Q>,
             ((&'e Positions<Q, H>, &'e Mask<Q, H>, &'e Mask<Q, S>), A),
-            &'s mut FunctionState,
+            &'s mut BackboneState,
         ),
     ) -> Self::Output {
         let bias = self.bias.forward(&mut *device, (positions, mask));
-        let hidden = self.function.forward(
+        let hidden = self.backbone.forward(
             &mut *device,
-            (tokens, ((&(), &bias), (cross_mask, access)), function),
+            (tokens, ((&(), &bias), (cross_mask, access)), slot),
         );
         self.norm.forward(device, &hidden)
     }

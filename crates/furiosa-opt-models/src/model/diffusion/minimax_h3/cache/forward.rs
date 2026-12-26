@@ -6,7 +6,10 @@ use super::{
     denoiser::{self, Audio, BlockSlots, EmbeddingSlots, HeadSlots, Times, Video},
     kernel, rows, stage,
 };
-use crate::model::diffusion::{Completion, block_on};
+use crate::model::{
+    diffusion::{Completion, block_on},
+    forward,
+};
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{denoiser::DEPTH, embeddings::Chips};
 use furiosa_opt_std::prelude::*;
@@ -69,7 +72,7 @@ impl<
                     kernel::Modulation {
                         model: &first.0.modulation.0,
                     },
-                    kernel::modulate,
+                    forward,
                     (&time, &mut work.modulation),
                     &mut (),
                 )?
@@ -85,7 +88,7 @@ impl<
                     kernel::Norm {
                         model: &first.0.norm.0,
                     },
-                    kernel::norm,
+                    forward,
                     (
                         (&embedded, &work.modulation.0.0),
                         &work.state.request.inputs,
@@ -107,7 +110,7 @@ impl<
                 let previous: Hidden<R> = alias(&work.cache.probe, ..)?;
                 let accepted = Arc::new(
                     launch(
-                        kernel::l1,
+                        forward,
                         (
                             device,
                             &kernel::L1,

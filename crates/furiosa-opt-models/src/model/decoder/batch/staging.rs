@@ -228,7 +228,7 @@ impl Staging {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::cache::{Distribution, Slot, Window};
+    use super::super::super::cache::{Slot, Window};
     use super::super::super::{
         Batch, Cache, Group, History, Input, Keep, Kind, Limits, Mask, Pool, Position, Sequence,
         Spec,
@@ -273,7 +273,6 @@ mod tests {
                         kind: Kind::Paged,
                         window: Window::Full,
                     }],
-                    distribution: Distribution::Shared,
                 },
                 adapters: 0,
             };

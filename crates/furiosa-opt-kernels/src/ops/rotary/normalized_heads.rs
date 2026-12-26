@@ -7,7 +7,7 @@ use crate::ops::normalization::{
     Spread,
     panels::{DeferredHeadNorm, ProjectedHeads, blocked_heads, row_heads},
 };
-use crate::ops::vector::Zip;
+use crate::ops::vector;
 use crate::tensor::live::BlockPrefix;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -110,19 +110,26 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
             .cast::<bf16, m![{ HalfWidth<Head> } % 8 # 16]>()
             .commit_trim::<m![{ HalfWidth<Head> } % 8]>()
             .commit();
-        let output: DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Rotated<N, Head>> = device
+        let stream = device
             .main
             .begin(products.view())
             .fetch::<InputTime<N, Head>, m![{ HalfWidth<Head> } % 16]>()
             .fetch_cast::<f32>()
             .collect::<ProductTime<N, Head>, m![{ HalfWidth<Head> } % 8]>()
-            .vector_init()
-            .vector_zip::<
+            .vector_init();
+        let output: DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Rotated<N, Head>> =
+            vector::zip::<
                 Half,
                 m![{ Local<N> }, OutputHalf, { HalfWidth<Head> } / 8],
                 m![{ Local<N> }, OutputHalf, { HalfWidth<Head> } / 4],
                 m![{ HalfWidth<Head> } % 4],
-            >(FpBinaryOp::AddF)
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(stream, FpBinaryOp::AddF)
             .vector_final()
             .cast::<bf16, m![{ HalfWidth<Head> } % 8 # 16]>()
             .commit_trim::<m![{ HalfWidth<Head> } % 8]>()

@@ -1,7 +1,7 @@
 use super::*;
 use crate::Module;
 use crate::ops::pointwise::SwiGlu;
-use crate::ops::vector::{Silu as _, Zip};
+use crate::ops::vector;
 use crate::tensor::live::Live;
 
 /// Products in the order the down projection's staging reads them: each slice's three panels of
@@ -126,7 +126,7 @@ fn multiply<Intermediate: AxisName, Row: M, S: M, Destination: M, E: M>(
         S,
         m![{Row}, {Out<Intermediate>}],
     > = DmTensor::new();
-    context
+    let stream = context
         .main
         .begin(gate)
         .fetch::<m![{Row}, { Out<Intermediate> } / 8], m![Intermediate % 8]>()
@@ -134,34 +134,36 @@ fn multiply<Intermediate: AxisName, Row: M, S: M, Destination: M, E: M>(
         .collect::<m![{Row}, { Out<Intermediate> } / 8], m![Intermediate % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{Row}, { Out<Intermediate> } / 4], m![Intermediate % 4]>()
-        .vector_silu()
+        .vector_narrow_split::<m![{Row}, { Out<Intermediate> } / 4], m![Intermediate % 4]>();
+    vector::silu(stream)
         .vector_widen_concat::<m![{Row}, { Out<Intermediate> } / 8], m![Intermediate % 8]>()
         .vector_final()
         .cast::<bf16, m![Intermediate % 8 # 16]>()
         .commit_trim::<m![Intermediate % 8]>()
         .commit_prefix::<m![{ Row }], _, _>(activated.view_mut(), groups);
-    context.main
-            .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up)
-            .fetch::<
-                m![{Row}, Term, { Out<Intermediate> } / 8],
-                m![Intermediate % 8],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{Row}, Term, { Out<Intermediate> } / 8],
-                m![Intermediate % 8],
-            >()
-            .vector_init()
-            .vector_zip::<
-                Term,
-                m![{Row}, { Out<Intermediate> } / 8],
-                m![{Row}, { Out<Intermediate> } / 4],
-                m![Intermediate % 4],
-            >(FpBinaryOp::MulF(FpMulAlu::Fma))
-            .vector_final().cast::<bf16, m![Intermediate % 8 # 16]>()
-            .commit_trim::<m![Intermediate % 8]>()
-            .commit_prefix::<m![{Row}], _, _>(output, groups);
+    let stream = context
+        .main
+        .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up)
+        .fetch::<m![{Row}, Term, { Out<Intermediate> } / 8], m![Intermediate % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{Row}, Term, { Out<Intermediate> } / 8], m![Intermediate % 8]>()
+        .vector_init();
+    vector::zip::<
+        Term,
+        m![{Row}, { Out<Intermediate> } / 8],
+        m![{Row}, { Out<Intermediate> } / 4],
+        m![Intermediate % 4],
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    >(stream, FpBinaryOp::MulF(FpMulAlu::Fma))
+    .vector_final()
+    .cast::<bf16, m![Intermediate % 8 # 16]>()
+    .commit_trim::<m![Intermediate % 8]>()
+    .commit_prefix::<m![{ Row }], _, _>(output, groups);
 }
 
 /// Short native FP8 spans keep only their live eight-row owners and the first eight local rows.

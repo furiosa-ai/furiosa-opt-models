@@ -200,66 +200,6 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor<Hbm> {
     }
 }
 
-/// A decoder root a framework serves: what its calls hold and return, the views it keeps of its
-/// cache, the adapters its calls run with, and the launches of one call.
-pub(crate) trait Model: Send + Sync {
-    /// What a call returns of each kept row.
-    const OUTPUT: Output;
-    /// Chips a call's launches run on.
-    const CHIPS: usize;
-    /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections
-    /// take no adapter terms.
-    const ADAPTERS: usize = 0;
-    /// What a call returns: the kept rows' token IDs, hidden values or scores.
-    type Output: TryInto<Tensor<Hbm>, Error = io::Error>;
-    /// The views a call borrows of a cache's layers.
-    type Layers: Send + 'static;
-    /// An adapter a call may run its requests with: a LoRA checkpoint loaded as the decoder's
-    /// adapter tree, or `Infallible` for a decoder that runs none.
-    type Adapter: Send + Sync + 'static;
-
-    /// What one call holds when its rows' attention is tiled as `tiling` says.
-    fn limits(tiling: Tiling) -> Limits;
-
-    /// Views of `storage`, the layers of a cache allocated for this decoder.
-    fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers>;
-
-    /// `checkpoint`, a PEFT LoRA checkpoint, loaded onto `device` as an adapter of this decoder;
-    /// refused for a decoder that runs none.
-    fn adapter(_: &Checkpoint, _: &mut Device) -> Result<Self::Adapter, LoadError> {
-        Err(LoadError::Unsupported {
-            name: "adapters".into(),
-            reason: "the decoder's projections take no adapter".into(),
-        })
-    }
-
-    /// Open `checkpoint` in `Storage` as a memory-typed adapter of this decoder without a device.
-    fn open_adapter(_: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
-        Err(LoadError::Unsupported {
-            name: "adapters".into(),
-            reason: "the decoder's projections take no adapter".into(),
-        })
-    }
-
-    /// Load `checkpoint` into HBM as a memory-typed adapter supporting host/HBM transfer.
-    fn load_adapter(
-        checkpoint: &Checkpoint,
-        device: &mut Device,
-    ) -> Result<Adapter<Hbm>, LoadError> {
-        Ok(Adapter::new(Self::adapter(checkpoint, device)?))
-    }
-
-    /// Launches the call `batch` plans on `layers`, with the adapters it binds, its rows'
-    /// attention tiled as `tiling` says, returning once the device accepted them.
-    fn call(
-        &self,
-        device: &mut Device,
-        layers: &mut Self::Layers,
-        batch: Plan<'_, Self::Adapter>,
-        tiling: Tiling,
-    ) -> impl Future<Output = io::Result<Self::Output>> + Send;
-}
-
 pub(crate) fn serve<D>(
     tiling: Tiling,
     checkpoint: Checkpoint,
@@ -267,7 +207,7 @@ pub(crate) fn serve<D>(
     quantization: Option<Quantization>,
 ) -> Box<dyn ErasedDecoder>
 where
-    D: Model + Transfer<In<Hbm> = D> + 'static,
+    D: Root + Transfer<In<Hbm> = D> + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
@@ -306,13 +246,13 @@ impl<D: Transfer> TypedDecoder<D> {
 
 impl<D> ErasedDecoder for TypedDecoder<D>
 where
-    D: Model + Transfer<In<Hbm> = D> + 'static,
+    D: Root + Transfer<In<Hbm> = D> + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
 {
     fn limits(&self) -> Limits {
-        D::limits(self.tiling)
+        limits::<D::Size>(D::ADAPTERS, self.tiling)
     }
 
     fn output(&self) -> Output {
@@ -320,11 +260,11 @@ where
     }
 
     fn adapters(&self) -> Option<adapters::Loader> {
-        (D::ADAPTERS > 0).then_some(D::load_adapter)
+        (D::ADAPTERS > 0).then_some(<D::Adapting as Adapting<D::Size>>::load_adapter)
     }
 
     fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
-        D::open_adapter(checkpoint)
+        <D::Adapting as Adapting<D::Size>>::open_adapter(checkpoint)
     }
 
     fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedDecoder>, LoadError> {
@@ -424,11 +364,16 @@ where
         let tiling = self.tiling;
         Box::pin(async move {
             let decoder = weights.check_io()?;
-            let limits = D::limits(tiling);
+            let limits = limits::<D::Size>(D::ADAPTERS, tiling);
             let plan = Plan::new(device, batch, &limits, cache)?;
-            let mut layers = cache.lend(D::layers)?;
-            let rows = decoder.call(device, &mut layers, plan, tiling).await?;
-            rows.try_into()
+            let mut blocks = cache.lend(|layers| {
+                let layers = (layers.iter())
+                    .map(|layer| layer.alias(..).map_err(io::Error::other))
+                    .collect::<io::Result<Vec<_>>>()?;
+                CacheBlocks::<KvHeads, Head>::from_buffers(layers)
+            })?;
+            let rows = decoder.call(device, &mut blocks, plan, tiling).await?;
+            Tensor::<Hbm>::try_from(rows)
         })
     }
 }
@@ -799,32 +744,119 @@ impl Decoder<Hbm> {
 }
 
 /// A root of the decoder family's catalog, which a call launches once: of the size `Size`, writing
-/// each selected row's output, `Row` elements, into `Place` in order, its projections running
-/// with the adapters `Adapting` gives.
-pub(crate) trait Root {
+/// each selected row's output in order, its projections running with the adapters `Adapting` gives.
+pub(crate) trait Root: Send + Sync {
     type Size: Geometry + Decode + 'static;
-    type Place: Place;
+    /// The element type of a row's output.
+    type Scalar: Scalar;
+    /// The elements of one row's output.
     type Row: M;
+    /// The rows a launch may select, each of `Row` elements.
+    type Selected: M;
     type Adapting: Adapting<Self::Size>;
+
+    /// What a call returns of each kept row.
+    const OUTPUT: Output;
+    /// Chips a call's launch runs on.
+    const CHIPS: usize;
+    /// Adapters a call runs at most.
+    const ADAPTERS: usize = <Self::Adapting as Adapting<Self::Size>>::ADAPTERS;
+
+    /// Launches the call `batch` plans on the cache `blocks`, its rows' attention tiled as `tiling`
+    /// says, returning the kept rows once the device accepted it.
+    fn call(
+        &self,
+        device: &mut Device,
+        blocks: &mut CacheBlocks<KvHeads, Head>,
+        batch: Plan<'_, Tree<Self>>,
+        tiling: Tiling,
+    ) -> impl Future<Output = io::Result<Rows<Self::Scalar, Self::Row>>> + Send;
+}
+
+/// The loaded adapter tree a call of the root `R` runs its rows with.
+type Tree<R> = <<R as Root>::Adapting as Adapting<<R as Root>::Size>>::Adapter;
+
+/// What each layer's projections of the root `R` run with in a call of adapters.
+type Held<'t, R> = <<R as Root>::Adapting as Adapting<<R as Root>::Size>>::States<'t>;
+
+/// The outputs a launch of the root `R` writes, one for each row it may select.
+type Place<R> = HbmTensor<<R as Root>::Scalar, Chip, <R as Root>::Selected>;
+
+/// A slot `L` for each layer of the size `S`.
+type Slots<S, L> = <S as Geometry>::Layers<L>;
+
+/// A launch's arguments: its input, and its state of layer slots `L` and outputs `O`.
+type Args<'i, 'a, 's, 'b, S, L, O> = (
+    &'i mut launch::Input<'a, S>,
+    launch::State<'s, S, launch::Stack<'b, Slots<S, L>>, O>,
+);
+
+/// The items of a [`Root`] that its launch gives; each impl proves the launch's bounds itself.
+macro_rules! launches {
+    () => {
+        const CHIPS: usize = <Self as Module<
+            Args<'_, '_, '_, '_, Self::Size, launch::Layer, Place<Self>>,
+        >>::TOPOLOGY
+            .chips as usize;
+
+        fn call(
+            &self,
+            device: &mut Device,
+            blocks: &mut CacheBlocks<KvHeads, Head>,
+            batch: Plan<'_, Tree<Self>>,
+            tiling: Tiling,
+        ) -> impl Future<Output = io::Result<Rows<Self::Scalar, Self::Row>>> + Send {
+            run(self, device, blocks, batch, tiling)
+        }
+    };
 }
 
 /// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
     for ForCausalLM<S, launch::Over<S, B, P>, LmHead<S, Hbm>, P>
+where
+    Self: DeviceSend + Send + Sync,
+    Slots<S, launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
+    for<'t> Slots<S, launch::Layer<P::States<'t>>>:
+        TryFrom<Vec<launch::Layer<P::States<'t>>>> + DeviceSend,
+    for<'i, 'a, 's, 'b> Self:
+        Module<Args<'i, 'a, 's, 'b, S, launch::Layer, launch::Tokens<S>>, Output = ()>,
+    for<'i, 'a, 's, 'b, 't> Self: Module<
+            Args<'i, 'a, 's, 'b, S, launch::Layer<P::States<'t>>, launch::Tokens<S>>,
+            Output = (),
+        >,
 {
     type Size = S;
-    type Place = launch::Tokens<S>;
+    type Scalar = i32;
     type Row = m![1];
+    type Selected = m![{ Symbol<launch::Capacity<S>> }];
     type Adapting = P;
+    const OUTPUT: Output = Output::Tokens;
+    launches!();
 }
 
 /// The base model writes the selected rows' hidden values; its projections' form runs its
 /// adapters.
-impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for launch::Over<S, B, P> {
+impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for launch::Over<S, B, P>
+where
+    Self: DeviceSend + Send + Sync,
+    Slots<S, launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
+    for<'t> Slots<S, launch::Layer<P::States<'t>>>:
+        TryFrom<Vec<launch::Layer<P::States<'t>>>> + DeviceSend,
+    for<'i, 'a, 's, 'b> Self:
+        Module<Args<'i, 'a, 's, 'b, S, launch::Layer, launch::Values<S>>, Output = ()>,
+    for<'i, 'a, 's, 'b, 't> Self: Module<
+            Args<'i, 'a, 's, 'b, S, launch::Layer<P::States<'t>>, launch::Values<S>>,
+            Output = (),
+        >,
+{
     type Size = S;
-    type Place = launch::Values<S>;
+    type Scalar = bf16;
     type Row = m![{ Symbol<<S as Geometry>::Hidden> }];
+    type Selected = m![{ Symbol<launch::Capacity<S>> }, { Symbol<<S as Geometry>::Hidden> }];
     type Adapting = P;
+    const OUTPUT: Output = Output::Hidden;
+    launches!();
 }
 
 /// The sequence classifier writes the selected rows' scores, label columns first; it runs no
@@ -836,34 +868,67 @@ impl<S: Geometry + Decode + 'static, B, P> Root
         LanguageClassifier<<S as Geometry>::Hidden>,
         P,
     >
+where
+    Self: DeviceSend + Send + Sync,
+    Slots<S, launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
+    for<'i, 'a, 's, 'b> Self:
+        Module<Args<'i, 'a, 's, 'b, S, launch::Layer, launch::Scores<S>>, Output = ()>,
 {
     type Size = S;
-    type Place = launch::Scores<S>;
+    type Scalar = f32;
     type Row = m![{ Symbol<Columns> }];
+    type Selected = m![{ Symbol<launch::Capacity<S>> }, { Symbol<Columns> }];
     type Adapting = Infallible;
+    const OUTPUT: Output = Output::Scores;
+    launches!();
 }
 
 /// Block-scaled FP8 Qwen3-8B writes the selected rows' tokens; it runs no adapter.
 impl Root for fp8::ForCausalLM {
     type Size = Size8B;
-    type Place = launch::Tokens<Size8B>;
+    type Scalar = i32;
     type Row = m![1];
+    type Selected = m![{ Symbol<launch::Capacity<Size8B>> }];
     type Adapting = Infallible;
+    const OUTPUT: Output = Output::Tokens;
+    launches!();
 }
 
 /// NVFP4 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
-impl<M: llama::nvfp4::Mode> Root for llama::nvfp4::ForCausalLM<M> {
+impl<P: llama::nvfp4::Mode> Root for llama::nvfp4::ForCausalLM<P>
+where
+    Self: DeviceSend + Send + Sync,
+    for<'i, 'a, 's, 'b> Self: Module<
+            Args<
+                'i,
+                'a,
+                's,
+                'b,
+                llama::nvfp4::Size,
+                launch::Layer,
+                launch::Tokens<llama::nvfp4::Size>,
+            >,
+            Output = (),
+        >,
+{
     type Size = llama::nvfp4::Size;
-    type Place = launch::Tokens<llama::nvfp4::Size>;
+    type Scalar = i32;
     type Row = m![1];
+    type Selected = m![{ Symbol<launch::Capacity<llama::nvfp4::Size>> }];
     type Adapting = Infallible;
+    const OUTPUT: Output = Output::Tokens;
+    launches!();
 }
 
+/// FP8 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
 impl Root for llama::fp8::ForCausalLM {
     type Size = llama::fp8::Size;
-    type Place = launch::Tokens<llama::fp8::Size>;
+    type Scalar = i32;
     type Row = m![1];
+    type Selected = m![{ Symbol<launch::Capacity<llama::fp8::Size>> }];
     type Adapting = Infallible;
+    const OUTPUT: Output = Output::Tokens;
+    launches!();
 }
 
 type Size8B = furiosa_opt_kernels::models::decoder::qwen3::Size<"8B">;
@@ -877,9 +942,6 @@ pub(crate) trait Adapting<S: Geometry + Decode + 'static> {
     type States<'t>: States;
     /// Adapters a call runs at most.
     const ADAPTERS: usize;
-
-    /// `checkpoint`, a PEFT LoRA checkpoint, loaded onto `device` as an adapter.
-    fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError>;
 
     /// Open `checkpoint` in `Storage` as a memory-typed adapter without opening a device.
     fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError>;
@@ -910,10 +972,6 @@ where
     type States<'t> = launch::Adapted<'t, S, SLOTS>;
     const ADAPTERS: usize = SLOTS;
 
-    fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError> {
-        adapters::load_hbm::<launch::Adapter<S, Hbm>>(checkpoint, device)
-    }
-
     fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
         Adapter::<Storage>::open_typed::<launch::Adapter<S, Hbm>>(checkpoint)
     }
@@ -922,7 +980,7 @@ where
         checkpoint: &Checkpoint,
         device: &mut Device,
     ) -> Result<Adapter<Hbm>, LoadError> {
-        let tree = <Self as Adapting<S>>::adapter(checkpoint, device)?;
+        let tree = adapters::load_hbm::<launch::Adapter<S, Hbm>>(checkpoint, device)?;
         Ok(Adapter::<Hbm>::from_typed(tree))
     }
 
@@ -940,10 +998,6 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for form::ChannelScaled {
     type Adapter = Infallible;
     type States<'t> = ();
     const ADAPTERS: usize = 0;
-
-    fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Infallible, LoadError> {
-        <Infallible as Adapting<S>>::adapter(checkpoint, device)
-    }
 
     fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
         <Infallible as Adapting<S>>::open_adapter(checkpoint)
@@ -971,13 +1025,6 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for Infallible {
     type States<'t> = ();
     const ADAPTERS: usize = 0;
 
-    fn adapter(_: &Checkpoint, _: &mut Device) -> Result<Infallible, LoadError> {
-        Err(LoadError::Unsupported {
-            name: "adapters".into(),
-            reason: "the decoder's projections take no adapter".into(),
-        })
-    }
-
     fn open_adapter(_: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
         Err(LoadError::Unsupported {
             name: "adapters".into(),
@@ -1001,44 +1048,6 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for Infallible {
     }
 }
 
-/// What a launch writes of each selected row, named by its element type: a token in I32, hidden
-/// values in BF16, scores in FP32.
-pub(crate) trait Place: DeviceOutput {
-    /// The element type of the rows a call returns.
-    type Scalar: Scalar;
-    /// What a call returns of each kept row.
-    const OUTPUT: Output;
-
-    fn into_buffer(self) -> HbmBuffer;
-}
-
-impl<E: M> Place for furiosa_opt_std::prelude::HbmTensor<i32, Chip, E> {
-    type Scalar = i32;
-    const OUTPUT: Output = Output::Tokens;
-
-    fn into_buffer(self) -> HbmBuffer {
-        furiosa_opt_std::prelude::HbmTensor::into_buffer(self)
-    }
-}
-
-impl<E: M> Place for furiosa_opt_std::prelude::HbmTensor<bf16, Chip, E> {
-    type Scalar = bf16;
-    const OUTPUT: Output = Output::Hidden;
-
-    fn into_buffer(self) -> HbmBuffer {
-        furiosa_opt_std::prelude::HbmTensor::into_buffer(self)
-    }
-}
-
-impl<E: M> Place for furiosa_opt_std::prelude::HbmTensor<f32, Chip, E> {
-    type Scalar = f32;
-    const OUTPUT: Output = Output::Scores;
-
-    fn into_buffer(self) -> HbmBuffer {
-        furiosa_opt_std::prelude::HbmTensor::into_buffer(self)
-    }
-}
-
 /// Block IDs of a call of `R` rows whose every row is a request spanning the whole context of `W`
 /// windows.
 #[derive(Clone, Debug)]
@@ -1049,96 +1058,30 @@ impl<R: AxisName, W: AxisName> AxisName for Tables<R, W> {
     const SIZE: usize = R::SIZE * W::SIZE * BlockIndex::SIZE;
 }
 
-/// A catalog root as a decoder: a call plans its rows' positions, cache slots, attention work and
-/// selected rows on the host, then launches the root once over one view of every layer's blocks,
-/// each layer's an equal range in layer order, which writes the selected rows' outputs in kept
-/// order; a call that runs adapters passes each layer's projections their terms and selections of
-/// the rows. Under a fixed tiling every row is a work item, so a launch holds the size's call rows.
-impl<R> Model for R
+/// Plans the call's rows on the host, then launches `root` once over one view of every layer's
+/// blocks; a call that runs adapters passes each layer's projections their terms and selections.
+fn run<R>(
+    root: &R,
+    device: &mut Device,
+    layers: &mut CacheBlocks<KvHeads, Head>,
+    batch: Plan<'_, Tree<R>>,
+    tiling: Tiling,
+) -> impl Future<Output = io::Result<Rows<R::Scalar, R::Row>>> + Send
 where
-    R: Root + DeviceSend + Send + Sync,
-    for<'t> <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>:
+    R: Root + DeviceSend,
+    Slots<R::Size, launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
+    for<'t> Slots<R::Size, launch::Layer<Held<'t, R>>>:
         TryFrom<Vec<launch::Layer<Held<'t, R>>>> + DeviceSend,
-    <R::Size as Geometry>::Layers<launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
-    for<'i, 'a, 's, 'b> R: Module<
-            (
-                &'i mut launch::Input<'a, R::Size>,
-                launch::State<
-                    's,
-                    R::Size,
-                    launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer>>,
-                    R::Place,
-                >,
-            ),
-            Output = (),
-        >,
-    for<'i, 'a, 's, 'b, 't> R: Module<
-            (
-                &'i mut launch::Input<'a, R::Size>,
-                launch::State<
-                    's,
-                    R::Size,
-                    launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>>,
-                    R::Place,
-                >,
-            ),
-            Output = (),
-        >,
+    for<'i, 'a, 's, 'b> R:
+        Module<Args<'i, 'a, 's, 'b, R::Size, launch::Layer, Place<R>>, Output = ()>,
+    for<'i, 'a, 's, 'b, 't> R:
+        Module<Args<'i, 'a, 's, 'b, R::Size, launch::Layer<Held<'t, R>>, Place<R>>, Output = ()>,
 {
-    const OUTPUT: Output = <R::Place as Place>::OUTPUT;
-    const CHIPS: usize = <R as Module<(
-        &mut launch::Input<'_, R::Size>,
-        launch::State<
-            '_,
-            R::Size,
-            launch::Stack<'_, <R::Size as Geometry>::Layers<launch::Layer>>,
-            R::Place,
-        >,
-    )>>::TOPOLOGY
-        .chips as usize;
-    const ADAPTERS: usize = <R::Adapting as Adapting<R::Size>>::ADAPTERS;
-    type Output = Rows<<R::Place as Place>::Scalar, R::Row>;
-    type Layers = CacheBlocks<KvHeads, Head>;
-    type Adapter = <R::Adapting as Adapting<R::Size>>::Adapter;
-
-    fn limits(tiling: Tiling) -> Limits {
-        limits::<R::Size>(Self::ADAPTERS, tiling)
-    }
-
-    fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers> {
-        let layers = (storage.iter())
-            .map(|layer| layer.alias(..).map_err(io::Error::other))
-            .collect::<io::Result<Vec<_>>>()?;
-        CacheBlocks::from_buffers(layers)
-    }
-
-    fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError> {
-        <R::Adapting as Adapting<R::Size>>::adapter(checkpoint, device)
-    }
-
-    fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
-        <R::Adapting as Adapting<R::Size>>::open_adapter(checkpoint)
-    }
-
-    fn load_adapter(
-        checkpoint: &Checkpoint,
-        device: &mut Device,
-    ) -> Result<Adapter<Hbm>, LoadError> {
-        <R::Adapting as Adapting<R::Size>>::load_adapter(checkpoint, device)
-    }
-
+    let kept = batch.kept().len();
     // The root is captured and launched in place, never held across an await: that `Send` check
     // erases lifetimes and cannot prove the root's higher-ranked bounds.
-    fn call(
-        &self,
-        device: &mut Device,
-        layers: &mut Self::Layers,
-        batch: Plan<'_, Self::Adapter>,
-        tiling: Tiling,
-    ) -> impl Future<Output = io::Result<Self::Output>> + Send {
-        let root = self;
-        async move {
-            let mut reads = batch.operands::<
+    async move {
+        let mut reads = batch.operands::<
                 launch::Capacity<R::Size>,
                 <R::Size as Decode>::Reach,
                 <R::Size as Decode>::Sequences,
@@ -1148,68 +1091,63 @@ where
                 launch::Waves<R::Size>,
                 <R::Size as Decode>::Windows,
             >(0, tiling)?;
-            if let Some(binding) = batch.adapters() {
-                reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
-                reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
-            }
-            let masks = Masks::<<R::Size as Decode>::Windows>::new(device).await?;
-            // Staged last, so nothing of the size's axes is held across an await.
-            let (staged, views) = batch
+        if let Some(binding) = batch.adapters() {
+            reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
+            reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
+        }
+        let masks = Masks::<<R::Size as Decode>::Windows>::new(device).await?;
+        // Staged last, so nothing of the size's axes is held across an await.
+        let (staged, views) = batch
                 .stage::<
                     launch::Capacity<R::Size>,
                     Tables<launch::Capacity<R::Size>, <R::Size as Decode>::Windows>,
                     Chip,
                 >(device, &reads, 0)
                 .await?;
-            let mut views = views.into_iter();
-            let mut next =
-                || (views.next()).ok_or_else(|| io::Error::other("a read array is missing"));
-            let operands: launch::Operands<R::Size> = key_value::Operands {
-                batch: key_value::Batch {
-                    positions: alias(&next()?, ..)?,
-                    slot: alias(&next()?, ..)?,
-                },
-                work: launch::Work::<R::Size>::bind(&mut next, &masks)?,
-                selected: Selected {
-                    live: alias(&next()?, ..)?,
-                    rows: alias(&next()?, ..)?,
-                },
-                slots: PhantomData,
-            };
-            let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
-            let mut input: launch::Input<'_, R::Size> =
-                LanguageInput::new(tokens, staged.count, &operands);
-            let place = DeviceOutput::alloc(device).map_err(io::Error::other)?;
-            let place = match batch.adapters() {
-                None => {
-                    let slots = (0..<R::Size as Geometry>::LAYERS)
-                        .map(|_| <launch::Layer>::default())
-                        .collect();
-                    submit(device, root, &mut input, (layers, slots), place)?
-                }
-                Some(binding) => {
-                    let selections = (
-                        adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
-                        adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
-                    );
-                    let held = binding.held();
-                    let slots = (0..<R::Size as Geometry>::LAYERS)
-                        .map(|at| -> launch::Layer<Held<'_, R>> {
-                            let states =
-                                <R::Adapting as Adapting<R::Size>>::states(held, at, &selections);
-                            (Default::default(), states)
-                        })
-                        .collect();
-                    submit(device, root, &mut input, (layers, slots), place)?
-                }
-            };
-            Rows::new(&place.into_buffer(), 0..batch.kept().len())
-        }
+        let mut views = views.into_iter();
+        let mut next = || (views.next()).ok_or_else(|| io::Error::other("a read array is missing"));
+        let operands: launch::Operands<R::Size> = key_value::Operands {
+            batch: key_value::Batch {
+                positions: alias(&next()?, ..)?,
+                slot: alias(&next()?, ..)?,
+            },
+            work: launch::Work::<R::Size>::bind(&mut next, &masks)?,
+            selected: Selected {
+                live: alias(&next()?, ..)?,
+                rows: alias(&next()?, ..)?,
+            },
+            slots: PhantomData,
+        };
+        let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
+        let mut input: launch::Input<'_, R::Size> =
+            LanguageInput::new(tokens, staged.count, &operands);
+        let place = DeviceOutput::alloc(device).map_err(io::Error::other)?;
+        let place = match batch.adapters() {
+            None => {
+                let slots = (0..<R::Size as Geometry>::LAYERS)
+                    .map(|_| <launch::Layer>::default())
+                    .collect();
+                submit(device, root, &mut input, (layers, slots), place)?
+            }
+            Some(binding) => {
+                let selections = (
+                    adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
+                    adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
+                );
+                let held = binding.held();
+                let slots = (0..<R::Size as Geometry>::LAYERS)
+                    .map(|at| -> launch::Layer<Held<'_, R>> {
+                        let states =
+                            <R::Adapting as Adapting<R::Size>>::states(held, at, &selections);
+                        (Default::default(), states)
+                    })
+                    .collect();
+                submit(device, root, &mut input, (layers, slots), place)?
+            }
+        };
+        Rows::new(&place.into_buffer(), 0..kept)
     }
 }
-
-/// What each layer's projections of the root `R` run with in a call of adapters.
-type Held<'t, R> = <<R as Root>::Adapting as Adapting<<R as Root>::Size>>::States<'t>;
 
 /// What a launch of the size `S` holds, its rows tiled as `tiling` says: the context its size is
 /// compiled for, one paged group of every layer's blocks, `adapters` adapters, and the launch's
@@ -1238,7 +1176,6 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
                 kind: Kind::Paged,
                 window: cache::Window::Full,
             }],
-            distribution: cache::Distribution::Shared,
         },
         adapters,
     }
@@ -1252,29 +1189,18 @@ fn submit<'i, 'a, 'b, R, L>(
     root: &R,
     input: &'i mut launch::Input<'a, R::Size>,
     (blocks, slots): (&'b mut CacheBlocks<KvHeads, Head>, Vec<L>),
-    place: R::Place,
-) -> io::Result<R::Place>
+    place: Place<R>,
+) -> io::Result<Place<R>>
 where
     R: Root + DeviceSend,
-    <R::Size as Geometry>::Layers<L>: TryFrom<Vec<L>> + DeviceSend,
-    for<'s> R: Module<
-            (
-                &'i mut launch::Input<'a, R::Size>,
-                launch::State<
-                    's,
-                    R::Size,
-                    launch::Stack<'b, <R::Size as Geometry>::Layers<L>>,
-                    R::Place,
-                >,
-            ),
-            Output = (),
-        >,
+    Slots<R::Size, L>: TryFrom<Vec<L>> + DeviceSend,
+    for<'s> R: Module<Args<'i, 'a, 's, 'b, R::Size, L, Place<R>>, Output = ()>,
 {
-    let slots: <R::Size as Geometry>::Layers<L> =
+    let slots: Slots<R::Size, L> =
         (slots.try_into()).unwrap_or_else(|_| unreachable!("a launch holds a slot for each layer"));
     let hidden = DeviceOutput::alloc(device).map_err(io::Error::other)?;
     let mut places = (((hidden, (blocks, slots)), ()), place);
-    let state: launch::State<'_, R::Size, _, R::Place> = &mut places;
+    let state: launch::State<'_, R::Size, _, Place<R>> = &mut places;
     launch(forward, (&mut *device, root, (input, state)))
         .output(&mut ())
         .submit()
@@ -1611,7 +1537,6 @@ mod tests {
                     kind: Kind::Paged,
                     window: cache::Window::Full,
                 }],
-                distribution: cache::Distribution::Shared,
             },
             adapters: SLOTS,
         };
@@ -1685,7 +1610,6 @@ mod tests {
                     kind: Kind::Paged,
                     window: cache::Window::Full,
                 }],
-                distribution: cache::Distribution::Shared,
             },
             adapters: 0,
         };
@@ -1874,7 +1798,6 @@ mod tests {
                         kind: Kind::Paged,
                         window: cache::Window::Full,
                     }],
-                    distribution: cache::Distribution::Shared,
                 },
                 adapters: 0,
             };

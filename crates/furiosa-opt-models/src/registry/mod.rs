@@ -907,7 +907,7 @@ impl Implementation {
     /// The decoder implementation for canonical HBM type `D`.
     const fn of<D>(size: &'static str, match_checkpoint: Matcher) -> Self
     where
-        D: Transfer<In<Hbm> = D> + decoder::Model + 'static,
+        D: Transfer<In<Hbm> = D> + decoder::Root + 'static,
         D::In<Storage>: Load,
         D::In<Delta>: Load,
         D::In<Host>: Send + Sync + 'static,
@@ -918,11 +918,11 @@ impl Implementation {
     /// The decoder implementation backed by `A` under adaptive tiling and `F` under fixed tiling.
     const fn tiled<A, F>(size: &'static str, match_checkpoint: Matcher) -> Self
     where
-        A: Transfer<In<Hbm> = A> + decoder::Model + 'static,
+        A: Transfer<In<Hbm> = A> + decoder::Root + 'static,
         A::In<Storage>: Load,
         A::In<Delta>: Load,
         A::In<Host>: Send + Sync + 'static,
-        F: Transfer<In<Hbm> = F> + decoder::Model + 'static,
+        F: Transfer<In<Hbm> = F> + decoder::Root + 'static,
         F::In<Storage>: Load,
         F::In<Delta>: Load,
         F::In<Host>: Send + Sync + 'static,
@@ -1295,13 +1295,15 @@ mod tests {
     use crate::checkpoint::{
         Checkpoint, Granularity, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer,
     };
-    use crate::model::decoder::{self, Decoder, Limits, Model, Output, Plan, Rows};
+    use crate::model::decoder::{self, Decoder, Output, Plan, Root, Rows};
     use crate::model::encoder::{self, Audio, Vision};
-    use furiosa_opt_kernels::models::decoder::{form, qwen3};
+    use furiosa_opt_kernels::models::decoder::{Head, KvHeads, form, qwen3};
+    use furiosa_opt_kernels::tensor::cache::Blocks;
     use furiosa_opt_kernels::tensor::memory::Memory;
-    use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, m};
+    use furiosa_opt_std::prelude::{Broadcast, Device, m};
     use serde_json::{Value, json};
     use std::collections::HashSet;
+    use std::convert::Infallible;
     use std::io;
 
     /// A decoder that serves the checkpoints whose config's `size` is its size or `every`: a
@@ -1350,32 +1352,26 @@ mod tests {
         }
     }
 
-    impl<const LARGE: bool> Model for Fixture<LARGE> {
+    impl<const LARGE: bool> Root for Fixture<LARGE> {
+        type Size = qwen3::Size<"0.6B">;
+        type Scalar = i32;
+        type Row = m![1];
+        type Selected = m![1];
+        type Adapting = Infallible;
         const OUTPUT: Output = if LARGE {
             Output::Hidden
         } else {
             Output::Tokens
         };
         const CHIPS: usize = 2;
-        type Output = Rows<i32, m![1]>;
-        type Layers = ();
-        type Adapter = std::convert::Infallible;
-
-        fn limits(_: Tiling) -> Limits {
-            unreachable!("a registry test calls no decoder")
-        }
-
-        fn layers(_: &[HbmBuffer]) -> io::Result<()> {
-            Ok(())
-        }
 
         async fn call(
             &self,
             _: &mut Device,
-            (): &mut (),
-            _: Plan<'_, Self::Adapter>,
+            _: &mut Blocks<KvHeads, Head>,
+            _: Plan<'_, Infallible>,
             _: Tiling,
-        ) -> io::Result<Self::Output> {
+        ) -> io::Result<Rows<i32, m![1]>> {
             unreachable!("a registry test calls no decoder")
         }
     }

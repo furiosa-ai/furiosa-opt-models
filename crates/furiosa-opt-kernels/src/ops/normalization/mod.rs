@@ -6,8 +6,8 @@ pub use gain::{Centered, Epsilon};
 pub use group_norm::GroupNorm;
 pub use layer_norm::LayerNorm;
 pub use normalize::Normalize;
-pub use rms_norm::{EPSILON, InDm, Learned, Rms, RmsNorm, Scaled, UnitRmsNorm};
-pub(crate) use rms_norm::{Lanes, Root, Scale, Squares};
+pub use rms_norm::{EPSILON, InDm, Rms, RmsNorm, Scaled, UnitRmsNorm};
+pub(crate) use rms_norm::{Lanes, Learned, Root, Scale, Squares};
 pub use rows::PerRow;
 
 use core::marker::PhantomData;

@@ -173,14 +173,6 @@ pub(crate) fn load_delta_at<T: Load>(delta: &Checkpoint, scope: &str) -> Result<
     Loader::delta(delta).field("", scope, |l| l.strict(T::load))
 }
 
-/// Applies a custom Stage-2 [`LeafOp`] across every leaf of `from`.
-pub(crate) fn map_leaves<'a, T: Transfer, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-    from: &'a T::In<From>,
-    op: &mut O,
-) -> Result<T::In<To>, LoadError> {
-    T::map::<From, To, O>(from, op, &mut Path::default())
-}
-
 /// Stage 2: materializes `Storage` leaves into shared `Host` tensors (`Arc<HostTensor>`).
 pub(crate) fn to_host<T: Transfer>(source: &T::In<Storage>) -> Result<T::In<Host>, LoadError> {
     T::map::<Storage, Host, _>(

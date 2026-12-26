@@ -1,5 +1,5 @@
 use super::*;
-use crate::ops::vector::{Silu as _, Zip as _};
+use crate::ops::vector;
 
 pub(super) fn multiply<C: M, S: M, Time: M, Feature: M>(
     device: &mut Device,
@@ -8,7 +8,7 @@ pub(super) fn multiply<C: M, S: M, Time: M, Feature: M>(
 ) -> DmTensor<bf16, Chip, C, S, m![{ Time }, { Feature }]> {
     axes![Term = 2];
     // Preserve the reference's BF16 rounding between SiLU and its product with up.
-    let activated: DmTensor<bf16, Chip, C, S, m![{ Time }, { Feature }]> = device
+    let stream = device
         .main
         .begin(gate)
         .fetch::<m![{ Time }, { Feature } / 8], m![{ Feature } % 8]>()
@@ -16,27 +16,36 @@ pub(super) fn multiply<C: M, S: M, Time: M, Feature: M>(
         .collect::<m![{ Time }, { Feature } / 8], m![{ Feature } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Time }, { Feature } / 4], m![{ Feature } % 4]>()
-        .vector_silu()
+        .vector_narrow_split::<m![{ Time }, { Feature } / 4], m![{ Feature } % 4]>();
+    let activated: DmTensor<bf16, Chip, C, S, m![{ Time }, { Feature }]> = vector::silu(stream)
         .vector_widen_concat::<m![{ Time }, { Feature } / 8], m![{ Feature } % 8]>()
         .vector_final()
         .cast::<bf16, m![{Feature} % 8 # 16]>()
         .commit_trim::<m![{ Feature } % 8]>()
         .commit();
-    device
+    let stream = device
         .main
         .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up)
         .fetch::<m![{ Time }, Term, { Feature } / 8], m![{ Feature } % 8]>()
         .fetch_cast::<f32>()
         .collect::<m![{ Time }, Term, { Feature } / 8], m![{ Feature } % 8]>()
-        .vector_init()
-        .vector_zip::<Term, m![{ Time }, { Feature } / 8], m![{ Time }, { Feature } / 4], m![{ Feature } % 4]>(
-            FpBinaryOp::MulF(FpMulAlu::Fma),
-        )
-        .vector_final()
-        .cast::<bf16, m![{Feature} % 8 # 16]>()
-        .commit_trim::<m![{ Feature } % 8]>()
-        .commit()
+        .vector_init();
+    vector::zip::<
+        Term,
+        m![{ Time }, { Feature } / 8],
+        m![{ Time }, { Feature } / 4],
+        m![{ Feature } % 4],
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    >(stream, FpBinaryOp::MulF(FpMulAlu::Fma))
+    .vector_final()
+    .cast::<bf16, m![{Feature} % 8 # 16]>()
+    .commit_trim::<m![{ Feature } % 8]>()
+    .commit()
 }
 
 pub(super) fn stage<I: AxisName, R: AxisName>(

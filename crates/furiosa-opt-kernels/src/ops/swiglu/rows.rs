@@ -17,7 +17,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::{GateUp, Term, silu_dm};
-use crate::ops::vector::Zip;
+use crate::ops::vector;
 use crate::tensor::axis::Rows;
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::parallel::Chip;
@@ -321,21 +321,29 @@ fn multiply<I: AxisName, R: AxisName, U: AxisName, Chips: M>(
         m![I % ({ F<I, R, U> }) / 8],
         m![I % ({ F<I, R, U> }) / 8, I % 8 / 4],
     >(device, gate);
-    device.main.begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up.view())
+    let stream = device
+        .main
+        .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up.view())
         .fetch::<m![I % ({ F<I, R, U> }) / 64, Term, I % 64 / 8], m![I % 8]>()
         .fetch_cast::<f32>()
         .collect::<m![I % ({ F<I, R, U> }) / 64, Term, I % 64 / 8], m![I % 8]>()
-        .vector_init()
-        .vector_zip::<
-            Term,
-            m![I % ({ F<I, R, U> }) / 64, I % 64 / 8],
-            m![I % ({ F<I, R, U> }) / 64, I % 64 / 4],
-            m![I % 4],
-        >(FpBinaryOp::MulF(FpMulAlu::Mul0))
-        .vector_final()
-        .cast::<bf16, m![I % 8 # 16]>()
-        .commit_trim::<m![I % 8]>()
-        .commit_view(product.view_mut());
+        .vector_init();
+    vector::zip::<
+        Term,
+        m![I % ({ F<I, R, U> }) / 64, I % 64 / 8],
+        m![I % ({ F<I, R, U> }) / 64, I % 64 / 4],
+        m![I % 4],
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    >(stream, FpBinaryOp::MulF(FpMulAlu::Mul0))
+    .vector_final()
+    .cast::<bf16, m![I % 8 # 16]>()
+    .commit_trim::<m![I % 8]>()
+    .commit_view(product.view_mut());
 }
 
 /// Stores `product` as tile `at` of `output`.

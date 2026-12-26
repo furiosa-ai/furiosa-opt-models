@@ -42,7 +42,7 @@ The shape of the API follows from four choices.
 |---|---|---|
 | Leaf operation | `ops/` | `Add`, `RmsNorm`, `Linear` |
 | Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Layers`, `Interleave` |
-| Model definition | `models/` | `mistral::Model`, `qwen3::Catalog` |
+| Model definition | `models/` | `mistral::Model`, `qwen3::CatalogBody` |
 
 - Only leaves touch hardware.
 - A leaf implements `Module<Args>` over only the operands it uses.

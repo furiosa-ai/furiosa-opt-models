@@ -8,7 +8,6 @@ mod cache;
 mod condition;
 mod denoiser;
 mod flight;
-mod kernel;
 mod layout;
 mod memory;
 pub(crate) mod metadata;
@@ -19,7 +18,8 @@ pub(crate) mod text;
 mod video;
 pub(crate) mod weights;
 
-pub(crate) use runtime::{Pipeline, Prepared};
+pub(crate) use runtime::Pipeline;
+pub(crate) use weights::Prepared;
 
 fn load_error_to_io(error: LoadError) -> std::io::Error {
     match error {

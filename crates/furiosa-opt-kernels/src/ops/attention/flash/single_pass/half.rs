@@ -8,9 +8,9 @@
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    Absorb, Accumulate, Agreed, AgreedTop, Attended, Calculate, Channel, Cluster, Decay, Duo, Head,
+    Absorb, Accumulate, Agreed, AgreedTop, Attended, Calculate, Channel, Cluster, Decay, Head,
     Landed, LoadScore, Maximum, Multiply, OnlineSoftmax, Peak, Product, Query, QuerySlices, Raise,
-    Ready, Register, Rows, Span, Sweep, Tail, Tokens, Trip, Unit, Visibility, Weigh, Whole,
+    Ready, Register, Rows, Span, Sweep, Trip, Unit, Visibility, Weigh,
 };
 use crate::Module;
 use crate::tensor::parallel::Chip;
@@ -23,7 +23,7 @@ type Slices = m![Rows / 512, HalfSpan / 32];
 type Copies = m![8, HalfSpan / 32];
 
 /// A unit's half span of keys or values in its query groups.
-pub(super) type Key<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![HalfSpan % 32, Head]>;
+type Key<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![HalfSpan % 32, Head]>;
 type Transposed<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![Channel, HalfSpan % 32]>;
 type KeyRegister<Chips = Chip> = TrfTensor<
     bf16,
@@ -43,87 +43,6 @@ type ValueRegister<Chips = Chip> = TrfTensor<
 >;
 type Scores<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![Rows % 512, HalfSpan % 32]>;
 type Seen<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![HalfSpan % 32]>;
-
-/// What a unit lands of its half span.
-pub(super) trait Halves<Pairs: AxisName>: Unit<Pairs> {
-    /// The first half of span `span`'s keys or values of unit `unit`'s pairs, in their query
-    /// groups.
-    fn half<Spans: AxisName, Chips: M>(
-        device: &mut Device,
-        tokens: &Tokens<Spans, Pairs, Chips>,
-        unit: usize,
-        span: usize,
-    ) -> Key<Chips>;
-}
-
-impl<Pairs: AxisName> Halves<Pairs> for Whole {
-    fn half<Spans: AxisName, Chips: M>(
-        device: &mut Device,
-        tokens: &Tokens<Spans, Pairs, Chips>,
-        pair: usize,
-        span: usize,
-    ) -> Key<Chips> {
-        let keys = tokens
-            .view()
-            .tile::<m![Pairs], 1, m![Pairs = 1 # Pairs, Duo, Spans, Span, Head]>(pair)
-            .tile::<m![Spans], 1, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, Span, Head]>(span)
-            .tile::<m![Span], { HalfSpan::SIZE }, m![
-                Pairs = 1 # Pairs,
-                Duo,
-                Spans = 1 # Spans,
-                Span = 1024 # Span,
-                Head
-            ]>(0);
-        // SAFETY: the tile's keys are the span's first half in order; only the axis is renamed.
-        let keys = unsafe {
-            keys.reshape::<Chips, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, HalfSpan # Span, Head]>()
-        };
-        let landed: DmTensor<bf16, Chips, Cluster, Copies, m![HalfSpan % 32, Head]> =
-            keys.to_dm(&mut device.tdma);
-        // SAFETY: every query group holds the same keys; only the broadcast axis is named.
-        unsafe { landed.reshape() }
-    }
-}
-
-impl<Pairs: AxisName> Halves<Pairs> for Tail {
-    fn half<Spans: AxisName, Chips: M>(
-        device: &mut Device,
-        tokens: &Tokens<Spans, Pairs, Chips>,
-        unit: usize,
-        span: usize,
-    ) -> Key<Chips> {
-        let pairs = tokens
-            .view()
-            .tile::<m![Pairs], 4, m![Pairs = 4 # Pairs, Duo, Spans, Span, Head]>(
-                (4 * unit).min(Pairs::SIZE - 4),
-            );
-        // SAFETY: pair p of the unit serves query rows p * 1024..; only the axis is renamed.
-        let pairs =
-            unsafe { pairs.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans, Span, Head]>() };
-        let keys = pairs
-            .tile::<m![Spans], 1, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, Span, Head]>(span)
-            .tile::<m![Span], { HalfSpan::SIZE }, m![
-                Rows / 1024 # Pairs,
-                Duo,
-                Spans = 1 # Spans,
-                Span = 1024 # Span,
-                Head
-            ]>(0);
-        // SAFETY: as for a whole unit's half.
-        let keys = unsafe {
-            keys.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, HalfSpan # Span, Head]>()
-        };
-        let landed: DmTensor<
-            bf16,
-            Chips,
-            Cluster,
-            m![Rows / 1024, 2, HalfSpan / 32],
-            m![HalfSpan % 32, Head],
-        > = keys.to_dm(&mut device.tdma);
-        // SAFETY: a pair's two query groups hold the same keys; only the broadcast axis is named.
-        unsafe { landed.reshape() }
-    }
-}
 
 struct Score<Chips: M>(KeyRegister<Chips>);
 
@@ -430,7 +349,7 @@ impl<
     Chips: M,
     const SCALE: usize,
     const HALF: bool,
-    U: Halves<Pairs>,
+    U: Unit<Pairs>,
     F: FnOnce(&mut Device) -> Landed<Chips>,
     S: FnOnce(&mut Device, &Attended<Chips>),
 >
@@ -455,8 +374,8 @@ impl<
         let scale = const { f32::from_bits(SCALE as u32) };
         // Trip live - 3: span live - 2's scores and span live - 3's values, landing the half.
         let half = (
-            U::half(device, key, unit, live - 1),
-            U::half(device, value, unit, live - 1),
+            U::tokens::<_, _, HalfSpan, 32, { HalfSpan::SIZE }>(device, key, unit, live - 1),
+            U::tokens::<_, _, HalfSpan, 32, { HalfSpan::SIZE }>(device, value, unit, live - 1),
         );
         let Trip {
             score,

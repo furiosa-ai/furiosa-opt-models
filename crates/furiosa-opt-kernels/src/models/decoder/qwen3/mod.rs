@@ -1,9 +1,9 @@
-//! Qwen3, by published size: the [`Catalog`] binding over a [`Size`] and the [`Form`] of the
+//! Qwen3, by published size: the [`CatalogBody`] binding over a [`Size`] and the [`Form`] of the
 //! projections, whose roots a launch runs, e.g. `launch::Model<Size<"0.6B">, form::Affine>`.
 //!
 //! - A size's [`Geometry`] is what its checkpoints declare; its [`Decode`] is how a call of it is
 //!   compiled today, the context it serves included.
-//! - [`Catalog`] is the one binding of `Qwen3ForCausalLM` every projection form instantiates: a
+//! - [`CatalogBody`] is the one body of `Qwen3ForCausalLM` every projection form instantiates: a
 //!   [`Form`] chooses only the six projection weights, BF16 dense matrices, channel-scaled E4M3 or
 //!   block-scaled E4M3.
 //! - A size's [`Front`] is whether its family normalizes each query and key head; Llama's sizes
@@ -324,10 +324,9 @@ pub type Qwen3Model<
 
 /// What the one catalog binding is generic over, private to Qwen3.
 mod catalog {
-    /// The catalog binding and body of `ModelSize` in `Projection` form, with `Element` rotary
-    /// values over `Mem`, at the layer count the size's layer array holds.
+    /// The catalog binding's body of `ModelSize` in `Projection` form, with `Element` rotary values
+    /// over `Mem`, at the layer count the size's layer array holds.
     pub trait Depth<ModelSize, Projection, Element, Mem> {
-        type Catalog;
         type Body;
     }
 }
@@ -438,16 +437,11 @@ impl<
 where
     swiglu::Down<Intermediate<ModelSize>>: AxisName,
 {
-    type Catalog = Bound<ModelSize, Projection, Element, Mem, N>;
     type Body = Bound<ModelSize, Projection, Element, Mem, N>::Body;
 }
 
-/// The catalog binding of `ModelSize` in `Projection` form, with `Element` rotary values over
-/// memory `Mem`.
-pub type Catalog<ModelSize, Projection, Element, Mem> =
-    <<ModelSize as Geometry>::Layers<()> as Depth<ModelSize, Projection, Element, Mem>>::Catalog;
-
-/// The catalog's body: the embedding, the layers and the final norm.
+/// The catalog binding's body of `ModelSize` in `Projection` form, with `Element` rotary values over
+/// memory `Mem`: the embedding, the layers and the final norm.
 pub type CatalogBody<ModelSize, Projection, Element, Mem> =
     <<ModelSize as Geometry>::Layers<()> as Depth<ModelSize, Projection, Element, Mem>>::Body;
 

@@ -4,7 +4,7 @@ use super::{Float, Registers, Rows, Segment, SpreadPacket, SpreadTime, Width, Wi
 use crate::Module;
 use crate::ops::index::packed::Timestep;
 use crate::ops::normalization::{Chunk, Spread};
-use crate::ops::vector::Silu as _;
+use crate::ops::vector;
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
@@ -206,8 +206,7 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sil
     /// Each window's `x * sigmoid(x)` in FP32, `x` held in the stash.
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
         Window::<S>::map(device, input, |device, input| {
-            Window::<S>::stream(&mut device.main, &input)
-                .vector_silu()
+            vector::silu(Window::<S>::stream(&mut device.main, &input))
                 .vector_widen_concat::<
                     m![{ Width<S> } % ({ Segment<S> }) / 8],
                     m![{ Width<S> } % 8],
@@ -275,7 +274,7 @@ impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Module<&'x Live<Spread<W,
         device: &mut Device,
         input: &'x Live<Spread<W, R, Chips>, R>,
     ) -> Self::Output {
-        let value = device
+        let stream = device
             .main
             .begin(input.value().view())
             .fetch::<SpreadTime<W, R>, SpreadPacket<W>>()
@@ -283,8 +282,8 @@ impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Module<&'x Live<Spread<W,
             .collect::<SpreadTime<W, R>, SpreadPacket<W>>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R, W % ({ Symbol<Chunk<W>> }) / 4], m![W % 4]>()
-            .vector_silu()
+            .vector_narrow_split::<m![R, W % ({ Symbol<Chunk<W>> }) / 4], m![W % 4]>();
+        let value = vector::silu(stream)
             .vector_widen_concat::<SpreadTime<W, R>, SpreadPacket<W>>()
             .vector_final()
             .cast::<bf16, m![W % 8 # 16]>()
@@ -305,15 +304,15 @@ impl<In: AxisName, Chips: M> Module<HbmTensorView<'_, f32, Chips, m![Timestep, I
     ) -> Self::Output {
         let in_dm: DmTensor<f32, Chips, m![2], m![1 # 256], m![Timestep, In]> =
             time.to_dm(&mut device.tdma);
-        device
+        let stream = device
             .main
             .begin(in_dm.view())
             .fetch::<m![Timestep, In / 8], m![In % 8]>()
             .collect::<m![Timestep, In / 8], m![In % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Timestep, In / 8, In % 8 / 4 % 2], m![In % 4]>()
-            .vector_silu()
+            .vector_narrow_split::<m![Timestep, In / 8, In % 8 / 4 % 2], m![In % 4]>();
+        vector::silu(stream)
             .vector_widen_concat::<m![Timestep, In / 8], m![In % 8]>()
             .vector_final()
             .cast::<bf16, m![In % 8 # 16]>()

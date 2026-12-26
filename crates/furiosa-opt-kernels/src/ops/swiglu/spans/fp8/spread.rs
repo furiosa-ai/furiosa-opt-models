@@ -1,5 +1,5 @@
 use super::*;
-use crate::ops::vector::RowQuantize;
+use crate::ops::vector;
 
 pub(super) type SpreadScale<Intermediate, Rows> = DmTensor<
     bf16,
@@ -35,7 +35,7 @@ impl<'a, Intermediate: AxisName, Rows: AxisName, const P: usize>
             product.view().reshape::<Chip, Cluster<Intermediate>, Slice<Intermediate, Rows>,
                 m![Panels, Rows % (Rows / 8), Intermediate % 64]>()
         };
-        context
+        let stream = context
             .main
             .begin(
                 spread
@@ -53,8 +53,8 @@ impl<'a, Intermediate: AxisName, Rows: AxisName, const P: usize>
             .vector_narrow_split::<
                 m![Rows % (Rows / 8), Intermediate % 64 / 4],
                 m![Intermediate % 4],
-            >()
-            .vector_row_scale::<Intermediate, m![Rows % (Rows / 8)]>()
+            >();
+        vector::row_scale::<Intermediate, m![Rows % (Rows / 8)], _, _, _, _, _, _>(stream)
             .vector_final()
             .cast::<bf16, m![1 # 16]>()
             .transpose::<m![Rows % (Rows / 8) / 4], m![Rows % 4 # 16]>()
@@ -154,7 +154,7 @@ impl<'a, Intermediate: AxisName, Rows: AxisName, const P: usize>
             product.view().reshape::<Chip, Cluster<Intermediate>, Slice<Intermediate, Rows>,
                 m![Panels, Rows % (Rows / 8), Intermediate % 64]>()
         };
-        context
+        let stream = context
             .main
             .begin(
                 spread
@@ -172,22 +172,22 @@ impl<'a, Intermediate: AxisName, Rows: AxisName, const P: usize>
             .vector_narrow_split::<
                 m![Rows % (Rows / 8), Intermediate % 64 / 4],
                 m![Intermediate % 4],
-            >()
-            .vector_quantize::<
-                m![Rows % (Rows / 8), Intermediate % 64 / 8],
-                m![Intermediate % 8],
-                _,
-            >(&scale)
-            .commit_view(
-                quantized
-                    .view_mut()
-                    .tile::<
-                        m![Panels],
-                        1,
-                        m![Panels = 1 #{!} Panels, Rows % (Rows / 8), Intermediate % 64],
-                    >(
-                        P,
-                    ),
-            );
+            >();
+        vector::quantize::<
+            m![Rows % (Rows / 8), Intermediate % 64 / 8],
+            m![Intermediate % 8],
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(stream, &scale)
+        .commit_view(quantized.view_mut().tile::<m![Panels], 1, m![
+            Panels = 1 #{!} Panels,
+            Rows % (Rows / 8),
+            Intermediate % 64
+        ]>(P));
     }
 }

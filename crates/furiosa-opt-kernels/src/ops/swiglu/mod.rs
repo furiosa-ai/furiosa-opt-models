@@ -12,7 +12,7 @@ use crate::Begin;
 use crate::Module;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::SwiGlu;
-use crate::ops::vector::Silu as _;
+use crate::ops::vector;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
 
@@ -161,7 +161,7 @@ pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M
     device: &mut Device,
     gate: &DmTensor<bf16, Chips, Cluster, Slice, E>,
 ) -> DmTensor<bf16, Chips, Cluster, Slice, E> {
-    device
+    let stream = device
         .main
         .begin(gate.view())
         .fetch::<Time, m![O % 8]>()
@@ -169,8 +169,8 @@ pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M
         .collect::<Time, m![O % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<Narrow, m![O % 4]>()
-        .vector_silu()
+        .vector_narrow_split::<Narrow, m![O % 4]>();
+    vector::silu(stream)
         .vector_widen_concat::<Time, m![O % 8]>()
         .vector_final()
         .cast::<bf16, m![O % 8 # 16]>()

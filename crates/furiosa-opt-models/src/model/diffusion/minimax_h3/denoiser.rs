@@ -3,14 +3,14 @@
 use super::{
     cache, condition,
     flight::{self, Flight},
-    kernel, request,
+    request,
 };
 use crate::Hbm;
 use crate::checkpoint::borrow;
-use crate::model::diffusion::SharedDevice;
+use crate::model::{diffusion::SharedDevice, forward};
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    denoiser::{self as model, DEPTH},
+    denoiser::{self as model, DEPTH, launch as kernel},
     embeddings::{Chips, Latent, Patch, Width},
 };
 use furiosa_opt_kernels::tensor::axis::Rows;
@@ -129,7 +129,7 @@ impl<
                     (&Times, (&Video<V>, &Audio<A>), &Hidden<T>),
                     &request::Inputs<R, K, T, A, V>,
                 ),
-            )>::load(kernel::embed, device)
+            )>::load(forward, device)
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
@@ -138,7 +138,7 @@ impl<
                     (Hidden<R>, &kernel::EmbeddedTime),
                     &request::Inputs<R, K, T, A, V>,
                 ),
-            )>::load(kernel::block, device)
+            )>::load(forward, device)
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
@@ -147,7 +147,7 @@ impl<
                     (&Hidden<R>, &kernel::EmbeddedTime),
                     &request::Inputs<R, K, T, A, V>,
                 ),
-            )>::load(kernel::heads, device)
+            )>::load(forward, device)
             .map_err(io::Error::other)?;
             cache::prime::<R, K, T, A, V>(device)
         })?;
@@ -237,7 +237,7 @@ impl<
                 flight::submit_into(
                     device,
                     kernel::Embed { model: &model },
-                    kernel::embed,
+                    forward,
                     (
                         (timesteps, (video, audio), &state.text.rows),
                         &state.request.inputs,
@@ -272,7 +272,7 @@ impl<
                     flight::submit_into(
                         device,
                         kernel::Block { model: &model },
-                        kernel::block,
+                        forward,
                         ((input, &time), &state.request.inputs),
                         &mut output,
                     )?
@@ -308,7 +308,7 @@ impl<
                     kernel::Heads {
                         model: model.readout(),
                     },
-                    kernel::heads,
+                    forward,
                     ((&input, &time), &state.request.inputs),
                     &mut output,
                 )?;

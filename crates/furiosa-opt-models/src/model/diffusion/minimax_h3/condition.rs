@@ -1,16 +1,16 @@
 //! Request-level conditioning with separate projection, refiner-layer and final-norm launches.
 //! Runtime prompt padding and distribution supply chip-local text rows for denoising.
 
-use super::{
-    flight::{self, Flight},
-    kernel,
-};
+use super::flight::{self, Flight};
 use crate::Hbm;
 use crate::checkpoint::borrow;
-use crate::model::diffusion::{SharedDevice, block_on};
+use crate::model::{
+    diffusion::{SharedDevice, block_on},
+    forward,
+};
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    denoiser::Denoiser,
+    denoiser::{Denoiser, launch as kernel},
     embeddings::{self, Chips, Condition as Encoded, Width},
     packing::{Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Plan},
     transformer,
@@ -62,7 +62,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                     &RowStorage<Encoded, bf16, Chips>,
                     &HbmTensor<i32, Chips, m![{ Symbol<Span<N, N>> }]>,
                 ),
-            )>::load(kernel::condition, device)
+            )>::load(forward, device)
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
@@ -74,11 +74,10 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                         &flash::KeyCount<RefinerKeys, Chips>,
                     ),
                 ),
-            )>::load(kernel::refine, device)
+            )>::load(forward, device)
             .map_err(io::Error::other)?;
             Loadable::<(&mut Device, &kernel::RefinerNorm<'_, '_>, &Hidden<N>)>::load(
-                kernel::refine_norm,
-                device,
+                forward, device,
             )
             .map_err(io::Error::other)?;
             Ok(())
@@ -115,7 +114,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 flight::submit_into(
                     device,
                     kernel::Condition { model: &model },
-                    kernel::condition,
+                    forward,
                     (&work.metadata.rows, &work.metadata.offsets),
                     &mut output,
                 )?
@@ -133,7 +132,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                     flight::submit_into(
                         device,
                         kernel::RefinerLayer { model: &model },
-                        kernel::refine,
+                        forward,
                         (input, (&work.metadata.visible, &work.metadata.bound)),
                         &mut output,
                     )?
@@ -151,7 +150,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 let accepted = flight::submit_into(
                     device,
                     kernel::RefinerNorm { model: &model },
-                    kernel::refine_norm,
+                    forward,
                     &input,
                     &mut output,
                 )?;

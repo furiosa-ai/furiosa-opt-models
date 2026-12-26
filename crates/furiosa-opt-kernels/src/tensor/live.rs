@@ -91,24 +91,28 @@ impl<X, R: AxisName, B: AxisName> BlockPrefix<X, R, B> {
     }
 }
 
-/// A nonempty, evenly spaced range of fixed row extents, including both endpoints.
-/// A caller supplies this type once for its envelope.
-pub trait Extents {
-    /// The smallest extent.
-    type First: AxisName;
-    /// The largest extent.
-    type Last: AxisName;
-    /// The positive row increment between extents.
-    type Step: AxisName;
-}
-
-/// Fixed row extents from `First` through `Last` in increments of `Step`.
+/// A nonempty, evenly spaced range of fixed row extents: from `First` through `Last`, both
+/// included, in increments of `Step`. A caller supplies this type once for its envelope.
 pub struct ExtentRange<First, Last, Step>(PhantomData<(First, Last, Step)>);
 
-impl<First: AxisName, Last: AxisName, Step: AxisName> Extents for ExtentRange<First, Last, Step> {
-    type First = First;
-    type Last = Last;
-    type Step = Step;
+impl<First: AxisName, Last: AxisName, Step: AxisName> ExtentRange<First, Last, Step> {
+    /// Whether every extent is a whole number of `B`-row blocks within capacity `R`.
+    const fn fits<R: AxisName, B: AxisName>() -> bool {
+        B::SIZE > 0
+            && R::SIZE.is_multiple_of(B::SIZE)
+            && R::SIZE / B::SIZE <= i32::MAX as usize
+            && First::SIZE > 0
+            && First::SIZE <= Last::SIZE
+            && Last::SIZE <= R::SIZE
+            && First::SIZE.is_multiple_of(B::SIZE)
+            && Step::SIZE > 0
+            && Step::SIZE.is_multiple_of(B::SIZE)
+            && (Last::SIZE - First::SIZE).is_multiple_of(Step::SIZE)
+    }
+
+    const fn contains(rows: usize) -> bool {
+        rows >= First::SIZE && rows <= Last::SIZE && (rows - First::SIZE).is_multiple_of(Step::SIZE)
+    }
 }
 
 /// The next fixed extent in a checked range.
@@ -127,11 +131,13 @@ pub struct PrefixPlan<X, R, G, B> {
     extents: PhantomData<G>,
 }
 
-impl<R: AxisName, G: Extents, B: AxisName> PrefixPlan<(), R, G, B> {
+impl<R: AxisName, First: AxisName, Last: AxisName, Step: AxisName, B: AxisName>
+    PrefixPlan<(), R, ExtentRange<First, Last, Step>, B>
+{
     /// Refuse work outside the fixed extent set before allocating device metadata.
     pub fn new(prefix: BlockPrefix<(), R, B>) -> io::Result<Self> {
-        const { assert!(valid::<R, G, B>()) };
-        if !contains::<G>(prefix.rows()) {
+        const { assert!(ExtentRange::<First, Last, Step>::fits::<R, B>()) };
+        if !ExtentRange::<First, Last, Step>::contains(prefix.rows()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "prefix work is not one of the fixed extents",
@@ -144,7 +150,7 @@ impl<R: AxisName, G: Extents, B: AxisName> PrefixPlan<(), R, G, B> {
     }
 }
 
-impl<X, R: AxisName, G: Extents, B: AxisName> PrefixPlan<X, R, G, B> {
+impl<X, R: AxisName, G, B: AxisName> PrefixPlan<X, R, G, B> {
     /// Borrow the same bounded, aligned block prefix.
     pub fn prefix(&self) -> &BlockPrefix<X, R, B> {
         &self.prefix
@@ -166,7 +172,7 @@ pub struct PrefixInputs<R, G, B, Chips: M> {
     shape: PhantomData<(R, G, B)>,
 }
 
-impl<R: AxisName, G: Extents, B: AxisName, Chips: M> PrefixInputs<R, G, B, Chips> {
+impl<R: AxisName, G, B: AxisName, Chips: M> PrefixInputs<R, G, B, Chips> {
     /// Upload the checked block count once; its immutable owner must outlive every reader.
     pub async fn upload(device: &mut Device, plan: &PrefixPlan<(), R, G, B>) -> io::Result<Self> {
         let count = HostTensor::<i32, m![1]>::from_vec([plan.prefix.blocks() as i32])
@@ -424,25 +430,6 @@ pub(crate) trait Spill<D, R, T> {
 /// in tiles of `W` from the first live row.
 pub(crate) trait OnTile<D, W> {
     fn run(&mut self, context: &mut D, index: usize);
-}
-
-const fn valid<R: AxisName, G: Extents, B: AxisName>() -> bool {
-    B::SIZE > 0
-        && R::SIZE.is_multiple_of(B::SIZE)
-        && R::SIZE / B::SIZE <= i32::MAX as usize
-        && G::First::SIZE > 0
-        && G::First::SIZE <= G::Last::SIZE
-        && G::Last::SIZE <= R::SIZE
-        && G::First::SIZE.is_multiple_of(B::SIZE)
-        && G::Step::SIZE > 0
-        && G::Step::SIZE.is_multiple_of(B::SIZE)
-        && (G::Last::SIZE - G::First::SIZE).is_multiple_of(G::Step::SIZE)
-}
-
-const fn contains<G: Extents>(rows: usize) -> bool {
-    rows >= G::First::SIZE
-        && rows <= G::Last::SIZE
-        && (rows - G::First::SIZE).is_multiple_of(G::Step::SIZE)
 }
 
 #[cfg(test)]
