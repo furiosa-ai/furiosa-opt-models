@@ -10,7 +10,6 @@ use crate::ops::{
     pointwise::{activation::Gelu, cast::Convert as Cast},
 };
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 /// Selected encoder depth with the class-token row removed.
 #[derive(DeviceSend)]
@@ -96,6 +95,3 @@ axes![
     Intermediate = 4096,
     Heads = 16,
 ];
-
-/// `layer_norm_eps` of the tower's norms.
-const EPSILON: f32 = 1e-5;

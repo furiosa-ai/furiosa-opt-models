@@ -1,7 +1,7 @@
 //! One chip's Wan feed-forward residual, and the NVFP4 restoration under a tensor scale, against
 //! FP64 host execution over synthetic weights.
 
-#![feature(register_tool, proc_macro_hygiene, stmt_expr_attributes)]
+#![feature(register_tool, proc_macro_hygiene)]
 #![register_tool(furiosa_opt)]
 
 #[path = "../minimax_h3_v2_choice/trace.rs"]

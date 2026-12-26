@@ -3,10 +3,9 @@
 pub use readout::Selected;
 
 use crate::Module;
-use crate::ops::embedding::Embedding;
 use crate::ops::index::gather::{self, Rows};
 use crate::ops::index::scatter::Store;
-use crate::ops::linear::affine::{self, COLUMNS};
+use crate::ops::linear::affine::{self};
 use crate::ops::linear::stream::{Columns, ToDm};
 use crate::ops::linear::{Affine, Biased};
 use crate::ops::normalization::span::Span;

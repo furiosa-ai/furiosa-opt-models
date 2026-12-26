@@ -9,18 +9,13 @@
 pub use checkpoint::Checkpoint;
 pub use error::LoadError;
 
-use std::sync::Arc;
-
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
-use furiosa_opt_std::prelude::{Device, HostTensor, M, MaterializableScalar};
+use furiosa_opt_std::prelude::{Device, M, MaterializableScalar};
 
-pub(crate) use leaf::{
-    TieCache, alias_hbm, hbm_to_host, host_to_hbm, lay_out, map_source, map_stacked_sources,
-    write_hbm,
-};
+pub(crate) use leaf::{host_to_hbm, lay_out};
 pub(crate) use loader::Loader;
 
-use crate::tensor::{Delta, Host, Source, Storage};
+use crate::tensor::{Delta, Host, Storage};
 
 mod checkpoint;
 mod error;
@@ -182,22 +177,9 @@ pub(crate) fn load_at<T: Load>(checkpoint: &Checkpoint, scope: &str) -> Result<T
     Loader::new(checkpoint).field("", scope, |l| l.strict(T::load))
 }
 
-/// Stage 1: parses a partial `delta` checkpoint into `T` (e.g. `Model<Delta>`).
-pub(crate) fn load_delta<T: Load>(delta: &Checkpoint) -> Result<T, LoadError> {
-    delta.load_delta()
-}
-
 /// Stage 1: parses a partial `delta` checkpoint under prefix `scope` into `T`.
 pub(crate) fn load_delta_at<T: Load>(delta: &Checkpoint, scope: &str) -> Result<T, LoadError> {
     Loader::delta(delta).field("", scope, |l| l.strict(T::load))
-}
-
-/// Applies a custom Stage-2 [`LeafOp`] across every leaf of `from`.
-pub(crate) fn map_leaves<'a, T: Tree, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-    from: &'a T::In<From>,
-    op: &mut O,
-) -> Result<T::In<To>, LoadError> {
-    T::map::<From, To, O>(from, op, &mut Path::default())
 }
 
 /// Stage 2: materializes `Storage` leaves into shared `Host` tensors (`Arc<HostTensor>`).
@@ -251,24 +233,6 @@ pub(crate) fn borrow<'a, T: Tree>(tree: &'a T::In<Hbm>) -> T::In<&'a Hbm> {
         .expect("borrowing leaves is infallible")
 }
 
-/// Stage 2: borrows every `Host` leaf in `tree` as `T<&Host>`.
-pub(crate) fn borrow_host<'a, T: Tree>(tree: &'a T::In<Host>) -> T::In<&'a Host> {
-    T::map::<Host, &'a Host, _>(tree, &mut leaf::BorrowHostOp, &mut Path::default())
-        .expect("borrowing host leaves is infallible")
-}
-
-/// Stage 2: aliases every `Hbm` leaf in `tree` in O(1).
-pub(crate) fn clone_hbm<T: Tree>(tree: &T::In<Hbm>) -> T::In<Hbm> {
-    T::map::<Hbm, Hbm, _>(tree, &mut leaf::CloneHbmOp, &mut Path::default())
-        .expect("aliasing HBM leaves is infallible")
-}
-
-/// Stage 2: clones every `Host` leaf's [`Arc`] in O(1).
-pub(crate) fn clone_host<T: Tree>(tree: &T::In<Host>) -> T::In<Host> {
-    T::map::<Host, Host, _>(tree, &mut leaf::CloneHostOp, &mut Path::default())
-        .expect("cloning host leaves is infallible")
-}
-
 /// Stage 2: zips `Hbm` leaves with a parsed `Delta` (`Some` uploads, `None` aliases O(1)).
 pub(crate) fn replace<T: Tree>(
     base: &T::In<Hbm>,
@@ -306,19 +270,6 @@ pub(crate) fn overwrite<T: Tree>(
         target,
         delta,
         &mut leaf::OverwriteHbm::new(device),
-        &mut Path::default(),
-    )
-}
-
-/// Stage 2: replaces `Some` leaves from `delta` in `target`'s `Host` tree in place.
-pub(crate) fn overwrite_host<T: Tree>(
-    target: &mut T::In<Host>,
-    delta: &T::In<Delta>,
-) -> Result<(), LoadError> {
-    T::overwrite::<Host, Delta, _>(
-        target,
-        delta,
-        &mut leaf::OverwriteHost::default(),
         &mut Path::default(),
     )
 }

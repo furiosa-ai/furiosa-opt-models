@@ -15,7 +15,7 @@
 //! Numerics: `lora_A x` rounds to BF16, the selection keeps or zeroes it exactly, `lora_B` of it
 //! rounds to BF16, and its sum with the projection's BF16 output rounds once.
 
-use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
+use std::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 

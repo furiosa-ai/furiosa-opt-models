@@ -972,7 +972,6 @@ pub(crate) struct RowConfig {
     pub(crate) parts: usize,
     /// Outputs one slice holds after the reduction, for each of its rows.
     pub(crate) kept: usize,
-    pub(crate) passes: usize,
 }
 
 /// The row tile of `(input, output)` at a cluster's rows of `rows`, checked against the register,
@@ -980,11 +979,7 @@ pub(crate) struct RowConfig {
 impl RowConfig {
     pub(crate) const fn new(input: usize, output: usize, rows: usize) -> Self {
         let (parts, kept, passes) = row_tile(input, output, half(rows));
-        let tiling = RowConfig {
-            parts,
-            kept,
-            passes,
-        };
+        let tiling = RowConfig { parts, kept };
         let chunk = input / parts;
         let outputs = tiling.outputs(rows);
         assert!(input.is_multiple_of(parts) && chunk.is_multiple_of(4));

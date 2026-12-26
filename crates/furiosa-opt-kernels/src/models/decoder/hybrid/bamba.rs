@@ -7,7 +7,7 @@
 
 use crate::Module;
 use crate::models::Scalar;
-use crate::models::decoder::attention::{Chunks, Geometry};
+use crate::models::decoder::attention::Geometry;
 use crate::models::decoder::recurrent::mamba::{self, Ids, Rows};
 use crate::models::decoder::recurrent::mamba2;
 use crate::modules::attention;
@@ -16,10 +16,7 @@ use crate::modules::recurrent::GateFirst;
 use crate::modules::{feedforward::glu::Glu, language, transformer};
 use crate::ops::{
     self,
-    attention::{
-        geometry::{QueryGroups, QueryWidth},
-        gqa,
-    },
+    attention::geometry::{QueryGroups, QueryWidth},
     embedding::Lookup,
     index::{
         gather::{Gather, RowStorage},
@@ -37,7 +34,7 @@ use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use nine_billion::Kernel;
 use nine_billion::*;
-use std::{borrow::BorrowMut, io, marker::PhantomData};
+use std::{borrow::BorrowMut, marker::PhantomData};
 
 pub type Model = language::Readout<Body<Function>, mamba::Head<Width, Vocabulary>>;
 

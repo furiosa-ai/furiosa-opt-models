@@ -26,7 +26,6 @@ use crate::ops::{
 use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
-use std::io;
 use std::marker::PhantomData;
 
 pub type Model<

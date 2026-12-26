@@ -378,28 +378,6 @@ impl Layout {
         }
     }
 
-    pub(super) fn check_act<Rows: ConstMapping, DstElem: ConstMapping>() {
-        const {
-            let dst_out = DstElem::SIZE / Rows::SIZE;
-            let out_major = matches!(
-                DstElem::MAP.try_split_tail(Rows::SIZE),
-                Some((_, tail)) if tail.eq(Rows::MAP)
-            );
-            let row_major = matches!(
-                DstElem::MAP.try_split_tail(dst_out),
-                Some((head, _)) if head.eq(Rows::MAP)
-            );
-            assert!(
-                out_major || row_major,
-                "Act-in-TRF DstElem must be [DstOut, Rows] or [Rows, DstOut]"
-            );
-            assert!(
-                out_major || dst_out.is_multiple_of(LANES),
-                "Act-in-TRF row-major [Rows, DstOut] requires DstOut divisible by 8"
-            );
-        }
-    }
-
     pub(super) const fn act_out_major<Lane: ConstMapping, DstElem: ConstMapping>() -> bool {
         matches!(
             DstElem::MAP.try_split_tail(Lane::SIZE),
@@ -471,20 +449,6 @@ impl Layout {
             }
             None => false,
         }
-    }
-
-    pub(super) const fn act_transpose<
-        DstD: ContractScalar,
-        TrfRows: ConstMapping,
-        Lane: ConstMapping,
-        DstElem: ConstMapping,
-    >() -> bool {
-        let rows = TrfRows::SIZE * Lane::SIZE;
-        let out_major = matches!(
-            DstElem::MAP.try_split_tail(rows),
-            Some((_, tail)) if tail.eq(TrfRows::MAP.concat(Lane::MAP))
-        );
-        !out_major && TrfRows::SIZE > DstD::FUSED_MAX_INNER
     }
 
     pub(super) const fn scatter_transpose<

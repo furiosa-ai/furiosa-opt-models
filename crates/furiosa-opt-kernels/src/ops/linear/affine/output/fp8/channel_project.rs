@@ -224,62 +224,6 @@ where
     }
 }
 
-impl<H: AxisName, Q: AxisName> channel::Stored<H, Q> {
-    /// Consume the same prefetched weights with token rows in TRF on an items-only launch.
-    pub(crate) fn decode_span<
-        Capacity: AxisName,
-        Reach: AxisName,
-        KvHeads: AxisName,
-        Groups: AxisName,
-        Head: AxisName,
-        T,
-        A,
-    >(
-        &self,
-        device: &mut Device,
-        landed: &Landed<H, Q, Span, f32, bf16>,
-        attended: &Attended<Reach, KvHeads, Groups, Head>,
-        tile: Live<(), Capacity>,
-        resident: &crate::ops::attention::full::paged::SingleRow<Q>,
-        use_resident: bool,
-        after_rows: impl FnOnce(&mut Device) -> T,
-        after_first: impl FnOnce(&mut Device) -> A,
-    ) -> (T, A, Owned<H, Span>) {
-        use crate::ops::attention::full::paged::{OPhysical, OSlot};
-        let input = if use_resident {
-            let source = resident
-                .view()
-                .slice_tile::<m![OPhysical], 1, m![OPhysical=1 # 256]>(0)
-                .tile::<m![OSlot], 1, m![OSlot=1 # 2,Q % 2048]>(0);
-            // Only wave zero, column zero and the first token slice contain this row.
-            let source =
-                unsafe { source.reshape::<Chip, m![Q / 2048], m![1 # 256], m![1 # 2,Q % 2048]>() };
-            let mut input = InDm::<H, Q, Span>::new();
-            source.to_dm_view(&mut device.tdma,input.view_mut()
-               .slice_tile::<m![Span / (Span / 4)],1,m![H / 1024,Span / (Span / 4)=1 #{!} 4,Q % 2048 / 128]>(0)
-               .tile::<m![Span % (Span / 4)],1,m![Span % (Span / 4)=1 #{!} 128,Q % 128]>(0));
-            input
-        } else {
-            input_rows::<H, Q, _, _, _, _, _>(device, attended, tile)
-        };
-        let residual = after_rows(device);
-        let rows = tile.rows();
-        let waves = (rows + 31) / 32;
-        let (weight, channels) = &landed.staged.weight;
-        let (source, scales) = channel::quantize(device, &input, rows);
-        let mut partial = channel::DecodePartial::new();
-        channel::decode_wave(device, weight, &source, &mut partial, 0, rows.min(256));
-        let ahead = after_first(device);
-        if rows > 256 {
-            channel::decode_wave(device, weight, &source, &mut partial, 8, rows - 256);
-        }
-        let scales = Module::forward(&scale::Gather::<m![8]>(PhantomData), &mut *device, &scales);
-        let partial = scale::decode(device, &partial, &scales, channels, waves);
-        let halves = exchange_halves(device, &partial, rows, waves);
-        (residual, ahead, sum_halves(device, Some(halves), rows))
-    }
-}
-
 fn input_rows<
     H: AxisName,
     Q: AxisName,

@@ -163,6 +163,10 @@ impl<KvHeads: AxisName> AxisName for LocalHeads<KvHeads> {
 /// [`LocalHeads`] as a mapping a KV head's coordinates divide by.
 type Local<KvHeads> = Symbol<LocalHeads<KvHeads>>;
 
+#[allow(
+    dead_code,
+    reason = "the lint misses uses of inherent associated types"
+)]
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
     /// The cluster of each KV head, the first one only for a single head.
     type ItemCluster = m![KvHeads / ({ Local<KvHeads> }) # 2];
@@ -771,11 +775,6 @@ pub(crate) mod tests {
     }
 }
 
-impl<S> Shape<S> {
-    pub(crate) fn single_wide(&self) -> bool {
-        self.packed.waves == 0 && self.wide.waves == 1 && self.wide.merges == 0
-    }
-}
 #[derive(Clone, Debug)]
 pub struct ReachRows<Rows>(PhantomData<Rows>);
 
@@ -1108,35 +1107,5 @@ impl<
         };
         // SAFETY: aliasing drops only the trailing sink rows beyond `Rows`.
         unsafe { out_pad.view().alias() }
-    }
-}
-
-impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
-    Items<KvHeads, G, Head, Waves>
-{
-    pub(crate) fn capture<Q: AxisName, Rows: AxisName, H, S>(
-        &self,
-        dev: &mut Device,
-        attention: &Attention<KvHeads, G, Head>,
-        query: &HeadRows<Rows, KvHeads, G, Head>,
-        attended: &mut HeadRows<Rows, KvHeads, G, Head>,
-        plan: Shape,
-        pool: (&Gather, Layer<&Blocks<KvHeads, Head>>),
-        boundary: (&H, &mut S),
-    ) -> super::super::SingleRow<Q>
-    where
-        H: for<'s> Module<&'s mut S, Output = ()>,
-    {
-        const {
-            assert!(G::SIZE == 4 && KvHeads::SIZE == 8 && Head::SIZE == 128 && Q::SIZE == 4096);
-        }
-        let rounded = attention.run_wide::<Waves, Rows, Rows, Chip, bf16, WideTime64, H, S, true>(
-            dev,
-            (query, attended),
-            (&self.wide, plan.wide, pool),
-            (boundary.0, boundary.1, 1),
-        );
-        // All physical slices keep their own column; row zero lives on physical slice zero.
-        unsafe { rounded.reshape() }
     }
 }

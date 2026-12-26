@@ -368,6 +368,10 @@ impl ItemKvScalar for f8e4m3 {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "the lint misses uses of inherent associated types"
+)]
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
     /// A tensor of every token slice `S` of a cluster's columns, `E` its elements.
     pub(super) type ItemDm<S: M, D: Scalar, E: M, Chips: M> =

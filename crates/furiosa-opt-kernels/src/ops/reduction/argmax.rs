@@ -9,7 +9,6 @@ use crate::tensor::{axis::Single, mapping::BroadcastClusters as Cluster, paralle
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HostBuffer;
 
 /// Max-reduce nonnegative weights into zero-initialized output bins.
 /// An index of -1 excludes that row; other indices must be in 0..Bins::SIZE.

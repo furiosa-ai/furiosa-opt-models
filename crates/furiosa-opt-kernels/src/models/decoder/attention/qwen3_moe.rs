@@ -8,7 +8,7 @@
 
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::attention::{
-    Chunks, Geometry,
+    Geometry,
     mixtral::{DbrxForCausalLM, NormalizedRouter, RowHead},
 };
 use crate::modules::feedforward::moe::Reduce;
@@ -22,7 +22,7 @@ use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply::Multiply;
 use crate::ops::rotary::Rotary;
 use crate::ops::{
-    attention::{geometry, gqa::Cache},
+    attention::geometry,
     linear::{Affine, Experts},
     normalization::RmsNorm,
     swiglu,
@@ -32,7 +32,7 @@ use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 
 pub type Model<
     H = Hidden,

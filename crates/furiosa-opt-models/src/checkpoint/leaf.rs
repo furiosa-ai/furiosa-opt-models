@@ -171,44 +171,6 @@ impl TieCache {
     }
 }
 
-/// Materializes `source` through `build`, deduplicating tied leaves via `ties`.
-pub(crate) fn map_source<D, C, S, V>(
-    source: &Source<D, C, S>,
-    ties: &mut TieCache,
-    build: impl FnOnce(HostTensor<D, m![{ C }, { S }]>) -> Result<V, LoadError>,
-) -> Result<V, LoadError>
-where
-    D: MaterializableScalar,
-    C: M + 'static,
-    S: M + 'static,
-    V: Clone + 'static,
-{
-    match source.tie_group() {
-        Some(group) => ties.get_or_try_init(group, || build(source.read()?)),
-        None => build(source.read()?),
-    }
-}
-
-/// Materializes an `N`-layer stack of [`Source`] leaves one layer at a time through `build`.
-pub(crate) fn map_stacked_sources<D, C, S, V, const N: usize>(
-    sources: &[Source<D, C, S>; N],
-    ties: &mut TieCache,
-    mut build: impl FnMut(usize, HostTensor<D, m![{ C }, { S }]>) -> Result<V, LoadError>,
-) -> Result<[V; N], LoadError>
-where
-    D: MaterializableScalar,
-    C: M + 'static,
-    S: M + 'static,
-    V: Clone + 'static,
-{
-    let built = sources
-        .iter()
-        .enumerate()
-        .map(|(layer, source)| map_source(source, ties, |host| build(layer, host)))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(built.try_into().ok().expect("one value per layer"))
-}
-
 /// Uploads `host` into a fresh HBM allocation on `device`.
 pub(crate) fn host_to_hbm<D: MaterializableScalar, C: M, S: M>(
     host: &HostTensor<D, m![{ C }, { S }]>,
@@ -520,66 +482,6 @@ impl<'a> LeafOp<'a, Hbm, &'a Hbm> for BorrowOp {
     }
 }
 
-pub(super) struct BorrowHostOp;
-
-impl<'a> LeafOp<'a, Host, &'a Host> for BorrowHostOp {
-    fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &mut self,
-        from: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
-        _: &Path,
-    ) -> Result<&'a Arc<HostTensor<D, m![{ C }, { S }]>>, LoadError> {
-        Ok(from)
-    }
-
-    fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
-        &mut self,
-        from: &'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
-        _: &Path,
-    ) -> Result<&'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N], LoadError> {
-        Ok(from)
-    }
-}
-
-pub(super) struct CloneHbmOp;
-
-impl<'a> LeafOp<'a, Hbm, Hbm> for CloneHbmOp {
-    fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &mut self,
-        from: &'a HbmTensor<D, C, S>,
-        _: &Path,
-    ) -> Result<HbmTensor<D, C, S>, LoadError> {
-        Ok(alias_hbm(from))
-    }
-
-    fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
-        &mut self,
-        from: &'a StackedTensor<D, C, S, N>,
-        _: &Path,
-    ) -> Result<StackedTensor<D, C, S, N>, LoadError> {
-        Ok(StackedTensor::from_backing(from.backing()))
-    }
-}
-
-pub(super) struct CloneHostOp;
-
-impl<'a> LeafOp<'a, Host, Host> for CloneHostOp {
-    fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &mut self,
-        from: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
-        _: &Path,
-    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, LoadError> {
-        Ok(Arc::clone(from))
-    }
-
-    fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
-        &mut self,
-        from: &'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
-        _: &Path,
-    ) -> Result<[Arc<HostTensor<D, m![{ C }, { S }]>>; N], LoadError> {
-        Ok(std::array::from_fn(|layer| Arc::clone(&from[layer])))
-    }
-}
-
 pub(super) struct ReplaceHbm<'d> {
     upload: StorageToHbm<'d>,
 }
@@ -720,39 +622,6 @@ impl<'a> OverwriteOp<'a, Hbm, Delta> for OverwriteHbm<'_> {
             let layer_path = path.layer(layer);
             let mut slice = stacked_slice::<D, C, S>(&backing, layer, bytes, &layer_path)?;
             source.write_hbm(&mut slice, self.device, &layer_path)?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-pub(super) struct OverwriteHost {
-    stage: StorageToHost,
-}
-
-impl<'a> OverwriteOp<'a, Host, Delta> for OverwriteHost {
-    fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &mut self,
-        target: &mut Arc<HostTensor<D, m![{ C }, { S }]>>,
-        patch: &'a Option<Source<D, C, S>>,
-        _: &Path,
-    ) -> Result<(), LoadError> {
-        if let Some(source) = patch {
-            *target = self.stage.materialize(source)?;
-        }
-        Ok(())
-    }
-
-    fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
-        &mut self,
-        target: &mut [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
-        patch: &'a [Option<Source<D, C, S>>; N],
-        _: &Path,
-    ) -> Result<(), LoadError> {
-        for (slot, delta) in target.iter_mut().zip(patch.iter()) {
-            if let Some(source) = delta {
-                *slot = self.stage.materialize(source)?;
-            }
         }
         Ok(())
     }

@@ -31,8 +31,6 @@ pub use gqa::items::{
     Waves, WideTime64, WideTime128,
 };
 
-pub(crate) use {Physical as OPhysical, Slot as OSlot};
-
 mod append;
 pub mod causal;
 pub mod chunks;
@@ -167,48 +165,6 @@ pub struct Retained<'a, Reach: AxisName, Heads: AxisName, Head: AxisName> {
 type Rows<Reach, Heads, Groups, Head> = HbmTensor<bf16, Chip, m![Reach, Heads, Groups, Head]>;
 
 axes![Physical = 256, Slot = 2];
-
-pub(crate) type SingleRow<Q> = DmTensor<bf16, Chip, m![Q / 2048], m![Physical], m![Slot, Q % 2048]>;
-impl<
-    Sequences: AxisName,
-    Heads: AxisName,
-    G: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    W: AxisName,
-    L: AxisName,
-> Context<'_, Sequences, Heads, G, Head, Waves, W, L>
-{
-    pub(crate) fn single_wide(&self) -> bool {
-        self.items.rows() == 1 && self.shape.single_wide() && self.chunks == 0
-    }
-    pub(crate) fn capture<Q: AxisName, Reach: AxisName, Scale: Copy + Into<f32>, H, S>(
-        &self,
-        dev: &mut Device,
-        att: &attention::Attention<PhantomData<(Heads, G, Head)>, Scale>,
-        query: &Rows<Reach, Heads, G, Head>,
-        history: &Retained<'_, Reach, Heads, Head>,
-        boundary: (&H, &mut S),
-        attended: &mut Rows<Reach, Heads, G, Head>,
-    ) -> SingleRow<Q>
-    where
-        H: for<'s> Module<&'s mut S, Output = ()>,
-    {
-        let att = attention::Attention {
-            heads: att.heads,
-            scale: att.scale.into(),
-        };
-        self.work.items.capture(
-            dev,
-            &att,
-            query,
-            attended,
-            self.shape,
-            (history.read, history.pool),
-            boundary,
-        )
-    }
-}
 
 struct Idle;
 

@@ -8,7 +8,6 @@ use crate::ops::pointwise::{Flat, add::Term};
 use crate::tensor::map::{ConstMap, ConstMapping};
 use crate::tensor::mapping::Packet;
 use core::borrow::Borrow;
-use core::f32::consts::FRAC_PI_2;
 use core::f32::consts::TAU;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -2984,13 +2983,12 @@ pub mod prefix {
 #[cfg(test)]
 mod frequencies {
     use super::PairFrequencies;
-    use super::tests::positioned;
+
     use crate::ops::attention::tests::Head;
-    use crate::tests::DEVICE;
+
     use furiosa_opt_std::prelude::*;
-    use furiosa_opt_std::runtime::launch;
+
     use std::io::ErrorKind;
-    use std::iter;
 
     /// A spectrum binds the FP32 frequency of each of its pairs, the first pair's too, from the
     /// largest to the smallest one FP32 holds, and its amplitude; another pair count, or a

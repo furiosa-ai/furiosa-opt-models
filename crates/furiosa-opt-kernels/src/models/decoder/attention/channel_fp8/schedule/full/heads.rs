@@ -9,7 +9,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::super::super::super::{HeadGain, head_gains, normalize_aside, projections};
 use super::super::super::{
-    ClQ, DEPTH, Groups, Hidden, HiddenHbm, KvHeads, KvWeight, QWeight, Reach, RotHbm, Stack,
+    ClQ, DEPTH, Groups, Hidden, HiddenHbm, KvHeads, QWeight, Reach, RotHbm, Stack,
 };
 use super::super::{map::*, tiled::pair::OWeightDm, whole::tile::*};
 use super::wave::*;

@@ -196,6 +196,10 @@ impl<Waves: AxisName, Chips: M, Time: AxisName> Tables<Waves, Chips, Time> {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "the lint misses uses of inherent associated types"
+)]
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
     /// An item tensor on the token slices of a cluster's 16 columns, `E` its elements.
     pub(super) type WideDm<D: Scalar, E: M, Chips: M> =

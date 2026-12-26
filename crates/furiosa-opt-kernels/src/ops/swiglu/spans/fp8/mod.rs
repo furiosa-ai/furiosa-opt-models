@@ -11,7 +11,6 @@ use crate::tensor::mapping;
 use crate::tensor::memory::{Hbm, Memory};
 use activation::*;
 use contract::*;
-use std::collections::VecDeque;
 
 use input::*;
 use spread::*;

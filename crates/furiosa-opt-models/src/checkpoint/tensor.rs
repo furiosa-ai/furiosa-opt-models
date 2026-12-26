@@ -100,18 +100,6 @@ impl Checkpoint {
         }))
     }
 
-    /// Validates the leaf at `loader`'s position against `E` without reading tensor values.
-    pub(crate) fn check<D: MaterializableScalar, S: M, E: M>(
-        &self,
-        loader: &mut Loader<'_>,
-    ) -> Result<(), LoadError> {
-        if loader.config_key().is_some() {
-            return self.host::<D, S, E>(loader).map(drop);
-        }
-        let (name, (dtype, shape)) = loader.header()?;
-        Self::admit::<D, S, E>(dtype, shape, &name).map(drop)
-    }
-
     fn config_host<D: MaterializableScalar, S: M, E: M>(
         value: f64,
         name: &str,

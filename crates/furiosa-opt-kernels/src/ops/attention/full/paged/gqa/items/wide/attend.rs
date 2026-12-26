@@ -49,43 +49,6 @@ where
             ((&H, &mut S), usize),
         ),
     ) {
-        self.run_wide::<Waves, QRows, ORows, Chips, Kv, Time, H, S, false>(
-            context,
-            (query, attended),
-            (items, shape, pool),
-            (boundary, state, guests),
-        );
-    }
-}
-
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
-    pub(in super::super) fn run_wide<
-        Waves: AxisName,
-        QRows: AxisName,
-        ORows: AxisName,
-        Chips: M + 'static,
-        Kv: attend::ItemKvScalar,
-        Time: AxisName,
-        H,
-        S,
-        const SINGLE: bool,
-    >(
-        &self,
-        context: &mut Device,
-        (query, attended): (
-            &HeadRows<QRows, KvHeads, Groups, Head, Chips>,
-            &mut HeadRows<ORows, KvHeads, Groups, Head, Chips>,
-        ),
-        (items, shape, pool): (
-            &Wide<KvHeads, Head, Waves, Chips, Time>,
-            Shape,
-            (&Gather, Layer<&Blocks<KvHeads, Head, Kv, Chips>>),
-        ),
-        (boundary, state, guests): (&H, &mut S, usize),
-    ) -> Self::WideRounded<Waves, Chips>
-    where
-        H: for<'s> Module<&'s mut S, Output = ()>,
-    {
         // Wave `wave`'s history, in flight.
         let history = |context: &mut Device, wave: usize| -> Self::WideInDm<Kv, Chips, Time> {
             let tables = &items.tables;
@@ -278,104 +241,91 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             let in_dm = history(context, 0);
             (rounded, queries, keys, limits, in_dm)
         };
-        if const { SINGLE } {
-            let (mut rounded, queries, keys, limits, in_dm) = setup(context);
-            boundary.forward(&mut *context, &mut *state);
-            attend(
-                context,
-                (shape, (&keys, &limits)),
-                ((&queries, &in_dm), 0),
-                &mut rounded,
+        let (any, rest) = (shape.waves.min(1), shape.waves.max(1) - 1);
+        for _ in 0..any {
+            let mut kept = (
+                <Self::WidePartials<Columns, Chips>>::new(),
+                <Self::WideScales<Columns, Chips>>::new(),
             );
-            rounded
-        } else {
-            let (any, rest) = (shape.waves.min(1), shape.waves.max(1) - 1);
-            for _ in 0..any {
-                let mut kept = (
-                    <Self::WidePartials<Columns, Chips>>::new(),
-                    <Self::WideScales<Columns, Chips>>::new(),
-                );
-                let (mut rounded, mut queries, keys, limits, mut in_dm) = setup(context);
-                let chain =
-                    |context: &mut Device,
-                     queries: &Self::WideQueries<Waves, Chips>,
-                     in_dm: &Self::WideInDm<Kv, Chips, Time>,
-                     (wave, rounded): (usize, &mut Self::WideRounded<Waves, Chips>)| {
-                        attend(
-                            context,
-                            (shape, (&keys, &limits)),
-                            ((queries, in_dm), wave),
-                            rounded,
-                        )
-                    };
-                // Two waves a trip into alternating buffers, each under the other's chain; a history
-                // issues once the last arrives, behind the next pair's queries or this pair's rows.
-                if const { Kv::SPLIT_LOOP } && shape.merges == 0 {
-                    for pair in 0..rest / 2 {
-                        let next = history(context, 2 * pair + 1);
-                        let _ = chain(context, &queries, &in_dm, (2 * pair, &mut rounded));
-                        to_dm(context, (&mut queries, pair + 1));
-                        in_dm = history(context, 2 * pair + 2);
-                        let _ = chain(context, &queries, &next, (2 * pair + 1, &mut rounded));
-                        store(context, pair, &rounded, attended.view_mut());
+            let (mut rounded, mut queries, keys, limits, mut in_dm) = setup(context);
+            let chain =
+                |context: &mut Device,
+                 queries: &Self::WideQueries<Waves, Chips>,
+                 in_dm: &Self::WideInDm<Kv, Chips, Time>,
+                 (wave, rounded): (usize, &mut Self::WideRounded<Waves, Chips>)| {
+                    attend(
+                        context,
+                        (shape, (&keys, &limits)),
+                        ((queries, in_dm), wave),
+                        rounded,
+                    )
+                };
+            // Two waves a trip into alternating buffers, each under the other's chain; a history
+            // issues once the last arrives, behind the next pair's queries or this pair's rows.
+            if const { Kv::SPLIT_LOOP } && shape.merges == 0 {
+                for pair in 0..rest / 2 {
+                    let next = history(context, 2 * pair + 1);
+                    let _ = chain(context, &queries, &in_dm, (2 * pair, &mut rounded));
+                    to_dm(context, (&mut queries, pair + 1));
+                    in_dm = history(context, 2 * pair + 2);
+                    let _ = chain(context, &queries, &next, (2 * pair + 1, &mut rounded));
+                    store(context, pair, &rounded, attended.view_mut());
+                }
+                for _ in 0..rest % 2 {
+                    let other = history(context, rest);
+                    let _ = chain(context, &queries, &in_dm, (rest - 1, &mut rounded));
+                    for _ in 0..guests {
+                        boundary.forward(&mut *context, &mut *state);
                     }
-                    for _ in 0..rest % 2 {
-                        let other = history(context, rest);
-                        let _ = chain(context, &queries, &in_dm, (rest - 1, &mut rounded));
-                        for _ in 0..guests {
-                            boundary.forward(&mut *context, &mut *state);
-                        }
-                        let _ = chain(context, &queries, &other, (rest, &mut rounded));
-                        store(context, rest / 2, &rounded, attended.view_mut());
+                    let _ = chain(context, &queries, &other, (rest, &mut rounded));
+                    store(context, rest / 2, &rounded, attended.view_mut());
+                }
+                for _ in 0..1 - rest % 2 {
+                    for _ in 0..guests {
+                        boundary.forward(&mut *context, &mut *state);
                     }
-                    for _ in 0..1 - rest % 2 {
-                        for _ in 0..guests {
-                            boundary.forward(&mut *context, &mut *state);
-                        }
-                        let _ = chain(context, &queries, &in_dm, (rest, &mut rounded));
-                        store(context, rest / 2, &rounded, attended.view_mut());
+                    let _ = chain(context, &queries, &in_dm, (rest, &mut rounded));
+                    store(context, rest / 2, &rounded, attended.view_mut());
+                }
+            } else {
+                for pair in 0..rest / 2 {
+                    let next = history(context, 2 * pair + 1);
+                    let first = chain(context, &queries, &in_dm, (2 * pair, &mut rounded));
+                    to_dm(context, (&mut queries, pair + 1));
+                    keep(context, 2 * pair, first, &mut kept);
+                    in_dm = history(context, 2 * pair + 2);
+                    let second = chain(context, &queries, &next, (2 * pair + 1, &mut rounded));
+                    store(context, pair, &rounded, attended.view_mut());
+                    keep(context, 2 * pair + 1, second, &mut kept);
+                }
+                // The weight queues behind the last wave's history and the stores issued before it: a
+                // store behind the weight would hold the chain that rounds into the stored rows.
+                for _ in 0..rest % 2 {
+                    let other = history(context, rest);
+                    let first = chain(context, &queries, &in_dm, (rest - 1, &mut rounded));
+                    keep(context, rest - 1, first, &mut kept);
+                    for _ in 0..guests {
+                        boundary.forward(&mut *context, &mut *state);
                     }
-                } else {
-                    for pair in 0..rest / 2 {
-                        let next = history(context, 2 * pair + 1);
-                        let first = chain(context, &queries, &in_dm, (2 * pair, &mut rounded));
-                        to_dm(context, (&mut queries, pair + 1));
-                        keep(context, 2 * pair, first, &mut kept);
-                        in_dm = history(context, 2 * pair + 2);
-                        let second = chain(context, &queries, &next, (2 * pair + 1, &mut rounded));
-                        store(context, pair, &rounded, attended.view_mut());
-                        keep(context, 2 * pair + 1, second, &mut kept);
+                    let second = chain(context, &queries, &other, (rest, &mut rounded));
+                    store(context, rest / 2, &rounded, attended.view_mut());
+                    keep(context, rest, second, &mut kept);
+                }
+                // A last wave alone: its pair's second wave is past the last, whose rows go to the
+                // sinks.
+                for _ in 0..1 - rest % 2 {
+                    for _ in 0..guests {
+                        boundary.forward(&mut *context, &mut *state);
                     }
-                    // The weight queues behind the last wave's history and the stores issued before it: a
-                    // store behind the weight would hold the chain that rounds into the stored rows.
-                    for _ in 0..rest % 2 {
-                        let other = history(context, rest);
-                        let first = chain(context, &queries, &in_dm, (rest - 1, &mut rounded));
-                        keep(context, rest - 1, first, &mut kept);
-                        for _ in 0..guests {
-                            boundary.forward(&mut *context, &mut *state);
-                        }
-                        let second = chain(context, &queries, &other, (rest, &mut rounded));
-                        store(context, rest / 2, &rounded, attended.view_mut());
-                        keep(context, rest, second, &mut kept);
-                    }
-                    // A last wave alone: its pair's second wave is past the last, whose rows go to the
-                    // sinks.
-                    for _ in 0..1 - rest % 2 {
-                        for _ in 0..guests {
-                            boundary.forward(&mut *context, &mut *state);
-                        }
-                        let only = chain(context, &queries, &in_dm, (rest, &mut rounded));
-                        store(context, rest / 2, &rounded, attended.view_mut());
-                        keep(context, rest, only, &mut kept);
-                    }
-                    for tile in 0..shape.merges {
-                        let merge = (&kept.0, &kept.1);
-                        self.forward(&mut *context, (items, merge, tile, attended.view_mut()));
-                    }
+                    let only = chain(context, &queries, &in_dm, (rest, &mut rounded));
+                    store(context, rest / 2, &rounded, attended.view_mut());
+                    keep(context, rest, only, &mut kept);
+                }
+                for tile in 0..shape.merges {
+                    let merge = (&kept.0, &kept.1);
+                    self.forward(&mut *context, (items, merge, tile, attended.view_mut()));
                 }
             }
-            Self::WideRounded::<Waves, Chips>::new()
         }
     }
 }

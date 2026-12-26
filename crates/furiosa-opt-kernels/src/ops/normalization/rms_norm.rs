@@ -167,11 +167,8 @@ mod tests {
         RowMajor,
         tests::{random, residual},
     };
-    use crate::tensor::{
-        axis::{Eight, Single, Sixteen},
-        live::Live,
-    };
-    use crate::tensor::{live::tests::count, scalar::Value};
+    use crate::tensor::axis::{Eight, Single, Sixteen};
+
     use crate::tests::DEVICE;
     use crate::{ops::normalization::RmsNorm, tensor::form::Weight};
 

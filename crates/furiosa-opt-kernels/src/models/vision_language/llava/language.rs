@@ -17,7 +17,6 @@ use crate::tensor::axis::Single;
 use crate::tensor::cache::Blocks;
 use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 /// Token lookup, causal decoder stack, final normalization, and vocabulary head.
 pub type Model =
@@ -134,9 +133,3 @@ axes![Queries = 32, Vocabulary = 32064, Windows = 8];
 
 /// The `rms_norm_eps` the decoder is compiled with.
 pub(super) const EPSILON: f32 = 1e-5;
-
-/// `rope_theta`: the base of the decoder's rotation.
-const THETA: f64 = 10000.0;
-
-/// `max_position_embeddings`: the positions the decoder serves.
-const POSITIONS: usize = 4096;

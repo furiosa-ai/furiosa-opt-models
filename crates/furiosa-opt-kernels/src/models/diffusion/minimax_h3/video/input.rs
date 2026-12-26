@@ -80,6 +80,3 @@ pub type BiasLayout = m![Hidden];
 
 // The video model re-exports these axes so its rows have the same nominal types.
 axes![Parts = 128, Hidden = 2048];
-
-/// Channel count of each video latent before post-quantization projection.
-const CHANNELS: usize = 24;

@@ -7,13 +7,14 @@
 //! `CHECKPOINT=dir IDS=ids.json OUTPUT_DIR=dir` runs prompts of the published checkpoint instead
 //! and writes the rows after the last layer, to compare with the official model.
 
-#![feature(register_tool, proc_macro_hygiene, stmt_expr_attributes)]
+#![feature(register_tool, proc_macro_hygiene)]
 #![register_tool(furiosa_opt)]
 
 mod checkpoint;
 mod model;
 mod reference;
 #[path = "../minimax_h3_v2_choice/trace.rs"]
+#[allow(dead_code)]
 mod trace;
 
 use std::path::PathBuf;

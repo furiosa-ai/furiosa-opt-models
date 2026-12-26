@@ -6,11 +6,10 @@
 //!   whose axes this module declares.
 
 use crate::Module;
-use crate::models::decoder::{self, Attention, Forms, Rotation, Shape, form};
+use crate::models::decoder::{self, Attention, Forms, Shape, form};
 use crate::modules::attention;
 use crate::modules::generic::Branch;
-use crate::modules::{language, multimodal, transformer};
-use crate::ops::attention::gqa::Cache;
+use crate::modules::{language, transformer};
 use crate::ops::embedding;
 use crate::ops::index::scatter::Scatter;
 use crate::ops::index::table::History;
@@ -23,7 +22,6 @@ use crate::ops::pointwise::multiply;
 use crate::tensor::cache::Blocks;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData, num::NonZeroUsize};
 
 /// Scaled embedding, `S` sliding and `F` full attention layers in order `O`, final norm and
 /// softcapped vocabulary logits, at geometry `G` with projection forms `P`.
@@ -183,9 +181,6 @@ pub const FULL: usize = 8;
 
 /// Every sixth layer of the served checkpoint attends over its full history.
 pub const ORDER: &[Branch] = &Branch::periodic::<{ SLIDING + FULL }>(6);
-
-/// The layer types a checkpoint names its sliding and full attention layers by.
-const LAYER_TYPES: [&str; 2] = ["sliding_attention", "full_attention"];
 
 axes![
     Hidden = 3840,

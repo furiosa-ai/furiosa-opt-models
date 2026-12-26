@@ -162,12 +162,6 @@ impl Checkpoint {
         Loader::new(self).strict(T::load)
     }
 
-    /// Parses this checkpoint as a partial delta into `T` without copying bytes or touching a
-    /// device.
-    pub(crate) fn load_delta<T: Load>(&self) -> Result<T, LoadError> {
-        Loader::delta(self).strict(T::load)
-    }
-
     /// The tensor `name`.
     pub fn get(&self, name: &str) -> Option<TensorView<'_>> {
         self.tensors.get(name).map(|stored| stored.view(name))

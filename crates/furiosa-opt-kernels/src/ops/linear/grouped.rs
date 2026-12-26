@@ -265,44 +265,6 @@ mod prefix_tests {
         bf16::from_f32(((row * 11 + k * 5) % INPUT_PERIOD) as f32 / 16.0 - 14.0 / 16.0)
     }
 
-    /// Compute independent FP64 dot products for every distinct row/column class. Periods coprime
-    /// to the tile and pass widths keep permutation mistakes observable without repeating the same
-    /// FP64 dot millions of times. Dyadic products and these small sums are exactly representable
-    /// in FP32, so the final BF16 bits are the complete numerical oracle.
-    fn reference() -> Vec<bf16> {
-        (0..INPUT_PERIOD * OUTPUT_PERIOD)
-            .map(|index| {
-                let (row, column) = (index / OUTPUT_PERIOD, index % OUTPUT_PERIOD);
-                let dot = (0..In::SIZE)
-                    .map(|k| {
-                        f64::from(input(row, k).to_f32())
-                            * f64::from(coefficient(column, k).to_f32())
-                    })
-                    .sum::<f64>();
-                bf16::from_f32(dot as f32)
-            })
-            .collect()
-    }
-
-    fn check(values: &[bf16], rows: usize, tail: bool, reference: &[bf16]) {
-        let allocated = if tail { R::SIZE } else { rows };
-        assert_eq!(values.len(), allocated * Out::SIZE);
-        for row in 0..allocated {
-            for column in 0..Out::SIZE {
-                let expected = if row < rows {
-                    reference[(row % INPUT_PERIOD) * OUTPUT_PERIOD + column % OUTPUT_PERIOD]
-                } else {
-                    bf16::from_f32(SENTINEL)
-                };
-                assert_eq!(
-                    values[row * Out::SIZE + column].to_bits(),
-                    expected.to_bits(),
-                    "row {row}, column {column}, work {rows}"
-                );
-            }
-        }
-    }
-
     /// Refuse invalid work before preparing transport or launching a projection.
     #[test]
     fn grouped_work_refuses_unaligned_or_oversized_prefixes() {

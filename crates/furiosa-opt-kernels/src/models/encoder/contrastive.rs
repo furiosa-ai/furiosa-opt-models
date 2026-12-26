@@ -10,7 +10,6 @@ use crate::ops::{
     pointwise::activation::NewGelu,
 };
 use furiosa_opt_std::prelude::*;
-use std::{collections::BTreeMap, io};
 
 /// Independent text and image encoders followed by pairwise scaled logits plus `Bias`.
 pub type Model<Text, Image, Bias> = FeatureHead<Towers<Text, Image>, DotProduct<Bias>>;

@@ -8,7 +8,7 @@
 use crate::Module;
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::attention::{
-    Chunks, Geometry,
+    Geometry,
     mixtral::{DbrxForCausalLM, RowHead, TopKRouter},
 };
 use crate::modules::feedforward::moe::Reduce;
@@ -23,7 +23,7 @@ use crate::ops::pointwise::multiply::Multiply;
 use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
 use crate::ops::{
-    attention::{geometry, gqa::Cache},
+    attention::geometry,
     linear::{Affine, Experts},
     normalization::RmsNorm,
 };
@@ -33,7 +33,7 @@ use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 
 pub type Model = DbrxForCausalLM<
     Embedding<Vocabulary, Hidden>,

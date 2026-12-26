@@ -27,7 +27,7 @@ use crate::ops::{
     pointwise::{add::Add, multiply::Multiply},
 };
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 
 pub mod decoder;
 
@@ -68,12 +68,6 @@ axes![Head = 64, Buckets = 32, Vocabulary = 32128];
 /// The feed-forward forms of the T5 tree, by `feed_forward_proj`: two projections around a ReLU,
 /// or a GELU-gated pair before the output projection.
 pub const FORMS: [&str; 2] = ["relu", "gated-gelu"];
-
-/// `relative_attention_max_distance`: positions this far apart or farther share a bucket.
-const DISTANCE: usize = 128;
-
-/// `layer_norm_epsilon` 1e-6, as the bits of the FP32 nearest to it.
-const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
 impl Geometry for Size<"small"> {
     type Hidden = geometry::Hidden<512>;

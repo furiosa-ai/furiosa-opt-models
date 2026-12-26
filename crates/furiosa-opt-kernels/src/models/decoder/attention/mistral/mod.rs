@@ -11,8 +11,6 @@ use crate::ops::index::scatter::Scatter;
 use crate::ops::index::table::Offset;
 use crate::ops::pointwise::activation::Silu;
 use crate::ops::pointwise::add::Add;
-use crate::ops::pointwise::multiply::{QueryScale, Temperature};
-use crate::ops::rotary::PairFrequencies;
 use crate::ops::rotary::Rotation;
 use crate::ops::swiglu;
 use crate::ops::{attention::geometry, normalization::RmsNorm};
@@ -22,7 +20,6 @@ use crate::tensor::{
     parallel::{Parallel, Parallelism as Placement},
 };
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData};
 
 // --8<-- [start:composition]
 /// Mistral's decoder: cache scalar `D`, placement `P`, geometry `G`, projection forms `F`, `N`

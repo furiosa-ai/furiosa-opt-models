@@ -12,9 +12,7 @@ use furiosa_opt_kernels::ops::linear::{Affine, Linear};
 use furiosa_opt_kernels::tensor::form::{Weight, rounded::Bf16Rounded};
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::scalar::F32;
-use furiosa_opt_std::prelude::{
-    AxisName, HostBuffer, HostTensor, M, MaterializableScalar, Pair, bf16, m,
-};
+use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 
 use super::{Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp, lay_out};
 use crate::tensor::Source;

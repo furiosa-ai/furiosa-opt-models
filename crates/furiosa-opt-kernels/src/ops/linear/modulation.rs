@@ -212,12 +212,6 @@ where
     }
 }
 
-/// A chip's projection weight: its rows of every modality's and chunk's features.
-type Rows<In, L, Chips> = HostTensor<bf16, m![{ Chips }, { m![{ Outputs<L> }, In] }]>;
-
-/// A chip's widened bias: its values of every modality's and chunk's features.
-type Lanes<L, Chips> = HostTensor<f32, m![{ Chips }, { m![{ Outputs<L> }, 1 # 8] }]>;
-
 /// Features split over `N` chips: each chip projects its part, and every table is written on every
 /// chip with the parts in chip order, one transfer from each chip to each chip.
 impl<'x, In: AxisName, W: AxisName, const N: usize, T, B>

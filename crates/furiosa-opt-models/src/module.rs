@@ -154,6 +154,7 @@ mod tests {
                 .output(&mut output)
                 .submit()
                 .accepted()
+                .map(drop)
                 .unwrap();
             assert_eq!(
                 output

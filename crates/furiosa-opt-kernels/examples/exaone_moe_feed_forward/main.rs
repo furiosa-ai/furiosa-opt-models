@@ -1,7 +1,7 @@
 //! Four chips' K-EXAONE dense feed-forward layer against FP64 host execution, over synthetic
 //! NVFP4 weights at the published sizes.
 
-#![feature(register_tool, proc_macro_hygiene, stmt_expr_attributes)]
+#![feature(register_tool, proc_macro_hygiene)]
 #![register_tool(furiosa_opt)]
 
 #[path = "../minimax_h3_v2_choice/trace.rs"]

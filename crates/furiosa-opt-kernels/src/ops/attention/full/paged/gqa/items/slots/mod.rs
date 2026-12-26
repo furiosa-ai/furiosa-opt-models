@@ -138,6 +138,10 @@ impl<
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "the lint misses uses of inherent associated types"
+)]
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
     type SlotsDm<Chips: M, D: Scalar, E: M> =
         DmTensor<D, Chips, m![Half], ColumnSlices<m![Block]>, E>;

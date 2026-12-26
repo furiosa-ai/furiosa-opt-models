@@ -9,7 +9,6 @@ use crate::Module;
 use crate::ops::method::{Direct, Main, Sub};
 use crate::ops::pointwise::{Float, add::Term};
 use crate::specialize::VRF;
-use crate::tensor::map::SizeOf;
 
 const BIT0_ZERO: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);

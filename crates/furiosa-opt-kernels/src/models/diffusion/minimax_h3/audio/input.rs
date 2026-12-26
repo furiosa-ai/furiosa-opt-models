@@ -14,8 +14,8 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::convolution::frames::{Frames, Window, Zero};
-use crate::ops::convolution::input::{Latent, Lifted};
-use crate::ops::convolution::{self, Bias, Coefficients, Convolution, Produced};
+use crate::ops::convolution::input::Lifted;
+use crate::ops::convolution::{Bias, Coefficients, Convolution, Produced};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
@@ -64,6 +64,3 @@ pub type Layout = m![{ Symbol<Produced<C1024>> }, K7, Lifted];
 pub type BiasLayout = m![{ Symbol<Produced<C1024>> }];
 
 axes![C1024 = 1024, K7 = 7];
-
-/// Width of the input projection and first convolution's shared intermediate channels.
-const PROJECTED: usize = 2048;

@@ -204,33 +204,6 @@ type Region<R, const Q: usize> =
     m![ScratchQuarter = {Q} #{!} 4, R % (R / 8), {Symbol<Inputs<32>>} % 32];
 type Codes<R, const B: usize> = m![1 #{!} (128 / {B}), R % (R / 8), {Symbol<Inputs<B>>} % {B}];
 
-/// Checkpoint output-major codes, reordered without rounding into contiguous DMA panels.
-fn packed_down<H: AxisName, I: AxisName, const B: usize, const N: usize>(
-    codes: &[f8e4m3],
-    offset: usize,
-) -> HostTensor<f8e4m3, m![{Chip}, {Stored<H, B, N>}]> {
-    const {
-        assert!(I::SIZE == 64 * 224 && H::SIZE.is_multiple_of(8));
-    }
-    let mut packed = Vec::with_capacity(N * 64 * H::SIZE * B);
-    for panel in 0..N {
-        for cluster in 0..2 {
-            for output_owner in 0..8 {
-                for input_owner in 0..32 {
-                    for output in 0..H::SIZE / 8 {
-                        let row = output_owner * (H::SIZE / 8) + output;
-                        let input = (cluster * 32 + input_owner) * 224 + offset + panel * B;
-                        packed.extend_from_slice(
-                            &codes[row * I::SIZE + input..row * I::SIZE + input + B],
-                        );
-                    }
-                }
-            }
-        }
-    }
-    HostTensor::from_vec(packed.repeat(Chip::SIZE))
-}
-
 /// Queue token scales before packing the normalized rows, and issue the next weight DMA
 /// once slabs 0–2 have accumulated and the final gate and up contractions can hide it.
 pub(crate) fn gate_up<H: AxisName, I: AxisName, R: AxisName, C: AxisName, P>(
@@ -686,6 +659,33 @@ mod tests {
             staged.stored_scales
         };
         (first_stored, tail_stored, stored_scales)
+    }
+
+    /// Checkpoint output-major codes, reordered without rounding into contiguous DMA panels.
+    fn packed_down<H: AxisName, I: AxisName, const B: usize, const N: usize>(
+        codes: &[f8e4m3],
+        offset: usize,
+    ) -> HostTensor<f8e4m3, m![{Chip}, {Stored<H, B, N>}]> {
+        const {
+            assert!(I::SIZE == 64 * 224 && H::SIZE.is_multiple_of(8));
+        }
+        let mut packed = Vec::with_capacity(N * 64 * H::SIZE * B);
+        for panel in 0..N {
+            for cluster in 0..2 {
+                for output_owner in 0..8 {
+                    for input_owner in 0..32 {
+                        for output in 0..H::SIZE / 8 {
+                            let row = output_owner * (H::SIZE / 8) + output;
+                            let input = (cluster * 32 + input_owner) * 224 + offset + panel * B;
+                            packed.extend_from_slice(
+                                &codes[row * I::SIZE + input..row * I::SIZE + input + B],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        HostTensor::from_vec(packed.repeat(Chip::SIZE))
     }
 
     /// Trimmed FP8 stores/reloads preserve one token scale, including a maximum in the tail.

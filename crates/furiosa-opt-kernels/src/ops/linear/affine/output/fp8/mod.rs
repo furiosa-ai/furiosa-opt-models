@@ -7,8 +7,6 @@ pub(crate) use to_dm::ToDm;
 
 pub use quantize::Tokens;
 
-pub(crate) use channel_project::Landed;
-
 pub mod channel;
 mod channel_project;
 mod contract;
@@ -95,14 +93,6 @@ pub type StoredIn<Hidden, QWidth, Format = crate::tensor::form::fp8::Block, S = 
     >;
 pub(crate) type Staged<Hidden, QWidth, S = f32> =
     Affine<(Weight<Hidden, QWidth>, Channels<Hidden, QWidth, S>), ()>;
-
-impl<Hidden: AxisName, QWidth: AxisName, Format, S: MaterializableScalar>
-    Stored<Hidden, QWidth, Format, S>
-{
-    pub(crate) fn empty() -> Staged<Hidden, QWidth, S> {
-        Affine::new((Weight::new(), Channels::new()), ())
-    }
-}
 
 /// The weight and its channel scales, written in the staged form the projection reads.
 impl<Hidden: AxisName, QWidth: AxisName, Format, S: MaterializableScalar>

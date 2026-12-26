@@ -7,7 +7,7 @@
 
 use super::{embeddings, transformer};
 use crate::Named;
-use crate::modules::diffusion::{Head, PairedHead};
+use crate::modules::diffusion::PairedHead;
 use crate::modules::generic::{Layers, Rolled};
 use crate::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::DeviceSend;

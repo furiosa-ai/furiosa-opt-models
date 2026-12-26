@@ -1,6 +1,5 @@
 //! CLIP and SigLIP image encoders with independently callable feature readouts.
 use crate::Module;
-use crate::models;
 use crate::models::Scalar;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language, residual::Residual, transformer, vision};
@@ -21,7 +20,7 @@ use crate::ops::{
 };
 use crate::tensor::axis::Single;
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 
 /// Image features with the checkpoint's selected pooling and projection contract.
 pub enum Model<

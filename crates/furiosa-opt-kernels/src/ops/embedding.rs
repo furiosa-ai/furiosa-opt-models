@@ -19,8 +19,7 @@ use crate::tensor::{
     live::Live,
 };
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HostBuffer;
-use std::borrow::{Borrow, Cow};
+use std::borrow::Borrow;
 use std::marker::PhantomData;
 
 /// The ids of `Rows` tokens, a packet of eight per row group as the DMA moves them; the lanes past

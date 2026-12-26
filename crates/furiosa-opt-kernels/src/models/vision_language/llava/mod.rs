@@ -17,7 +17,6 @@ use crate::ops::index::{gather::Gather, table::Offset};
 use crate::ops::rotary::Rotation;
 use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 use crate::models::decoder::attention::Geometry;
 use crate::ops::attention::geometry::QueryGroups;
@@ -152,9 +151,3 @@ impl Geometry for Size<"1.5-7b"> {
     const EPSILON: usize = language::EPSILON.to_bits() as usize;
     const TIED_EMBEDDINGS: bool = false;
 }
-
-/// The image placeholder's token, `image_token_index`.
-const IMAGE_TOKEN: i64 = 32000;
-
-/// The tower layer whose rows the projector reads, `vision_feature_layer`: the penultimate.
-const FEATURE_LAYER: i64 = -2;

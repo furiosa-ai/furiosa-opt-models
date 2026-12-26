@@ -131,6 +131,10 @@ impl<Waves: AxisName, Chips: M> Tables<Waves, Chips> {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "the lint misses uses of inherent associated types"
+)]
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
     /// An item tensor on the token slices of a cluster's 64 columns, `E` its elements.
     type PackedDm<D: Scalar, E: M, Chips: M> = Self::ItemDm<m![Column, Block / 4], D, E, Chips>;

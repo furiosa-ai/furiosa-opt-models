@@ -15,7 +15,6 @@ use furiosa_opt_std::prelude::*;
 use crate::Module;
 use crate::ops::normalization::Spread;
 use crate::tensor::form::Weight;
-use crate::tensor::form::{BlockScaled, Part};
 use crate::tensor::mapping;
 use crate::tensor::{axis::Lanes, live::Live};
 

@@ -4,7 +4,7 @@
 //! output for them, to `H3_REFERENCE_DIR`. Every token's row is compared with that output, then the
 //! first block is timed.
 
-#![feature(register_tool, proc_macro_hygiene, stmt_expr_attributes)]
+#![feature(register_tool, proc_macro_hygiene)]
 #![register_tool(furiosa_opt)]
 
 mod reference;

@@ -25,7 +25,7 @@ use crate::ops::{
     pointwise::{activation::Gelu, add::Add, multiply::Scale},
 };
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 
 pub mod decoder;
 pub mod encoder;

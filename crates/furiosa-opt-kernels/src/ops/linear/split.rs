@@ -112,20 +112,6 @@ pub struct Stored<Out, In> {
     pub shape: PhantomData<fn() -> (Out, In)>,
 }
 
-impl<Out, In> Stored<Out, In> {
-    /// Every weight value's BF16 high part, its rounding, and its low part, the rounding of what
-    /// remains.
-    fn parts(&self) -> (Vec<bf16>, Vec<bf16>) {
-        self.weight
-            .iter()
-            .map(|&value| {
-                let high = bf16::from_f32(value);
-                (high, bf16::from_f32(value - high.to_f32()))
-            })
-            .unzip()
-    }
-}
-
 /// FP32 coefficients as stacked BF16 high and low parts, made from the checkpoint's FP32 `weight`,
 /// with FP32 offsets: one contraction makes the FP32 product within 2^-17 of each term.
 #[derive(DeviceSend)]

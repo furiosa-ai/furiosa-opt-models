@@ -8,15 +8,12 @@ use crate::ops::{
     embedding::Lookup,
     linear::Coefficients,
     normalization::LayerNorm,
-    pointwise::{
-        activation::{Activation, QuickGelu},
-        add::Add,
-    },
+    pointwise::{activation::QuickGelu, add::Add},
 };
 use crate::tensor::axis::Single;
 use furiosa_opt_std::prelude::*;
 pub use pool::Pool;
-use std::{io, marker::PhantomData, num::NonZeroUsize};
+use std::marker::PhantomData;
 
 /// Pooled text features, with or without a learned output projection.
 pub enum Model<Body, Project> {
