@@ -6,13 +6,12 @@ from itertools import product
 from math import prod
 
 from ...cost.transfer_synth import Boundary
-from ...ir import mapping as mp
 from ...ir import work
 from ...ir.plan import Decided, Kind, Method, Op, PlanError, Undecided
 from ...ir.work import MemorySpace as Mem
 from .fold import exchange
 from .legality import Limits, Placement
-from .resources import Candidate, Resources
+from .resources import Candidate, Resources, Service
 
 __all__ = ["Choices"]
 
@@ -30,6 +29,8 @@ class Choices:
         for row in product(*(places[n] for n in (*op.inputs, *op.outputs))):
             inputs, outputs = row[: len(op.inputs)], row[len(op.inputs) :]
             for method, items, routes in self.methods(inputs, outputs):
+                if op.methods and method not in op.methods:
+                    continue
                 if op.method and method != op.method or not op.routes.items() <= routes.items():
                     continue
                 peak = sum(
@@ -39,18 +40,16 @@ class Choices:
                     for p in (inputs if op.kind == Kind.VIEW else row)
                 )
                 resources = Resources.measure(items, self.limits.machine, peak)
-                seq = op.sequence or mp.At(index=self.order)
-                if not isinstance(seq, mp.At) and not (
-                    isinstance(seq, mp.Shift) and isinstance(seq.axis, mp.At)
-                ):
-                    raise PlanError(f"{op.id}: expected At(order) with optional Shift")
-                fixed = Op[Decided].model_validate(
-                    op.model_dump() | {"method": method, "sequence": seq, "routes": routes}
-                )
-                candidate = Candidate(fixed, inputs, outputs, items, resources)
-                yield candidate
-                if storage and not op.sequence and op.kind == Kind.TRANSFER:
-                    yield replace(candidate, op=fixed.model_copy(update={"buffers": 2}))
+                commands = tuple(Service.of(item, self.limits.machine) for item in items)
+                for seq in op.priorities(self.order):
+                    fixed = Op[Decided].model_validate(
+                        op.model_dump() | {"method": method, "sequence": seq, "routes": routes}
+                    )
+                    candidate = Candidate(fixed, inputs, outputs, items, resources, commands)
+                    yield candidate
+                    double = op.kind == Kind.TRANSFER and op.shifts == (0,)
+                    if storage and not op.sequence and double:
+                        yield replace(candidate, op=fixed.model_copy(update={"buffers": 2}))
 
     def methods(
         self, inputs: tuple[Placement, ...], outputs: tuple[Placement, ...]
@@ -182,7 +181,7 @@ class Choices:
                         ):
                             continue
                         regs = [p for p in inputs if p.memory == Mem.TRF]
-                        if len(regs) > 1:
+                        if len(regs) > 1 or op.methods and method not in op.methods and not regs:
                             continue
                         fetch = None
                         if regs and len(turns) == 1 and isinstance(turns[0], work.Switch):

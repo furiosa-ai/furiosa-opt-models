@@ -147,7 +147,9 @@ class Op(StrictModel, Generic[State]):
     reduce_axes: tuple[Name, ...]
     dtype: mp.Scalar
     method: Slot[Method, State]
+    methods: tuple[Method, ...] = ()
     sequence: Slot[mp.Mapping, State]
+    shifts: tuple[int, ...] = Field(default=(0,), min_length=1)
     stage: Name | None = None
     ports: dict[Name, Layout] = Field(default_factory=dict)
     routes: dict[Name, Method] = Field(default_factory=dict)
@@ -160,6 +162,15 @@ class Op(StrictModel, Generic[State]):
     strip: Factors = Field(default_factory=dict)
     windows: dict[Name, Name] = Field(default_factory=dict)
     offsets: dict[Name, NonNegativeInt] = Field(default_factory=dict)
+
+    def priorities(self: Op[Undecided], index: int) -> tuple[mp.Mapping, ...]:
+        if self.sequence is None:
+            order = mp.At(index=index)
+            return tuple(mp.Shift(axis=order, offset=k) if k else order for k in self.shifts)
+        seq = self.sequence
+        if isinstance(seq, mp.At) or isinstance(seq, mp.Shift) and isinstance(seq.axis, mp.At):
+            return (seq,)
+        raise PlanError(f"{self.id}: expected At(order) with optional Shift")
 
 
 class Plan(StrictModel, Generic[State]):
@@ -213,11 +224,11 @@ class Plan(StrictModel, Generic[State]):
                 raise PlanError(f"{op.id}: offsets require a view")
             for storage, view in op.windows.items():
                 if (
-                    op.kind not in (Kind.GATHER, Kind.SCATTER)
+                    op.kind not in (Kind.GATHER, Kind.SCATTER, Kind.ROUTE)
                     or storage not in (*op.inputs, *op.outputs)
                     or view not in (op.outputs if storage in op.inputs else op.inputs)
                     or tensors[storage].memory != MemorySpace.HBM
-                    or tensors[view].memory != MemorySpace.DM
+                    or tensors[view].memory not in (None, MemorySpace.DM)
                     or tensors[storage].dtype != tensors[view].dtype
                 ):
                     raise PlanError(f"{op.id}: incompatible indexed window")

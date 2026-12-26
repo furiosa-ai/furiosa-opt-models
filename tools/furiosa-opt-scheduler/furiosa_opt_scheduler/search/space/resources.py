@@ -75,12 +75,27 @@ class Resources(NamedTuple):
 
 
 @dataclass(frozen=True, slots=True)
+class Service:
+    locks: int
+    ps: int
+
+    @classmethod
+    def of(cls, item: work.Item, machine: Machine) -> Service:
+        locks = ItemProfile.of(item, machine).locks
+        if isinstance(item, work.Link):
+            locks |= ENG_BIT[item.channel]
+        us = duration(item, MemoryContention.UNCONTENDED, machine).midpoint.microseconds
+        return cls(locks, max(1, round(us * 1e6)))
+
+
+@dataclass(frozen=True, slots=True)
 class Candidate:
     op: Op[Decided]
     inputs: tuple[Placement, ...]
     outputs: tuple[Placement, ...]
     items: tuple[work.Item, ...]
     resources: Resources
+    commands: tuple[Service, ...]
 
     def service(self, machine: Machine) -> tuple[float, ...]:
         busy = dict.fromkeys(work.Engine, 0.0)

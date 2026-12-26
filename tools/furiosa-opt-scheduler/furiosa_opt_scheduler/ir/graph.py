@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, PositiveInt, model_validator
 
 from .algebra import Monoid
-from .plan import Factors, Kind, Layout, Name, Op, Plan, PlanError, Tensor, Undecided
+from .plan import Factors, Kind, Layout, Method, Name, Op, Plan, PlanError, Tensor, Undecided
 from .scalar import Scalar
 from .schema import StrictModel
 from .work import MemorySpace
@@ -44,7 +44,8 @@ class ZipWith(Operation):
 
 class Contramap(Operation):
     kind: Literal["Contramap"]
-    mapping: Literal["View", "Transfer", "Gather", "Transpose"]
+    mapping: Literal["View", "Transfer", "Gather", "Transpose", "Window"]
+    windows: dict[Name, Name] = Field(default_factory=dict)
     offsets: dict[Name, int] = Field(default_factory=dict)
 
 
@@ -53,6 +54,8 @@ class Fold(Operation):
     monoid: Monoid
     reduce_axes: tuple[Name, ...] = Field(min_length=1)
     product: Literal["mul", "scatter"] | None = None
+    methods: tuple[Method, ...] = ()
+    weight_dtype: Scalar | None = None
 
 
 class FlatMap(Operation):
@@ -101,12 +104,10 @@ class Graph(StrictModel):
             offsets: dict[str, int] = {}
             match node:
                 case Fold() if node.monoid.op == "OnlineSoftmax":
-                    if (
-                        len(node.inputs) != 2
-                        or len(node.outputs) != 3
-                        or len(node.reduce_axes) != 1
-                    ):
+                    if (len(node.inputs), len(node.outputs), len(node.reduce_axes)) != (2, 3, 1):
                         raise PlanError("online fold requires scores, values and three outputs")
+                    if node.methods or node.product:
+                        raise PlanError("online fold expands into multiple operations")
                     if not set((*node.inputs, *node.outputs)) <= values.keys():
                         raise PlanError("unknown online operand")
                     scores, data = node.inputs
@@ -119,20 +120,16 @@ class Graph(StrictModel):
                             update={"id": seed, "memory": MemorySpace.DM, "space": None}
                         )
                     sm, sl, so = seeds
-                    decay, weights, total, part = (
-                        f"{node.id}_{n}" for n in ("decay", "weights", "total", "part")
-                    )
-                    for name, src in [
-                        (decay, m),
-                        (weights, scores),
-                        (total, normalizer),
-                        (part, o),
-                    ]:
+                    names = ("decay", "weights", "total", "part")
+                    decay, weights, total, part = (f"{node.id}_{n}" for n in names)
+                    for name, src in zip(
+                        (decay, weights, total, part), (m, scores, normalizer, o), strict=True
+                    ):
                         if name in values:
                             raise PlanError(f"reserved fold temporary {name}")
-                        values[name] = Value(
-                            id=name, axes=values[src].axes, dtype=values[src].dtype
-                        )
+                        dtype = node.weight_dtype if name == weights else None
+                        v = values[src]
+                        values[name] = Value(id=name, axes=v.axes, dtype=dtype or v.dtype)
                     for name, k, args, dst, linear, sfu in (
                         ("max", Kind.REDUCE, (scores, sm), m, 1, 0),
                         ("decay", Kind.POINTWISE, (m, sm), decay, 1, 1),
@@ -159,6 +156,8 @@ class Graph(StrictModel):
                         )
                     continue
                 case Fold():
+                    if node.weight_dtype:
+                        raise PlanError("weight precision requires an online fold")
                     axes, monoid = node.reduce_axes, node.monoid
                     kind = Kind.CONTRACT if node.product == "mul" else Kind.REDUCE
                     if node.product == "scatter":
@@ -174,8 +173,12 @@ class Graph(StrictModel):
                         "Transfer": Kind.TRANSFER,
                         "Gather": Kind.GATHER,
                         "Transpose": Kind.TRANSPOSE,
+                        "Window": Kind.ROUTE,
                     }[node.mapping]
-                    if len(node.inputs) != (2 if node.mapping == "Gather" else 1):
+                    if (node.mapping == "Window") != bool(node.windows):
+                        raise PlanError("window mapping requires storage and view")
+                    arity = 2 if node.mapping == "Gather" else 1
+                    if not node.windows and len(node.inputs) != arity:
                         raise PlanError("invalid coordinate mapping arity")
                 case FlatMap():
                     kind = Kind.ROUTE
@@ -193,6 +196,8 @@ class Graph(StrictModel):
                     reduce_axes=axes,
                     monoid=monoid,
                     offsets=offsets,
+                    windows=node.windows if isinstance(node, Contramap) else {},
+                    methods=node.methods if isinstance(node, Fold) else (),
                     method=None,
                     sequence=None,
                 )
