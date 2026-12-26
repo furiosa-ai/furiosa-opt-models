@@ -4,22 +4,17 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-pub use chunk::{TrfElemSplit, trf_chunk_valid};
 pub use collective::{
-    AllGather, AllToAll, ChipPermutation, ChipSlice, ClusterSwap, Cross4, HbmMulticast, Peer,
-    ReduceScatter, RevRing4, Ring4, SlicePrefix, Swap2, Swap4, TileWindow, valid_permutation,
+    AllGather, AllToAll, ChipPermutation, ClusterSwap, Cross4, Peer, Swap2, Swap4, TileWindow,
 };
 pub use quantize::QuantCodes;
 pub use route::{AlignSlice, Route, route, switch_config};
-pub use tile::{
-    ChipShard, ClusterSlice, InnerTile, LeadingAxis, LocalFirst, NoInnerAxis, OptionalAxis,
-    SubRange,
-};
+pub use tile::InnerTile;
 
 use crate::Module;
-use crate::ops::method::{Direct, Main, Pdma, Sub, Tdma, TensorUnit, TransferMethod};
+use crate::ops::method::{Direct, Main, Sub, Tdma, TransferMethod};
 use crate::specialize::{SLICES, TRF, VRF};
-use crate::tensor::map::{ConstMapping, SizeOf};
+use crate::tensor::map::ConstMapping;
 use crate::tensor::mapping::Packet;
 use crate::tensor::memory::StackedTensor;
 use crate::tensor::scaled::{ScaleFormat, Scaled};
@@ -40,23 +35,6 @@ impl<Dst, Method: TransferMethod> Transfer<Dst, Method> {
     }
 }
 
-impl<SrcC, SrcS, DstC, DstS, F, Method> Module<&Scaled<SrcC, SrcS, F>>
-    for Transfer<Scaled<DstC, DstS, F>, Method>
-where
-    F: ScaleFormat,
-    Method: TransferMethod,
-    Transfer<DstC, Method>: for<'a> Module<&'a SrcC, Output = DstC>,
-    Transfer<DstS, Method>: for<'a> Module<&'a SrcS, Output = DstS>,
-{
-    type Output = Scaled<DstC, DstS, F>;
-
-    fn forward(&self, device: &mut Device, input: &Scaled<SrcC, SrcS, F>) -> Self::Output {
-        let codes = Transfer::<DstC, Method>::new().forward(device, &input.codes);
-        let scales = Transfer::<DstS, Method>::new().forward(device, &input.scales);
-        Scaled::new(codes, scales)
-    }
-}
-
 impl<'a, 'b, SrcC, SrcS, DstC, DstS, F, Method> Module<(&'a SrcC, &'b SrcS)>
     for Transfer<Scaled<DstC, DstS, F>, Method>
 where
@@ -71,53 +49,6 @@ where
         let codes = Transfer::<DstC, Method>::new().forward(device, codes);
         let scales = Transfer::<DstS, Method>::new().forward(device, scales);
         Scaled::new(codes, scales)
-    }
-}
-
-impl<'a, SrcC, SrcS, DstC, DstS, F, U> Module<(&'a Scaled<SrcC, SrcS, F>, usize)>
-    for Transfer<Scaled<DstC, DstS, F>, Direct<U>>
-where
-    F: ScaleFormat,
-    U: TensorUnit,
-    Transfer<DstC, Direct<U>>: Module<(&'a SrcC, usize), Output = DstC>,
-    Transfer<DstS, Direct<U>>: Module<(&'a SrcS, usize), Output = DstS>,
-{
-    type Output = Scaled<DstC, DstS, F>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, index): (&'a Scaled<SrcC, SrcS, F>, usize),
-    ) -> Self::Output {
-        let codes = Transfer::<DstC, Direct<U>>::new().forward(device, (&input.codes, index));
-        let scales = Transfer::<DstS, Direct<U>>::new().forward(device, (&input.scales, index));
-        Scaled::new(codes, scales)
-    }
-}
-
-/// Extracts and redistributes the codes tensor from a `Scaled` DM pair via TDMA.
-impl<'a, D, Sc, X, SrcC, SrcS, SrcE, DstC, DstS, DstE, F>
-    Module<&'a Scaled<DmTensor<D, X, SrcC, SrcS, SrcE>, Sc, F>>
-    for Transfer<DmTensor<D, X, DstC, DstS, DstE>, Tdma>
-where
-    D: MaterializableScalar,
-    X: M,
-    SrcC: M,
-    SrcS: M,
-    SrcE: M,
-    DstC: M,
-    DstS: M,
-    DstE: M,
-    F: ScaleFormat,
-{
-    type Output = DmTensor<D, X, DstC, DstS, DstE>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'a Scaled<DmTensor<D, X, SrcC, SrcS, SrcE>, Sc, F>,
-    ) -> Self::Output {
-        self.forward(device, &input.codes)
     }
 }
 
@@ -215,42 +146,6 @@ where
     }
 }
 
-impl<D, const N: usize, A, HbmElem, Cluster, Slice, Elem>
-    Module<&HbmTensor<D, Broadcast<N>, HbmElem>>
-    for Transfer<DmTensor<D, Symbol<A>, Cluster, Slice, Elem>, Tdma>
-where
-    D: MaterializableScalar,
-    A: AxisName,
-    HbmElem: ConstMapping,
-    Cluster: M,
-    Slice: M,
-    Elem: M,
-{
-    type Output = DmTensor<D, Symbol<A>, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<D, Broadcast<N>, HbmElem>,
-    ) -> Self::Output {
-        const {
-            assert!(
-                N >= 2 && A::SIZE == N,
-                "Broadcast<N> HBM -> sharded DM read requires matching chip count"
-            );
-        }
-        check_dm_bounds::<Cluster, Slice>();
-        if const { HbmElem::MAP.contains_map(Symbol::<A>::MAP) } {
-            let mut dst = DmTensor::new();
-            input.view().to_dm_view(&mut device.tdma, dst.view_mut());
-            dst
-        } else {
-            // SAFETY: equal chip counts; Broadcast<N> HBM already replicates HbmElem on every chip.
-            unsafe { input.view().reshape::<Symbol<A>, HbmElem>() }.to_dm(&mut device.tdma)
-        }
-    }
-}
-
 impl<D, Chips, Cluster, Slice, Elem, HbmElem> Module<&DmTensor<D, Chips, Cluster, Slice, Elem>>
     for Transfer<HbmTensor<D, Chips, HbmElem>, Tdma>
 where
@@ -298,184 +193,6 @@ where
     }
 }
 
-impl<'a, 'b, D, Chips, SrcCluster, SrcSlice, SrcElem, DstCluster, DstSlice, Outer, InnerElem>
-    Module<(
-        &'a DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>,
-        &'b DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>,
-    )> for Transfer<DmTensor<D, Chips, DstCluster, DstSlice, Pair<Outer, InnerElem>>, Tdma>
-where
-    D: MaterializableScalar,
-    Chips: M,
-    SrcCluster: M,
-    SrcSlice: M,
-    SrcElem: M,
-    DstCluster: M,
-    DstSlice: M,
-    Outer: M,
-    InnerElem: M,
-{
-    type Output = DmTensor<D, Chips, DstCluster, DstSlice, Pair<Outer, InnerElem>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (first, second): (
-            &'a DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>,
-            &'b DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>,
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(
-                Outer::SIZE == 2,
-                "2-input DM pair-concat requires a size-2 leading destination axis"
-            );
-        }
-        check_dm_bounds::<DstCluster, DstSlice>();
-        let mut dst: Self::Output = DmTensor::new();
-        first.view().to_dm_view(
-            &mut device.tdma,
-            dst.view_mut()
-                .tile::<Outer, 1, m![1 #{!} 2, { InnerElem }]>(0),
-        );
-        second.view().to_dm_view(
-            &mut device.tdma,
-            dst.view_mut()
-                .tile::<Outer, 1, m![1 #{!} 2, { InnerElem }]>(1),
-        );
-        dst
-    }
-}
-
-impl<D: RuntimeScalar> Module<&HbmScalar<D>> for Transfer<D, Tdma> {
-    type Output = D;
-
-    fn forward(&self, device: &mut Device, input: &HbmScalar<D>) -> Self::Output {
-        input.to_spm(&mut device.tdma)
-    }
-}
-
-impl<D, Chips, Elem> Module<&HbmTensor<D, Chips, Elem>> for Transfer<D, Tdma>
-where
-    D: RuntimeScalar<Storage = D> + MaterializableScalar,
-    Chips: M,
-    Elem: M,
-{
-    type Output = D;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, Elem>) -> Self::Output {
-        input.view().to_spm(&mut device.tdma)
-    }
-}
-
-impl<D, Chips, Cluster, Slice, SrcElem, Pe, DstElem>
-    Module<&DmTensor<D, Chips, Cluster, Slice, SrcElem>>
-    for Transfer<SpmTensor<D, Chips, Cluster, Pe, DstElem>, Tdma>
-where
-    D: MaterializableScalar,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    SrcElem: M,
-    Pe: M,
-    DstElem: M,
-{
-    type Output = SpmTensor<D, Chips, Cluster, Pe, DstElem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &DmTensor<D, Chips, Cluster, Slice, SrcElem>,
-    ) -> Self::Output {
-        input.to_spm(&mut device.tdma)
-    }
-}
-
-impl<'a, D, Chips, Cluster, Slice, TileAxis, Inner, Pe, DstElem>
-    Module<(
-        &'a DmTensor<D, Chips, Cluster, Slice, Pair<TileAxis, Inner>>,
-        usize,
-    )> for Transfer<SpmTensor<D, Chips, Cluster, Pe, DstElem>, Tdma>
-where
-    D: MaterializableScalar,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    TileAxis: M + 'static,
-    Inner: M,
-    Pe: M,
-    DstElem: M,
-{
-    type Output = SpmTensor<D, Chips, Cluster, Pe, DstElem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, index): (
-            &'a DmTensor<D, Chips, Cluster, Slice, Pair<TileAxis, Inner>>,
-            usize,
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(
-                TileAxis::SIZE > 0,
-                "DM->SPM tile axis must have non-zero size"
-            );
-        }
-        input
-            .view()
-            .tile::<TileAxis, 1, m![{ TileAxis } = 1 # ({ Symbol<SizeOf<TileAxis>> }), { Inner }]>(
-                index % TileAxis::SIZE,
-            )
-            .to_spm(&mut device.tdma)
-    }
-}
-
-impl<D, Chips, Cluster, Pe, SrcElem, Slice, DstElem>
-    Module<&SpmTensor<D, Chips, Cluster, Pe, SrcElem>>
-    for Transfer<DmTensor<D, Chips, Cluster, Slice, DstElem>, Tdma>
-where
-    D: MaterializableScalar,
-    Chips: M,
-    Cluster: M,
-    Pe: M,
-    SrcElem: M,
-    Slice: M,
-    DstElem: M,
-{
-    type Output = DmTensor<D, Chips, Cluster, Slice, DstElem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &SpmTensor<D, Chips, Cluster, Pe, SrcElem>,
-    ) -> Self::Output {
-        check_dm_bounds::<Cluster, Slice>();
-        input.to_dm(&mut device.tdma)
-    }
-}
-
-impl<D, SrcChips, SrcElem, DstChips, DstElem> Module<&HbmTensor<D, SrcChips, SrcElem>>
-    for Transfer<HbmTensor<D, DstChips, DstElem>, Pdma>
-where
-    D: MaterializableScalar,
-    SrcChips: M,
-    SrcElem: M,
-    DstChips: M,
-    DstElem: M,
-{
-    type Output = HbmTensor<D, DstChips, DstElem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<D, SrcChips, SrcElem>,
-    ) -> Self::Output {
-        let mut dst = HbmTensor::new();
-        input.view().to_hbm_view(&mut device.pdma, dst.view_mut());
-        dst
-    }
-}
-
 impl<D, Chips, SrcCluster, DstCluster, SrcSlice, DstSlice, SrcElem, Lane, TrfElem>
     Module<&DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>>
     for Transfer<TrfTensor<D, Chips, DstCluster, DstSlice, Lane, TrfElem>, Direct<Sub>>
@@ -510,32 +227,6 @@ where
                 .reshape::<Chips, DstCluster, DstSlice, SrcElem>()
         };
         direct_to_trf(&mut device.sub, view)
-    }
-}
-
-impl<D, Chips, SrcCluster, DstCluster, SrcSlice, DstSlice, SrcElem, Scales, Format, Lane, TrfElem>
-    Module<&Scaled<DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>, Scales, Format>>
-    for Transfer<TrfTensor<D, Chips, DstCluster, DstSlice, Lane, TrfElem>, Direct<Sub>>
-where
-    D: MaterializableScalar,
-    Chips: M,
-    SrcCluster: M,
-    DstCluster: M,
-    SrcSlice: M,
-    DstSlice: M,
-    SrcElem: ConstMapping,
-    Format: ScaleFormat,
-    Lane: ConstMapping,
-    TrfElem: ConstMapping,
-{
-    type Output = TrfTensor<D, Chips, DstCluster, DstSlice, Lane, TrfElem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &Scaled<DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>, Scales, Format>,
-    ) -> Self::Output {
-        self.forward(device, &input.codes)
     }
 }
 
@@ -644,34 +335,6 @@ where
         input: &Scaled<C, DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>, F>,
     ) -> Self::Output {
         self.forward(device, &input.scales)
-    }
-}
-
-impl<SrcD, DstD, Chips, Cluster, Slice, Elem> Module<&DmTensor<SrcD, Chips, Cluster, Slice, Elem>>
-    for Transfer<VrfTensor<DstD, Chips, Cluster, Slice, Elem>, Direct<Main>>
-where
-    SrcD: MaterializableScalar + FetchCast<DstD>,
-    DstD: VeScalar,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    Elem: M,
-{
-    type Output = VrfTensor<DstD, Chips, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &DmTensor<SrcD, Chips, Cluster, Slice, Elem>,
-    ) -> Self::Output {
-        check_vrf::<DstD, Elem>();
-        device
-            .main
-            .begin(input.view())
-            .fetch::<m![{ Elem } / ({ Symbol<Packet<DstD>> })], m![{ Elem } % ({ Symbol<Packet<DstD>> })]>()
-            .fetch_cast::<DstD>()
-            .collect::<m![{ Elem } / ({ Symbol<Packet<DstD>> })], m![{ Elem } % ({ Symbol<Packet<DstD>> })]>()
-            .to_vrf(&mut device.sub)
     }
 }
 

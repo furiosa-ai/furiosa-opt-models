@@ -3,9 +3,8 @@
 use furiosa_opt_std::prelude::*;
 
 use super::Transfer;
-use super::route::AlignSlice;
 use crate::Module;
-use crate::ops::method::{Direct, Main, Sub, Switch};
+use crate::ops::method::{Direct, Main, Sub};
 use crate::ops::pointwise::cast::Finite;
 use crate::specialize::{SLICES, VRF};
 use crate::tensor::form::fp8::{GROUP, Group};
@@ -33,24 +32,6 @@ pub trait QuantCodes: ConstMapping + 'static {
     const LANE_OUTER: bool;
 }
 
-impl<R: ConstMapping + 'static, K: AxisFactor + 'static> QuantCodes for Pair<R, K> {
-    type Rows = R;
-    type Lane = Broadcast<1>;
-    type Outer = R;
-    type K = K;
-    const LANE_OUTER: bool = false;
-}
-
-impl<R: ConstMapping + 'static, S: Count + 'static, K: AxisFactor + 'static> QuantCodes
-    for Pair<Modulo<R, Broadcast<8>>, Pair<Stride<R, S>, K>>
-{
-    type Rows = Pair<Stride<R, S>, Modulo<R, Broadcast<8>>>;
-    type Lane = Modulo<R, Broadcast<8>>;
-    type Outer = Stride<R, S>;
-    type K = K;
-    const LANE_OUTER: bool = true;
-}
-
 type ScaledDm<X, C, S, Codes, Scales, F> =
     Scaled<DmTensor<f8e4m3, X, C, S, Codes>, DmTensor<f32, X, C, S, Scales>, F>;
 type GroupedElem<C> = m![
@@ -59,8 +40,6 @@ type GroupedElem<C> = m![
     Group
 ];
 type GroupedView<'a, X, C, S, Codes> = DmTensorView<'a, bf16, X, C, S, GroupedElem<Codes>>;
-type SwitchedDm<X, C, S, E> =
-    DmTensor<bf16, X, C, S, m![{ <E as QuantCodes>::Rows }, { <E as QuantCodes>::K }]>;
 
 /// Direct slice-local FP8 block-scaled (`GROUP = 128`) quantization on `Main`.
 impl<Chips, Cluster, Slice, SrcElem, CodesElem, ScaleOuter, ScaleInner>
@@ -108,84 +87,6 @@ where
     }
 }
 
-/// Direct slice-local FP8 block-scaled (`GROUP = 128`) quantization on `Sub`.
-impl<Chips, Cluster, Slice, SrcElem, CodesElem, ScaleOuter, ScaleInner>
-    Module<&DmTensor<bf16, Chips, Cluster, Slice, SrcElem>>
-    for Transfer<
-        ScaledDm<Chips, Cluster, Slice, CodesElem, Pair<ScaleOuter, ScaleInner>, Fp8Block>,
-        Direct<Sub>,
-    >
-where
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    SrcElem: ConstMapping,
-    CodesElem: QuantCodes,
-    ScaleOuter: ConstMapping,
-    ScaleInner: ConstMapping,
-{
-    type Output =
-        ScaledDm<Chips, Cluster, Slice, CodesElem, Pair<ScaleOuter, ScaleInner>, Fp8Block>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &DmTensor<bf16, Chips, Cluster, Slice, SrcElem>,
-    ) -> Self::Output {
-        check_block::<Cluster, Slice, SrcElem, CodesElem, ScaleOuter, ScaleInner>();
-        // SAFETY: `K == KBlocks * 128`, preserving exact physical in-slice element order.
-        let grouped = unsafe {
-            input
-                .view()
-                .reshape::<Chips, Cluster, Slice, GroupedElem<CodesElem>>()
-        };
-        let scales = block_scales::<{ Tu::Sub }, Chips, Cluster, Slice, ScaleOuter, ScaleInner, _>(
-            &mut device.sub,
-            grouped.clone(),
-        );
-        let vrf = Transfer::<
-            VrfTensor<f32, Chips, Cluster, Slice, Pair<ScaleOuter, ScaleInner>>,
-            Direct<Sub>,
-        >::new()
-        .forward(device, &scales);
-        let mut codes: DmTensor<f8e4m3, Chips, Cluster, Slice, CodesElem> = DmTensor::new();
-        block_codes(&mut device.sub, grouped, &vrf, &mut codes);
-        Scaled::new(codes, scales)
-    }
-}
-
-/// Switch-routed FP8 block-scaled quantization deriving `SwitchConfig` from `SrcSlice -> DstSlice`.
-impl<Chips, Cluster, SrcSlice, SrcElem, DstSlice, CodesElem, ScaleOuter, ScaleInner>
-    Module<&DmTensor<bf16, Chips, Cluster, SrcSlice, SrcElem>>
-    for Transfer<
-        ScaledDm<Chips, Cluster, DstSlice, CodesElem, Pair<ScaleOuter, ScaleInner>, Fp8Block>,
-        Switch<Main>,
-    >
-where
-    Chips: M,
-    Cluster: M,
-    SrcSlice: ConstMapping + AlignSlice<DstSlice>,
-    SrcElem: ConstMapping,
-    DstSlice: ConstMapping,
-    CodesElem: QuantCodes,
-    ScaleOuter: ConstMapping,
-    ScaleInner: ConstMapping,
-{
-    type Output =
-        ScaledDm<Chips, Cluster, DstSlice, CodesElem, Pair<ScaleOuter, ScaleInner>, Fp8Block>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &DmTensor<bf16, Chips, Cluster, SrcSlice, SrcElem>,
-    ) -> Self::Output {
-        let switched =
-            Transfer::<SwitchedDm<Chips, Cluster, DstSlice, CodesElem>, Switch<Main>>::new()
-                .forward(device, input);
-        Transfer::<Self::Output, Direct<Main>>::new().forward(device, &switched)
-    }
-}
-
 /// Direct slice-local FP8 per-channel quantization (max magnitude over full `K`) on `Main`.
 impl<Chips, Cluster, Slice, SrcElem, CodesElem, ScaleElem>
     Module<&DmTensor<bf16, Chips, Cluster, Slice, SrcElem>>
@@ -226,76 +127,6 @@ where
         // SAFETY: `ScaleElem::MAP == Rows::MAP`, preserving exact physical layout.
         let scales = unsafe { raw.reshape::<Chips, Cluster, Slice, ScaleElem>() };
         Scaled::new(codes, scales)
-    }
-}
-
-/// Direct slice-local FP8 per-channel quantization (max magnitude over full `K`) on `Sub`.
-impl<Chips, Cluster, Slice, SrcElem, CodesElem, ScaleElem>
-    Module<&DmTensor<bf16, Chips, Cluster, Slice, SrcElem>>
-    for Transfer<ScaledDm<Chips, Cluster, Slice, CodesElem, ScaleElem, Fp8Channel>, Direct<Sub>>
-where
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    SrcElem: ConstMapping,
-    CodesElem: QuantCodes,
-    ScaleElem: ConstMapping,
-{
-    type Output = ScaledDm<Chips, Cluster, Slice, CodesElem, ScaleElem, Fp8Channel>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &DmTensor<bf16, Chips, Cluster, Slice, SrcElem>,
-    ) -> Self::Output {
-        type R<C> = <C as QuantCodes>::Rows;
-        type K<C> = <C as QuantCodes>::K;
-
-        check_channel::<Cluster, Slice, SrcElem, CodesElem, ScaleElem>();
-        let raw = channel_scales::<
-            { Tu::Sub },
-            Chips,
-            Cluster,
-            Slice,
-            SrcElem,
-            R<CodesElem>,
-            K<CodesElem>,
-        >(&mut device.sub, input.view());
-        let vrf =
-            Transfer::<VrfTensor<f32, Chips, Cluster, Slice, R<CodesElem>>, Direct<Sub>>::new()
-                .forward(device, &raw);
-        let mut codes: DmTensor<f8e4m3, Chips, Cluster, Slice, CodesElem> = DmTensor::new();
-        channel_codes(&mut device.sub, input.view(), &vrf, &mut codes);
-        // SAFETY: `ScaleElem::MAP == Rows::MAP`, preserving exact physical layout.
-        let scales = unsafe { raw.reshape::<Chips, Cluster, Slice, ScaleElem>() };
-        Scaled::new(codes, scales)
-    }
-}
-
-/// Switch-routed FP8 per-channel quantization deriving `SwitchConfig` from `SrcSlice -> DstSlice`.
-impl<Chips, Cluster, SrcSlice, SrcElem, DstSlice, CodesElem, ScaleElem>
-    Module<&DmTensor<bf16, Chips, Cluster, SrcSlice, SrcElem>>
-    for Transfer<ScaledDm<Chips, Cluster, DstSlice, CodesElem, ScaleElem, Fp8Channel>, Switch<Main>>
-where
-    Chips: M,
-    Cluster: M,
-    SrcSlice: ConstMapping + AlignSlice<DstSlice>,
-    SrcElem: ConstMapping,
-    DstSlice: ConstMapping,
-    CodesElem: QuantCodes,
-    ScaleElem: ConstMapping,
-{
-    type Output = ScaledDm<Chips, Cluster, DstSlice, CodesElem, ScaleElem, Fp8Channel>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &DmTensor<bf16, Chips, Cluster, SrcSlice, SrcElem>,
-    ) -> Self::Output {
-        let switched =
-            Transfer::<SwitchedDm<Chips, Cluster, DstSlice, CodesElem>, Switch<Main>>::new()
-                .forward(device, input);
-        Transfer::<Self::Output, Direct<Main>>::new().forward(device, &switched)
     }
 }
 

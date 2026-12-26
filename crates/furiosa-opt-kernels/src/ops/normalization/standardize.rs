@@ -47,12 +47,7 @@ where
             &'s VrfTensor<f32, X, C, S, Modulo<Symbol<Width>, Part>>,
         ),
     ) -> Self::Output {
-        const {
-            assert!(
-                !S::CROSS_CLUSTER,
-                "Standardize reduces within a cluster, so each holds whole rows"
-            );
-        }
+        const { S::NO_COPIES };
         let mean: DmTensor<f32, X, C, S::Reduced, Statistic<R>> = device
             .main
             .begin(rows.view())
