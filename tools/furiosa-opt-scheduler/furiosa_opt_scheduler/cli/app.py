@@ -12,15 +12,16 @@ from ..ir.plan import Plan, Undecided
 from ..optimization.csp.benders import SearchError
 from ..result import Err, Ok
 from ..search.solve import solve
-from .direct import optimize_visa
+from .direct import price, verify
 from .io import CliError, CliResult, ExitCode
 
 __all__ = ["app", "run_cli", "solve_plan"]
 app = App(name="furiosa-opt-scheduler")
-app.command(optimize_visa)
+app.command(price)
+app.command(verify)
 
 
-@app.command
+@app.command(name="solve")
 def solve_plan(
     *, source: Annotated[Path, Parameter(name="--in")], out: Path
 ) -> Ok[CliResult] | Err[CliError]:

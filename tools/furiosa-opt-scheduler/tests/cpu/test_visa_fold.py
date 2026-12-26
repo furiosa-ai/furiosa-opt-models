@@ -29,7 +29,6 @@ from furiosa_opt_scheduler.ir.visa.program import (
 from furiosa_opt_scheduler.ir.work import ComputeUnit, Engine, HbmDirection
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.result import Err, Ok
-from furiosa_opt_scheduler.search.direct import optimize_visa_program
 
 MIB = 1 << 20
 MACHINE = Machine()
@@ -110,7 +109,7 @@ def test_1d_compute_bound_phase_beating_loop_stays_within_half_percent() -> None
     got = price_resolved_stmts(stmts, MACHINE)
     assert isinstance(got, Ok), got
     assert_cost_matches(got.value, reference_cost(stmts), rel=5e-3)
-    fixed = optimize_visa_program(VisaProgram("fixed", 1, (), stmts), MACHINE)
+    fixed = price_resolved_stmts(stmts, MACHINE, replay_limit=100)
     assert isinstance(fixed, Ok)
     assert fixed.value.total == reference_cost(stmts).total
 
@@ -126,8 +125,7 @@ def test_switch_overlap() -> None:
         ProgCmd(2, "reduce", (), (reduce,), uses=(2,)),
     )
     stmts = (ProgFor(0, 20, body),)
-    choice = ProgBranch("pipeline", None, stmts, stmts)
-    selected = optimize_visa_program(VisaProgram("select", 1, ("pipeline",), (choice,)), MACHINE)
+    selected = price_resolved_stmts(stmts, MACHINE)
     assert isinstance(selected, Ok)
     assert selected.value.total == reference_cost(stmts).total
 
@@ -366,19 +364,18 @@ def test_huge_2d_nested_loop_evaluates_under_100ms() -> None:
     assert got.value.total.midpoint.microseconds == pytest.approx(expected, rel=1e-9)
 
 
-def test_direct_optimizer_prices_large_loop_fast_and_picks_faster_arm() -> None:
-    """`optimize_visa_program` uses O(1) loop folding to select the faster arm in < 0.2 s."""
+def test_large_loop() -> None:
     fast = (ProgCmd(1, "sub", (), (ve(ComputeUnit.SUB, 20_000_000),), defs=(1,)),)
     slow = (ProgCmd(2, "main", (), (ve(ComputeUnit.MAIN, 20_000_000),), defs=(2,)),)
     body = (
         ProgCmd(0, "dpe", (), (dpe(1_000_000_000),), defs=(0,)),
-        ProgBranch("ve_sub", None, fast, slow, ((3, 1, 2),)),
+        ProgBranch(None, 4, fast, slow, ((3, 1, 2),)),
     )
-    prog = VisaProgram("big", 1, ("ve_sub",), (ProgFor(0, 2000, body, ()),))
+    stmts = (ProgFor(0, 2000, body, ()),)
     t0 = time.perf_counter()
-    got = optimize_visa_program(prog, MACHINE)
+    got = price_resolved_stmts(stmts, MACHINE, {4: 1})
+    other = price_resolved_stmts(stmts, MACHINE, {4: 0})
     elapsed = time.perf_counter() - t0
     assert isinstance(got, Ok), got
-    assert elapsed < 0.2, f"optimize_visa_program took {elapsed:.3f}s"
-    assert got.value.picks == (("ve_sub", True),)
-    assert got.value.margins[0].margin_us > 0.0
+    assert elapsed < 0.2
+    assert isinstance(other, Ok) and got.value.total.midpoint < other.value.total.midpoint

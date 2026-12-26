@@ -55,7 +55,7 @@ def test_decides_slots(tmp_path: Path) -> None:
             }
         )
     )
-    assert run_cli(["solve-plan", "--in", str(source), "--out", str(out)]) == ExitCode.OK
+    assert run_cli(["solve", "--in", str(source), "--out", str(out)]) == ExitCode.OK
     result = json.loads(out.read_text())
     source_plan = Plan[Undecided].model_validate_json(source.read_bytes())
     with pytest.raises(ValidationError):
@@ -72,7 +72,7 @@ def test_decides_slots(tmp_path: Path) -> None:
     assert result["plan"]["ops"][0]["sequence"] and result["plan"]["ops"][0]["method"]
     assert 0 < result["proof"]["lower_us"] == result["proof"]["upper_us"]
     source.write_text(json.dumps(result["plan"]))
-    assert run_cli(["solve-plan", "--in", str(source), "--out", str(out)]) == ExitCode.OK
+    assert run_cli(["solve", "--in", str(source), "--out", str(out)]) == ExitCode.OK
     assert json.loads(out.read_text())["proof"]["upper_us"] == result["proof"]["upper_us"]
 
 

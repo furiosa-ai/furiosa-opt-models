@@ -1,31 +1,23 @@
-"""`optimize-visa` command: choice selection from a compiler dump alone."""
-
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, TypeVar
 
 from cyclopts import Parameter
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from ..cost.visa_events import build_event_graph
 from ..ir.schema import InputModel
 from ..ir.visa.program import VisaProgram, parse_visa_program
-from ..ir.visa.program_tree import MissingParameter
 from ..machine import Machine
 from ..result import Err, Ok, Result
-from ..search.direct import (
-    DirectDecision,
-    emit_rust_choices,
-    format_decision_json,
-    optimize_visa_program,
-)
+from .analysis import Point, Report, Runtime
 from .io import CliError, CliResult, ExitCode
 
-__all__ = [
-    "DEFAULT_DIRECT", "DEFAULT_PLAN", "DirectOpts", "PlanOutputs", "optimize_visa", "summarize",
-]  # fmt: skip
+__all__ = ["DirectOpts", "price", "verify"]
 
 T = TypeVar("T")
 Bindings = Annotated[tuple[str, ...], Parameter(consume_multiple=True, negative=())]
@@ -57,6 +49,8 @@ def parse_bindings(
     for spec in specs:
         var, _, value = spec.partition("=")
         try:
+            if int(var) in out:
+                return Err(input_error(f"duplicate --{flag} binding for {var}"))
             out[int(var)] = parse(value)
         except (KeyError, ValueError):
             return Err(input_error(f"invalid --{flag} {spec!r}"))
@@ -103,67 +97,72 @@ class DirectOpts:
         return Ok((prog.value, runtime.value))
 
 
-@Parameter(name="*")
-@dataclass(frozen=True, slots=True)
-class PlanOutputs:
-    """Optional paths of the Rust constants and the JSON decision report."""
-
-    rust_out: Path | None = None
-    report_out: Path | None = None
-
-    def write(self, decision: DirectDecision) -> Result[CliResult, CliError]:
-        """Writes the requested files and returns the printed summary."""
-        try:
-            if self.rust_out is not None:
-                self.rust_out.write_text(emit_rust_choices(decision), encoding="utf-8")
-            if self.report_out is not None:
-                self.report_out.write_text(format_decision_json(decision), encoding="utf-8")
-        except OSError as exc:
-            return Err(input_error(f"output write error: {exc}"))
-        return Ok(CliResult(summarize(decision)))
-
-
 DEFAULT_DIRECT = DirectOpts()
-DEFAULT_PLAN = PlanOutputs()
 
 
-def format_time(us: float) -> str:
-    return f"{us:.3f} us" if us < float("inf") else "over DM limit"
-
-
-def summarize(decision: DirectDecision) -> str:
-    """Renders the decision as one line per fact, choice, and engine."""
-    total = decision.total
-    scope = "exhaustive" if decision.exhaustive else "heuristic"
-    lines = [
-        f"{decision.function}: chips={decision.chips} choices={len(decision.picks)} "
-        f"evaluated={decision.evaluated} ({scope})",
-        f"makespan: {format_time(total.midpoint.microseconds)} "
-        f"[{total.lower.microseconds:.3f}, {total.upper.microseconds:.3f}]",
-        f"peak DM: {decision.dm_bytes} / {decision.dm_limit} bytes "
-        f"({decision.dm_bytes / max(1, decision.dm_limit):.2%})",
-    ]
-    lines += [
-        f"choice {m.name} = {str(m.picked).lower()} (true {format_time(m.true_us)}, "
-        f"false {format_time(m.false_us)}, margin {m.margin_us:.3f} us)"
-        for m in decision.margins
-    ]
-    lines.append("engines: " + " ".join(f"{e}={use:.1%}" for e, use in decision.engines))
-    return "\n".join(lines) + "\n"
-
-
-def optimize_visa(
-    *, visa: Path, opts: DirectOpts = DEFAULT_DIRECT, outputs: PlanOutputs = DEFAULT_PLAN
+def price(
+    *,
+    dump_visa: Path,
+    opts: DirectOpts = DEFAULT_DIRECT,
+    arm: str = "",
+    points: Path | None = None,
+    out: Path | None = None,
 ) -> Result[CliResult, CliError]:
-    """Selects every `choice:<name>` arm of a VISA dump, writing Rust constants and a report."""
-    if isinstance(loaded := opts.load(visa), Err):
-        return loaded
-    prog, runtime = loaded.value
-    if prog.chips < 1:
-        return Err(input_error("chips must be positive"))
-    result = optimize_visa_program(prog, Machine(chips=prog.chips), runtime=runtime)
-    if isinstance(result, Err):
-        if isinstance(result.error, MissingParameter):
-            return Err(input_error(f"{result.error}; supply --param ID=value"))
-        return Err(CliError(ExitCode.INFEASIBLE, result.error))
-    return outputs.write(result.value)
+    """Replay one fixed arm, optionally at several runtime bindings."""
+    try:
+        curve = (
+            TypeAdapter(list[Runtime]).validate_json(points.read_bytes()) if points else [Runtime()]
+        )
+        if not curve:
+            return Err(input_error("expected at least one runtime point"))
+        costs: list[Point] = []
+        bindings: dict[str, bool] = {}
+        chips = 0
+        for point in curve:
+            launch = replace(
+                opts,
+                trip=opts.trip + point.trip,
+                param=opts.param + point.param,
+                scalar=opts.scalar + point.scalar,
+                runtime=opts.runtime + point.runtime,
+            )
+            if isinstance(loaded := launch.load(dump_visa), Err):
+                return loaded
+            prog, runtime = loaded.value
+            chips = prog.chips
+            if len(arm) != len(prog.choices) or set(arm) - {"0", "1"}:
+                return Err(input_error(f"expected one --arm bit per choice: {prog.choices}"))
+            bindings = dict(zip(prog.choices, (bit == "1" for bit in arm), strict=True))
+            if isinstance(graph := build_event_graph(prog, bindings, runtime), Err):
+                return Err(input_error(graph.error))
+            sample = Point.replay(point, graph.value, Machine(chips=chips))
+            if isinstance(sample, Err):
+                return Err(input_error(sample.error))
+            costs.append(sample.value)
+        report = Report(chips=chips, bindings=bindings, points=tuple(costs))
+        text = report.model_dump_json(indent=2) + "\n"
+        if out:
+            out.write_text(text)
+        return Ok(CliResult(text))
+    except (OSError, ValidationError) as exc:
+        return Err(input_error(str(exc)))
+
+
+def verify(
+    *, report: Path, measured_us: Annotated[tuple[float, ...], Parameter(consume_multiple=True)]
+) -> Result[CliResult, CliError]:
+    """Check one observed duration per point in report order, including both endpoints."""
+    try:
+        points = Report.model_validate_json(report.read_bytes()).points
+    except (OSError, ValidationError) as exc:
+        return Err(input_error(str(exc)))
+    if len(points) != len(measured_us) or not all(math.isfinite(t) and t >= 0 for t in measured_us):
+        return Err(input_error(f"expected {len(points)} finite nonnegative measurements in us"))
+    misses = [
+        f"point {i}: {t} outside [{p.lower_us}, {p.upper_us}] us"
+        for i, (p, t) in enumerate(zip(points, measured_us, strict=True))
+        if not p.lower_us <= t <= p.upper_us
+    ]
+    if misses:
+        return Err(CliError(ExitCode.VERIFICATION_FAILED, "\n".join(misses)))
+    return Ok(CliResult(f"{len(points)}/{len(points)} contained\n"))
