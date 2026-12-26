@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from itertools import product
+from math import prod
 from typing import Literal, NamedTuple
 
-from ..ir.plan import Decided, Plan, PlanError, Undecided
+from ..ir.plan import Decided, Kind, Plan, PlanError, Undecided
 from ..ir.schema import StrictModel
+from ..machine import Machine
 from .space.domain import Choice, Domain, Timing, ticks
 from .space.tiles import Table
 
@@ -25,6 +27,7 @@ class Stage(StrictModel):
 
 
 class Proof(Timing):
+    array_floor_us: float
     objective: Literal["fluid_midpoint_ps", "sum_loop_midpoint_ps"] = "fluid_midpoint_ps"
     domain: Literal["capture", "generated"]
     lower_us: float
@@ -38,6 +41,23 @@ class Proof(Timing):
 class Certificate(StrictModel):
     plan: Plan[Decided]
     proof: Proof
+
+    @staticmethod
+    def array_floor(source: Plan[Decided]) -> float:
+        chip = Machine(chips=source.chips).chip
+        dpe = chip.cluster.pe.tu.dpe
+        tensors = {t.id: t for t in source.tensors}
+        total = 0.0
+        for op in source.ops:
+            if op.kind is Kind.CONTRACT:
+                axes = {k: v for name in op.inputs for k, v in tensors[name].axes.items()}
+                cols = dpe.fp8_cols if tensors[op.inputs[0]].dtype.bits <= 8 else dpe.bf16_cols
+                output = tensors[op.outputs[0]]
+                assert output.space is not None
+                split = output.space.chip
+                shards = split.allocated(output.axes) if split.axes() else 1
+                total += prod(axes.values()) / (dpe.mac_rows * cols * shards)
+        return total * 1e6 / (chip.slices * chip.tcp_clock)
 
     def verify(self, source: Plan[Undecided]) -> None:
         if self != certify(source, self.proof.choice):
@@ -74,6 +94,7 @@ def certify(source: Plan[Undecided], choice: Choice) -> Certificate:
         raise PlanError("selected assignment is infeasible or not optimal")
     win = selected.timing
     proof = Proof(
+        array_floor_us=Certificate.array_floor(selected.plan),
         **win.model_dump(),
         domain="capture" if domain.replay else "generated",
         lower_us=best / 1e6,
@@ -140,6 +161,7 @@ def serial(source: Plan[Undecided], choice: Choice) -> Certificate:
     )
     timing = [b.timing for b in blocks]
     proof = Proof(
+        array_floor_us=Certificate.array_floor(plan),
         objective="sum_loop_midpoint_ps",
         domain="generated",
         choice=choice,
