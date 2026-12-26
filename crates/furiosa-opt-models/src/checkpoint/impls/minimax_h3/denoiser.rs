@@ -4,7 +4,6 @@
 use furiosa_opt_kernels::tensor::memory::Memory;
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::Named;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, TiedHeads, WithSpans};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::text::{
@@ -14,6 +13,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
     LiveNormalizedQkv, Prefix, RefinerBlock, RefinerStack, Unpositioned, UnrolledRange,
 };
 use furiosa_opt_kernels::modules::diffusion::PairedHead;
+use furiosa_opt_kernels::modules::generic::Named;
 use furiosa_opt_kernels::tensor::mapping::Reshape;
 
 use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};

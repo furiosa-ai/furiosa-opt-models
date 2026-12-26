@@ -15,11 +15,11 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use super::catalog::{Geometry, LlamaEmbeddingModel, Qwen2ForCausalLM};
-use crate::Named;
 use crate::models::decoder::{
     self, Chunks, Decode, Form, Head, KvHeads, PaddedVocabulary, SliceForm, Windows,
 };
 use crate::modules::attention::{self, NormalizedQkv};
+use crate::modules::generic::Named;
 use crate::modules::language::{self, Greedy};
 use crate::modules::transformer;
 use crate::ops::attention::full::{self, head::Replicated, paged};

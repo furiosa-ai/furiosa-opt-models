@@ -14,9 +14,9 @@ use furiosa_opt_std::prelude::*;
 
 use super::embeddings::Chips;
 use crate::Module;
-use crate::Named;
 use crate::models::diffusion::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use crate::modules::convolution::AntiAliased;
+use crate::modules::generic::Named;
 use crate::ops::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
 use crate::ops::convolution::input::Lift;
 use crate::ops::convolution::output::{Lag, Lane, Term, Waveform};

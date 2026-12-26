@@ -198,7 +198,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Named;
+    use crate::modules::generic::Named;
     use crate::ops::index::packed::{Group, Table};
     use crate::ops::normalization::adaptive::AdaptiveRms;
     use crate::ops::pointwise::gated;

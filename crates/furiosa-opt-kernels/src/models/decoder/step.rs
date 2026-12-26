@@ -9,12 +9,12 @@
 //!   rotary table, prompt chunks and work items cover, its windows' [`Positions`].
 
 use super::Decode;
-use crate::Named;
 use crate::models::decoder::catalog::{
     self, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads,
 };
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
 use crate::modules::attention::{self, key_value};
+use crate::modules::generic::Named;
 use crate::modules::language::{self, Selected};
 use crate::modules::lora::{self, Rank};
 use crate::ops::attention::full::paged;

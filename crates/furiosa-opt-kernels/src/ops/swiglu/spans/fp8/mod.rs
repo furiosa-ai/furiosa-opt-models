@@ -2,11 +2,11 @@
 //! by row scales, with the weights' channel scales folded into the results.
 
 use super::*;
-use crate::Begin;
 use crate::Module;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
 use crate::ops::swiglu::Mlp;
+use crate::schedule::Begin;
 use crate::tensor::mapping;
 use crate::tensor::memory::{Hbm, Memory};
 use activation::*;

@@ -154,7 +154,7 @@ mod tests {
 
         let one = Topology { chips: 1, pes: 8 };
         let four = Topology { chips: 4, pes: 8 };
-        type Named = furiosa_opt_kernels::Named<"sharded", Sharded>;
+        type Named = furiosa_opt_kernels::modules::generic::Named<"sharded", Sharded>;
         assert_eq!(
             topology::<_, (&mut Device, &Echo, (&Scalar, &Scalar, &mut Scalar))>(forward),
             one

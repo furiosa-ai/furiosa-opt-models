@@ -11,8 +11,7 @@
 use super::embeddings::Chips;
 use super::transformer::Unpositioned;
 use crate::Module;
-use crate::Named;
-use crate::modules::generic::{Layers, Rolled};
+use crate::modules::generic::{Layers, Named, Rolled};
 use crate::modules::{attention, feedforward};
 use crate::ops::attention::{Attention as Attend, full::UnitDivision, single};
 use crate::ops::index::scatter::{RegisterShape, Registers, Run};

@@ -3,11 +3,11 @@
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Begin;
 use crate::Module;
 use crate::ops::linear::Affine;
 use crate::ops::normalization::span::{Owned, Span};
 use crate::ops::pointwise::add::{Add, Term};
+use crate::schedule::Begin;
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;

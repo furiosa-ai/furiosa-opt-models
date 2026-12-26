@@ -15,8 +15,7 @@
 extern crate self as furiosa_opt_kernels;
 
 mod module;
-pub(crate) use module::Begin;
-pub use module::{Module, Named};
+pub use module::Module;
 
 pub mod models;
 pub mod modules;

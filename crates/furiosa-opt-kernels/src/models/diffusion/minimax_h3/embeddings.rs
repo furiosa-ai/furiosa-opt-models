@@ -8,8 +8,8 @@
 //! return FP32 results.
 
 use super::Placement;
-use crate::Named;
 use crate::modules::diffusion;
+use crate::modules::generic::Named;
 use crate::ops::linear::{Linear, modulation, split};
 use crate::ops::normalization::adaptive;
 use crate::tensor::memory::{Hbm, Memory};

@@ -8,11 +8,11 @@
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Begin;
 use crate::Module;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::vector;
+use crate::schedule::Begin;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
 

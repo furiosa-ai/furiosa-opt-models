@@ -1,13 +1,13 @@
 //! Llama 3.1 8B with NVFP4 weights, BF16 activations and BF16 KV cache.
 //! The catalog tree uses resident QKV, tiled MLP and input-partitioned O kernels.
 
-use crate::Named;
 use crate::models::decoder::{
     self, Decode,
     catalog::{self, Geometry, Head, KvHeads},
     form, qwen3,
 };
 use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
+use crate::modules::generic::Named;
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full;

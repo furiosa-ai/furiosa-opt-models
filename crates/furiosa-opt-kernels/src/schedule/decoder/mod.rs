@@ -26,7 +26,6 @@
 //!   its last history is in flight. A form whose leaves land nothing ahead takes the same steps,
 //!   doing nothing in them.
 
-use crate::Begin;
 use crate::Module;
 use crate::models::decoder::catalog::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, Qwen2Layer,
@@ -50,6 +49,7 @@ use crate::ops::pointwise::{SwiGlu, add::Add};
 use crate::ops::rotary::group::{self, ToDm};
 use crate::ops::rotary::{Rotary, Row, SplitHalf};
 use crate::ops::swiglu::{self, Mlp};
+use crate::schedule::Begin;
 use crate::tensor::Weight;
 use crate::tensor::axis;
 use crate::tensor::cache::{self, Blocks};

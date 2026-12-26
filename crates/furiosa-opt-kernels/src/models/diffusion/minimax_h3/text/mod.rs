@@ -8,10 +8,9 @@
 //! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
 
 use crate::Module;
-use crate::Named;
 use crate::models::decoder::{self, catalog::Geometry, form::ShardedAffine};
 use crate::models::vision_language::qwen3_vl;
-use crate::modules::generic::{Layers, Rolled};
+use crate::modules::generic::{Layers, Named, Rolled};
 use crate::modules::{attention, language::Backbone, transformer};
 use crate::ops::{
     attention::gqa::causal::Causal,

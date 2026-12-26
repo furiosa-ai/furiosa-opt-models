@@ -362,12 +362,13 @@ mod tests {
         {
             use crate::{
                 models::decoder::llama::nvfp4::{Norm, QWidth, Qkv},
+                modules::generic::Named,
                 tensor::Weight,
             };
             let qkv = Qkv {
-                query: crate::Named(projection(&mut device).await),
-                key: crate::Named(projection(&mut device).await),
-                value: crate::Named(projection(&mut device).await),
+                query: Named(projection(&mut device).await),
+                key: Named(projection(&mut device).await),
+                value: Named(projection(&mut device).await),
             };
             let norm = Norm::<crate::tensor::memory::Hbm>::new(Weight::new(
                 fixtures::upload::<bf16, m![Hidden]>(

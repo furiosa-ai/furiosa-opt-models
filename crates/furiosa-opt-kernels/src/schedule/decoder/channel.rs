@@ -2,7 +2,6 @@
 //! QKV consumes one shared activation operand; native down panels retain the 32-feature tail.
 
 use super::{Decoder, Tokenwise};
-use crate::Begin;
 use crate::Module;
 use crate::models::decoder;
 use crate::models::decoder::catalog::{Geometry, Head, KvHeads};
@@ -23,6 +22,7 @@ use crate::ops::linear::query::{
 use crate::ops::normalization::span::{Owned, Span, Stage};
 use crate::ops::rotary::{self, group};
 use crate::ops::swiglu::spans::fp8::channel as mlp;
+use crate::schedule::Begin;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::Live;
 use crate::tensor::live::{Fill, Spill};

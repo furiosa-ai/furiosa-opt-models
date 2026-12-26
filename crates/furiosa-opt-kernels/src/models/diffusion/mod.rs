@@ -11,8 +11,7 @@ use super::vision_language::{
     Qwen3OmniMoeThinkerForConditionalGeneration, StepAudio2ThinkerForConditionalGeneration,
 };
 use crate::Module;
-use crate::Named;
-use crate::modules::generic::{Layers, Unrolled};
+use crate::modules::generic::{Layers, Named, Unrolled};
 use crate::modules::{
     attention, audio, convolution, diffusion, feedforward, language, residual, transformer,
 };

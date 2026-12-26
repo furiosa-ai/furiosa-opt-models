@@ -14,8 +14,8 @@ Parameters belong to a module, and each call supplies operands and writable stat
 
 ```text
 src/
-  lib.rs          Crate root; exports Module and Named
-  module.rs       Module<Args> trait and Named wrapper
+  lib.rs          Crate root; exports Module
+  module.rs       Module<Args> trait
   ops/            Numerical operations and tensor layouts
   modules/        Reusable function structures
     generic/      Layer stacks and choice wrappers

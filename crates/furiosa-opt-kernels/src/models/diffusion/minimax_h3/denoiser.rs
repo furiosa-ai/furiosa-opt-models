@@ -6,9 +6,8 @@
 //! the transformer's physical checkpoint prefix; this owner consumes its whole weight subtree.
 
 use super::{embeddings, transformer};
-use crate::Named;
 use crate::modules::diffusion::{Head, PairedHead};
-use crate::modules::generic::{Layers, Rolled};
+use crate::modules::generic::{Layers, Named, Rolled};
 use crate::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::DeviceSend;
 

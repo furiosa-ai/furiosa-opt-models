@@ -1,6 +1,6 @@
 use super::*;
-use crate::Begin;
 use crate::ops::normalization::span;
+use crate::schedule::Begin;
 use crate::tensor::axis;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;

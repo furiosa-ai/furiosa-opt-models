@@ -4,7 +4,7 @@
 use furiosa_opt_kernels::tensor::memory::Memory;
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::Named;
+use furiosa_opt_kernels::modules::generic::Named;
 
 use super::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
 

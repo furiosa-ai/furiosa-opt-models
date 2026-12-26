@@ -6,10 +6,10 @@
 use super::group::{Group, TilePair};
 use super::launch::{Launch, Next, Normalized};
 use super::{Cluster, Output, PairLocal, Pairs, Queries, QueryLocal, QuerySpread, Reduced, Tile};
-use crate::Begin;
 use crate::Module;
 use crate::modules::lora::{self, Term};
 use crate::ops::linear::{Affine, Matrix, fp8};
+use crate::schedule::Begin;
 use crate::tensor::Weight;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Hbm;
