@@ -1,13 +1,11 @@
 //! Stage-1 checkpoint parsing and Stage-2 leaf-level memory transfers.
 //!
-//! - Public surface: [`Checkpoint`], [`LoadError`], and the load-time [`Quantization`] and its
-//!   [`Granularity`].
+//! - Public surface: [`Checkpoint`], and the load-time [`Quantization`] and its [`Granularity`].
 //! - Stage 1 (`Load::load(&mut Loader<'_>)`) is host-only, 0-byte copy, and device-free, parsing a
 //!   [`Checkpoint`] into `Model<Storage>` (strict full load) or `Model<Delta>` (partial update).
 //! - Stage 2 (`Transfer` via `LeafOp`, `PatchOp`) streams leaves between `Storage`, `Host`, `Hbm`,
 //!   and `&Hbm`, keeping peak host RAM to a single leaf during `Storage -> Hbm`.
 
-pub use error::LoadError;
 pub use quantization::{Granularity, Quantization};
 pub use store::Checkpoint;
 
@@ -23,12 +21,12 @@ pub(crate) use leaf::{
 pub(crate) use loader::Loader;
 pub(crate) use quantization::{precision, read_quantized};
 
+use crate::Error;
 use crate::tensor::{Delta, Host, Storage};
 
 #[doc(hidden)]
 pub mod config;
 pub(crate) mod decode;
-mod error;
 mod impls;
 mod leaf;
 mod loader;
@@ -42,7 +40,7 @@ pub(crate) trait Load: Sized {
     /// inserts its layer index at the stack's segment rather than appending it at the tail.
     const IS_LEAF: bool = false;
 
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError>;
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error>;
 }
 
 /// The reads of one node's children, in visit order. A non-`Missing` error ends traversal;
@@ -54,10 +52,10 @@ pub(crate) struct Children {
 
 impl Children {
     /// Records missing names from `read` and returns `Ok(None)`, or propagates any other error.
-    pub(crate) fn ask<T>(&mut self, read: Result<T, LoadError>) -> Result<Option<T>, LoadError> {
+    pub(crate) fn ask<T>(&mut self, read: Result<T, Error>) -> Result<Option<T>, Error> {
         match read {
             Ok(value) => Ok(Some(value)),
-            Err(LoadError::Missing(names)) => {
+            Err(Error::Missing(names)) => {
                 self.missing.extend(names);
                 Ok(None)
             }
@@ -66,8 +64,8 @@ impl Children {
     }
 
     /// Returns the assembled node or `Missing` containing every absent name recorded.
-    pub(crate) fn node<T>(self, node: Option<T>) -> Result<T, LoadError> {
-        node.ok_or_else(|| LoadError::missing(self.missing))
+    pub(crate) fn node<T>(self, node: Option<T>) -> Result<T, Error> {
+        node.ok_or_else(|| Error::missing(self.missing))
     }
 }
 
@@ -109,13 +107,13 @@ pub(crate) trait LeafOp<'a, From: Memory, To: Memory> {
         &mut self,
         from: &'a From::Tensor<D, C, S>,
         path: &Path,
-    ) -> Result<To::Tensor<D, C, S>, LoadError>;
+    ) -> Result<To::Tensor<D, C, S>, Error>;
 
     fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
         &mut self,
         from: &'a From::Layered<N, D, C, S>,
         path: &Path,
-    ) -> Result<To::Layered<N, D, C, S>, LoadError>;
+    ) -> Result<To::Layered<N, D, C, S>, Error>;
 }
 
 /// Visitor patching single and stacked leaves from `Patch` into `Target` in place.
@@ -125,14 +123,14 @@ pub(crate) trait PatchOp<'a, Target: Memory, Patch: Memory> {
         target: &mut Target::Tensor<D, C, S>,
         patch: &'a Patch::Tensor<D, C, S>,
         path: &Path,
-    ) -> Result<(), LoadError>;
+    ) -> Result<(), Error>;
 
     fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
         &mut self,
         target: &mut Target::Layered<N, D, C, S>,
         patch: &'a Patch::Layered<N, D, C, S>,
         path: &Path,
-    ) -> Result<(), LoadError>;
+    ) -> Result<(), Error>;
 }
 
 /// Stage-2 structural leaf traversal on a canonical HBM weight tree type.
@@ -143,38 +141,38 @@ pub(crate) trait Transfer {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError>;
+    ) -> Result<Self::In<To>, Error>;
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError>;
+    ) -> Result<(), Error>;
 }
 
 /// Stage 1: parses `checkpoint` strictly into `T` with zero byte copies and no device.
-pub(crate) fn load<T: Load>(checkpoint: &Checkpoint) -> Result<T, LoadError> {
+pub(crate) fn load<T: Load>(checkpoint: &Checkpoint) -> Result<T, Error> {
     checkpoint.load()
 }
 
 /// Stage 1: parses `checkpoint` strictly under prefix `scope` into `T`.
-pub(crate) fn load_at<T: Load>(checkpoint: &Checkpoint, scope: &str) -> Result<T, LoadError> {
+pub(crate) fn load_at<T: Load>(checkpoint: &Checkpoint, scope: &str) -> Result<T, Error> {
     Loader::new(checkpoint).field("", scope, |l| l.strict(T::load))
 }
 
 /// Stage 1: parses a partial `delta` checkpoint into `T` (e.g. `Model<Delta>`).
-pub(crate) fn load_delta<T: Load>(delta: &Checkpoint) -> Result<T, LoadError> {
+pub(crate) fn load_delta<T: Load>(delta: &Checkpoint) -> Result<T, Error> {
     delta.load_delta()
 }
 
 /// Stage 1: parses a partial `delta` checkpoint under prefix `scope` into `T`.
-pub(crate) fn load_delta_at<T: Load>(delta: &Checkpoint, scope: &str) -> Result<T, LoadError> {
+pub(crate) fn load_delta_at<T: Load>(delta: &Checkpoint, scope: &str) -> Result<T, Error> {
     Loader::delta(delta).field("", scope, |l| l.strict(T::load))
 }
 
 /// Stage 2: materializes `Storage` leaves into shared `Host` tensors (`Arc<HostTensor>`).
-pub(crate) fn to_host<T: Transfer>(source: &T::In<Storage>) -> Result<T::In<Host>, LoadError> {
+pub(crate) fn to_host<T: Transfer>(source: &T::In<Storage>) -> Result<T::In<Host>, Error> {
     T::map::<Storage, Host, _>(
         source,
         &mut leaf::StorageToHost::default(),
@@ -186,7 +184,7 @@ pub(crate) fn to_host<T: Transfer>(source: &T::In<Storage>) -> Result<T::In<Host
 pub(crate) fn download<T: Transfer>(
     source: &T::In<Hbm>,
     device: &mut Device,
-) -> Result<T::In<Host>, LoadError> {
+) -> Result<T::In<Host>, Error> {
     T::map::<Hbm, Host, _>(
         source,
         &mut leaf::HbmToHost::new(device),
@@ -198,7 +196,7 @@ pub(crate) fn download<T: Transfer>(
 pub(crate) fn to_hbm<T: Transfer>(
     source: &T::In<Storage>,
     device: &mut Device,
-) -> Result<T::In<Hbm>, LoadError> {
+) -> Result<T::In<Hbm>, Error> {
     T::map::<Storage, Hbm, _>(
         source,
         &mut leaf::StorageToHbm::new(device),
@@ -210,7 +208,7 @@ pub(crate) fn to_hbm<T: Transfer>(
 pub(crate) fn upload<T: Transfer>(
     source: &T::In<Host>,
     device: &mut Device,
-) -> Result<T::In<Hbm>, LoadError> {
+) -> Result<T::In<Hbm>, Error> {
     T::map::<Host, Hbm, _>(
         source,
         &mut leaf::HostToHbm::new(device),
@@ -247,7 +245,7 @@ pub(crate) fn replace<T: Transfer>(
     base: &T::In<Hbm>,
     delta: &T::In<Delta>,
     device: &mut Device,
-) -> Result<T::In<Hbm>, LoadError> {
+) -> Result<T::In<Hbm>, Error> {
     let mut out = clone_hbm::<T>(base);
     T::patch::<Hbm, Delta, _>(
         &mut out,
@@ -262,7 +260,7 @@ pub(crate) fn replace<T: Transfer>(
 pub(crate) fn replace_host<T: Transfer>(
     base: &T::In<Host>,
     delta: &T::In<Delta>,
-) -> Result<T::In<Host>, LoadError> {
+) -> Result<T::In<Host>, Error> {
     let mut out = clone_host::<T>(base);
     overwrite_host::<T>(&mut out, delta)?;
     Ok(out)
@@ -273,7 +271,7 @@ pub(crate) fn overwrite<T: Transfer>(
     target: &mut T::In<Hbm>,
     delta: &T::In<Delta>,
     device: &mut Device,
-) -> Result<(), LoadError> {
+) -> Result<(), Error> {
     T::patch::<Hbm, Delta, _>(
         target,
         delta,
@@ -286,7 +284,7 @@ pub(crate) fn overwrite<T: Transfer>(
 pub(crate) fn overwrite_host<T: Transfer>(
     target: &mut T::In<Host>,
     delta: &T::In<Delta>,
-) -> Result<(), LoadError> {
+) -> Result<(), Error> {
     T::patch::<Host, Delta, _>(
         target,
         delta,

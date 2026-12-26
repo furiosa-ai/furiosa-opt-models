@@ -9,8 +9,8 @@ mod common;
 use std::io;
 
 use furiosa_opt_kernels::models::decoder::olmoe::Size;
-use furiosa_opt_models::LoadError;
-use furiosa_opt_models::checkpoint::config::Family;
+use furiosa_opt_models::Error;
+use furiosa_opt_models::config::Family;
 use safetensors::Dtype;
 use serde_json::json;
 
@@ -43,7 +43,7 @@ fn missing_tensor_is_missing() {
     let name = "model.layers.3.mlp.experts.5.up_proj.weight";
     assert!(checkpoint.remove(name));
     match size("OlmoeForCausalLM", &checkpoint) {
-        Err(LoadError::Missing(names)) => assert_eq!(names, [name]),
+        Err(Error::Missing(names)) => assert_eq!(names, [name]),
         other => panic!("{other:?}"),
     }
 }
@@ -59,7 +59,7 @@ fn extra_tensor_is_unexpected() {
         .insert(name, Dtype::F32, &[1], vec![0; 4])
         .unwrap();
     match size("OlmoeForCausalLM", &checkpoint) {
-        Err(LoadError::Unexpected(names)) => assert_eq!(names, [name]),
+        Err(Error::Unexpected(names)) => assert_eq!(names, [name]),
         other => panic!("{other:?}"),
     }
 }

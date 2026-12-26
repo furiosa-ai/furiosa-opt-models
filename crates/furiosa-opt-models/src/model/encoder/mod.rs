@@ -16,7 +16,8 @@ mod run;
 
 pub(crate) use run::{CHIPS, serve_audio, serve_vision};
 
-use crate::checkpoint::{Checkpoint, LoadError};
+use crate::Error;
+use crate::checkpoint::Checkpoint;
 use crate::model::decoder::Rows;
 use crate::registry::{self, ErasedEncoder, Implementation};
 use crate::{Hbm, Host, Storage, Tensor};
@@ -55,60 +56,60 @@ impl<I, M> Encoder<I, M> {
 
 impl Encoder<Image, Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
-    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
+    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(checkpoint, options, "vision", Implementation::serve_vision)
     }
 }
 
 impl Encoder<Clip, Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
-    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
+    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(checkpoint, options, "audio", Implementation::serve_audio)
     }
 }
 
 impl<I> Encoder<I, Storage> {
     /// Stage this encoder's weights into host memory.
-    pub fn to_host(&self) -> Result<Encoder<I, Host>, LoadError> {
+    pub fn to_host(&self) -> Result<Encoder<I, Host>, Error> {
         Ok(self.with_backend(self.backend.to_host(None)?))
     }
 
     /// Load this encoder's weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<I, Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<I, Hbm>, Error> {
         Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 }
 
 impl<I> Encoder<I, Host> {
     /// Upload this encoder's host weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<I, Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<I, Hbm>, Error> {
         Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 
     /// Build a new host encoder replacing leaves in `delta` zero-copy.
-    pub fn replace(&self, delta: &Checkpoint) -> Result<Self, LoadError> {
+    pub fn replace(&self, delta: &Checkpoint) -> Result<Self, Error> {
         Ok(self.with_backend(self.backend.replace(None, delta)?))
     }
 
     /// Overwrite this host encoder atomically from `delta`.
-    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), LoadError> {
+    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), Error> {
         self.backend.overwrite(None, delta)
     }
 }
 
 impl<I> Encoder<I, Hbm> {
     /// Download this encoder's HBM weights into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Encoder<I, Host>, LoadError> {
+    pub fn to_host(&self, device: &mut Device) -> Result<Encoder<I, Host>, Error> {
         Ok(self.with_backend(self.backend.to_host(Some(device))?))
     }
 
     /// Build a new HBM encoder replacing leaves in `delta` zero-copy.
-    pub fn replace(&self, device: &mut Device, delta: &Checkpoint) -> Result<Self, LoadError> {
+    pub fn replace(&self, device: &mut Device, delta: &Checkpoint) -> Result<Self, Error> {
         Ok(self.with_backend(self.backend.replace(Some(device), delta)?))
     }
 
     /// Overwrite this HBM encoder in place from `delta`, refusing shared aliases.
-    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
+    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), Error> {
         self.backend.overwrite(Some(device), delta)
     }
 
@@ -167,20 +168,20 @@ fn open<I>(
     options: Options,
     modality: &'static str,
     serve: fn(&Implementation, Checkpoint, &'static str) -> Option<Box<dyn ErasedEncoder<I>>>,
-) -> Result<Encoder<I, Storage>, LoadError> {
+) -> Result<Encoder<I, Storage>, Error> {
     let (architecture, implementations) =
         registry::resolve_architecture(checkpoint, options.architecture)?;
     let (implementation, scope) =
         Implementation::choose_encoder(architecture, implementations, checkpoint)?;
     let chips = implementation.chips();
     if options.chips.is_some_and(|chosen| chosen.get() != chips) {
-        return Err(LoadError::Unsupported {
+        return Err(Error::Unsupported {
             name: "chips".into(),
             reason: "every implementation runs on one chip".into(),
         });
     }
     let backend =
-        serve(implementation, checkpoint.clone(), scope).ok_or_else(|| LoadError::Unsupported {
+        serve(implementation, checkpoint.clone(), scope).ok_or_else(|| Error::Unsupported {
             name: modality.into(),
             reason: format!("this encoder has no {modality} path"),
         })?;
@@ -218,7 +219,7 @@ impl Options {
     }
 
     /// Run onto `chips` chips instead of the one count the selected encoder allows; refuses zero.
-    pub fn chips(self, chips: usize) -> Result<Self, LoadError> {
+    pub fn chips(self, chips: usize) -> Result<Self, Error> {
         Ok(Self {
             chips: Some(registry::non_zero_chips(chips)?),
             ..self
@@ -226,7 +227,7 @@ impl Options {
     }
 
     /// Select the architecture `name` instead of the one the checkpoint's config names.
-    pub fn architecture(self, name: &str) -> Result<Self, LoadError> {
+    pub fn architecture(self, name: &str) -> Result<Self, Error> {
         Ok(Self {
             architecture: Some(registry::listed_architecture(name)?),
             ..self
@@ -260,7 +261,8 @@ fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> io::Result<Rows<bf16, Row>>
 #[cfg(test)]
 mod tests {
     use super::{Audio, Config, Options, Vision};
-    use crate::checkpoint::{Checkpoint, LoadError};
+    use crate::Error;
+    use crate::checkpoint::Checkpoint;
     use crate::{Hbm, Host, Storage};
     use serde_json::json;
 
@@ -321,38 +323,38 @@ mod tests {
 
         assert!(matches!(
             Options::new().chips(0),
-            Err(LoadError::InvalidData { name, .. }) if name == "chips"
+            Err(Error::InvalidData { name, .. }) if name == "chips"
         ));
         assert!(matches!(
             Options::new().architecture("UnknownEncoder"),
-            Err(LoadError::InvalidData { name, .. }) if name == "UnknownEncoder"
+            Err(Error::InvalidData { name, .. }) if name == "UnknownEncoder"
         ));
         let two_chips = Options::new().chips(2).unwrap();
         let qwen = Options::new().architecture("Qwen3ForCausalLM").unwrap();
         let missing_arch = Checkpoint::new(empty.path(), Some(json!({}))).unwrap();
         assert!(matches!(
             Vision::<Storage>::open(&checkpoint, two_chips.clone()),
-            Err(LoadError::Unsupported { name, .. }) if name == "chips"
+            Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
             Audio::<Storage>::open(&checkpoint, two_chips),
-            Err(LoadError::Unsupported { name, .. }) if name == "chips"
+            Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
             Vision::<Storage>::open(&checkpoint, qwen.clone()),
-            Err(LoadError::Unsupported { name, .. }) if name == "encoder"
+            Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
             Audio::<Storage>::open(&checkpoint, qwen),
-            Err(LoadError::Unsupported { name, .. }) if name == "encoder"
+            Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
             Vision::<Storage>::open(&missing_arch, Options::new()),
-            Err(LoadError::InvalidData { .. })
+            Err(Error::InvalidData { .. })
         ));
         assert!(matches!(
             Audio::<Storage>::open(&missing_arch, Options::new()),
-            Err(LoadError::InvalidData { .. })
+            Err(Error::InvalidData { .. })
         ));
     }
 }

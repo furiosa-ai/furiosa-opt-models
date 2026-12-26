@@ -3,7 +3,8 @@
 //! `Host`, and serving `forward` calls in `Hbm`.
 
 use super::{Batch, Cache, Config, Decoder, Options, Output};
-use crate::checkpoint::{Checkpoint, LoadError};
+use crate::Error;
+use crate::checkpoint::Checkpoint;
 use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_std::prelude::Device;
 use std::io;
@@ -29,10 +30,10 @@ impl<M> CausalLM<M> {
 impl CausalLM<Storage> {
     /// Validate `checkpoint`'s causal language model configuration and `options` without opening a
     /// device, refusing non-causal decoders.
-    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
+    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         let decoder = Decoder::<Storage>::open(checkpoint, options)?;
         if decoder.config().output != Output::Tokens {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name: "kind".into(),
                 reason: "checkpoint does not serve a causal language model".into(),
             });
@@ -42,7 +43,7 @@ impl CausalLM<Storage> {
     }
 
     /// Stage this causal language model's weights from its checkpoint into host memory.
-    pub fn to_host(&self) -> Result<CausalLM<Host>, LoadError> {
+    pub fn to_host(&self) -> Result<CausalLM<Host>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.to_host()?,
             config: self.config.clone(),
@@ -50,7 +51,7 @@ impl CausalLM<Storage> {
     }
 
     /// Load this causal language model's weights from its checkpoint into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<CausalLM<Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<CausalLM<Hbm>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.to_hbm(device)?,
             config: self.config.clone(),
@@ -60,7 +61,7 @@ impl CausalLM<Storage> {
 
 impl CausalLM<Host> {
     /// Upload this causal language model's host-staged weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<CausalLM<Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<CausalLM<Hbm>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.to_hbm(device)?,
             config: self.config.clone(),
@@ -69,7 +70,7 @@ impl CausalLM<Host> {
 
     /// Build a new host causal language model replacing leaves present in `delta` and sharing
     /// untouched leaves zero-copy.
-    pub fn replace(&self, delta: &Checkpoint) -> Result<CausalLM<Host>, LoadError> {
+    pub fn replace(&self, delta: &Checkpoint) -> Result<CausalLM<Host>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.replace(delta)?,
             config: self.config.clone(),
@@ -77,14 +78,14 @@ impl CausalLM<Host> {
     }
 
     /// Overwrite this host causal language model in place from `delta`.
-    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), LoadError> {
+    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), Error> {
         self.decoder.overwrite(delta)
     }
 }
 
 impl CausalLM<Hbm> {
     /// Download this causal language model's HBM weights into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<CausalLM<Host>, LoadError> {
+    pub fn to_host(&self, device: &mut Device) -> Result<CausalLM<Host>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.to_host(device)?,
             config: self.config.clone(),
@@ -93,11 +94,7 @@ impl CausalLM<Hbm> {
 
     /// Build a new HBM causal language model replacing leaves present in `delta` and aliasing
     /// untouched leaves zero-copy.
-    pub fn replace(
-        &self,
-        device: &mut Device,
-        delta: &Checkpoint,
-    ) -> Result<CausalLM<Hbm>, LoadError> {
+    pub fn replace(&self, device: &mut Device, delta: &Checkpoint) -> Result<CausalLM<Hbm>, Error> {
         Ok(CausalLM {
             decoder: self.decoder.replace(device, delta)?,
             config: self.config.clone(),
@@ -105,7 +102,7 @@ impl CausalLM<Hbm> {
     }
 
     /// Overwrite this HBM causal language model in place from `delta`, refusing shared aliases.
-    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
+    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), Error> {
         self.decoder.overwrite(device, delta)
     }
 
@@ -181,10 +178,10 @@ impl<M> Classifier<M> {
 impl Classifier<Storage> {
     /// Validate `checkpoint`'s sequence classifier configuration and `options` without opening a
     /// device, refusing non-classifier decoders.
-    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
+    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         let decoder = Decoder::<Storage>::open(checkpoint, options)?;
         if decoder.config().output != Output::Scores {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name: "kind".into(),
                 reason: "checkpoint does not serve a sequence classifier".into(),
             });
@@ -198,7 +195,7 @@ impl Classifier<Storage> {
     }
 
     /// Stage this sequence classifier's weights from its checkpoint into host memory.
-    pub fn to_host(&self) -> Result<Classifier<Host>, LoadError> {
+    pub fn to_host(&self) -> Result<Classifier<Host>, Error> {
         Ok(Classifier {
             decoder: self.decoder.to_host()?,
             config: self.config.clone(),
@@ -206,7 +203,7 @@ impl Classifier<Storage> {
     }
 
     /// Load this sequence classifier's weights from its checkpoint into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Classifier<Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Classifier<Hbm>, Error> {
         Ok(Classifier {
             decoder: self.decoder.to_hbm(device)?,
             config: self.config.clone(),
@@ -216,7 +213,7 @@ impl Classifier<Storage> {
 
 impl Classifier<Host> {
     /// Upload this sequence classifier's host-staged weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Classifier<Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Classifier<Hbm>, Error> {
         Ok(Classifier {
             decoder: self.decoder.to_hbm(device)?,
             config: self.config.clone(),
@@ -225,7 +222,7 @@ impl Classifier<Host> {
 
     /// Build a new host sequence classifier replacing leaves present in `delta` and sharing
     /// untouched leaves zero-copy.
-    pub fn replace(&self, delta: &Checkpoint) -> Result<Classifier<Host>, LoadError> {
+    pub fn replace(&self, delta: &Checkpoint) -> Result<Classifier<Host>, Error> {
         let decoder = self.decoder.replace(delta)?;
         let num_labels = decoder
             .config()
@@ -236,7 +233,7 @@ impl Classifier<Host> {
     }
 
     /// Overwrite this host sequence classifier in place from `delta`.
-    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), LoadError> {
+    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), Error> {
         self.decoder.overwrite(delta)?;
         if let Some(num_labels) = self.decoder.config().num_labels {
             self.config.num_labels = num_labels;
@@ -247,7 +244,7 @@ impl Classifier<Host> {
 
 impl Classifier<Hbm> {
     /// Download this sequence classifier's HBM weights into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Classifier<Host>, LoadError> {
+    pub fn to_host(&self, device: &mut Device) -> Result<Classifier<Host>, Error> {
         Ok(Classifier {
             decoder: self.decoder.to_host(device)?,
             config: self.config.clone(),
@@ -260,7 +257,7 @@ impl Classifier<Hbm> {
         &self,
         device: &mut Device,
         delta: &Checkpoint,
-    ) -> Result<Classifier<Hbm>, LoadError> {
+    ) -> Result<Classifier<Hbm>, Error> {
         let decoder = self.decoder.replace(device, delta)?;
         let num_labels = decoder
             .config()
@@ -271,7 +268,7 @@ impl Classifier<Hbm> {
     }
 
     /// Overwrite this HBM sequence classifier in place from `delta`, refusing shared aliases.
-    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
+    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), Error> {
         self.decoder.overwrite(device, delta)?;
         if let Some(num_labels) = self.decoder.config().num_labels {
             self.config.num_labels = num_labels;
@@ -293,7 +290,8 @@ impl Classifier<Hbm> {
 #[cfg(test)]
 mod tests {
     use super::{CausalLM, Classifier};
-    use crate::checkpoint::{Checkpoint, LoadError};
+    use crate::Error;
+    use crate::checkpoint::Checkpoint;
     use crate::model::decoder::{Decoder, Options};
     use crate::{Hbm, Host, Storage};
     use serde_json::{Value, json};
@@ -343,7 +341,7 @@ mod tests {
             let other = Checkpoint::new(empty.path(), Some(qwen3_config(architecture))).unwrap();
             assert!(matches!(
                 CausalLM::<Storage>::open(&other, Options::new()),
-                Err(LoadError::Unsupported { name, reason })
+                Err(Error::Unsupported { name, reason })
                     if name == "kind" && reason == "checkpoint does not serve a causal language model"
             ));
         }
@@ -381,7 +379,7 @@ mod tests {
             let other = Checkpoint::new(empty.path(), Some(qwen3_config(architecture))).unwrap();
             assert!(matches!(
                 Classifier::<Storage>::open(&other, Options::new()),
-                Err(LoadError::Unsupported { name, reason })
+                Err(Error::Unsupported { name, reason })
                     if name == "kind" && reason == "checkpoint does not serve a sequence classifier"
             ));
         }
@@ -440,7 +438,7 @@ mod tests {
         bad_method["method"] = json!("from_2_way_softmax");
         assert!(matches!(
             open(bad_method, None),
-            Err(LoadError::Unsupported { name, .. }) if name == "config.json:method"
+            Err(Error::Unsupported { name, .. }) if name == "config.json:method"
         ));
 
         for bad in [0, 257] {
@@ -448,13 +446,13 @@ mod tests {
             config["num_labels"] = json!(bad);
             assert!(matches!(
                 open(config, None),
-                Err(LoadError::Unsupported { name, .. }) if name == "config.json:num_labels"
+                Err(Error::Unsupported { name, .. }) if name == "config.json:num_labels"
             ));
         }
 
         assert!(matches!(
             open(qwen3_config("Qwen3ForSequenceClassification"), Some(&[5])),
-            Err(LoadError::InvalidData { name, .. }) if name == "score.weight"
+            Err(Error::InvalidData { name, .. }) if name == "score.weight"
         ));
     }
 }

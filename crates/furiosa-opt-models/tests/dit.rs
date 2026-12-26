@@ -8,8 +8,8 @@ mod common;
 use std::io::ErrorKind;
 
 use furiosa_opt_kernels::models::diffusion::dit;
-use furiosa_opt_models::checkpoint::config::Family;
-use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
+use furiosa_opt_models::config::Family;
+use furiosa_opt_models::{Decoder, Error, Storage, decoder};
 
 use common::Published;
 
@@ -27,7 +27,7 @@ const DIT_XL_2_256: Published = Published::new(
 #[test]
 fn dit_is_refused_until_its_root_exists() {
     match Decoder::<Storage>::open(&DIT_XL_2_256.checkpoint(), decoder::Options::new()) {
-        Err(LoadError::Unsupported { name, reason }) => {
+        Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, "Transformer2DModel");
             assert_eq!(reason, "no model type is implemented");
         }

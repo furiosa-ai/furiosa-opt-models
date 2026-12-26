@@ -1,7 +1,8 @@
 use super::plan::{PackedLaunch, launches, validate_positions};
 use super::{Clip, Image};
+use crate::Error;
 use crate::Hbm;
-use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
+use crate::checkpoint::{self, Checkpoint, Load, Transfer};
 use crate::model::decoder::Rows;
 use crate::model::{HbmWeights, forward};
 use crate::registry::ErasedEncoder;
@@ -171,7 +172,7 @@ where
         <E as encoder_model::Encoder>::Text::SIZE
     }
 
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedEncoder<I>>, Error> {
         let encoder = match (&self.state, device) {
             (EncoderState::Storage(checkpoint), None) => {
                 let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, self.scope)?;
@@ -185,7 +186,7 @@ where
         Ok(Box::new(self.with(EncoderState::Host(encoder))))
     }
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<I>>, Error> {
         let encoder = match &self.state {
             EncoderState::Storage(checkpoint) => {
                 let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, self.scope)?;
@@ -203,7 +204,7 @@ where
         &self,
         device: Option<&mut Device>,
         delta: &Checkpoint,
-    ) -> Result<Box<dyn ErasedEncoder<I>>, LoadError> {
+    ) -> Result<Box<dyn ErasedEncoder<I>>, Error> {
         let state = match (&self.state, device) {
             (EncoderState::Host(encoder), None) => {
                 let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
@@ -221,11 +222,7 @@ where
         Ok(Box::new(self.with(state)))
     }
 
-    fn overwrite(
-        &mut self,
-        device: Option<&mut Device>,
-        delta: &Checkpoint,
-    ) -> Result<(), LoadError> {
+    fn overwrite(&mut self, device: Option<&mut Device>, delta: &Checkpoint) -> Result<(), Error> {
         let scope = self.scope;
         match (&mut self.state, device) {
             (EncoderState::Host(encoder), None) => {

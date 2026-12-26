@@ -4,14 +4,15 @@
 use furiosa_opt_kernels::modules::{generic, language, residual, transformer};
 use furiosa_opt_kernels::tensor::memory::Memory;
 
-use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
+use crate::Error;
+use crate::checkpoint::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
 
 // transformer::PreNorm
 
 impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     for transformer::PreNorm<Attention, FeedForward, Norm, Add>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let input_layernorm =
@@ -65,7 +66,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let input_layernorm = path.push("input_layernorm", |p| {
             Norm::map::<From, To, O>(&from.input_layernorm, op, p)
         })?;
@@ -95,7 +96,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("input_layernorm", |p| {
             Norm::patch::<Target, Patch, O>(
                 &mut target.input_layernorm,
@@ -130,7 +131,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
 // transformer::Gated
 
 impl<L: Load> Load for transformer::Gated<L> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", L::load).map(Self))
     }
 }
@@ -142,7 +143,7 @@ impl<L: Transfer> Transfer for transformer::Gated<L> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         path.push("0", |p| L::map::<From, To, O>(&from.0, op, p))
             .map(transformer::Gated)
     }
@@ -152,7 +153,7 @@ impl<L: Transfer> Transfer for transformer::Gated<L> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             L::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })
@@ -164,7 +165,7 @@ impl<L: Transfer> Transfer for transformer::Gated<L> {
 impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     for transformer::BranchNorm<Attention, FeedForward, Norm, Add>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let self_attn = children.ask(l.field("self_attn", "self_attn", Attention::load))?;
@@ -221,7 +222,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let self_attn = path.push("self_attn", |p| {
             Attention::map::<From, To, O>(&from.self_attn, op, p)
         })?;
@@ -251,7 +252,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("self_attn", |p| {
             Attention::patch::<Target, Patch, O>(&mut target.self_attn, &patch.self_attn, op, p)
         })?;
@@ -288,7 +289,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
 impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     for transformer::SandwichNorm<Attention, FeedForward, Norm, Add>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let input_layernorm =
@@ -358,7 +359,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let input_layernorm = path.push("input_layernorm", |p| {
             Norm::map::<From, To, O>(&from.input_layernorm, op, p)
         })?;
@@ -396,7 +397,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("input_layernorm", |p| {
             Norm::patch::<Target, Patch, O>(
                 &mut target.input_layernorm,
@@ -449,7 +450,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
 impl<Attention: Load, FeedForward: Load, AttentionNorm: Load, FeedForwardNorm: Load, Add: Load> Load
     for transformer::PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let attention = children.ask(l.field("attention", "", Attention::load))?;
@@ -510,7 +511,7 @@ impl<
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let attention = path.push("attention", |p| {
             Attention::map::<From, To, O>(&from.attention, op, p)
         })?;
@@ -544,7 +545,7 @@ impl<
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("attention", |p| {
             Attention::patch::<Target, Patch, O>(&mut target.attention, &patch.attention, op, p)
         })?;
@@ -591,7 +592,7 @@ impl<
 impl<Attention: Load, FeedForward: Load, AttentionNorm: Load, FeedForwardNorm: Load, Add: Load> Load
     for transformer::ParallelResidual<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let attention_norm =
@@ -653,7 +654,7 @@ impl<
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let attention_norm = path.push("attention_norm", |p| {
             AttentionNorm::map::<From, To, O>(&from.attention_norm, op, p)
         })?;
@@ -687,7 +688,7 @@ impl<
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("attention_norm", |p| {
             AttentionNorm::patch::<Target, Patch, O>(
                 &mut target.attention_norm,
@@ -729,7 +730,7 @@ impl<
 impl<AttentionNorm: Load, Attention: Load, FeedForwardNorm: Load, FeedForward: Load, Add: Load> Load
     for transformer::Routed<AttentionNorm, Attention, FeedForwardNorm, FeedForward, Add>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let attention_norm =
@@ -790,7 +791,7 @@ impl<
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let attention_norm = path.push("attention_norm", |p| {
             AttentionNorm::map::<From, To, O>(&from.attention_norm, op, p)
         })?;
@@ -824,7 +825,7 @@ impl<
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("attention_norm", |p| {
             AttentionNorm::patch::<Target, Patch, O>(
                 &mut target.attention_norm,
@@ -871,7 +872,7 @@ impl<
 impl<Split: Load, Left: Load, Right: Load, Merge: Load> Load
     for transformer::Partition<Split, Left, Right, Merge>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let split = children.ask(l.field("split", "", Split::load))?;
@@ -902,7 +903,7 @@ impl<Split: Transfer, Left: Transfer, Right: Transfer, Merge: Transfer> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let split = path.push("split", |p| Split::map::<From, To, O>(&from.split, op, p))?;
         let left = path.push("left", |p| Left::map::<From, To, O>(&from.left, op, p))?;
         let right = path.push("right", |p| Right::map::<From, To, O>(&from.right, op, p))?;
@@ -920,7 +921,7 @@ impl<Split: Transfer, Left: Transfer, Right: Transfer, Merge: Transfer> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("split", |p| {
             Split::patch::<Target, Patch, O>(&mut target.split, &patch.split, op, p)
         })?;
@@ -939,7 +940,7 @@ impl<Split: Transfer, Left: Transfer, Right: Transfer, Merge: Transfer> Transfer
 // transformer::Unmasked
 
 impl<Attention: Load> Load for transformer::Unmasked<Attention> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", Attention::load).map(Self))
     }
 }
@@ -951,7 +952,7 @@ impl<Attention: Transfer> Transfer for transformer::Unmasked<Attention> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         path.push("0", |p| Attention::map::<From, To, O>(&from.0, op, p))
             .map(transformer::Unmasked)
     }
@@ -961,7 +962,7 @@ impl<Attention: Transfer> Transfer for transformer::Unmasked<Attention> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             Attention::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })
@@ -971,7 +972,7 @@ impl<Attention: Transfer> Transfer for transformer::Unmasked<Attention> {
 // residual::Residual
 
 impl<Norm: Load, Branch: Load, Add: Load> Load for residual::Residual<Norm, Branch, Add> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let norm = children.ask(l.field("0", "", Norm::load))?;
@@ -995,7 +996,7 @@ impl<Norm: Transfer, Branch: Transfer, Add: Transfer> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let norm = path.push("0", |p| Norm::map::<From, To, O>(&from.0, op, p))?;
         let branch = path.push("1", |p| Branch::map::<From, To, O>(&from.1, op, p))?;
         let add = path.push("2", |p| Add::map::<From, To, O>(&from.2, op, p))?;
@@ -1007,7 +1008,7 @@ impl<Norm: Transfer, Branch: Transfer, Add: Transfer> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             Norm::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;
@@ -1023,7 +1024,7 @@ impl<Norm: Transfer, Branch: Transfer, Add: Transfer> Transfer
 // residual::Unnormed
 
 impl<Branch: Load, Add: Load> Load for residual::Unnormed<Branch, Add> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let branch = children.ask(l.field("0", "", Branch::load))?;
@@ -1042,7 +1043,7 @@ impl<Branch: Transfer, Add: Transfer> Transfer for residual::Unnormed<Branch, Ad
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let branch = path.push("0", |p| Branch::map::<From, To, O>(&from.0, op, p))?;
         let add = path.push("1", |p| Add::map::<From, To, O>(&from.1, op, p))?;
         Ok(residual::Unnormed(branch, add))
@@ -1053,7 +1054,7 @@ impl<Branch: Transfer, Add: Transfer> Transfer for residual::Unnormed<Branch, Ad
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             Branch::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;
@@ -1066,7 +1067,7 @@ impl<Branch: Transfer, Add: Transfer> Transfer for residual::Unnormed<Branch, Ad
 // residual::Sum
 
 impl<Parts: Load, Merge: Load> Load for residual::Sum<Parts, Merge> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let parts = children.ask(l.field("0", "", Parts::load))?;
@@ -1085,7 +1086,7 @@ impl<Parts: Transfer, Merge: Transfer> Transfer for residual::Sum<Parts, Merge> 
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let parts = path.push("0", |p| Parts::map::<From, To, O>(&from.0, op, p))?;
         let merge = path.push("1", |p| Merge::map::<From, To, O>(&from.1, op, p))?;
         Ok(residual::Sum(parts, merge))
@@ -1096,7 +1097,7 @@ impl<Parts: Transfer, Merge: Transfer> Transfer for residual::Sum<Parts, Merge> 
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             Parts::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;
@@ -1109,7 +1110,7 @@ impl<Parts: Transfer, Merge: Transfer> Transfer for residual::Sum<Parts, Merge> 
 // residual::Shortcut
 
 impl<Project: Load, Add: Load> Load for residual::Shortcut<Project, Add> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let project = children.ask(l.field("0", "", Project::load))?;
@@ -1128,7 +1129,7 @@ impl<Project: Transfer, Add: Transfer> Transfer for residual::Shortcut<Project, 
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let project = path.push("0", |p| Project::map::<From, To, O>(&from.0, op, p))?;
         let add = path.push("1", |p| Add::map::<From, To, O>(&from.1, op, p))?;
         Ok(residual::Shortcut(project, add))
@@ -1139,7 +1140,7 @@ impl<Project: Transfer, Add: Transfer> Transfer for residual::Shortcut<Project, 
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             Project::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;
@@ -1154,7 +1155,7 @@ impl<Project: Transfer, Add: Transfer> Transfer for residual::Shortcut<Project, 
 impl<Weight: Load, Activation: Load, Mask: Load, Add: Load> Load
     for residual::Gated<Weight, Activation, Mask, Add>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let gate = children.ask(l.field("gate", "", Weight::load))?;
@@ -1184,7 +1185,7 @@ impl<Weight: Transfer, Activation: Transfer, Mask: Transfer, Add: Transfer> Tran
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let gate = path.push("gate", |p| Weight::map::<From, To, O>(&from.gate, op, p))?;
         let activation = path.push("activation", |p| {
             Activation::map::<From, To, O>(&from.activation, op, p)
@@ -1204,7 +1205,7 @@ impl<Weight: Transfer, Activation: Transfer, Mask: Transfer, Add: Transfer> Tran
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("gate", |p| {
             Weight::patch::<Target, Patch, O>(&mut target.gate, &patch.gate, op, p)
         })?;
@@ -1223,7 +1224,7 @@ impl<Weight: Transfer, Activation: Transfer, Mask: Transfer, Add: Transfer> Tran
 // residual::Scaled
 
 impl<Weight: Load, Activation: Load, Add: Load> Load for residual::Scaled<Weight, Activation, Add> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "", Weight::load))?;
@@ -1251,7 +1252,7 @@ impl<Weight: Transfer, Activation: Transfer, Add: Transfer> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = path.push("weight", |p| {
             Weight::map::<From, To, O>(&from.weight, op, p)
         })?;
@@ -1271,7 +1272,7 @@ impl<Weight: Transfer, Activation: Transfer, Add: Transfer> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weight", |p| {
             Weight::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
@@ -1287,7 +1288,7 @@ impl<Weight: Transfer, Activation: Transfer, Add: Transfer> Transfer
 // generic::Layers
 
 impl<C: Load, K: Load> Load for generic::Layers<C, K> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let layers = children.ask(l.layered("layers", "", C::load))?;
@@ -1306,7 +1307,7 @@ impl<C: Transfer, K: Transfer> Transfer for generic::Layers<C, K> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let layers = path.push("layers", |p| C::map::<From, To, O>(&from.layers, op, p))?;
         let kind = path.push("kind", |p| K::map::<From, To, O>(&from.kind, op, p))?;
         Ok(generic::Layers { layers, kind })
@@ -1317,7 +1318,7 @@ impl<C: Transfer, K: Transfer> Transfer for generic::Layers<C, K> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("layers", |p| {
             C::patch::<Target, Patch, O>(&mut target.layers, &patch.layers, op, p)
         })?;
@@ -1330,7 +1331,7 @@ impl<C: Transfer, K: Transfer> Transfer for generic::Layers<C, K> {
 // generic::Rolled
 
 impl Load for generic::Rolled {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -1342,7 +1343,7 @@ impl Transfer for generic::Rolled {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -1351,7 +1352,7 @@ impl Transfer for generic::Rolled {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1359,7 +1360,7 @@ impl Transfer for generic::Rolled {
 // generic::Unrolled
 
 impl Load for generic::Unrolled {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -1371,7 +1372,7 @@ impl Transfer for generic::Unrolled {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -1380,7 +1381,7 @@ impl Transfer for generic::Unrolled {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1388,7 +1389,7 @@ impl Transfer for generic::Unrolled {
 // generic::Interleave
 
 impl<C: Load, const ORDER: &'static [generic::Branch]> Load for generic::Interleave<C, ORDER> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("layers", "", C::load).map(|layers| Self { layers }))
     }
 }
@@ -1402,7 +1403,7 @@ impl<C: Transfer, const ORDER: &'static [generic::Branch]> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let layers = path.push("layers", |p| C::map::<From, To, O>(&from.layers, op, p))?;
         Ok(generic::Interleave { layers })
     }
@@ -1412,7 +1413,7 @@ impl<C: Transfer, const ORDER: &'static [generic::Branch]> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("layers", |p| {
             C::patch::<Target, Patch, O>(&mut target.layers, &patch.layers, op, p)
         })
@@ -1422,7 +1423,7 @@ impl<C: Transfer, const ORDER: &'static [generic::Branch]> Transfer
 // language::Backbone
 
 impl<Embedding: Load, Body: Load> Load for language::Backbone<Embedding, Body> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let embedding = children.ask(l.field("embedding", "", Embedding::load))?;
@@ -1441,7 +1442,7 @@ impl<Embedding: Transfer, Body: Transfer> Transfer for language::Backbone<Embedd
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let embedding = path.push("embedding", |p| {
             Embedding::map::<From, To, O>(&from.embedding, op, p)
         })?;
@@ -1454,7 +1455,7 @@ impl<Embedding: Transfer, Body: Transfer> Transfer for language::Backbone<Embedd
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("embedding", |p| {
             Embedding::patch::<Target, Patch, O>(&mut target.embedding, &patch.embedding, op, p)
         })?;
@@ -1467,7 +1468,7 @@ impl<Embedding: Transfer, Body: Transfer> Transfer for language::Backbone<Embedd
 // language::Normalized
 
 impl<Body: Load, Norm: Load> Load for language::Normalized<Body, Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let body = children.ask(l.field("body", "", Body::load))?;
@@ -1486,7 +1487,7 @@ impl<Body: Transfer, Norm: Transfer> Transfer for language::Normalized<Body, Nor
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let body = path.push("body", |p| Body::map::<From, To, O>(&from.body, op, p))?;
         let norm = path.push("norm", |p| Norm::map::<From, To, O>(&from.norm, op, p))?;
         Ok(language::Normalized { body, norm })
@@ -1497,7 +1498,7 @@ impl<Body: Transfer, Norm: Transfer> Transfer for language::Normalized<Body, Nor
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("body", |p| {
             Body::patch::<Target, Patch, O>(&mut target.body, &patch.body, op, p)
         })?;
@@ -1510,7 +1511,7 @@ impl<Body: Transfer, Norm: Transfer> Transfer for language::Normalized<Body, Nor
 // language::Readout
 
 impl<Body: Load, Head: Load> Load for language::Readout<Body, Head> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let body = children.ask(l.field("0", "", Body::load))?;
@@ -1529,7 +1530,7 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::Readout<Body, Head> 
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let body = path.push("0", |p| Body::map::<From, To, O>(&from.0, op, p))?;
         let head = path.push("1", |p| Head::map::<From, To, O>(&from.1, op, p))?;
         Ok(language::Readout(body, head))
@@ -1540,7 +1541,7 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::Readout<Body, Head> 
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             Body::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;
@@ -1553,7 +1554,7 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::Readout<Body, Head> 
 // language::FeatureHead
 
 impl<Body: Load, Head: Load> Load for language::FeatureHead<Body, Head> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let body = children.ask(l.field("body", "", Body::load))?;
@@ -1572,7 +1573,7 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::FeatureHead<Body, He
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let body = path.push("body", |p| Body::map::<From, To, O>(&from.body, op, p))?;
         let head = path.push("head", |p| Head::map::<From, To, O>(&from.head, op, p))?;
         Ok(language::FeatureHead { body, head })
@@ -1583,7 +1584,7 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::FeatureHead<Body, He
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("body", |p| {
             Body::patch::<Target, Patch, O>(&mut target.body, &patch.body, op, p)
         })?;
@@ -1596,7 +1597,7 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::FeatureHead<Body, He
 // language::Pooler
 
 impl<Body: Load, Head: Load> Load for language::Pooler<Body, Head> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let body = children.ask(l.field("body", "", Body::load))?;
@@ -1615,7 +1616,7 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::Pooler<Body, Head> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let body = path.push("body", |p| Body::map::<From, To, O>(&from.body, op, p))?;
         let head = path.push("head", |p| Head::map::<From, To, O>(&from.head, op, p))?;
         Ok(language::Pooler { body, head })
@@ -1626,7 +1627,7 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::Pooler<Body, Head> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("body", |p| {
             Body::patch::<Target, Patch, O>(&mut target.body, &patch.body, op, p)
         })?;
@@ -1639,7 +1640,7 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::Pooler<Body, Head> {
 // language::SequenceHead
 
 impl<Pool: Load, Score: Load> Load for language::SequenceHead<Pool, Score> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let pool = children.ask(l.field("pool", "", Pool::load))?;
@@ -1658,7 +1659,7 @@ impl<Pool: Transfer, Score: Transfer> Transfer for language::SequenceHead<Pool, 
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let pool = path.push("pool", |p| Pool::map::<From, To, O>(&from.pool, op, p))?;
         let score = path.push("score", |p| Score::map::<From, To, O>(&from.score, op, p))?;
         Ok(language::SequenceHead { pool, score })
@@ -1669,7 +1670,7 @@ impl<Pool: Transfer, Score: Transfer> Transfer for language::SequenceHead<Pool, 
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("pool", |p| {
             Pool::patch::<Target, Patch, O>(&mut target.pool, &patch.pool, op, p)
         })?;
@@ -1684,7 +1685,7 @@ impl<Pool: Transfer, Score: Transfer> Transfer for language::SequenceHead<Pool, 
 impl<Projection: Load, Activation: Load, Norm: Load, Head: Load> Load
     for language::MaskedHead<Projection, Activation, Norm, Head>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let projection = children.ask(l.field("projection", "", Projection::load))?;
@@ -1715,7 +1716,7 @@ impl<Projection: Transfer, Activation: Transfer, Norm: Transfer, Head: Transfer>
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let projection = path.push("projection", |p| {
             Projection::map::<From, To, O>(&from.projection, op, p)
         })?;
@@ -1737,7 +1738,7 @@ impl<Projection: Transfer, Activation: Transfer, Norm: Transfer, Head: Transfer>
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("projection", |p| {
             Projection::patch::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
         })?;
@@ -1758,7 +1759,7 @@ impl<Projection: Transfer, Activation: Transfer, Norm: Transfer, Head: Transfer>
 impl<Embedding: Load, Condition: Load, Add: Load> Load
     for language::ConditionedEmbedding<Embedding, Condition, Add>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let embedding = children.ask(l.field("embedding", "", Embedding::load))?;
@@ -1787,7 +1788,7 @@ impl<Embedding: Transfer, Condition: Transfer, Add: Transfer> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let embedding = path.push("embedding", |p| {
             Embedding::map::<From, To, O>(&from.embedding, op, p)
         })?;
@@ -1807,7 +1808,7 @@ impl<Embedding: Transfer, Condition: Transfer, Add: Transfer> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("embedding", |p| {
             Embedding::patch::<Target, Patch, O>(&mut target.embedding, &patch.embedding, op, p)
         })?;

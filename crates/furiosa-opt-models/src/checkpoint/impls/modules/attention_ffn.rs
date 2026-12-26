@@ -8,14 +8,15 @@ use furiosa_opt_kernels::modules::feedforward::glu::Glu;
 use furiosa_opt_kernels::modules::feedforward::{ExpertMlp, Mlp, Moe, Routed};
 use furiosa_opt_kernels::tensor::memory::Memory;
 
-use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
+use crate::Error;
+use crate::checkpoint::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
 
 // Attention
 
 impl<Qkv: Load, Cache: Load, Attend: Load, Project: Load> Load
     for Attention<Qkv, Cache, Attend, Project>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let qkv = children.ask(l.field("qkv", "", Qkv::load))?;
@@ -45,7 +46,7 @@ impl<Qkv: Transfer, Cache: Transfer, Attend: Transfer, Project: Transfer> Transf
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let qkv = path.push("qkv", |p| Qkv::map::<From, To, O>(&from.qkv, op, p))?;
         let cache = path.push("cache", |p| Cache::map::<From, To, O>(&from.cache, op, p))?;
         let attend = path.push("attend", |p| {
@@ -67,7 +68,7 @@ impl<Qkv: Transfer, Cache: Transfer, Attend: Transfer, Project: Transfer> Transf
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("qkv", |p| {
             Qkv::patch::<Target, Patch, O>(&mut target.qkv, &patch.qkv, op, p)
         })?;
@@ -86,7 +87,7 @@ impl<Qkv: Transfer, Cache: Transfer, Attend: Transfer, Project: Transfer> Transf
 // Positioned
 
 impl<Proj: Load, Position: Load> Load for Positioned<Proj, Position> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let projection = children.ask(l.field("projection", "", Proj::load))?;
@@ -108,7 +109,7 @@ impl<Proj: Transfer, Position: Transfer> Transfer for Positioned<Proj, Position>
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let projection = path.push("projection", |p| {
             Proj::map::<From, To, O>(&from.projection, op, p)
         })?;
@@ -126,7 +127,7 @@ impl<Proj: Transfer, Position: Transfer> Transfer for Positioned<Proj, Position>
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("projection", |p| {
             Proj::patch::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
         })?;
@@ -139,7 +140,7 @@ impl<Proj: Transfer, Position: Transfer> Transfer for Positioned<Proj, Position>
 // NormalizedQkv
 
 impl<Proj: Load, QueryNorm: Load, KeyNorm: Load> Load for NormalizedQkv<Proj, QueryNorm, KeyNorm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let projection = children.ask(l.field("projection", "", Proj::load))?;
@@ -167,7 +168,7 @@ impl<Proj: Transfer, QueryNorm: Transfer, KeyNorm: Transfer> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let projection = path.push("projection", |p| {
             Proj::map::<From, To, O>(&from.projection, op, p)
         })?;
@@ -189,7 +190,7 @@ impl<Proj: Transfer, QueryNorm: Transfer, KeyNorm: Transfer> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("projection", |p| {
             Proj::patch::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
         })?;
@@ -205,7 +206,7 @@ impl<Proj: Transfer, QueryNorm: Transfer, KeyNorm: Transfer> Transfer
 // Projection
 
 impl<Query: Load, Key: Load, Value: Load> Load for Projection<Query, Key, Value> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let query = children.ask(l.field("query", "", Query::load))?;
@@ -227,7 +228,7 @@ impl<Query: Transfer, Key: Transfer, Value: Transfer> Transfer for Projection<Qu
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let query = path.push("query", |p| Query::map::<From, To, O>(&from.query, op, p))?;
         let key = path.push("key", |p| Key::map::<From, To, O>(&from.key, op, p))?;
         let value = path.push("value", |p| Value::map::<From, To, O>(&from.value, op, p))?;
@@ -239,7 +240,7 @@ impl<Query: Transfer, Key: Transfer, Value: Transfer> Transfer for Projection<Qu
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("query", |p| {
             Query::patch::<Target, Patch, O>(&mut target.query, &patch.query, op, p)
         })?;
@@ -255,7 +256,7 @@ impl<Query: Transfer, Key: Transfer, Value: Transfer> Transfer for Projection<Qu
 // KeyValue
 
 impl<Write: Load, Read: Load> Load for KeyValue<Write, Read> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let write = children.ask(l.field("write", "", Write::load))?;
@@ -274,7 +275,7 @@ impl<Write: Transfer, Read: Transfer> Transfer for KeyValue<Write, Read> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let write = path.push("write", |p| Write::map::<From, To, O>(&from.write, op, p))?;
         let read = path.push("read", |p| Read::map::<From, To, O>(&from.read, op, p))?;
         Ok(KeyValue { write, read })
@@ -285,7 +286,7 @@ impl<Write: Transfer, Read: Transfer> Transfer for KeyValue<Write, Read> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("write", |p| {
             Write::patch::<Target, Patch, O>(&mut target.write, &patch.write, op, p)
         })?;
@@ -298,7 +299,7 @@ impl<Write: Transfer, Read: Transfer> Transfer for KeyValue<Write, Read> {
 // Full
 
 impl<Qkv: Load, Attend: Load, Project: Load> Load for Full<Qkv, Attend, Project> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let qkv = children.ask(l.field("qkv", "", Qkv::load))?;
@@ -324,7 +325,7 @@ impl<Qkv: Transfer, Attend: Transfer, Project: Transfer> Transfer for Full<Qkv, 
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let qkv = path.push("qkv", |p| Qkv::map::<From, To, O>(&from.qkv, op, p))?;
         let attend = path.push("attend", |p| {
             Attend::map::<From, To, O>(&from.attend, op, p)
@@ -344,7 +345,7 @@ impl<Qkv: Transfer, Attend: Transfer, Project: Transfer> Transfer for Full<Qkv, 
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("qkv", |p| {
             Qkv::patch::<Target, Patch, O>(&mut target.qkv, &patch.qkv, op, p)
         })?;
@@ -360,7 +361,7 @@ impl<Qkv: Transfer, Attend: Transfer, Project: Transfer> Transfer for Full<Qkv, 
 // Unprojected
 
 impl<Qkv: Load, Attend: Load> Load for Unprojected<Qkv, Attend> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let qkv = children.ask(l.field("qkv", "", Qkv::load))?;
@@ -379,7 +380,7 @@ impl<Qkv: Transfer, Attend: Transfer> Transfer for Unprojected<Qkv, Attend> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let qkv = path.push("qkv", |p| Qkv::map::<From, To, O>(&from.qkv, op, p))?;
         let attend = path.push("attend", |p| {
             Attend::map::<From, To, O>(&from.attend, op, p)
@@ -392,7 +393,7 @@ impl<Qkv: Transfer, Attend: Transfer> Transfer for Unprojected<Qkv, Attend> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("qkv", |p| {
             Qkv::patch::<Target, Patch, O>(&mut target.qkv, &patch.qkv, op, p)
         })?;
@@ -405,7 +406,7 @@ impl<Qkv: Transfer, Attend: Transfer> Transfer for Unprojected<Qkv, Attend> {
 // Mlp
 
 impl<Up: Load, Activation: Load, Down: Load> Load for Mlp<Up, Activation, Down> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let up = children.ask(l.field("up", "", Up::load))?;
@@ -431,7 +432,7 @@ impl<Up: Transfer, Activation: Transfer, Down: Transfer> Transfer for Mlp<Up, Ac
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let up = path.push("up", |p| Up::map::<From, To, O>(&from.up, op, p))?;
         let activation = path.push("activation", |p| {
             Activation::map::<From, To, O>(&from.activation, op, p)
@@ -449,7 +450,7 @@ impl<Up: Transfer, Activation: Transfer, Down: Transfer> Transfer for Mlp<Up, Ac
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("up", |p| {
             Up::patch::<Target, Patch, O>(&mut target.up, &patch.up, op, p)
         })?;
@@ -467,7 +468,7 @@ impl<Up: Transfer, Activation: Transfer, Down: Transfer> Transfer for Mlp<Up, Ac
 impl<Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load> Load
     for Glu<Gate, Activation, Up, Multiply, Down>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let gate_proj = children.ask(l.field("gate_proj", "gate_proj", Gate::load))?;
@@ -506,7 +507,7 @@ impl<Gate: Transfer, Activation: Transfer, Up: Transfer, Multiply: Transfer, Dow
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let gate_proj = path.push("gate_proj", |p| {
             Gate::map::<From, To, O>(&from.gate_proj, op, p)
         })?;
@@ -534,7 +535,7 @@ impl<Gate: Transfer, Activation: Transfer, Up: Transfer, Multiply: Transfer, Dow
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("gate_proj", |p| {
             Gate::patch::<Target, Patch, O>(&mut target.gate_proj, &patch.gate_proj, op, p)
         })?;
@@ -556,7 +557,7 @@ impl<Gate: Transfer, Activation: Transfer, Up: Transfer, Multiply: Transfer, Dow
 // Moe
 
 impl<R: Load, Shared: Load, Add: Load> Load for Moe<R, Shared, Add> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let routed = children.ask(l.field("routed", "", R::load))?;
@@ -582,7 +583,7 @@ impl<R: Transfer, Shared: Transfer, Add: Transfer> Transfer for Moe<R, Shared, A
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let routed = path.push("routed", |p| R::map::<From, To, O>(&from.routed, op, p))?;
         let shared = path.push("shared", |p| {
             Shared::map::<From, To, O>(&from.shared, op, p)
@@ -600,7 +601,7 @@ impl<R: Transfer, Shared: Transfer, Add: Transfer> Transfer for Moe<R, Shared, A
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("routed", |p| {
             R::patch::<Target, Patch, O>(&mut target.routed, &patch.routed, op, p)
         })?;
@@ -616,7 +617,7 @@ impl<R: Transfer, Shared: Transfer, Add: Transfer> Transfer for Moe<R, Shared, A
 // Routed
 
 impl<Router: Load, Experts: Load, Weighting: Load> Load for Routed<Router, Experts, Weighting> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let router = children.ask(l.field("router", "", Router::load))?;
@@ -644,7 +645,7 @@ impl<Router: Transfer, Experts: Transfer, Weighting: Transfer> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let router = path.push("router", |p| {
             Router::map::<From, To, O>(&from.router, op, p)
         })?;
@@ -666,7 +667,7 @@ impl<Router: Transfer, Experts: Transfer, Weighting: Transfer> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("router", |p| {
             Router::patch::<Target, Patch, O>(&mut target.router, &patch.router, op, p)
         })?;
@@ -684,7 +685,7 @@ impl<Router: Transfer, Experts: Transfer, Weighting: Transfer> Transfer
 impl<Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load> Load
     for ExpertMlp<Gate, Activation, Up, Multiply, Down>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let gate = children.ask(l.field("gate", "", Gate::load))?;
@@ -719,7 +720,7 @@ impl<Gate: Transfer, Activation: Transfer, Up: Transfer, Multiply: Transfer, Dow
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let gate = path.push("gate", |p| Gate::map::<From, To, O>(&from.gate, op, p))?;
         let activation = path.push("activation", |p| {
             Activation::map::<From, To, O>(&from.activation, op, p)
@@ -743,7 +744,7 @@ impl<Gate: Transfer, Activation: Transfer, Up: Transfer, Multiply: Transfer, Dow
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("gate", |p| {
             Gate::patch::<Target, Patch, O>(&mut target.gate, &patch.gate, op, p)
         })?;

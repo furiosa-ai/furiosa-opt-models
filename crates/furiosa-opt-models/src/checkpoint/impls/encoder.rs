@@ -7,12 +7,13 @@ use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
 use furiosa_opt_kernels::ops::embedding::Factorized;
 use furiosa_opt_kernels::tensor::memory::Memory;
 
-use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
+use crate::Error;
+use crate::checkpoint::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
 
 // Embedders
 
 impl<Vision: Load, Image: Load, Audio: Load> Load for Embedders<Vision, Image, Audio> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.ignore("language_model");
             let mut children = Children::default();
@@ -43,7 +44,7 @@ impl<Vision: Transfer, Image: Transfer, Audio: Transfer> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let vision_embedder = path.push("vision_embedder", |p| {
             Vision::map::<From, To, O>(&from.vision_embedder, op, p)
         })?;
@@ -65,7 +66,7 @@ impl<Vision: Transfer, Image: Transfer, Audio: Transfer> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("vision_embedder", |p| {
             Vision::patch::<Target, Patch, O>(
                 &mut target.vision_embedder,
@@ -88,7 +89,7 @@ impl<Vision: Transfer, Image: Transfer, Audio: Transfer> Transfer
 impl<Wide: Load, Norm: Load, Dense: Load, Position: Load> Load
     for VisionEmbedder<Wide, Norm, Dense, Position>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let patch_ln1 = children.ask(l.field("patch_ln1", "patch_ln1", Wide::load))?;
@@ -129,7 +130,7 @@ impl<Wide: Transfer, Norm: Transfer, Dense: Transfer, Position: Transfer> Transf
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let patch_ln1 = path.push("patch_ln1", |p| {
             Wide::map::<From, To, O>(&from.patch_ln1, op, p)
         })?;
@@ -163,7 +164,7 @@ impl<Wide: Transfer, Norm: Transfer, Dense: Transfer, Position: Transfer> Transf
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("patch_ln1", |p| {
             Wide::patch::<Target, Patch, O>(&mut target.patch_ln1, &patch.patch_ln1, op, p)
         })?;
@@ -192,7 +193,7 @@ impl<Wide: Transfer, Norm: Transfer, Dense: Transfer, Position: Transfer> Transf
 // MultimodalEmbedder
 
 impl<Norm: Load, Projection: Load> Load for MultimodalEmbedder<Norm, Projection> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let embedding_pre_projection_norm = children.ask(l.field(
@@ -224,7 +225,7 @@ impl<Norm: Transfer, Projection: Transfer> Transfer for MultimodalEmbedder<Norm,
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let embedding_pre_projection_norm = path.push("embedding_pre_projection_norm", |p| {
             Norm::map::<From, To, O>(&from.embedding_pre_projection_norm, op, p)
         })?;
@@ -242,7 +243,7 @@ impl<Norm: Transfer, Projection: Transfer> Transfer for MultimodalEmbedder<Norm,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("embedding_pre_projection_norm", |p| {
             Norm::patch::<Target, Patch, O>(
                 &mut target.embedding_pre_projection_norm,

@@ -13,7 +13,7 @@ pub mod decoder;
 pub mod diffusion;
 pub mod encoder;
 
-use crate::checkpoint::LoadError;
+use crate::Error;
 use furiosa_opt_kernels::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend, device};
 use furiosa_opt_std::runtime::DeviceOutput;
@@ -56,8 +56,8 @@ impl<T> HbmWeights<T> {
         (!self.poisoned).then_some(&self.inner).ok_or(())
     }
 
-    pub(crate) fn check_load(&self) -> Result<&T, LoadError> {
-        self.check().map_err(|()| LoadError::Device {
+    pub(crate) fn check_load(&self) -> Result<&T, Error> {
+        self.check().map_err(|()| Error::Device {
             path: "weights".into(),
             source: furiosa_opt_std::Error::Poisoned,
         })
@@ -70,8 +70,8 @@ impl<T> HbmWeights<T> {
 
     pub(crate) fn replace(
         &self,
-        build: impl FnOnce(&T) -> Result<T, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&T) -> Result<T, Error>,
+    ) -> Result<Self, Error> {
         Ok(Self {
             inner: build(self.check_load()?)?,
             ownership: Arc::clone(&self.ownership),
@@ -81,11 +81,11 @@ impl<T> HbmWeights<T> {
 
     pub(crate) fn overwrite(
         &mut self,
-        write: impl FnOnce(&mut T) -> Result<(), LoadError>,
-    ) -> Result<(), LoadError> {
+        write: impl FnOnce(&mut T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         self.check_load()?;
         if Arc::strong_count(&self.ownership) > 1 {
-            return Err(LoadError::InvalidData {
+            return Err(Error::InvalidData {
                 name: "weights".into(),
                 reason: "HBM weights are shared with another handle; use replace instead".into(),
             });
@@ -97,7 +97,7 @@ impl<T> HbmWeights<T> {
 #[cfg(test)]
 mod tests {
     use super::{HbmWeights, forward};
-    use crate::checkpoint::LoadError;
+    use crate::Error;
     use crate::model::diffusion::Completion;
     use furiosa_opt_kernels::Module;
     use furiosa_opt_std::prelude::*;
@@ -241,7 +241,7 @@ mod tests {
         });
         assert!(matches!(
             refused,
-            Err(LoadError::InvalidData { name, .. }) if name == "weights"
+            Err(Error::InvalidData { name, .. }) if name == "weights"
         ));
         assert!(!touched);
 
@@ -251,7 +251,7 @@ mod tests {
         });
         assert!(matches!(
             refused_child,
-            Err(LoadError::InvalidData { name, .. }) if name == "weights"
+            Err(Error::InvalidData { name, .. }) if name == "weights"
         ));
         assert!(!touched);
 
@@ -259,7 +259,7 @@ mod tests {
         drop(child);
         assert!(matches!(
             grandchild.overwrite(|_| Ok(())),
-            Err(LoadError::InvalidData { name, .. }) if name == "weights"
+            Err(Error::InvalidData { name, .. }) if name == "weights"
         ));
 
         drop(parent);
@@ -279,7 +279,7 @@ mod tests {
         let check_poisoned = |weights: &mut HbmWeights<usize>| {
             assert!(matches!(
                 weights.check_load(),
-                Err(LoadError::Device {
+                Err(Error::Device {
                     source: furiosa_opt_std::Error::Poisoned,
                     ..
                 })
@@ -297,7 +297,7 @@ mod tests {
                     ran = true;
                     Ok(0)
                 }),
-                Err(LoadError::Device {
+                Err(Error::Device {
                     source: furiosa_opt_std::Error::Poisoned,
                     ..
                 })
@@ -307,7 +307,7 @@ mod tests {
                     ran = true;
                     Ok(())
                 }),
-                Err(LoadError::Device {
+                Err(Error::Device {
                     source: furiosa_opt_std::Error::Poisoned,
                     ..
                 })
@@ -316,12 +316,12 @@ mod tests {
         };
 
         for error in [
-            LoadError::InvalidData {
+            Error::InvalidData {
                 name: "weight".into(),
                 reason: "bad shape".into(),
             },
-            LoadError::Unexpected(vec!["extra".into()]),
-            LoadError::Device {
+            Error::Unexpected(vec!["extra".into()]),
+            Error::Device {
                 path: "layers.0.weight".into(),
                 source: furiosa_opt_std::Error::Poisoned,
             },

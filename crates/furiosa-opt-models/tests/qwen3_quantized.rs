@@ -4,13 +4,10 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_models::checkpoint::Granularity;
 use furiosa_opt_models::decoder::{
-    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+    self, Batch, Cache, History, Input, Keep, Mask, Position, Quantization, Sequence, cache,
 };
-use furiosa_opt_models::{
-    Checkpoint, Decoder, Dtype, Hbm, LoadError, Quantization, Storage, Tensor,
-};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Granularity, Hbm, Storage, Tensor};
 use furiosa_opt_std::prelude::*;
 
 /// The hub revision of Qwen/Qwen3-0.6B these tests read.
@@ -149,7 +146,7 @@ fn selects_the_line_of_the_quantization_from_the_config() {
         |options: decoder::Options, checkpoint: &Checkpoint| match Decoder::<Storage>::open(
             checkpoint, options,
         ) {
-            Err(LoadError::InvalidData { name, .. }) => name,
+            Err(Error::InvalidData { name, .. }) => name,
             other => panic!("{:?} is not `InvalidData`", other.map(drop)),
         };
     for stored in [

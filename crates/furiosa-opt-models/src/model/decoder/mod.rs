@@ -21,14 +21,18 @@ mod batch;
 pub mod cache;
 mod kinds;
 
+pub use crate::checkpoint::Quantization;
 pub use adapters::{Adapter, Loader, SLOTS};
 pub use cache::{Cache, Group, Kind, Pool, Spec};
+pub use furiosa_opt_kernels::modules::lora::RANK;
+pub use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
 pub use kinds::{CausalLM, Classifier, classifier};
 
 use adapters::Binding;
 pub(crate) use batch::{Plan, Rows};
 
-use crate::checkpoint::{self, Checkpoint, Load, LoadError, Quantization, Transfer};
+use crate::Error;
+use crate::checkpoint::{self, Checkpoint, Load, Transfer};
 use crate::model::{HbmWeights, forward};
 use crate::registry::{self, ErasedDecoder, Implementation};
 use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias, dtype};
@@ -43,7 +47,7 @@ use furiosa_opt_kernels::modules::language::{
     Classifier as LanguageClassifier, Input as LanguageInput, Selected,
 };
 use furiosa_opt_kernels::modules::lora::{Rank, States};
-use furiosa_opt_kernels::ops::attention::full::paged::{Tiling, chunks::Masks};
+use furiosa_opt_kernels::ops::attention::full::paged::chunks::Masks;
 use furiosa_opt_kernels::ops::index::table::BlockIndex;
 use furiosa_opt_kernels::ops::linear::affine::{COLUMNS, Columns};
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks as CacheBlocks};
@@ -260,11 +264,11 @@ where
         (D::ADAPTERS > 0).then_some(<D::Adapting as Adapting<D::Size>>::load_adapter)
     }
 
-    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
+    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error> {
         <D::Adapting as Adapting<D::Size>>::open_adapter(checkpoint)
     }
 
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedDecoder>, LoadError> {
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedDecoder>, Error> {
         let decoder = match (&self.state, device) {
             (DecoderState::Storage(checkpoint), None) => {
                 checkpoint::read_quantized(checkpoint, self.quantization, |source| {
@@ -280,7 +284,7 @@ where
         Ok(Box::new(self.with(DecoderState::Host(decoder))))
     }
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedDecoder>, LoadError> {
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedDecoder>, Error> {
         let decoder = match &self.state {
             DecoderState::Storage(checkpoint) => {
                 checkpoint::read_quantized(checkpoint, self.quantization, |source| {
@@ -300,7 +304,7 @@ where
         &self,
         device: Option<&mut Device>,
         delta: &Checkpoint,
-    ) -> Result<Box<dyn ErasedDecoder>, LoadError> {
+    ) -> Result<Box<dyn ErasedDecoder>, Error> {
         let state = match (&self.state, device) {
             (DecoderState::Host(decoder), None) => {
                 let next = checkpoint::read_quantized(delta, self.quantization, |source| {
@@ -323,11 +327,7 @@ where
         Ok(Box::new(self.with(state)))
     }
 
-    fn overwrite(
-        &mut self,
-        device: Option<&mut Device>,
-        delta: &Checkpoint,
-    ) -> Result<(), LoadError> {
+    fn overwrite(&mut self, device: Option<&mut Device>, delta: &Checkpoint) -> Result<(), Error> {
         let scope = self.scope;
         let quantization = self.quantization;
         match (&mut self.state, device) {
@@ -394,7 +394,7 @@ impl Options {
     }
 
     /// Run onto `chips` chips instead of the one count the selected decoder allows; refuses zero.
-    pub fn chips(self, chips: usize) -> Result<Self, LoadError> {
+    pub fn chips(self, chips: usize) -> Result<Self, Error> {
         Ok(Self {
             chips: Some(registry::non_zero_chips(chips)?),
             ..self
@@ -410,7 +410,7 @@ impl Options {
     }
 
     /// Select the architecture `name` instead of the one the checkpoint's config names.
-    pub fn architecture(self, name: &str) -> Result<Self, LoadError> {
+    pub fn architecture(self, name: &str) -> Result<Self, Error> {
         Ok(Self {
             architecture: Some(registry::listed_architecture(name)?),
             ..self
@@ -450,9 +450,9 @@ impl Options {
     }
 }
 
-fn checked_labels(name: &str, count: usize) -> Result<usize, LoadError> {
+fn checked_labels(name: &str, count: usize) -> Result<usize, Error> {
     if !(1..=COLUMNS).contains(&count) {
-        return Err(LoadError::Unsupported {
+        return Err(Error::Unsupported {
             name: name.into(),
             reason: format!("{count} labels, a head compiles 1 to {COLUMNS}"),
         });
@@ -460,12 +460,9 @@ fn checked_labels(name: &str, count: usize) -> Result<usize, LoadError> {
     Ok(count)
 }
 
-fn explicit_labels(
-    checkpoint: &Checkpoint,
-    scope: &str,
-) -> Result<Option<(String, usize)>, LoadError> {
+fn explicit_labels(checkpoint: &Checkpoint, scope: &str) -> Result<Option<(String, usize)>, Error> {
     let config = checkpoint.config();
-    let invalid = |name: &str, reason: String| LoadError::InvalidData {
+    let invalid = |name: &str, reason: String| Error::InvalidData {
         name: name.into(),
         reason,
     };
@@ -489,7 +486,7 @@ fn explicit_labels(
             ("no_post_processing", count) => count,
             ("from_2_way_softmax", 2) => 1,
             (method, count) => {
-                return Err(LoadError::Unsupported {
+                return Err(Error::Unsupported {
                     name: "config.json:method".into(),
                     reason: format!("{method} of {count} tokens"),
                 });
@@ -513,7 +510,7 @@ fn explicit_labels(
     Ok(None)
 }
 
-fn score_labels(checkpoint: &Checkpoint, scope: &str) -> Result<usize, LoadError> {
+fn score_labels(checkpoint: &Checkpoint, scope: &str) -> Result<usize, Error> {
     let config = checkpoint.config();
     let (name, count) = match explicit_labels(checkpoint, scope)? {
         Some(found) => found,
@@ -522,7 +519,7 @@ fn score_labels(checkpoint: &Checkpoint, scope: &str) -> Result<usize, LoadError
                 let count = value
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| LoadError::InvalidData {
+                    .ok_or_else(|| Error::InvalidData {
                         name: "config.json:num_labels".into(),
                         reason: format!("{value} is no label count"),
                     })?;
@@ -531,7 +528,7 @@ fn score_labels(checkpoint: &Checkpoint, scope: &str) -> Result<usize, LoadError
             _ => match config.get("id2label") {
                 Some(value) if !value.is_null() => {
                     let count = value.as_object().map(serde_json::Map::len).ok_or_else(|| {
-                        LoadError::InvalidData {
+                        Error::InvalidData {
                             name: "config.json:id2label".into(),
                             reason: format!("{value} is no label map"),
                         }
@@ -556,7 +553,7 @@ pub struct Decoder<M = Hbm> {
 impl Decoder<Storage> {
     /// Select and validate a decoder implementation from `checkpoint`'s config and `options`,
     /// reading no weights and requiring no device.
-    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
+    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         checkpoint::read_quantized(checkpoint, options.quantization, |source| {
             let (architecture, implementations) =
                 registry::resolve_architecture(source, options.architecture)?;
@@ -565,25 +562,25 @@ impl Decoder<Storage> {
                 Implementation::choose_decoder(architecture, implementations, source)?;
             let chips = implementation.chips();
             if options.chips.is_some_and(|chosen| chosen.get() != chips) {
-                return Err(LoadError::Unsupported {
+                return Err(Error::Unsupported {
                     name: "chips".into(),
                     reason: "every implementation runs on one chip".into(),
                 });
             }
             if options.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) {
-                return Err(LoadError::Unsupported {
+                return Err(Error::Unsupported {
                     name: "kv_cache".into(),
                     reason: "every implementation caches keys and values in BF16".into(),
                 });
             }
             if options.layers.is_some() {
-                return Err(LoadError::Unsupported {
+                return Err(Error::Unsupported {
                     name: "layers".into(),
                     reason: "every implementation loads whole".into(),
                 });
             }
             if options.adapters && implementation.adapters() == 0 {
-                return Err(LoadError::Unsupported {
+                return Err(Error::Unsupported {
                     name: "adapters".into(),
                     reason: format!(
                         "the {architecture} {} implementation takes no adapter",
@@ -633,12 +630,12 @@ impl Decoder<Storage> {
     }
 
     /// Stage this decoder's weights strictly from its checkpoint into host memory.
-    pub fn to_host(&self) -> Result<Decoder<Host>, LoadError> {
+    pub fn to_host(&self) -> Result<Decoder<Host>, Error> {
         Ok(self.with_backend(self.backend.to_host(None)?))
     }
 
     /// Load this decoder's weights strictly from its checkpoint into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Decoder<Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Decoder<Hbm>, Error> {
         Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 }
@@ -653,7 +650,7 @@ impl<M> Decoder<M> {
         }
     }
 
-    fn replaced_labels(&self, delta: &Checkpoint) -> Result<Option<usize>, LoadError> {
+    fn replaced_labels(&self, delta: &Checkpoint) -> Result<Option<usize>, Error> {
         let Some(current) = self.config.num_labels else {
             return Ok(None);
         };
@@ -674,20 +671,20 @@ impl<M> Decoder<M> {
 
     /// Open `checkpoint` in `Storage` as a memory-typed LoRA adapter for this decoder without
     /// opening a device.
-    pub fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
+    pub fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error> {
         self.backend.open_adapter(checkpoint)
     }
 }
 
 impl Decoder<Host> {
     /// Upload this decoder's host-staged weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Decoder<Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Decoder<Hbm>, Error> {
         Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 
     /// Build a new host decoder replacing leaves present in `delta` and sharing untouched leaves
     /// zero-copy.
-    pub fn replace(&self, delta: &Checkpoint) -> Result<Decoder<Host>, LoadError> {
+    pub fn replace(&self, delta: &Checkpoint) -> Result<Decoder<Host>, Error> {
         let backend = self.backend.replace(None, delta)?;
         let mut next = self.with_backend(backend);
         next.config.num_labels = self.replaced_labels(delta)?;
@@ -695,7 +692,7 @@ impl Decoder<Host> {
     }
 
     /// Overwrite this host decoder atomically from `delta`.
-    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), LoadError> {
+    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), Error> {
         let num_labels = self.replaced_labels(delta)?;
         self.backend.overwrite(None, delta)?;
         self.config.num_labels = num_labels;
@@ -705,17 +702,13 @@ impl Decoder<Host> {
 
 impl Decoder<Hbm> {
     /// Download this decoder's HBM weights into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Decoder<Host>, LoadError> {
+    pub fn to_host(&self, device: &mut Device) -> Result<Decoder<Host>, Error> {
         Ok(self.with_backend(self.backend.to_host(Some(device))?))
     }
 
     /// Build a new HBM decoder replacing leaves present in `delta` and aliasing untouched leaves
     /// zero-copy.
-    pub fn replace(
-        &self,
-        device: &mut Device,
-        delta: &Checkpoint,
-    ) -> Result<Decoder<Hbm>, LoadError> {
+    pub fn replace(&self, device: &mut Device, delta: &Checkpoint) -> Result<Decoder<Hbm>, Error> {
         let backend = self.backend.replace(Some(device), delta)?;
         let mut next = self.with_backend(backend);
         next.config.num_labels = self.replaced_labels(delta)?;
@@ -723,7 +716,7 @@ impl Decoder<Hbm> {
     }
 
     /// Overwrite this HBM decoder in place from `delta`, refusing shared aliases.
-    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
+    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), Error> {
         self.backend.overwrite(Some(device), delta)?;
         self.config.num_labels = self.replaced_labels(delta)?;
         Ok(())
@@ -941,13 +934,10 @@ pub(crate) trait Adapting<S: Geometry + Decode + 'static> {
     const ADAPTERS: usize;
 
     /// Open `checkpoint` in `Storage` as a memory-typed adapter without opening a device.
-    fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError>;
+    fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error>;
 
     /// Load `checkpoint` into HBM as a memory-typed adapter supporting host/HBM transfer.
-    fn load_adapter(
-        checkpoint: &Checkpoint,
-        device: &mut Device,
-    ) -> Result<Adapter<Hbm>, LoadError>;
+    fn load_adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Adapter<Hbm>, Error>;
 
     /// Layer `layer`'s states with the call's adapters `held` and their `selections`.
     fn states<'t>(
@@ -969,14 +959,11 @@ where
     type States<'t> = decoder::Adapted<'t, S, SLOTS>;
     const ADAPTERS: usize = SLOTS;
 
-    fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
+    fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error> {
         Adapter::<Storage>::open_typed::<decoder::Adapter<S, Hbm>>(checkpoint)
     }
 
-    fn load_adapter(
-        checkpoint: &Checkpoint,
-        device: &mut Device,
-    ) -> Result<Adapter<Hbm>, LoadError> {
+    fn load_adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Adapter<Hbm>, Error> {
         let tree = adapters::load_hbm::<decoder::Adapter<S, Hbm>>(checkpoint, device)?;
         Ok(Adapter::<Hbm>::from_typed(tree))
     }
@@ -996,14 +983,11 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for form::ChannelScaled {
     type States<'t> = ();
     const ADAPTERS: usize = 0;
 
-    fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
+    fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error> {
         <Infallible as Adapting<S>>::open_adapter(checkpoint)
     }
 
-    fn load_adapter(
-        checkpoint: &Checkpoint,
-        device: &mut Device,
-    ) -> Result<Adapter<Hbm>, LoadError> {
+    fn load_adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Adapter<Hbm>, Error> {
         <Infallible as Adapting<S>>::load_adapter(checkpoint, device)
     }
 
@@ -1022,15 +1006,15 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for Infallible {
     type States<'t> = ();
     const ADAPTERS: usize = 0;
 
-    fn open_adapter(_: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
-        Err(LoadError::Unsupported {
+    fn open_adapter(_: &Checkpoint) -> Result<Adapter<Storage>, Error> {
+        Err(Error::Unsupported {
             name: "adapters".into(),
             reason: "the decoder's projections take no adapter".into(),
         })
     }
 
-    fn load_adapter(_: &Checkpoint, _: &mut Device) -> Result<Adapter<Hbm>, LoadError> {
-        Err(LoadError::Unsupported {
+    fn load_adapter(_: &Checkpoint, _: &mut Device) -> Result<Adapter<Hbm>, Error> {
+        Err(Error::Unsupported {
             name: "adapters".into(),
             reason: "the decoder's projections take no adapter".into(),
         })
@@ -1331,24 +1315,24 @@ mod tests {
         assert!(quantized.adapters().is_none());
         assert!(matches!(
             quantized.open_adapter(&peft),
-            Err(LoadError::Unsupported { name, .. }) if name == "adapters"
+            Err(Error::Unsupported { name, .. }) if name == "adapters"
         ));
 
         assert!(matches!(
             Options::new().chips(0),
-            Err(LoadError::InvalidData { name, .. }) if name == "chips"
+            Err(Error::InvalidData { name, .. }) if name == "chips"
         ));
         assert!(matches!(
             Decoder::<Storage>::open(&checkpoint, Options::new().chips(2).unwrap()),
-            Err(LoadError::Unsupported { name, .. }) if name == "chips"
+            Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
             Decoder::<Storage>::open(&checkpoint, Options::new().kv_cache(Dtype::F8_E4M3)),
-            Err(LoadError::Unsupported { name, .. }) if name == "kv_cache"
+            Err(Error::Unsupported { name, .. }) if name == "kv_cache"
         ));
         assert!(matches!(
             Decoder::<Storage>::open(&checkpoint, Options::new().layers(0..4)),
-            Err(LoadError::Unsupported { name, .. }) if name == "layers"
+            Err(Error::Unsupported { name, .. }) if name == "layers"
         ));
         assert!(matches!(
             Decoder::<Storage>::open(
@@ -1357,7 +1341,7 @@ mod tests {
                     .quantization(Quantization::Fp8PerChannel)
                     .adapters()
             ),
-            Err(LoadError::Unsupported { name, .. }) if name == "adapters"
+            Err(Error::Unsupported { name, .. }) if name == "adapters"
         ));
     }
 

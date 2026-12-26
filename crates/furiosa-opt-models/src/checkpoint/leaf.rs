@@ -17,7 +17,8 @@ use furiosa_opt_std::prelude::{
 };
 use tokio::task;
 
-use super::{LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
+use super::{LeafOp, Load, Loader, PatchOp, Path, Transfer};
+use crate::Error;
 use crate::tensor::{Delta, Host, Source, Storage};
 
 /// Stage 1: validates the tensor or config at `loader`'s current name and captures a lazy
@@ -25,7 +26,7 @@ use crate::tensor::{Delta, Host, Source, Storage};
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Load for Source<D, C, S> {
     const IS_LEAF: bool = true;
 
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.leaf_source(|l| l.source().source::<D, C, S>(l)))
     }
 }
@@ -34,14 +35,14 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Load for Source<D,
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Load for Option<Source<D, C, S>> {
     const IS_LEAF: bool = true;
 
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.optional(Source::<D, C, S>::load))
     }
 }
 
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Source<D, C, S> {
     /// Materializes this leaf into a shared host tensor laid out as `m![{ C }, { S }]`.
-    pub(crate) fn to_host(&self) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, LoadError> {
+    pub(crate) fn to_host(&self) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
         self.read().map(Arc::new)
     }
 
@@ -51,7 +52,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Source<D, C, S> {
         &self,
         device: &mut Device,
         path: &str,
-    ) -> Result<HbmTensor<D, C, S>, LoadError> {
+    ) -> Result<HbmTensor<D, C, S>, Error> {
         let host = self.read()?;
         host_to_hbm::<D, C, S>(&host, device, path)
     }
@@ -63,7 +64,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Source<D, C, S> {
         into: &mut HbmTensor<D, C, S>,
         device: &mut Device,
         path: &str,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         let host = self.read()?;
         write_hbm::<D, C, S>(&host, into, device, path)
     }
@@ -76,7 +77,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Transfer for HbmTe
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         op.leaf::<D, C, S>(from, path)
     }
 
@@ -85,7 +86,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Transfer for HbmTe
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         op.leaf::<D, C, S>(target, patch, path)
     }
 }
@@ -99,7 +100,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Tr
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         op.stacked::<D, C, S, N>(from, path)
     }
 
@@ -108,7 +109,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Tr
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         op.stacked::<D, C, S, N>(target, patch, path)
     }
 }
@@ -123,8 +124,8 @@ impl TieCache {
     pub(crate) fn get_or_try_init<V: Clone + 'static>(
         &mut self,
         group: u64,
-        build: impl FnOnce() -> Result<V, LoadError>,
-    ) -> Result<V, LoadError> {
+        build: impl FnOnce() -> Result<V, Error>,
+    ) -> Result<V, Error> {
         let key = (group, TypeId::of::<V>());
         if let Some(cached) = self.shared.get(&key) {
             let value = cached.downcast_ref::<V>().expect("kept under its type");
@@ -138,8 +139,8 @@ impl TieCache {
     fn get_or_try_hbm<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         group: u64,
-        build: impl FnOnce() -> Result<HbmTensor<D, C, S>, LoadError>,
-    ) -> Result<HbmTensor<D, C, S>, LoadError> {
+        build: impl FnOnce() -> Result<HbmTensor<D, C, S>, Error>,
+    ) -> Result<HbmTensor<D, C, S>, Error> {
         let key = (group, TypeId::of::<HbmTensor<D, C, S>>());
         if let Some(cached) = self.shared.get(&key) {
             let tensor = cached
@@ -157,8 +158,8 @@ impl TieCache {
 pub(crate) fn map_source<D, C, S, V>(
     source: &Source<D, C, S>,
     ties: &mut TieCache,
-    build: impl FnOnce(HostTensor<D, m![{ C }, { S }]>) -> Result<V, LoadError>,
-) -> Result<V, LoadError>
+    build: impl FnOnce(HostTensor<D, m![{ C }, { S }]>) -> Result<V, Error>,
+) -> Result<V, Error>
 where
     D: MaterializableScalar,
     C: M + 'static,
@@ -175,8 +176,8 @@ where
 pub(crate) fn map_stacked_sources<D, C, S, V, const N: usize>(
     sources: &[Source<D, C, S>; N],
     ties: &mut TieCache,
-    mut build: impl FnMut(usize, HostTensor<D, m![{ C }, { S }]>) -> Result<V, LoadError>,
-) -> Result<[V; N], LoadError>
+    mut build: impl FnMut(usize, HostTensor<D, m![{ C }, { S }]>) -> Result<V, Error>,
+) -> Result<[V; N], Error>
 where
     D: MaterializableScalar,
     C: M + 'static,
@@ -196,9 +197,9 @@ pub(crate) fn host_to_hbm<D: MaterializableScalar, C: M, S: M>(
     host: &HostTensor<D, m![{ C }, { S }]>,
     device: &mut Device,
     path: &str,
-) -> Result<HbmTensor<D, C, S>, LoadError> {
+) -> Result<HbmTensor<D, C, S>, Error> {
     let transfer = host.to_hbm::<C, S>(&mut device.pdma).into_future();
-    futures_executor::block_on(task::unconstrained(transfer)).map_err(|source| LoadError::Device {
+    futures_executor::block_on(task::unconstrained(transfer)).map_err(|source| Error::Device {
         path: path.into(),
         source,
     })
@@ -210,12 +211,12 @@ pub(crate) fn write_hbm<D: MaterializableScalar, C: M, S: M>(
     into: &mut HbmTensor<D, C, S>,
     device: &mut Device,
     path: &str,
-) -> Result<(), LoadError> {
+) -> Result<(), Error> {
     let write = host
         .to_hbm::<C, S>(&mut device.pdma)
         .output(into)
         .into_future();
-    futures_executor::block_on(task::unconstrained(write)).map_err(|source| LoadError::Device {
+    futures_executor::block_on(task::unconstrained(write)).map_err(|source| Error::Device {
         path: path.into(),
         source,
     })
@@ -226,13 +227,13 @@ pub(crate) fn hbm_to_host<D: MaterializableScalar, C: M, S: M>(
     hbm: &HbmTensor<D, C, S>,
     device: &mut Device,
     path: &str,
-) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, LoadError> {
+) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
     let read = hbm
         .to_host::<m![{ C }, { S }]>(&mut device.pdma)
         .into_future();
     futures_executor::block_on(task::unconstrained(read))
         .map(Arc::new)
-        .map_err(|source| LoadError::Device {
+        .map_err(|source| Error::Device {
             path: path.into(),
             source,
         })
@@ -267,12 +268,12 @@ fn copy_hbm_into<D: MaterializableScalar, C: M, S: M>(
     dst: &mut HbmTensor<D, C, S>,
     device: &mut Device,
     path: &str,
-) -> Result<(), LoadError> {
+) -> Result<(), Error> {
     let transfer = async {
         let host = src.to_host::<m![{ C }, { S }]>(&mut device.pdma).await?;
         host.to_hbm::<C, S>(&mut device.pdma).output(dst).await
     };
-    futures_executor::block_on(task::unconstrained(transfer)).map_err(|source| LoadError::Device {
+    futures_executor::block_on(task::unconstrained(transfer)).map_err(|source| Error::Device {
         path: path.into(),
         source,
     })
@@ -283,12 +284,12 @@ fn stacked_slice<D: MaterializableScalar, C: M, S: M>(
     layer: usize,
     bytes: usize,
     path: &str,
-) -> Result<HbmTensor<D, C, S>, LoadError> {
+) -> Result<HbmTensor<D, C, S>, Error> {
     let at = layer * bytes;
     backing
         .alias(at..at + bytes)
         .and_then(HbmTensor::try_from)
-        .map_err(|source| LoadError::Device {
+        .map_err(|source| Error::Device {
             path: path.into(),
             source,
         })
@@ -297,9 +298,9 @@ fn stacked_slice<D: MaterializableScalar, C: M, S: M>(
 fn alloc_stacked<D: MaterializableScalar, C: M, S: M, const N: usize>(
     device: &Device,
     path: &str,
-) -> Result<(HbmBuffer, usize), LoadError> {
+) -> Result<(HbmBuffer, usize), Error> {
     let bytes = HbmTensor::<D, C, S>::size() / C::SIZE;
-    let backing = HbmBuffer::alloc(device, bytes * N).map_err(|source| LoadError::Device {
+    let backing = HbmBuffer::alloc(device, bytes * N).map_err(|source| Error::Device {
         path: path.into(),
         source,
     })?;
@@ -315,7 +316,7 @@ impl StorageToHost {
     fn materialize<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         source: &Source<D, C, S>,
-    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, LoadError> {
+    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
         match source.tie_group() {
             Some(group) => self.ties.get_or_try_init(group, || source.to_host()),
             None => source.to_host(),
@@ -328,7 +329,7 @@ impl<'a> LeafOp<'a, Storage, Host> for StorageToHost {
         &mut self,
         from: &'a Source<D, C, S>,
         _: &Path,
-    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, LoadError> {
+    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
         self.materialize(from)
     }
 
@@ -336,7 +337,7 @@ impl<'a> LeafOp<'a, Storage, Host> for StorageToHost {
         &mut self,
         from: &'a [Source<D, C, S>; N],
         _: &Path,
-    ) -> Result<[Arc<HostTensor<D, m![{ C }, { S }]>>; N], LoadError> {
+    ) -> Result<[Arc<HostTensor<D, m![{ C }, { S }]>>; N], Error> {
         let layers = from
             .iter()
             .map(|source| self.materialize(source))
@@ -362,7 +363,7 @@ impl<'d> StorageToHbm<'d> {
         &mut self,
         source: &Source<D, C, S>,
         path: &str,
-    ) -> Result<HbmTensor<D, C, S>, LoadError> {
+    ) -> Result<HbmTensor<D, C, S>, Error> {
         match source.tie_group() {
             Some(group) => self
                 .ties
@@ -377,7 +378,7 @@ impl<'a> LeafOp<'a, Storage, Hbm> for StorageToHbm<'_> {
         &mut self,
         from: &'a Source<D, C, S>,
         path: &Path,
-    ) -> Result<HbmTensor<D, C, S>, LoadError> {
+    ) -> Result<HbmTensor<D, C, S>, Error> {
         self.stream(from, &path.join())
     }
 
@@ -385,7 +386,7 @@ impl<'a> LeafOp<'a, Storage, Hbm> for StorageToHbm<'_> {
         &mut self,
         from: &'a [Source<D, C, S>; N],
         path: &Path,
-    ) -> Result<StackedTensor<D, C, S, N>, LoadError> {
+    ) -> Result<StackedTensor<D, C, S, N>, Error> {
         let (backing, bytes) = alloc_stacked::<D, C, S, N>(self.device, &path.join())?;
         for (layer, source) in from.iter().enumerate() {
             let layer_path = path.layer(layer);
@@ -415,7 +416,7 @@ impl<'a> LeafOp<'a, Host, Hbm> for HostToHbm<'_> {
         &mut self,
         from: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
         path: &Path,
-    ) -> Result<HbmTensor<D, C, S>, LoadError> {
+    ) -> Result<HbmTensor<D, C, S>, Error> {
         let name = path.join();
         if Arc::strong_count(from) > 1 {
             let group = Arc::as_ptr(from).addr() as u64;
@@ -430,7 +431,7 @@ impl<'a> LeafOp<'a, Host, Hbm> for HostToHbm<'_> {
         &mut self,
         from: &'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
         path: &Path,
-    ) -> Result<StackedTensor<D, C, S, N>, LoadError> {
+    ) -> Result<StackedTensor<D, C, S, N>, Error> {
         let (backing, bytes) = alloc_stacked::<D, C, S, N>(self.device, &path.join())?;
         for (layer, host) in from.iter().enumerate() {
             let layer_path = path.layer(layer);
@@ -460,7 +461,7 @@ impl<'a> LeafOp<'a, Hbm, Host> for HbmToHost<'_> {
         &mut self,
         from: &'a HbmTensor<D, C, S>,
         path: &Path,
-    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, LoadError> {
+    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
         let group = hbm_addr(from) as u64;
         let name = path.join();
         self.ties
@@ -471,7 +472,7 @@ impl<'a> LeafOp<'a, Hbm, Host> for HbmToHost<'_> {
         &mut self,
         from: &'a StackedTensor<D, C, S, N>,
         path: &Path,
-    ) -> Result<[Arc<HostTensor<D, m![{ C }, { S }]>>; N], LoadError> {
+    ) -> Result<[Arc<HostTensor<D, m![{ C }, { S }]>>; N], Error> {
         let layers = (0..N)
             .map(|layer| {
                 let slice = from.layer(layer);
@@ -489,7 +490,7 @@ impl<'a> LeafOp<'a, Hbm, &'a Hbm> for BorrowOp {
         &mut self,
         from: &'a HbmTensor<D, C, S>,
         _: &Path,
-    ) -> Result<&'a HbmTensor<D, C, S>, LoadError> {
+    ) -> Result<&'a HbmTensor<D, C, S>, Error> {
         Ok(from)
     }
 
@@ -497,7 +498,7 @@ impl<'a> LeafOp<'a, Hbm, &'a Hbm> for BorrowOp {
         &mut self,
         from: &'a StackedTensor<D, C, S, N>,
         _: &Path,
-    ) -> Result<&'a StackedTensor<D, C, S, N>, LoadError> {
+    ) -> Result<&'a StackedTensor<D, C, S, N>, Error> {
         Ok(from)
     }
 }
@@ -509,7 +510,7 @@ impl<'a> LeafOp<'a, Host, &'a Host> for BorrowHostOp {
         &mut self,
         from: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
         _: &Path,
-    ) -> Result<&'a Arc<HostTensor<D, m![{ C }, { S }]>>, LoadError> {
+    ) -> Result<&'a Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
         Ok(from)
     }
 
@@ -517,7 +518,7 @@ impl<'a> LeafOp<'a, Host, &'a Host> for BorrowHostOp {
         &mut self,
         from: &'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
         _: &Path,
-    ) -> Result<&'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N], LoadError> {
+    ) -> Result<&'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N], Error> {
         Ok(from)
     }
 }
@@ -529,7 +530,7 @@ impl<'a> LeafOp<'a, Hbm, Hbm> for CloneHbmOp {
         &mut self,
         from: &'a HbmTensor<D, C, S>,
         _: &Path,
-    ) -> Result<HbmTensor<D, C, S>, LoadError> {
+    ) -> Result<HbmTensor<D, C, S>, Error> {
         Ok(alias_hbm(from))
     }
 
@@ -537,7 +538,7 @@ impl<'a> LeafOp<'a, Hbm, Hbm> for CloneHbmOp {
         &mut self,
         from: &'a StackedTensor<D, C, S, N>,
         _: &Path,
-    ) -> Result<StackedTensor<D, C, S, N>, LoadError> {
+    ) -> Result<StackedTensor<D, C, S, N>, Error> {
         Ok(StackedTensor::from_backing(from.backing()))
     }
 }
@@ -549,7 +550,7 @@ impl<'a> LeafOp<'a, Host, Host> for CloneHostOp {
         &mut self,
         from: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
         _: &Path,
-    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, LoadError> {
+    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
         Ok(Arc::clone(from))
     }
 
@@ -557,7 +558,7 @@ impl<'a> LeafOp<'a, Host, Host> for CloneHostOp {
         &mut self,
         from: &'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
         _: &Path,
-    ) -> Result<[Arc<HostTensor<D, m![{ C }, { S }]>>; N], LoadError> {
+    ) -> Result<[Arc<HostTensor<D, m![{ C }, { S }]>>; N], Error> {
         Ok(std::array::from_fn(|layer| Arc::clone(&from[layer])))
     }
 }
@@ -580,7 +581,7 @@ impl<'a> PatchOp<'a, Hbm, Delta> for ReplaceHbm<'_> {
         target: &mut HbmTensor<D, C, S>,
         patch: &'a Option<Source<D, C, S>>,
         path: &Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         if let Some(source) = patch {
             *target = self.upload.stream(source, &path.join())?;
         }
@@ -592,7 +593,7 @@ impl<'a> PatchOp<'a, Hbm, Delta> for ReplaceHbm<'_> {
         target: &mut StackedTensor<D, C, S, N>,
         patch: &'a [Option<Source<D, C, S>>; N],
         path: &Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         if patch.iter().all(Option::is_none) {
             return Ok(());
         }
@@ -633,7 +634,7 @@ impl<'a> PatchOp<'a, Hbm, Delta> for OverwriteHbm<'_> {
         target: &mut HbmTensor<D, C, S>,
         patch: &'a Option<Source<D, C, S>>,
         path: &Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         let Some(source) = patch else {
             return Ok(());
         };
@@ -649,7 +650,7 @@ impl<'a> PatchOp<'a, Hbm, Delta> for OverwriteHbm<'_> {
         target: &mut StackedTensor<D, C, S, N>,
         patch: &'a [Option<Source<D, C, S>>; N],
         path: &Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         if patch.iter().all(Option::is_none) {
             return Ok(());
         }
@@ -683,7 +684,7 @@ impl<'a> PatchOp<'a, Host, Delta> for OverwriteHost {
         target: &mut Arc<HostTensor<D, m![{ C }, { S }]>>,
         patch: &'a Option<Source<D, C, S>>,
         _: &Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         if let Some(source) = patch {
             *target = self.stage.materialize(source)?;
         }
@@ -695,7 +696,7 @@ impl<'a> PatchOp<'a, Host, Delta> for OverwriteHost {
         target: &mut [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
         patch: &'a [Option<Source<D, C, S>>; N],
         _: &Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         for (slot, delta) in target.iter_mut().zip(patch.iter()) {
             if let Some(source) = delta {
                 *slot = self.stage.materialize(source)?;

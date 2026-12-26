@@ -8,7 +8,8 @@ use std::mem;
 use furiosa_opt_std::prelude::{M, MaterializableScalar};
 use safetensors::tensor::TensorView;
 
-use super::{Checkpoint, LoadError};
+use super::Checkpoint;
+use crate::Error;
 use crate::tensor::{Dtype, Source};
 
 /// One host-only traversal of a [`Checkpoint`]: where it is, what it read, which keys are tied,
@@ -242,9 +243,9 @@ impl<'a> Loader<'a> {
     }
 
     /// Refuses a config whose `key` disagrees with `tied`, the tying fixed by the model type.
-    pub(crate) fn tying(&mut self, key: &str, tied: bool) -> Result<(), LoadError> {
+    pub(crate) fn tying(&mut self, key: &str, tied: bool) -> Result<(), Error> {
         let (name, value) = self.config_value(key)?;
-        let invalid = |reason: String| LoadError::InvalidData { name, reason };
+        let invalid = |reason: String| Error::InvalidData { name, reason };
         match value.as_bool() {
             Some(actual) if actual == tied => Ok(()),
             Some(actual) => Err(invalid(format!("{actual}, the model type ties: {tied}"))),
@@ -263,8 +264,8 @@ impl<'a> Loader<'a> {
     /// Runs `visit` under strict unused-key accounting when outermost; nested calls just run it.
     pub(crate) fn strict<R>(
         &mut self,
-        visit: impl FnOnce(&mut Self) -> Result<R, LoadError>,
-    ) -> Result<R, LoadError> {
+        visit: impl FnOnce(&mut Self) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         if self.strict.is_some() {
             return visit(self);
         }
@@ -279,7 +280,7 @@ impl<'a> Loader<'a> {
         let unexpected = strict.unexpected(self.source, &self.read);
         match unexpected.is_empty() {
             true => Ok(value),
-            false => Err(LoadError::Unexpected(unexpected)),
+            false => Err(Error::Unexpected(unexpected)),
         }
     }
 
@@ -287,18 +288,18 @@ impl<'a> Loader<'a> {
     /// `Err` on a partial read or any other error.
     pub(crate) fn optional<T>(
         &mut self,
-        read: impl FnOnce(&mut Self) -> Result<T, LoadError>,
-    ) -> Result<Option<T>, LoadError> {
+        read: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
         let start = self.read.len();
         match read(self) {
             Ok(value) => Ok(Some(value)),
-            Err(LoadError::Missing(absent)) => {
+            Err(Error::Missing(absent)) => {
                 let required: BTreeSet<&String> = self.read[start..].iter().collect();
                 let missed: BTreeSet<&String> = absent.iter().collect();
                 if missed == required {
                     Ok(None)
                 } else {
-                    Err(LoadError::Missing(absent))
+                    Err(Error::Missing(absent))
                 }
             }
             Err(other) => Err(other),
@@ -311,21 +312,21 @@ impl<'a> Loader<'a> {
     }
 
     /// The tensor at the current name and that name; recorded as read, `Missing` under it.
-    pub(crate) fn tensor(&mut self) -> Result<(String, TensorView<'a>), LoadError> {
+    pub(crate) fn tensor(&mut self) -> Result<(String, TensorView<'a>), Error> {
         let source = self.source;
         self.find(|name| source.get(name))
     }
 
     /// The dtype and shape of the tensor at the current name, read without its values.
-    pub(crate) fn header(&mut self) -> Result<(String, (Dtype, &'a [usize])), LoadError> {
+    pub(crate) fn header(&mut self) -> Result<(String, (Dtype, &'a [usize])), Error> {
         let source = self.source;
         self.find(|name| source.header(name))
     }
 
     /// The values of the float tensor of `shape` at the current name, as FP32.
-    pub(crate) fn floats(&mut self, shape: &[usize]) -> Result<Vec<f32>, LoadError> {
+    pub(crate) fn floats(&mut self, shape: &[usize]) -> Result<Vec<f32>, Error> {
         let (name, view) = self.tensor()?;
-        let invalid = |reason: String| LoadError::InvalidData {
+        let invalid = |reason: String| Error::InvalidData {
             name: name.clone(),
             reason,
         };
@@ -345,7 +346,7 @@ impl<'a> Loader<'a> {
     pub(crate) fn config_value(
         &mut self,
         key: &str,
-    ) -> Result<(String, &'a serde_json::Value), LoadError> {
+    ) -> Result<(String, &'a serde_json::Value), Error> {
         let path = Self::join(&[Self::join(&self.cursor.scope), key.into()]);
         let name = format!("config.json:{path}");
         self.read(&name);
@@ -354,16 +355,16 @@ impl<'a> Loader<'a> {
             .try_fold(self.source.config(), |value, segment| value.get(segment));
         match value {
             Some(value) => Ok((name, value)),
-            None => Err(LoadError::Missing(vec![name])),
+            None => Err(Error::Missing(vec![name])),
         }
     }
 
     /// The number at `key` in the current scope and its config name.
-    pub(crate) fn config_number(&mut self, key: &str) -> Result<(String, f64), LoadError> {
+    pub(crate) fn config_number(&mut self, key: &str) -> Result<(String, f64), Error> {
         let (name, value) = self.config_value(key)?;
         match value.as_f64() {
             Some(number) => Ok((name, number)),
-            None => Err(LoadError::InvalidData {
+            None => Err(Error::InvalidData {
                 name,
                 reason: format!("{value} is not a number"),
             }),
@@ -372,7 +373,7 @@ impl<'a> Loader<'a> {
 
     /// In a tied field, records the target's name and compares any stored copy under the field's
     /// own name, refusing a copy that differs from the target.
-    pub(crate) fn compare(&mut self) -> Result<(), LoadError> {
+    pub(crate) fn compare(&mut self) -> Result<(), Error> {
         let name = self.name();
         let Some((target, own)) = self
             .cursor
@@ -401,7 +402,7 @@ impl<'a> Loader<'a> {
             };
         match matches {
             true => Ok(()),
-            false => Err(LoadError::InvalidData {
+            false => Err(Error::InvalidData {
                 name: copy,
                 reason: format!("tied copy differs from {target_name}"),
             }),
@@ -412,8 +413,8 @@ impl<'a> Loader<'a> {
     /// reuse the target's [`Source`] and tie group, and tie targets record theirs for later reuse.
     pub(crate) fn leaf_source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
-        build: impl FnOnce(&mut Self) -> Result<Source<D, C, S>, LoadError>,
-    ) -> Result<Source<D, C, S>, LoadError> {
+        build: impl FnOnce(&mut Self) -> Result<Source<D, C, S>, Error>,
+    ) -> Result<Source<D, C, S>, Error> {
         self.compare()?;
         self.share_source(build)
     }
@@ -421,8 +422,8 @@ impl<'a> Loader<'a> {
     /// Shares a [`Source`] leaf through the tie cache after any stored tied copy was compared.
     fn share_source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
-        build: impl FnOnce(&mut Self) -> Result<Source<D, C, S>, LoadError>,
-    ) -> Result<Source<D, C, S>, LoadError> {
+        build: impl FnOnce(&mut Self) -> Result<Source<D, C, S>, Error>,
+    ) -> Result<Source<D, C, S>, Error> {
         let key = (self.name(), TypeId::of::<Source<D, C, S>>());
         if self.cursor.tied.is_some() {
             if let Some(cached) = self.ties.shared.get(&key) {
@@ -464,15 +465,12 @@ impl<'a> Loader<'a> {
         result
     }
 
-    fn find<T>(
-        &mut self,
-        lookup: impl FnOnce(&str) -> Option<T>,
-    ) -> Result<(String, T), LoadError> {
+    fn find<T>(&mut self, lookup: impl FnOnce(&str) -> Option<T>) -> Result<(String, T), Error> {
         let name = self.name();
         self.read(&name);
         match lookup(&name) {
             Some(found) => Ok((name, found)),
-            None => Err(LoadError::Missing(vec![name])),
+            None => Err(Error::Missing(vec![name])),
         }
     }
 
@@ -496,13 +494,14 @@ impl<'a> Loader<'a> {
 #[cfg(test)]
 mod tests {
     use super::Loader;
-    use crate::checkpoint::{Checkpoint, Load, LoadError};
+    use crate::checkpoint::{Checkpoint, Load};
     use crate::tensor::Source;
     use serde_json::json;
 
     /// Stage-1 header parsing refuses a non-float dtype or a wrong shape without reading values.
     #[test]
     fn rejects_invalid_declared_headers() {
+        use crate::Error;
         use furiosa_opt_kernels::ops::attention::full::head::Replicated;
         use furiosa_opt_std::prelude::*;
 
@@ -526,7 +525,7 @@ mod tests {
                 .strict(|loader| loader.field("weight", "weight", Leaf::load));
             assert!(matches!(
                 result,
-                Err(LoadError::InvalidData { name, .. }) if name == "weight"
+                Err(Error::InvalidData { name, .. }) if name == "weight"
             ));
         }
     }

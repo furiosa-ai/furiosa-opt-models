@@ -12,7 +12,8 @@ pub(crate) mod erased;
 
 pub(crate) use erased::{Decoder as ErasedDecoder, Encoder as ErasedEncoder};
 
-use crate::checkpoint::{Checkpoint, Load, LoadError, Quantization, Transfer};
+use crate::Error;
+use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer};
 use crate::model::decoder;
 use crate::model::diffusion::minimax_h3;
 use crate::model::encoder;
@@ -874,7 +875,7 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
 
 /// Checks that an implementation serves a checkpoint, from its config and tensor names, and returns
 /// the prefix its tensors are read under.
-type Matcher = fn(&Checkpoint) -> Result<&'static str, LoadError>;
+type Matcher = fn(&Checkpoint) -> Result<&'static str, Error>;
 
 /// A type that implements an architecture at one size, the checkpoints it serves, and the entry
 /// that builds it.
@@ -899,7 +900,7 @@ enum Entry {
     },
     Diffusion {
         chips: usize,
-        check: fn(&Checkpoint) -> Result<(), LoadError>,
+        check: fn(&Checkpoint) -> Result<(), Error>,
     },
 }
 
@@ -970,7 +971,7 @@ impl Implementation {
         size: &'static str,
         match_checkpoint: Matcher,
         chips: usize,
-        check: fn(&Checkpoint) -> Result<(), LoadError>,
+        check: fn(&Checkpoint) -> Result<(), Error>,
     ) -> Self {
         Self {
             size,
@@ -981,16 +982,16 @@ impl Implementation {
 
     /// The first of `names` that `ARCHITECTURES` lists, as it spells it, with its implementations;
     /// refuses names it lists none of as invalid, and a first listed one without any as unsupported.
-    fn listed(names: &[&str]) -> Result<(&'static str, &'static [Self]), LoadError> {
+    fn listed(names: &[&str]) -> Result<(&'static str, &'static [Self]), Error> {
         let row = (names.iter())
             .find_map(|&name| ARCHITECTURES.iter().find(|&&(listed, _)| listed == name));
         match row {
-            Some(&(name, [])) => Err(LoadError::Unsupported {
+            Some(&(name, [])) => Err(Error::Unsupported {
                 name: name.into(),
                 reason: "no model type is implemented".into(),
             }),
             Some(&(listed, implementations)) => Ok((listed, implementations)),
-            None => Err(LoadError::InvalidData {
+            None => Err(Error::InvalidData {
                 name: names.join(", "),
                 reason: "unknown architecture".into(),
             }),
@@ -1002,7 +1003,7 @@ impl Implementation {
         name: &str,
         implementations: &'static [Self],
         source: &Checkpoint,
-    ) -> Result<(&'static Self, &'static str), LoadError> {
+    ) -> Result<(&'static Self, &'static str), Error> {
         let decoders: Vec<&'static Self> = implementations
             .iter()
             .filter(|entry| matches!(entry.entry, Entry::Decoder { .. }))
@@ -1019,7 +1020,7 @@ impl Implementation {
                     "a media encoder loads alone; use Vision or Audio",
                 )
             };
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name: kind.into(),
                 reason: reason.into(),
             });
@@ -1032,13 +1033,13 @@ impl Implementation {
         name: &str,
         implementations: &'static [Self],
         source: &Checkpoint,
-    ) -> Result<(&'static Self, &'static str), LoadError> {
+    ) -> Result<(&'static Self, &'static str), Error> {
         let encoders: Vec<&'static Self> = implementations
             .iter()
             .filter(|entry| matches!(entry.entry, Entry::Encoder { .. }))
             .collect();
         if encoders.is_empty() {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name: "encoder".into(),
                 reason: "this architecture holds no media encoder that loads alone".into(),
             });
@@ -1051,13 +1052,13 @@ impl Implementation {
         name: &str,
         implementations: &'static [Self],
         source: &Checkpoint,
-    ) -> Result<&'static Self, LoadError> {
+    ) -> Result<&'static Self, Error> {
         let pipelines: Vec<&'static Self> = implementations
             .iter()
             .filter(|entry| matches!(entry.entry, Entry::Diffusion { .. }))
             .collect();
         if pipelines.is_empty() {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name: "pipeline".into(),
                 reason: "this architecture is not a diffusion pipeline".into(),
             });
@@ -1069,7 +1070,7 @@ impl Implementation {
         name: &str,
         candidates: &[&'static Self],
         source: &Checkpoint,
-    ) -> Result<(&'static Self, &'static str), LoadError> {
+    ) -> Result<(&'static Self, &'static str), Error> {
         let (mut served, mut refused) = (Vec::new(), Vec::new());
         for &implementation in candidates {
             match (implementation.match_checkpoint)(source) {
@@ -1077,7 +1078,7 @@ impl Implementation {
                 Err(refusal) => refused.push(refusal),
             }
         }
-        let invalid = |reason: String| LoadError::InvalidData {
+        let invalid = |reason: String| Error::InvalidData {
             name: name.into(),
             reason,
         };
@@ -1137,7 +1138,7 @@ impl Implementation {
     }
 
     /// Validate a pipeline's component documents before any weight is read.
-    pub(crate) fn check(&self, source: &Checkpoint) -> Result<(), LoadError> {
+    pub(crate) fn check(&self, source: &Checkpoint) -> Result<(), Error> {
         match self.entry {
             Entry::Diffusion { check, .. } => check(source),
             Entry::Decoder { .. } | Entry::Encoder { .. } => Ok(()),
@@ -1170,12 +1171,13 @@ impl Implementation {
 mod matchers {
     use std::io;
 
+    use crate::Error;
+    use crate::checkpoint::Checkpoint;
     use crate::checkpoint::config::{
         Family,
         decoder::{self, Required},
         kinds,
     };
-    use crate::checkpoint::{Checkpoint, LoadError};
     use furiosa_opt_kernels::models::decoder::{form, llama};
     use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 
@@ -1184,17 +1186,13 @@ mod matchers {
     const PREFIX: &str = "model";
 
     /// Matches a decoder with a head, stored from the checkpoint's root.
-    pub(super) fn root<G: Family, P: Required>(
-        source: &Checkpoint,
-    ) -> Result<&'static str, LoadError> {
+    pub(super) fn root<G: Family, P: Required>(source: &Checkpoint) -> Result<&'static str, Error> {
         check::<G>(source.config())?;
         decoder::admits::<P>(source).map(|()| "")
     }
 
     /// Matches a base model, stored from the checkpoint's root or under `PREFIX`, never both.
-    pub(super) fn base<G: Family, P: Required>(
-        source: &Checkpoint,
-    ) -> Result<&'static str, LoadError> {
+    pub(super) fn base<G: Family, P: Required>(source: &Checkpoint) -> Result<&'static str, Error> {
         check::<G>(source.config())?;
         decoder::admits::<P>(source)?;
         let names = source.names();
@@ -1203,7 +1201,7 @@ mod matchers {
             holds("embed_tokens.weight"),
             holds("model.embed_tokens.weight"),
         ) {
-            (true, true) => Err(LoadError::InvalidData {
+            (true, true) => Err(Error::InvalidData {
                 name: "embed_tokens.weight".into(),
                 reason: format!("the checkpoint holds a base model at its root and under {PREFIX}"),
             }),
@@ -1212,21 +1210,21 @@ mod matchers {
         }
     }
 
-    pub(super) fn qwen3_fp8(source: &Checkpoint) -> Result<&'static str, LoadError> {
+    pub(super) fn qwen3_fp8(source: &Checkpoint) -> Result<&'static str, Error> {
         check::<kinds::decoder::qwen3::fp8::Config>(source.config()).map(|()| "")
     }
 
-    pub(super) fn llama_fp8(source: &Checkpoint) -> Result<&'static str, LoadError> {
+    pub(super) fn llama_fp8(source: &Checkpoint) -> Result<&'static str, Error> {
         root::<llama::fp8::Size, form::TokenScaled>(source)
     }
 
-    pub(super) fn llama_nvfp4(source: &Checkpoint) -> Result<&'static str, LoadError> {
+    pub(super) fn llama_nvfp4(source: &Checkpoint) -> Result<&'static str, Error> {
         root::<llama::nvfp4::Size, form::Nvfp4BlockScaled<W4A16>>(source)
     }
 
-    pub(super) fn gemma4_encoder(source: &Checkpoint) -> Result<&'static str, LoadError> {
+    pub(super) fn gemma4_encoder(source: &Checkpoint) -> Result<&'static str, Error> {
         if source.quantization().is_some() {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name: "quantization".into(),
                 reason: "the media encoder's projections stay BF16".into(),
             });
@@ -1236,15 +1234,15 @@ mod matchers {
             .map_err(refusal)
     }
 
-    fn check<G: Family>(config: &serde_json::Value) -> Result<(), LoadError> {
+    fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
         G::parse(config).map(drop).map_err(refusal)
     }
 
-    fn refusal(error: io::Error) -> LoadError {
+    fn refusal(error: io::Error) -> Error {
         let (name, reason) = ("config.json".into(), error.to_string());
         match error.kind() {
-            io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-            _ => LoadError::InvalidData { name, reason },
+            io::ErrorKind::Unsupported => Error::Unsupported { name, reason },
+            _ => Error::InvalidData { name, reason },
         }
     }
 }
@@ -1254,7 +1252,7 @@ mod matchers {
 pub(crate) fn resolve_architecture(
     checkpoint: &Checkpoint,
     override_arch: Option<&'static str>,
-) -> Result<(&'static str, &'static [Implementation]), LoadError> {
+) -> Result<(&'static str, &'static [Implementation]), Error> {
     if let Some(name) = override_arch {
         return Implementation::listed(&[name]);
     }
@@ -1267,7 +1265,7 @@ pub(crate) fn resolve_architecture(
         .filter_map(Value::as_str)
         .collect();
     if names.is_empty() {
-        return Err(LoadError::InvalidData {
+        return Err(Error::InvalidData {
             name: "config.json:architectures".into(),
             reason: "the config names no architecture".into(),
         });
@@ -1276,13 +1274,13 @@ pub(crate) fn resolve_architecture(
 }
 
 /// Validate that `name` is a supported registry architecture and return its canonical spelling.
-pub(crate) fn listed_architecture(name: &str) -> Result<&'static str, LoadError> {
+pub(crate) fn listed_architecture(name: &str) -> Result<&'static str, Error> {
     Implementation::listed(&[name]).map(|(listed, _)| listed)
 }
 
 /// Parse a positive chip count, refusing zero as invalid data.
-pub(crate) fn non_zero_chips(chips: usize) -> Result<NonZeroUsize, LoadError> {
-    NonZeroUsize::new(chips).ok_or_else(|| LoadError::InvalidData {
+pub(crate) fn non_zero_chips(chips: usize) -> Result<NonZeroUsize, Error> {
+    NonZeroUsize::new(chips).ok_or_else(|| Error::InvalidData {
         name: "chips".into(),
         reason: "a model loads onto at least one chip".into(),
     })
@@ -1291,9 +1289,10 @@ pub(crate) fn non_zero_chips(chips: usize) -> Result<NonZeroUsize, LoadError> {
 #[cfg(test)]
 mod tests {
     use super::{ARCHITECTURES, Implementation, Tiling, matchers};
+    use crate::Error;
     use crate::Storage;
     use crate::checkpoint::{
-        Checkpoint, Granularity, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer,
+        Checkpoint, Granularity, LeafOp, Load, Loader, PatchOp, Path, Transfer,
     };
     use crate::model::decoder::{self, Decoder, Output, Plan, Root, Rows};
     use crate::model::encoder::{self, Audio, Vision};
@@ -1314,11 +1313,11 @@ mod tests {
         if LARGE { "large" } else { "small" }
     }
 
-    fn match_fixture<const LARGE: bool>(source: &Checkpoint) -> Result<&'static str, LoadError> {
+    fn match_fixture<const LARGE: bool>(source: &Checkpoint) -> Result<&'static str, Error> {
         let expected = fixture_size::<LARGE>();
         match source.config()["size"].as_str() {
             Some(size) if size == expected || size == "every" => Ok(""),
-            _ => Err(LoadError::InvalidData {
+            _ => Err(Error::InvalidData {
                 name: "config.json:size".into(),
                 reason: format!("not {expected}"),
             }),
@@ -1326,7 +1325,7 @@ mod tests {
     }
 
     impl<const LARGE: bool> Load for Fixture<LARGE> {
-        fn load(_: &mut Loader<'_>) -> Result<Self, LoadError> {
+        fn load(_: &mut Loader<'_>) -> Result<Self, Error> {
             Ok(Self)
         }
     }
@@ -1338,7 +1337,7 @@ mod tests {
             _: &'a Self,
             _: &mut O,
             _: &mut Path,
-        ) -> Result<Self, LoadError> {
+        ) -> Result<Self, Error> {
             Ok(Self)
         }
 
@@ -1347,7 +1346,7 @@ mod tests {
             _: &'a Self,
             _: &mut O,
             _: &mut Path,
-        ) -> Result<(), LoadError> {
+        ) -> Result<(), Error> {
             Ok(())
         }
     }
@@ -1390,7 +1389,7 @@ mod tests {
         assert_eq!((names.len(), ARCHITECTURES.len()), (671, 671));
         for &(name, implementations) in ARCHITECTURES {
             match (implementations, Implementation::listed(&[name])) {
-                ([], Err(refusal @ LoadError::Unsupported { .. })) => {
+                ([], Err(refusal @ Error::Unsupported { .. })) => {
                     let reason = format!("{name}: unsupported, no model type is implemented");
                     assert_eq!(refusal.to_string(), reason)
                 }
@@ -1408,7 +1407,7 @@ mod tests {
         for name in ["UnknownModel", "", "qwen3forcausallm"] {
             let parsed = Implementation::listed(&[name]);
             assert!(
-                matches!(&parsed, Err(LoadError::InvalidData { name: refused, reason })
+                matches!(&parsed, Err(Error::InvalidData { name: refused, reason })
                     if refused == name && reason == "unknown architecture"),
                 "{name}: {parsed:?}"
             );
@@ -1437,7 +1436,7 @@ mod tests {
         let refusal = |implementations, size| {
             let chosen = Implementation::choose_decoder("Causal", implementations, &source(size));
             match chosen {
-                Err(LoadError::InvalidData { name, reason }) => (name, reason),
+                Err(Error::InvalidData { name, reason }) => (name, reason),
                 other => panic!("{size}: {:?}", other.map(|(entry, _)| entry.size())),
             }
         };
@@ -1481,13 +1480,13 @@ mod tests {
             Implementation::choose_encoder("Causal", &SIZES[..1], &small),
         ] {
             assert!(
-                matches!(&refused, Err(LoadError::Unsupported { name, .. }) if name == "encoder"),
+                matches!(&refused, Err(Error::Unsupported { name, .. }) if name == "encoder"),
                 "{refused:?}"
             );
         }
         let refused = Implementation::choose_diffusion("Causal", &SIZES[..1], &small);
         assert!(
-            matches!(&refused, Err(LoadError::Unsupported { name, .. }) if name == "pipeline"),
+            matches!(&refused, Err(Error::Unsupported { name, .. }) if name == "pipeline"),
             "{refused:?}"
         );
     }
@@ -1605,8 +1604,8 @@ mod tests {
             ),
         ] {
             let refusal = match refused {
-                Err(LoadError::InvalidData { name, reason }) => format!("invalid {name}: {reason}"),
-                Err(LoadError::Unsupported { name, reason }) => {
+                Err(Error::InvalidData { name, reason }) => format!("invalid {name}: {reason}"),
+                Err(Error::Unsupported { name, reason }) => {
                     format!("unsupported {name}: {reason}")
                 }
                 other => panic!("{other:?}"),
@@ -1666,13 +1665,13 @@ mod tests {
         assert_eq!(matchers::gemma4_encoder(&config(3840)).unwrap(), "model");
         let other = matchers::gemma4_encoder(&config(2560));
         assert!(
-            matches!(&other, Err(LoadError::Unsupported { name, .. }) if name == "config.json"),
+            matches!(&other, Err(Error::Unsupported { name, .. }) if name == "config.json"),
             "{other:?}"
         );
         let quantized =
             matchers::gemma4_encoder(&config(3840).quantized(Granularity::Tensor).unwrap());
         assert!(
-            matches!(&quantized, Err(LoadError::Unsupported { name, .. }) if name == "quantization"),
+            matches!(&quantized, Err(Error::Unsupported { name, .. }) if name == "quantization"),
             "{quantized:?}"
         );
     }
@@ -1686,8 +1685,8 @@ mod tests {
         let refusal = |config| {
             let checkpoint = Checkpoint::new(empty.path(), Some(config)).unwrap();
             match Decoder::<Storage>::open(&checkpoint, decoder::Options::new()) {
-                Err(LoadError::InvalidData { name, .. }) => ("invalid", name),
-                Err(LoadError::Unsupported { name, .. }) => ("unsupported", name),
+                Err(Error::InvalidData { name, .. }) => ("invalid", name),
+                Err(Error::Unsupported { name, .. }) => ("unsupported", name),
                 other => panic!("{:?}", other.map(|chosen| chosen.config().architecture)),
             }
         };
@@ -1749,7 +1748,7 @@ mod tests {
 
         assert!(matches!(
             Decoder::<Storage>::open(&media, decoder::Options::new()),
-            Err(LoadError::Unsupported { name, reason })
+            Err(Error::Unsupported { name, reason })
                 if name == "encoder" && reason == "a media encoder loads alone; use Vision or Audio"
         ));
 
@@ -1760,13 +1759,13 @@ mod tests {
         .unwrap();
         assert!(matches!(
             Vision::<Storage>::open(&qwen3, encoder::Options::new()),
-            Err(LoadError::Unsupported { name, reason })
+            Err(Error::Unsupported { name, reason })
                 if name == "encoder"
                     && reason == "this architecture holds no media encoder that loads alone"
         ));
         assert!(matches!(
             Audio::<Storage>::open(&qwen3, encoder::Options::new()),
-            Err(LoadError::Unsupported { name, reason })
+            Err(Error::Unsupported { name, reason })
                 if name == "encoder"
                     && reason == "this architecture holds no media encoder that loads alone"
         ));
@@ -1778,16 +1777,16 @@ mod tests {
         .unwrap();
         assert!(matches!(
             Decoder::<Storage>::open(&h3, decoder::Options::new()),
-            Err(LoadError::Unsupported { name, reason })
+            Err(Error::Unsupported { name, reason })
                 if name == "pipeline" && reason == "a pipeline loads through its family"
         ));
         assert!(matches!(
             Vision::<Storage>::open(&h3, encoder::Options::new()),
-            Err(LoadError::Unsupported { name, .. }) if name == "encoder"
+            Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
             Audio::<Storage>::open(&h3, encoder::Options::new()),
-            Err(LoadError::Unsupported { name, .. }) if name == "encoder"
+            Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
     }
 }

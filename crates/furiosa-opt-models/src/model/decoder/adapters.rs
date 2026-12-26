@@ -10,8 +10,9 @@
 //! - A decoder backend loads and reads its adapters as an [`Adapter`], the tree's type erased:
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
+use crate::Error;
 use crate::Hbm;
-use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
+use crate::checkpoint::{self, Checkpoint, Load, Transfer};
 use crate::tensor::{Dtype, Host, Storage, alias};
 use furiosa_opt_kernels::modules::lora::RANK;
 use furiosa_opt_std::prelude::*;
@@ -78,11 +79,11 @@ const UNSUPPORTED_FIELDS: [UnsupportedField; 15] = [
 ];
 
 impl TryFrom<&Value> for LoraConfig {
-    type Error = LoadError;
+    type Error = Error;
 
-    fn try_from(config: &Value) -> Result<Self, LoadError> {
+    fn try_from(config: &Value) -> Result<Self, Error> {
         let name = |field: &str| format!("adapter_config.json:{field}");
-        let invalid = |field: &str, reason: String| LoadError::InvalidData {
+        let invalid = |field: &str, reason: String| Error::InvalidData {
             name: name(field),
             reason,
         };
@@ -94,7 +95,7 @@ impl TryFrom<&Value> for LoraConfig {
                 .get(item.field)
                 .is_some_and(|value| !(item.unset)(value))
         }) {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name: name(field),
                 reason: format!("it adds {adds}, which no term holds"),
             });
@@ -104,7 +105,7 @@ impl TryFrom<&Value> for LoraConfig {
             .ok_or_else(|| invalid("r", "not a positive integer".into()))?
             as usize;
         if rank > RANK {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name: name("r"),
                 reason: format!("{rank}, past the rank {RANK} a term holds"),
             });
@@ -133,7 +134,7 @@ impl TryFrom<&Value> for LoraConfig {
     }
 }
 
-fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, LoadError> {
+fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
     let LoraConfig { rank, scale } = LoraConfig::try_from(checkpoint.config())?;
     let factor = |name: &str| {
         FACTORS.iter().enumerate().find_map(|(at, factor)| {
@@ -156,7 +157,7 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, LoadError> {
         })
         .collect();
     if !missing.is_empty() {
-        return Err(LoadError::missing(missing));
+        return Err(Error::missing(missing));
     }
     let mut out = Checkpoint::default();
     for name in checkpoint.names() {
@@ -164,7 +165,7 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, LoadError> {
         let (dtype, data) = match factor(&name) {
             None => (view.dtype(), view.data().to_vec()),
             Some((_, at)) => {
-                let invalid = |reason: String| LoadError::InvalidData {
+                let invalid = |reason: String| Error::InvalidData {
                     name: name.clone(),
                     reason,
                 };
@@ -195,7 +196,7 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, LoadError> {
     Ok(out)
 }
 
-pub(super) fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, LoadError>
+pub(super) fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, Error>
 where
     T: Transfer<In<Hbm> = T>,
     T::In<Storage>: Load,
@@ -208,13 +209,13 @@ where
 trait ErasedAdapter: Send + Sync {
     fn memory(&self) -> &'static str;
 
-    fn load_host(&self) -> Result<Arc<dyn ErasedAdapter>, LoadError>;
+    fn load_host(&self) -> Result<Arc<dyn ErasedAdapter>, Error>;
 
-    fn load_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, LoadError>;
+    fn load_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, LoadError>;
+    fn to_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
 
-    fn to_host(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, LoadError>;
+    fn to_host(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
 
     fn as_any(&self) -> &(dyn Any + Send + Sync);
 }
@@ -244,7 +245,7 @@ where
         }
     }
 
-    fn load_host(&self) -> Result<Arc<dyn ErasedAdapter>, LoadError> {
+    fn load_host(&self) -> Result<Arc<dyn ErasedAdapter>, Error> {
         let AdapterState::Storage(checkpoint) = &self.0 else {
             unreachable!("storage memory holds a checkpoint");
         };
@@ -254,7 +255,7 @@ where
         Ok(Arc::new(Self(AdapterState::Host(tree))))
     }
 
-    fn load_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, LoadError> {
+    fn load_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
         let AdapterState::Storage(checkpoint) = &self.0 else {
             unreachable!("storage memory holds a checkpoint");
         };
@@ -262,7 +263,7 @@ where
         Ok(Arc::new(Self(AdapterState::Hbm(tree))))
     }
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, LoadError> {
+    fn to_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
         let AdapterState::Host(tree) = &self.0 else {
             unreachable!("host memory holds host weights");
         };
@@ -270,7 +271,7 @@ where
         Ok(Arc::new(Self(AdapterState::Hbm(tree))))
     }
 
-    fn to_host(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, LoadError> {
+    fn to_host(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
         let AdapterState::Hbm(tree) = &self.0 else {
             unreachable!("HBM memory holds device weights");
         };
@@ -292,20 +293,20 @@ impl<A: Send + Sync + 'static> ErasedAdapter for OpaqueHbm<A> {
         "Hbm"
     }
 
-    fn load_host(&self) -> Result<Arc<dyn ErasedAdapter>, LoadError> {
+    fn load_host(&self) -> Result<Arc<dyn ErasedAdapter>, Error> {
         unreachable!("storage memory holds a checkpoint")
     }
 
-    fn load_hbm(&self, _: &mut Device) -> Result<Arc<dyn ErasedAdapter>, LoadError> {
+    fn load_hbm(&self, _: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
         unreachable!("storage memory holds a checkpoint")
     }
 
-    fn to_hbm(&self, _: &mut Device) -> Result<Arc<dyn ErasedAdapter>, LoadError> {
+    fn to_hbm(&self, _: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
         unreachable!("host memory holds host weights")
     }
 
-    fn to_host(&self, _: &mut Device) -> Result<Arc<dyn ErasedAdapter>, LoadError> {
-        Err(LoadError::Unsupported {
+    fn to_host(&self, _: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
+        Err(Error::Unsupported {
             name: "adapter".into(),
             reason: "adapter has no host transfer".into(),
         })
@@ -349,10 +350,10 @@ impl<M> PartialEq for Adapter<M> {
 impl<M> Eq for Adapter<M> {}
 
 /// Loads a PEFT LoRA checkpoint onto a device as an adapter of one decoder type.
-pub type Loader = fn(&Checkpoint, &mut Device) -> Result<Adapter<Hbm>, LoadError>;
+pub type Loader = fn(&Checkpoint, &mut Device) -> Result<Adapter<Hbm>, Error>;
 
 impl Adapter<Storage> {
-    pub(super) fn open_typed<T>(checkpoint: &Checkpoint) -> Result<Self, LoadError>
+    pub(super) fn open_typed<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
     where
         T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
         T::In<Storage>: Load,
@@ -366,7 +367,7 @@ impl Adapter<Storage> {
     }
 
     /// Stage this adapter's terms from its checkpoint into host memory.
-    pub fn to_host(&self) -> Result<Adapter<Host>, LoadError> {
+    pub fn to_host(&self) -> Result<Adapter<Host>, Error> {
         Ok(Adapter {
             backing: self.backing.load_host()?,
             _memory: PhantomData,
@@ -374,7 +375,7 @@ impl Adapter<Storage> {
     }
 
     /// Load this adapter's terms from its checkpoint into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Adapter<Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Adapter<Hbm>, Error> {
         Ok(Adapter {
             backing: self.backing.load_hbm(device)?,
             _memory: PhantomData,
@@ -384,7 +385,7 @@ impl Adapter<Storage> {
 
 impl Adapter<Host> {
     /// Upload this adapter's host-staged terms into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Adapter<Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Adapter<Hbm>, Error> {
         Ok(Adapter {
             backing: self.backing.to_hbm(device)?,
             _memory: PhantomData,
@@ -415,7 +416,7 @@ impl Adapter<Hbm> {
     }
 
     /// Download this adapter's HBM terms into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Adapter<Host>, LoadError> {
+    pub fn to_host(&self, device: &mut Device) -> Result<Adapter<Host>, Error> {
         Ok(Adapter {
             backing: self.backing.to_host(device)?,
             _memory: PhantomData,
@@ -500,7 +501,7 @@ mod tests {
     struct MockTree(u32);
 
     impl Load for MockTree {
-        fn load(_: &mut CheckpointLoader<'_>) -> Result<Self, LoadError> {
+        fn load(_: &mut CheckpointLoader<'_>) -> Result<Self, Error> {
             Ok(Self(7))
         }
     }
@@ -512,7 +513,7 @@ mod tests {
             from: &'a Self,
             _: &mut O,
             _: &mut Path,
-        ) -> Result<Self, LoadError> {
+        ) -> Result<Self, Error> {
             Ok(Self(from.0))
         }
 
@@ -521,7 +522,7 @@ mod tests {
             _: &'a Self,
             _: &mut O,
             _: &mut Path,
-        ) -> Result<(), LoadError> {
+        ) -> Result<(), Error> {
             Ok(())
         }
     }
@@ -557,7 +558,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             Adapter::<Storage>::open_typed::<MockTree>(&invalid),
-            Err(LoadError::Unsupported { name, .. }) if name == "adapter_config.json:r"
+            Err(Error::Unsupported { name, .. }) if name == "adapter_config.json:r"
         ));
 
         let storage = Adapter::<Storage>::open_typed::<MockTree>(&valid).unwrap();
@@ -589,7 +590,7 @@ mod tests {
         assert_eq!(*opaque.of::<u32>()?, 42);
         assert!(matches!(
             opaque.to_host(&mut device),
-            Err(LoadError::Unsupported { name, .. }) if name == "adapter"
+            Err(Error::Unsupported { name, .. }) if name == "adapter"
         ));
         Ok(())
     }

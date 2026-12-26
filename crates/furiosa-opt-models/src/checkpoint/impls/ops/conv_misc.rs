@@ -36,18 +36,17 @@ use furiosa_opt_kernels::tensor::mapping::{Reshape, Split};
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 
+use crate::Error;
 use crate::checkpoint::impls::{
     HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, ready_vec,
 };
-use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer,
-};
+use crate::checkpoint::{Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
 
 fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
     Arc::new(move || Ok(values.clone()))
 }
 
-fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, LoadError> {
+fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, Error> {
     let rows = shape[0];
     let mut children = Children::default();
     let magnitude =
@@ -71,7 +70,7 @@ fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, LoadErro
 
 fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<RawReader<bf16>, LoadError> {
+) -> Result<RawReader<bf16>, Error> {
     let (inputs, taps) = (In::SIZE, Tap::SIZE);
     let normed = normed(loader, &[Out::SIZE, inputs, taps])?;
     let at = |index: usize| {
@@ -88,7 +87,7 @@ fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static
 
 fn band_values<C: AxisName, X: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<RawReader<bf16>, LoadError> {
+) -> Result<RawReader<bf16>, Error> {
     const TAPS: usize = 7;
     let channels = C::SIZE;
     let normed = normed(loader, &[1, channels, TAPS])?;
@@ -111,7 +110,7 @@ fn band_values<C: AxisName, X: M + 'static>(
 
 fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<(RawReader<bf16>, RawReader<f32>), LoadError> {
+) -> Result<(RawReader<bf16>, RawReader<f32>), Error> {
     const THREE: usize = 3;
     let (inputs, outputs) = (In::SIZE, Out::SIZE);
     let direction = loader.field("weight_v", "weight_v", |l| l.name());
@@ -123,7 +122,7 @@ fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'st
         Some(&[i, o, kernel]) if i == inputs && o == outputs && kernel >= STRIDE => kernel,
         Some(shape) => {
             loader.read(&direction);
-            return Err(LoadError::InvalidData {
+            return Err(Error::InvalidData {
                 name: direction,
                 reason: format!(
                     "shape {shape:?}, the leaf holds [{inputs}, {outputs}, at least {STRIDE}]"
@@ -168,7 +167,7 @@ fn snake_forms<C: AxisName, X: M + 'static>(
         HostReader<i32, m![{ X }, { m![C] }]>,
         HostReader<f32, m![{ X }, { m![C] }]>,
     ),
-    LoadError,
+    Error,
 > {
     let mut children = Children::default();
     let alpha = children.ask(loader.field("alpha", "alpha", |l| l.floats(&[C::SIZE])))?;
@@ -194,14 +193,14 @@ fn learned_registers<
     const SHAPE: RegisterShape,
 >(
     loader: &mut Loader<'_>,
-) -> Result<RawReader<f32>, LoadError> {
+) -> Result<RawReader<f32>, Error> {
     const {
         if let RegisterShape::Batched(learned) = SHAPE {
             assert!(learned <= N);
         }
     }
     let (name, view) = loader.tensor()?;
-    let invalid = |reason| LoadError::InvalidData {
+    let invalid = |reason| Error::InvalidData {
         name: name.clone(),
         reason,
     };
@@ -243,7 +242,7 @@ where
     T: Target<RawReader<bf16>>,
     B: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "", |l| {
@@ -261,7 +260,7 @@ where
 }
 
 impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Convolution<Band<C, X, T>> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let weight = l.field("weight", "", |l| load_raw(l, band_values::<C, X>))?;
             Ok(Self {
@@ -282,7 +281,7 @@ impl<W: Transfer, B: Transfer, const STRIDE: usize, const DILATION: usize, P> Tr
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = path.push("weight", |p| W::map::<From, To, O>(&from.weight, op, p))?;
         let bias = path.push("bias", |p| B::map::<From, To, O>(&from.bias, op, p))?;
         Ok(Convolution {
@@ -297,7 +296,7 @@ impl<W: Transfer, B: Transfer, const STRIDE: usize, const DILATION: usize, P> Tr
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weight", |p| {
             W::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
@@ -314,7 +313,7 @@ impl<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'static, T, B, P> 
 where
     (T, B): Target<(RawReader<bf16>, RawReader<f32>)>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let (weight, bias) = load_raw_pair(l, transpose_phases::<In, Out, STRIDE, X>)?;
             Ok(Self {
@@ -335,7 +334,7 @@ impl<W: Transfer, B: Transfer, const STRIDE: usize, P> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = path.push("weight", |p| W::map::<From, To, O>(&from.weight, op, p))?;
         let bias = path.push("bias", |p| B::map::<From, To, O>(&from.bias, op, p))?;
         Ok(ConvolutionTranspose {
@@ -350,7 +349,7 @@ impl<W: Transfer, B: Transfer, const STRIDE: usize, P> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weight", |p| {
             W::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
@@ -370,7 +369,7 @@ where
         HostReader<f32, m![{ X }, { m![C] }]>,
     )>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let (periods, offset, weight) = load_triple(l, snake_forms::<C, X>)?;
             Ok(Self {
@@ -390,7 +389,7 @@ impl<C: AxisName, X: M, I: Transfer, F: Transfer> Transfer for Snake<C, X, I, F>
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let periods = path.push("periods", |p| I::map::<From, To, O>(&from.periods, op, p))?;
         let offset = path.push("offset", |p| I::map::<From, To, O>(&from.offset, op, p))?;
         let weight = path.push("weight", |p| F::map::<From, To, O>(&from.weight, op, p))?;
@@ -407,7 +406,7 @@ impl<C: AxisName, X: M, I: Transfer, F: Transfer> Transfer for Snake<C, X, I, F>
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("periods", |p| {
             I::patch::<Target, Patch, O>(&mut target.periods, &patch.periods, op, p)
         })?;
@@ -423,7 +422,7 @@ impl<C: AxisName, X: M, I: Transfer, F: Transfer> Transfer for Snake<C, X, I, F>
 // Waveform
 
 impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<C, X, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let band = l.field("band", "", |l| load_raw(l, band_values::<C, X>))?;
             Ok(Self {
@@ -441,7 +440,7 @@ impl<C: AxisName, X: M, T: Transfer> Transfer for Waveform<C, X, T> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let band = path.push("band", |p| T::map::<From, To, O>(&from.band, op, p))?;
         Ok(Waveform {
             band,
@@ -454,7 +453,7 @@ impl<C: AxisName, X: M, T: Transfer> Transfer for Waveform<C, X, T> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("band", |p| {
             T::patch::<Target, Patch, O>(&mut target.band, &patch.band, op, p)
         })
@@ -464,7 +463,7 @@ impl<C: AxisName, X: M, T: Transfer> Transfer for Waveform<C, X, T> {
 // Lift
 
 impl Load for Lift {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -476,7 +475,7 @@ impl Transfer for Lift {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -485,7 +484,7 @@ impl Transfer for Lift {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -493,7 +492,7 @@ impl Transfer for Lift {
 // convolution::residual::Sum
 
 impl Load for ResidualSum {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -505,7 +504,7 @@ impl Transfer for ResidualSum {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -514,7 +513,7 @@ impl Transfer for ResidualSum {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -522,7 +521,7 @@ impl Transfer for ResidualSum {
 // convolution::residual::Mean
 
 impl<P> Load for ResidualMean<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self(PhantomData)))
     }
 }
@@ -534,7 +533,7 @@ impl<P> Transfer for ResidualMean<P> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self(PhantomData))
     }
 
@@ -543,7 +542,7 @@ impl<P> Transfer for ResidualMean<P> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -551,7 +550,7 @@ impl<P> Transfer for ResidualMean<P> {
 // Argmax
 
 impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, Chips, Indices> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let indices = l.field("indices", "indices", |l| {
                 load_raw_const(l, |_| {
@@ -576,7 +575,7 @@ impl<V: AxisName, Chips: M, Indices: Transfer> Transfer for Argmax<V, Chips, Ind
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let indices = path.push("indices", |p| {
             Indices::map::<From, To, O>(&from.indices, op, p)
         })?;
@@ -591,7 +590,7 @@ impl<V: AxisName, Chips: M, Indices: Transfer> Transfer for Argmax<V, Chips, Ind
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("indices", |p| {
             Indices::patch::<Target, Patch, O>(&mut target.indices, &patch.indices, op, p)
         })
@@ -601,7 +600,7 @@ impl<V: AxisName, Chips: M, Indices: Transfer> Transfer for Argmax<V, Chips, Ind
 // Scatter
 
 impl Load for Scatter {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -613,7 +612,7 @@ impl Transfer for Scatter {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -622,7 +621,7 @@ impl Transfer for Scatter {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -638,7 +637,7 @@ impl<
     const SHAPE: RegisterShape,
 > Load for Registers<W, AT, N, Chips, T, SHAPE>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let rows = l.field("rows", "", |l| {
                 load_raw(l, learned_registers::<W, N, Chips, SHAPE>)
@@ -666,7 +665,7 @@ impl<
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let rows = path.push("rows", |p| T::map::<From, To, O>(&from.rows, op, p))?;
         Ok(Registers {
             rows,
@@ -679,7 +678,7 @@ impl<
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("rows", |p| {
             T::patch::<Target, Patch, O>(&mut target.rows, &patch.rows, op, p)
         })
@@ -689,7 +688,7 @@ impl<
 // Gather
 
 impl Load for Gather {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -701,7 +700,7 @@ impl Transfer for Gather {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -710,7 +709,7 @@ impl Transfer for Gather {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -723,7 +722,7 @@ where
     X::Tensor<i32, Chips, Grid<Rows>>: Target<RawReader<i32>>,
     X::Tensor<i32, Chips, Pairs<Rows>>: Target<RawReader<i32>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let lanes = |count: usize, value: &dyn Fn(usize) -> Option<usize>| -> Vec<i32> {
             let values = (0..count).map(|at| value(at).map_or(0, |index| index as i32));
             values.collect::<Vec<_>>().repeat(Chips::SIZE)
@@ -763,7 +762,7 @@ impl<Rows: AxisName, Chips: M + 'static> Transfer for Derive<Rows, Chips, Hbm> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let iota = path.push("iota", |p| op.leaf(&from.iota, p))?;
         let grid = path.push("grid", |p| op.leaf(&from.grid, p))?;
         let pairs = path.push("pairs", |p| op.leaf(&from.pairs, p))?;
@@ -775,7 +774,7 @@ impl<Rows: AxisName, Chips: M + 'static> Transfer for Derive<Rows, Chips, Hbm> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("iota", |p| op.leaf(&mut target.iota, &patch.iota, p))?;
         path.push("grid", |p| op.leaf(&mut target.grid, &patch.grid, p))?;
         path.push("pairs", |p| op.leaf(&mut target.pairs, &patch.pairs, p))
@@ -785,7 +784,7 @@ impl<Rows: AxisName, Chips: M + 'static> Transfer for Derive<Rows, Chips, Hbm> {
 // pointwise::add::Add
 
 impl Load for Add {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -797,7 +796,7 @@ impl Transfer for Add {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -806,7 +805,7 @@ impl Transfer for Add {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -814,7 +813,7 @@ impl Transfer for Add {
 // pointwise::activation
 
 impl Load for Relu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -826,7 +825,7 @@ impl Transfer for Relu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -835,13 +834,13 @@ impl Transfer for Relu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl Load for QuickGelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -853,7 +852,7 @@ impl Transfer for QuickGelu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -862,13 +861,13 @@ impl Transfer for QuickGelu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl Load for Gelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -880,7 +879,7 @@ impl Transfer for Gelu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -889,13 +888,13 @@ impl Transfer for Gelu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl Load for NewGelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -907,7 +906,7 @@ impl Transfer for NewGelu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -916,13 +915,13 @@ impl Transfer for NewGelu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl Load for Silu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -934,7 +933,7 @@ impl Transfer for Silu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -943,13 +942,13 @@ impl Transfer for Silu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl Load for Sigmoid {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -961,7 +960,7 @@ impl Transfer for Sigmoid {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -970,13 +969,13 @@ impl Transfer for Sigmoid {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl Load for Tanh {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -988,7 +987,7 @@ impl Transfer for Tanh {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -997,7 +996,7 @@ impl Transfer for Tanh {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1005,7 +1004,7 @@ impl Transfer for Tanh {
 // pointwise::multiply
 
 impl<Factor: Load> Load for Scale<Factor> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", Factor::load).map(Self))
     }
 }
@@ -1017,7 +1016,7 @@ impl<Factor: Transfer> Transfer for Scale<Factor> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         path.push("0", |p| Factor::map::<From, To, O>(&from.0, op, p))
             .map(Scale)
     }
@@ -1027,7 +1026,7 @@ impl<Factor: Transfer> Transfer for Scale<Factor> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             Factor::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })
@@ -1035,7 +1034,7 @@ impl<Factor: Transfer> Transfer for Scale<Factor> {
 }
 
 impl Load for Multiply {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -1047,7 +1046,7 @@ impl Transfer for Multiply {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -1056,13 +1055,13 @@ impl Transfer for Multiply {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl Load for QueryScale {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -1074,7 +1073,7 @@ impl Transfer for QueryScale {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -1083,7 +1082,7 @@ impl Transfer for QueryScale {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1091,7 +1090,7 @@ impl Transfer for QueryScale {
 // pointwise::gated::Add
 
 impl Load for GatedAdd {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -1103,7 +1102,7 @@ impl Transfer for GatedAdd {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -1112,7 +1111,7 @@ impl Transfer for GatedAdd {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1120,7 +1119,7 @@ impl Transfer for GatedAdd {
 // pointwise::SwiGlu
 
 impl Load for SwiGlu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -1132,7 +1131,7 @@ impl Transfer for SwiGlu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -1141,7 +1140,7 @@ impl Transfer for SwiGlu {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1149,7 +1148,7 @@ impl Transfer for SwiGlu {
 // pointwise::cast::Convert
 
 impl<D> Load for Convert<D> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self(PhantomData)))
     }
 }
@@ -1161,7 +1160,7 @@ impl<D> Transfer for Convert<D> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self(PhantomData))
     }
 
@@ -1170,7 +1169,7 @@ impl<D> Transfer for Convert<D> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1178,7 +1177,7 @@ impl<D> Transfer for Convert<D> {
 // pointwise::rescale::Denormalize
 
 impl Load for Denormalize {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -1190,7 +1189,7 @@ impl Transfer for Denormalize {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -1199,7 +1198,7 @@ impl Transfer for Denormalize {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1207,7 +1206,7 @@ impl Transfer for Denormalize {
 // pointwise::softplus::Softplus
 
 impl Load for Softplus {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -1219,7 +1218,7 @@ impl Transfer for Softplus {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -1228,7 +1227,7 @@ impl Transfer for Softplus {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1236,7 +1235,7 @@ impl Transfer for Softplus {
 // pointwise::clamp::Clamp
 
 impl<Lower, Upper> Load for Clamp<Lower, Upper> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self(PhantomData)))
     }
 }
@@ -1248,7 +1247,7 @@ impl<Lower, Upper> Transfer for Clamp<Lower, Upper> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self(PhantomData))
     }
 
@@ -1257,7 +1256,7 @@ impl<Lower, Upper> Transfer for Clamp<Lower, Upper> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1265,7 +1264,7 @@ impl<Lower, Upper> Transfer for Clamp<Lower, Upper> {
 // pointwise::subtract::Subtract
 
 impl Load for Subtract {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -1277,7 +1276,7 @@ impl Transfer for Subtract {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -1286,7 +1285,7 @@ impl Transfer for Subtract {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1294,7 +1293,7 @@ impl Transfer for Subtract {
 // pointwise::abs::Abs
 
 impl Load for Abs {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -1306,7 +1305,7 @@ impl Transfer for Abs {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -1315,7 +1314,7 @@ impl Transfer for Abs {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1323,7 +1322,7 @@ impl Transfer for Abs {
 // pointwise::sum::Sum
 
 impl<F: Load> Load for PointwiseSum<F> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", F::load).map(Self))
     }
 }
@@ -1335,7 +1334,7 @@ impl<F: Transfer> Transfer for PointwiseSum<F> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         path.push("0", |p| F::map::<From, To, O>(&from.0, op, p))
             .map(PointwiseSum)
     }
@@ -1345,7 +1344,7 @@ impl<F: Transfer> Transfer for PointwiseSum<F> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             F::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })
@@ -1355,7 +1354,7 @@ impl<F: Transfer> Transfer for PointwiseSum<F> {
 // tensor::mapping::Reshape
 
 impl<Output> Load for Reshape<Output> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self(PhantomData)))
     }
 }
@@ -1367,7 +1366,7 @@ impl<Output> Transfer for Reshape<Output> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self(PhantomData))
     }
 
@@ -1376,7 +1375,7 @@ impl<Output> Transfer for Reshape<Output> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1384,7 +1383,7 @@ impl<Output> Transfer for Reshape<Output> {
 // tensor::mapping::Split
 
 impl<Left, Right> Load for Split<Left, Right> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self(PhantomData)))
     }
 }
@@ -1396,7 +1395,7 @@ impl<Left, Right> Transfer for Split<Left, Right> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self(PhantomData))
     }
 
@@ -1405,7 +1404,7 @@ impl<Left, Right> Transfer for Split<Left, Right> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1413,7 +1412,7 @@ impl<Left, Right> Transfer for Split<Left, Right> {
 // ops::collective::AllGather
 
 impl<P, Strategy> Load for AllGather<P, Strategy> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self::default()))
     }
 }
@@ -1425,7 +1424,7 @@ impl<P, Strategy> Transfer for AllGather<P, Strategy> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self::default())
     }
 
@@ -1434,7 +1433,7 @@ impl<P, Strategy> Transfer for AllGather<P, Strategy> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -1442,7 +1441,7 @@ impl<P, Strategy> Transfer for AllGather<P, Strategy> {
 // ops::collective::AllReduce
 
 impl<P> Load for AllReduce<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self::default()))
     }
 }
@@ -1454,7 +1453,7 @@ impl<P> Transfer for AllReduce<P> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self::default())
     }
 
@@ -1463,7 +1462,7 @@ impl<P> Transfer for AllReduce<P> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }

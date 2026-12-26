@@ -5,7 +5,8 @@ use super::scaling::{Kind, Spectrum};
 use super::{
     Disabled, Literal, PerLayer, Positive, Quantization, Scheme, flattened, parse, refuse,
 };
-use crate::checkpoint::{Checkpoint, LoadError};
+use crate::Error;
+use crate::checkpoint::Checkpoint;
 use furiosa_opt_kernels::models::decoder::{Projections, form};
 use furiosa_opt_kernels::ops::rotary::PairFrequencies;
 use furiosa_opt_kernels::tensor::quant::nvfp4::{W4A4, W4A16};
@@ -274,7 +275,7 @@ impl Requirement {
     /// Refuses `source` unless it holds the weights these projections read: BF16 ones if it
     /// declares no quantization, quantized ones only if a load quantizes them, else the ones it
     /// declares.
-    pub(crate) fn admits(self, source: &Checkpoint) -> Result<(), LoadError> {
+    pub(crate) fn admits(self, source: &Checkpoint) -> Result<(), Error> {
         const DECLARED: &str = "config.json:quantization_config";
         let declared = (source.declaration()?)
             .map(parse::<Quantization>)
@@ -282,12 +283,12 @@ impl Requirement {
             .map_err(|error| {
                 let (name, reason) = (DECLARED.into(), error.to_string());
                 match error.kind() {
-                    io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-                    _ => LoadError::InvalidData { name, reason },
+                    io::ErrorKind::Unsupported => Error::Unsupported { name, reason },
+                    _ => Error::InvalidData { name, reason },
                 }
             })?;
         let refused = |name: &str, reason: String| {
-            Err(LoadError::Unsupported {
+            Err(Error::Unsupported {
                 name: name.into(),
                 reason,
             })
@@ -385,7 +386,7 @@ impl<
 }
 
 /// Admits `source` when its quantization declaration matches projection form `P`.
-pub(crate) fn admits<P: Required>(source: &Checkpoint) -> Result<(), LoadError> {
+pub(crate) fn admits<P: Required>(source: &Checkpoint) -> Result<(), Error> {
     P::REQUIREMENT.admits(source)
 }
 
@@ -588,8 +589,8 @@ mod tests {
             }
             Checkpoint::new(directory.path(), Some(config)).unwrap()
         };
-        let refused = |result: Result<(), LoadError>| match result {
-            Err(LoadError::Unsupported { name, .. }) => name,
+        let refused = |result: Result<(), Error>| match result {
+            Err(Error::Unsupported { name, .. }) => name,
             other => panic!("{other:?} is not `Unsupported`"),
         };
         for stored in [source(None), source(Some(serde_json::Value::Null))] {
@@ -616,11 +617,11 @@ mod tests {
         let block = Requirement::Declared(Scheme::Block);
         assert!(block.admits(&blocks).is_ok());
         match blocks.quantized(Granularity::Channel).err() {
-            Some(LoadError::InvalidData { name, .. }) => assert_eq!(name, declared),
+            Some(Error::InvalidData { name, .. }) => assert_eq!(name, declared),
             other => panic!("{other:?} is not `InvalidData`"),
         }
         match Requirement::Unquantized.admits(&source(Some(json!(5)))) {
-            Err(LoadError::InvalidData { name, .. }) => assert_eq!(name, declared),
+            Err(Error::InvalidData { name, .. }) => assert_eq!(name, declared),
             other => panic!("{other:?} is not `InvalidData`"),
         }
     }
@@ -647,7 +648,7 @@ mod tests {
         assert!(bf16.admits(&w4a16).is_ok());
         for (requirement, source) in [(quantized, &w4a16), (bf16, &w4a4)] {
             match requirement.admits(source) {
-                Err(LoadError::Unsupported { name, .. }) => {
+                Err(Error::Unsupported { name, .. }) => {
                     assert_eq!(name, "config.json:quantization_config");
                 }
                 other => panic!("{other:?} is not `Unsupported`"),
@@ -661,7 +662,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source = Checkpoint::new(directory.path(), Some(serde_json::json!({}))).unwrap();
         match Requirement::Declared(Scheme::Nvfp4).admits(&source) {
-            Err(LoadError::Unsupported { name, reason }) => assert_eq!(
+            Err(Error::Unsupported { name, reason }) => assert_eq!(
                 (name.as_str(), reason.as_str()),
                 (
                     "config.json:quantization_config",

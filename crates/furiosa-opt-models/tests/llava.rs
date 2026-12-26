@@ -8,8 +8,8 @@ mod common;
 use std::io;
 
 use furiosa_opt_kernels::models::vision_language::llava;
-use furiosa_opt_models::checkpoint::config::Family;
-use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
+use furiosa_opt_models::config::Family;
+use furiosa_opt_models::{Decoder, Error, Storage, decoder};
 use serde_json::{Value, json};
 
 use common::Published;
@@ -26,7 +26,7 @@ const LLAVA_1_5_7B: Published = Published::new(
 #[test]
 fn llava_is_refused_until_its_root_exists() {
     match Decoder::<Storage>::open(&LLAVA_1_5_7B.checkpoint(), decoder::Options::new()) {
-        Err(LoadError::Unsupported { name, reason }) => {
+        Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, "LlavaForConditionalGeneration");
             assert_eq!(reason, "no model type is implemented");
         }

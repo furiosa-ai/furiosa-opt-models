@@ -12,7 +12,8 @@ use std::marker::PhantomData;
 use std::ops::{Range, RangeBounds};
 use std::sync::Arc;
 
-use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
+pub use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::{
     Device, HbmBuffer, HbmTensor, HostBuffer, HostTensor, M, MaterializableScalar, Pair, Scalar,
     bf16, f8e4m3, m,
@@ -21,10 +22,10 @@ pub use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 use tokio::task;
 
-use crate::checkpoint::LoadError;
+use crate::Error;
 
 type LeafReader<D, C, S> =
-    Arc<dyn Fn() -> Result<HostTensor<D, m![{ C }, { S }]>, LoadError> + Send + Sync>;
+    Arc<dyn Fn() -> Result<HostTensor<D, m![{ C }, { S }]>, Error> + Send + Sync>;
 
 /// Validated lazy recipe for one leaf tensor, holding no materialized weight bytes.
 // `pub` because `Storage`'s public `Memory` impl names it; its private module keeps it internal.
@@ -36,7 +37,7 @@ pub struct Source<D: MaterializableScalar, C: M + 'static, S: M + 'static> {
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Source<D, C, S> {
     /// Wraps a lazy reader that materializes this leaf's host tensor on demand.
     pub(crate) fn new(
-        read: impl Fn() -> Result<HostTensor<D, m![{ C }, { S }]>, LoadError> + Send + Sync + 'static,
+        read: impl Fn() -> Result<HostTensor<D, m![{ C }, { S }]>, Error> + Send + Sync + 'static,
     ) -> Self {
         Self {
             read: Arc::new(read),
@@ -45,7 +46,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Source<D, C, S> {
     }
 
     /// Materializes this leaf's host tensor laid out as `m![{ C }, { S }]`.
-    pub(crate) fn read(&self) -> Result<HostTensor<D, m![{ C }, { S }]>, LoadError> {
+    pub(crate) fn read(&self) -> Result<HostTensor<D, m![{ C }, { S }]>, Error> {
         (self.read)()
     }
 

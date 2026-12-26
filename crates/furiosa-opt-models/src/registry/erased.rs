@@ -6,7 +6,8 @@ use std::pin::Pin;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::Device;
 
-use crate::checkpoint::{Checkpoint, LoadError};
+use crate::Error;
+use crate::checkpoint::Checkpoint;
 use crate::model::decoder::{self, Adapter, Batch, Cache, Limits, Output};
 use crate::tensor::{Storage, Tensor};
 
@@ -17,23 +18,19 @@ pub(crate) trait Decoder: Send + Sync {
 
     fn adapters(&self) -> Option<decoder::Loader>;
 
-    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError>;
+    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error>;
 
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn Decoder>, LoadError>;
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn Decoder>, Error>;
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Decoder>, LoadError>;
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Decoder>, Error>;
 
     fn replace(
         &self,
         device: Option<&mut Device>,
         delta: &Checkpoint,
-    ) -> Result<Box<dyn Decoder>, LoadError>;
+    ) -> Result<Box<dyn Decoder>, Error>;
 
-    fn overwrite(
-        &mut self,
-        device: Option<&mut Device>,
-        delta: &Checkpoint,
-    ) -> Result<(), LoadError>;
+    fn overwrite(&mut self, device: Option<&mut Device>, delta: &Checkpoint) -> Result<(), Error>;
 
     fn forward<'a>(
         &'a self,
@@ -48,21 +45,17 @@ pub(crate) trait Encoder<I>: Send + Sync {
 
     fn output_width(&self) -> usize;
 
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn Encoder<I>>, LoadError>;
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn Encoder<I>>, Error>;
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Encoder<I>>, LoadError>;
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Encoder<I>>, Error>;
 
     fn replace(
         &self,
         device: Option<&mut Device>,
         delta: &Checkpoint,
-    ) -> Result<Box<dyn Encoder<I>>, LoadError>;
+    ) -> Result<Box<dyn Encoder<I>>, Error>;
 
-    fn overwrite(
-        &mut self,
-        device: Option<&mut Device>,
-        delta: &Checkpoint,
-    ) -> Result<(), LoadError>;
+    fn overwrite(&mut self, device: Option<&mut Device>, delta: &Checkpoint) -> Result<(), Error>;
 
     fn embed<'a>(
         &'a self,

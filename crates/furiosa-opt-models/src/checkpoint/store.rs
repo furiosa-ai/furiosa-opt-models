@@ -17,7 +17,8 @@ use memmap2::Mmap;
 use safetensors::SafeTensors;
 use safetensors::tensor::{Metadata, TensorView};
 
-use super::{Granularity, Load, LoadError, Loader};
+use super::{Granularity, Load, Loader};
+use crate::Error;
 use crate::tensor::{Dtype, Storage, Tensor};
 
 /// Tensors by name and the config of one model or pipeline. Stage 1 parses it into validated lazy
@@ -118,9 +119,9 @@ impl Checkpoint {
     /// The same tensors and config, read as a framework quantizes a BF16 checkpoint online: each
     /// projection that holds E4M3 codes quantizes its BF16 weight under `granularity`. A config
     /// that declares a quantization is refused: such a checkpoint loads its own weights.
-    pub fn quantized(&self, granularity: Granularity) -> Result<Self, LoadError> {
+    pub fn quantized(&self, granularity: Granularity) -> Result<Self, Error> {
         if self.declaration()?.is_some() {
-            return Err(LoadError::InvalidData {
+            return Err(Error::InvalidData {
                 name: "config.json:quantization_config".into(),
                 reason: "the checkpoint is quantized already, so it loads its own weights".into(),
             });
@@ -141,14 +142,14 @@ impl Checkpoint {
     /// The quantization the config declares for the stored weights: none when its
     /// `quantization_config` is absent or null, as Transformers reads it. A declaration only where
     /// frameworks also look, which a load would take for BF16, is refused.
-    pub fn declaration(&self) -> Result<Option<&serde_json::Value>, LoadError> {
+    pub fn declaration(&self) -> Result<Option<&serde_json::Value>, Error> {
         let declared = |key: &str| self.config.pointer(key).filter(|found| !found.is_null());
         if let Some(declaration) = declared("/quantization_config") {
             return Ok(Some(declaration));
         }
         let misplaced = ["/text_config/quantization_config", "/compression_config"];
         match misplaced.into_iter().find(|key| declared(key).is_some()) {
-            Some(key) => Err(LoadError::Unsupported {
+            Some(key) => Err(Error::Unsupported {
                 name: format!("config.json:{}", key[1..].replace('/', ".")),
                 reason: "a quantization is read only from the top-level quantization_config".into(),
             }),
@@ -157,13 +158,13 @@ impl Checkpoint {
     }
 
     /// Parses this checkpoint strictly into `T` without copying bytes or touching a device.
-    pub(crate) fn load<T: Load>(&self) -> Result<T, LoadError> {
+    pub(crate) fn load<T: Load>(&self) -> Result<T, Error> {
         Loader::new(self).strict(T::load)
     }
 
     /// Parses this checkpoint as a partial delta into `T` without copying bytes or touching a
     /// device.
-    pub(crate) fn load_delta<T: Load>(&self) -> Result<T, LoadError> {
+    pub(crate) fn load_delta<T: Load>(&self) -> Result<T, Error> {
         Loader::delta(self).strict(T::load)
     }
 
@@ -201,32 +202,32 @@ impl Checkpoint {
     ///
     /// Paths must be nonempty and root-relative, with normal components only. In-memory
     /// checkpoints have no document directory and refuse filesystem access.
-    pub fn document(&self, relative: &Path) -> Result<serde_json::Value, LoadError> {
+    pub fn document(&self, relative: &Path) -> Result<serde_json::Value, Error> {
         let name = relative.to_string_lossy().into_owned();
         if relative.as_os_str().is_empty()
             || !relative
                 .components()
                 .all(|component| matches!(component, Component::Normal(_)))
         {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name,
                 reason: "a checkpoint document requires a nonempty root-relative path".into(),
             });
         }
         if self.directory.as_os_str().is_empty() {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name,
                 reason: "an in-memory checkpoint has no document directory".into(),
             });
         }
-        let invalid = |reason: String| LoadError::InvalidData {
+        let invalid = |reason: String| Error::InvalidData {
             name: name.clone(),
             reason,
         };
         let bytes = match fs::read(self.directory.join(relative)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(LoadError::Missing(vec![name]));
+                return Err(Error::Missing(vec![name]));
             }
             Err(error) => return Err(invalid(error.to_string())),
         };
@@ -235,17 +236,17 @@ impl Checkpoint {
 
     /// The id of the vocabulary entry `token` in the checkpoint's `tokenizer.json`, an added token
     /// or one of its model's.
-    pub fn token(&self, token: &str) -> Result<u32, LoadError> {
+    pub fn token(&self, token: &str) -> Result<u32, Error> {
         let name = format!("tokenizer.json:{token}");
         let path = self.directory.join("tokenizer.json");
-        let invalid = |reason: String| LoadError::InvalidData {
+        let invalid = |reason: String| Error::InvalidData {
             name: name.clone(),
             reason,
         };
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(LoadError::Missing(vec![name]));
+                return Err(Error::Missing(vec![name]));
             }
             Err(error) => return Err(invalid(error.to_string())),
         };
@@ -319,8 +320,8 @@ impl Checkpoint {
         dtype: Dtype,
         shape: &[usize],
         data: Vec<u8>,
-    ) -> Result<(), LoadError> {
-        let invalid = |reason: String| LoadError::InvalidData {
+    ) -> Result<(), Error> {
+        let invalid = |reason: String| Error::InvalidData {
             name: name.into(),
             reason,
         };

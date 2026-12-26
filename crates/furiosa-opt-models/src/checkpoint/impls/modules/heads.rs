@@ -17,8 +17,9 @@ use furiosa_opt_std::prelude::*;
 use safetensors::tensor::TensorView;
 
 use super::super::{HostReader, Target, load_host, load_host_const, ready_vec};
+use crate::Error;
 use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer, lay_out,
+    Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer, lay_out,
 };
 use crate::tensor::{Delta, Source, Storage};
 
@@ -29,13 +30,13 @@ const LORA_FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
 
 // Greedy
 
-fn vocab_tokens<V: AxisName>(loader: &mut Loader<'_>) -> Result<usize, LoadError> {
+fn vocab_tokens<V: AxisName>(loader: &mut Loader<'_>) -> Result<usize, Error> {
     let (name, tokens) = loader.config_value("vocab_size")?;
     tokens
         .as_u64()
         .and_then(|count| usize::try_from(count).ok())
         .filter(|count| (1..=V::SIZE).contains(count))
-        .ok_or_else(|| LoadError::InvalidData {
+        .ok_or_else(|| Error::InvalidData {
             name,
             reason: format!("{tokens} is not a token count of at most {}", V::SIZE),
         })
@@ -43,13 +44,13 @@ fn vocab_tokens<V: AxisName>(loader: &mut Loader<'_>) -> Result<usize, LoadError
 
 fn vocab_table<V: AxisName, H: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<bf16, m![V, H]>, LoadError> {
+) -> Result<HostReader<bf16, m![V, H]>, Error> {
     loader.compare()?;
     let (name, (dtype, shape)) = loader.header()?;
     let rows = vocab_tokens::<V>(loader)?;
     Checkpoint::admit_bf16(dtype, &name)?;
     if shape != [rows, H::SIZE] {
-        return Err(LoadError::InvalidData {
+        return Err(Error::InvalidData {
             name,
             reason: format!(
                 "shape {shape:?}, the leaf holds the config's {rows} rows of {}",
@@ -76,7 +77,7 @@ fn vocab_table<V: AxisName, H: AxisName>(
                 table
             }
         };
-        HostTensor::try_from(HostBuffer::from_vec(table)).map_err(|error| LoadError::InvalidData {
+        HostTensor::try_from(HostBuffer::from_vec(table)).map_err(|error| Error::InvalidData {
             name: name.clone(),
             reason: error.to_string(),
         })
@@ -89,7 +90,7 @@ where
     B: Target<HostReader<f32, m![V]>>,
     Argmax<V, Chip, I>: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("head", "", |l| {
@@ -124,7 +125,7 @@ impl<H: AxisName, V: AxisName, Head: Transfer, Select: Transfer> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let head = path.push("head", |p| Head::map::<From, To, O>(&from.head, op, p))?;
         let argmax = path.push("argmax", |p| {
             Select::map::<From, To, O>(&from.argmax, op, p)
@@ -137,7 +138,7 @@ impl<H: AxisName, V: AxisName, Head: Transfer, Select: Transfer> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("head", |p| {
             Head::patch::<Target, Patch, O>(&mut target.head, &patch.head, op, p)
         })?;
@@ -149,7 +150,7 @@ impl<H: AxisName, V: AxisName, Head: Transfer, Select: Transfer> Transfer
 
 // Classifier
 
-fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>, LoadError> {
+fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>, Error> {
     let source = loader.source();
     let config = source.config();
     let tokens = config.get("classifier_from_token");
@@ -161,8 +162,8 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
     loader.read(&name);
     let view = source
         .get(&name)
-        .ok_or_else(|| LoadError::Missing(vec![name.clone()]))?;
-    let invalid = |name: &str, reason: String| LoadError::InvalidData {
+        .ok_or_else(|| Error::Missing(vec![name.clone()]))?;
+    let invalid = |name: &str, reason: String| Error::InvalidData {
         name: name.into(),
         reason,
     };
@@ -208,7 +209,7 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
                     vec![yes.iter().zip(no).map(|(yes, no)| yes - no).collect()]
                 }
                 (method, _) => {
-                    return Err(LoadError::Unsupported {
+                    return Err(Error::Unsupported {
                         name: "config.json:method".into(),
                         reason: format!("{method} of {} tokens", rows.len()),
                     });
@@ -217,7 +218,7 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
         }
     };
     if !(1..=COLUMNS).contains(&rows.len()) {
-        return Err(LoadError::Unsupported {
+        return Err(Error::Unsupported {
             name,
             reason: format!("{} labels, a head compiles 1 to {COLUMNS}", rows.len()),
         });
@@ -229,11 +230,11 @@ fn classifier_bias(
     source: &Checkpoint,
     name: &str,
     expected: Option<usize>,
-) -> Result<Option<Vec<Vec<f32>>>, LoadError> {
+) -> Result<Option<Vec<Vec<f32>>>, Error> {
     let Some(view) = source.get(name) else {
         return Ok(None);
     };
-    let invalid = |reason: String| LoadError::InvalidData {
+    let invalid = |reason: String| Error::InvalidData {
         name: name.into(),
         reason,
     };
@@ -263,7 +264,7 @@ fn classifier_bias(
 }
 
 impl<H: AxisName> Load for Classifier<H, Storage> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let rows = classifier_rows::<H>(l)?;
             let labels = rows.len();
@@ -308,7 +309,7 @@ impl<H: AxisName> Load for Classifier<H, Storage> {
 }
 
 impl<H: AxisName> Load for Classifier<H, Delta> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let (weights, expected) = match l.optional(classifier_rows::<H>)? {
                 Some(rows) => {
@@ -365,7 +366,7 @@ impl<H: AxisName> Transfer for Classifier<H, Hbm> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = from
             .0
             .weight
@@ -396,11 +397,11 @@ impl<H: AxisName> Transfer for Classifier<H, Hbm> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         let weight_len = patch.0.weight.len();
         if weight_len != UNTOUCHED_LABELS {
             if weight_len != target.0.weight.len() {
-                return Err(LoadError::InvalidData {
+                return Err(Error::InvalidData {
                     name: path.join(),
                     reason: format!(
                         "{weight_len} labels, the loaded head holds {}",
@@ -426,7 +427,7 @@ impl<H: AxisName> Transfer for Classifier<H, Hbm> {
                 return Ok(());
             }
             if bias_len != target.0.bias.len() {
-                return Err(LoadError::InvalidData {
+                return Err(Error::InvalidData {
                     name: p.join(),
                     reason: format!(
                         "{bias_len} labels, the loaded bias holds {}",
@@ -463,14 +464,14 @@ impl StoredLora {
         loader: &mut Loader<'_>,
         (inputs, outputs): (usize, usize),
         columns: usize,
-    ) -> Result<Option<Self>, LoadError> {
+    ) -> Result<Option<Self>, Error> {
         let [a, b] = [
             ("lora_a.weight", LORA_FACTORS[0]),
             ("lora_b.weight", LORA_FACTORS[1]),
         ]
         .map(|(tree, factor)| loader.field(tree, factor, Loader::tensor));
         let ((a_name, a), (b_name, b)) = match (a, b) {
-            (Err(LoadError::Missing(_)), Err(LoadError::Missing(_))) => return Ok(None),
+            (Err(Error::Missing(_)), Err(Error::Missing(_))) => return Ok(None),
             (a, b) => {
                 let mut children = Children::default();
                 let a = children.ask(a)?;
@@ -478,7 +479,7 @@ impl StoredLora {
                 children.node(a.zip(b))?
             }
         };
-        let invalid = |name: String, reason: String| LoadError::InvalidData { name, reason };
+        let invalid = |name: String, reason: String| Error::InvalidData { name, reason };
         let rank = match a.shape() {
             &[rank, stored] if stored == inputs && (1..=columns).contains(&rank) => rank,
             &[rank, stored] if stored == inputs => {
@@ -532,7 +533,7 @@ fn lora_term<In: AxisName, Out: AxisName, K: AxisName>(
 impl<In: AxisName, Out: AxisName, K: AxisName> Load
     for Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let zero = bf16::from_f32(0.0);
             let (mut a, mut b) = (
@@ -564,7 +565,7 @@ impl<A: Transfer, B: Transfer> Transfer for Term<A, B> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let lora_a = path.push("lora_a", |p| {
             A::map::<From, To, O>(&from.lora_a.weight, op, p)
         })?;
@@ -582,7 +583,7 @@ impl<A: Transfer, B: Transfer> Transfer for Term<A, B> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("lora_a", |p| {
             A::patch::<Target, Patch, O>(&mut target.lora_a.weight, &patch.lora_a.weight, op, p)
         })?;
@@ -595,7 +596,7 @@ impl<A: Transfer, B: Transfer> Transfer for Term<A, B> {
 impl<In: AxisName, Out: AxisName, K: AxisName> Load
     for GateUp<Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>>>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         const { assert!(K::SIZE == 2 * RANK && Out::SIZE.is_multiple_of(2)) };
         let rows = Out::SIZE / 2;
         loader.strict(|l| {
@@ -640,7 +641,7 @@ impl<T: Transfer> Transfer for GateUp<T> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         T::map::<From, To, O>(&from.0, op, path).map(GateUp)
     }
 
@@ -649,7 +650,7 @@ impl<T: Transfer> Transfer for GateUp<T> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         T::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
     }
 }
@@ -660,7 +661,7 @@ impl<Experts: AxisName, Selected, C: M + 'static, Ranks> Load for TopK<Experts, 
 where
     Ranks: Target<HostReader<i32, m![{ C }, { m![Experts] }]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("ranks", "ranks", |l| {
                 load_host_const(l, |_| {
@@ -683,7 +684,7 @@ impl<Experts, Selected, C, Ranks: Transfer> Transfer for TopK<Experts, Selected,
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         path.push("ranks", |p| Ranks::map::<From, To, O>(&from.ranks, op, p))
             .map(TopK::new)
     }
@@ -693,7 +694,7 @@ impl<Experts, Selected, C, Ranks: Transfer> Transfer for TopK<Experts, Selected,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("ranks", |p| {
             Ranks::patch::<Target, Patch, O>(&mut target.ranks, &patch.ranks, op, p)
         })
@@ -701,7 +702,7 @@ impl<Experts, Selected, C, Ranks: Transfer> Transfer for TopK<Experts, Selected,
 }
 
 impl Load for Normalize {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -713,7 +714,7 @@ impl Transfer for Normalize {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -722,13 +723,13 @@ impl Transfer for Normalize {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl<P> Load for Reduce<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self::default()))
     }
 }
@@ -740,7 +741,7 @@ impl<P> Transfer for Reduce<P> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self::default())
     }
 
@@ -749,7 +750,7 @@ impl<P> Transfer for Reduce<P> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }

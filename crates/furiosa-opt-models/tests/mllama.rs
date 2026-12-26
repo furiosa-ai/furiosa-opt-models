@@ -8,8 +8,8 @@ mod common;
 use std::io;
 
 use furiosa_opt_kernels::models::vision_language::mllama;
-use furiosa_opt_models::checkpoint::config::Family;
-use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
+use furiosa_opt_models::config::Family;
+use furiosa_opt_models::{Decoder, Error, Storage, decoder};
 use serde_json::{Value, json};
 
 use common::Published;
@@ -26,7 +26,7 @@ const MLLAMA_11B: Published = Published::new(
 #[test]
 fn mllama_is_refused_until_its_root_exists() {
     match Decoder::<Storage>::open(&MLLAMA_11B.checkpoint(), decoder::Options::new()) {
-        Err(LoadError::Unsupported { name, reason }) => {
+        Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, "MllamaForConditionalGeneration");
             assert_eq!(reason, "no model type is implemented");
         }

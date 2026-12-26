@@ -21,7 +21,7 @@
 //! Every object on one device holds the same `Shared` context: the opened device and the runtime
 //! that drives it, behind one lock.
 
-use furiosa_opt_models::LoadError;
+use furiosa_opt_models as models;
 use furiosa_opt_std::prelude::Device;
 use furiosa_opt_std::runtime::{DeviceError, ToPlacements};
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
@@ -180,13 +180,13 @@ impl From<Error> for PyErr {
             Ok(error) => return *error,
             Err(error) => error,
         };
-        if let Some(error) = error.downcast_ref::<LoadError>() {
+        if let Some(error) = error.downcast_ref::<models::Error>() {
             return match error {
-                LoadError::Missing(_)
-                | LoadError::Unexpected(_)
-                | LoadError::InvalidData { .. } => PyValueError::new_err(message),
-                LoadError::Unsupported { .. } => PyNotImplementedError::new_err(message),
-                LoadError::Device { .. } => PyRuntimeError::new_err(message),
+                models::Error::Missing(_)
+                | models::Error::Unexpected(_)
+                | models::Error::InvalidData { .. } => PyValueError::new_err(message),
+                models::Error::Unsupported { .. } => PyNotImplementedError::new_err(message),
+                models::Error::Device { .. } => PyRuntimeError::new_err(message),
             };
         }
         let error = match error.downcast::<io::Error>() {
@@ -237,21 +237,21 @@ mod tests {
         use pyo3::exceptions::{PyFileNotFoundError, PyTypeError};
         Python::initialize();
         Python::attach(|py| {
-            let invalid = || LoadError::InvalidData {
+            let invalid = || models::Error::InvalidData {
                 name: "a".into(),
                 reason: "b".into(),
             };
             let other = |source: Runtime| io::Error::new(ErrorKind::Other, source);
             let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 14] = [
                 (
-                    LoadError::missing(["a".to_owned()]).into(),
+                    models::Error::missing(["a".to_owned()]).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
                     "missing from the checkpoint: a",
                 ),
                 (
-                    LoadError::Unexpected(vec!["a".into()]).into(),
+                    models::Error::Unexpected(vec!["a".into()]).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
-                    &LoadError::Unexpected(vec!["a".into()]).to_string(),
+                    &models::Error::Unexpected(vec!["a".into()]).to_string(),
                 ),
                 (
                     invalid().into(),
@@ -259,7 +259,7 @@ mod tests {
                     "a: b",
                 ),
                 (
-                    LoadError::Unsupported {
+                    models::Error::Unsupported {
                         name: "a".into(),
                         reason: "b".into(),
                     }
@@ -268,7 +268,7 @@ mod tests {
                     "a: unsupported, b",
                 ),
                 (
-                    LoadError::Device {
+                    models::Error::Device {
                         path: "a".into(),
                         source: Runtime::Poisoned,
                     }

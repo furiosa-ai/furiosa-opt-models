@@ -874,7 +874,7 @@ impl AdapterSpec {
 impl AdapterSpec {
     /// The rank an adapter's updates hold at most: a checkpoint of a lower rank is zero-padded.
     #[classattr]
-    const RANK: usize = furiosa_opt_models::RANK;
+    const RANK: usize = decoder::RANK;
 
     /// The distinct adapters one call runs with at most.
     #[classattr]

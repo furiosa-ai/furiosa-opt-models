@@ -8,8 +8,8 @@ mod common;
 use std::io;
 
 use furiosa_opt_kernels::models::encoder_decoder::whisper;
-use furiosa_opt_models::checkpoint::config::Family;
-use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
+use furiosa_opt_models::config::Family;
+use furiosa_opt_models::{Decoder, Error, Storage, decoder};
 use serde_json::{Value, json};
 
 use common::{Published, parse, refuses_by_difference};
@@ -30,7 +30,7 @@ const WHISPER_TINY_EN: Published = Published::new(
 #[test]
 fn whisper_is_refused_until_its_root_exists() {
     match Decoder::<Storage>::open(&WHISPER_TINY.checkpoint(), decoder::Options::new()) {
-        Err(LoadError::Unsupported { name, reason }) => {
+        Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, "WhisperForConditionalGeneration");
             assert_eq!(reason, "no model type is implemented");
         }

@@ -8,8 +8,8 @@ mod common;
 use std::io::ErrorKind;
 
 use furiosa_opt_kernels::models::diffusion::autoencoder;
-use furiosa_opt_models::checkpoint::config::Family;
-use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
+use furiosa_opt_models::config::Family;
+use furiosa_opt_models::{Decoder, Error, Storage, decoder};
 
 use common::Published;
 
@@ -25,7 +25,7 @@ const SD_VAE_FT_MSE: Published = Published::new(
 #[test]
 fn autoencoder_is_refused_until_its_root_exists() {
     match Decoder::<Storage>::open(&SD_VAE_FT_MSE.checkpoint(), decoder::Options::new()) {
-        Err(LoadError::Unsupported { name, reason }) => {
+        Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, "AutoencoderKL");
             assert_eq!(reason, "no model type is implemented");
         }

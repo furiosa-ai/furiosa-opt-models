@@ -28,16 +28,15 @@ use super::super::{
     HostReader, Target, load_host, load_host_const, load_pair, load_triple, quant, ready_bytes,
     ready_vec,
 };
+use crate::Error;
 use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_scales};
-use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer,
-};
+use crate::checkpoint::{Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
 use crate::tensor::{Dtype, Source};
 
 // Affine
 
 impl<Matrix: Load, Offset: Load> Load for Affine<Matrix, Offset> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", Matrix::load))?;
@@ -55,7 +54,7 @@ impl<Matrix: Transfer, Offset: Transfer> Transfer for Affine<Matrix, Offset> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = path.push("weight", |p| {
             Matrix::map::<From, To, O>(&from.weight, op, p)
         })?;
@@ -68,7 +67,7 @@ impl<Matrix: Transfer, Offset: Transfer> Transfer for Affine<Matrix, Offset> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weight", |p| {
             Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
@@ -81,7 +80,7 @@ impl<Matrix: Transfer, Offset: Transfer> Transfer for Affine<Matrix, Offset> {
 // Linear
 
 impl<In: AxisName, Out: AxisName, Chips: M, T: Load> Load for Linear<In, Out, Chips, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("affine", "", Affine::<T, ()>::load)
                 .map(|affine| Self {
@@ -99,7 +98,7 @@ impl<In: AxisName, Out: AxisName, Chips: M, T: Transfer> Transfer for Linear<In,
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let affine = path.push("affine", |p| {
             Affine::<T, ()>::map::<From, To, O>(&from.affine, op, p)
         })?;
@@ -114,7 +113,7 @@ impl<In: AxisName, Out: AxisName, Chips: M, T: Transfer> Transfer for Linear<In,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("affine", |p| {
             Affine::<T, ()>::patch::<Target, Patch, O>(&mut target.affine, &patch.affine, op, p)
         })
@@ -126,7 +125,7 @@ impl<In: AxisName, Out: AxisName, Chips: M, T: Transfer> Transfer for Linear<In,
 impl<In: AxisName, Out: AxisName, H: AxisName, Chips: M, W: Load, B: Load> Load
     for PerHead<In, Out, H, Chips, W, B>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("0", "", Affine::<W, B>::load)
                 .map(|affine| Self(affine, PhantomData))
@@ -143,7 +142,7 @@ impl<In: AxisName, Out: AxisName, H: AxisName, Chips: M, W: Transfer, B: Transfe
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let affine = path.push("0", |p| Affine::<W, B>::map::<From, To, O>(&from.0, op, p))?;
         Ok(PerHead(affine, PhantomData))
     }
@@ -153,7 +152,7 @@ impl<In: AxisName, Out: AxisName, H: AxisName, Chips: M, W: Transfer, B: Transfe
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             Affine::<W, B>::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })
@@ -163,7 +162,7 @@ impl<In: AxisName, Out: AxisName, H: AxisName, Chips: M, W: Transfer, B: Transfe
 // Blocked
 
 impl<L: Load, Block> Load for Blocked<L, Block> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("operation", "", L::load).map(|operation| Self {
                 operation,
@@ -180,7 +179,7 @@ impl<L: Transfer, Block> Transfer for Blocked<L, Block> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let operation = path.push("operation", |p| {
             L::map::<From, To, O>(&from.operation, op, p)
         })?;
@@ -195,7 +194,7 @@ impl<L: Transfer, Block> Transfer for Blocked<L, Block> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("operation", |p| {
             L::patch::<Target, Patch, O>(&mut target.operation, &patch.operation, op, p)
         })
@@ -216,7 +215,7 @@ fn split_parts(weight: &[f32]) -> (Vec<bf16>, Vec<bf16>) {
 
 fn read_stored<In: AxisName, Out: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<(Vec<f32>, Vec<f32>), LoadError> {
+) -> Result<(Vec<f32>, Vec<f32>), Error> {
     let mut children = Children::default();
     let weight =
         children.ask(loader.field("weight", "weight", |l| l.floats(&[Out::SIZE, In::SIZE])))?;
@@ -231,7 +230,7 @@ fn embedding_pair<In: AxisName, Out: AxisName>(
         HostReader<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
         HostReader<f32, m![Out]>,
     ),
-    LoadError,
+    Error,
 > {
     let (weight, bias) = read_stored::<In, Out>(loader)?;
     let (high, low) = split_parts(&weight);
@@ -253,7 +252,7 @@ fn embedding_pair<In: AxisName, Out: AxisName>(
 impl<In: AxisName, Out: AxisName, X: M, Matrix: Load, Offset: Load> Load
     for Biased<In, Out, X, Matrix, Offset>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "", Matrix::load))?;
@@ -277,7 +276,7 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Tran
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = path.push("weight", |p| {
             Matrix::map::<From, To, O>(&from.weight, op, p)
         })?;
@@ -294,7 +293,7 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Tran
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weight", |p| {
             Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
@@ -314,7 +313,7 @@ where
         HostReader<f32, m![Out]>,
     )>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let (weight, bias) = load_pair(loader, |l| {
             let (weight, bias) = read_stored::<In, Out>(l)?;
             let (high, low) = split_parts(&weight);
@@ -340,7 +339,7 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Tran
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = path.push("weight", |p| {
             Matrix::map::<From, To, O>(&from.weight, op, p)
         })?;
@@ -357,7 +356,7 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Tran
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weight", |p| {
             Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
@@ -377,7 +376,7 @@ where
         HostReader<f32, m![Out]>,
     )>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let (weight, bias) = load_pair(loader, embedding_pair::<In, Out>)?;
         Ok(Self {
             weight,
@@ -396,7 +395,7 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Tran
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = path.push("weight", |p| {
             Matrix::map::<From, To, O>(&from.weight, op, p)
         })?;
@@ -413,7 +412,7 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Tran
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weight", |p| {
             Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
@@ -433,7 +432,7 @@ where
         HostReader<f32, m![Out]>,
     )>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let (weight, bias) = load_pair(loader, embedding_pair::<In, Out>)?;
         Ok(Self {
             weight,
@@ -452,7 +451,7 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Tran
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = path.push("weight", |p| {
             Matrix::map::<From, To, O>(&from.weight, op, p)
         })?;
@@ -469,7 +468,7 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Tran
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weight", |p| {
             Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
@@ -488,7 +487,7 @@ where
     Second: Load,
     Frequencies: Target<HostReader<f32, m![Frequency]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let first = children.ask(l.field("first", "", First::load))?;
@@ -528,7 +527,7 @@ impl<
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let frequencies = path.push("frequencies", |p| {
             Frequencies::map::<From, To, O>(&from.frequencies, op, p)
         })?;
@@ -549,7 +548,7 @@ impl<
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("frequencies", |p| {
             Frequencies::patch::<Target, Patch, O>(
                 &mut target.frequencies,
@@ -571,7 +570,7 @@ impl<
 
 fn widened_reader<R: AxisName, C: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<f32, m![{ C }, { m![{ Symbol<R> }, 1 # 8] }]>, LoadError> {
+) -> Result<HostReader<f32, m![{ C }, { m![{ Symbol<R> }, 1 # 8] }]>, Error> {
     let bias = loader.floats(&[R::SIZE])?;
     let lanes: Vec<f32> = bias
         .into_iter()
@@ -611,12 +610,12 @@ fn shares<W: AxisName, L: AxisName, Chips: M, V: Copy + Default + Send + Sync>(
 
 fn modulation_weight<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, In] }]>, LoadError> {
+) -> Result<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, In] }]>, Error> {
     let (name, view) = loader.tensor()?;
     let shape = [Modulations::<W>::SIZE, In::SIZE];
     let float = matches!(view.dtype(), Dtype::BF16 | Dtype::F32);
     if !float || view.shape() != shape {
-        return Err(LoadError::InvalidData {
+        return Err(Error::InvalidData {
             name,
             reason: format!(
                 "{:?} of shape {:?}, the leaf holds BF16 of shape {shape:?}",
@@ -632,7 +631,7 @@ fn modulation_weight<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName>
 
 fn modulation_bias<W: AxisName, Chips: M + 'static, L: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<f32, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, 1 # 8] }]>, LoadError> {
+) -> Result<HostReader<f32, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, 1 # 8] }]>, Error> {
     let bias = loader.floats(&[Modulations::<W>::SIZE])?;
     let lanes: Vec<f32> = shares::<W, L, Chips, f32>(&bias, 1)
         .into_iter()
@@ -649,7 +648,7 @@ where
     T: Load,
     B: Target<HostReader<f32, m![{ Chips }, { m![{ Symbol<ShiftScale<W>> }, 1 # 8] }]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", T::load))?;
@@ -675,7 +674,7 @@ impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T: Transfer, B:
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = path.push("weight", |p| T::map::<From, To, O>(&from.weight, op, p))?;
         let bias = path.push("bias", |p| B::map::<From, To, O>(&from.bias, op, p))?;
         Ok(HeadModulation {
@@ -690,7 +689,7 @@ impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T: Transfer, B:
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weight", |p| {
             T::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
@@ -708,7 +707,7 @@ where
     T: Target<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, In] }]>>,
     B: Target<HostReader<f32, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, 1 # 8] }]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", |l| {
@@ -736,7 +735,7 @@ impl<In: AxisName, W: AxisName, Chips: M, L: AxisName, T: Transfer, B: Transfer>
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = path.push("weight", |p| T::map::<From, To, O>(&from.weight, op, p))?;
         let bias = path.push("bias", |p| B::map::<From, To, O>(&from.bias, op, p))?;
         Ok(modulation::Projection {
@@ -751,7 +750,7 @@ impl<In: AxisName, W: AxisName, Chips: M, L: AxisName, T: Transfer, B: Transfer>
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weight", |p| {
             T::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
         })?;
@@ -763,9 +762,9 @@ impl<In: AxisName, W: AxisName, Chips: M, L: AxisName, T: Transfer, B: Transfer>
 
 fn tiled_blocks_reader<I: AxisName, O: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<f8e4m3, m![O, I / 16]>, LoadError> {
+) -> Result<HostReader<f8e4m3, m![O, I / 16]>, Error> {
     let (name, tensor) = loader.tensor()?;
-    let invalid = |reason| LoadError::InvalidData {
+    let invalid = |reason| Error::InvalidData {
         name: name.clone(),
         reason,
     };
@@ -786,7 +785,7 @@ fn tiled_blocks_reader<I: AxisName, O: AxisName>(
 
 // nvfp4::tiled::Scales
 
-fn tiled_scale_reader(loader: &mut Loader<'_>) -> Result<HostReader<f32, m![1 # 8]>, LoadError> {
+fn tiled_scale_reader(loader: &mut Loader<'_>) -> Result<HostReader<f32, m![1 # 8]>, Error> {
     let [_, output] = nvfp4_scales(loader, ["input_scale", "weight_scale_2"])?;
     Ok(ready_vec(vec![output, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
 }
@@ -795,7 +794,7 @@ impl<X: Memory> Load for Scales<X>
 where
     nvfp4::Held<X>: Target<HostReader<f32, m![1 # 8]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let output = l.field("output", "", |l| load_host(l, tiled_scale_reader))?;
             Ok(Self { output })
@@ -810,7 +809,7 @@ impl Transfer for Scales<Hbm> {
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let output = path.push("output", |p| {
             <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, Op>(&from.output, op, p)
         })?;
@@ -822,7 +821,7 @@ impl Transfer for Scales<Hbm> {
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("output", |p| {
             <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.output,
@@ -841,7 +840,7 @@ impl<const N: usize> Transfer for Scales<Layered<N, Hbm>> {
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let output = path.push("output", |p| {
             <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, Op>(
                 &from.output,
@@ -857,7 +856,7 @@ impl<const N: usize> Transfer for Scales<Layered<N, Hbm>> {
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("output", |p| {
             <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.output,
@@ -878,7 +877,7 @@ where
     X::Tensor<f8e4m3, Chip, B>: Target<HostReader<f8e4m3, m![O, I / 16]>>,
     Scales<X>: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", |l| {
@@ -906,7 +905,7 @@ impl<H: AxisName, O: AxisName, X: Memory> Load for QkvProjection<H, O, X>
 where
     Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, X>: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field(
                 "weights",
@@ -925,7 +924,7 @@ impl<H: AxisName, O: AxisName> Transfer for QkvProjection<H, O, Hbm> {
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weights = path.push("weights", |p| {
             <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Hbm> as Transfer>::map::<
                 From,
@@ -941,7 +940,7 @@ impl<H: AxisName, O: AxisName> Transfer for QkvProjection<H, O, Hbm> {
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weights", |p| {
             <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Hbm> as Transfer>::patch::<
                 Target,
@@ -959,7 +958,7 @@ impl<H: AxisName, O: AxisName, const N: usize> Transfer for QkvProjection<H, O, 
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weights = path.push("weights", |p| {
             <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Layered<N, Hbm>> as Transfer>::map::<
                 From,
@@ -975,7 +974,7 @@ impl<H: AxisName, O: AxisName, const N: usize> Transfer for QkvProjection<H, O, 
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weights", |p| {
             <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Layered<N, Hbm>> as Transfer>::patch::<
                 Target,
@@ -992,7 +991,7 @@ impl<I: AxisName, O: AxisName, X: Memory> Load for Panels<I, O, X>
 where
     Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, X>: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field(
                 "weights",
@@ -1011,7 +1010,7 @@ impl<I: AxisName, O: AxisName> Transfer for Panels<I, O, Hbm> {
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weights = path.push("weights", |p| {
             <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Hbm> as Transfer>::map::<
                 From,
@@ -1027,7 +1026,7 @@ impl<I: AxisName, O: AxisName> Transfer for Panels<I, O, Hbm> {
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weights", |p| {
             <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Hbm> as Transfer>::patch::<
                 Target,
@@ -1045,7 +1044,7 @@ impl<I: AxisName, O: AxisName, const N: usize> Transfer for Panels<I, O, Layered
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weights = path.push("weights", |p| {
             <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::map::<
                 From,
@@ -1061,7 +1060,7 @@ impl<I: AxisName, O: AxisName, const N: usize> Transfer for Panels<I, O, Layered
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weights", |p| {
             <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::patch::<
                 Target,
@@ -1078,7 +1077,7 @@ impl<I: AxisName, O: AxisName, X: Memory> Load for Output<I, O, X>
 where
     Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, X>: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field(
                 "weights",
@@ -1097,7 +1096,7 @@ impl<I: AxisName, O: AxisName> Transfer for Output<I, O, Hbm> {
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weights = path.push("weights", |p| {
             <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Hbm> as Transfer>::map::<
                 From,
@@ -1113,7 +1112,7 @@ impl<I: AxisName, O: AxisName> Transfer for Output<I, O, Hbm> {
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weights", |p| {
             <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Hbm> as Transfer>::patch::<
                 Target,
@@ -1131,7 +1130,7 @@ impl<I: AxisName, O: AxisName, const N: usize> Transfer for Output<I, O, Layered
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weights = path.push("weights", |p| {
             <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::map::<
                 From,
@@ -1147,7 +1146,7 @@ impl<I: AxisName, O: AxisName, const N: usize> Transfer for Output<I, O, Layered
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weights", |p| {
             <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::patch::<
                 Target,
@@ -1164,7 +1163,7 @@ impl<I: AxisName, O: AxisName, X: Memory> Load for mlp::Down<I, O, X>
 where
     Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, X>: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field(
                 "weights",
@@ -1183,7 +1182,7 @@ impl<I: AxisName, O: AxisName> Transfer for mlp::Down<I, O, Hbm> {
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weights = path.push("weights", |p| {
             <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Hbm> as Transfer>::map::<
                 From,
@@ -1199,7 +1198,7 @@ impl<I: AxisName, O: AxisName> Transfer for mlp::Down<I, O, Hbm> {
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weights", |p| {
             <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Hbm> as Transfer>::patch::<
                 Target,
@@ -1217,7 +1216,7 @@ impl<I: AxisName, O: AxisName, const N: usize> Transfer for mlp::Down<I, O, Laye
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weights = path.push("weights", |p| {
             <Weights<
                     I,
@@ -1235,7 +1234,7 @@ impl<I: AxisName, O: AxisName, const N: usize> Transfer for mlp::Down<I, O, Laye
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weights", |p| {
             <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::patch::<
                 Target,
@@ -1253,7 +1252,7 @@ where
     Panels<H, I, X>: Load,
     mlp::Down<I, H, X>: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let gate_proj = children.ask(l.field("gate_proj", "gate_proj", Panels::load))?;
@@ -1277,7 +1276,7 @@ impl<H: AxisName, I: AxisName> Transfer for mlp::Mlp<H, I, Hbm> {
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let gate_proj = path.push("gate_proj", |p| {
             <Panels<H, I, Hbm> as Transfer>::map::<From, To, Op>(&from.gate_proj, op, p)
         })?;
@@ -1299,7 +1298,7 @@ impl<H: AxisName, I: AxisName> Transfer for mlp::Mlp<H, I, Hbm> {
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("gate_proj", |p| {
             <Panels<H, I, Hbm> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.gate_proj,
@@ -1334,7 +1333,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Transfer for mlp::Mlp<H, I, Layer
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let gate_proj = path.push("gate_proj", |p| {
             <Panels<H, I, Layered<N, Hbm>> as Transfer>::map::<From, To, Op>(&from.gate_proj, op, p)
         })?;
@@ -1360,7 +1359,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Transfer for mlp::Mlp<H, I, Layer
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("gate_proj", |p| {
             <Panels<H, I, Layered<N, Hbm>> as Transfer>::patch::<Target, Patch, Op>(
                 &mut target.gate_proj,
@@ -1393,7 +1392,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Transfer for mlp::Mlp<H, I, Layer
 fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
     loader: &mut Loader<'_>,
     names: [&'static str; N],
-) -> Result<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>, LoadError> {
+) -> Result<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>, Error> {
     let mut children = Children::default();
     let parts = names
         .iter()
@@ -1425,7 +1424,7 @@ fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
 fn load_bf16_projections<In, Out, Chips, T, const N: usize>(
     loader: &mut Loader<'_>,
     names: [&'static str; N],
-) -> Result<Linear<In, Out, Chips, T>, LoadError>
+) -> Result<Linear<In, Out, Chips, T>, Error>
 where
     In: AxisName,
     Out: AxisName,
@@ -1440,9 +1439,9 @@ where
 
 fn load_swiglu<H, I, F, D>(
     loader: &mut Loader<'_>,
-    gate_up: impl FnOnce(&mut Loader<'_>) -> Result<F, LoadError>,
-    down: impl FnOnce(&mut Loader<'_>) -> Result<D, LoadError>,
-) -> Result<swiglu::Mlp<H, I, F, D>, LoadError>
+    gate_up: impl FnOnce(&mut Loader<'_>) -> Result<F, Error>,
+    down: impl FnOnce(&mut Loader<'_>) -> Result<D, Error>,
+) -> Result<swiglu::Mlp<H, I, F, D>, Error>
 where
     H: AxisName,
     I: AxisName,
@@ -1459,7 +1458,7 @@ where
 
 fn load_bf16_mlp<H, I, G, DIn, Chips, TF, TD>(
     loader: &mut Loader<'_>,
-) -> Result<swiglu::Mlp<H, I, Linear<H, G, Chips, TF>, Linear<DIn, H, Chips, TD>>, LoadError>
+) -> Result<swiglu::Mlp<H, I, Linear<H, G, Chips, TF>, Linear<DIn, H, Chips, TD>>, Error>
 where
     H: AxisName,
     I: AxisName,
@@ -1495,7 +1494,7 @@ impl<
 where
     swiglu::Down<I>: AxisName,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_bf16_mlp(loader)
     }
 }
@@ -1518,7 +1517,7 @@ impl<
 where
     swiglu::Down<I>: AxisName,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_bf16_mlp(loader)
     }
 }
@@ -1542,7 +1541,7 @@ impl<
 where
     swiglu::Down<I>: AxisName,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_bf16_mlp(loader)
     }
 }
@@ -1566,7 +1565,7 @@ impl<
 where
     swiglu::Down<I>: AxisName,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_bf16_mlp(loader)
     }
 }
@@ -1584,7 +1583,7 @@ where
     TF: Target<HostReader<bf16, m![{ Chips }, { m![G, H] }]>>,
     TD: Target<HostReader<bf16, m![{ Chips }, { m![H, DIn] }]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_bf16_mlp(loader)
     }
 }
@@ -1621,7 +1620,7 @@ where
         HostReader<f32, m![{ Chips }, { m![H, 1 # 8] }]>,
     )>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_swiglu(
             loader,
             |l| {
@@ -1653,7 +1652,7 @@ where
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let gate_up = path.push("gate_up", |p| F::map::<From, To, O>(&from.gate_up, op, p))?;
         let down = path.push("down", |p| D::map::<From, To, O>(&from.down, op, p))?;
         Ok(swiglu::Mlp::new(gate_up, down))
@@ -1664,7 +1663,7 @@ where
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("gate_up", |p| {
             F::patch::<Target, Patch, O>(&mut target.gate_up, &patch.gate_up, op, p)
         })?;
@@ -1695,7 +1694,7 @@ where
         HostReader<f32, m![{ Chip }, { m![H] }]>,
     )>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_swiglu(
             loader,
             |l| {
@@ -1742,7 +1741,7 @@ impl<H: AxisName, I: AxisName> Transfer for spans::fp8::GateUpWeights<H, I, Hbm>
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let codes = path.push("0", |p| {
             <HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>> as Transfer>::map::<From, To, Op>(
                 &from.0, op, p,
@@ -1759,7 +1758,7 @@ impl<H: AxisName, I: AxisName> Transfer for spans::fp8::GateUpWeights<H, I, Hbm>
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             <HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>> as Transfer>::patch::<
                 Target,
@@ -1787,7 +1786,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Transfer
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let codes = path.push("0", |p| {
             <StackedTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>, N> as Transfer>::map::<
                 From,
@@ -1808,7 +1807,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             <StackedTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>, N> as Transfer>::patch::<
                 Target,
@@ -1834,7 +1833,7 @@ impl<H: AxisName, I: AxisName> Transfer for spans::fp8::DownWeights<H, I, Hbm> {
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let codes = path.push("0", |p| {
             <HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>> as Transfer>::map::<From, To, Op>(
                 &from.0, op, p,
@@ -1851,7 +1850,7 @@ impl<H: AxisName, I: AxisName> Transfer for spans::fp8::DownWeights<H, I, Hbm> {
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             <HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>> as Transfer>::patch::<
                 Target,
@@ -1879,7 +1878,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Transfer
         from: &'a Self::In<From>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let codes = path.push("0", |p| {
             <StackedTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>, N> as Transfer>::map::<
                 From,
@@ -1898,7 +1897,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut Op,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             <StackedTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>, N> as Transfer>::patch::<
                 Target,
@@ -1964,7 +1963,7 @@ where
         HostReader<bf16, m![{ Chip }, H]>,
     )>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_swiglu(
             loader,
             |l| {

@@ -16,12 +16,13 @@ use furiosa_opt_kernels::modules::diffusion::PairedHead;
 use furiosa_opt_kernels::modules::generic::Named;
 use furiosa_opt_kernels::tensor::mapping::Reshape;
 
-use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
+use crate::Error;
+use crate::checkpoint::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
 
 // Model
 
 impl<E: Load, R: Load, B: Load, H: Load> Load for Model<E, R, B, H> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let embeddings = children.ask(l.field("embeddings", "", E::load))?;
@@ -49,7 +50,7 @@ impl<E: Transfer, R: Transfer, B: Transfer, H: Transfer> Transfer for Model<E, R
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let embeddings = path.push("embeddings", |p| {
             E::map::<From, To, O>(&from.embeddings, op, p)
         })?;
@@ -69,7 +70,7 @@ impl<E: Transfer, R: Transfer, B: Transfer, H: Transfer> Transfer for Model<E, R
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("embeddings", |p| {
             E::patch::<Target, Patch, O>(&mut target.embeddings, &patch.embeddings, op, p)
         })?;
@@ -88,7 +89,7 @@ impl<E: Transfer, R: Transfer, B: Transfer, H: Transfer> Transfer for Model<E, R
 // TiedHeads
 
 impl<V: Load, A: Load> Load for TiedHeads<Named<"final_layer", PairedHead<V, A>>> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("final_layer", "final_layer", |l| {
                 // Both heads read these checkpoint subtrees at the same physical prefix.
@@ -112,7 +113,7 @@ impl<T: Transfer> Transfer for TiedHeads<T> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         T::map::<From, To, O>(&from.0, op, path).map(TiedHeads)
     }
 
@@ -121,7 +122,7 @@ impl<T: Transfer> Transfer for TiedHeads<T> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         T::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
     }
 }
@@ -129,7 +130,7 @@ impl<T: Transfer> Transfer for TiedHeads<T> {
 // WithSpans
 
 impl<M: Load> Load for WithSpans<M> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", M::load).map(Self))
     }
 }
@@ -141,7 +142,7 @@ impl<M: Transfer> Transfer for WithSpans<M> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         M::map::<From, To, O>(&from.0, op, path).map(WithSpans)
     }
 
@@ -150,7 +151,7 @@ impl<M: Transfer> Transfer for WithSpans<M> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         M::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
     }
 }
@@ -160,7 +161,7 @@ impl<M: Transfer> Transfer for WithSpans<M> {
 impl<Text: Load, Video: Load, Audio: Load, Time: Load> Load
     for Embeddings<Text, Video, Audio, Time>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let text = children.ask(l.field("text", "condition_proj", Text::load))?;
@@ -190,7 +191,7 @@ impl<Text: Transfer, Video: Transfer, Audio: Transfer, Time: Transfer> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let text = path.push("text", |p| Text::map::<From, To, O>(&from.text, op, p))?;
         let video = path.push("video", |p| Video::map::<From, To, O>(&from.video, op, p))?;
         let audio = path.push("audio", |p| Audio::map::<From, To, O>(&from.audio, op, p))?;
@@ -208,7 +209,7 @@ impl<Text: Transfer, Video: Transfer, Audio: Transfer, Time: Transfer> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("text", |p| {
             Text::patch::<Target, Patch, O>(&mut target.text, &patch.text, op, p)
         })?;
@@ -227,7 +228,7 @@ impl<Text: Transfer, Video: Transfer, Audio: Transfer, Time: Transfer> Transfer
 // LiveNormalizedQkv
 
 impl<M: Load> Load for LiveNormalizedQkv<M> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", M::load).map(Self))
     }
 }
@@ -239,7 +240,7 @@ impl<M: Transfer> Transfer for LiveNormalizedQkv<M> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         M::map::<From, To, O>(&from.0, op, path).map(LiveNormalizedQkv)
     }
 
@@ -248,7 +249,7 @@ impl<M: Transfer> Transfer for LiveNormalizedQkv<M> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         M::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
     }
 }
@@ -256,7 +257,7 @@ impl<M: Transfer> Transfer for LiveNormalizedQkv<M> {
 // RefinerStack
 
 impl<Blocks: Load, FinalNorm: Load> Load for RefinerStack<Blocks, FinalNorm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let blocks = children.ask(l.field("0", "", Blocks::load))?;
@@ -275,7 +276,7 @@ impl<Blocks: Transfer, FinalNorm: Transfer> Transfer for RefinerStack<Blocks, Fi
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let blocks = path.push("0", |p| Blocks::map::<From, To, O>(&from.0, op, p))?;
         let final_norm = path.push("1", |p| FinalNorm::map::<From, To, O>(&from.1, op, p))?;
         Ok(RefinerStack(blocks, final_norm))
@@ -286,7 +287,7 @@ impl<Blocks: Transfer, FinalNorm: Transfer> Transfer for RefinerStack<Blocks, Fi
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             Blocks::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;
@@ -301,7 +302,7 @@ impl<Blocks: Transfer, FinalNorm: Transfer> Transfer for RefinerStack<Blocks, Fi
 impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     for RefinerBlock<Attention, FeedForward, Norm, Add>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let norm1 = children.ask(l.field("norm1", "norm1", Norm::load))?;
@@ -343,7 +344,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let norm1 = path.push("norm1", |p| Norm::map::<From, To, O>(&from.norm1, op, p))?;
         let attn = path.push("attn", |p| Attention::map::<From, To, O>(&from.attn, op, p))?;
         let attention_add = path.push("attention_add", |p| {
@@ -367,7 +368,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("norm1", |p| {
             Norm::patch::<Target, Patch, O>(&mut target.norm1, &patch.norm1, op, p)
         })?;
@@ -392,7 +393,7 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
 // Unpositioned
 
 impl<Qkv: Load> Load for Unpositioned<Qkv> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", Qkv::load).map(Self))
     }
 }
@@ -404,7 +405,7 @@ impl<Qkv: Transfer> Transfer for Unpositioned<Qkv> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         Qkv::map::<From, To, O>(&from.0, op, path).map(Unpositioned)
     }
 
@@ -413,7 +414,7 @@ impl<Qkv: Transfer> Transfer for Unpositioned<Qkv> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Qkv::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
     }
 }
@@ -421,7 +422,7 @@ impl<Qkv: Transfer> Transfer for Unpositioned<Qkv> {
 // UnrolledRange
 
 impl Load for UnrolledRange {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -433,7 +434,7 @@ impl Transfer for UnrolledRange {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -442,7 +443,7 @@ impl Transfer for UnrolledRange {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -450,7 +451,7 @@ impl Transfer for UnrolledRange {
 // Prefix
 
 impl<M: Load> Load for Prefix<M> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", M::load).map(Self))
     }
 }
@@ -462,7 +463,7 @@ impl<M: Transfer> Transfer for Prefix<M> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         M::map::<From, To, O>(&from.0, op, path).map(Prefix)
     }
 
@@ -471,7 +472,7 @@ impl<M: Transfer> Transfer for Prefix<M> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         M::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
     }
 }
@@ -479,7 +480,7 @@ impl<M: Transfer> Transfer for Prefix<M> {
 // BlockedHeadProjection
 
 impl<Projection: Load, View> Load for BlockedHeadProjection<Projection, View> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("projection", "", Projection::load)
                 .map(|projection| Self {
@@ -497,7 +498,7 @@ impl<Projection: Transfer, View> Transfer for BlockedHeadProjection<Projection, 
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let projection = path.push("projection", |p| {
             Projection::map::<From, To, O>(&from.projection, op, p)
         })?;
@@ -512,7 +513,7 @@ impl<Projection: Transfer, View> Transfer for BlockedHeadProjection<Projection, 
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("projection", |p| {
             Projection::patch::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
         })
@@ -522,7 +523,7 @@ impl<Projection: Transfer, View> Transfer for BlockedHeadProjection<Projection, 
 // DeferredQkv
 
 impl<Qkv: Load> Load for DeferredQkv<Qkv> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", Qkv::load).map(Self))
     }
 }
@@ -534,7 +535,7 @@ impl<Qkv: Transfer> Transfer for DeferredQkv<Qkv> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         Qkv::map::<From, To, O>(&from.0, op, path).map(DeferredQkv)
     }
 
@@ -543,7 +544,7 @@ impl<Qkv: Transfer> Transfer for DeferredQkv<Qkv> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Qkv::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
     }
 }

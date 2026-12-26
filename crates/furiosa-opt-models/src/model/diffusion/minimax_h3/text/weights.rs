@@ -1,8 +1,9 @@
 //! Bind the checked pipeline documents to the public encoder tree without a second tensor owner.
 
 use super::{DEFAULT_MAX_TEXT, P, text};
+use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::Inputs;
-use crate::checkpoint::{Load, LoadError, Loader, clone_host, to_host};
+use crate::checkpoint::{Load, Loader, clone_host, to_host};
 use crate::tensor::{Host, Storage};
 
 pub(crate) struct Weights {
@@ -31,14 +32,14 @@ impl Weights {
         loader: &mut Loader<'_>,
         inputs: &Inputs,
         capacity: usize,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         let config = inputs.text_encoder();
         if !(1..=DEFAULT_MAX_TEXT).contains(&capacity)
             || config
                 .positions()
                 .is_some_and(|positions| positions.get() < capacity)
         {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name: "text_encoder.capacity".into(),
                 reason: "text capacity must be in 1..=2048 and fit the checkpoint's position limit"
                     .into(),

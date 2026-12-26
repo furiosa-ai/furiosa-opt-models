@@ -14,7 +14,8 @@ use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 use safetensors::tensor::TensorView;
 
-use super::{Checkpoint, LoadError, Loader};
+use super::{Checkpoint, Loader};
+use crate::Error;
 use crate::tensor::{Dtype, Source, dtype};
 
 const CHUNK_BYTES: usize = 1 << 20;
@@ -29,10 +30,7 @@ struct Run {
 impl Checkpoint {
     /// The bytes of the float tensor `view` of `name` as BF16: its own, or its FP32 values rounded
     /// as a leaf converts them.
-    pub(crate) fn bf16<'v>(
-        view: &'v TensorView<'_>,
-        name: &str,
-    ) -> Result<Cow<'v, [u8]>, LoadError> {
+    pub(crate) fn bf16<'v>(view: &'v TensorView<'_>, name: &str) -> Result<Cow<'v, [u8]>, Error> {
         Self::admit_bf16(view.dtype(), name)?;
         Ok(match view.dtype() {
             Dtype::F32 => {
@@ -50,10 +48,10 @@ impl Checkpoint {
     }
 
     /// Validates that `dtype` converts to BF16 as [`Self::bf16`] does: BF16 itself, or FP32.
-    pub(crate) fn admit_bf16(dtype: Dtype, name: &str) -> Result<(), LoadError> {
+    pub(crate) fn admit_bf16(dtype: Dtype, name: &str) -> Result<(), Error> {
         match dtype {
             Dtype::BF16 | Dtype::F32 => Ok(()),
-            dtype => Err(LoadError::InvalidData {
+            dtype => Err(Error::InvalidData {
                 name: name.into(),
                 reason: format!("stored as {dtype:?}, the leaf holds BF16"),
             }),
@@ -65,7 +63,7 @@ impl Checkpoint {
     pub(crate) fn host<D: MaterializableScalar, S: M, E: M>(
         &self,
         loader: &mut Loader<'_>,
-    ) -> Result<HostTensor<D, E>, LoadError> {
+    ) -> Result<HostTensor<D, E>, Error> {
         if let Some(key) = loader.config_key().map(str::to_owned) {
             let (name, value) = loader.config_number(&key)?;
             return Self::config_host::<D, S, E>(value, &name);
@@ -79,7 +77,7 @@ impl Checkpoint {
     pub(crate) fn source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &self,
         loader: &mut Loader<'_>,
-    ) -> Result<Source<D, C, S>, LoadError> {
+    ) -> Result<Source<D, C, S>, Error> {
         if let Some(key) = loader.config_key().map(str::to_owned) {
             let (name, value) = loader.config_number(&key)?;
             let shape: Vec<usize> = Self::stored_axes(&S::to_value())
@@ -104,7 +102,7 @@ impl Checkpoint {
     pub(crate) fn check<D: MaterializableScalar, S: M, E: M>(
         &self,
         loader: &mut Loader<'_>,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         if loader.config_key().is_some() {
             return self.host::<D, S, E>(loader).map(drop);
         }
@@ -115,7 +113,7 @@ impl Checkpoint {
     fn config_host<D: MaterializableScalar, S: M, E: M>(
         value: f64,
         name: &str,
-    ) -> Result<HostTensor<D, E>, LoadError> {
+    ) -> Result<HostTensor<D, E>, Error> {
         let shape: Vec<usize> = Self::stored_axes(&S::to_value())
             .iter()
             .map(|axis| axis.size)
@@ -131,8 +129,8 @@ impl Checkpoint {
         from: Dtype,
         shape: &[usize],
         name: &str,
-    ) -> Result<Dtype, LoadError> {
-        let invalid = |reason: String| LoadError::InvalidData {
+    ) -> Result<Dtype, Error> {
+        let invalid = |reason: String| Error::InvalidData {
             name: name.into(),
             reason,
         };
@@ -165,12 +163,12 @@ impl Checkpoint {
             tiled == Some(axis.size)
         };
         if let Some(axis) = stored.iter().find(|axis| !whole(axis)) {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name: name.into(),
                 reason: format!("the leaf holds part of the axis {}", axis.symbol),
             });
         }
-        let to = dtype::<D>().map_err(|error| LoadError::Unsupported {
+        let to = dtype::<D>().map_err(|error| Error::Unsupported {
             name: name.into(),
             reason: error.to_string(),
         })?;
@@ -187,7 +185,7 @@ impl Checkpoint {
     pub(crate) fn value<D: MaterializableScalar, S: M, E: M>(
         view: &TensorView<'_>,
         name: &str,
-    ) -> Result<HostTensor<D, E>, LoadError> {
+    ) -> Result<HostTensor<D, E>, Error> {
         let to = Self::admit::<D, S, E>(view.dtype(), view.shape(), name)?;
         let from = view.dtype();
         let src = view.data();
@@ -260,7 +258,7 @@ impl Checkpoint {
             }
             image
         };
-        HostTensor::try_from(HostBuffer::from_vec(image)).map_err(|error| LoadError::InvalidData {
+        HostTensor::try_from(HostBuffer::from_vec(image)).map_err(|error| Error::InvalidData {
             name: name.into(),
             reason: error.to_string(),
         })

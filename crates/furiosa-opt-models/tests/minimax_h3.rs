@@ -1,7 +1,7 @@
 //! H3 checkpoint checks and refusals at the engine's decoder, encoder, and pipeline boundaries.
 
 use furiosa_opt_models::{
-    Audio, Checkpoint, Decoder, Diffusion, LoadError, Storage, Vision, decoder, encoder,
+    Audio, Checkpoint, Decoder, Diffusion, Error, Storage, Vision, decoder, encoder,
 };
 use serde_json::json;
 
@@ -16,15 +16,15 @@ fn refuses_h3_checkpoint() {
     .unwrap();
     assert!(matches!(
         Decoder::<Storage>::open(&source, decoder::Options::new()),
-        Err(LoadError::Unsupported { name, .. }) if name == "pipeline"
+        Err(Error::Unsupported { name, .. }) if name == "pipeline"
     ));
     assert!(matches!(
         Vision::<Storage>::open(&source, encoder::Options::new()),
-        Err(LoadError::Unsupported { name, .. }) if name == "encoder"
+        Err(Error::Unsupported { name, .. }) if name == "encoder"
     ));
     assert!(matches!(
         Audio::<Storage>::open(&source, encoder::Options::new()),
-        Err(LoadError::Unsupported { name, .. }) if name == "encoder"
+        Err(Error::Unsupported { name, .. }) if name == "encoder"
     ));
 }
 
@@ -38,7 +38,7 @@ fn requires_component_documents() {
     )
     .unwrap();
     match Diffusion::<Storage>::open(&source) {
-        Err(LoadError::Missing(names)) => assert_eq!(names, ["model_index.json"]),
+        Err(Error::Missing(names)) => assert_eq!(names, ["model_index.json"]),
         Err(other) => panic!("expected missing component index, got {other:?}"),
         Ok(_) => panic!("expected missing component index, got Ok"),
     }

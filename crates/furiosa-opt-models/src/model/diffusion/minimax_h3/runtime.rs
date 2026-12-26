@@ -7,7 +7,8 @@
 use super::{
     audio, cache, denoiser, flight::Flight, layout::Layout, pipeline, text, video, weights,
 };
-use crate::checkpoint::{Checkpoint, LoadError};
+use crate::Error;
+use crate::checkpoint::Checkpoint;
 use crate::model::diffusion::{SharedDevice, block_on};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::{Chips, Condition, Latent, Patch, Width},
@@ -70,9 +71,9 @@ impl Pipeline {
     pub const CHIPS: usize = Chips::SIZE;
 
     /// Checks that this pipeline serves `source` and returns the prefix its tensors are read under.
-    pub fn match_checkpoint(source: &Checkpoint) -> Result<&'static str, LoadError> {
+    pub fn match_checkpoint(source: &Checkpoint) -> Result<&'static str, Error> {
         if source.config()["_class_name"].as_str() != Some("MiniMaxH3Pipeline") {
-            return Err(LoadError::InvalidData {
+            return Err(Error::InvalidData {
                 name: "config.json:_class_name".into(),
                 reason: "expected MiniMaxH3Pipeline".into(),
             });
@@ -81,9 +82,9 @@ impl Pipeline {
     }
 
     /// Refuses a device placement before any host weight or device allocation is prepared.
-    pub fn check_placement(placement: &Placement) -> Result<(), LoadError> {
+    pub fn check_placement(placement: &Placement) -> Result<(), Error> {
         if placement.chips.len() != Self::CHIPS || placement.pes != (0..8) {
-            return Err(LoadError::Unsupported {
+            return Err(Error::Unsupported {
                 name: "placement".into(),
                 reason: "H3 requires four chips with all eight PEs per chip".into(),
             });

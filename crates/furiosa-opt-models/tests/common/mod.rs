@@ -18,8 +18,8 @@ use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use furiosa_opt_models::checkpoint::config::Family;
-use furiosa_opt_models::{Checkpoint, Decoder, LoadError, Storage, decoder};
+use furiosa_opt_models::config::Family;
+use furiosa_opt_models::{Checkpoint, Decoder, Error, Storage, decoder};
 use serde_json::Value;
 
 /// The weights of a model folder stored whole, and the index of weights stored in shards, as
@@ -173,7 +173,7 @@ impl Published {
 }
 
 /// The size of the implementation a load of `checkpoint` chooses under `architecture`.
-pub fn size(architecture: &str, checkpoint: &Checkpoint) -> Result<&'static str, LoadError> {
+pub fn size(architecture: &str, checkpoint: &Checkpoint) -> Result<&'static str, Error> {
     let options = decoder::Options::new().architecture(architecture)?;
     Ok(Decoder::<Storage>::open(checkpoint, options)?.config().size)
 }

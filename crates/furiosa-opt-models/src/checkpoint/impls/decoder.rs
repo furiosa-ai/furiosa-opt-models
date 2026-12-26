@@ -24,16 +24,17 @@ use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 
+use crate::Error;
 use crate::checkpoint::config;
 use crate::checkpoint::config::scaling::Spectrum;
 use crate::checkpoint::quantization::nvfp4_scales;
-use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
+use crate::checkpoint::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
 use crate::tensor::{Delta, Source, Storage};
 
 // ForCausalLM
 
 impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Head, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let targets: &[&str] = match G::TIED_EMBEDDINGS {
             true => &["model.embed_tokens"],
             false => &[],
@@ -72,7 +73,7 @@ impl<G: Geometry, Inner: Transfer, Head: Transfer, P> Transfer for ForCausalLM<G
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let model = path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))?;
         let lm_head = path.push("lm_head", |p| {
             Head::map::<From, To, O>(&from.lm_head, op, p)
@@ -90,7 +91,7 @@ impl<G: Geometry, Inner: Transfer, Head: Transfer, P> Transfer for ForCausalLM<G
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("model", |p| {
             Inner::patch::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
         })?;
@@ -103,7 +104,7 @@ impl<G: Geometry, Inner: Transfer, Head: Transfer, P> Transfer for ForCausalLM<G
 // Model
 
 impl<G: Geometry, Body: Load, Rotary: Load, P> Load for Model<G, Body, Rotary, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let body = children.ask(l.field("body", "", Body::load))?;
@@ -127,7 +128,7 @@ impl<G: Geometry, Body: Transfer, Rotary: Transfer, P> Transfer for Model<G, Bod
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let body = path.push("body", |p| Body::map::<From, To, O>(&from.body, op, p))?;
         let rotary_emb = path.push("rotary_emb", |p| {
             Rotary::map::<From, To, O>(&from.rotary_emb, op, p)
@@ -145,7 +146,7 @@ impl<G: Geometry, Body: Transfer, Rotary: Transfer, P> Transfer for Model<G, Bod
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("body", |p| {
             Body::patch::<Target, Patch, O>(&mut target.body, &patch.body, op, p)
         })?;
@@ -160,7 +161,7 @@ impl<G: Geometry, Body: Transfer, Rotary: Transfer, P> Transfer for Model<G, Bod
 impl<G: Geometry, Inner: Load, Score: Load, P> Load
     for ForSequenceClassification<G, Inner, Score, P>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let model = children.ask(l.field("model", "model", Inner::load))?;
@@ -184,7 +185,7 @@ impl<G: Geometry, Inner: Transfer, Score: Transfer, P> Transfer
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let model = path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))?;
         let score = path.push("score", |p| Score::map::<From, To, O>(&from.score, op, p))?;
         Ok(ForSequenceClassification {
@@ -200,7 +201,7 @@ impl<G: Geometry, Inner: Transfer, Score: Transfer, P> Transfer
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("model", |p| {
             Inner::patch::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
         })?;
@@ -213,7 +214,7 @@ impl<G: Geometry, Inner: Transfer, Score: Transfer, P> Transfer
 // GatheredLogits
 
 impl<Projection: Load, P> Load for GatheredLogits<Projection, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("projection", "", Projection::load)
                 .map(|projection| Self {
@@ -231,7 +232,7 @@ impl<Projection: Transfer, P> Transfer for GatheredLogits<Projection, P> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let projection = path.push("projection", |p| {
             Projection::map::<From, To, O>(&from.projection, op, p)
         })?;
@@ -246,7 +247,7 @@ impl<Projection: Transfer, P> Transfer for GatheredLogits<Projection, P> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("projection", |p| {
             Projection::patch::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
         })
@@ -256,7 +257,7 @@ impl<Projection: Transfer, P> Transfer for GatheredLogits<Projection, P> {
 // ProjectedHeads
 
 impl<Projection: Load, View> Load for ProjectedHeads<Projection, View> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("projection", "", Projection::load)
                 .map(|projection| Self {
@@ -274,7 +275,7 @@ impl<Projection: Transfer, View> Transfer for ProjectedHeads<Projection, View> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let projection = path.push("projection", |p| {
             Projection::map::<From, To, O>(&from.projection, op, p)
         })?;
@@ -289,7 +290,7 @@ impl<Projection: Transfer, View> Transfer for ProjectedHeads<Projection, View> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("projection", |p| {
             Projection::patch::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
         })
@@ -299,7 +300,7 @@ impl<Projection: Transfer, View> Transfer for ProjectedHeads<Projection, View> {
 // HeadNorm
 
 impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let heads = children.ask(l.field("heads", "", Heads::load))?;
@@ -318,7 +319,7 @@ impl<Heads: Transfer, Norm: Transfer> Transfer for HeadNorm<Heads, Norm> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let heads = path.push("heads", |p| Heads::map::<From, To, O>(&from.heads, op, p))?;
         let norm = path.push("norm", |p| Norm::map::<From, To, O>(&from.norm, op, p))?;
         Ok(HeadNorm { heads, norm })
@@ -329,7 +330,7 @@ impl<Heads: Transfer, Norm: Transfer> Transfer for HeadNorm<Heads, Norm> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("heads", |p| {
             Heads::patch::<Target, Patch, O>(&mut target.heads, &patch.heads, op, p)
         })?;
@@ -342,7 +343,7 @@ impl<Heads: Transfer, Norm: Transfer> Transfer for HeadNorm<Heads, Norm> {
 // Scaled
 
 impl<Op: Load> Load for Scaled<Op> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", Op::load).map(Self))
     }
 }
@@ -354,7 +355,7 @@ impl<Op: Transfer> Transfer for Scaled<Op> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         path.push("0", |p| Op::map::<From, To, O>(&from.0, op, p))
             .map(Scaled)
     }
@@ -364,7 +365,7 @@ impl<Op: Transfer> Transfer for Scaled<Op> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             Op::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })
@@ -374,7 +375,7 @@ impl<Op: Transfer> Transfer for Scaled<Op> {
 // qwen3::fp8::ForCausalLM
 
 impl<Inner: Load> Load for qwen3::fp8::ForCausalLM<Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("model", "", Inner::load)
                 .map(|model| Self { model })
@@ -389,7 +390,7 @@ impl<Inner: Transfer> Transfer for qwen3::fp8::ForCausalLM<Inner> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))
             .map(|model| qwen3::fp8::ForCausalLM { model })
     }
@@ -399,7 +400,7 @@ impl<Inner: Transfer> Transfer for qwen3::fp8::ForCausalLM<Inner> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("model", |p| {
             Inner::patch::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
         })
@@ -409,7 +410,7 @@ impl<Inner: Transfer> Transfer for qwen3::fp8::ForCausalLM<Inner> {
 // llama::fp8::ForCausalLM
 
 impl<Inner: Load> Load for llama::fp8::ForCausalLM<Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("model", "", Inner::load)
                 .map(|model| Self { model })
@@ -424,7 +425,7 @@ impl<Inner: Transfer> Transfer for llama::fp8::ForCausalLM<Inner> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))
             .map(|model| llama::fp8::ForCausalLM { model })
     }
@@ -434,7 +435,7 @@ impl<Inner: Transfer> Transfer for llama::fp8::ForCausalLM<Inner> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("model", |p| {
             Inner::patch::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
         })
@@ -450,7 +451,7 @@ type Nvfp4Inner<X> = ForCausalLM<
     form::Nvfp4BlockScaled<W4A16>,
 >;
 
-fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::nvfp4::Calibration, LoadError> {
+fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::nvfp4::Calibration, Error> {
     let mut children = Children::default();
     let mut all_ok = true;
     for layer in 0..llama::nvfp4::DEPTH {
@@ -466,7 +467,7 @@ fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::nvfp4::Calibra
 }
 
 impl Load for llama::nvfp4::Calibration {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| match l.is_optional() {
             true => l.optional(validate_calibration).map(|_| Self),
             false => validate_calibration(l),
@@ -481,7 +482,7 @@ impl Transfer for llama::nvfp4::Calibration {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(Self)
     }
 
@@ -490,7 +491,7 @@ impl Transfer for llama::nvfp4::Calibration {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -499,7 +500,7 @@ impl<Mode: llama::nvfp4::Mode, X: Memory> Load for llama::nvfp4::ForCausalLM<Mod
 where
     Nvfp4Inner<X>: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let model = children.ask(l.field("model", "", Nvfp4Inner::<X>::load))?;
@@ -523,7 +524,7 @@ impl<Mode: llama::nvfp4::Mode> Transfer for llama::nvfp4::ForCausalLM<Mode, Hbm>
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let model = path.push("model", |p| {
             <Nvfp4Inner<Hbm> as Transfer>::map::<From, To, O>(&from.model, op, p)
         })?;
@@ -542,7 +543,7 @@ impl<Mode: llama::nvfp4::Mode> Transfer for llama::nvfp4::ForCausalLM<Mode, Hbm>
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("model", |p| {
             <Nvfp4Inner<Hbm> as Transfer>::patch::<Target, Patch, O>(
                 &mut target.model,
@@ -570,7 +571,7 @@ impl<Head: AxisName, Position: AxisName> Load
         Source<bf16, Chip, m![Position, { Symbol<rotary::Row<Head>> }, OutputHalf, InputHalf]>,
     >
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let spectrum: Spectrum =
                 config::parse(l.source().config()).map_err(config::refusal_load)?;
@@ -609,7 +610,7 @@ impl<Head: AxisName, Position: AxisName> Load
         >,
     >
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| {
             Ok(Self {
                 frequency: None,
@@ -623,7 +624,7 @@ impl<Head: AxisName, Position: AxisName> Load
 
 fn paging_spectrum<Head: AxisName, Rotated: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<(PairFrequencies<Rotated>, usize), LoadError> {
+) -> Result<(PairFrequencies<Rotated>, usize), Error> {
     #[derive(Deserialize)]
     struct Trained {
         max_position_embeddings: NonZeroUsize,
@@ -671,13 +672,13 @@ impl<
     Rotated: AxisName,
 > Load for key_value::Paging<Heads, Head, Rows, Windows, D, Storage, Chips, Rotated>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         const { assert!(Rotated::SIZE > 0 && Rotated::SIZE.is_multiple_of(16)) };
         loader.strict(|l| {
             let (frequencies, positions) = paging_spectrum::<Head, Rotated>(l)?;
             let window = positions.min(Windows::SIZE * Cache::SIZE);
             if window == 0 || window >= 1 << 24 {
-                return Err(LoadError::InvalidData {
+                return Err(Error::InvalidData {
                     name: l.path(),
                     reason: format!("{positions} positions are no paged context extent"),
                 });
@@ -792,7 +793,7 @@ impl<
     Rotated: AxisName,
 > Load for key_value::Paging<Heads, Head, Rows, Windows, D, Delta, Chips, Rotated>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| {
             Ok(Self {
                 frequencies: None,
@@ -835,7 +836,7 @@ impl<
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let coefficients = path.push("coefficients", |p| {
             let low = p.push("low", |p| {
                 let phase = p.push("phase", |p| {
@@ -852,7 +853,7 @@ impl<
                         p,
                     )
                 })?;
-                Ok::<_, LoadError>(Component { phase, sign })
+                Ok::<_, Error>(Component { phase, sign })
             })?;
             let high = p.push("high", |p| {
                 let phase = p.push("phase", |p| {
@@ -869,7 +870,7 @@ impl<
                         p,
                     )
                 })?;
-                Ok::<_, LoadError>(Component { phase, sign })
+                Ok::<_, Error>(Component { phase, sign })
             })?;
             let amplitude = p.push("amplitude", |p| {
                 <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::map::<From, To, O>(
@@ -878,7 +879,7 @@ impl<
                     p,
                 )
             })?;
-            Ok::<_, LoadError>(Coefficients {
+            Ok::<_, Error>(Coefficients {
                 low,
                 high,
                 amplitude,
@@ -934,7 +935,7 @@ impl<
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("coefficients", |p| {
             p.push("low", |p| {
                 p.push("phase", |p| {

@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Hbm, LoadError, Storage, Tensor};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Hbm, Storage, Tensor};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
 
 /// "Instruct: Given a web search query, retrieve relevant passages that answer the query
@@ -748,9 +748,9 @@ fn refusals_read_no_weight() {
         ("Qwen3ForCausalLM", "0.6B", 1)
     );
 
-    let refused = |result: Result<(), LoadError>| match result {
-        Err(LoadError::InvalidData { name, reason }) => ("invalid", name, reason),
-        Err(LoadError::Unsupported { name, reason }) => ("unsupported", name, reason),
+    let refused = |result: Result<(), Error>| match result {
+        Err(Error::InvalidData { name, reason }) => ("invalid", name, reason),
+        Err(Error::Unsupported { name, reason }) => ("unsupported", name, reason),
         other => panic!("{other:?} is no refusal of a choice"),
     };
     let named = |name| decoder::Options::new().architecture(name).map(drop);

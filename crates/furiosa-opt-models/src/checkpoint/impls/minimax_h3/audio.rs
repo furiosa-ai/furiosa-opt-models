@@ -13,7 +13,8 @@ use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
 use super::super::{HostReader, Target, load_host, ready_vec};
-use crate::checkpoint::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
+use crate::Error;
+use crate::checkpoint::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
 
 const PROJECTED: usize = 2048;
 
@@ -22,7 +23,7 @@ const PROJECTED: usize = 2048;
 impl<S0: Load, S1: Load, S2: Load, S3: Load, S4: Load, S5: Load, S6: Load> Load
     for StageChain<S0, S1, S2, S3, S4, S5, S6>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let stage0 = children.ask(l.field("stage0", "", S0::load))?;
@@ -74,7 +75,7 @@ impl<
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let stage0 = path.push("stage0", |p| S0::map::<From, To, O>(&from.stage0, op, p))?;
         let stage1 = path.push("stage1", |p| S1::map::<From, To, O>(&from.stage1, op, p))?;
         let stage2 = path.push("stage2", |p| S2::map::<From, To, O>(&from.stage2, op, p))?;
@@ -98,7 +99,7 @@ impl<
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("stage0", |p| {
             S0::patch::<Target, Patch, O>(&mut target.stage0, &patch.stage0, op, p)
         })?;
@@ -126,7 +127,7 @@ impl<
 // WaveformHead
 
 impl<Activation: Load, Waveform: Load> Load for WaveformHead<Activation, Waveform> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let activation_post =
@@ -148,7 +149,7 @@ impl<Activation: Transfer, Waveform: Transfer> Transfer for WaveformHead<Activat
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let activation_post = path.push("activation_post", |p| {
             Activation::map::<From, To, O>(&from.activation_post, op, p)
         })?;
@@ -166,7 +167,7 @@ impl<Activation: Transfer, Waveform: Transfer> Transfer for WaveformHead<Activat
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("activation_post", |p| {
             Activation::patch::<Target, Patch, O>(
                 &mut target.activation_post,
@@ -188,7 +189,7 @@ where
     T: Target<HostReader<bf16, m![{ C }, { Layout }]>>,
     B: Target<HostReader<f32, m![{ C }, { BiasLayout }]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight =
@@ -209,7 +210,7 @@ impl<C: M, T: Transfer, B: Transfer> Transfer for Folded<C, T, B> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = path.push("weight", |p| {
             Coefficients::<Lifted, C1024, K7, C, T>::map::<From, To, O>(&from.weight, op, p)
         })?;
@@ -222,7 +223,7 @@ impl<C: M, T: Transfer, B: Transfer> Transfer for Folded<C, T, B> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("weight", |p| {
             Coefficients::<Lifted, C1024, K7, C, T>::patch::<Target, Patch, O>(
                 &mut target.weight,
@@ -239,7 +240,7 @@ impl<C: M, T: Transfer, B: Transfer> Transfer for Folded<C, T, B> {
 
 fn folded_coefficients<C: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<bf16, m![{ C }, { Layout }]>, LoadError> {
+) -> Result<HostReader<bf16, m![{ C }, { Layout }]>, Error> {
     let mut children = Children::default();
     let projection = children.ask(loader.field(
         "dec_in_proj.weight",
@@ -260,12 +261,12 @@ fn folded_coefficients<C: M + 'static>(
 
 fn folded_bias<C: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<f32, m![{ C }, { BiasLayout }]>, LoadError> {
+) -> Result<HostReader<f32, m![{ C }, { BiasLayout }]>, Error> {
     let bias = loader.floats(&[C1024::SIZE])?;
     Ok(ready_vec(bias.repeat(C::SIZE)))
 }
 
-fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, LoadError> {
+fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, Error> {
     let rows = shape[0];
     let mut children = Children::default();
     let magnitude =
@@ -326,7 +327,7 @@ impl Fold {
 impl<Normalization: Load, Convolution: Load, Stages: Load, Waveform: Load> Load
     for BigVGAN<Normalization, Convolution, Stages, Waveform>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let normalization = children.ask(l.field("normalization", "", Normalization::load))?;
@@ -359,7 +360,7 @@ impl<Normalization: Transfer, Convolution: Transfer, Stages: Transfer, Waveform:
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let normalization = path.push("normalization", |p| {
             Normalization::map::<From, To, O>(&from.normalization, op, p)
         })?;
@@ -385,7 +386,7 @@ impl<Normalization: Transfer, Convolution: Transfer, Stages: Transfer, Waveform:
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("normalization", |p| {
             Normalization::patch::<Target, Patch, O>(
                 &mut target.normalization,
@@ -416,7 +417,7 @@ impl<Normalization: Transfer, Convolution: Transfer, Stages: Transfer, Waveform:
 impl<Upsample: Load, Narrow: Load, Medium: Load, Wide: Load, Average: Load> Load
     for BigVganStage<Upsample, Narrow, Medium, Wide, Average>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let upsample = children.ask(l.field("upsample", "", Upsample::load))?;
@@ -451,7 +452,7 @@ impl<Upsample: Transfer, Narrow: Transfer, Medium: Transfer, Wide: Transfer, Ave
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let upsample = path.push("upsample", |p| {
             Upsample::map::<From, To, O>(&from.upsample, op, p)
         })?;
@@ -479,7 +480,7 @@ impl<Upsample: Transfer, Narrow: Transfer, Medium: Transfer, Wide: Transfer, Ave
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("upsample", |p| {
             Upsample::patch::<Target, Patch, O>(&mut target.upsample, &patch.upsample, op, p)
         })?;
@@ -503,7 +504,7 @@ impl<Upsample: Transfer, Narrow: Transfer, Medium: Transfer, Wide: Transfer, Ave
 impl<Activation: Load, First: Load, Second: Load, Third: Load, Undilated: Load, Add: Load> Load
     for AmpBlock<Activation, First, Second, Third, Undilated, Add>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let first = children.ask(l.field("first", "", AmpUnit::load))?;
@@ -544,7 +545,7 @@ impl<
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let first = path.push("first", |p| {
             AmpUnit::<
                 Named<"activations.0", Activation>,
@@ -584,7 +585,7 @@ impl<
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("first", |p| {
             AmpUnit::<
                 Named<"activations.0", Activation>,
@@ -620,7 +621,7 @@ impl<
 impl<Activation: Load, Dilated: Load, Next: Load, Undilated: Load, Add: Load> Load
     for AmpUnit<Activation, Dilated, Next, Undilated, Add>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let activation = children.ask(l.field("activation", "", Activation::load))?;
@@ -655,7 +656,7 @@ impl<Activation: Transfer, Dilated: Transfer, Next: Transfer, Undilated: Transfe
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let activation = path.push("activation", |p| {
             Activation::map::<From, To, O>(&from.activation, op, p)
         })?;
@@ -681,7 +682,7 @@ impl<Activation: Transfer, Dilated: Transfer, Next: Transfer, Undilated: Transfe
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("activation", |p| {
             Activation::patch::<Target, Patch, O>(&mut target.activation, &patch.activation, op, p)
         })?;

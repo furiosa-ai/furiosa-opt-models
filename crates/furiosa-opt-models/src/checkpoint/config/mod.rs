@@ -10,7 +10,8 @@
 
 pub(crate) use quant::{Quantization, Scheme};
 
-use crate::checkpoint::{Checkpoint, LoadError};
+use crate::Error;
+use crate::checkpoint::Checkpoint;
 use furiosa_opt_std::prelude::AxisName;
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value};
@@ -44,17 +45,17 @@ pub trait Family: Sized {
     }
 
     /// Admit a checkpoint whose configuration parses as this family.
-    fn admits(source: &Checkpoint) -> Result<(), LoadError> {
+    fn admits(source: &Checkpoint) -> Result<(), Error> {
         Self::parse(source.config()).map(drop).map_err(refusal_load)
     }
 }
 
 /// A config parse's refusal as a load error: unsupported, or invalid data.
-pub(crate) fn refusal_load(error: io::Error) -> LoadError {
+pub(crate) fn refusal_load(error: io::Error) -> Error {
     let (name, reason) = ("config.json".into(), error.to_string());
     match error.kind() {
-        io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-        _ => LoadError::InvalidData { name, reason },
+        io::ErrorKind::Unsupported => Error::Unsupported { name, reason },
+        _ => Error::InvalidData { name, reason },
     }
 }
 

@@ -1,5 +1,5 @@
 //! Registry selection for the pinned NVFP4 checkpoint, without opening a device.
-use furiosa_opt_models::{Checkpoint, Decoder, LoadError, Storage, decoder};
+use furiosa_opt_models::{Checkpoint, Decoder, Error, Storage, decoder};
 use safetensors::Dtype;
 use serde_json::{Value, json};
 
@@ -67,7 +67,7 @@ fn refuses_unsupported_cache_and_adapter_choices() {
             .err()
             .expect("unsupported load choice")
         {
-            LoadError::Unsupported { name, reason } => {
+            Error::Unsupported { name, reason } => {
                 assert_eq!((name.as_str(), reason.as_str()), (field, expected))
             }
             other => panic!("{field}: {other:?}"),
@@ -84,7 +84,7 @@ fn incompatible_nvfp4_does_not_fall_back_to_bf16() {
         .err()
         .expect("no compatible implementation")
     {
-        LoadError::InvalidData { name, reason } => {
+        Error::InvalidData { name, reason } => {
             assert_eq!(name, "LlamaForCausalLM");
             assert!(
                 reason.starts_with("no implementation serves the checkpoint:"),

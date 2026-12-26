@@ -1,13 +1,12 @@
 //! Errors reported when parsing a checkpoint or transferring leaves between memory spaces.
 
 use std::collections::BTreeSet;
-use std::error::Error;
 use std::fmt;
 
 /// Why a tree does not load. Checkpoint variants name checkpoint entries (`config.json:key` for a
 /// config value); the device variant names the tree path of the leaf that failed.
 #[derive(Debug)]
-pub enum LoadError {
+pub enum Error {
     /// Every name the tree reads that the checkpoint lacks.
     Missing(Vec<String>),
     /// Every name the checkpoint holds that no rule read and no `ignore` prefix covers.
@@ -27,7 +26,7 @@ pub enum LoadError {
     },
 }
 
-impl LoadError {
+impl Error {
     /// `Missing` of `names`, each once, in the order they were first missed.
     pub fn missing(names: impl IntoIterator<Item = String>) -> Self {
         let mut seen = BTreeSet::new();
@@ -40,7 +39,7 @@ impl LoadError {
     }
 }
 
-impl fmt::Display for LoadError {
+impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing(names) => write!(
@@ -58,8 +57,8 @@ impl fmt::Display for LoadError {
     }
 }
 
-impl Error for LoadError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Device { source, .. } => Some(source),
             Self::Missing(_)

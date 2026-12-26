@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Adapter, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Hbm, LoadError, Storage, Tensor};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Hbm, Storage, Tensor};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
 use safetensors::tensor::TensorView;
 use serde_json::{Value, json};
@@ -343,7 +343,7 @@ fn loads_for_adapters_only_lines_that_take_them() {
         &config("furiosa-ai/Qwen3-8B-FP8", BLOCK_SCALED),
         decoder::Options::new().adapters(),
     ) {
-        Err(LoadError::Unsupported { name, .. }) => assert_eq!(name, "adapters"),
+        Err(Error::Unsupported { name, .. }) => assert_eq!(name, "adapters"),
         Err(other) => panic!("block-scaled Qwen3-8B for adapters: {other:?}"),
         Ok(_) => panic!("block-scaled Qwen3-8B for adapters: expected refusal"),
     }

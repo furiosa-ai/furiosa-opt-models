@@ -1,8 +1,9 @@
 //! Owned MiniMax H3 checkpoint schemas and host-side document resolution, checked against the
 //! supported H3 execution geometry.
 
+use crate::Error;
+use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::{self as schema, Constant, Family, Literal, Size};
-use crate::checkpoint::{Checkpoint, LoadError};
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio, denoiser, embeddings, text, transformer, video,
@@ -616,7 +617,7 @@ impl Component {
         format!("config.json:{}", self.directory.display())
     }
 
-    fn source_config<'a>(&self, merged: &'a Value) -> Result<&'a Value, LoadError> {
+    fn source_config<'a>(&self, merged: &'a Value) -> Result<&'a Value, Error> {
         let wrapper = self.wrapper(merged);
         match &self.source {
             None => Ok(wrapper),
@@ -648,7 +649,7 @@ impl Layout {
         &self.audio_vae
     }
 
-    fn resolve(merged: &Value, index: &Value) -> Result<Self, LoadError> {
+    fn resolve(merged: &Value, index: &Value) -> Result<Self, Error> {
         let DeclaredIndex { class: Literal } = parse::<DeclaredIndex>(index, "model_index.json")?;
         Ok(Self {
             transformer: component(merged, index, "transformer", "MiniMaxH3DiTModel")?,
@@ -682,7 +683,7 @@ impl Inputs {
     /// Read the original index and audio metadata once, leaving the checkpoint's tensor/config
     /// ownership and strict loading rules intact. This method runs only on the host, outside
     /// kernels.
-    pub fn read(source: &Checkpoint) -> Result<Self, LoadError> {
+    pub fn read(source: &Checkpoint) -> Result<Self, Error> {
         let index = source.document(Path::new("model_index.json"))?;
         let prepared = prepare(source.config(), &index)?;
         let path = prepared.layout.audio_vae.weights.join("metadata.json");
@@ -697,7 +698,7 @@ impl Inputs {
         merged: &Value,
         index: &Value,
         audio_metadata: &Value,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         prepare(merged, index)?.finish(audio_metadata)
     }
 
@@ -731,7 +732,7 @@ struct Prepared {
 }
 
 impl Prepared {
-    fn finish(self, metadata: &Value) -> Result<Inputs, LoadError> {
+    fn finish(self, metadata: &Value) -> Result<Inputs, Error> {
         let document = self.layout.audio_vae.weights.join("metadata.json");
         check_audio_metadata(metadata)
             .map_err(|error| located(&document.to_string_lossy(), error))?;
@@ -746,7 +747,7 @@ impl Prepared {
     }
 }
 
-fn prepare(merged: &Value, index: &Value) -> Result<Prepared, LoadError> {
+fn prepare(merged: &Value, index: &Value) -> Result<Prepared, Error> {
     let layout = Layout::resolve(merged, index)?;
     let config = family(merged, "config.json")?;
     let transformer = family(
@@ -781,22 +782,17 @@ fn prepare(merged: &Value, index: &Value) -> Result<Prepared, LoadError> {
     })
 }
 
-fn component(
-    merged: &Value,
-    index: &Value,
-    name: &str,
-    class: &str,
-) -> Result<Component, LoadError> {
+fn component(merged: &Value, index: &Value, name: &str, class: &str) -> Result<Component, Error> {
     let key = format!("model_index.json:{name}");
     let value = index
         .get(name)
         .filter(|v| !v.is_null())
-        .ok_or_else(|| LoadError::Missing(vec![key.clone()]))?;
+        .ok_or_else(|| Error::Missing(vec![key.clone()]))?;
     let array = value
         .as_array()
         .ok_or_else(|| invalid_load(&key, "expected a component declaration array"))?;
     if array.iter().all(Value::is_null) {
-        return Err(LoadError::Missing(vec![key]));
+        return Err(Error::Missing(vec![key]));
     }
     let folder = match array.as_slice() {
         [Value::String(_), Value::String(found)] if found == class => name,
@@ -846,7 +842,7 @@ fn component(
     })
 }
 
-fn single_entry(entry: &str, name: &str) -> Result<(), LoadError> {
+fn single_entry(entry: &str, name: &str) -> Result<(), Error> {
     let mut components = Path::new(entry).components();
     if !matches!(components.next(), Some(PathComponent::Normal(_)))
         || components.next().is_some()
@@ -862,27 +858,27 @@ fn single_entry(entry: &str, name: &str) -> Result<(), LoadError> {
     Ok(())
 }
 
-fn object_at<'a>(parent: &'a Value, key: &str, name: &str) -> Result<&'a Value, LoadError> {
+fn object_at<'a>(parent: &'a Value, key: &str, name: &str) -> Result<&'a Value, Error> {
     let value = parent
         .get(key)
-        .ok_or_else(|| LoadError::Missing(vec![name.to_owned()]))?;
+        .ok_or_else(|| Error::Missing(vec![name.to_owned()]))?;
     if !value.is_object() {
         return Err(invalid_load(name, "expected a configuration object"));
     }
     Ok(value)
 }
 
-fn family<T: Family>(document: &Value, name: &str) -> Result<T, LoadError> {
+fn family<T: Family>(document: &Value, name: &str) -> Result<T, Error> {
     T::parse(document).map_err(|error| located(name, error))
 }
 
-fn parse<T: serde::de::DeserializeOwned>(document: &Value, name: &str) -> Result<T, LoadError> {
+fn parse<T: serde::de::DeserializeOwned>(document: &Value, name: &str) -> Result<T, Error> {
     schema::parse(document).map_err(|error| located(name, error))
 }
 
-fn located(name: &str, error: io::Error) -> LoadError {
+fn located(name: &str, error: io::Error) -> Error {
     match error.kind() {
-        io::ErrorKind::Unsupported => LoadError::Unsupported {
+        io::ErrorKind::Unsupported => Error::Unsupported {
             name: name.into(),
             reason: error.to_string(),
         },
@@ -890,8 +886,8 @@ fn located(name: &str, error: io::Error) -> LoadError {
     }
 }
 
-fn invalid_load(name: &str, reason: impl Into<String>) -> LoadError {
-    LoadError::InvalidData {
+fn invalid_load(name: &str, reason: impl Into<String>) -> Error {
+    Error::InvalidData {
         name: name.into(),
         reason: reason.into(),
     }
@@ -957,13 +953,13 @@ mod tests {
         assert!(error.to_string().contains(field), "{error}");
     }
 
-    fn error_name(error: LoadError) -> String {
+    fn error_name(error: Error) -> String {
         match error {
-            LoadError::Missing(names) => {
+            Error::Missing(names) => {
                 assert_eq!(names.len(), 1);
                 names[0].clone()
             }
-            LoadError::InvalidData { name, .. } | LoadError::Unsupported { name, .. } => name,
+            Error::InvalidData { name, .. } | Error::Unsupported { name, .. } => name,
             other => panic!("unexpected error: {other}"),
         }
     }
@@ -1307,7 +1303,7 @@ mod tests {
                 Some(value) => document["text_encoder"] = value,
             }
             let error = Inputs::from_documents(&merged, &document, &metadata).unwrap_err();
-            assert!(matches!(error, LoadError::Missing(_)));
+            assert!(matches!(error, Error::Missing(_)));
             assert_eq!(error_name(error), "model_index.json:text_encoder");
         }
         let mut document = merged;
@@ -1325,31 +1321,29 @@ mod tests {
             let mut document = index.clone();
             document[component][1] = json!("OtherClass");
             let error = Inputs::from_documents(&merged, &document, &metadata).unwrap_err();
-            assert!(matches!(error, LoadError::InvalidData { .. }));
+            assert!(matches!(error, Error::InvalidData { .. }));
             assert_eq!(error_name(error), format!("model_index.json:{component}"));
         }
         let mut document = merged.clone();
         document["transformer"]["num_layers"] = json!(1);
         let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
-        assert!(matches!(error, LoadError::Unsupported { .. }));
+        assert!(matches!(error, Error::Unsupported { .. }));
         assert_eq!(error_name(error), "config.json:transformer");
         let mut document = merged.clone();
         document["text_encoder"]["text_config"]["num_hidden_layers"] = json!(49);
         let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
-        assert!(matches!(&error, LoadError::Unsupported { reason, .. }
+        assert!(matches!(&error, Error::Unsupported { reason, .. }
             if reason.contains("num_hidden_layers") && reason.contains("found 49")));
         assert_eq!(error_name(error), "config.json:text_encoder");
         let mut document = merged.clone();
         document["video_vae"]["source"]["vit_decoder_kwargs"]["heads"] = json!(1);
         let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
-        assert!(
-            matches!(&error, LoadError::Unsupported { reason, .. } if reason.contains("heads"))
-        );
+        assert!(matches!(&error, Error::Unsupported { reason, .. } if reason.contains("heads")));
         assert_eq!(error_name(error), "config.json:video_vae.source");
         let mut document = metadata.clone();
         document["metadata"]["kwargs"]["decoder_dim"] = json!(1);
         let error = Inputs::from_documents(&merged, &index, &document).unwrap_err();
-        assert!(matches!(&error, LoadError::Unsupported { reason, .. }
+        assert!(matches!(&error, Error::Unsupported { reason, .. }
             if reason.contains("decoder_dim")));
         assert_eq!(error_name(error), "audio_vae/metadata.json");
         let mut document = merged;
@@ -1358,7 +1352,7 @@ mod tests {
             .unwrap()
             .remove("source");
         let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
-        assert!(matches!(error, LoadError::Missing(_)));
+        assert!(matches!(error, Error::Missing(_)));
         assert_eq!(error_name(error), "config.json:video_vae.source");
     }
 
@@ -1407,7 +1401,7 @@ mod tests {
                 document[component]["source_path"] = json!(path);
                 let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
                 assert!(
-                    matches!(error, LoadError::InvalidData { .. }),
+                    matches!(error, Error::InvalidData { .. }),
                     "{path}: {error}"
                 );
                 assert_eq!(
@@ -1481,7 +1475,7 @@ mod tests {
         std::fs::remove_file(root.path().join("audio_vae/weights/metadata.json")).unwrap();
         assert_eq!(inputs.audio().statistics().std(), &[1.; 32]);
         let error = Inputs::read(&checkpoint).unwrap_err();
-        assert!(matches!(error, LoadError::Missing(_)));
+        assert!(matches!(error, Error::Missing(_)));
         assert_eq!(error_name(error), "audio_vae/weights/metadata.json");
         // An override still belongs to Checkpoint; declarations are checked against disk's index.
         let mut override_config = checkpoint.config().clone();

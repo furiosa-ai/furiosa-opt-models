@@ -121,7 +121,7 @@ impl Checkpoint {
     }
 }
 
-type Load<T> = Result<T, models::LoadError>;
+type Load<T> = Result<T, models::Error>;
 
 trait Placed {
     const KIND: &'static str;

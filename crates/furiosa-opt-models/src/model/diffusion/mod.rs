@@ -1,6 +1,7 @@
 //! Model-agnostic diffusion root types and pipeline execution adapters.
 
-use crate::checkpoint::{Checkpoint, LoadError};
+use crate::Error;
+use crate::checkpoint::Checkpoint;
 use crate::registry::{self, Implementation};
 use crate::{Hbm, Host, Storage};
 use furiosa_opt_std::prelude::{Device, Placement};
@@ -106,7 +107,7 @@ impl<M> Diffusion<M> {
     }
 
     /// Validate whether `placement` satisfies this pipeline's device topology.
-    pub fn check_placement(&self, placement: &Placement) -> Result<(), LoadError> {
+    pub fn check_placement(&self, placement: &Placement) -> Result<(), Error> {
         minimax_h3::Pipeline::check_placement(placement)
     }
 
@@ -115,13 +116,13 @@ impl<M> Diffusion<M> {
         &self,
         prepared: minimax_h3::Prepared,
         device: SharedDevice,
-    ) -> Result<Diffusion<Hbm>, LoadError> {
+    ) -> Result<Diffusion<Hbm>, Error> {
         let pipeline = block_on(prepared.place(device)).map_err(|error| match error.kind() {
-            io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => LoadError::InvalidData {
+            io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => Error::InvalidData {
                 name: "diffusion".into(),
                 reason: error.to_string(),
             },
-            io::ErrorKind::Unsupported => LoadError::Unsupported {
+            io::ErrorKind::Unsupported => Error::Unsupported {
                 name: "diffusion".into(),
                 reason: error.to_string(),
             },
@@ -131,11 +132,11 @@ impl<M> Diffusion<M> {
                     .into_inner()
                     .and_then(|inner| inner.downcast::<furiosa_opt_std::Error>().ok())
                 {
-                    Some(source) => LoadError::Device {
+                    Some(source) => Error::Device {
                         path: "diffusion".into(),
                         source: *source,
                     },
-                    None => LoadError::Device {
+                    None => Error::Device {
                         path: message,
                         source: furiosa_opt_std::Error::Invalid("device placement failed"),
                     },
@@ -153,7 +154,7 @@ impl<M> Diffusion<M> {
 impl Diffusion<Storage> {
     /// Validate `checkpoint`'s diffusion pipeline architecture and component documents without
     /// opening a device.
-    pub fn open(checkpoint: &Checkpoint) -> Result<Self, LoadError> {
+    pub fn open(checkpoint: &Checkpoint) -> Result<Self, Error> {
         let (architecture, implementations) = registry::resolve_architecture(checkpoint, None)?;
         let implementation =
             Implementation::choose_diffusion(architecture, implementations, checkpoint)?;
@@ -173,7 +174,7 @@ impl Diffusion<Storage> {
     }
 
     /// Load and validate all pipeline weights into host memory without opening a device.
-    pub fn to_host(&self) -> Result<Diffusion<Host>, LoadError> {
+    pub fn to_host(&self) -> Result<Diffusion<Host>, Error> {
         Ok(Diffusion {
             config: self.config,
             backing: Backing::Host(self.prepare()?),
@@ -182,12 +183,12 @@ impl Diffusion<Storage> {
     }
 
     /// Validate placement, load weights into host memory, and place the pipeline on `device`.
-    pub fn to_hbm(&self, device: SharedDevice) -> Result<Diffusion<Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: SharedDevice) -> Result<Diffusion<Hbm>, Error> {
         self.check_placement(device.placement())?;
         self.place(self.prepare()?, device)
     }
 
-    fn prepare(&self) -> Result<minimax_h3::Prepared, LoadError> {
+    fn prepare(&self) -> Result<minimax_h3::Prepared, Error> {
         let Backing::Storage { checkpoint, inputs } = &self.backing else {
             unreachable!("Storage holds a checkpoint and checked documents")
         };
@@ -197,7 +198,7 @@ impl Diffusion<Storage> {
 
 impl Diffusion<Host> {
     /// Validate placement and upload this pipeline's host-staged weights onto `device`.
-    pub fn to_hbm(&self, device: SharedDevice) -> Result<Diffusion<Hbm>, LoadError> {
+    pub fn to_hbm(&self, device: SharedDevice) -> Result<Diffusion<Hbm>, Error> {
         self.check_placement(device.placement())?;
         let Backing::Host(prepared) = &self.backing else {
             unreachable!("Host holds prepared host weights")
@@ -316,7 +317,8 @@ impl AudioVae {
 #[cfg(test)]
 mod tests {
     use super::{AudioVae, Config, Denoiser, Diffusion, SharedDevice, Text, VideoVae};
-    use crate::checkpoint::{Checkpoint, LoadError};
+    use crate::Error;
+    use crate::checkpoint::Checkpoint;
     use crate::{Hbm, Host, Storage};
     use serde_json::json;
     use std::fmt::Debug;
@@ -356,20 +358,20 @@ mod tests {
         .unwrap();
         assert!(matches!(
             Diffusion::<Storage>::open(&decoder),
-            Err(LoadError::Unsupported { name, .. }) if name == "pipeline"
+            Err(Error::Unsupported { name, .. }) if name == "pipeline"
         ));
 
         let unimplemented =
             Checkpoint::new(empty.path(), Some(json!({"_class_name": "FluxPipeline"}))).unwrap();
         assert!(matches!(
             Diffusion::<Storage>::open(&unimplemented),
-            Err(LoadError::Unsupported { name, .. }) if name == "FluxPipeline"
+            Err(Error::Unsupported { name, .. }) if name == "FluxPipeline"
         ));
 
         let missing = Checkpoint::new(empty.path(), Some(json!({}))).unwrap();
         assert!(matches!(
             Diffusion::<Storage>::open(&missing),
-            Err(LoadError::InvalidData { name, .. }) if name == "config.json:architectures"
+            Err(Error::InvalidData { name, .. }) if name == "config.json:architectures"
         ));
 
         let unknown = Checkpoint::new(
@@ -379,7 +381,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             Diffusion::<Storage>::open(&unknown),
-            Err(LoadError::InvalidData { name, .. }) if name == "UnknownDiffusionPipeline"
+            Err(Error::InvalidData { name, .. }) if name == "UnknownDiffusionPipeline"
         ));
     }
 }

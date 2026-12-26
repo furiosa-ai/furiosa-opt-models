@@ -15,7 +15,8 @@ use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 
-use super::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer, lay_out};
+use super::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer, lay_out};
+use crate::Error;
 use crate::tensor::Source;
 
 mod decoder;
@@ -26,8 +27,7 @@ mod ops;
 pub(crate) mod quant;
 
 /// Lazy host-tensor builder producing scalar `D` in host layout `E`.
-pub(super) type HostReader<D, E> =
-    Arc<dyn Fn() -> Result<HostTensor<D, E>, LoadError> + Send + Sync>;
+pub(super) type HostReader<D, E> = Arc<dyn Fn() -> Result<HostTensor<D, E>, Error> + Send + Sync>;
 
 /// Wraps an already-computed vector into a reusable [`HostReader`].
 pub(super) fn ready_vec<D: MaterializableScalar + Copy + Send + Sync + 'static, E: M + 'static>(
@@ -43,7 +43,7 @@ pub(super) fn ready_bytes<D: MaterializableScalar, E: M + 'static>(
 ) -> HostReader<D, E> {
     Arc::new(move || {
         HostTensor::try_from(HostBuffer::from_vec(bytes.clone())).map_err(|error| {
-            LoadError::InvalidData {
+            Error::InvalidData {
                 name: name.clone(),
                 reason: error.to_string(),
             }
@@ -52,27 +52,27 @@ pub(super) fn ready_bytes<D: MaterializableScalar, E: M + 'static>(
 }
 
 /// Lazy flat element-vector builder for leaves whose target memory order matches the vector.
-pub(super) type RawReader<D> = Arc<dyn Fn() -> Result<Vec<D>, LoadError> + Send + Sync>;
+pub(super) type RawReader<D> = Arc<dyn Fn() -> Result<Vec<D>, Error> + Send + Sync>;
 
 /// Adapts single-layer checkpoint parsers across `Storage`, `Delta`, `Layered<N, Storage>`,
 /// `Layered<N, Delta>`, and layout-converting wrappers.
 pub(super) trait Target<V>: Sized {
     fn load_with(
         loader: &mut Loader<'_>,
-        parse: impl FnMut(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError>;
+        parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error>;
 
     /// Builds a derived constant leaf; returns `None` in `Delta` memory so updates skip it.
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError>;
+        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error>;
 }
 
 pub(super) fn load_raw<D, T>(
     loader: &mut Loader<'_>,
-    parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<D>, LoadError>,
-) -> Result<T, LoadError>
+    parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<D>, Error>,
+) -> Result<T, Error>
 where
     D: MaterializableScalar + Copy + Send + Sync + 'static,
     T: Target<RawReader<D>>,
@@ -82,8 +82,8 @@ where
 
 pub(super) fn load_raw_const<D, T>(
     loader: &mut Loader<'_>,
-    build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<D>, LoadError>,
-) -> Result<T, LoadError>
+    build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<D>, Error>,
+) -> Result<T, Error>
 where
     D: MaterializableScalar + Copy + Send + Sync + 'static,
     T: Target<RawReader<D>>,
@@ -93,8 +93,8 @@ where
 
 pub(super) fn load_raw_pair<D1, D2, T>(
     loader: &mut Loader<'_>,
-    parse: impl FnMut(&mut Loader<'_>) -> Result<(RawReader<D1>, RawReader<D2>), LoadError>,
-) -> Result<T, LoadError>
+    parse: impl FnMut(&mut Loader<'_>) -> Result<(RawReader<D1>, RawReader<D2>), Error>,
+) -> Result<T, Error>
 where
     D1: MaterializableScalar + Copy + Send + Sync + 'static,
     D2: MaterializableScalar + Copy + Send + Sync + 'static,
@@ -105,8 +105,8 @@ where
 
 pub(super) fn load_host<D, E, T>(
     loader: &mut Loader<'_>,
-    parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<D, E>, LoadError>,
-) -> Result<T, LoadError>
+    parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<D, E>, Error>,
+) -> Result<T, Error>
 where
     D: MaterializableScalar,
     E: M + 'static,
@@ -117,8 +117,8 @@ where
 
 pub(super) fn load_host_const<D, E, T>(
     loader: &mut Loader<'_>,
-    build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<D, E>, LoadError>,
-) -> Result<T, LoadError>
+    build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<D, E>, Error>,
+) -> Result<T, Error>
 where
     D: MaterializableScalar,
     E: M + 'static,
@@ -129,8 +129,8 @@ where
 
 pub(super) fn load_pair<D1, E1, D2, E2, T>(
     loader: &mut Loader<'_>,
-    parse: impl FnMut(&mut Loader<'_>) -> Result<(HostReader<D1, E1>, HostReader<D2, E2>), LoadError>,
-) -> Result<T, LoadError>
+    parse: impl FnMut(&mut Loader<'_>) -> Result<(HostReader<D1, E1>, HostReader<D2, E2>), Error>,
+) -> Result<T, Error>
 where
     D1: MaterializableScalar,
     E1: M + 'static,
@@ -146,8 +146,8 @@ pub(super) fn load_triple<D1, E1, D2, E2, D3, E3, T>(
     parse: impl FnMut(
         &mut Loader<'_>,
     )
-        -> Result<(HostReader<D1, E1>, HostReader<D2, E2>, HostReader<D3, E3>), LoadError>,
-) -> Result<T, LoadError>
+        -> Result<(HostReader<D1, E1>, HostReader<D2, E2>, HostReader<D3, E3>), Error>,
+) -> Result<T, Error>
 where
     D1: MaterializableScalar,
     E1: M + 'static,
@@ -162,8 +162,8 @@ where
 
 fn load_layers<T, const N: usize>(
     loader: &mut Loader<'_>,
-    mut load_one: impl FnMut(&mut Loader<'_>) -> Result<T, LoadError>,
-) -> Result<[T; N], LoadError> {
+    mut load_one: impl FnMut(&mut Loader<'_>) -> Result<T, Error>,
+) -> Result<[T; N], Error> {
     loader.strict(|l| {
         let mut children = Children::default();
         let built = (0..N)
@@ -184,8 +184,8 @@ fn load_layers<T, const N: usize>(
 
 fn load_pair_layers<A, B, const N: usize>(
     loader: &mut Loader<'_>,
-    load_one: impl FnMut(&mut Loader<'_>) -> Result<(A, B), LoadError>,
-) -> Result<([A; N], [B; N]), LoadError> {
+    load_one: impl FnMut(&mut Loader<'_>) -> Result<(A, B), Error>,
+) -> Result<([A; N], [B; N]), Error> {
     let (first, second): (Vec<_>, Vec<_>) =
         load_layers::<_, N>(loader, load_one)?.into_iter().unzip();
     Ok((
@@ -196,8 +196,8 @@ fn load_pair_layers<A, B, const N: usize>(
 
 fn load_triple_layers<A, B, C, const N: usize>(
     loader: &mut Loader<'_>,
-    load_one: impl FnMut(&mut Loader<'_>) -> Result<(A, B, C), LoadError>,
-) -> Result<([A; N], [B; N], [C; N]), LoadError> {
+    load_one: impl FnMut(&mut Loader<'_>) -> Result<(A, B, C), Error>,
+) -> Result<([A; N], [B; N], [C; N]), Error> {
     let built = load_layers::<_, N>(loader, load_one)?;
     let mut first = Vec::with_capacity(N);
     let mut second = Vec::with_capacity(N);
@@ -219,8 +219,8 @@ impl<D: MaterializableScalar + Copy + Send + Sync + 'static, C: M + 'static, S: 
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<D>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<D>, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             l.leaf_source(|l| {
                 let reader = parse(l)?;
@@ -231,8 +231,8 @@ impl<D: MaterializableScalar + Copy + Send + Sync + 'static, C: M + 'static, S: 
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<D>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<D>, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             let reader = build(l)?;
             Ok(Source::new(move || Ok(HostTensor::from_vec(reader()?))))
@@ -245,8 +245,8 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, E: M + 'static>
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<D, E>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<D, E>, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             l.leaf_source(|l| {
                 let reader = parse(l)?;
@@ -257,8 +257,8 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, E: M + 'static>
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<D, E>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<D, E>, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             let reader = build(l)?;
             Ok(Source::new(move || Ok(lay_out::<D, C, S, E>(reader()?))))
@@ -269,15 +269,15 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, E: M + 'static>
 impl<V, T: Target<V>> Target<V> for Option<T> {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|l| l.optional(|l| T::load_with(l, &mut parse)))
     }
 
     fn load_const(
         loader: &mut Loader<'_>,
-        _: impl FnOnce(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        _: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|_| Ok(None))
     }
 }
@@ -285,15 +285,15 @@ impl<V, T: Target<V>> Target<V> for Option<T> {
 impl<V, T: Target<V> + Clone, const N: usize> Target<V> for [T; N] {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         load_layers(loader, |l| T::load_with(l, &mut parse))
     }
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         let item = T::load_const(loader, build)?;
         Ok(std::array::from_fn(|_| item.clone()))
     }
@@ -302,15 +302,15 @@ impl<V, T: Target<V> + Clone, const N: usize> Target<V> for [T; N] {
 impl<S: M, Chips: M, T: Target<RawReader<bf16>>> Target<RawReader<bf16>> for Weight<S, Chips, T> {
     fn load_with(
         loader: &mut Loader<'_>,
-        parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<bf16>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<bf16>, Error>,
+    ) -> Result<Self, Error> {
         T::load_with(loader, parse).map(Self::new)
     }
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<bf16>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<bf16>, Error>,
+    ) -> Result<Self, Error> {
         T::load_const(loader, build).map(Self::new)
     }
 }
@@ -320,15 +320,15 @@ impl<S: M, Chips: M, E: M + 'static, T: Target<HostReader<bf16, E>>> Target<Host
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<bf16, E>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<bf16, E>, Error>,
+    ) -> Result<Self, Error> {
         T::load_with(loader, parse).map(Self::new)
     }
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<bf16, E>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<bf16, E>, Error>,
+    ) -> Result<Self, Error> {
         T::load_const(loader, build).map(Self::new)
     }
 }
@@ -338,8 +338,8 @@ impl<In: AxisName, Out: AxisName, Chips: M, V, T: Target<V>> Target<V>
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        parse: impl FnMut(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         T::load_with(loader, parse).map(|weight| Self {
             affine: Affine::new(weight, ()),
             shape: PhantomData,
@@ -348,8 +348,8 @@ impl<In: AxisName, Out: AxisName, Chips: M, V, T: Target<V>> Target<V>
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         T::load_const(loader, build).map(|weight| Self {
             affine: Affine::new(weight, ()),
             shape: PhantomData,
@@ -364,8 +364,8 @@ where
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<f32>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<f32>, Error>,
+    ) -> Result<Self, Error> {
         load_raw::<f32, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = parse(l)?;
             Ok(Arc::new(move || {
@@ -377,8 +377,8 @@ where
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<f32>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<f32>, Error>,
+    ) -> Result<Self, Error> {
         load_raw_const::<f32, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = build(l)?;
             Ok(Arc::new(move || {
@@ -396,8 +396,8 @@ where
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<f32, L>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<f32, L>, Error>,
+    ) -> Result<Self, Error> {
         load_host::<f32, L, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = parse(l)?;
             Ok(Arc::new(move || Ok(quant::round_host(reader()?))))
@@ -407,8 +407,8 @@ where
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<f32, L>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<f32, L>, Error>,
+    ) -> Result<Self, Error> {
         load_host_const::<f32, L, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = build(l)?;
             Ok(Arc::new(move || Ok(quant::round_host(reader()?))))
@@ -420,21 +420,21 @@ where
 impl<const BITS: usize, E: M + 'static> Target<HostReader<f32, E>> for F32<BITS> {
     fn load_with(
         loader: &mut Loader<'_>,
-        _: impl FnMut(&mut Loader<'_>) -> Result<HostReader<f32, E>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        _: impl FnMut(&mut Loader<'_>) -> Result<HostReader<f32, E>, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 
     fn load_const(
         loader: &mut Loader<'_>,
-        _: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<f32, E>, LoadError>,
-    ) -> Result<Self, LoadError> {
+        _: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<f32, E>, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
 
 impl<const BITS: usize> Load for F32<BITS> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(Self))
     }
 }
@@ -446,7 +446,7 @@ impl<const BITS: usize> Transfer for F32<BITS> {
         _: &'a Self::In<From>,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         Ok(Self)
     }
 
@@ -455,7 +455,7 @@ impl<const BITS: usize> Transfer for F32<BITS> {
         _: &'a Self::In<Patch>,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -472,8 +472,8 @@ where
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<(RawReader<D1>, RawReader<D2>), LoadError>,
-    ) -> Result<Self, LoadError> {
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<(RawReader<D1>, RawReader<D2>), Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             let (first, second) = parse(l)?;
             Ok((
@@ -485,8 +485,8 @@ where
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<(RawReader<D1>, RawReader<D2>), LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<(RawReader<D1>, RawReader<D2>), Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             let (first, second) = build(l)?;
             Ok((
@@ -513,8 +513,8 @@ where
         loader: &mut Loader<'_>,
         mut parse: impl FnMut(
             &mut Loader<'_>,
-        ) -> Result<(HostReader<D1, E1>, HostReader<D2, E2>), LoadError>,
-    ) -> Result<Self, LoadError> {
+        ) -> Result<(HostReader<D1, E1>, HostReader<D2, E2>), Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             let (first, second) = parse(l)?;
             Ok((
@@ -526,10 +526,8 @@ where
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(
-            &mut Loader<'_>,
-        ) -> Result<(HostReader<D1, E1>, HostReader<D2, E2>), LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<(HostReader<D1, E1>, HostReader<D2, E2>), Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             let (first, second) = build(l)?;
             Ok((
@@ -546,8 +544,8 @@ where
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             Ok(match l.optional(|l| <(A, B)>::load_with(l, &mut parse))? {
                 Some((first, second)) => (Some(first), Some(second)),
@@ -558,8 +556,8 @@ where
 
     fn load_const(
         loader: &mut Loader<'_>,
-        _: impl FnOnce(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        _: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|_| Ok((None, None)))
     }
 }
@@ -570,15 +568,15 @@ where
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         load_pair_layers(loader, |l| <(A, B)>::load_with(l, &mut parse))
     }
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         let (first, second) = <(A, B)>::load_const(loader, build)?;
         Ok((
             std::array::from_fn(|_| first.clone()),
@@ -593,16 +591,16 @@ where
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        parse: impl FnMut(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         let (weight, bias) = <(W, B)>::load_with(loader, parse)?;
         Ok((Weight::new(weight), bias))
     }
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         let (weight, bias) = <(W, B)>::load_const(loader, build)?;
         Ok((Weight::new(weight), bias))
     }
@@ -614,8 +612,8 @@ where
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        parse: impl FnMut(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         let (weight, bias) = <(W, B)>::load_with(loader, parse)?;
         Ok((
             Linear {
@@ -628,8 +626,8 @@ where
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         let (weight, bias) = <(W, B)>::load_const(loader, build)?;
         Ok((
             Linear {
@@ -664,9 +662,9 @@ where
             &mut Loader<'_>,
         ) -> Result<
             (HostReader<D1, E1>, HostReader<D2, E2>, HostReader<D3, E3>),
-            LoadError,
+            Error,
         >,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             let (first, second, third) = parse(l)?;
             Ok((
@@ -683,9 +681,9 @@ where
             &mut Loader<'_>,
         ) -> Result<
             (HostReader<D1, E1>, HostReader<D2, E2>, HostReader<D3, E3>),
-            LoadError,
+            Error,
         >,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             let (first, second, third) = build(l)?;
             Ok((
@@ -703,8 +701,8 @@ where
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|l| {
             Ok(
                 match l.optional(|l| <(A, B, C)>::load_with(l, &mut parse))? {
@@ -717,8 +715,8 @@ where
 
     fn load_const(
         loader: &mut Loader<'_>,
-        _: impl FnOnce(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        _: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         loader.strict(|_| Ok((None, None, None)))
     }
 }
@@ -729,15 +727,15 @@ where
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         load_triple_layers(loader, |l| <(A, B, C)>::load_with(l, &mut parse))
     }
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<V, LoadError>,
-    ) -> Result<Self, LoadError> {
+        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Self, Error> {
         let (first, second, third) = <(A, B, C)>::load_const(loader, build)?;
         Ok((
             std::array::from_fn(|_| first.clone()),

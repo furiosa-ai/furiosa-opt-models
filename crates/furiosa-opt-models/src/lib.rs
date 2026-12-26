@@ -10,7 +10,7 @@
 //!   whose `forward` calls launch compiled device work and return once the runtime accepted it.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and plans them, then
 //!   launches on the views the decoder keeps of the cache.
-//! - A load refuses with a `LoadError` and a call with an `io::Error`, the error the runtime's
+//! - A load refuses with an [`Error`] and a call with an `io::Error`, the error the runtime's
 //!   calls fail with: each tells invalid data or input (`InvalidData`, `InvalidInput`) apart from
 //!   what no implementation serves (`Unsupported`).
 //! - [`Vision`] and [`Audio`] turn images, video frames, and audio clips into rows of their
@@ -22,17 +22,19 @@
 #![feature(adt_const_params, register_tool, unsized_const_params)]
 #![register_tool(furiosa_opt)]
 
-pub mod checkpoint;
-pub mod model;
+pub(crate) mod checkpoint;
+mod error;
+pub(crate) mod model;
 pub(crate) mod registry;
 pub(crate) mod tensor;
 
-pub use checkpoint::{Checkpoint, LoadError, Quantization};
-pub use furiosa_opt_kernels::modules::lora::RANK;
-pub use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
-pub use furiosa_opt_kernels::tensor::memory::Hbm;
+#[doc(hidden)]
+pub use checkpoint::{Granularity, config};
+
+pub use checkpoint::Checkpoint;
+pub use error::Error;
 pub use model::decoder::{CausalLM, Classifier, Decoder};
 pub use model::diffusion::Diffusion;
 pub use model::encoder::{Audio, Vision};
 pub use model::{decoder, diffusion, encoder};
-pub use tensor::{Dtype, Host, Storage, Tensor};
+pub use tensor::{Dtype, Hbm, Host, Storage, Tensor};

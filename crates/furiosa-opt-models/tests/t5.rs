@@ -8,8 +8,8 @@ mod common;
 use std::io;
 
 use furiosa_opt_kernels::models::encoder_decoder::{mt5, t5};
-use furiosa_opt_models::checkpoint::config::Family;
-use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
+use furiosa_opt_models::config::Family;
+use furiosa_opt_models::{Decoder, Error, Storage, decoder};
 use serde_json::{Value, json};
 
 use common::{Published, parse, refuses_by_difference};
@@ -62,9 +62,9 @@ const MT5_LARGE: Published = Published::new(
 // # The published checkpoints
 
 /// Assert that `parsed` is the model list's refusal of `architecture`, a name no type serves yet.
-fn assert_refused(parsed: Result<Decoder<Storage>, LoadError>, architecture: &str) {
+fn assert_refused(parsed: Result<Decoder<Storage>, Error>, architecture: &str) {
     match parsed {
-        Err(LoadError::Unsupported { name, reason }) => {
+        Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, architecture);
             assert_eq!(reason, "no model type is implemented");
         }

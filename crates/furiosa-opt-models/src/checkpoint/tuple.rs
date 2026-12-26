@@ -6,10 +6,11 @@ use std::marker::PhantomData;
 
 use furiosa_opt_kernels::modules::generic::Named;
 
-use super::{Children, LeafOp, Load, LoadError, Loader, PatchOp, Path, Transfer};
+use super::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
+use crate::Error;
 
 impl Load for () {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(()))
     }
 }
@@ -21,7 +22,7 @@ impl Transfer for () {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(())
     }
 
@@ -30,13 +31,13 @@ impl Transfer for () {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl<T: ?Sized> Load for PhantomData<T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(PhantomData))
     }
 }
@@ -48,7 +49,7 @@ impl<T: ?Sized> Transfer for PhantomData<T> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<Self, LoadError> {
+    ) -> Result<Self, Error> {
         Ok(PhantomData)
     }
 
@@ -57,13 +58,13 @@ impl<T: ?Sized> Transfer for PhantomData<T> {
         _: &'a Self,
         _: &mut O,
         _: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl<const NAME: &'static str, T: Load> Load for Named<NAME, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field(NAME, NAME, T::load).map(Named))
     }
 }
@@ -75,7 +76,7 @@ impl<const NAME: &'static str, T: Transfer> Transfer for Named<NAME, T> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         path.push(NAME, |p| T::map::<From, To, O>(&from.0, op, p))
             .map(Named)
     }
@@ -85,7 +86,7 @@ impl<const NAME: &'static str, T: Transfer> Transfer for Named<NAME, T> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push(NAME, |p| {
             T::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })
@@ -93,7 +94,7 @@ impl<const NAME: &'static str, T: Transfer> Transfer for Named<NAME, T> {
 }
 
 impl<T: Load, const N: usize> Load for [T; N] {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let built = (0..N)
@@ -120,7 +121,7 @@ impl<T: Transfer, const N: usize> Transfer for [T; N] {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let items = from
             .iter()
             .enumerate()
@@ -136,7 +137,7 @@ impl<T: Transfer, const N: usize> Transfer for [T; N] {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         target
             .iter_mut()
             .zip(patch.iter())
@@ -156,7 +157,7 @@ impl<T: Transfer> Transfer for Option<T> {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         from.as_ref()
             .map(|item| T::map::<From, To, O>(item, op, path))
             .transpose()
@@ -167,7 +168,7 @@ impl<T: Transfer> Transfer for Option<T> {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         match (target, patch) {
             (Some(t), Some(d)) => T::patch::<Target, Patch, O>(t, d, op, path),
             (None, None) => Ok(()),
@@ -177,7 +178,7 @@ impl<T: Transfer> Transfer for Option<T> {
 }
 
 impl<A: Load, B: Load> Load for (A, B) {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let a = children.ask(l.field("0", "", A::load))?;
@@ -197,7 +198,7 @@ impl<A: Transfer, B: Transfer> Transfer for (A, B) {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let a = path.push("0", |p| A::map::<From, To, O>(&from.0, op, p))?;
         let b = path.push("1", |p| B::map::<From, To, O>(&from.1, op, p))?;
         Ok((a, b))
@@ -208,7 +209,7 @@ impl<A: Transfer, B: Transfer> Transfer for (A, B) {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             A::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;
@@ -219,7 +220,7 @@ impl<A: Transfer, B: Transfer> Transfer for (A, B) {
 }
 
 impl<A: Load, B: Load, C: Load> Load for (A, B, C) {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let a = children.ask(l.field("0", "", A::load))?;
@@ -240,7 +241,7 @@ impl<A: Transfer, B: Transfer, C: Transfer> Transfer for (A, B, C) {
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let a = path.push("0", |p| A::map::<From, To, O>(&from.0, op, p))?;
         let b = path.push("1", |p| B::map::<From, To, O>(&from.1, op, p))?;
         let c = path.push("2", |p| C::map::<From, To, O>(&from.2, op, p))?;
@@ -252,7 +253,7 @@ impl<A: Transfer, B: Transfer, C: Transfer> Transfer for (A, B, C) {
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             A::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;
@@ -266,7 +267,7 @@ impl<A: Transfer, B: Transfer, C: Transfer> Transfer for (A, B, C) {
 }
 
 impl<A: Load, B: Load, C: Load, D: Load> Load for (A, B, C, D) {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let a = children.ask(l.field("0", "", A::load))?;
@@ -288,7 +289,7 @@ impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer> Transfer for (A, B, C, 
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let a = path.push("0", |p| A::map::<From, To, O>(&from.0, op, p))?;
         let b = path.push("1", |p| B::map::<From, To, O>(&from.1, op, p))?;
         let c = path.push("2", |p| C::map::<From, To, O>(&from.2, op, p))?;
@@ -301,7 +302,7 @@ impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer> Transfer for (A, B, C, 
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             A::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;
@@ -318,7 +319,7 @@ impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer> Transfer for (A, B, C, 
 }
 
 impl<A: Load, B: Load, C: Load, D: Load, E: Load> Load for (A, B, C, D, E) {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let a = children.ask(l.field("0", "", A::load))?;
@@ -341,7 +342,7 @@ impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer> Transfer f
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let a = path.push("0", |p| A::map::<From, To, O>(&from.0, op, p))?;
         let b = path.push("1", |p| B::map::<From, To, O>(&from.1, op, p))?;
         let c = path.push("2", |p| C::map::<From, To, O>(&from.2, op, p))?;
@@ -355,7 +356,7 @@ impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer> Transfer f
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             A::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;
@@ -375,7 +376,7 @@ impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer> Transfer f
 }
 
 impl<A: Load, B: Load, C: Load, D: Load, E: Load, F: Load> Load for (A, B, C, D, E, F) {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let a = children.ask(l.field("0", "", A::load))?;
@@ -401,7 +402,7 @@ impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer, F: Transfe
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let a = path.push("0", |p| A::map::<From, To, O>(&from.0, op, p))?;
         let b = path.push("1", |p| B::map::<From, To, O>(&from.1, op, p))?;
         let c = path.push("2", |p| C::map::<From, To, O>(&from.2, op, p))?;
@@ -416,7 +417,7 @@ impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer, F: Transfe
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("0", |p| {
             A::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
         })?;

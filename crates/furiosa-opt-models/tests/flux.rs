@@ -8,8 +8,8 @@ mod common;
 use std::io::ErrorKind;
 
 use furiosa_opt_kernels::models::diffusion::flux;
-use furiosa_opt_models::checkpoint::config::Family;
-use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
+use furiosa_opt_models::config::Family;
+use furiosa_opt_models::{Decoder, Error, Storage, decoder};
 
 use common::Published;
 
@@ -27,7 +27,7 @@ const FLUX_1_SCHNELL: Published = Published::new(
 #[test]
 fn flux_is_refused_until_its_root_exists() {
     match Decoder::<Storage>::open(&FLUX_1_SCHNELL.checkpoint(), decoder::Options::new()) {
-        Err(LoadError::Unsupported { name, reason }) => {
+        Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, "FluxTransformer2DModel");
             assert_eq!(reason, "no model type is implemented");
         }
