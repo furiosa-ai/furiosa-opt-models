@@ -8,12 +8,14 @@ from pydantic import ValidationError
 from furiosa_opt_scheduler.cli import ExitCode, run_cli
 from furiosa_opt_scheduler.ir import mapping as mp
 from furiosa_opt_scheduler.ir.graph import Graph
-from furiosa_opt_scheduler.ir.plan import Method, Plan, PlanError, Undecided
+from furiosa_opt_scheduler.ir.plan import Method, Partition, Plan, PlanError, Undecided
 from furiosa_opt_scheduler.ir.work import MemorySpace
 from furiosa_opt_scheduler.optimization.csp.partition import Arc, partition
 from furiosa_opt_scheduler.search.certificate import Certificate
 from furiosa_opt_scheduler.search.curve import Curve
 from furiosa_opt_scheduler.search.solve import solve
+from furiosa_opt_scheduler.search.space.domain import Domain
+from furiosa_opt_scheduler.search.space.sequence import sequences
 from furiosa_opt_scheduler.search.synthesis import synthesize
 
 
@@ -43,6 +45,20 @@ def test_ready_orders() -> None:
         ["left", "right", "join"],
         ["right", "left", "join"],
     ]
+
+
+def test_vector_choices() -> None:
+    """Independent vector operations admit the Cartesian product of their legal contexts."""
+    graph = Graph.model_validate_json(diamond().replace("bf16", "f32").replace("128", "8192"))
+    plan = graph.bind({})
+    part = Partition(cluster={"rows": 2}, slice={"rows": 256})
+    tensors = tuple(
+        t.model_copy(update={"memory": MemorySpace.DM, "partitions": (part,)}) for t in plan.tensors
+    )
+    domain = Domain.of(plan.model_copy(update={"tensors": tensors}))
+    pairs = {(a.op.method, b.op.method) for a, b in sequences(list(domain.rows[:2]))}
+    assert pairs == {(a, b) for a in (Method.MAIN, Method.SUB) for b in (Method.MAIN, Method.SUB)}
+    assert all(row.resources.sub >= 4.096 for row in domain.rows[0] if row.op.method == Method.SUB)
 
 
 @pytest.mark.parametrize("rows, split", [(512, False), (2048, True)])

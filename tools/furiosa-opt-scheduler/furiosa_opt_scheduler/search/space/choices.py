@@ -246,6 +246,7 @@ class Choices:
                             inter_slice=inter,
                             linear_stages=op.linear,
                             sfu_ops=op.sfu,
+                            fetch_bytes=max((p.per_slice for p in inputs if p.dm), default=0),
                             commit_bytes=out.per_slice
                             if out.memory != Mem.HBM
                             else out.volume // slices,
