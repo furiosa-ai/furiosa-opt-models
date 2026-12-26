@@ -14,7 +14,6 @@ use super::scalar::Value;
 use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 /// `value` and its live rows: `rows` rows from row `start` of an envelope of `R` rows, never past
 /// it. A leaf computes those rows of `value`; a row outside them is padding nothing reads.
@@ -159,11 +158,10 @@ impl<R: AxisName, First: AxisName, Last: AxisName, Step: AxisName, B: AxisName>
     PrefixPlan<(), R, ExtentRange<First, Last, Step>, B>
 {
     /// Refuse work outside the fixed extent set before allocating device metadata.
-    pub fn new(prefix: BlockPrefix<(), R, B>) -> io::Result<Self> {
+    pub fn new(prefix: BlockPrefix<(), R, B>) -> Result<Self, crate::Error> {
         const { assert!(ExtentRange::<First, Last, Step>::fits::<R, B>()) };
         if !ExtentRange::<First, Last, Step>::contains(prefix.rows()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(crate::Error::Invalid(
                 "prefix work is not one of the fixed extents",
             ));
         }
@@ -217,11 +215,13 @@ pub struct PrefixInputs<R, G, B, Chips: M> {
 
 impl<R: AxisName, G, B: AxisName, Chips: M> PrefixInputs<R, G, B, Chips> {
     /// Upload the checked block count once; its immutable owner must outlive every reader.
-    pub async fn upload(device: &mut Device, plan: &PrefixPlan<(), R, G, B>) -> io::Result<Self> {
+    pub async fn upload(
+        device: &mut Device,
+        plan: &PrefixPlan<(), R, G, B>,
+    ) -> Result<Self, crate::Error> {
         let count = HostTensor::<i32, m![1]>::from_vec([plan.prefix.blocks() as i32])
             .to_hbm::<Chips, m![1]>(&mut device.pdma)
-            .await
-            .map_err(io::Error::other)?;
+            .await?;
         Ok(PrefixInputs {
             count,
             shape: PhantomData,
@@ -527,11 +527,10 @@ pub(crate) mod tests {
             let error = PrefixPlan::<(), C, G, Rows<256>>::new(prefix)
                 .err()
                 .unwrap();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(
-                error.to_string(),
-                "prefix work is not one of the fixed extents"
-            );
+            assert!(matches!(
+                error,
+                crate::Error::Invalid("prefix work is not one of the fixed extents")
+            ));
         }
     }
 

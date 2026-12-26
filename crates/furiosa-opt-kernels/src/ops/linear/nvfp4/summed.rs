@@ -220,7 +220,6 @@ mod tests {
     use crate::tensor::parallel::Chip;
     use crate::tensor::quant::BlockScaled;
     use crate::tensor::quant::nvfp4::{Scales, Summed, W4A16};
-    use core::marker::PhantomData;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::iter;
@@ -281,24 +280,23 @@ mod tests {
                     .sum()
             })
             .collect();
-        let linear: Coded<I, O> = BlockScaled {
-            weight: HostTensor::<f4e2m1, m![O, I]>::from_vec(codes)
+        let linear = Coded::<I, O>::new(
+            HostTensor::<f4e2m1, m![O, I]>::from_vec(codes)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            weight_scale: HostTensor::<f8e4m3, Scales<I, O>>::from_vec(scales)
+            HostTensor::<f8e4m3, Scales<I, O>>::from_vec(scales)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            contract: Summed {
+            Summed {
                 input: W4A16,
                 global: HostTensor::<f32, m![1 # 8]>::from_vec(iter::once(global).chain([0.0; 7]))
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap(),
             },
-            shape: PhantomData,
-        };
+        );
         let input = HostTensor::<bf16, m![I]>::from_vec(row)
             .to_hbm(&mut device.pdma)
             .await

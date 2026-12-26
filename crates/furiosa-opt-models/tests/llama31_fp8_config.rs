@@ -1,6 +1,5 @@
 //! Native token-dynamic FP8 selection from the checkpoint declaration, without a device.
-use furiosa_opt_models::{Checkpoint, Decoder, Storage, decoder};
-use safetensors::Dtype;
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Storage, decoder};
 use serde_json::{Value, json};
 
 fn source(mutate: impl FnOnce(&mut Value)) -> Checkpoint {

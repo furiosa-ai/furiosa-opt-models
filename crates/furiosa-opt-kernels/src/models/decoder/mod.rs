@@ -36,7 +36,7 @@ pub use catalog::{
 };
 use furiosa_opt_std::prelude::*;
 use std::fmt::Debug;
-use std::{io, marker::PhantomData};
+use std::marker::PhantomData;
 #[doc(hidden)]
 pub use step::{
     Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Selection, Selections,
@@ -151,7 +151,7 @@ pub trait Query: 'static {
 
     /// The parameter of a checkpoint that declares `temperature`; a temperature the op does not
     /// read, or a missing one it does, is refused.
-    fn bind(temperature: Option<Temperature>) -> io::Result<Self::Parameter>;
+    fn bind(temperature: Option<Temperature>) -> Result<Self::Parameter, crate::Error>;
 }
 
 impl Query for () {
@@ -159,13 +159,12 @@ impl Query for () {
 
     type Parameter = ();
 
-    fn bind(temperature: Option<Temperature>) -> io::Result<()> {
+    fn bind(temperature: Option<Temperature>) -> Result<(), crate::Error> {
         match temperature {
             None => Ok(()),
-            Some(temperature) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("found query temperature {temperature:?}, compiled unscaled queries"),
-            )),
+            Some(temperature) => Err(crate::Error::Unsupported(format!(
+                "found query temperature {temperature:?}, compiled unscaled queries"
+            ))),
         }
     }
 }
@@ -175,11 +174,10 @@ impl Query for QueryScale {
 
     type Parameter = Temperature;
 
-    fn bind(temperature: Option<Temperature>) -> io::Result<Temperature> {
+    fn bind(temperature: Option<Temperature>) -> Result<Temperature, crate::Error> {
         temperature.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "found no query temperature, compiled queries that scale by one",
+            crate::Error::Unsupported(
+                "found no query temperature, compiled queries that scale by one".into(),
             )
         })
     }

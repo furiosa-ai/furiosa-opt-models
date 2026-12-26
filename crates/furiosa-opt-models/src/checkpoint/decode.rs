@@ -12,11 +12,10 @@ use furiosa_opt_std::prelude::{
 };
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
-use safetensors::tensor::TensorView;
 
 use super::{Checkpoint, Loader};
 use crate::Error;
-use crate::tensor::{Dtype, Source, dtype};
+use crate::tensor::{Dtype, Source, TensorView, dtype};
 
 const CHUNK_BYTES: usize = 1 << 20;
 

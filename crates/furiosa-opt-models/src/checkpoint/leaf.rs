@@ -393,7 +393,10 @@ impl<'a> LeafOp<'a, Storage, Hbm> for StorageToHbm<'_> {
             let mut slice = stacked_slice::<D, C, S>(&backing, layer, bytes, &layer_path)?;
             source.write_hbm(&mut slice, self.device, &layer_path)?;
         }
-        Ok(StackedTensor::from_backing(backing))
+        StackedTensor::try_from(backing).map_err(|source| Error::Device {
+            path: path.join(),
+            source,
+        })
     }
 }
 
@@ -438,7 +441,10 @@ impl<'a> LeafOp<'a, Host, Hbm> for HostToHbm<'_> {
             let mut slice = stacked_slice::<D, C, S>(&backing, layer, bytes, &layer_path)?;
             write_hbm(host, &mut slice, self.device, &layer_path)?;
         }
-        Ok(StackedTensor::from_backing(backing))
+        StackedTensor::try_from(backing).map_err(|source| Error::Device {
+            path: path.join(),
+            source,
+        })
     }
 }
 
@@ -537,9 +543,12 @@ impl<'a> LeafOp<'a, Hbm, Hbm> for CloneHbmOp {
     fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
         &mut self,
         from: &'a StackedTensor<D, C, S, N>,
-        _: &Path,
+        path: &Path,
     ) -> Result<StackedTensor<D, C, S, N>, Error> {
-        Ok(StackedTensor::from_backing(from.backing()))
+        StackedTensor::try_from(from.backing()).map_err(|source| Error::Device {
+            path: path.join(),
+            source,
+        })
     }
 }
 
@@ -609,7 +618,10 @@ impl<'a> PatchOp<'a, Hbm, Delta> for ReplaceHbm<'_> {
                 }
             }
         }
-        *target = StackedTensor::from_backing(backing);
+        *target = StackedTensor::try_from(backing).map_err(|source| Error::Device {
+            path: path.join(),
+            source,
+        })?;
         Ok(())
     }
 }

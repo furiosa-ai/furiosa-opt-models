@@ -1572,7 +1572,7 @@ mod tests {
             for name in names {
                 let bytes = vec![0; 2];
                 source
-                    .insert(name, safetensors::Dtype::BF16, &[1], bytes)
+                    .insert(name, crate::Dtype::BF16, &[1], bytes)
                     .unwrap();
             }
             matchers::base::<qwen3::Size<"0.6B">, form::Affine>(&source)

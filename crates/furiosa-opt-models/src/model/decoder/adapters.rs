@@ -143,7 +143,7 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
         })
     };
     let mut pairs: BTreeMap<String, [bool; 2]> = BTreeMap::new();
-    for (module, at) in checkpoint.names().iter().filter_map(|name| factor(name)) {
+    for (module, at) in checkpoint.names().filter_map(factor) {
         pairs.entry(module).or_default()[at] = true;
     }
     let missing: Vec<String> = pairs
@@ -161,12 +161,12 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
     }
     let mut out = Checkpoint::default();
     for name in checkpoint.names() {
-        let view = checkpoint.get(&name).expect("a name the checkpoint lists");
-        let (dtype, data) = match factor(&name) {
+        let view = checkpoint.get(name).expect("a name the checkpoint lists");
+        let (dtype, data) = match factor(name) {
             None => (view.dtype(), view.data().to_vec()),
             Some((_, at)) => {
                 let invalid = |reason: String| Error::InvalidData {
-                    name: name.clone(),
+                    name: name.into(),
                     reason,
                 };
                 let shape = view.shape();
@@ -190,7 +190,7 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
                 (Dtype::F32, bytes.collect())
             }
         };
-        out.insert(&name, dtype, view.shape(), data)
+        out.insert(name, dtype, view.shape(), data)
             .expect("each name once, its bytes filling its shape");
     }
     Ok(out)

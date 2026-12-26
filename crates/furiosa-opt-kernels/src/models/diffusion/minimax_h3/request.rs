@@ -157,7 +157,7 @@ impl<R: AxisName, K: AxisName> BlockPlan<R, K> {
                 "work must consist of whole projection blocks",
             )
         })?;
-        let prefix = PrefixPlan::new(prefix)?;
+        let prefix = PrefixPlan::new(prefix).map_err(crate::Error::into_io)?;
         let keys = Keys::try_from_runs(
             0..plan.query_rows(),
             plan.key_runs().map(|run| (run.source(), run.destination())),
@@ -192,7 +192,9 @@ impl<R: AxisName, K: AxisName> BlockPlan<R, K> {
     pub async fn upload(&self, device: &mut Device) -> io::Result<BlockInputs<R, K>> {
         let spans = SpanInputs::upload(device, &self.spans).await?;
         let keys = PackInputs::upload(device, &self.keys).await?;
-        let blocks = PrefixInputs::upload(device, &self.prefix).await?;
+        let blocks = PrefixInputs::upload(device, &self.prefix)
+            .await
+            .map_err(crate::Error::into_io)?;
         Ok(BlockInputs {
             spans,
             blocks,

@@ -598,7 +598,10 @@ pub mod mistral {
             } = decoder.rotary;
             let frequencies = spectrum.bind::<<First<G> as Attention>::Head, Rotated<G>>()?;
             let query = Q::bind(temperature).map_err(|error| {
-                io::Error::new(error.kind(), format!("{}: {error}", scaling::TEMPERATURE))
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("{}: {error}", scaling::TEMPERATURE),
+                )
             })?;
             let quantization = decoder.quantization_config;
             match (F::REQUIREMENT, &quantization) {

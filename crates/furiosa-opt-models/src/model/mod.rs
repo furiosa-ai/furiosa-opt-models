@@ -17,7 +17,6 @@ use crate::Error;
 use furiosa_opt_kernels::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend, device};
 use furiosa_opt_std::runtime::DeviceOutput;
-use std::io;
 use std::sync::Arc;
 
 // --8<-- [start:entry]
@@ -52,20 +51,15 @@ impl<T> HbmWeights<T> {
         }
     }
 
-    fn check(&self) -> Result<&T, ()> {
-        (!self.poisoned).then_some(&self.inner).ok_or(())
-    }
-
-    pub(crate) fn check_load(&self) -> Result<&T, Error> {
-        self.check().map_err(|()| Error::Device {
-            path: "weights".into(),
-            source: furiosa_opt_std::Error::Poisoned,
-        })
-    }
-
-    pub(crate) fn check_io(&self) -> io::Result<&T> {
-        self.check()
-            .map_err(|()| io::Error::other("HBM weights are poisoned after a failed overwrite"))
+    /// The weights, refused once a failed overwrite may have torn them.
+    pub(crate) fn check(&self) -> Result<&T, Error> {
+        if self.poisoned {
+            return Err(Error::Device {
+                path: "weights".into(),
+                source: furiosa_opt_std::Error::Poisoned,
+            });
+        }
+        Ok(&self.inner)
     }
 
     pub(crate) fn replace(
@@ -73,7 +67,7 @@ impl<T> HbmWeights<T> {
         build: impl FnOnce(&T) -> Result<T, Error>,
     ) -> Result<Self, Error> {
         Ok(Self {
-            inner: build(self.check_load()?)?,
+            inner: build(self.check()?)?,
             ownership: Arc::clone(&self.ownership),
             poisoned: false,
         })
@@ -83,7 +77,7 @@ impl<T> HbmWeights<T> {
         &mut self,
         write: impl FnOnce(&mut T) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        self.check_load()?;
+        self.check()?;
         if Arc::strong_count(&self.ownership) > 1 {
             return Err(Error::InvalidData {
                 name: "weights".into(),
@@ -231,7 +225,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(*parent.check_load().unwrap(), 1);
+        assert_eq!(*parent.check().unwrap(), 1);
 
         let mut child = parent.replace(|&writes| Ok(writes)).unwrap();
         let mut touched = false;
@@ -269,7 +263,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(*grandchild.check_load().unwrap(), 2);
+        assert_eq!(*grandchild.check().unwrap(), 2);
     }
 
     /// Any error returned by `HbmWeights::overwrite` poisons all later operations so torn HBM
@@ -278,19 +272,12 @@ mod tests {
     fn poisons_hbm_weights_on_any_overwrite_error() {
         let check_poisoned = |weights: &mut HbmWeights<usize>| {
             assert!(matches!(
-                weights.check_load(),
+                weights.check(),
                 Err(Error::Device {
                     source: furiosa_opt_std::Error::Poisoned,
                     ..
                 })
             ));
-            assert!(
-                weights
-                    .check_io()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("poisoned")
-            );
             let mut ran = false;
             assert!(matches!(
                 weights.replace(|_| {

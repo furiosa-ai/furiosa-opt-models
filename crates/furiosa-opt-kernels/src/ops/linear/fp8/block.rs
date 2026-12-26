@@ -393,18 +393,18 @@ pub(super) mod tests {
         weight: &[f8e4m3],
         grid: &[f32],
     ) -> Vec<f32> {
-        let linear: BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chip> = BlockScaled {
-            weight: HostTensor::<f8e4m3, m![O, I]>::from_vec(weight.to_vec())
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap(),
-            weight_scale: HostTensor::<f32, Scales<I, O>>::from_vec(layout::<I, O>(grid))
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap(),
-            contract: fp8::Block,
-            shape: PhantomData,
-        };
+        let linear: BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chip> =
+            BlockScaled::new(
+                HostTensor::<f8e4m3, m![O, I]>::from_vec(weight.to_vec())
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap(),
+                HostTensor::<f32, Scales<I, O>>::from_vec(layout::<I, O>(grid))
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap(),
+                fp8::Block,
+            );
         let input = HostTensor::<bf16, m![I]>::from_vec(input.to_vec())
             .to_hbm(&mut device.pdma)
             .await

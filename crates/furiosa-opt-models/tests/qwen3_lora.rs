@@ -135,8 +135,12 @@ impl Peft {
             tensors.push((name("lora_A"), vec![rank, a.len() / rank], bytes(a)));
             tensors.push((name("lora_B"), vec![b.len() / rank, rank], bytes(b)));
         }
-        let views = (tensors.iter())
-            .map(|(name, shape, data)| (name, TensorView::new(Dtype::F32, shape.clone(), data)));
+        let views = (tensors.iter()).map(|(name, shape, data)| {
+            (
+                name,
+                TensorView::new(safetensors::Dtype::F32, shape.clone(), data),
+            )
+        });
         let views: Vec<_> = views.map(|(name, view)| (name, view.unwrap())).collect();
         let file = directory.join("adapter_model.safetensors");
         std::fs::write(file, safetensors::serialize(views, &None).unwrap()).unwrap();
@@ -151,7 +155,7 @@ impl Peft {
         std::fs::write(directory.join("config.json"), base.config().to_string()).unwrap();
         let mut merged = Checkpoint::open(directory, None).unwrap();
         for name in base.names() {
-            let stored = base.tensor(&name).unwrap();
+            let stored = base.tensor(name).unwrap();
             let values = stored.bytes().unwrap();
             let module = name.strip_suffix(".weight");
             let update = (self.factors.iter()).find(|(path, _)| Some(path.as_str()) == module);
@@ -178,7 +182,7 @@ impl Peft {
                 }
             };
             merged
-                .insert(&name, stored.dtype(), stored.shape(), data)
+                .insert(name, stored.dtype(), stored.shape(), data)
                 .unwrap();
         }
         merged

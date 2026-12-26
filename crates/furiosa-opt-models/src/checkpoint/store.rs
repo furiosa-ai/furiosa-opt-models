@@ -16,11 +16,11 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 use safetensors::SafeTensors;
-use safetensors::tensor::{Metadata, TensorView};
+use safetensors::tensor::Metadata;
 
 use super::{Load, Loader, Quantization};
 use crate::Error;
-use crate::tensor::{Dtype, Storage, Tensor};
+use crate::tensor::{Dtype, Storage, Tensor, TensorView};
 
 /// Tensors by name and the config of one model or pipeline. Stage 1 parses it into validated lazy
 /// [`Storage`] or [`Delta`](crate::tensor::Delta) leaves without copying bytes or touching a
@@ -61,16 +61,32 @@ impl Checkpoint {
             let mapped = file.tensors().into_iter().map(|(name, view)| {
                 let start = view.data().as_ptr().addr() - mapping.as_ptr().addr();
                 let stored = Tensor::<Storage>::from_mapped(
-                    view.dtype(),
+                    Dtype::from_safetensors(view.dtype())?,
                     view.shape().to_vec(),
                     mapping.clone(),
                     start..start + view.data().len(),
                 );
-                (name, stored)
+                Ok((name, stored))
             });
-            Ok(mapped.collect())
+            mapped.collect()
         })
         .map_err(Error::Io)
+    }
+
+    /// [`Checkpoint::open`] with `config_json`, when given, parsed as the JSON Python's `json`
+    /// writes, whose infinite floats are bare `Infinity`.
+    pub fn open_with_json(
+        directory: impl AsRef<Path>,
+        config_json: Option<&[u8]>,
+    ) -> Result<Self, Error> {
+        let config = config_json
+            .map(Self::parse_config)
+            .transpose()
+            .map_err(|error| Error::InvalidData {
+                name: "config".into(),
+                reason: error.to_string(),
+            })?;
+        Self::open(directory, config)
     }
 
     /// An in-memory checkpoint built from validated stored [`Tensor`]s, with no config.
@@ -118,10 +134,10 @@ impl Checkpoint {
             let header: Metadata = serde_json::from_slice(&header)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             let declared = header.tensors().into_iter().map(|(name, info)| {
-                let stored = Tensor::<Storage>::declared(info.dtype, info.shape.clone());
-                (name, stored)
+                let dtype = Dtype::from_safetensors(info.dtype)?;
+                Ok((name, Tensor::<Storage>::declared(dtype, info.shape.clone())))
             });
-            Ok(declared.collect())
+            declared.collect()
         })
         .map_err(Error::Io)
     }
@@ -201,8 +217,8 @@ impl Checkpoint {
     }
 
     /// The names of every tensor, in order.
-    pub fn names(&self) -> Vec<String> {
-        self.tensors.keys().cloned().collect()
+    pub fn names(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        self.tensors.keys().map(String::as_str)
     }
 
     /// Whether the checkpoint holds a tensor `name`.
@@ -289,8 +305,7 @@ impl Checkpoint {
 
     /// `bytes` parsed as a config, the JSON Python's `json` writes, which spells an infinite float
     /// as a bare `Infinity` or `-Infinity` outside strings; a bare `NaN` stays refused.
-    #[doc(hidden)]
-    pub fn parse_config(bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
+    pub(crate) fn parse_config(bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
         let mut normalized = Vec::with_capacity(bytes.len());
         let (mut quoted, mut escaped, mut boundary, mut index) = (false, false, true, 0);
         while index < bytes.len() {
@@ -353,13 +368,11 @@ impl Checkpoint {
             name: name.into(),
             reason,
         };
-        TensorView::new(dtype, shape.to_vec(), &data)
+        let stored = Tensor::<Storage>::from_bytes(dtype, shape.to_vec(), data)
             .map_err(|error| invalid(error.to_string()))?;
         if self.tensors.contains_key(name) {
             return Err(invalid("already in the checkpoint".into()));
         }
-        let range = 0..data.len();
-        let stored = Tensor::<Storage>::from_mapped(dtype, shape.to_vec(), Arc::new(data), range);
         self.tensors.insert(name.into(), stored);
         Ok(())
     }

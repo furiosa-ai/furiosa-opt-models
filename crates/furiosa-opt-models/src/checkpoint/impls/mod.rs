@@ -372,7 +372,7 @@ where
                 Ok(reader()?.into_iter().map(quant::round_f32).collect())
             }))
         })
-        .map(|tensor| Self(tensor, PhantomData))
+        .map(Self::new)
     }
 
     fn load_const(
@@ -385,7 +385,7 @@ where
                 Ok(reader()?.into_iter().map(quant::round_f32).collect())
             }))
         })
-        .map(|tensor| Self(tensor, PhantomData))
+        .map(Self::new)
     }
 }
 
@@ -402,7 +402,7 @@ where
             let reader = parse(l)?;
             Ok(Arc::new(move || Ok(quant::round_host(reader()?))))
         })
-        .map(|tensor| Self(tensor, PhantomData))
+        .map(Self::new)
     }
 
     fn load_const(
@@ -413,7 +413,7 @@ where
             let reader = build(l)?;
             Ok(Arc::new(move || Ok(quant::round_host(reader()?))))
         })
-        .map(|tensor| Self(tensor, PhantomData))
+        .map(Self::new)
     }
 }
 

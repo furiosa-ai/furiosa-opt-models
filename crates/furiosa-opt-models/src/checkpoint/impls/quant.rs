@@ -90,12 +90,7 @@ impl<
             <HbmTensor<S, Chips, B> as Transfer>::map::<From, To, O>(&from.weight_scale, op, p)
         })?;
         let contract = path.push("contract", |p| C::map::<From, To, O>(&from.contract, op, p))?;
-        Ok(BlockScaled {
-            weight,
-            weight_scale,
-            contract,
-            shape: PhantomData,
-        })
+        Ok(BlockScaled::new(weight, weight_scale, contract))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
@@ -156,12 +151,7 @@ impl<
             )
         })?;
         let contract = path.push("contract", |p| C::map::<From, To, O>(&from.contract, op, p))?;
-        Ok(BlockScaled {
-            weight,
-            weight_scale,
-            contract,
-            shape: PhantomData,
-        })
+        Ok(BlockScaled::new(weight, weight_scale, contract))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
@@ -220,12 +210,7 @@ where
                     <X::Tensor<f32, Chips, m![Out, 1 # 8]> as Load>::load,
                 ))?;
                 let (weight, weight_scale) = children.node(weight.zip(weight_scale))?;
-                Ok(Self {
-                    weight,
-                    weight_scale,
-                    contract: (),
-                    shape: PhantomData,
-                })
+                Ok(Self::new(weight, weight_scale, ()))
             }
             Some(_) => {
                 let (weight, weight_scale) = load_pair(l, |l| {
@@ -237,12 +222,7 @@ where
                         ready_vec::<f32, m![{ Chips }, { m![Out, 1 # 8] }]>(scales.into_vec()),
                     ))
                 })?;
-                Ok(Self {
-                    weight,
-                    weight_scale,
-                    contract: (),
-                    shape: PhantomData,
-                })
+                Ok(Self::new(weight, weight_scale, ()))
             }
         })
     }
@@ -330,12 +310,7 @@ where
             )),
         ))
     })?;
-    Ok(BlockScaled {
-        weight,
-        weight_scale,
-        contract: (),
-        shape: PhantomData,
-    })
+    Ok(BlockScaled::new(weight, weight_scale, ()))
 }
 
 fn fp8_block_scales<In: AxisName, Out: AxisName, C: M + 'static>(
@@ -371,12 +346,7 @@ where
                 load_host(l, fp8_block_scales::<In, Out, Chips>)
             }))?;
             let (weight, weight_scale) = children.node(weight.zip(weight_scale))?;
-            Ok(Self {
-                weight,
-                weight_scale,
-                contract: fp8::Block,
-                shape: PhantomData,
-            })
+            Ok(Self::new(weight, weight_scale, fp8::Block))
         })
     }
 }
@@ -412,12 +382,7 @@ where
         let contract = children.ask(l.field("contract", "", C::load))?;
         let ((weight, weight_scale), contract) =
             children.node(weight.zip(weight_scale).zip(contract))?;
-        Ok(BlockScaled {
-            weight,
-            weight_scale,
-            contract,
-            shape: PhantomData,
-        })
+        Ok(BlockScaled::new(weight, weight_scale, contract))
     })
 }
 
@@ -1543,7 +1508,7 @@ where
                     Ok(round_host(host))
                 }))
             })?;
-            Ok(Self(tensor, PhantomData))
+            Ok(Self::new(tensor))
         })
     }
 }
@@ -1559,7 +1524,7 @@ impl<C: M + 'static, S: M + 'static, E: M + 'static> Transfer for Bf16Rounded<C,
         let tensor = path.push("0", |p| {
             <HbmTensor<f32, C, E> as Transfer>::map::<From, To, O>(&from.0, op, p)
         })?;
-        Ok(Bf16Rounded(tensor, PhantomData))
+        Ok(Bf16Rounded::new(tensor))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
@@ -1592,7 +1557,7 @@ impl<C: M + 'static, S: M + 'static, E: M + 'static, const N: usize> Transfer
         let tensor = path.push("0", |p| {
             <StackedTensor<f32, C, E, N> as Transfer>::map::<From, To, O>(&from.0, op, p)
         })?;
-        Ok(Bf16Rounded(tensor, PhantomData))
+        Ok(Bf16Rounded::new(tensor))
     }
 
     fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(

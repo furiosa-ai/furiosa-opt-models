@@ -10,9 +10,8 @@ mod common;
 use std::io;
 
 use furiosa_opt_kernels::models::decoder::mamba::Size;
-use furiosa_opt_models::Error;
 use furiosa_opt_models::config::Family;
-use safetensors::Dtype;
+use furiosa_opt_models::{Dtype, Error};
 use serde_json::json;
 
 use common::{Published, parse, refuses_by_difference, size};

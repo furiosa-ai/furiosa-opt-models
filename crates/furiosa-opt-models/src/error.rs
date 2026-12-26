@@ -37,6 +37,25 @@ impl From<io::Error> for Error {
     }
 }
 
+/// Keeps each cause's class: invalid input, an unserved request, or a device failure.
+impl From<furiosa_opt_kernels::Error> for Error {
+    fn from(error: furiosa_opt_kernels::Error) -> Self {
+        match error {
+            furiosa_opt_kernels::Error::Invalid(reason) => {
+                Self::Io(io::Error::new(io::ErrorKind::InvalidInput, reason))
+            }
+            furiosa_opt_kernels::Error::Unsupported(reason) => {
+                Self::Io(io::Error::new(io::ErrorKind::Unsupported, reason))
+            }
+            furiosa_opt_kernels::Error::Device(source) => Self::Device {
+                path: "kernel".into(),
+                source,
+            },
+            error => Self::Io(io::Error::other(error)),
+        }
+    }
+}
+
 impl Error {
     /// `Missing` of `names`, each once, in the order they were first missed.
     pub fn missing(names: impl IntoIterator<Item = String>) -> Self {

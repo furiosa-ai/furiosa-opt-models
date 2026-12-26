@@ -1,6 +1,5 @@
 //! Registry selection for the pinned NVFP4 checkpoint, without opening a device.
-use furiosa_opt_models::{Checkpoint, Decoder, Error, Storage, decoder};
-use safetensors::Dtype;
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Storage, decoder};
 use serde_json::{Value, json};
 
 fn config() -> Value {

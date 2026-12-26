@@ -4,6 +4,7 @@
 //! - [`Host`] keeps shared, kernel-laid-out host tensors (`Arc<HostTensor<..>>`).
 //! - [`Delta`] keeps optional [`Source`] leaves parsed from a partial update checkpoint.
 //! - [`Tensor`] carries a runtime [`Dtype`] and shape in [`Storage`], [`Host`], or [`Hbm`].
+//! - A read of a stored tensor goes through a [`TensorView`] of its dtype, shape and bytes.
 
 use std::any::TypeId;
 use std::fmt;
@@ -18,14 +19,101 @@ use furiosa_opt_std::prelude::{
     Device, HbmBuffer, HbmTensor, HostBuffer, HostTensor, M, MaterializableScalar, Pair, Scalar,
     bf16, f8e4m3, m,
 };
-pub use safetensors::Dtype;
-use safetensors::tensor::TensorView;
 use tokio::task;
 
 use crate::Error;
 
 type LeafReader<D, C, S> =
     Arc<dyn Fn() -> Result<HostTensor<D, m![{ C }, { S }]>, Error> + Send + Sync>;
+
+/// The type of a tensor's elements, spelled as a safetensors header spells it.
+#[non_exhaustive]
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Dtype {
+    BOOL,
+    U8,
+    I8,
+    U16,
+    I16,
+    U32,
+    I32,
+    U64,
+    I64,
+    F8_E4M3,
+    F8_E5M2,
+    F16,
+    BF16,
+    F32,
+    F64,
+}
+
+impl Dtype {
+    /// Bytes one element spans.
+    pub const fn size(self) -> usize {
+        match self {
+            Self::BOOL | Self::U8 | Self::I8 | Self::F8_E4M3 | Self::F8_E5M2 => 1,
+            Self::U16 | Self::I16 | Self::F16 | Self::BF16 => 2,
+            Self::U32 | Self::I32 | Self::F32 => 4,
+            Self::U64 | Self::I64 | Self::F64 => 8,
+        }
+    }
+
+    /// The element type a safetensors header declares; one this crate does not name is refused.
+    pub(crate) fn from_safetensors(dtype: safetensors::Dtype) -> io::Result<Self> {
+        Ok(match dtype {
+            safetensors::Dtype::BOOL => Self::BOOL,
+            safetensors::Dtype::U8 => Self::U8,
+            safetensors::Dtype::I8 => Self::I8,
+            safetensors::Dtype::U16 => Self::U16,
+            safetensors::Dtype::I16 => Self::I16,
+            safetensors::Dtype::U32 => Self::U32,
+            safetensors::Dtype::I32 => Self::I32,
+            safetensors::Dtype::U64 => Self::U64,
+            safetensors::Dtype::I64 => Self::I64,
+            safetensors::Dtype::F8_E4M3 => Self::F8_E4M3,
+            safetensors::Dtype::F8_E5M2 => Self::F8_E5M2,
+            safetensors::Dtype::F16 => Self::F16,
+            safetensors::Dtype::BF16 => Self::BF16,
+            safetensors::Dtype::F32 => Self::F32,
+            safetensors::Dtype::F64 => Self::F64,
+            dtype => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported dtype {dtype:?}"),
+                ));
+            }
+        })
+    }
+}
+
+/// A stored tensor's values, borrowed with their dtype and shape.
+#[derive(Clone, Debug)]
+pub(crate) struct TensorView<'a> {
+    dtype: Dtype,
+    shape: Vec<usize>,
+    data: &'a [u8],
+}
+
+impl<'a> TensorView<'a> {
+    /// Views little-endian `data`, refused unless it is exactly `shape` elements of `dtype`.
+    pub(crate) fn new(dtype: Dtype, shape: Vec<usize>, data: &'a [u8]) -> Result<Self, Error> {
+        check_size(dtype, &shape, data.len())?;
+        Ok(Self { dtype, shape, data })
+    }
+
+    pub(crate) fn dtype(&self) -> Dtype {
+        self.dtype
+    }
+
+    pub(crate) fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
+    }
+}
 
 /// Validated lazy recipe for one leaf tensor, holding no materialized weight bytes.
 // `pub` because `Storage`'s public `Memory` impl names it; its private module keeps it internal.
@@ -398,6 +486,20 @@ mod tests {
     use furiosa_opt_std::prelude::{HbmBuffer, HostBuffer, Topology};
     use std::io;
     use std::sync::Arc;
+
+    /// Every element type a safetensors header declares keeps its spelling and its width.
+    #[test]
+    fn reads_every_safetensors_dtype() -> io::Result<()> {
+        use safetensors::Dtype::*;
+        for stored in [
+            BOOL, U8, I8, U16, I16, U32, I32, U64, I64, F8_E4M3, F8_E5M2, F16, BF16, F32, F64,
+        ] {
+            let dtype = Dtype::from_safetensors(stored)?;
+            assert_eq!(format!("{dtype:?}"), format!("{stored:?}"));
+            assert_eq!(dtype.size(), stored.size());
+        }
+        Ok(())
+    }
 
     /// A tensor of any memory is refused unless its bytes are exactly its shape's elements, counted
     /// on each chip in HBM; a shape whose byte count overflows is refused too.

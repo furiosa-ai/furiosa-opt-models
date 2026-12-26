@@ -61,18 +61,16 @@ impl Checkpoint {
         config: Option<&Bound<'_, PyAny>>,
     ) -> Result<Self, Error> {
         // Python's `json` spells an infinite float as a bare `Infinity`, as the reader expects.
-        let config = match config {
-            Some(config) => {
-                let text: String = py
-                    .import("json")?
-                    .call_method1("dumps", (config,))?
-                    .extract()?;
-                let parsed = models::Checkpoint::parse_config(text.as_bytes());
-                Some(parsed.map_err(|error| PyValueError::new_err(format!("config: {error}")))?)
-            }
+        let config: Option<String> = match config {
+            Some(config) => py
+                .import("json")?
+                .call_method1("dumps", (config,))?
+                .extract()?,
             None => None,
         };
-        Ok(Self(py.detach(|| models::Checkpoint::open(path, config))?))
+        let config = config.as_deref().map(str::as_bytes);
+        let opened = py.detach(|| models::Checkpoint::open_with_json(path, config));
+        Ok(Self(opened?))
     }
 
     /// Build an in-memory checkpoint from named `Tensor[Storage]` entries, with no config.
@@ -105,7 +103,7 @@ impl Checkpoint {
 
     /// Tensor names in the checkpoint, in order.
     fn keys(&self) -> Vec<String> {
-        self.0.names()
+        self.0.names().map(str::to_owned).collect()
     }
 
     /// Stored tensor named `name`.

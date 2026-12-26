@@ -6,11 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 
 use furiosa_opt_std::prelude::{M, MaterializableScalar};
-use safetensors::tensor::TensorView;
 
 use super::Checkpoint;
 use crate::Error;
-use crate::tensor::{Dtype, Source};
+use crate::tensor::{Dtype, Source, TensorView};
 
 /// One host-only traversal of a [`Checkpoint`]: where it is, what it read, which keys are tied,
 /// and whether absent leaves resolve to `None` (delta mode).
@@ -56,15 +55,15 @@ struct Strict {
 
 impl Strict {
     fn unexpected(self, source: &Checkpoint, read: &[String]) -> Vec<String> {
-        let read: BTreeSet<&String> = read[self.start..].iter().collect();
+        let read: BTreeSet<&str> = read[self.start..].iter().map(String::as_str).collect();
         source
             .names()
-            .into_iter()
             .filter(|name| {
                 Loader::under(name, &self.root)
                     && !read.contains(name)
                     && !self.ignore.iter().any(|prefix| Loader::under(name, prefix))
             })
+            .map(str::to_owned)
             .collect()
     }
 }
@@ -130,10 +129,7 @@ impl<'a> Loader<'a> {
     /// Whether the checkpoint holds any tensor under the current checkpoint name.
     pub(crate) fn has_under(&self) -> bool {
         let prefix = self.name();
-        self.source
-            .names()
-            .iter()
-            .any(|name| Self::under(name, &prefix))
+        self.source.names().any(|name| Self::under(name, &prefix))
     }
 
     /// Runs `visit` one field down: `tree` and `checkpoint` segments, both restored after it.

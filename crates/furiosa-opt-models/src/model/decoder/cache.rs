@@ -32,6 +32,7 @@ pub enum Window {
 }
 
 /// Per-sequence cache addressing for one cache group.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Slot {
     Paged(Vec<u32>),
@@ -262,15 +263,16 @@ impl Cache {
     /// for views of type `V` builds them, and they stay until a call asks for another type.
     pub(super) fn lend<V: Send + 'static>(
         &self,
-        build: impl FnOnce(&[HbmBuffer]) -> io::Result<V>,
-    ) -> io::Result<Lent<'_, V>> {
+        build: impl FnOnce(&[HbmBuffer]) -> Result<V, Error>,
+    ) -> Result<Lent<'_, V>, Error> {
         let mut slot = self.views.lock().unwrap_or_else(PoisonError::into_inner);
         let views = match mem::replace(&mut *slot, Views::Lent) {
             Views::Lent => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "cache is already borrowed",
-                ));
+                )
+                .into());
             }
             Views::Free(views) => views.downcast::<V>().ok(),
             Views::Empty => None,
@@ -409,18 +411,17 @@ mod tests {
     /// The first loan of a type builds its views and later loans borrow them, one at a time; a
     /// loan of another type builds its own in their place.
     #[test]
-    fn lends_its_views_to_one_call_at_a_time() -> io::Result<()> {
+    fn lends_its_views_to_one_call_at_a_time() -> Result<(), Error> {
         let cache = detached();
         let mut lent = cache.lend(|_| Ok(7u8))?;
         *lent += 1;
-        let error = cache
-            .lend(|_| Ok(0u8))
-            .err()
-            .expect("a lent cache is refused");
+        let Some(Error::Io(error)) = cache.lend(|_| Ok(0u8)).err() else {
+            panic!("a lent cache is refused");
+        };
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(error.to_string(), "cache is already borrowed");
         drop(lent);
-        let built = |_: &[HbmBuffer]| -> io::Result<u8> { unreachable!("the views exist") };
+        let built = |_: &[HbmBuffer]| -> Result<u8, Error> { unreachable!("the views exist") };
         assert_eq!(*cache.lend(built)?, 8);
         assert_eq!(*cache.lend(|_| Ok(3u16))?, 3);
         assert_eq!(*cache.lend(|_| Ok(1u8))?, 1);

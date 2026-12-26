@@ -889,12 +889,7 @@ where
             let contract = children.ask(l.field("contract", "", Scales::<X>::load))?;
             let ((weight, weight_scale), contract) =
                 children.node(weight.zip(weight_scale).zip(contract))?;
-            Ok(BlockScaled {
-                weight,
-                weight_scale,
-                contract,
-                shape: PhantomData,
-            })
+            Ok(BlockScaled::new(weight, weight_scale, contract))
         })
     }
 }

@@ -160,7 +160,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::ops::pointwise::cast::Finite;
     use crate::tensor::quant::nvfp4::Scale;
-    use core::marker::PhantomData;
     use furiosa_opt_std::runtime::launch;
     use std::iter;
 
@@ -261,21 +260,20 @@ pub(crate) mod tests {
         input: A,
         output: f32,
     ) -> BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A>> {
-        BlockScaled {
-            weight: HostTensor::<f4e2m1, m![O, I]>::from_vec(codes.to_vec())
+        BlockScaled::new(
+            HostTensor::<f4e2m1, m![O, I]>::from_vec(codes.to_vec())
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            weight_scale: HostTensor::<f8e4m3, Scales<I, O>>::from_vec(scales.to_vec())
+            HostTensor::<f8e4m3, Scales<I, O>>::from_vec(scales.to_vec())
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            contract: Late {
+            Late {
                 input,
                 output: scalar(device, output).await,
             },
-            shape: PhantomData,
-        }
+        )
     }
 
     async fn run<I: AxisName, O: AxisName>(

@@ -24,8 +24,7 @@ mod kinds;
 pub use crate::checkpoint::Quantization;
 pub use adapters::{Adapter, Loader, SLOTS};
 pub use cache::{Cache, Group, Kind, Pool, Spec};
-pub use furiosa_opt_kernels::modules::lora::RANK;
-pub use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
+pub use furiosa_opt_kernels::models::decoder::{RANK, Tiling};
 pub use kinds::{CausalLM, Classifier};
 
 use adapters::Binding;
@@ -127,6 +126,7 @@ pub struct Override {
 }
 
 /// Flat batch input: token IDs, token IDs with multimodal overrides, or raw embeddings.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Input {
     Ids(Tensor<Hbm>),
@@ -138,6 +138,7 @@ pub enum Input {
 }
 
 /// Flat position specification across a batch's appended tokens.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub enum Position {
     #[default]
@@ -146,6 +147,7 @@ pub enum Position {
 }
 
 /// Attention visibility mask for a sequence's appended rows.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub enum Mask {
     #[default]
@@ -269,7 +271,7 @@ where
                 })?
             }
             (DecoderState::Hbm(weights), Some(device)) => {
-                checkpoint::download::<D>(weights.check_load()?, device)?
+                checkpoint::download::<D>(weights.check()?, device)?
             }
             _ => unreachable!("to_host expects Storage without a device or Hbm with a device"),
         };
@@ -352,14 +354,14 @@ where
         };
         let tiling = self.tiling;
         Box::pin(async move {
-            let decoder = weights.check_io()?;
+            let decoder = weights.check()?;
             let limits = limits::<D::Size>(D::ADAPTERS, tiling);
             let plan = Plan::new(device, batch, &limits, cache)?;
             let mut blocks = cache.lend(|layers| {
                 let layers = (layers.iter())
                     .map(|layer| layer.alias(..).map_err(io::Error::other))
                     .collect::<io::Result<Vec<_>>>()?;
-                CacheBlocks::<KvHeads, Head>::from_buffers(layers)
+                CacheBlocks::<KvHeads, Head>::from_buffers(layers).map_err(Error::from)
             })?;
             let rows = decoder.call(device, &mut blocks, plan, tiling).await?;
             Tensor::<Hbm>::try_from(rows)
@@ -677,9 +679,9 @@ impl Decoder<Host> {
     /// Build a new host decoder replacing leaves present in `delta` and sharing untouched leaves
     /// zero-copy.
     pub fn replace(&self, delta: &Checkpoint) -> Result<Decoder<Host>, Error> {
-        let backend = self.backend.replace(None, delta)?;
-        let mut next = self.with_backend(backend);
-        next.config.num_labels = self.replaced_labels(delta)?;
+        let num_labels = self.replaced_labels(delta)?;
+        let mut next = self.with_backend(self.backend.replace(None, delta)?);
+        next.config.num_labels = num_labels;
         Ok(next)
     }
 
@@ -701,9 +703,9 @@ impl Decoder<Hbm> {
     /// Build a new HBM decoder replacing leaves present in `delta` and aliasing untouched leaves
     /// zero-copy.
     pub fn replace(&self, device: &mut Device, delta: &Checkpoint) -> Result<Decoder<Hbm>, Error> {
-        let backend = self.backend.replace(Some(device), delta)?;
-        let mut next = self.with_backend(backend);
-        next.config.num_labels = self.replaced_labels(delta)?;
+        let num_labels = self.replaced_labels(delta)?;
+        let mut next = self.with_backend(self.backend.replace(Some(device), delta)?);
+        next.config.num_labels = num_labels;
         Ok(next)
     }
 

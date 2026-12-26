@@ -14,12 +14,11 @@ use std::str::FromStr;
 use furiosa_opt_kernels::tensor::quant::fp8::{Blocks, GROUP};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
-use safetensors::tensor::TensorView;
 use serde_json::Value;
 
 use super::{Checkpoint, Children, Loader};
 use crate::Error;
-use crate::tensor::Dtype;
+use crate::tensor::{Dtype, TensorView};
 
 /// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
 /// codes, restored to BF16 before each contraction, under FP32 scales of the largest magnitude

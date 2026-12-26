@@ -416,12 +416,12 @@ mod tests {
             .enumerate()
             .map(|(index, value)| bf16::from_f32(value.to_f32() * scales[index / I::SIZE]))
             .collect();
-        let affine: ChannelScaled<I, O> = BlockScaled {
-            weight: HostTensor::<f8e4m3, m![O, I]>::from_vec(coefficients)
+        let affine = ChannelScaled::<I, O>::new(
+            HostTensor::<f8e4m3, m![O, I]>::from_vec(coefficients)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            weight_scale: HostTensor::<f32, m![O, 1 # 8]>::from_vec(
+            HostTensor::<f32, m![O, 1 # 8]>::from_vec(
                 scales
                     .iter()
                     .flat_map(|&scale| iter::once(scale).chain([0.0; 7])),
@@ -429,9 +429,8 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap(),
-            contract: (),
-            shape: PhantomData,
-        };
+            (),
+        );
         let input = HostTensor::<bf16, RowMajor<I, Sixteen>>::from_vec(inputs.clone())
             .to_hbm::<Chip, RowMajor<I, Sixteen>>(&mut device.pdma)
             .await

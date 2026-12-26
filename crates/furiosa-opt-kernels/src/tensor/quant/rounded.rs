@@ -13,7 +13,7 @@ use crate::tensor::memory::{Hbm, Memory};
 #[derive(DeviceSend)]
 pub struct Bf16Rounded<C: M + 'static, S: M + 'static, X: Memory = Hbm, E: M + 'static = S>(
     pub X::Tensor<f32, C, E>,
-    pub PhantomData<fn() -> (C, S, E)>,
+    PhantomData<fn() -> (C, S, E)>,
 );
 
 impl<C: M + 'static, S: M + 'static, X: Memory, E: M + 'static> Bf16Rounded<C, S, X, E> {

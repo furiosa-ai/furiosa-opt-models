@@ -52,14 +52,15 @@ impl Published {
 
     /// The folder's config.
     pub fn config(&self) -> serde_json::Value {
-        let path = self.cached("config.json", || self.get("config.json", None));
-        Checkpoint::parse_config(&std::fs::read(path).unwrap()).unwrap()
+        self.checkpoint().config().clone()
     }
 
     /// The folder's checkpoint of its config alone, holding no tensor: what a choice of model reads.
     pub fn checkpoint(&self) -> Checkpoint {
+        let path = self.cached("config.json", || self.get("config.json", None));
+        let config = std::fs::read(path).unwrap();
         let empty = tempfile::tempdir().unwrap();
-        Checkpoint::open(empty.path(), Some(self.config())).unwrap()
+        Checkpoint::open_with_json(empty.path(), Some(&config)).unwrap()
     }
 
     /// The folder's checkpoint without values: its config, and the name, dtype and shape of every
@@ -71,7 +72,7 @@ impl Published {
             match self.get(INDEX, None) {
                 // The index is stored last: a cached one means every file it names is cached.
                 Some(index) => {
-                    let document = Checkpoint::parse_config(&index).unwrap();
+                    let document: Value = serde_json::from_slice(&index).unwrap();
                     let files = document["weight_map"].as_object().unwrap().values();
                     let mut files: Vec<&str> = files.map(|file| file.as_str().unwrap()).collect();
                     files.sort_unstable();

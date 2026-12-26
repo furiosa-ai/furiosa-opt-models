@@ -14,14 +14,13 @@ use furiosa_opt_kernels::ops::reduction::Argmax;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
-use safetensors::tensor::TensorView;
 
 use super::super::{HostReader, Target, load_host, load_host_const, ready_vec};
 use crate::Error;
 use crate::checkpoint::{
     Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer, lay_out,
 };
-use crate::tensor::{Delta, Source, Storage};
+use crate::tensor::{Delta, Source, Storage, TensorView};
 
 // Valid classifier label counts are 1..=COLUMNS, so COLUMNS + 1 marks an untouched delta slice.
 const UNTOUCHED_LABELS: usize = COLUMNS + 1;

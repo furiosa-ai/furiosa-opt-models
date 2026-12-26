@@ -179,7 +179,7 @@ where
                 checkpoint::to_host::<E>(&storage)?
             }
             (EncoderState::Hbm(weights), Some(device)) => {
-                checkpoint::download::<E>(weights.check_load()?, device)?
+                checkpoint::download::<E>(weights.check()?, device)?
             }
             _ => unreachable!("to_host expects Storage without a device or Hbm with a device"),
         };
@@ -246,9 +246,9 @@ where
         let EncoderState::Hbm(weights) = &self.state else {
             unreachable!("HBM memory holds device weights");
         };
-        match weights.check_io() {
+        match weights.check() {
             Ok(encoder) => (self.embed)(encoder, device, inputs),
-            Err(error) => Box::pin(async move { Err(error.into()) }),
+            Err(error) => Box::pin(async move { Err(error) }),
         }
     }
 }

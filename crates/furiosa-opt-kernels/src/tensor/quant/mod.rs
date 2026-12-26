@@ -36,7 +36,7 @@ pub struct BlockScaled<
     pub weight_scale: X::Tensor<S, Chips, B>,
     /// The operands of the contract.
     pub contract: C,
-    pub shape: PhantomData<fn() -> (In, Out, E, S, B, Chips, W)>,
+    shape: PhantomData<fn() -> (In, Out, E, S, B, Chips, W)>,
 }
 
 impl<

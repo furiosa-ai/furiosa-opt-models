@@ -67,12 +67,6 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> fm
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>
     StackedTensor<D, C, S, N>
 {
-    /// The layers `backing` holds, which must fit this type; `try_from` refuses a buffer that
-    /// does not.
-    pub fn from_backing(backing: HbmBuffer) -> Self {
-        Self::try_from(backing).expect("stacked backing matches layered tensor layout")
-    }
-
     pub fn backing(&self) -> HbmBuffer {
         // SAFETY: parameters are read-only; the alias retains a handle to the full stacked backing.
         unsafe {
@@ -156,7 +150,7 @@ pub(crate) fn alias<D: Scalar, Chips: M, E: M>(
     HbmTensor::try_from(buffer.alias(range).map_err(io::Error::other)?).map_err(io::Error::other)
 }
 
-pub(crate) fn blocks<T>(buffer: HbmBuffer, bytes: usize) -> io::Result<Vec<T>>
+pub(crate) fn blocks<T>(buffer: HbmBuffer, bytes: usize) -> Result<Vec<T>, crate::Error>
 where
     T: TryFrom<HbmBuffer, Error = furiosa_opt_std::Error>,
 {
@@ -165,8 +159,7 @@ where
         || !buffer.addr().is_multiple_of(8)
         || !buffer.size().is_multiple_of(bytes)
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(crate::Error::Invalid(
             "storage does not contain complete aligned blocks",
         ));
     }
@@ -174,9 +167,9 @@ where
     let (blocks, _) = (0..count).try_fold(
         (Vec::with_capacity(count), buffer),
         |(mut blocks, rest), _| {
-            let (block, rest) = rest.split_at(bytes).map_err(io::Error::other)?;
-            blocks.push(block.try_into().map_err(io::Error::other)?);
-            io::Result::Ok((blocks, rest))
+            let (block, rest) = rest.split_at(bytes)?;
+            blocks.push(T::try_from(block)?);
+            Ok::<_, crate::Error>((blocks, rest))
         },
     )?;
     Ok(blocks)

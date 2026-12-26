@@ -1,6 +1,6 @@
 //! Why a kernel's host-side preparation refused its input or failed on the device.
 
-use std::fmt;
+use std::{fmt, io};
 
 /// Why a layout, a launch plan or an upload was refused or failed.
 #[non_exhaustive]
@@ -12,6 +12,17 @@ pub enum Error {
     Unsupported(String),
     /// The device or its runtime failed.
     Device(furiosa_opt_std::Error),
+}
+
+impl Error {
+    /// The same failure as an [`io::Error`] of the matching kind, its device source unwrapped.
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::Invalid(reason) => io::Error::new(io::ErrorKind::InvalidInput, reason),
+            Self::Unsupported(reason) => io::Error::new(io::ErrorKind::Unsupported, reason),
+            Self::Device(source) => io::Error::other(source),
+        }
+    }
 }
 
 impl fmt::Display for Error {

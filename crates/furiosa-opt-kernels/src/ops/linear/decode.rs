@@ -327,24 +327,23 @@ mod tests {
             .zip(scales.iter().flat_map(|&scale| iter::repeat_n(scale, 16)))
             .map(|(code, scale)| bf16::from_f32(code.to_f32() * scale.to_f32() / global))
             .collect();
-        let affine: Coded<I, O> = BlockScaled {
-            weight: HostTensor::<f4e2m1, m![O, I]>::from_vec(codes)
+        let affine = Coded::<I, O>::new(
+            HostTensor::<f4e2m1, m![O, I]>::from_vec(codes)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            weight_scale: HostTensor::<f8e4m3, Scales<I, O>>::from_vec(scales)
+            HostTensor::<f8e4m3, Scales<I, O>>::from_vec(scales)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            contract: Early {
+            Early {
                 input: W4A16,
                 global: HostTensor::<f32, m![1 # 8]>::from_vec(iter::once(global).chain([0.0; 7]))
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap(),
             },
-            shape: PhantomData,
-        };
+        );
         let live = count(LIVE).to_hbm(&mut device.pdma).await.unwrap();
         let inputs = random(Sixteen::SIZE * I::SIZE, 0x0b5e_ed11);
         let input = HostTensor::<bf16, RowMajor<I, Sixteen>>::from_vec(inputs.clone())
