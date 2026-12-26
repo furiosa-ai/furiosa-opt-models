@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from ...cost.events import Event, EventGraph
@@ -23,6 +24,22 @@ class Pipeline:
     batch: int = 1
     clock: Clock | None = None
     tiles: int = 1
+
+    def uniform(self, groups: Iterable[Sequence[Candidate]]) -> bool:
+        return all(
+            row.inputs == base.inputs
+            and row.outputs == base.outputs
+            and self.buffers(row.op) == self.buffers(base.op)
+            and self.scratch(row) == self.scratch(base)
+            for base, group in zip(self.rows, groups, strict=True)
+            for row in group[1:]
+        )
+
+    @staticmethod
+    def scratch(row: Candidate) -> int:
+        if row.op.kind != Kind.CONTRACT or any(p.memory == Mem.TRF for p in row.inputs):
+            return 0
+        return max((i.slice_bytes or 0 for i in row.items if isinstance(i, work.Sram)), default=0)
 
     def memory(self) -> work.Memory | None:
         slots: dict[str, int] = {}
@@ -48,11 +65,7 @@ class Pipeline:
                         // (self.limits.machine.chip.slices)
                         * count
                     )
-            if op.kind == Kind.CONTRACT and all(p.memory != Mem.TRF for p in row.inputs):
-                scratch = max(
-                    scratch,
-                    *(item.slice_bytes or 0 for item in row.items if isinstance(item, work.Sram)),
-                )
+            scratch = max(scratch, self.scratch(row))
         overwritten: set[str] = set()
         for row in self.rows:
             for initial, update in row.op.carry.items():
