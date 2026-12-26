@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from math import gcd, prod
+
+from ...ir.plan import Factors, Kind, Layout, Partition, Plan, Tensor, Undecided
+from ...ir.work import MemorySpace as Mem
+from .legality import DM_ALIGNMENT_BYTES, Limits, Placement
+
+__all__ = ["Projection", "project"]
+
+
+def project(p: Placement, local: Tensor[Undecided], limits: Limits) -> Placement | None:
+    space = p.space
+    chip = space.chip
+    split = {a: chip.allocated(p.tensor.axes) for a in chip.axes()}
+    part = Partition(chip=split)
+    if space == limits.partition(p.tensor.axes, part):
+        mapped = limits.partition(local.axes, part)
+        if mapped is None:
+            return None
+        space = mapped
+    else:
+        for a, n in local.axes.items():
+            if n != p.tensor.axes[a]:
+                space = Layout.model_validate(
+                    {
+                        k: getattr(space, k).rescale(a, p.tensor.axes[a], n)
+                        for k in Layout.model_fields
+                    }
+                )
+    placement = Placement(local, p.memory, space)
+    return placement if limits.is_legal(placement) else None
+
+
+@dataclass(frozen=True, slots=True)
+class Projection:
+    source: Plan[Undecided]
+    limits: Limits
+    common: frozenset[str]
+    split: Factors
+
+    def layouts(self) -> Iterator[Plan[Undecided]]:
+        loop = self.source.loops[0]
+        sizes = {a: n for t in self.source.tensors for a, n in t.axes.items()}
+        sizes.update({a: n for a, n in loop.tile.items() if n})
+        for a, count in self.split.items():
+            if a in sizes:
+                if sizes[a] % count:
+                    return
+                sizes[a] //= count
+        chip = self.limits.machine.chip
+        shared = [a for a in sizes if a in self.common and sizes[a] % chip.clusters == 0]
+        for axis in shared or [""]:
+            for reverse in (False, True):
+                yield from self.project(sizes, axis, reverse)
+
+    def project(self, sizes: Factors, axis: str, reverse: bool) -> Iterator[Plan[Undecided]]:
+        plan = self.source
+        chip = self.limits.machine.chip
+        loop = plan.loops[0]
+        inner = loop.axis
+        scan = any(o.carry for o in plan.ops)
+        slices = chip.cluster.pe.slices * chip.cluster.pes
+        rows = chip.cluster.pe.tu.dpe.mac_rows
+        tensors = {t.id: t for t in plan.tensors}
+        regs = {t.id for t in plan.tensors if t.memory == Mem.TRF}
+        regs.update(
+            o.inputs[0] for o in plan.ops if o.outputs[0] in regs and o.kind == Kind.TRANSFER
+        )
+        partition: dict[str, Partition] = {}
+        reduced = {a for o in plan.ops for a in o.reduce_axes}
+        outer = [a for a in sizes if a in self.common and a != axis]
+        stripe = next((a for a in outer if sizes[a] % slices == 0), None)
+        fan = slices // rows
+        for t in plan.tensors:
+            if t.space:
+                continue
+            shape = {a: sizes[a] for a in t.axes}
+            split = {a: n for a, n in self.split.items() if a in shape}
+            if t.memory == Mem.HBM:
+                partition[t.id] = Partition(chip=split)
+                continue
+            cluster = {axis: chip.clusters} if axis in shape else {}
+            if cluster:
+                shape[axis] //= chip.clusters
+            if axis and not cluster:
+                cluster = {"_": chip.clusters}
+            lane: Factors = {}
+            sl: Factors = {}
+            if scan and stripe and inner in shape and sizes[inner] % fan == 0:
+                if stripe in shape:
+                    sl = {stripe: rows, inner: fan}
+                else:
+                    sl = {"_": rows, inner: fan}
+                    if t.id in regs:
+                        lane = {inner: rows}
+            elif scan and stripe and stripe in shape:
+                sl = {stripe: slices}
+            else:
+                count = slices
+                while count > 1 and (prod(shape.values()) * t.dtype.bits) % (
+                    count * DM_ALIGNMENT_BYTES * 8
+                ):
+                    count //= 2
+                left = count
+                for a in sorted(shape, key=lambda a: (a in reduced, shape[a]), reverse=reverse):
+                    factor = gcd(left, shape[a])
+                    if factor > 1:
+                        sl[a] = factor
+                        left //= factor
+                if count // left < chip.cluster.pe.slices:
+                    sl = {}
+            part = Partition(chip=split, cluster=cluster, slice=sl, lane=lane)
+            partition[t.id] = part
+        ops = list(plan.ops)
+        for i, op in enumerate(ops):
+            ports: dict[str, Partition] = {}
+            dst = partition.get(op.outputs[0])
+            if dst and op.kind in (Kind.CONTRACT, Kind.POINTWISE):
+                for name in op.inputs:
+                    src = partition.get(name)
+                    if not src or not src.slice or not dst.slice or name in regs:
+                        continue
+                    broadcast = {a: n for a, n in dst.slice.items() if a not in tensors[name].axes}
+                    if (
+                        broadcast
+                        and src.cluster == dst.cluster
+                        and src.slice.keys() <= dst.slice.keys()
+                        and not src.slice.keys() & set(op.reduce_axes)
+                    ):
+                        parts = {a: n for a, n in dst.slice.items() if a not in broadcast}
+                        ports[name] = Partition(
+                            chip=src.chip,
+                            cluster=src.cluster,
+                            slice=parts | {"_": prod(broadcast.values())},
+                        )
+            if ports:
+                ops[i] = op.model_copy(update={"port_partitions": ports})
+        vectors = {Kind.POINTWISE, Kind.REDUCE, Kind.INDEX}
+        flexible = {
+            t.id
+            for t in plan.tensors
+            if t.memory is None
+            and all(o.kind in vectors for o in ops if t.id in (*o.inputs, *o.outputs))
+        }
+        for memory in (Mem.DM, Mem.VRF) if flexible else (Mem.DM,):
+            values = tuple(
+                t
+                if t.id not in partition
+                else t.model_copy(
+                    update={
+                        "memory": t.memory or (memory if t.id in flexible else Mem.DM),
+                        "partitions": (partition[t.id],),
+                    }
+                )
+                for t in plan.tensors
+            )
+            yield plan.model_copy(update={"tensors": values, "ops": tuple(ops)})

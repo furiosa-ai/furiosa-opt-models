@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import product
 from math import prod
@@ -17,7 +17,8 @@ from .choices import Choices
 from .domain import Timing, ticks
 from .legality import Limits, Placement
 from .pipeline import Pipeline
-from .resources import Candidate, Resources
+from .projection import project
+from .resources import Candidate, Demand, Resources
 
 __all__ = ["Block", "blocks", "Table"]
 
@@ -66,7 +67,17 @@ class Table:
         return cls(groups, tuple(tuple(map(bind, group)) for group in groups))
 
 
-def blocks(source: Plan[Undecided], loop: Loop[Undecided], limits: Limits) -> Iterator[Block]:
+Rows = tuple[Candidate, ...]
+Combine = Callable[[list[Rows]], Iterator[Rows]]
+
+
+def blocks(
+    source: Plan[Undecided],
+    loop: Loop[Undecided],
+    limits: Limits,
+    combine: Combine | None = None,
+    ceiling: Callable[[], int] | None = None,
+) -> Iterator[Block]:
     def compatible(
         groups: list[tuple[Candidate, ...]], assigned: dict[str, Placement]
     ) -> Iterator[tuple[Candidate, ...]]:
@@ -126,18 +137,8 @@ def blocks(source: Plan[Undecided], loop: Loop[Undecided], limits: Limits) -> It
             if t.memory == MemorySpace.HBM:
                 projected: list[Placement] = []
                 for p in limits.options(t):
-                    space = p.space
-                    for a, n in axes.items():
-                        if n != t.axes[a]:
-                            space = Layout.model_validate(
-                                {
-                                    k: getattr(space, k).rescale(a, t.axes[a], n)
-                                    for k in Layout.model_fields
-                                }
-                            )
-                    placement = Placement(local, p.memory, space)
-                    if limits.is_legal(placement):
-                        full[t.id, space] = p.space
+                    if placement := project(p, local, limits):
+                        full[t.id, placement.space] = p.space
                         projected.append(placement)
                 places[t.id] = tuple(projected)
             else:
@@ -162,7 +163,18 @@ def blocks(source: Plan[Undecided], loop: Loop[Undecided], limits: Limits) -> It
             tuple[work.Memory, tuple[tuple[mp.Mapping | None, tuple[work.Item, ...]], ...]],
             list[tuple[Timing, Resources]],
         ] = {}
-        for rows in compatible(groups, {}):
+        demand = Demand(
+            {r.items: r.service(limits.machine) for group in groups for r in group}
+            if ceiling
+            else {},
+            counts[loop.axis],
+            outer,
+        )
+        if ceiling and demand.bound(groups) >= ceiling():
+            continue
+        for rows in combine(groups) if combine else compatible(groups, {}):
+            if ceiling and demand.bound((r,) for r in rows) >= ceiling():
+                continue
             pipeline = Pipeline(rows, counts[loop.axis] * batch, limits, batch)
             memory = pipeline.memory()
             if memory is None:

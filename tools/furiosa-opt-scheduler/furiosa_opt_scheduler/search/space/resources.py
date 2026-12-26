@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -10,7 +11,7 @@ from ...ir.plan import Decided, Op
 from ...machine import Machine, MemoryContention
 from .legality import Placement
 
-__all__ = ["Resources", "Candidate"]
+__all__ = ["Resources", "Candidate", "Demand"]
 
 
 class Resources(NamedTuple):
@@ -80,3 +81,31 @@ class Candidate:
     outputs: tuple[Placement, ...]
     items: tuple[work.Item, ...]
     resources: Resources
+
+    def service(self, machine: Machine) -> tuple[float, ...]:
+        busy = dict.fromkeys(work.Engine, 0.0)
+        array = vector = 0.0
+        for item in self.items:
+            us = duration(item, MemoryContention.UNCONTENDED, machine).midpoint.microseconds
+            busy[item.engine] += us
+            if isinstance(item, work.Dpe):
+                array += us
+            if isinstance(item, work.Ve) or isinstance(item, work.Dpe) and item.occupies_ve:
+                vector += us
+        return (*busy.values(), array, vector)
+
+
+@dataclass(frozen=True, slots=True)
+class Demand:
+    services: dict[tuple[work.Item, ...], tuple[float, ...]]
+    trips: int
+    outer: int
+
+    def bound(self, groups: Iterable[tuple[Candidate, ...]]) -> int:
+        totals = [0.0] * (len(work.Engine) + 2)
+        for group in groups:
+            repeat = self.trips if group[0].op.phase == "body" else 1
+            values = [self.services[r.items] for r in group]
+            for i, costs in enumerate(zip(*values, strict=True)):
+                totals[i] += repeat * min(costs)
+        return int(max(totals) * self.outer * 1e6)
