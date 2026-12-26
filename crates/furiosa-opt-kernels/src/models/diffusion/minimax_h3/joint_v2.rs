@@ -1304,206 +1304,270 @@ fn rotate_heads(
     }
 }
 
-/// Where the query tiles of one lane of heads come from and their means go.
-trait Lane {
-    fn queries(&self, device: &mut Device, q: usize) -> QHeadDm;
-    fn keys(&self, device: &mut Device, k: usize) -> KeyDm;
-    fn values(&self, device: &mut Device, k: usize) -> SquaresDm;
-    fn store(
-        &self,
-        device: &mut Device,
-        into: JoinedHeadsHbm,
-        q: usize,
-        means: (MeanDm, QHeadDm),
-    ) -> JoinedHeadsHbm;
+/// `SLOTS` head slots of each cluster from `SLOTS * at`: one with whole query tiles, or four with a
+/// query tail each.
+struct Lane<'a, const SLOTS: usize> {
+    query: &'a SlotHbm<JoinedCap>,
+    key: &'a SlotHbm<KeyCap>,
+    value: &'a ValuesHbm,
+    visible: &'a VisibleHbm,
+    at: usize,
 }
 
-type SlotHeads<'a> = (&'a SlotHbm<JoinedCap>, &'a SlotHbm<KeyCap>, &'a ValuesHbm);
+impl<const SLOTS: usize> Lane<'_, SLOTS> {
+    /// Attends `count` query tiles from `first`, freeing each tile's FP32 score buffers before the
+    /// next.
+    fn attend(
+        &self,
+        device: &mut Device,
+        pairs: usize,
+        (first, count): (usize, usize),
+        mut attended: JoinedHeadsHbm,
+    ) -> JoinedHeadsHbm {
+        for step in 0..count {
+            attended = self.attend_tile(device, pairs, first + step, attended);
+        }
+        attended
+    }
 
-/// Head slot `.1`, a query tile at a time.
-struct SlotLane<'a>(SlotHeads<'a>, usize);
+    /// Attends query tile `q`. `ShiftExp(k)` runs on `Sub` beside `score_span(k + 1)` on `Main`, and
+    /// `RaiseMax(k + 1)` follows `Contract(weights(k), values(k))` on `Main`.
+    fn attend_tile(
+        &self,
+        device: &mut Device,
+        pairs: usize,
+        q: usize,
+        attended: JoinedHeadsHbm,
+    ) -> JoinedHeadsHbm {
+        let key = self.keys(device, 0);
+        let key = fill_key(device, key);
+        let queries = self.queries(device, q);
+        let scores = score_span(device, &queries, &key);
+        let key = self.keys(device, 1);
+        let values = self.values(device, 0);
+        let peak = Fill::<RowsF32Dm, NEG_LARGE>::new().forward(device, ());
+        let sums = Zero::<SumsDm>::new().forward(device, ());
+        let key = Transfer::<KTrf, Direct<Main>>::new().forward(device, &key);
+        let peak = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &peak);
+        let (peak, factor, spread) = raise_span(device, &scores, &peak);
+        let values = stage_values(device, values);
+        let first = Span {
+            scores,
+            key,
+            values,
+            peak,
+            factor,
+            spread,
+            sums,
+        };
+        let mut span = self.advance(device, &queries, &first, 0);
+        for pair in 0..pairs - 1 {
+            let k = 2 * pair + 1;
+            let odd = self.advance(device, &queries, &span, k);
+            span = self.advance(device, &queries, &odd, k + 1);
+        }
+        let k = 2 * pairs - 1;
+        let scores = score_span(device, &queries, &span.key);
+        let values = self.values(device, k + 1);
+        let product = span.weigh(device);
+        let last = span.next(device, scores, (), values, &product);
+        let product = last.weigh(device);
+        let factor = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &last.factor);
+        let sums = Accumulate::<SumsDm, Direct<Main>>::new()
+            .forward(device, (&last.sums, &factor, &product));
+        let means = mean_of(device, &sums);
+        self.store(device, attended, q, (means, queries))
+    }
 
-/// The four head slots from `4 * .1`, a query tail of each at a time.
-struct QuadLane<'a>(SlotHeads<'a>, usize);
+    /// Adds span `k` to the running sums and scores span `k + 1`.
+    fn advance(
+        &self,
+        device: &mut Device,
+        queries: &QHeadDm,
+        span: &Span<KTrf>,
+        k: usize,
+    ) -> Span<KTrf> {
+        let scores = score_span(device, queries, &span.key);
+        let key = self.keys(device, k + 2);
+        let values = self.values(device, k + 1);
+        let product = span.weigh(device);
+        let key = fill_key(device, key);
+        span.next(device, scores, key, values, &product)
+    }
 
-impl Lane for SlotLane<'_> {
     fn queries(&self, device: &mut Device, q: usize) -> QHeadDm {
-        let Self((query, _, _), h) = *self;
-        let tile = Transfer::<QTileDm, Tdma>::new().forward(device, (query, (h, q)));
-        // SAFETY: `QTile == QSl * QSub * QRows` preserves slice and row-major element order.
-        unsafe { tile.reshape() }
+        if const { SLOTS == 1 } {
+            let tile = Transfer::<QTileDm, Tdma>::new().forward(device, (self.query, (self.at, q)));
+            // SAFETY: `QTile == QSl * QSub * QRows` preserves slice and row-major element order.
+            unsafe { tile.reshape() }
+        } else {
+            // SAFETY: rows are contiguous below every head.
+            let tile = unsafe {
+                self.query.view().reshape::<Chip, m![
+                    { ClHeads },
+                    HeadSlot / 4,
+                    HeadQuad,
+                    JoinedCap / 1024,
+                    QTail,
+                    Head
+                ]>()
+            }
+            .tile::<m![HeadSlot / 4], 1, m![
+                { ClHeads },
+                HeadSlot / 4 = 1 # 2,
+                HeadQuad,
+                JoinedCap / 1024,
+                QTail,
+                Head
+            ]>(self.at)
+            .tile::<m![JoinedCap / 1024], 1, m![
+                { ClHeads },
+                HeadSlot / 4 = 1 # 2,
+                HeadQuad,
+                JoinedCap / 1024 = 1 # 40,
+                QTail,
+                Head
+            ]>(q)
+            .to_dm::<ClHeads, m![HeadQuad, QTail / 512, QTail % 512 / 16], m![QTail % 16, Head]>(
+                &mut device.tdma,
+            );
+            // SAFETY: `QSl == HeadQuad * 2`, and `QSub * QRows` rows follow in order.
+            unsafe { tile.reshape() }
+        }
     }
 
+    /// Key span `k`, a copy for each query slice group.
     fn keys(&self, device: &mut Device, k: usize) -> KeyDm {
-        load_span(device, self.0.1, (self.1, k))
+        if const { SLOTS == 1 } {
+            let span = Transfer::<KSpanDm, Tdma>::new().forward(device, (self.key, (self.at, k)));
+            // SAFETY: eight copies match `QSl` and `KSpan == KSl * KBlk`.
+            unsafe { span.reshape() }
+        } else {
+            // SAFETY: rows are contiguous below every head.
+            let span = unsafe {
+                self.key
+                    .view()
+                    .reshape::<Chip, m![{ ClHeads }, HeadSlot / 4, HeadQuad, KSpans, KSpan, Head]>()
+            }
+            .tile::<m![HeadSlot / 4], 1, m![
+                { ClHeads },
+                HeadSlot / 4 = 1 # 2,
+                HeadQuad,
+                KSpans,
+                KSpan,
+                Head
+            ]>(self.at)
+            .tile::<m![KSpans], 1, m![
+                { ClHeads },
+                HeadSlot / 4 = 1 # 2,
+                HeadQuad,
+                KSpans = 1 # KSpans,
+                KSpan,
+                Head
+            ]>(k % KSpans::SIZE)
+            .to_dm::<ClHeads, m![HeadQuad, 2, KSpan / 64], m![KSpan % 64, Head]>(&mut device.tdma);
+            // SAFETY: `QSl == HeadQuad * 2` and `KSpan == KSl * KBlk`.
+            unsafe { span.reshape() }
+        }
     }
 
-    fn values(&self, device: &mut Device, k: usize) -> SquaresDm {
-        // SAFETY: rows of a cluster's slots are contiguous.
-        let span = unsafe {
-            self.0.2.view().reshape::<Chip, m![
+    /// Value span `k`, and its channels' place above eight copies of its visibility.
+    fn values(&self, device: &mut Device, k: usize) -> (SquaresDm, ValuesDm) {
+        let span: SquaresDm = if const { SLOTS == 1 } {
+            // SAFETY: rows of a cluster's slots are contiguous.
+            let span = unsafe {
+                self.value.view().reshape::<Chip, m![
+                    ValueHalf,
+                    KSpans,
+                    KSpan / 8,
+                    ValueSlot,
+                    Head / 8,
+                    KSpan % 8,
+                    Head % 8
+                ]>()
+            }
+            .tile::<m![KSpans], 1, m![
                 ValueHalf,
-                KSpans,
+                KSpans = 1 # KSpans,
                 KSpan / 8,
                 ValueSlot,
                 Head / 8,
                 KSpan % 8,
                 Head % 8
-            ]>()
-        }
-        .tile::<m![KSpans], 1, m![
-            ValueHalf,
-            KSpans = 1 # KSpans,
-            KSpan / 8,
-            ValueSlot,
-            Head / 8,
-            KSpan % 8,
-            Head % 8
-        ]>(k % KSpans::SIZE)
-        .tile::<m![ValueSlot], 1, m![
-            ValueHalf,
-            KSpans = 1 # KSpans,
-            KSpan / 8,
-            ValueSlot = 1 # 8,
-            Head / 8,
-            KSpan % 8,
-            Head % 8
-        ]>(self.1)
-        .to_dm::<m![ValueHalf], m![8, KSpan / 64], m![KSpan % 64 / 8, Head / 8, KSpan % 8, Head % 8]>(
-            &mut device.tdma,
-        );
-        // SAFETY: eight copies match `QSl` and `KSpan == KSl * KBlk`.
-        unsafe { span.reshape() }
-    }
-
-    fn store(
-        &self,
-        device: &mut Device,
-        mut into: JoinedHeadsHbm,
-        q: usize,
-        means: (MeanDm, QHeadDm),
-    ) -> JoinedHeadsHbm {
-        let Self(_, h) = *self;
-        // Slot `h` of cluster `c` leaves as attended head `2 * h + c`.
-        let means = by_quarters::<ClHeads, m![QTile / 512, QTile % 512 / 16]>(device, means);
-        // SAFETY: row groups and head slots are contiguous.
-        let to = unsafe {
-            into.view_mut().reshape::<Chip, m![
-                JoinedGroups / 256,
-                QTile / 16,
-                HeadSlot,
-                { ClHeads },
-                Head / 32,
-                Row,
-                Head % 32
-            ]>()
-        }
-        .tile::<m![JoinedGroups / 256], 1, m![
-            JoinedGroups / 256 = 1 #{!} 10,
-            QTile / 16,
-            HeadSlot,
-            { ClHeads },
-            Head / 32,
-            Row,
-            Head % 32
-        ]>(q)
-        .tile::<m![HeadSlot], 1, m![
-            JoinedGroups / 256 = 1 #{!} 10,
-            QTile / 16,
-            HeadSlot = 1 #{!} 8,
-            { ClHeads },
-            Head / 32,
-            Row,
-            Head % 32
-        ]>(h);
-        means.view().to_hbm_view(&mut device.tdma, to);
-        into
-    }
-}
-
-impl Lane for QuadLane<'_> {
-    fn queries(&self, device: &mut Device, q: usize) -> QHeadDm {
-        let Self((query, _, _), quad) = *self;
-        // SAFETY: rows are contiguous below every head.
-        let tile = unsafe {
-            query.view().reshape::<Chip, m![
-                { ClHeads },
-                HeadSlot / 4,
-                HeadQuad,
-                JoinedCap / 1024,
-                QTail,
-                Head
-            ]>()
-        }
-        .tile::<m![HeadSlot / 4], 1, m![
-            { ClHeads },
-            HeadSlot / 4 = 1 # 2,
-            HeadQuad,
-            JoinedCap / 1024,
-            QTail,
-            Head
-        ]>(quad)
-        .tile::<m![JoinedCap / 1024], 1, m![
-            { ClHeads },
-            HeadSlot / 4 = 1 # 2,
-            HeadQuad,
-            JoinedCap / 1024 = 1 # 40,
-            QTail,
-            Head
-        ]>(q)
-        .to_dm::<ClHeads, m![HeadQuad, QTail / 512, QTail % 512 / 16], m![QTail % 16, Head]>(
-            &mut device.tdma,
-        );
-        // SAFETY: `QSl == HeadQuad * 2`, and `QSub * QRows` rows follow in order.
-        unsafe { tile.reshape() }
-    }
-
-    fn keys(&self, device: &mut Device, k: usize) -> KeyDm {
-        load_quad(device, self.0.1, (self.1, k))
-    }
-
-    fn values(&self, device: &mut Device, k: usize) -> SquaresDm {
-        // SAFETY: rows of a cluster's slots are contiguous.
-        let span = unsafe {
-            self.0.2.view().reshape::<Chip, m![
+            ]>(k % KSpans::SIZE)
+            .tile::<m![ValueSlot], 1, m![
                 ValueHalf,
-                KSpans,
+                KSpans = 1 # KSpans,
+                KSpan / 8,
+                ValueSlot = 1 # 8,
+                Head / 8,
+                KSpan % 8,
+                Head % 8
+            ]>(self.at)
+            .to_dm::<m![ValueHalf], m![8, KSpan / 64], m![KSpan % 64 / 8, Head / 8, KSpan % 8, Head % 8]>(
+                &mut device.tdma,
+            );
+            // SAFETY: eight copies match `QSl` and `KSpan == KSl * KBlk`.
+            unsafe { span.reshape() }
+        } else {
+            // SAFETY: rows of a cluster's slots are contiguous.
+            let span = unsafe {
+                self.value.view().reshape::<Chip, m![
+                    ValueHalf,
+                    KSpans,
+                    KSpan / 8,
+                    ValueSlot / 4,
+                    HeadQuad,
+                    Head / 8,
+                    KSpan % 8,
+                    Head % 8
+                ]>()
+            }
+            .tile::<m![KSpans], 1, m![
+                ValueHalf,
+                KSpans = 1 # KSpans,
                 KSpan / 8,
                 ValueSlot / 4,
                 HeadQuad,
                 Head / 8,
                 KSpan % 8,
                 Head % 8
-            ]>()
-        }
-        .tile::<m![KSpans], 1, m![
-            ValueHalf,
-            KSpans = 1 # KSpans,
-            KSpan / 8,
-            ValueSlot / 4,
-            HeadQuad,
-            Head / 8,
-            KSpan % 8,
-            Head % 8
-        ]>(k % KSpans::SIZE)
-        .tile::<m![ValueSlot / 4], 1, m![
-            ValueHalf,
-            KSpans = 1 # KSpans,
-            KSpan / 8,
-            ValueSlot / 4 = 1 # 2,
-            HeadQuad,
-            Head / 8,
-            KSpan % 8,
-            Head % 8
-        ]>(self.1)
-        .to_dm::<m![ValueHalf], m![HeadQuad, 2, KSpan / 64], m![
-            KSpan % 64 / 8,
-            Head / 8,
-            KSpan % 8,
-            Head % 8
-        ]>(&mut device.tdma);
-        // SAFETY: `QSl == HeadQuad * 2` and `KSpan == KSl * KBlk`.
-        unsafe { span.reshape() }
+            ]>(k % KSpans::SIZE)
+            .tile::<m![ValueSlot / 4], 1, m![
+                ValueHalf,
+                KSpans = 1 # KSpans,
+                KSpan / 8,
+                ValueSlot / 4 = 1 # 2,
+                HeadQuad,
+                Head / 8,
+                KSpan % 8,
+                Head % 8
+            ]>(self.at)
+            .to_dm::<m![ValueHalf], m![HeadQuad, 2, KSpan / 64], m![
+                KSpan % 64 / 8,
+                Head / 8,
+                KSpan % 8,
+                Head % 8
+            ]>(&mut device.tdma);
+            // SAFETY: `QSl == HeadQuad * 2` and `KSpan == KSl * KBlk`.
+            unsafe { span.reshape() }
+        };
+        let mut staged = ValuesDm::new();
+        let ones = staged
+            .view_mut()
+            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, KBlk]>(Head::SIZE);
+        // SAFETY: trailing 8 channels hold one visibility copy per query slice group.
+        let ones = unsafe {
+            ones.reshape::<Chip, ClRep, m![8, KSl], Pair<
+                Padding<Symbol<Ones>, Symbol<Channel>, { PaddingKind::Bottom }>,
+                Symbol<KBlk>,
+            >>()
+        };
+        self.visible
+            .view()
+            .tile::<m![KSpans], 1, m![KSpans = 1 # KSpans, KSl, Ones, KBlk]>(k)
+            .to_dm_view(&mut device.tdma, ones);
+        (span, staged)
     }
 
     fn store(
@@ -1513,14 +1577,58 @@ impl Lane for QuadLane<'_> {
         q: usize,
         means: (MeanDm, QHeadDm),
     ) -> JoinedHeadsHbm {
-        let Self(_, quad) = *self;
         // Slot `h` of cluster `c` leaves as attended head `2 * h + c`.
-        let means =
-            by_quarters::<ClHeads, m![HeadQuad, QTail / 512, QTail % 512 / 16]>(device, means);
-        // SAFETY: rows of eight head slots are contiguous.
-        let to = unsafe {
-            into.view_mut().reshape::<Chip, m![
-                JoinedGroups / 64,
+        if const { SLOTS == 1 } {
+            let means = by_quarters::<ClHeads, m![QTile / 512, QTile % 512 / 16]>(device, means);
+            // SAFETY: row groups and head slots are contiguous.
+            let to = unsafe {
+                into.view_mut().reshape::<Chip, m![
+                    JoinedGroups / 256,
+                    QTile / 16,
+                    HeadSlot,
+                    { ClHeads },
+                    Head / 32,
+                    Row,
+                    Head % 32
+                ]>()
+            }
+            .tile::<m![JoinedGroups / 256], 1, m![
+                JoinedGroups / 256 = 1 #{!} 10,
+                QTile / 16,
+                HeadSlot,
+                { ClHeads },
+                Head / 32,
+                Row,
+                Head % 32
+            ]>(q)
+            .tile::<m![HeadSlot], 1, m![
+                JoinedGroups / 256 = 1 #{!} 10,
+                QTile / 16,
+                HeadSlot = 1 #{!} 8,
+                { ClHeads },
+                Head / 32,
+                Row,
+                Head % 32
+            ]>(self.at);
+            means.view().to_hbm_view(&mut device.tdma, to);
+        } else {
+            let means =
+                by_quarters::<ClHeads, m![HeadQuad, QTail / 512, QTail % 512 / 16]>(device, means);
+            // SAFETY: rows of eight head slots are contiguous.
+            let to = unsafe {
+                into.view_mut().reshape::<Chip, m![
+                    JoinedGroups / 64,
+                    QTail / 16,
+                    HeadSlot / 4,
+                    HeadQuad,
+                    { ClHeads },
+                    Head / 32,
+                    Row,
+                    Head % 32
+                ]>()
+            }
+            .tile::<m![JoinedGroups / 64], 1, m![
+                JoinedGroups / 64 = 1 #{!} 40,
                 QTail / 16,
                 HeadSlot / 4,
                 HeadQuad,
@@ -1528,29 +1636,19 @@ impl Lane for QuadLane<'_> {
                 Head / 32,
                 Row,
                 Head % 32
-            ]>()
+            ]>(q)
+            .tile::<m![HeadSlot / 4], 1, m![
+                JoinedGroups / 64 = 1 #{!} 40,
+                QTail / 16,
+                HeadSlot / 4 = 1 #{!} 2,
+                HeadQuad,
+                { ClHeads },
+                Head / 32,
+                Row,
+                Head % 32
+            ]>(self.at);
+            means.view().to_hbm_view(&mut device.tdma, to);
         }
-        .tile::<m![JoinedGroups / 64], 1, m![
-            JoinedGroups / 64 = 1 #{!} 40,
-            QTail / 16,
-            HeadSlot / 4,
-            HeadQuad,
-            { ClHeads },
-            Head / 32,
-            Row,
-            Head % 32
-        ]>(q)
-        .tile::<m![HeadSlot / 4], 1, m![
-            JoinedGroups / 64 = 1 #{!} 40,
-            QTail / 16,
-            HeadSlot / 4 = 1 #{!} 2,
-            HeadQuad,
-            { ClHeads },
-            Head / 32,
-            Row,
-            Head % 32
-        ]>(quad);
-        means.view().to_hbm_view(&mut device.tdma, to);
         into
     }
 }
@@ -1576,35 +1674,6 @@ fn by_quarters<C: M, S: M>(
     turned
 }
 
-/// Span `k` of the four head slots from `4 * quad`, two copies each.
-fn load_quad(device: &mut Device, heads: &SlotHbm<KeyCap>, (quad, k): (usize, usize)) -> KeyDm {
-    // SAFETY: rows are contiguous below every head.
-    let span = unsafe {
-        heads
-            .view()
-            .reshape::<Chip, m![{ ClHeads }, HeadSlot / 4, HeadQuad, KSpans, KSpan, Head]>()
-    }
-    .tile::<m![HeadSlot / 4], 1, m![
-        { ClHeads },
-        HeadSlot / 4 = 1 # 2,
-        HeadQuad,
-        KSpans,
-        KSpan,
-        Head
-    ]>(quad)
-    .tile::<m![KSpans], 1, m![
-        { ClHeads },
-        HeadSlot / 4 = 1 # 2,
-        HeadQuad,
-        KSpans = 1 # KSpans,
-        KSpan,
-        Head
-    ]>(k % KSpans::SIZE)
-    .to_dm::<ClHeads, m![HeadQuad, 2, KSpan / 64], m![KSpan % 64, Head]>(&mut device.tdma);
-    // SAFETY: `QSl == HeadQuad * 2` and `KSpan == KSl * KBlk`.
-    unsafe { span.reshape() }
-}
-
 fn fill_key(device: &mut Device, key: KeyDm) -> KTrf {
     Transfer::<KTrf, Direct<Sub>>::new().forward(device, &key)
 }
@@ -1612,39 +1681,6 @@ fn fill_key(device: &mut Device, key: KeyDm) -> KTrf {
 /// Unscaled scores of a query tile against one key span.
 fn score_span(device: &mut Device, query: &QHeadDm, key: &KTrf) -> ScoresDm {
     Contract::<ScoresDm, Switch<Main>>::new().forward(device, (query, key))
-}
-
-/// Span `k` of head slot `h`, a copy for each of the eight query slice groups.
-fn load_span(device: &mut Device, heads: &SlotHbm<KeyCap>, span: (usize, usize)) -> KeyDm {
-    let span = Transfer::<KSpanDm, Tdma>::new().forward(device, (heads, span));
-    // SAFETY: eight copies match `QSl` and `KSpan == KSl * KBlk`.
-    unsafe { span.reshape() }
-}
-
-/// A value span, and its channels' place above eight copies of its visibility.
-fn load_values(
-    device: &mut Device,
-    lane: &impl Lane,
-    visible: &VisibleHbm,
-    k: usize,
-) -> (SquaresDm, ValuesDm) {
-    let span = lane.values(device, k);
-    let mut staged = ValuesDm::new();
-    let ones = staged
-        .view_mut()
-        .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, KBlk]>(Head::SIZE);
-    // SAFETY: trailing 8 channels hold one visibility copy per query slice group.
-    let ones = unsafe {
-        ones.reshape::<Chip, ClRep, m![8, KSl], Pair<
-            Padding<Symbol<Ones>, Symbol<Channel>, { PaddingKind::Bottom }>,
-            Symbol<KBlk>,
-        >>()
-    };
-    visible
-        .view()
-        .tile::<m![KSpans], 1, m![KSpans = 1 # KSpans, KSl, Ones, KBlk]>(k)
-        .to_dm_view(&mut device.tdma, ones);
-    (span, staged)
 }
 
 fn stage_values(device: &mut Device, (span, mut staged): (SquaresDm, ValuesDm)) -> ValuesDm {
@@ -1662,181 +1698,103 @@ fn stage_values(device: &mut Device, (span, mut staged): (SquaresDm, ValuesDm)) 
     staged
 }
 
-/// The running row maximum, decay, spread maximum, and value sums of a query tile.
+/// The spread maximum of a query tile.
 type SpreadDm = DmF32<ClHeads, KeySlice, m![QSub, QRows]>;
-type Running = (RowsF32Vrf, RowsF32Dm, SpreadDm, SumsDm);
+
+/// A scored key span, the `Key`s of the one after it (none after the last), its masked values, the
+/// row maximum up to it, that maximum's decay and spread, and the value sums before it.
+struct Span<Key> {
+    scores: ScoresDm,
+    key: Key,
+    values: ValuesDm,
+    peak: RowsF32Vrf,
+    factor: RowsF32Dm,
+    spread: SpreadDm,
+    sums: SumsDm,
+}
+
+impl<Key> Span<Key> {
+    /// The span's values summed by their softmax weights.
+    fn weigh(&self, device: &mut Device) -> SumsDm {
+        let weights = ShiftExp::<WeightsDm, Direct<Sub>, SCALE>::new()
+            .forward(device, (&self.scores, &self.spread));
+        let values = Transfer::<VTrf, Direct<Main>>::new().forward(device, &self.values);
+        Contract::<SumsDm, Direct<Main>>::new().forward(device, (&weights, &values))
+    }
+
+    /// The span after this one, from its scores and loaded values and this one's `product`.
+    fn next<Next>(
+        &self,
+        device: &mut Device,
+        scores: ScoresDm,
+        key: Next,
+        values: (SquaresDm, ValuesDm),
+        product: &SumsDm,
+    ) -> Span<Next> {
+        let factor = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &self.factor);
+        let values = stage_values(device, values);
+        let sums = Accumulate::<SumsDm, Direct<Main>>::new()
+            .forward(device, (&self.sums, &factor, product));
+        let (peak, factor, spread) = raise_span(device, &scores, &self.peak);
+        Span {
+            scores,
+            key,
+            values,
+            peak,
+            factor,
+            spread,
+            sums,
+        }
+    }
+}
 
 /// Raises the running row maximum over `scores`, returning the new peak, decay, and broadcast peak.
 fn raise_span(
     device: &mut Device,
     scores: &ScoresDm,
     prev: &RowsF32Vrf,
-) -> (RowsF32Dm, RowsF32Dm, SpreadDm) {
+) -> (RowsF32Vrf, RowsF32Dm, SpreadDm) {
     let peak = RaiseMax::<SCALE, RowsF32Dm, Direct<Main>>::new().forward(device, (scores, prev));
     let factor = Decay::<RowsF32Dm, Direct<Sub>>::new().forward(device, (prev, &peak));
     let spread = Transfer::<SpreadF32Dm, Switch<Sub>>::new().forward(device, &peak);
     // SAFETY: every key slice of a query group holds the same copy.
     let spread: SpreadDm = unsafe { spread.reshape() };
+    let peak = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &peak);
     (peak, factor, spread)
 }
 
 /// Exact online softmax over an odd number of key spans.
 fn attend(
     device: &mut Device,
-    heads: SlotHeads<'_>,
+    (query, key, value): (&SlotHbm<JoinedCap>, &SlotHbm<KeyCap>, &ValuesHbm),
     visible: &VisibleHbm,
     live_joined_rows: usize,
 ) -> JoinedAttnHbm {
     let mut attended = JoinedHeadsHbm::new();
     let pairs = live_joined_rows.div_ceil(KSpan::SIZE) / 2;
     let tails = live_joined_rows.div_ceil(QTail::SIZE);
-    for h in 0..ClusterHeads::SIZE {
-        let lane = SlotLane(heads, h);
-        attended = attend_lane(device, &lane, visible, pairs, (0, tails / 4), attended);
+    for at in 0..ClusterHeads::SIZE {
+        let lane = Lane::<1> {
+            query,
+            key,
+            value,
+            visible,
+            at,
+        };
+        attended = lane.attend(device, pairs, (0, tails / 4), attended);
     }
-    for quad in 0..const { HeadSlot::SIZE / HeadQuad::SIZE } {
-        let lane = QuadLane(heads, quad);
-        let tiles = (tails / 4 * 4, tails % 4);
-        attended = attend_lane(device, &lane, visible, pairs, tiles, attended);
+    for at in 0..const { HeadSlot::SIZE / HeadQuad::SIZE } {
+        let lane = Lane::<{ HeadQuad::SIZE }> {
+            query,
+            key,
+            value,
+            visible,
+            at,
+        };
+        attended = lane.attend(device, pairs, (tails / 4 * 4, tails % 4), attended);
     }
     // SAFETY: `PaddedAttended == HeadSlot * 2 * Head`, 32 features at a time in both.
     unsafe { attended.reshape() }
-}
-
-/// The row maximum and sums of no rows.
-type Rest = (RowsF32Dm, SumsDm);
-
-fn at_rest(device: &mut Device) -> Rest {
-    (
-        Fill::<RowsF32Dm, NEG_LARGE>::new().forward(device, ()),
-        Zero::<SumsDm>::new().forward(device, ()),
-    )
-}
-
-/// Attends `count` query tiles from `first`, freeing each tile's FP32 score buffers before the next.
-fn attend_lane(
-    device: &mut Device,
-    lane: &impl Lane,
-    visible: &VisibleHbm,
-    pairs: usize,
-    (first, count): (usize, usize),
-    mut attended: JoinedHeadsHbm,
-) -> JoinedHeadsHbm {
-    for step in 0..count {
-        attended = attend_tile(device, lane, visible, pairs, first + step, attended);
-    }
-    attended
-}
-
-/// Attends query tile `q`. `ShiftExp(k)` runs on `Sub` beside `score_span(k + 1)` on `Main`, and
-/// `RaiseMax(k + 1)` runs on `Sub` beside `Contract(weights(k), values(k))` on `Main`.
-fn attend_tile(
-    device: &mut Device,
-    lane: &impl Lane,
-    visible: &VisibleHbm,
-    pairs: usize,
-    q: usize,
-    attended: JoinedHeadsHbm,
-) -> JoinedHeadsHbm {
-    let key = lane.keys(device, 0);
-    let key = fill_key(device, key);
-    let queries = lane.queries(device, q);
-    let first_scores = score_span(device, &queries, &key);
-    let first_key = lane.keys(device, 1);
-    let span = load_values(device, lane, visible, 0);
-    let (peak, sums) = at_rest(device);
-    let first_key = Transfer::<KTrf, Direct<Main>>::new().forward(device, &first_key);
-    let peak = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &peak);
-    let (first_peak, first_factor, first_spread) = raise_span(device, &first_scores, &peak);
-    let first_peak = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &first_peak);
-    let first_values = stage_values(device, span);
-    let first = (&first_scores, &first_values);
-    let (mut scores, mut key, mut values, mut running) = attend_span(
-        device,
-        lane,
-        visible,
-        (&queries, &first_key),
-        0,
-        first,
-        (&first_peak, &first_factor, &first_spread, &sums),
-        |device, key| fill_key(device, key),
-    );
-    for pair in 0..pairs - 1 {
-        let k = 2 * pair + 1;
-        let odd = attend_span(
-            device,
-            lane,
-            visible,
-            (&queries, &key),
-            k,
-            (&scores, &values),
-            (&running.0, &running.1, &running.2, &running.3),
-            |device, key| fill_key(device, key),
-        );
-        (scores, key, values, running) = attend_span(
-            device,
-            lane,
-            visible,
-            (&queries, &odd.1),
-            k + 1,
-            (&odd.0, &odd.2),
-            (&odd.3.0, &odd.3.1, &odd.3.2, &odd.3.3),
-            |device, key| fill_key(device, key),
-        );
-    }
-    let k = 2 * pairs - 1;
-    let odd = attend_span(
-        device,
-        lane,
-        visible,
-        (&queries, &key),
-        k,
-        (&scores, &values),
-        (&running.0, &running.1, &running.2, &running.3),
-        |_, key| key,
-    );
-    let weights =
-        ShiftExp::<WeightsDm, Direct<Sub>, SCALE>::new().forward(device, (&odd.0, &odd.3.2));
-    let values = Transfer::<VTrf, Direct<Main>>::new().forward(device, &odd.2);
-    let product = Contract::<SumsDm, Direct<Main>>::new().forward(device, (&weights, &values));
-    let factor = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &odd.3.1);
-    let sums =
-        Accumulate::<SumsDm, Direct<Main>>::new().forward(device, (&odd.3.3, &factor, &product));
-    let means = mean_of(device, &sums);
-    lane.store(device, attended, q, (means, queries))
-}
-
-/// Adds span `k` to the running sums, scores span `k + 1`, and raises the peak over span `k + 1`.
-#[allow(clippy::too_many_arguments)]
-fn attend_span<K>(
-    device: &mut Device,
-    lane: &impl Lane,
-    visible: &VisibleHbm,
-    scored: (&QHeadDm, &KTrf),
-    k: usize,
-    (scores, values): (&ScoresDm, &ValuesDm),
-    (peak, factor, spread, sums): (&RowsF32Vrf, &RowsF32Dm, &SpreadDm, &SumsDm),
-    keep: impl FnOnce(&mut Device, KeyDm) -> K,
-) -> (ScoresDm, K, ValuesDm, Running) {
-    let next_scores = score_span(device, scored.0, scored.1);
-    let next_key = lane.keys(device, k + 2);
-    let span = load_values(device, lane, visible, k + 1);
-    let weights =
-        ShiftExp::<WeightsDm, Direct<Sub>, SCALE>::new().forward(device, (scores, spread));
-    let values = Transfer::<VTrf, Direct<Main>>::new().forward(device, values);
-    let product = Contract::<SumsDm, Direct<Main>>::new().forward(device, (&weights, &values));
-    let key = keep(device, next_key);
-    let factor = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, factor);
-    let values = stage_values(device, span);
-    let sums = Accumulate::<SumsDm, Direct<Main>>::new().forward(device, (sums, &factor, &product));
-    let (next_peak, next_factor, next_spread) = raise_span(device, &next_scores, peak);
-    let next_peak = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &next_peak);
-    (
-        next_scores,
-        key,
-        values,
-        (next_peak, next_factor, next_spread, sums),
-    )
 }
 
 /// Weighted value sums over the visible softmax mass in their trailing channels.
