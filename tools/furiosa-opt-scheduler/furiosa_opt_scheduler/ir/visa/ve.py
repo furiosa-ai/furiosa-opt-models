@@ -47,8 +47,8 @@ __all__ = [
     "RawVauSubShape",
     "RawWriteView",
     "SFU_OPS",
-    "is_cross_chip_redist",
-    "is_cross_cluster_redist",
+    "crosses_chip",
+    "crosses_cluster",
 ]
 
 SFU_OPS = frozenset({
@@ -71,7 +71,7 @@ class RawRedistSource(InputModel):
     placement: RawRedistPlacement | None = None
 
 
-def is_cross_chip_redist(sources: tuple[RawRedistSource, ...], chips: int) -> bool:
+def crosses_chip(sources: tuple[RawRedistSource, ...], chips: int) -> bool:
     """Returns `True` iff any redistribution source crosses chip boundaries."""
     if chips <= 1 or len(sources) < chips:
         return False
@@ -82,7 +82,7 @@ def is_cross_chip_redist(sources: tuple[RawRedistSource, ...], chips: int) -> bo
     )
 
 
-def is_cross_cluster_redist(sources: tuple[RawRedistSource, ...], chips: int) -> bool:
+def crosses_cluster(sources: tuple[RawRedistSource, ...], chips: int) -> bool:
     """Returns `True` iff any redistribution source crosses cluster boundaries within a chip."""
     if len(sources) < 2:
         return False

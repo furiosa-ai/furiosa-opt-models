@@ -13,7 +13,7 @@ from .arms import write_burst
 from .broadcast import Placement, RemapLayout
 from .schema import RawTensorOp, RawVisaShape, VisaRegion
 from .tu import shape_axes
-from .ve import is_cross_chip_redist, is_cross_cluster_redist
+from .ve import crosses_chip, crosses_cluster
 
 __all__ = [
     "DmaChannel",
@@ -163,14 +163,14 @@ def lower_redist(op: RawTensorOp, origin: str, chips: int) -> tuple[wk.Item, ...
     total_b, _ = bytes_of(shape, elem)
     ax = shape_axes(args.input_shape, args.output_shape)
     ic, oc = chip_of(args.input_shape), chip_of(args.output_shape)
-    if is_cross_chip_redist(args.sources, chips) or (
+    if crosses_chip(args.sources, chips) or (
         chips > 1 and ic is not None and oc is not None and ic != oc
     ):
         ch = resolve_dma_engine(eng, wk.Engine.PDMA)
         return (wk.Link(origin, total_b, chips, wk.LinkKind.CHIP_SYNC, ch, ax),)
     pl = Placement.of(shape)
     cross_cl = (
-        is_cross_cluster_redist(args.sources, chips)
+        crosses_cluster(args.sources, chips)
         if args.sources
         else RemapLayout.between(args.input_shape, args.output_shape).cross_cluster
         if (args.input_shape is not None and args.output_shape is not None)
