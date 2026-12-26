@@ -32,7 +32,7 @@ __all__ = [
     "check_acyclic",
     "takes_then",
     "replay_size",
-    "shares_switch",
+    "needs_replay",
 ]
 
 
@@ -63,12 +63,14 @@ def takes_then(st: ProgBranch) -> bool:
     return weight(st.then_body) >= weight(st.else_body)
 
 
-def shares_switch(stmts: tuple[ProgStmt, ...]) -> bool:
-    """Independent engine windows cannot represent a streamed fetch sharing Switch bandwidth."""
+def needs_replay(stmts: tuple[ProgStmt, ...], threshold: int) -> bool:
+    """Engine windows discard shared Switch demand and the ready set transferred by loop phis."""
     streams: set[work.Engine] = set()
     users: set[work.Engine] = set()
+    carried = False
 
     def visit(body: tuple[ProgStmt, ...]) -> None:
+        nonlocal carried
         for st in body:
             match st:
                 case ProgCmd(items=items):
@@ -81,12 +83,13 @@ def shares_switch(stmts: tuple[ProgStmt, ...]) -> bool:
                             users.add(item.engine)
                 case ProgFor(trips=n):
                     if n:
+                        carried |= n > threshold and bool(st.phis)
                         visit(st.body)
                 case ProgBranch():
                     visit(st.then_body if takes_then(st) else st.else_body)
 
     visit(stmts)
-    return any(users - {engine} for engine in streams)
+    return carried or any(users - {engine} for engine in streams)
 
 
 def replay_size(stmts: tuple[ProgStmt, ...], threshold: int) -> int:

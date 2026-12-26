@@ -11,7 +11,7 @@ from ..ir.work import Engine, Hbm, HbmDirection, Link, LinkKind
 from ..machine import Interval, Machine
 from ..result import Err, Ok, Result
 from .fabric import simulate_fluid
-from .visa_events import bind_control, build_event_graph, replay_size, shares_switch, takes_then
+from .visa_events import bind_control, build_event_graph, needs_replay, replay_size, takes_then
 from .visa_fold_graph import Composer, FoldBlock, FoldCtrl, FoldStmt, ReadUse
 from .visa_fold_sim import EngineWindow, FoldGraph, FoldSpan, simulate_folded
 
@@ -244,22 +244,8 @@ class Folder:
     def price(self, stmts: tuple[ProgStmt, ...]) -> Result[FoldedCost, str]:
         size = replay_size(stmts, FOLD_THRESHOLD)
 
-        # Engine windows discard the ready set transferred by loop phis.
-        def carries(body: tuple[ProgStmt, ...]) -> bool:
-            for st in body:
-                match st:
-                    case ProgCmd() | ProgFor(trips=0):
-                        continue
-                    case ProgFor(trips=n):
-                        if (n > FOLD_THRESHOLD and st.phis) or carries(st.body):
-                            return True
-                    case ProgBranch():
-                        if carries(st.then_body if takes_then(st) else st.else_body):
-                            return True
-            return False
-
         if size <= self.replay_limit or (
-            size <= MAX_REPLAY_EVENTS and (shares_switch(stmts) or carries(stmts))
+            size <= MAX_REPLAY_EVENTS and needs_replay(stmts, FOLD_THRESHOLD)
         ):
             return self.run_flat(stmts).map(
                 lambda r: FoldedCost(
