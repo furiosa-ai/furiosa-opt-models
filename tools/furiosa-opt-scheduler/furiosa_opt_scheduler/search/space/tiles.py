@@ -183,9 +183,9 @@ def blocks(
         for rows in combine.sequences(groups) if combine else compatible(groups, {}):
             if ceiling and demand.bound((r,) for r in rows) >= ceiling():
                 continue
-            pipeline = periodic(
-                Pipeline(rows, demand.trips * batch, limits, batch), loop.clock, combine
-            )
+            tiles = counts[loop.axis] if loop.repeat > 1 else 1
+            pipe = Pipeline(rows, demand.trips * batch, limits, batch, tiles=tiles)
+            pipeline = periodic(pipe, loop.clock, combine)
             if not pipeline:
                 continue
             memory = pipeline.memory()
@@ -260,6 +260,7 @@ class Replay:
             fast_us=total.lower.microseconds,
             slow_us=total.upper.microseconds,
             peak_dm=self.memory.dm,
+            vrf_per_slice=self.memory.vrf,
             peak_ppn=max(
                 limits.pages(self.memory.dm),
                 limits.pages(self.memory.slice_dm * limits.machine.chip.slices),

@@ -9,11 +9,12 @@ from furiosa_opt_scheduler.cli import ExitCode, run_cli
 from furiosa_opt_scheduler.ir.graph import Graph
 from furiosa_opt_scheduler.ir.plan import Method, Partition, Plan, PlanError, Undecided
 from furiosa_opt_scheduler.ir.work import MemorySpace
+from furiosa_opt_scheduler.optimization.csp.benders import SearchError
 from furiosa_opt_scheduler.search.certificate import Certificate
 from furiosa_opt_scheduler.search.curve import Curve
 from furiosa_opt_scheduler.search.solve import solve
 from furiosa_opt_scheduler.search.space.domain import Domain
-from furiosa_opt_scheduler.search.space.sequence import Frontier
+from furiosa_opt_scheduler.search.space.sequence import Frontier, Prefix, Ready
 from furiosa_opt_scheduler.search.synthesis import synthesize
 
 
@@ -45,6 +46,29 @@ def test_ready_orders() -> None:
     ]
 
 
+def test_register_capacity() -> None:
+    """Register inputs share the usable slice capacity, including in independent replay."""
+    data = json.loads(diamond())
+    data["axes"] = {"rows": 8, "width": 128}
+    data["tensors"][0]["memory"] = "Vrf"
+    graph = Graph.model_validate_json(json.dumps(data))
+    result = synthesize(graph, {})
+    result.verify(graph)
+    assert result.proof.vrf_per_slice > 0
+    fixed = Plan[Undecided].model_validate_json(result.plan.model_dump_json())
+    assert solve(fixed).proof.vrf_per_slice == result.proof.vrf_per_slice
+    fake = result.proof.model_copy(update={"vrf_per_slice": 0})
+    with pytest.raises(PlanError):
+        result.model_copy(update={"proof": fake}).verify(graph)
+    plan = graph.bind({})
+    tensors = tuple(
+        t.model_copy(update={"memory": MemorySpace.VRF, "partitions": (Partition(),)})
+        for t in plan.tensors
+    )
+    with pytest.raises(SearchError):
+        solve(plan.model_copy(update={"tensors": tensors}))
+
+
 def test_vector_choices() -> None:
     """Independent vector operations admit the Cartesian product of their legal contexts."""
     graph = Graph.model_validate_json(diamond().replace("bf16", "f32").replace("128", "8192"))
@@ -61,6 +85,46 @@ def test_vector_choices() -> None:
     }
     assert pairs == {(a, b) for a in (Method.MAIN, Method.SUB) for b in (Method.MAIN, Method.SUB)}
     assert all(row.resources.sub >= 4.096 for row in domain.rows[0] if row.op.method == Method.SUB)
+
+
+def test_pareto_order() -> None:
+    baseline = Prefix({}, (), Ready(1, 2, 3, 4, 5), 8, {})
+    assert baseline.dominates(baseline)
+    for engine in Ready._fields:
+        later = baseline._replace(engine_ready=baseline.engine_ready._replace(**{engine: 10}))
+        assert baseline.dominates(later) and not later.dominates(baseline)
+        assert not baseline.dominates(later._replace(peak_dm=7))
+    assert not baseline.dominates(baseline._replace(peak_dm=7))
+
+
+def test_window_mapping() -> None:
+    graph = Graph.model_validate_json(
+        json.dumps(
+            {
+                "chips": 1,
+                "axes": {"N": 8192, "M": 512},
+                "tensors": [
+                    dict(id="x", axes=["N"], dtype="bf16"),
+                    dict(id="y", axes=["M"], dtype="bf16", memory="Dm"),
+                ],
+                "ops": [
+                    dict(
+                        id="read",
+                        kind="Contramap",
+                        mapping="Window",
+                        windows={"x": "y"},
+                        inputs=["x"],
+                        outputs=["y"],
+                        dtype="bf16",
+                    )
+                ],
+            }
+        )
+    )
+    result = synthesize(graph, {})
+    result.verify(graph)
+    assert result.plan.ops[0].windows == {"x": "y"}
+    assert result.plan.ops[0].method == Method.TDMA
 
 
 @pytest.mark.parametrize("rows, split", [(512, False), (2048, True)])
@@ -121,6 +185,7 @@ def test_fused_pipeline(name: str) -> None:
     graph = Graph.model_validate_json(Path(__file__).with_name(f"{name}.json").read_bytes())
     result = solve(graph)
     assert isinstance(result, Certificate)
+    assert not result.counts.get("unresolved")
     (loop,) = result.plan.loops
     ops = {o.id: o for o in result.plan.ops}
     memory = {t.id: t.memory for t in result.plan.tensors}

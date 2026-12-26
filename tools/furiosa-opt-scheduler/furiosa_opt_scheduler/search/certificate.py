@@ -250,6 +250,7 @@ def serial(source: Plan[Undecided], choice: Choice, floor: Floor | None = None) 
         fast_us=sum(t.fast_us for t in timing),
         slow_us=sum(t.slow_us for t in timing),
         peak_dm=max(t.peak_dm for t in timing),
+        vrf_per_slice=max(t.vrf_per_slice for t in timing),
         peak_ppn=max(t.peak_ppn for t in timing),
         events=sum(t.events for t in timing),
         bottleneck=max(timing, key=lambda t: t.us).bottleneck,

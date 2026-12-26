@@ -27,6 +27,7 @@ class Timing(StrictModel):
     fast_us: float
     slow_us: float
     peak_dm: int
+    vrf_per_slice: int
     peak_ppn: int
     bottleneck: Engine
     stages: dict[str, float]
@@ -92,6 +93,7 @@ class Domain:
                 fast_us=total.lower.microseconds,
                 slow_us=total.upper.microseconds,
                 peak_dm=graph.memory.dm,
+                vrf_per_slice=graph.memory.vrf,
                 peak_ppn=self.limits.pages(graph.memory.dm),
                 bottleneck=max(busy, key=busy.__getitem__),
                 stages=stages,
