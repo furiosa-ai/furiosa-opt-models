@@ -10,10 +10,13 @@ use crate::tensor::mapping::Packet;
 
 pub use config::Route;
 use permuted::{Extent, Part};
-use stream::{switch_dm, switch_trf};
+use register::switch_trf;
+use stream::switch_dm;
 
+mod broadcast;
 mod config;
 mod permuted;
+mod register;
 mod stream;
 
 /// Relabels matching-size `Broadcast<N>` slice slots in `Self` to `Dst`'s axes before `.switch()`.

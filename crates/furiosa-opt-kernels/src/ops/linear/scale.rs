@@ -6,18 +6,19 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::method::{Direct, Main, Sub};
-use crate::ops::pointwise::{Flat, cast::Finite};
+use crate::ops::pointwise::cast::Finite;
 use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::scaled::{Fp8Channel, ScaleFormat};
 
+use pass::{encode_bf16, encode_f32, magnitude_compact, scale_amax, scale_bf16};
+
+mod pass;
 mod quantize;
 
 pub use quantize::Quantize;
 
-/// Bitmask clearing the IEEE-754 FP32 sign bit.
-const MAGNITUDE: f32 = f32::from_bits(0x7fff_ffff);
-
 type Dm<D, X, C, S, E> = DmTensor<D, X, C, S, E>;
+
 type Marker<A, B, C> = PhantomData<fn() -> (A, B, C)>;
 
 /// Explicit arithmetic rule computing FP32 scales from FP32 magnitude `amax`.
@@ -66,25 +67,6 @@ impl<F: ScaleFormat, Dst, Exec> Encode<F, Dst, Exec> {
     pub const fn new() -> Self {
         Self(PhantomData)
     }
-}
-
-struct FetchWidth<E>(PhantomData<fn() -> E>);
-
-impl<E> Clone for FetchWidth<E> {
-    fn clone(&self) -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<E> core::fmt::Debug for FetchWidth<E> {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter.write_str("FetchWidth")
-    }
-}
-
-impl<E: M + 'static> AxisName for FetchWidth<E> {
-    const NAME: Ident = Ident::new("FetchWidth");
-    const SIZE: usize = if E::SIZE.is_multiple_of(16) { 16 } else { 8 };
 }
 
 impl<'a, A: AxisName, P: Count, X: M, C: M, S: M, Lead: M>
@@ -339,177 +321,5 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + '
         ),
     ) -> Self::Output {
         encode_f32(&mut device.sub, input.view(), scale)
-    }
-}
-
-fn encode_bf16<const T: Tu, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>(
-    tu: &mut TuContext<T>,
-    input: DmTensorView<'_, bf16, X, C, S, Pair<Lead, Inner>>,
-    scale: &VrfTensor<f32, X, C, S, V>,
-) -> Dm<f8e4m3, X, C, S, Pair<Lead, Inner>> {
-    const {
-        assert!(Inner::SIZE >= 8 && Inner::SIZE.is_multiple_of(8));
-    }
-    tu.begin(input)
-        .fetch::<
-            m![{ Lead }, { Inner } / ({ Symbol<FetchWidth<Inner>> })],
-            m![{ Inner } % ({ Symbol<FetchWidth<Inner>> })],
-        >()
-        .fetch_cast::<f32>()
-        .collect::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Lead }, { Inner } / 4], m![{ Inner } % 4]>()
-        .vector_fp_div(scale)
-        .vector_widen_concat::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
-        .vector_final()
-        .cast::<f8e4m3, m![{ Inner } % 8 # 32]>()
-        .commit_trim::<m![{ Inner } % 8]>()
-        .commit()
-}
-
-fn encode_f32<const T: Tu, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>(
-    tu: &mut TuContext<T>,
-    input: DmTensorView<'_, f32, X, C, S, Pair<Lead, Inner>>,
-    scale: &VrfTensor<f32, X, C, S, V>,
-) -> Dm<f8e4m3, X, C, S, Pair<Lead, Inner>> {
-    const {
-        assert!(Inner::SIZE >= 8 && Inner::SIZE.is_multiple_of(8));
-    }
-    tu.begin(input)
-        .fetch::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
-        .collect::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Lead }, { Inner } / 4], m![{ Inner } % 4]>()
-        .vector_fp_div(scale)
-        .vector_widen_concat::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
-        .vector_final()
-        .cast::<f8e4m3, m![{ Inner } % 8 # 32]>()
-        .commit_trim::<m![{ Inner } % 8]>()
-        .commit()
-}
-
-fn magnitude_compact<const T: Tu, A: AxisName, X: M, C: M, S: M, Lead: M, K: M>(
-    tu: &mut TuContext<T>,
-    input: DmTensorView<'_, bf16, X, C, S, Pair<Lead, K>>,
-) -> Dm<f32, X, C, S, Lead> {
-    const {
-        assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
-        assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(2));
-    }
-    tu.begin(input)
-        .fetch::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
-        .vector_narrow_split::<m![{ Lead }, { K } / 4], m![{ K } % 4]>()
-        .vector_intra_slice_reduce::<A, Lead, m![1 # 4]>(IntraSliceReduceOpF32::Max)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .transpose::<m![{ Lead } / 2], m![{ Lead } % 2 # 8]>()
-        .commit_trim::<m![{ Lead } % 2]>()
-        .commit()
-}
-
-fn scale_amax<const T: Tu, F: QuantLaw, X: M, C: M, S: M, E: M + 'static>(
-    tu: &mut TuContext<T>,
-    amax: &Dm<f32, X, C, S, E>,
-) -> Dm<f32, X, C, S, E> {
-    const {
-        assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
-    }
-    type FlatE<E> = m![{ Symbol<Flat<E>> }];
-    // SAFETY: flattening preserves slice ownership and contiguous element order.
-    let flat = unsafe { amax.view().reshape::<X, C, S, FlatE<E>>() };
-    let narrow = tu
-        .begin(flat)
-        .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-        .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ FlatE<E> } / 4], m![{ FlatE<E> } % 4]>();
-    let scaled: Dm<f32, X, C, S, FlatE<E>> = match const { F::RULE } {
-        ScaleRule::MulReciprocal(recip) => narrow
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), recip)
-            .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, F::FLOOR)
-            .vector_final()
-            .commit_trim::<m![{ FlatE<E> } % 8]>()
-            .commit(),
-        ScaleRule::DivMax(max_val) => narrow
-            .vector_fp_div(max_val)
-            .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, F::FLOOR)
-            .vector_final()
-            .commit_trim::<m![{ FlatE<E> } % 8]>()
-            .commit(),
-    };
-    // SAFETY: inverse of the local flattening above.
-    unsafe { scaled.reshape() }
-}
-
-fn scale_bf16<
-    const T: Tu,
-    F: QuantLaw,
-    X: M,
-    C: M,
-    SrcS: ConstMapping,
-    DstS: ConstMapping,
-    Lead: M,
-    K: AxisFactor + 'static,
->(
-    tu: &mut TuContext<T>,
-    input: DmTensorView<'_, bf16, X, C, SrcS, Pair<Lead, K>>,
-) -> Dm<f32, X, C, DstS, Lead> {
-    const {
-        assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
-        assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(2));
-    }
-    let narrow = tu
-        .begin(input)
-        .fetch::<
-            m![{ Lead }, { K } / ({ Symbol<FetchWidth<K>> })],
-            m![{ K } % ({ Symbol<FetchWidth<K>> })],
-        >()
-        .fetch_cast::<f32>()
-        .collect::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
-        .vector_narrow_split::<m![{ Lead }, { K } / 4], m![{ K } % 4]>();
-    let reduced = match const { F::RULE } {
-        ScaleRule::MulReciprocal(recip) => narrow
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), recip)
-            .vector_intra_slice_reduce::<<K as AxisFactor>::Axis, Lead, m![1 # 4]>(
-                IntraSliceReduceOpF32::Max,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, F::FLOOR),
-        ScaleRule::DivMax(max_val) => narrow
-            .vector_intra_slice_reduce::<<K as AxisFactor>::Axis, Lead, m![1 # 4]>(
-                IntraSliceReduceOpF32::Max,
-            )
-            .vector_fp_div(max_val)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, F::FLOOR),
-    };
-    if const { SrcS::MAP.eq(DstS::MAP) } {
-        let out: Dm<f32, X, C, SrcS, Lead> = reduced
-            .vector_final()
-            .transpose::<m![{ Lead } / 2], m![{ Lead } % 2 # 8]>()
-            .commit_trim::<m![{ Lead } % 2]>()
-            .commit();
-        // SAFETY: SrcS and DstS are verified identical above.
-        unsafe { out.reshape() }
-    } else {
-        reduced
-            .vector_inter_slice_reduce::<DstS, Lead>(InterSliceReduceOpF32::Max)
-            .vector_final()
-            .transpose::<m![{ Lead } / 2], m![{ Lead } % 2 # 8]>()
-            .commit_trim::<m![{ Lead } % 2]>()
-            .commit()
     }
 }
