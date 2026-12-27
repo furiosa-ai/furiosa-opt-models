@@ -252,10 +252,6 @@ impl<const BY: Monoid, X: M, C: M, L: M, Q: M, R: M, A: AxisName, Unit, F>
 }
 
 /// Each of the `R` rows of `input`, `f` of its values `O` of `A` combined onto `seed`.
-#[expect(
-    clippy::type_complexity,
-    reason = "the stream names its rows, its stash and its stage"
-)]
 fn within<'l, const BY: Monoid, const T: Tu, D, X, C, S, R, A, O, F, P, H>(
     unit: &'l mut TuContext<T>,
     input: DmTensorView<'l, D, X, C, S, m![{ R }, { O }]>,

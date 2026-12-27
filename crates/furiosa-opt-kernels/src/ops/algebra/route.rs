@@ -24,34 +24,6 @@ type PlaceMut<L, A, N, B, R> = m![
     { R }
 ];
 
-/// The part of `source` at place `a` of axis `A` and place `b` of axis `B`.
-pub fn at<'a, D: MaterializableScalar, X: M, L: M, A: M + 'static, N: M, B: M + 'static, R: M>(
-    source: HbmTensorView<'a, D, X, Whole<L, A, N, B, R>>,
-    (a, b): (usize, usize),
-) -> HbmTensorView<'a, D, X, Place<L, A, N, B, R>> {
-    source
-        .tile::<A, 1, m![{ L }, { A } = 1 # ({ Symbol<SizeOf<A>> }), { N }, { B }, { R }]>(a)
-        .tile::<B, 1, Place<L, A, N, B, R>>(b)
-}
-
-/// As [`at`], to write.
-pub fn at_mut<
-    'a,
-    D: MaterializableScalar,
-    X: M,
-    L: M,
-    A: M + 'static,
-    N: M,
-    B: M + 'static,
-    R: M,
->(
-    into: HbmTensorViewMut<'a, D, X, Whole<L, A, N, B, R>>,
-    (a, b): (usize, usize),
-) -> HbmTensorViewMut<'a, D, X, PlaceMut<L, A, N, B, R>> {
-    into.tile::<A, 1, m![{ L }, { A } = 1 #{!} ({ Symbol<SizeOf<A>> }), { N }, { B }, { R }]>(a)
-        .tile::<B, 1, PlaceMut<L, A, N, B, R>>(b)
-}
-
 /// Loads the part of an HBM tensor that a view selects.
 impl<'a, D: MaterializableScalar, X: M, Source: M, C: M, S: M, E: M>
     Module<HbmTensorView<'a, D, X, Source>> for Contramap<DmTensor<D, X, C, S, E>, Tdma>
@@ -182,6 +154,34 @@ where
             .commit_trim::<m![Row % 4]>()
             .commit_view(into);
     }
+}
+
+/// The part of `source` at place `a` of axis `A` and place `b` of axis `B`.
+pub fn at<'a, D: MaterializableScalar, X: M, L: M, A: M + 'static, N: M, B: M + 'static, R: M>(
+    source: HbmTensorView<'a, D, X, Whole<L, A, N, B, R>>,
+    (a, b): (usize, usize),
+) -> HbmTensorView<'a, D, X, Place<L, A, N, B, R>> {
+    source
+        .tile::<A, 1, m![{ L }, { A } = 1 # ({ Symbol<SizeOf<A>> }), { N }, { B }, { R }]>(a)
+        .tile::<B, 1, Place<L, A, N, B, R>>(b)
+}
+
+/// As [`at`], to write.
+pub fn at_mut<
+    'a,
+    D: MaterializableScalar,
+    X: M,
+    L: M,
+    A: M + 'static,
+    N: M,
+    B: M + 'static,
+    R: M,
+>(
+    into: HbmTensorViewMut<'a, D, X, Whole<L, A, N, B, R>>,
+    (a, b): (usize, usize),
+) -> HbmTensorViewMut<'a, D, X, PlaceMut<L, A, N, B, R>> {
+    into.tile::<A, 1, m![{ L }, { A } = 1 #{!} ({ Symbol<SizeOf<A>> }), { N }, { B }, { R }]>(a)
+        .tile::<B, 1, PlaceMut<L, A, N, B, R>>(b)
 }
 
 #[cfg(test)]
