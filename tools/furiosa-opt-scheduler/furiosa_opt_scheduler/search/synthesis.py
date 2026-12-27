@@ -128,6 +128,11 @@ class Search:
 
     def winner(self, incumbent: int) -> list[Block]:
         source = self.graph.bind(self.point)
+        if self.graph.layers:
+            region = Region.cut(self.graph, source.ops, self.limits, self.point)
+            if region and (block := self.price(region, incumbent)):
+                return [block]
+            return []
         writer = {n: o.id for o in source.ops for n in o.outputs}
         deps = {o.id: {writer[n] for n in o.inputs if n in writer} for o in source.ops}
         empty: frozenset[str] = frozenset()
@@ -165,6 +170,15 @@ class Search:
                     if not region:
                         continue
                     budget = incumbent - prefix - lower[end]
+                    if (
+                        self.graph.chips == 1
+                        and states[end]
+                        and not any(t.space for t in source.tensors)
+                    ):
+                        budget = min(
+                            budget,
+                            min(sum(b.cost for b in p) for p in states[end].values()) - prefix,
+                        )
                     if int(Floor.of(region.plan).us * 1e6) >= budget:
                         self.frontier.counts["cut_bound"] += 1
                         continue

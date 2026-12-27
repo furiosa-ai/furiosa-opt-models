@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -116,11 +116,37 @@ class Demand:
     trips: int
     outer: int
 
-    def bound(self, groups: Iterable[tuple[Candidate, ...]]) -> int:
+    def bound(self, groups: Sequence[tuple[Candidate, ...]]) -> int:
         totals = [0.0] * (len(work.Engine) + 2)
         for group in groups:
             repeat = self.trips if group[0].op.phase == "body" else 1
             values = [self.services[r.items] for r in group]
             for i, costs in enumerate(zip(*values, strict=True)):
                 totals[i] += repeat * min(costs)
-        return int(max(totals) * self.outer * 1e6)
+
+        def distance(reverse: bool) -> float:
+            ready: dict[str, int] = {}
+            first: int | None = None
+            for group in reversed(groups) if reverse else groups:
+                op = group[0].op
+                src, dst = (op.outputs, op.inputs) if reverse else (op.inputs, op.outputs)
+                start = max((ready.get(n, 0) for n in src), default=0)
+                end: int | None = None
+                for row in group:
+                    now = start
+                    for cmd in reversed(row.commands) if reverse else row.commands:
+                        if cmd.locks & BIT_VE:
+                            first = now if first is None else min(first, now)
+                        now += cmd.ps - 1
+                    end = now if end is None else min(now, end)
+                assert end is not None
+                for n in dst:
+                    ready[n] = max(ready.get(n, 0), end)
+            return (first or 0) / 1e6
+
+        return int(
+            max(
+                max(totals) * self.outer, totals[-1] * self.outer + distance(False) + distance(True)
+            )
+            * 1e6
+        )
