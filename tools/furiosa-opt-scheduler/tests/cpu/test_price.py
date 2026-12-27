@@ -39,6 +39,35 @@ def test_price_diff(tmp_path: Path) -> None:
     assert run_cli([*argv, "--dump-visa", str(before)]) == ExitCode.INPUT_ERROR
 
 
+@pytest.mark.parametrize("tag", ["Dma", "PcieDma"])
+def test_system_step(tmp_path: Path, tag: str) -> None:
+    path, report = tmp_path / "kernel", tmp_path / "report"
+    shape = {"region": "Dram", "mappings": {"InSlice": {"Broadcast": {"size": 1 << 26}}}}
+    args = {
+        "input_shape": shape,
+        "input_element_type": "Int8",
+        "input_buffer_type": "Dram",
+        "output_shape": MAIN,
+        "output_buffer_type": "Sram",
+    }
+    path.write_text(document([stmt({"TensorOp": {tag: {"args": args, "input": 0}}})]))
+    argv = ["price", "--dump-visa", str(path), "--out", str(report)]
+    assert run_cli(argv) == ExitCode.OK
+    default = report.read_bytes()
+    times: list[float] = []
+    for rate, bubble in ((0, 0), (10, 0), (30, 12.5)):
+        flags = ["--bg-pcie-gbps", str(rate), "--inter-step-host-us", str(bubble)]
+        assert run_cli([*argv, *flags]) == ExitCode.OK
+        if rate == 0:
+            assert report.read_bytes() == default
+        point = json.loads(report.read_bytes())["points"][0]
+        assert point["system_step_us"] == point["device_us"] + bubble
+        times.append(point["device_us"])
+    assert times[0] < times[1] < times[2]
+    for flag, value in (("--bg-pcie-gbps", "64"), ("--inter-step-host-us", "nan")):
+        assert run_cli([*argv, flag, value]) == ExitCode.INPUT_ERROR
+
+
 def test_fixed_arm(tmp_path: Path) -> None:
     visa, report = tmp_path / "kernel.json", tmp_path / "report.json"
     visa.write_text(CAPTURE)

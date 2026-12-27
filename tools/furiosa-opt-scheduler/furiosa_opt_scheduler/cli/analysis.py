@@ -46,6 +46,8 @@ class Point(StrictModel):
     L: NonNegativeInt | None
     lower_us: Time
     upper_us: Time
+    device_us: Time | None = None
+    system_step_us: Time | None = None
     floor_us: Time
     resource_us: dict[str, Time]
     dm_bytes: NonNegativeInt
@@ -61,6 +63,7 @@ class Point(StrictModel):
         graph: EventGraph,
         machine: Machine,
         attribution: Attribution | None = None,
+        host_us: float = 0.0,
     ) -> Result[Point, str]:
         sim = simulate_fluid(graph, machine)
         if isinstance(sim, Err):
@@ -95,8 +98,8 @@ class Point(StrictModel):
                 peer_bytes += item.bytes_count
         resources = {
             "array": mac_cycles * 1e6 / (chip.slices * chip.tcp_clock),
-            "hbm": hbm_bytes * 1e6 / chip.hbm.peak,
-            "link": peer_bytes * 1e6 / machine.interconnect.peak,
+            "hbm": hbm_bytes * 1e6 / (chip.hbm.peak - machine.background),
+            "link": peer_bytes * 1e6 / (machine.interconnect.peak - machine.background),
         }
         elapsed = total.midpoint.microseconds or 1.0
 
@@ -109,6 +112,8 @@ class Point(StrictModel):
                 L=point.L,
                 lower_us=total.lower.microseconds,
                 upper_us=total.upper.microseconds,
+                device_us=total.midpoint.microseconds,
+                system_step_us=total.midpoint.microseconds + host_us,
                 floor_us=max(resources.values()),
                 resource_us=resources,
                 dm_bytes=graph.memory.dm,

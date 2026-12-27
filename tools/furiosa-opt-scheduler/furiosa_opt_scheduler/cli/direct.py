@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import multiprocessing
 import subprocess
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
@@ -79,6 +80,8 @@ class DirectOpts:
     param: Bindings = ()
     check_hazards: bool = False
     diff: tuple[Path, Path] | None = None
+    bg_pcie_gbps: float = 0.0
+    host_us: Annotated[float, Parameter(name="--inter-step-host-us")] = 0.0
 
     def load(self, visa: Path) -> Result[tuple[VisaProgram, dict[int, bool]], CliError]:
         """Parses the dump, lowered for `chips` when given, and the runtime branch values."""
@@ -139,8 +142,12 @@ class DirectOpts:
             if isinstance(graph := build_event_graph(prog, bindings, runtime), Err):
                 return Err(input_error(graph.error))
             times.append(Attribution())
+            try:
+                machine = Machine(chips=chips, background=self.bg_pcie_gbps * 1e9)
+            except ValueError as exc:
+                return Err(input_error(str(exc)))
             sample = Point.replay(
-                point, graph.value, Machine(chips=chips), times[-1] if self.diff else None
+                point, graph.value, machine, times[-1] if self.diff else None, self.host_us
             )
             if isinstance(sample, Err):
                 return Err(input_error(sample.error))
@@ -165,6 +172,8 @@ def price(
     """Replay --dump-visa or compare --diff BEFORE AFTER under identical bindings."""
     if (dump_visa is None) == (opts.diff is None):
         return Err(input_error("specify exactly one of --dump-visa and --diff"))
+    if not math.isfinite(opts.host_us) or opts.host_us < 0:
+        return Err(input_error("--inter-step-host-us must be finite and nonnegative"))
     try:
         curve = (
             TypeAdapter(list[Runtime]).validate_json(points.read_bytes()) if points else [Runtime()]
@@ -177,7 +186,9 @@ def price(
             report = single.value.report
         else:
             assert opts.diff is not None
-            with ProcessPoolExecutor(max_workers=1) as pool:
+            with ProcessPoolExecutor(
+                max_workers=1, mp_context=multiprocessing.get_context("spawn")
+            ) as pool:
                 future = pool.submit(opts.replay, opts.diff[0], arm, curve)
                 after = opts.replay(opts.diff[1], arm, curve)
                 before = future.result()
