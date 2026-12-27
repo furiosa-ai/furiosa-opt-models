@@ -8,11 +8,12 @@ from dataclasses import dataclass, replace
 
 from ...result import Err, Ok, Result
 from .. import work
+from .access import Indirect, Region
 from .control import Binary, Const, Expr, Select, Var, Widen
 
 __all__ = [
     "Extent", "MissingParameter", "Phi", "ProgBranch", "ProgCmd", "ProgFor", "ProgStmt",
-    "Roots", "VisaProgram", "resolve_program", "rooted", "rooted_phis",
+    "Roots", "VisaProgram", "needs_drain", "resolve_program", "rooted", "rooted_phis",
 ]  # fmt: skip
 
 Phi = tuple[int, int, int]
@@ -35,6 +36,10 @@ class ProgCmd:
     mutates: tuple[int, ...] = ()
     dm_bytes: int = 0
     sync: str | None = None
+    reads: tuple[Region, ...] = ()
+    writes: tuple[Region, ...] = ()
+    waits: tuple[int, ...] | None = None
+    indirect: Indirect | None = None
 
 
 def references(expr: Expr | None, axis: int | None) -> bool:

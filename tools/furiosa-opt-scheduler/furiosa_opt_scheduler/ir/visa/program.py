@@ -15,9 +15,10 @@ from pydantic import ValidationError
 from ...result import Err, Ok, Result
 from .. import work
 from . import schema as vs
+from .access import Layout, Views
 from .arms import loop_bounds
 from .control import Var, parse_expr, scalar_vars
-from .dma import live_gather
+from .dma import bind_gather
 from .lower import lower_op, lower_op_strict, sram_alloc
 from .meta import RawStatementMeta, extract_origin
 from .program_tree import (
@@ -61,6 +62,7 @@ class Parser:
     enclosing: set[int] = field(default_factory=set)
     roots: Roots = field(default_factory=dict)
     declarations: dict[int, vs.RawDecl] = field(default_factory=dict)
+    views: Views = field(default_factory=Views)
     choice_vars: dict[int, str] = field(default_factory=dict)
     choices: dict[str, None] = field(default_factory=dict)
     next_id: int = 0
@@ -115,11 +117,13 @@ class Parser:
             case vs.RawDecl(var=var, shape=shape, element_type=dtype):
                 if var is not None and shape and shape.region == vs.VisaRegion.DRAM:
                     self.declarations[var] = st.kind
+                    self.views.layouts[var] = Layout.of(shape)
                 alloc = sram_alloc(cmd.origin, shape, dtype)
                 return Ok((self.create(cmd, var, alloc),))
             case vs.RawScalarExpr():
                 return Ok(())
             case vs.RawTensorOpStmt(ops=ops):
+                cmd = replace(cmd, reads=st.reads, writes=st.writes, waits=st.order())
                 return self.tensor_op(cmd, ops)
             case vs.RawFor() as loop:
                 return self.loop(loop)
@@ -148,6 +152,7 @@ class Parser:
         if len(ops) != 1:
             return Err(f"TensorOp at statement {cmd.stmt_id} holds {len(ops)} operations")
         tag, op = next(iter(ops.items()))
+        cmd = replace(cmd, indirect=self.views.record(op, self.roots))
         if tag is vs.VisaOpKind.TENSOR_DMA_DRAM_CHIP_SHUFFLE and not op.args.input_shape:
             sources = rooted(self.roots, (op.input,))
             if len(sources) != 1 or (decl := self.declarations.get(sources[0])) is None:
@@ -167,22 +172,9 @@ class Parser:
             return Err(f"{tag} at statement {cmd.stmt_id} lowers to no work")
         cmd = replace(cmd, items=items.value, uses=rooted(self.roots, op.read_vars(tag)))
         if tag is vs.VisaOpKind.DMA_GATHER:
-            counts: set[int] = set()
-            if op.valid_length is not None:
-                self.inputs.add(op.valid_length)
-                if op.valid_length in self.scalars:
-                    counts.add(self.scalars[op.valid_length])
-            if op.prefix is not None and (key := op.prefix.lengths) is not None:
-                roots = rooted(self.roots, (key,))
-                keys = {key, *roots} if len(roots) == 1 else {key}
-                self.tensors.update(keys)
-                counts.update(self.params[k] for k in keys if k in self.params)
-            if len(counts) > 1:
-                return Err(f"conflicting gather counts at statement {cmd.stmt_id}")
-            if counts:
-                if isinstance(live := live_gather(cmd.items[0], counts.pop()), Err):
-                    return live
-                cmd = replace(cmd, items=(live.value,))
+            if isinstance(gather := bind_gather(self, cmd, op), Err):
+                return gather
+            cmd = gather.value
         target = op.table if tag is vs.VisaOpKind.DMA_SCATTER else op.write_view_target()
         if target is None:
             return Ok((self.create(cmd, out, lower_op(tag, op, cmd.origin, self.chips).alloc),))

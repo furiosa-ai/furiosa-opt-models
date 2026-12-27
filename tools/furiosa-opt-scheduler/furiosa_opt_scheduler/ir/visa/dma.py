@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from ...result import Err, Ok, Result
 from .. import work as wk
@@ -15,8 +15,12 @@ from .schema import RawTensorOp, RawVisaShape, VisaRegion
 from .tu import shape_axes
 from .ve import crosses_chip, crosses_cluster
 
+if TYPE_CHECKING:
+    from .program import Parser, ProgCmd
+
 __all__ = [
     "DmaChannel",
+    "bind_gather",
     "live_gather",
     "lower_dma",
     "lower_redist",
@@ -25,6 +29,24 @@ __all__ = [
 ]
 
 DmaChannel = Literal[wk.Engine.TDMA, wk.Engine.PDMA]
+
+
+def bind_gather(parser: Parser, cmd: ProgCmd, op: RawTensorOp) -> Result[ProgCmd, str]:
+    counts: set[int] = set()
+    if op.valid_length is not None:
+        parser.inputs.add(op.valid_length)
+        if op.valid_length in parser.scalars:
+            counts.add(parser.scalars[op.valid_length])
+    if op.prefix is not None and (key := op.prefix.lengths) is not None:
+        roots = parser.roots.get(key, (key,))
+        keys = {key, *roots} if len(roots) == 1 else {key}
+        parser.tensors.update(keys)
+        counts.update(parser.params[k] for k in keys if k in parser.params)
+    if len(counts) > 1:
+        return Err(f"conflicting gather counts at statement {cmd.stmt_id}")
+    if not counts:
+        return Ok(cmd)
+    return live_gather(cmd.items[0], counts.pop()).map(lambda item: replace(cmd, items=(item,)))
 
 
 def live_gather(item: wk.Item, requests: int) -> Result[wk.Hbm, str]:

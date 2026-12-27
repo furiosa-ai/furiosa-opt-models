@@ -6,11 +6,12 @@ import math
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import AliasChoices, BeforeValidator, Field
+from pydantic import AliasChoices, BeforeValidator, Field, PositiveInt
 
 from ..mapping import Mapping, MappingNode, Scalar
 from ..mapping.nodes import RawDict
 from ..schema import InputModel
+from .access import Access
 from .broadcast import RawBroadcastSpec as BcastSpec
 from .broadcast import RawContractionArgs, RawTransposeArgs, RawVeArgs, RawVeSignature
 from .control import RawGatherPrefix
@@ -131,6 +132,13 @@ class RawOpArgs(InputModel):
     values_shape: RawVisaShape | None = None
     updates_shape: RawVisaShape | None = None
     indices_shape: RawVisaShape | None = None
+    table_shape: RawVisaShape | None = None
+    indexed_axis: Mapping | None = None
+    table_extent: str | None = None
+    row_stride: PositiveInt | None = None
+    index_stride: PositiveInt | None = None
+    index_min: int = 0
+    index_max: int | None = None
     shape: RawVisaShape | None = None
     element_type: str = ""
     dma_engine_type: str | None = None
@@ -149,6 +157,7 @@ RawInputValue = int | tuple[RawInputElem, ...] | RawExtent | None
 
 
 class RawTensorOp(InputModel):
+    output_shape: RawVisaShape | None = None
     args: RawOpArgs = Field(default_factory=RawOpArgs)
     dma_engine_type: str | None = None
     source_chips: tuple[int, ...] = ()
@@ -269,7 +278,7 @@ RawStatementKind = Annotated[
 ]  # fmt: skip
 
 
-class RawStatement(InputModel):
+class RawStatement(Access):
     metadata: RawStatementMeta | None = None
     kind: RawStatementKind
 
