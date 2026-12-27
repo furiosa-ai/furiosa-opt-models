@@ -92,7 +92,7 @@ Three levels cover three layers of the stack, and a regression is attributed to 
 | --- | --- | --- |
 | Kernel | NPU kernel execution, by the profile counter at {{ inventory.cycles_per_ms // 1000000 }} GHz | Device cycles, shown in milliseconds |
 | Forward | Wall-clock time of one model call, the runtime between kernels included | Milliseconds |
-| Serving | Requests through vLLM, by the family's metrics | Milliseconds |
+| Serving | Requests through vLLM and SGLang, by the family's metrics | Milliseconds |
 
 - **Serving.** `vllm bench serve` sweeps each workload; a concurrency runs {{ inventory.sweep.warmup_waves }} warm-up wave and {{ inventory.sweep.waves }} measured waves of at least {{ inventory.sweep.minimum_prompts }} requests. Prompts are random tokens and outputs run to full length, so every run does the same work. CI records medians and skips a workload longer than the checkpoint's context.
   - Text generation: {% for w in inventory.tasks.text.serving.nightly %}{{ sweep(w) }}{{ "; " if not loop.last }}{% endfor %}. Time to first token (TTFT) and time per output token (TPOT).
@@ -100,13 +100,15 @@ Three levels cover three layers of the stack, and a regression is attributed to 
 - **Phase.** A text checkpoint's forward test times the prompt's last chunk and the decode step halfway through the output, at one request and at the concurrencies shared by every nightly text workload.
 - **Shared layers.** A checkpoint sharing another's layers takes that checkpoint's kernel and forward measurements, and within its task its serving ones too.
 
+Fidelity to the upstream model, task accuracy and energy are tracked beside speed; see [Evaluation principles](../design/evaluation.md).
+
 [Measurement implementation](../develop/testing.md#measurement-implementation) describes how each level is recorded, and [Reproduce a benchmark](../develop/testing.md#reproduce-a-benchmark) how to run one.
 
 ### Reading the dashboards
 
 | Family | Serving | Phase |
 | --- | --- | --- |
-| Text generation | Throughput against interactivity; TTFT and TPOT | Prefill and decode calls, by total time and device time |
+| Text generation | Throughput against interactivity; TTFT, TPOT and goodput | Prefill and decode calls, by total time and device time |
 | Embedding & reranking | Throughput against request latency; request latency | — |
 
 - **Trend charts** plot each measurement as its change from the commit measured before it, so one commit's effect reads the same at every scale. A level's budget is a dashed line. Hover a point for both values in milliseconds and the CI run; select it to open the commit. A commit on main shows its pull request's measurement of the same tree, so a pull request merged while behind main leaves no point; the nightly run adds points of main itself.

@@ -166,6 +166,7 @@ nav:
       - develop/testing.md
       - design/testing.md
       - design/ci.md
+      - design/evaluation.md
   - Reference:
       - reference/python.md
       - reference/rust.md

@@ -110,6 +110,41 @@ Once it logs `Application startup complete`, run one width of the pull-request w
 Stop the server with Ctrl+C after the measurement.
 The [bench workflow](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/workflows/bench.yml) sweeps the widths of each workload; [Models](../models/index.md#what-is-measured) lists the workloads.
 
+## Evaluate a model
+
+[Evaluation principles](../design/evaluation.md) explains what each tool measures. Run them from the repository root, in the vLLM environment.
+
+Compare a text checkpoint's next-token distribution with the upstream model's, which the host computes in FP32 (this also needs `pyarrow`):
+
+```bash
+python -m integrations.evaluation.fidelity --model {{ served.id }} --output records.jsonl
+```
+
+Measure a sweep with its energy. `power run` samples the boards of the chips the command opens; pass `--save-detailed` to `vllm bench serve`, whose request times place each window:
+
+```bash
+python -m integrations.evaluation.power run --output power.jsonl -- \
+  python -m vllm.benchmarks.sweep.serve --output-dir sweep/<checkpoint> --experiment-name 128-128 ...
+python -m integrations.evaluation.serving --sweep sweep --framework vllm \
+  --model {{ served.id }} --power power.jsonl --output records.jsonl
+```
+
+Drive an image server, vLLM-Omni's or SGLang Diffusion's, and record its rows the same way:
+
+```bash
+python -m integrations.evaluation.images --model <checkpoint> --steps 28 --output sweep/<checkpoint>
+```
+
+Score a running server on a task:
+
+```bash
+uvx --from 'lm-eval[api]==0.4.13' lm-eval run --model local-completions \
+  --model_args "model={{ served.id }},base_url=http://localhost:8000/v1/completions,num_concurrent=64,tokenizer_backend=None,tokenized_requests=False" \
+  --tasks {{ inventory.tasks.text.accuracy | join(",") }} --gen_kwargs temperature=0 --output_path results
+python -m integrations.evaluation.accuracy --results results --framework vllm \
+  --model {{ served.id }} --output records.jsonl
+```
+
 ## Measurement implementation
 
 How CI records the three levels defined in [Models](../models/index.md#what-is-measured):
@@ -118,9 +153,9 @@ How CI records the three levels defined in [Models](../models/index.md#what-is-m
 | --- | --- | --- |
 | Kernel | `NPU` span in a `forward` span | Chrome trace |
 | Forward | `forward` span | Chrome trace |
-| Serving | Client-observed request | `vllm bench serve` |
+| Serving | Client-observed request | `vllm bench serve`, for vLLM and SGLang |
 
 - Kernel time is `begin_cycle` to `end_cycle`, aggregated per kernel. Forward time is recorded in microseconds and published in milliseconds.
-- The [`metrics/collect` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/collect/action.yml) downloads traces and serving summaries and turns them into records, taking the median across steps and across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
+- The [`metrics/collect` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/collect/action.yml) downloads traces and turns them into records, taking the median across steps, and gathers the records the evaluation tools wrote. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
 - The [`metrics/publish` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/publish/action.yml) publishes them. For a pull request it compares against the baseline revision within each level's budget in the [model inventory](../models/inventory.json).
 - Serving records median time to first token, time per output token and whole-request latency per concurrency width and workload, using vLLM's sweep tool in the [bench workflow](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/workflows/bench.yml).
