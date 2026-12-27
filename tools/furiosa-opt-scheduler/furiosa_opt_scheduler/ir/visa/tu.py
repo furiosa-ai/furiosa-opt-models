@@ -75,6 +75,12 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
             fetch=fused,
             uses_ve=bool(va and (va.vau is not None or va.is_inter_slice())),
             output=parse_dtype(args.output_element_type) if args.output_element_type else None,
+            fetch_bytes=bytes_of(fsrc.sram_input_shape, fsrc.sram_input_element_type)[1]
+            if fsrc
+            else bytes_of(args.sram_input_shape, args.sram_input_element_type)[1],
+            commit_bytes=bytes_of(args.output_shape, args.output_element_type)[1]
+            if args.output_shape and args.output_shape.region in (VisaRegion.SRAM, VisaRegion.DM)
+            else 0,
         )
         if c_sh and (rows := c_sh.mappings.get(VisaAxisLevel.TRF_MAC_ROWS)) and rows.active_size():
             dpe = dpe.issued(chip, rows.active_size())

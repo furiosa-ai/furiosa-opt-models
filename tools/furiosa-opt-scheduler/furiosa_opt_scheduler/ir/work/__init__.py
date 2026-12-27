@@ -51,6 +51,8 @@ class Dpe:
     fetch_packets: int = 0
     read_bytes: int | None = None
     output: Scalar | None = None
+    fetch_bytes: int = 0
+    commit_bytes: int = 0
 
     def mapped(self, chip: Chip, rows: int) -> Dpe:
         return replace(self.issued(chip, rows), rows=rows)

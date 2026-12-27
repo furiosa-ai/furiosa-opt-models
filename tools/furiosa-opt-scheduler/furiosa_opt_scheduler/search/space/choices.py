@@ -210,6 +210,8 @@ class Choices:
                             inter_slice=inter,
                             fetch=fetch,
                             output=out.tensor.dtype,
+                            fetch_bytes=other.per_slice,
+                            commit_bytes=out.per_slice,
                         ).mapped(machine.chip, rows // parts)
                         if not regs:
                             size, tail = divmod(reg.per_slice, parts)
