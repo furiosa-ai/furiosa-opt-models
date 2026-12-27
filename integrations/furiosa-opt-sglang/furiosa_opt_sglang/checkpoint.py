@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -28,8 +27,7 @@ def configured(
     if not path.parent.is_dir():
         path = Path(huggingface_hub.hf_hub_download(directory, "config.json", revision=revision))
     config = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
-    with tempfile.TemporaryDirectory() as empty:
-        return engine.Checkpoint(empty, config=config | dict(overrides))
+    return engine.Checkpoint(config | dict(overrides), {})
 
 
 def checkout(directory: str, revision: str | None) -> str:

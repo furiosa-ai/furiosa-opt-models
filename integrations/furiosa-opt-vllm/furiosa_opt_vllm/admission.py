@@ -6,8 +6,8 @@
   settings; the platform and the runner, which run in different processes, both parse it.
 - `quantization` parses vLLM's quantization options into the quantization a load gives a BF16
   checkpoint, which the platform and the runner both parse too.
-- `decoder_options` and `encoder_options` build the keyword options for `engine.Decoder.open` and
-  `engine.Vision.open` / `engine.Audio.open` from vLLM's config, so the engine alone decides which
+- `decoder_options` and `encoder_options` build the keyword options of the engine's decoder and
+  media encoder roots' `from_checkpoint` from vLLM's config, so the engine alone decides which
   chips, cache dtypes, models and LoRA adapters load.
 - `verify_checkpoint` refuses a checkpoint the engine cannot load, before the engine core starts,
   whose startup error vLLM reports without its reason; `adapters` refuses LoRA settings past the
@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict, assert_never, final
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict, assert_never, cast, final
 
 import torch
 from typing_extensions import override
@@ -44,7 +44,7 @@ Quantization: TypeAlias = Literal["fp8_per_tensor"]
 
 
 class DecoderOptions(TypedDict, total=False):
-    """Keyword options passed to `engine.Decoder.open`."""
+    """Keyword options of `from_checkpoint` of the engine's decoder roots."""
 
     chips: int
     kv_cache: str
@@ -56,7 +56,7 @@ class DecoderOptions(TypedDict, total=False):
 
 
 class EncoderOptions(TypedDict, total=False):
-    """Keyword options passed to `engine.Vision.open` and `engine.Audio.open`."""
+    """Keyword options of `engine.Vision.from_checkpoint` and `engine.Audio.from_checkpoint`."""
 
     chips: int
     architecture: str
@@ -520,6 +520,29 @@ class Method(StrEnum):
             ) from None
 
 
+def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | None:
+    """The mask token a parallel draft model's config names, read as vLLM's proposer reads it:
+    `dflash_config.mask_token_id` if present, a set `mask_token_id`, else the first present of
+    `dspark_noise_token_id`, `pard_token` and `ptd_token_id`; none if that names none, and refused
+    unless in `vocabulary`."""
+    dflash = config.get("dflash_config")
+    if isinstance(dflash, Mapping) and "mask_token_id" in dflash:
+        token = cast("Mapping[str, object]", dflash)["mask_token_id"]
+    elif config.get("mask_token_id") is not None:
+        token = config["mask_token_id"]
+    else:
+        names = ("dspark_noise_token_id", "pard_token", "ptd_token_id")
+        token = next((config[name] for name in names if name in config), None)
+    if token is None:
+        return None
+    # JSON's `true` is a Python int too, which names no token.
+    if type(token) is not int or not 0 <= token < vocabulary:
+        raise ValueError(
+            f"mask token ID {token!r} must lie in the vocabulary of {vocabulary} tokens"
+        )
+    return token
+
+
 @dataclass(frozen=True, slots=True)
 class Draft:
     """A draft model beside its target: checkpoint, placement, cache budget and context."""
@@ -578,8 +601,6 @@ class Draft:
         mask = None
         if settings.parallel_drafting:
             # The engine reads no token ID, so one past the vocabulary would read other memory.
-            from furiosa_opt_models.speculative import resolve_mask_token
-
             vocabulary = settings.draft_model_config.get_vocab_size()
             try:
                 config_dict = settings.draft_model_config.hf_config.to_dict()
@@ -607,7 +628,7 @@ class Draft:
             settings.draft_model_config,
             load,
             "speculative_config.model",
-            lambda ckpt: engine.Decoder.open(ckpt, **loads),
+            lambda ckpt: engine.CausalLM.from_checkpoint(ckpt, **loads),
         )
         return cls(
             settings.draft_model_config,
@@ -622,7 +643,7 @@ class Draft:
 
 
 def decoder_options(config: VllmConfig) -> DecoderOptions:
-    """Keyword options for `engine.Decoder.open` from `config`: chips, cache dtype, batch
+    """Keyword options of the engine's decoder roots from `config`: chips, cache dtype, batch
     invariance, the base architecture when vLLM pools the hidden rows of a causal model, LoRA
     adapters, and the quantization vLLM asks of a BF16 checkpoint."""
     from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
@@ -662,8 +683,8 @@ def decoder_options(config: VllmConfig) -> DecoderOptions:
 
 
 def encoder_options(config: VllmConfig) -> EncoderOptions:
-    """Keyword options for `engine.Vision.open` and `engine.Audio.open` on vLLM's encoder-only
-    cache producer."""
+    """Keyword options of the engine's media encoder roots on vLLM's encoder-only cache
+    producer."""
     if config.parallel_config.tensor_parallel_size != 1:
         raise Refused(
             "tensor_parallel_size",
@@ -701,11 +722,11 @@ def adapters(config: VllmConfig) -> None:
     # The engine loads once vLLM checks a configuration, not when vLLM imports the platform.
     import furiosa_opt_models as engine
 
-    spec = engine.decoder.AdapterSpec
-    if lora.max_lora_rank > spec.RANK:
-        raise Refused("max_lora_rank", f"supports max_lora_rank up to {spec.RANK}")
-    if lora.max_loras > spec.SLOTS:
-        raise Refused("max_loras", f"supports max_loras up to {spec.SLOTS}")
+    rank, slots = engine.decoder.RANK, engine.decoder.SLOTS
+    if lora.max_lora_rank > rank:
+        raise Refused("max_lora_rank", f"supports max_lora_rank up to {rank}")
+    if lora.max_loras > slots:
+        raise Refused("max_loras", f"supports max_loras up to {slots}")
 
 
 # vLLM's ngram or suffix proposer, or a draft model.

@@ -31,14 +31,14 @@ def test_video_adapter_uses_processor_position_field(monkeypatch: pytest.MonkeyP
     real_tensor = engine.Tensor
 
     class Tensor:
-        def __init__(self, tensor: engine.Tensor[engine.Host]) -> None:
-            self.tensor: engine.Tensor[engine.Host] = tensor
+        def __init__(self, tensor: engine.Tensor[engine.host.Dram]) -> None:
+            self.tensor: engine.Tensor[engine.host.Dram] = tensor
 
         @classmethod
         def from_dlpack(cls, rows: object) -> Tensor:
             return cls(real_tensor.from_dlpack(rows))
 
-        def to_hbm(self, actual_device: object) -> object:
+        def to_device(self, actual_device: object) -> object:
             captured["tensor"] = self.tensor
             captured["device"] = actual_device
             return uploaded
@@ -85,14 +85,14 @@ def test_audio_adapter_filters_padded_frames(monkeypatch: pytest.MonkeyPatch) ->
     real_tensor = engine.Tensor
 
     class Tensor:
-        def __init__(self, tensor: engine.Tensor[engine.Host]) -> None:
-            self.tensor: engine.Tensor[engine.Host] = tensor
+        def __init__(self, tensor: engine.Tensor[engine.host.Dram]) -> None:
+            self.tensor: engine.Tensor[engine.host.Dram] = tensor
 
         @classmethod
         def from_dlpack(cls, rows: object) -> Tensor:
             return cls(real_tensor.from_dlpack(rows))
 
-        def to_hbm(self, actual_device: object) -> object:
+        def to_device(self, actual_device: object) -> object:
             captured["tensor"] = self.tensor
             captured["device"] = actual_device
             return uploaded

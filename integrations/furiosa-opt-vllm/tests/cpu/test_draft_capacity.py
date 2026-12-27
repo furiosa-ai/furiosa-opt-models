@@ -1,20 +1,18 @@
-"""Draft placement admission, cache budgets and reallocation, without opening an NPU device.
-
-The engine's tests cover where a draft model runs."""
+"""Draft placement, cache budgets and reallocation, without opening an NPU device."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
 
 import furiosa_opt_models as engine
-import furiosa_opt_models.speculative as engine_speculative
+from furiosa_opt_vllm import draft_session
 from furiosa_opt_vllm.additional import Placement, Section
 from furiosa_opt_vllm.admission import Draft, Refused, speculative
 from furiosa_opt_vllm.decoder import Decoder
-from furiosa_opt_vllm.drafting import Drafter, Drafting
+from furiosa_opt_vllm.drafting import Drafter, Drafting, draft_device
 from furiosa_opt_vllm.selection import RejectionSampler, Speculation
 
 if TYPE_CHECKING:
@@ -39,11 +37,60 @@ def test_refuses_draft_placement_without_draft_model(method: str | None) -> None
     assert error.value.requirement == "requires speculative_config.method=draft_model"
 
 
+def target(chips: list[int]) -> engine.Device:
+    """A target device placed on `chips`, with every PE."""
+    placement = engine.Placement(chips, range(8))
+    return cast(engine.Device, cast(object, SimpleNamespace(placement=placement)))
+
+
+def test_reuses_target_device_for_the_same_placement() -> None:
+    """An explicit match reuses the target's open device and shares its memory budget."""
+    loaded = target([1, 2])
+    assert draft_device(loaded, engine.Placement([1, 2], range(8)), 2) is loaded
+    assert draft_device(loaded, None, 2) is loaded
+
+
+@pytest.mark.parametrize(
+    "requested",
+    [engine.Placement([2, 3], range(8)), engine.Placement([1, 2], range(4))],
+    ids=["partial-chips", "different-pes"],
+)
+def test_refuses_partial_chip_overlap(
+    monkeypatch: pytest.MonkeyPatch, requested: engine.Placement
+) -> None:
+    """An overlapping placement that differs by chip or PE cannot open a second device."""
+
+    def fail(_placement: engine.Placement) -> NoReturn:
+        pytest.fail("opened a device")
+
+    monkeypatch.setattr(engine, "Device", fail)
+    with pytest.raises(ValueError, match="overlaps"):
+        _ = draft_device(target([1, 2]), requested, 2)
+
+
+def test_opens_a_device_for_disjoint_chips(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A disjoint placement opens its own device, once it has a chip for each draft rank."""
+    opened: list[engine.Placement] = []
+    device = object()
+
+    def opens(placement: engine.Placement) -> object:
+        opened.append(placement)
+        return device
+
+    loaded, requested = target([1, 2]), engine.Placement([3], range(8))
+    monkeypatch.setattr(engine, "Device", opens)
+    with pytest.raises(ValueError, match="must provide 2 chips; got 1"):
+        _ = draft_device(loaded, requested, 2)
+    assert opened == []
+    assert draft_device(loaded, requested, 1) is device
+    assert opened == [requested]
+
+
 def drafter(
     *, shared_device: bool, available: int, capacity: int = 1000, utilization: float = 0.8
 ) -> Drafter:
-    """A drafter with two cache groups whose total per-block size is 32 bytes."""
-    cache = cache_spec()
+    """A drafter whose cache spans 32 bytes a block."""
+    cache = SimpleNamespace(block_bytes=32, capacity=2**31 // 8, blocks=lambda memory: memory // 32)
     target_placement = engine.Placement([0], range(8))
     target_device = SimpleNamespace(
         available=available, capacity=capacity, placement=target_placement
@@ -54,25 +101,12 @@ def drafter(
         if shared_device
         else SimpleNamespace(available=available, capacity=capacity, placement=placement)
     )
-    model = SimpleNamespace(cache=cache)
+    model = SimpleNamespace(spec=SimpleNamespace(limits=SimpleNamespace(cache=cache)))
     decoder = SimpleNamespace(model=model, device=device)
     return Drafter(
         cast(Decoder, cast(object, decoder)),
         cast(engine.Device, cast(object, target_device)),
         cast(Draft, cast(object, SimpleNamespace(memory_utilization=utilization))),
-    )
-
-
-def cache_spec() -> SimpleNamespace:
-    """Two pools whose five layer pages span 32 bytes per block."""
-    return SimpleNamespace(
-        pools=[SimpleNamespace(bytes=8), SimpleNamespace(bytes=4)],
-        groups=[
-            SimpleNamespace(pool=0, layers=range(3)),
-            SimpleNamespace(pool=1, layers=range(2)),
-        ],
-        capacity=2**31 // 8,
-        blocks=lambda memory: memory // 32,
     )
 
 
@@ -99,14 +133,13 @@ def test_reallocates_draft_cache_for_live_request_mapping(monkeypatch: pytest.Mo
             Kind=engine.decoder.Kind,
         )
     )
-    monkeypatch.setattr(engine_speculative, "engine", fake)
+    monkeypatch.setattr(draft_session, "engine", fake)
     cache = SimpleNamespace(
-        pools=[SimpleNamespace(block=16, bytes=8)],
-        groups=[
-            SimpleNamespace(pool=0, kind=engine.decoder.Kind.Paged(), layers=range(1), window=None)
-        ],
+        pools=[SimpleNamespace(block=16)],
+        groups=[SimpleNamespace(pool=0, kind=engine.decoder.Kind.Paged())],
     )
-    decoder = SimpleNamespace(model=SimpleNamespace(cache=cache), device=None, vocabulary=32)
+    model = SimpleNamespace(spec=SimpleNamespace(limits=SimpleNamespace(cache=cache)))
+    decoder = SimpleNamespace(model=model, device=None, vocabulary=32)
     prior = Drafting(
         Drafter(
             cast(Decoder, cast(object, decoder)),

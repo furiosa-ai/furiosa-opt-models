@@ -26,6 +26,7 @@ from furiosa_opt_vllm.selection import Speculation
 if TYPE_CHECKING:
     from collections.abc import Collection
 
+    from furiosa_opt_vllm.decoder import Root
     from furiosa_opt_vllm.runner import Runner, Tag
 
 # The memory sleep mode moves, in the order waking restores it; releasing goes the other way, so a
@@ -106,13 +107,13 @@ def wake_up(runner: Runner, tags: Collection[str] | None) -> None:
             case Weights(copy):
                 released = decoder(runner)
                 copy = released.checkpoint.mapped().read() if copy is None else copy
-                loaded = engine.Decoder.open(copy, **released.options).to_hbm(released.device)
+                loaded = released.source(copy).to_device(released.device)
                 restored = replace(released, loaded=loaded, copy=copy)
                 if (draft := drafter(runner)) is not None:
                     source = draft.decoder.copy
                     source = draft.decoder.checkpoint.mapped().read() if source is None else source
                     draft.decoder = replace(draft.decoder, copy=source)
-                    draft.loaded(restored, engine.Decoder.open(source, **draft.decoder.options))
+                    draft.loaded(restored, draft.decoder.source(source))
                 runner.model = restored
             case Storage(spec, blocks):
                 runner.cache = engine.decoder.Cache(spec, decoder(runner).device, blocks)
@@ -154,7 +155,7 @@ def reload(runner: Runner) -> None:
     ):
         if proposer.session is not None:
             proposer.session.reset()
-    target_loaded = target_source.to_hbm(released.device)
+    target_loaded = target_source.to_device(released.device)
     loaded = replace(released, loaded=target_loaded, copy=target_copy)
     if draft is not None and draft_source is not None:
         try:
@@ -170,9 +171,9 @@ def reload(runner: Runner) -> None:
 
 def read(
     runner: Runner, served: Decoder
-) -> tuple[engine.Decoder[engine.Storage], engine.Checkpoint | None]:
-    """The `Storage` decoder `served` loads again from, and under sleep mode its copy, which the
+) -> tuple[Root[engine.host.Storage], engine.Checkpoint | None]:
+    """The `host.Storage` root `served` loads again from, and under sleep mode its copy, which the
     load reads instead."""
     mapped = served.checkpoint.mapped()
     copy = mapped.read() if runner.vllm_config.model_config.enable_sleep_mode else None
-    return engine.Decoder.open(mapped if copy is None else copy, **served.options), copy
+    return served.source(mapped if copy is None else copy), copy

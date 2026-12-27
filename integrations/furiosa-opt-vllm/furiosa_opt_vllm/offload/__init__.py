@@ -73,13 +73,13 @@ class RNGDOffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         )
         self._worker: Worker | None = None
 
-    def register(self, cache: engine.decoder.Cache, chips: int) -> None:
-        """Move the blocks of `cache`, whose layers span `chips` chips, from now on: vLLM registers
-        caches as torch tensors, which the engine's cache layers are not."""
+    def register(self, cache: engine.decoder.Cache, device: engine.Device) -> None:
+        """Move the blocks of `cache`, which lies on `device`, from now on: vLLM registers caches
+        as torch tensors, which the engine's cache layers are not."""
         chunks = self._spec.num_chunks
         if chunks == 0:
             raise ValueError("kv_offloading_size must hold at least one chunk of cache blocks")
-        self._worker = Worker(Host(cache, chips, chunks, self._spec.blocks_per_chunk))
+        self._worker = Worker(Host(cache, device, chunks, self._spec.blocks_per_chunk))
 
     @property
     def scheduler(self) -> OffloadingConnectorScheduler:

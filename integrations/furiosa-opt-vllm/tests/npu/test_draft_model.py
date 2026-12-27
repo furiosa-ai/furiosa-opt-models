@@ -104,9 +104,9 @@ def test_proposes_greedy_drafts(
     """Drafts proposed together are each request's greedy drafts of its known tokens after rejected
     and accepted suffixes, retirement and reset with reassigned blocks, also when its known tokens
     take more than one call's rows."""
-    model = target.model
-    assert model.architecture == "Qwen3ForCausalLM"
-    block = model.cache.pools[0].block
+    spec = target.model.spec
+    assert spec.architecture == "Qwen3ForCausalLM"
+    block = spec.limits.cache.pools[0].block
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
     runner = Runner(config)
     runner.input_batch = InputBatch(
@@ -131,7 +131,7 @@ def test_proposes_greedy_drafts(
             )
         case _:
             raise TypeError("tokenizer loading must return a pretrained tokenizer")
-    rows = drafter.decoder.model.rows
+    rows = drafter.decoder.rows
     prompts = {"short": text, "long": (text * (rows // len(text) + 2))[: rows + 3]}
     tables = {"short": list(range(128)), "long": list(range(128, 256))}
     for req_id, prompt in prompts.items():
@@ -183,9 +183,9 @@ def test_stops_at_request_block_table_end(
     config: VllmConfig, draft: Draft, target: Decoder, reference: CausalReference
 ) -> None:
     """Drafts stop when the request has no cache slots beyond its block table."""
-    model = target.model
-    assert model.architecture == "Qwen3ForCausalLM"
-    block = model.cache.pools[0].block
+    spec = target.model.spec
+    assert spec.architecture == "Qwen3ForCausalLM"
+    block = spec.limits.cache.pools[0].block
     capacity = 2 * block
     runner = Runner(config)
     runner.input_batch = InputBatch(
@@ -228,7 +228,7 @@ def test_stops_at_request_block_table_end(
 
 def test_refuses_shorter_window(config: VllmConfig, draft: Draft, target: Decoder) -> None:
     """A draft model must hold as long a context as the target serves."""
-    shorter = replace(draft, max_model_len=target.model.window + 1)
+    shorter = replace(draft, max_model_len=target.model.spec.limits.window + 1)
     refused = refusal(lambda: Drafter.load(shorter, target, config.model_config))
     assert refused == "speculative_config.model"
 

@@ -211,6 +211,29 @@ def test_downloads_weights_from_the_preflight_snapshot(
     assert config.model == "test-org/checkpoint" and config.revision == revision
 
 
+def test_text_encoder_refuses_media() -> None:
+    """The engine's text encoder takes token IDs alone, so a prompt's images are never dropped."""
+    import torch
+    from torch import nn
+
+    import furiosa_opt_models as engine
+    from furiosa_opt_vllm.omni.components import TextEncoderAdapter
+
+    rows = torch.tensor([[1.5, -2.0]], dtype=torch.bfloat16)
+
+    class Component:
+        def forward(self, _npu: object, tokens: list[int]) -> engine.Tensor[engine.host.Dram]:
+            assert tokens == [3, 4]
+            return engine.Tensor.from_dlpack(rows)
+
+    encoder = TextEncoderAdapter(Component(), nn.Identity(), object())
+    ids = torch.tensor([3, 4])
+    encoded = encoder.encode_ids(ids, pixel_values=None)
+    assert isinstance(encoded, torch.Tensor) and torch.equal(encoded, rows)
+    with pytest.raises(NotImplementedError, match="image and video inputs are not served"):
+        _ = encoder.encode_ids(ids, pixel_values=rows)
+
+
 @pytest.mark.parametrize("revision", [None, "main", "release", "a" * 40])
 def test_framework_uses_the_preflight_snapshot(
     moving_checkpoint: tuple[Path, Path],
@@ -253,15 +276,20 @@ def test_framework_uses_the_preflight_snapshot(
 def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
-    import numpy as np
     import torch
     from torch import nn
 
+    import furiosa_opt_models as engine
     from furiosa_opt_vllm.omni.components import ModuleDiscovery, compose
 
+    device = object()
+
     class Component:
-        def forward(self, *_args: object, **_kwargs: object) -> np.ndarray:
-            return np.full((1, 3, 20, 2, 2), 0.5, dtype=np.float32)
+        def forward(
+            self, npu: object, latents: object, **_kwargs: object
+        ) -> engine.Tensor[engine.host.Dram]:
+            assert npu is device and isinstance(latents, engine.Tensor)
+            return engine.Tensor.from_dlpack(torch.full((1, 3, 20, 2, 2), 0.5))
 
     class Wrapper(nn.Module):
         chunk_value_range = (0.0, 1.0)
@@ -291,7 +319,7 @@ def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.Monkey
             vaes=[wrapper],
         ),
     )
-    compose(pipeline, {"video_vae": component})
+    compose(pipeline, {"video_vae": component}, device)
     chunks: list[torch.Tensor] = []
     pipeline.video_vae.decode_with_chunks(torch.zeros(1), on_chunk=chunks.append)
     assert pipeline.video_vae.model.component is component

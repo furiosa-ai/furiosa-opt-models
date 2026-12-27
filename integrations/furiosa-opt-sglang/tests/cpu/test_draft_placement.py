@@ -9,7 +9,7 @@ from typing import cast
 import pytest
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.decoder import Decoder, Location
+from furiosa_opt_sglang.decoder import Decoder, Location, budget
 from furiosa_opt_sglang.paging import cache_blocks
 from furiosa_opt_sglang.platform import DRAFT_PLACEMENT_ENV, DraftPlacement, Refused, Standalone
 from furiosa_opt_sglang.speculative import standalone
@@ -41,17 +41,13 @@ def draft_for(decoder: Decoder) -> Draft:
 
 
 def causal_model() -> SimpleNamespace:
-    """Model metadata the shared compatibility check reads after draft load."""
+    """Model metadata the compatibility check reads before the draft loads."""
+    cache = SimpleNamespace(
+        pools=[SimpleNamespace(block=16)],
+        groups=[SimpleNamespace(pool=0, kind=engine.decoder.Kind.Paged())],
+    )
     return SimpleNamespace(
-        chips=2,
-        output=engine.decoder.Output.TOKENS,
-        window=2048,
-        cache=SimpleNamespace(
-            pools=[SimpleNamespace(block=16)],
-            groups=[
-                SimpleNamespace(pool=0, kind=engine.decoder.Kind.Paged()),
-            ],
-        ),
+        spec=SimpleNamespace(chips=2, limits=SimpleNamespace(window=2048, cache=cache))
     )
 
 
@@ -95,16 +91,33 @@ def test_caps_disjoint_draft_by_each_device(target_blocks: int, expected: int) -
     assert draft_calls == [(700, ())]
 
 
-def test_sizes_cache_from_saved_spec_after_weights_are_released() -> None:
-    """Cache planning reads the stateless decoder's cache spec while the memory saver released its
-    weights."""
-    spec = SimpleNamespace(blocks=lambda memory: memory // 16)
-    released = cast(
-        Decoder,
-        cast(object, SimpleNamespace(model=SimpleNamespace(cache=spec), loaded=None)),
-    )
+def released(block_bytes: int, capacity: int) -> Decoder:
+    """A decoder whose weights the memory saver released, with the cache spec its model keeps."""
+    cache = SimpleNamespace(block_bytes=block_bytes, capacity=capacity)
+    model = SimpleNamespace(spec=SimpleNamespace(limits=SimpleNamespace(cache=cache)))
+    return cast(Decoder, cast(object, SimpleNamespace(model=model, loaded=None)))
 
-    assert Decoder.blocks(released, 64) == 4
+
+def test_sizes_caches_that_share_block_ids() -> None:
+    """Caches numbering their blocks alike split the memory, and the least capacity bounds them."""
+    assert Decoder.blocks(released(16, 100), 64) == 4
+    assert Decoder.blocks(released(16, 3), 64) == 3
+    assert Decoder.blocks(released(16, 100), 64, released(8, 100)) == 2
+    assert Decoder.blocks(released(16, 100), 640, released(8, 5)) == 5
+
+
+def test_budget_keeps_the_headroom_free() -> None:
+    """Memory past the utilization stays free, whatever else already holds device memory."""
+
+    def device(available: int) -> engine.Device:
+        return cast(
+            engine.Device, cast(object, SimpleNamespace(available=available, capacity=1000))
+        )
+
+    assert budget(device(900), 0.8) == 700
+    assert budget(device(100), 0.8) == 0
+    with pytest.raises(ValueError, match="memory utilization must be in 0..1"):
+        _ = budget(device(900), 1.5)
 
 
 @pytest.mark.parametrize(
@@ -201,7 +214,7 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
         selected.append(loads)
         return causal_model()
 
-    monkeypatch.setattr(engine, "Decoder", SimpleNamespace(open=select))
+    monkeypatch.setattr(engine, "CausalLM", SimpleNamespace(from_checkpoint=select))
     opened_devices: list[engine.Device] = []
     opened_placements: list[engine.Placement] = []
 

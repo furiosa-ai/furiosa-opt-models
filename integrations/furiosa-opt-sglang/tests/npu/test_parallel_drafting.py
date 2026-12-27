@@ -54,7 +54,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     device = engine.Device(engine.Placement.visible([0], PES))
     target_location = Location(target_directory, None)
     target = Decoder.load(
-        engine.Decoder.open(target_location.mapped()),
+        engine.CausalLM.from_checkpoint(target_location.mapped()),
         target_location,
         device,
         target_config.vocab_size,

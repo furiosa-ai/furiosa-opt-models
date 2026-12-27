@@ -39,34 +39,34 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
         device = engine.Device(
             engine.Placement([current_platform.device_id_to_physical_device_id(0)], PES)
         )
-        vision = vision_storage.to_hbm(device) if vision_storage is not None else None
-        audio = audio_storage.to_hbm(device) if audio_storage is not None else None
+        vision = vision_storage.to_device(device) if vision_storage is not None else None
+        audio = audio_storage.to_device(device) if audio_storage is not None else None
         runner.model = Encoder(vision, audio, device, adapter)
         runner.selection = selection.choose(config, runner.speculative, None, runner.requests)
         return
     decoder = Decoder.load(config)
     model = decoder.model
-    if isinstance(runner.classifier, Labels) and model.output != engine.decoder.Output.SCORES:
+    if isinstance(runner.classifier, Labels) and not isinstance(model, engine.Classifier):
         raise ValueError(f"{config.model_config.architectures} has no score head to classify with")
-    match model.output:
-        case engine.decoder.Output.HIDDEN if runner.pooler is None:
+    match model:
+        case engine.Decoder() if runner.pooler is None:
             raise ValueError("the checkpoint has no output head")
-        case engine.decoder.Output.TOKENS if runner.pooler is not None:
+        case engine.CausalLM() if runner.pooler is not None:
             raise NotImplementedError(
                 "vLLM pools hidden rows, which the calls of a causal model do not return"
             )
-        case engine.decoder.Output.SCORES if not isinstance(runner.classifier, Labels):
+        case engine.Classifier() if not isinstance(runner.classifier, Labels):
             raise ValueError("a sequence score head requires vLLM classification conversion")
         case _:
             pass
-    cache = model.cache
+    limits = model.spec.limits
+    cache = limits.cache
     if any(pool.block != config.cache_config.block_size for pool in cache.pools):
         raise ValueError(f"the compiled cache uses block_size={cache.pools[0].block}")
     if config.lora_config is not None:
-        spec = model.adapters
-        assert spec is not None, "a load for adapters selects a model that runs them"
+        assert limits.adapters > 0, "a load for adapters selects a model that runs them"
         runner.adapters = lora.Adapters(
-            config.lora_config, spec, decoder.device, config.model_config.max_model_len
+            config.lora_config, model, decoder.device, config.model_config.max_model_len
         )
     runner.model = decoder
     runner.selection = selection.choose(config, runner.speculative, decoder, runner.requests)

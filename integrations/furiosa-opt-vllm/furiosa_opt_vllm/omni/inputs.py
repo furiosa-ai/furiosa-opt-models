@@ -1,17 +1,20 @@
-"""Prepare framework H3 transformer calls at the engine boundary."""
+"""The MiniMax H3 profile the engine serves, and its operands of a framework transformer call."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from math import isfinite
 from operator import index
-from typing import TYPE_CHECKING, Any, Protocol, SupportsIndex, TypedDict, cast
+from typing import Any, Final, Protocol, SupportsIndex, TypedDict, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
-if TYPE_CHECKING:
-    import furiosa_opt_models as engine
+import furiosa_opt_models as engine
+
+CHIPS: Final = 4
+COMPONENTS: Final = ("transformer", "text_encoder", "video_vae", "audio_vae")
+REVISION: Final = "42ed227ee7df40d41602854ae760620d6eb651fe"
 
 
 class DLPackObject(Protocol):
@@ -60,10 +63,10 @@ class NormalizedMetadata(TypedDict):
 class TransformerInputs(NormalizedMetadata):
     """The keyword arguments of `Denoiser.forward` and `Denoiser.forward_cached`."""
 
-    prompt: engine.Tensor[engine.Host]
-    video: engine.Tensor[engine.Host]
-    audio: engine.Tensor[engine.Host]
-    positions: engine.Tensor[engine.Host]
+    prompt: engine.Tensor[engine.host.Dram]
+    video: engine.Tensor[engine.host.Dram]
+    audio: engine.Tensor[engine.host.Dram]
+    positions: engine.Tensor[engine.host.Dram]
 
 
 def normalize_metadata(metadata: Metadata) -> NormalizedMetadata:
@@ -178,8 +181,6 @@ def transformer_inputs(
         ValueError: A tensor has another shape or dtype, or the metadata breaks the contract
             `normalize_metadata` checks.
     """
-    import furiosa_opt_models as engine
-
     video = _tensor(x, "float32", "x")
     audio = _tensor(audio_x, "float32", "audio_x")
     if (
@@ -265,7 +266,7 @@ def transformer_inputs(
         )
     )
 
-    def host(value: NDArray[np.generic]) -> engine.Tensor[engine.Host]:
+    def host(value: NDArray[np.generic]) -> engine.Tensor[engine.host.Dram]:
         try:
             return engine.Tensor.from_dlpack(cast("object", value))
         except BufferError:

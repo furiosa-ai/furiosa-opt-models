@@ -3,6 +3,7 @@
 
 import builtins
 import collections.abc
+import dataclasses
 import os
 import pathlib
 import typing
@@ -11,9 +12,10 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import decoder, diffusion, encoder
+from . import decoder, device, diffusion, encoder, host
 
 __all__ = [
+    "Adapter",
     "Audio",
     "CausalLM",
     "Checkpoint",
@@ -21,56 +23,79 @@ __all__ = [
     "Decoder",
     "Device",
     "Diffusion",
-    "Hbm",
-    "HbmBuffer",
-    "Host",
+    "DramBuffer",
     "HostBuffer",
     "Placement",
-    "Storage",
+    "StorageBuffer",
     "Submitted",
     "Tensor",
     "Vision",
     "decoder",
+    "device",
     "diffusion",
     "encoder",
+    "host",
 ]
 
-_M = typing_extensions.TypeVar("_M", default="Hbm")
+_M = typing_extensions.TypeVar("_M", default=device.Dram)
+
+@typing.final
+class Adapter(typing.Generic[_M]):
+    r"""
+    A LoRA adapter in the memory its type names: a PEFT checkpoint `adapter` of a decoder root
+    validated, its terms staged on the host, or on a device, where a `Sequence` of that root's calls
+    binds it.
+    """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
+    @typing.overload
+    def to_host(self: Adapter[host.Storage]) -> Adapter[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Adapter[device.Dram], device: Device) -> Adapter[host.Dram]:
+        r"""
+        Stage this adapter's terms from its checkpoint, or download them from `device`, which holds
+        them, into host memory.
+
+        Raises:
+            TypeError: This adapter is already in `host.Dram`, or `device` is given without an
+                adapter in `device.Dram` or missing with one.
+            ValueError: A factor is missing, malformed or of another shape, or the checkpoint
+                holds a tensor no adapted module reads.
+            RuntimeError: The device fails.
+        """
+    def to_device(self, device: Device) -> Adapter[device.Dram]:
+        r"""
+        Load this adapter's terms from its checkpoint or host memory into the memory of `device`.
+
+        Raises:
+            TypeError: This adapter is already in `device.Dram`.
+            ValueError: A factor is missing, malformed or of another shape, or the checkpoint
+                holds a tensor no adapted module reads.
+            RuntimeError: The device fails.
+        """
 
 @typing.final
 class Audio(typing.Generic[_M]):
     r"""
-    Audio encoder root (`Audio[Storage]`, `Audio[Host]`, or `Audio[Hbm]`): validates config in
-    `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds audio
-    clips in `Hbm`.
+    Audio encoder root in the memory its type names, which embeds audio clips.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
-    def input_width(self) -> builtins.int:
+    def spec(self) -> encoder.Spec:
         r"""
-        The number of BF16 values in each audio frame.
-        """
-    @property
-    def output_width(self) -> builtins.int:
-        r"""
-        The number of BF16 values in each output row.
-        """
-    @property
-    def chips(self) -> builtins.int:
-        r"""
-        The chips the audio encoder runs on.
+        Topology and input and output widths of this audio encoder.
         """
     @staticmethod
-    def open(
+    def from_checkpoint(
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
         architecture: builtins.str | None = None,
-    ) -> Audio[Storage]:
+    ) -> Audio[host.Storage]:
         r"""
-        Select and validate an audio encoder from `checkpoint`'s config and options in `Storage`,
-        reading no weights and opening no device.
+        Select and validate an audio encoder from `checkpoint`'s config and options, reading no
+        weights and opening no device.
 
         Raises:
             ValueError: The config names no listed architecture, no listed encoder serves the
@@ -78,129 +103,106 @@ class Audio(typing.Generic[_M]):
             NotImplementedError: The registry refuses the architecture, the encoder has no audio
                 path, or a requested option is unsupported.
         """
-    def to_host(self) -> Audio[Host]:
+    @typing.overload
+    def to_host(self: Audio[host.Storage]) -> Audio[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Audio[device.Dram], device: Device) -> Audio[host.Dram]:
         r"""
-        Stage this audio encoder's weights from `Storage` or download them from `Hbm` into host
-        memory.
+        Stage this audio encoder's weights from its checkpoint, or download them from `device`,
+        which holds them, into host memory.
 
         Raises:
-            TypeError: This audio encoder is already in `Host`.
+            TypeError: This audio encoder is already in `host.Dram`, or `device` is given without
+                one in `device.Dram` or missing with one.
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def to_hbm(self, device: Device) -> Audio[Hbm]:
+    def to_device(self, device: Device) -> Audio[device.Dram]:
         r"""
-        Load this audio encoder's weights from `Storage` or `Host` into HBM of `device`.
+        Load this audio encoder's weights from its checkpoint or host memory into the memory of
+        `device`.
 
         Raises:
-            TypeError: This audio encoder is already in HBM.
+            TypeError: This audio encoder is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
+    @typing.overload
     def replace(
-        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
-    ) -> Audio[_M]:
+        self: Audio[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> Audio[host.Dram]: ...
+    @typing.overload
+    def replace(
+        self: Audio[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> Audio[device.Dram]:
         r"""
-        Build a new audio encoder in the same memory replacing leaves present in `delta` and sharing
-        untouched leaves zero-copy.
+        Build a new audio encoder in the same memory from the tensors of `updates`, by their
+        checkpoint names, sharing every other leaf zero-copy.
 
         Raises:
-            TypeError: This audio encoder is in `Storage`; load to `Host` or `Hbm` first.
-            ValueError: A delta tensor is malformed or incomplete.
+            TypeError: This audio encoder is in `host.Storage`, or `device` is given without one in
+                `device.Dram` or missing with one.
+            ValueError: An update is malformed or incomplete.
             RuntimeError: The device fails.
         """
+    @typing.overload
     def overwrite(
-        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+        self: Audio[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> None: ...
+    @typing.overload
+    def overwrite(
+        self: Audio[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
     ) -> None:
         r"""
-        Overwrite this audio encoder's weights in place from `delta`.
+        Overwrite this audio encoder's weights in place with the tensors of `updates`, by their
+        checkpoint names.
 
         Raises:
-            TypeError: This audio encoder is in `Storage`; load to `Host` or `Hbm` first.
-            ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
+            TypeError: This audio encoder is in `host.Storage`, or `device` is given without one in
+                `device.Dram` or missing with one.
+            ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
         """
-    def forward(self, clips: collections.abc.Sequence[encoder.Clip]) -> builtins.list[Tensor[Hbm]]:
+    def forward(
+        self, device: Device, inputs: collections.abc.Sequence[encoder.Clip]
+    ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        The rows of each of `clips`, `[frames, width]` BF16 in order, returned once the device
+        The rows of each clip of `inputs`, `[frames, width]` BF16 in order, returned once the device
         accepted the call; reading them waits for it.
 
         Raises:
-            TypeError: This audio encoder is not in `Hbm`; call `to_hbm(device)` first.
-            ValueError: A frame is not of the model's samples, or a tensor lies on another device.
+            TypeError: This audio encoder is not in `device.Dram`.
+            ValueError: A frame is not of the model's samples, or the model or a tensor lies on
+                another device.
             RuntimeError: The device refuses the call.
         """
-    def __call__(self, clips: collections.abc.Sequence[encoder.Clip]) -> builtins.list[Tensor[Hbm]]:
+    def __call__(
+        self, device: Device, inputs: collections.abc.Sequence[encoder.Clip]
+    ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        Alias for `forward(clips)`.
+        Alias for `forward(device, inputs)`.
         """
 
 @typing.final
 class CausalLM(typing.Generic[_M]):
     r"""
-    Causal language model root (`CausalLM[Storage]`, `CausalLM[Host]`, or `CausalLM[Hbm]`):
-    validates config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`,
-    and serves batches via `forward` or `__call__` in `Hbm`.
+    Causal language model root in the memory its type names, whose calls return greedy token IDs.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
-    def architecture(self) -> builtins.str:
+    def spec(self) -> decoder.Spec:
         r"""
-        The upstream architecture name the causal language model implements.
-        """
-    @property
-    def size(self) -> builtins.str:
-        r"""
-        The checkpoint's size, as the hub spells it, such as `0.6B`.
-        """
-    @property
-    def precision(self) -> builtins.str:
-        r"""
-        The dtype of the projection weights.
-        """
-    @property
-    def chips(self) -> builtins.int:
-        r"""
-        The chips the model runs on.
-        """
-    @property
-    def kv_cache(self) -> builtins.str:
-        r"""
-        The dtype the cache stores keys and values in.
-        """
-    @property
-    def cache(self) -> decoder.CacheSpec:
-        r"""
-        The cache the model's calls read.
-        """
-    @property
-    def window(self) -> builtins.int:
-        r"""
-        Positions a sequence reaches at most: the context the model attends.
-        """
-    @property
-    def rows(self) -> builtins.int:
-        r"""
-        Rows of one call at most, across its sequences.
-        """
-    @property
-    def prompt_slots(self) -> builtins.int | None:
-        r"""
-        Multi-row sequences per call, or None when only the row budget applies.
-        """
-    @property
-    def output(self) -> decoder.Output:
-        r"""
-        What a call returns of each kept row.
-        """
-    @property
-    def adapters(self) -> decoder.AdapterSpec | None:
-        r"""
-        The LoRA adapters the model's calls run with, or `None` for a model that runs none.
+        Capabilities and compiled limits of this causal language model.
         """
     @staticmethod
-    def open(
+    def from_checkpoint(
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
@@ -210,10 +212,10 @@ class CausalLM(typing.Generic[_M]):
         batch_invariant: builtins.bool = False,
         quantization: builtins.str | None = None,
         adapters: builtins.bool = False,
-    ) -> CausalLM[Storage]:
+    ) -> CausalLM[host.Storage]:
         r"""
-        Select and validate a causal language model from `checkpoint`'s config and options in
-        `Storage`, reading no weights and opening no device.
+        Select and validate a causal language model from `checkpoint`'s config and options, reading
+        no weights and opening no device.
 
         Raises:
             ValueError: The config names no listed architecture, no listed model serves the
@@ -221,180 +223,148 @@ class CausalLM(typing.Generic[_M]):
             NotImplementedError: The checkpoint does not serve a causal language model, or the
                 registry refuses the architecture or a requested option.
         """
-    def to_host(self) -> CausalLM[Host]:
+    def adapter(self, checkpoint: Checkpoint) -> Adapter[host.Storage]:
         r"""
-        Stage this causal language model's weights from `Storage` or download them from `Hbm` into
-        host memory.
+        Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
+        an adapter this causal language model's calls run with.
 
         Raises:
-            TypeError: This causal language model is already in `Host`.
+            ValueError: The configuration is malformed.
+            NotImplementedError: This causal language model runs no adapters, or the configuration
+                asks for an update no term holds, such as DoRA, a bias or a rank past
+                `decoder.RANK`.
+        """
+    @typing.overload
+    def to_host(self: CausalLM[host.Storage]) -> CausalLM[host.Dram]: ...
+    @typing.overload
+    def to_host(self: CausalLM[device.Dram], device: Device) -> CausalLM[host.Dram]:
+        r"""
+        Stage this causal language model's weights from its checkpoint, or download them from
+        `device`, which holds them, into host memory.
+
+        Raises:
+            TypeError: This causal language model is already in `host.Dram`, or `device` is given
+                without one in `device.Dram` or missing with one.
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def to_hbm(self, device: Device) -> CausalLM[Hbm]:
+    def to_device(self, device: Device) -> CausalLM[device.Dram]:
         r"""
-        Load this causal language model's weights from `Storage` or `Host` into HBM of `device`.
+        Load this causal language model's weights from its checkpoint or host memory into the memory
+        of `device`.
 
         Raises:
-            TypeError: This causal language model is already in HBM.
+            TypeError: This causal language model is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
+    @typing.overload
     def replace(
-        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
-    ) -> CausalLM[_M]:
+        self: CausalLM[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> CausalLM[host.Dram]: ...
+    @typing.overload
+    def replace(
+        self: CausalLM[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> CausalLM[device.Dram]:
         r"""
-        Build a new causal language model in the same memory replacing leaves present in `delta` and
-        sharing untouched leaves zero-copy.
+        Build a new causal language model in the same memory from the tensors of `updates`, by their
+        checkpoint names, sharing every other leaf zero-copy.
 
         Raises:
-            TypeError: This causal language model is in `Storage`; load to `Host` or `Hbm` first.
-            ValueError: A delta tensor is malformed or incomplete.
+            TypeError: This causal language model is in `host.Storage`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: An update is malformed or incomplete.
             RuntimeError: The device fails.
         """
+    @typing.overload
     def overwrite(
-        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+        self: CausalLM[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> None: ...
+    @typing.overload
+    def overwrite(
+        self: CausalLM[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
     ) -> None:
         r"""
-        Overwrite this causal language model's weights in place from `delta`.
+        Overwrite this causal language model's weights in place with the tensors of `updates`, by
+        their checkpoint names.
 
         Raises:
-            TypeError: This causal language model is in `Storage`; load to `Host` or `Hbm` first.
-            ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
+            TypeError: This causal language model is in `host.Storage`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
         """
-    def forward(self, cache: decoder.Cache, batch: decoder.Batch) -> Tensor[Hbm]:
+    def forward(
+        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+    ) -> Tensor[device.Dram]:
         r"""
-        Run `batch` on `cache`, returning kept greedy token IDs once the device accepted the call;
-        reading them waits for it.
+        Run `batch` on `cache`, returning the kept rows' greedy token IDs, one-dimensional I32 in
+        sequence order and then position order, once the device accepted the call; reading them
+        waits for it.
 
         Raises:
-            TypeError: This causal language model is not in `Hbm`; call `to_hbm(device)` first.
-            ValueError: The batch breaks a rule of the call, exceeds `AdapterSpec.SLOTS` distinct
-                adapters, or a cache, tensor or adapter lies on another device.
+            TypeError: This causal language model is not in `device.Dram`.
+            ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
+                adapters, or the model, cache or a tensor lies on another device.
             NotImplementedError: The batch asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
-    def __call__(self, cache: decoder.Cache, batch: decoder.Batch) -> Tensor[Hbm]:
+    def __call__(
+        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+    ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(cache, batch)`.
+        Alias for `forward(device, cache, batch)`.
         """
 
-@typing.final
+@dataclasses.dataclass
 class Checkpoint:
     r"""
-    The tensors of a checkpoint directory, mapped or read into host memory, and the config of its
-    model.
+    The config and stored tensors of one model or pipeline, as plain data.
     """
-    def __new__(
-        cls,
-        path: builtins.str | os.PathLike | pathlib.Path,
-        config: dict[str, typing.Any] | None = None,
-    ) -> Checkpoint:
+
+    config: dict[str, typing.Any]
+    tensors: dict[str, Tensor[host.Storage]]
+    @classmethod
+    def from_dir(cls, path: builtins.str | os.PathLike | pathlib.Path) -> Checkpoint:
         r"""
-        Map the checkpoint's indexed weights and configuration at `path`, including pipeline
-        components, with `config` as the model's config when it is given.
+        The checkpoint of a model's or a pipeline's directory `path`, its tensors mapped; a model
+        without `config.json` has an empty config.
 
         Raises:
-            ValueError: The config or a file is malformed, or two files hold one tensor.
+            ValueError: A file is malformed, or two files hold one tensor.
             OSError: A file cannot be read.
-        """
-    @staticmethod
-    def from_tensors(tensors: dict[str, Tensor[Storage]]) -> Checkpoint:
-        r"""
-        Build an in-memory checkpoint from named `Tensor[Storage]` entries, with no config.
-
-        Raises:
-            TypeError: A key is not `str` or a value is not `Tensor[Storage]`.
         """
     def read(self) -> Checkpoint:
         r"""
         This checkpoint with every tensor copied into host memory, where neither the page cache's
         eviction nor a later change to its files reaches them.
         """
-    def keys(self) -> builtins.list[builtins.str]:
-        r"""
-        Tensor names in the checkpoint, in order.
-        """
-    def __getitem__(self, name: builtins.str, /) -> Tensor[Storage]:
-        r"""
-        Stored tensor named `name`.
-
-        Raises:
-            KeyError: `name` is not present in the checkpoint.
-        """
 
 @typing.final
 class Classifier(typing.Generic[_M]):
     r"""
-    Sequence classifier root (`Classifier[Storage]`, `Classifier[Host]`, or `Classifier[Hbm]`):
-    validates config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`,
-    and scores batches via `forward` or `__call__` in `Hbm`.
+    Sequence classifier root in the memory its type names, whose calls return scores.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
-    def architecture(self) -> builtins.str:
+    def spec(self) -> decoder.Spec:
         r"""
-        The upstream architecture name the sequence classifier implements.
-        """
-    @property
-    def size(self) -> builtins.str:
-        r"""
-        The checkpoint's size, as the hub spells it, such as `0.6B`.
-        """
-    @property
-    def precision(self) -> builtins.str:
-        r"""
-        The dtype of the projection weights.
-        """
-    @property
-    def chips(self) -> builtins.int:
-        r"""
-        The chips the model runs on.
-        """
-    @property
-    def kv_cache(self) -> builtins.str:
-        r"""
-        The dtype the cache stores keys and values in.
-        """
-    @property
-    def cache(self) -> decoder.CacheSpec:
-        r"""
-        The cache the model's calls read.
-        """
-    @property
-    def window(self) -> builtins.int:
-        r"""
-        Positions a sequence reaches at most: the context the model attends.
-        """
-    @property
-    def rows(self) -> builtins.int:
-        r"""
-        Rows of one call at most, across its sequences.
-        """
-    @property
-    def prompt_slots(self) -> builtins.int | None:
-        r"""
-        Multi-row sequences per call, or None when only the row budget applies.
-        """
-    @property
-    def output(self) -> decoder.Output:
-        r"""
-        What a call returns of each kept row.
+        Capabilities and compiled limits of this sequence classifier.
         """
     @property
     def num_labels(self) -> builtins.int:
         r"""
-        Number of score labels.
-        """
-    @property
-    def adapters(self) -> decoder.AdapterSpec | None:
-        r"""
-        The LoRA adapters the model's calls run with, or `None` for a model that runs none.
+        Labels each kept row is scored on.
         """
     @staticmethod
-    def open(
+    def from_checkpoint(
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
@@ -404,10 +374,10 @@ class Classifier(typing.Generic[_M]):
         batch_invariant: builtins.bool = False,
         quantization: builtins.str | None = None,
         adapters: builtins.bool = False,
-    ) -> Classifier[Storage]:
+    ) -> Classifier[host.Storage]:
         r"""
-        Select and validate a sequence classifier from `checkpoint`'s config and options in
-        `Storage`, reading no weights and opening no device.
+        Select and validate a sequence classifier from `checkpoint`'s config and options, reading no
+        weights and opening no device.
 
         Raises:
             ValueError: The config names no listed architecture, no listed model serves the
@@ -415,136 +385,118 @@ class Classifier(typing.Generic[_M]):
             NotImplementedError: The checkpoint does not serve a sequence classifier, or the
                 registry refuses the architecture or a requested option.
         """
-    def to_host(self) -> Classifier[Host]:
+    def adapter(self, checkpoint: Checkpoint) -> Adapter[host.Storage]:
         r"""
-        Stage this sequence classifier's weights from `Storage` or download them from `Hbm` into
-        host memory.
+        Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
+        an adapter this sequence classifier's calls run with.
 
         Raises:
-            TypeError: This sequence classifier is already in `Host`.
+            ValueError: The configuration is malformed.
+            NotImplementedError: This sequence classifier runs no adapters, or the configuration
+                asks for an update no term holds, such as DoRA, a bias or a rank past
+                `decoder.RANK`.
+        """
+    @typing.overload
+    def to_host(self: Classifier[host.Storage]) -> Classifier[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Classifier[device.Dram], device: Device) -> Classifier[host.Dram]:
+        r"""
+        Stage this sequence classifier's weights from its checkpoint, or download them from
+        `device`, which holds them, into host memory.
+
+        Raises:
+            TypeError: This sequence classifier is already in `host.Dram`, or `device` is given
+                without one in `device.Dram` or missing with one.
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def to_hbm(self, device: Device) -> Classifier[Hbm]:
+    def to_device(self, device: Device) -> Classifier[device.Dram]:
         r"""
-        Load this sequence classifier's weights from `Storage` or `Host` into HBM of `device`.
+        Load this sequence classifier's weights from its checkpoint or host memory into the memory
+        of `device`.
 
         Raises:
-            TypeError: This sequence classifier is already in HBM.
+            TypeError: This sequence classifier is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
+    @typing.overload
     def replace(
-        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
-    ) -> Classifier[_M]:
+        self: Classifier[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> Classifier[host.Dram]: ...
+    @typing.overload
+    def replace(
+        self: Classifier[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> Classifier[device.Dram]:
         r"""
-        Build a new sequence classifier in the same memory replacing leaves present in `delta` and
-        sharing untouched leaves zero-copy.
+        Build a new sequence classifier in the same memory from the tensors of `updates`, by their
+        checkpoint names, sharing every other leaf zero-copy.
 
         Raises:
-            TypeError: This sequence classifier is in `Storage`; load to `Host` or `Hbm` first.
-            ValueError: A delta tensor is malformed or incomplete.
+            TypeError: This sequence classifier is in `host.Storage`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: An update is malformed or incomplete.
             RuntimeError: The device fails.
         """
+    @typing.overload
     def overwrite(
-        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+        self: Classifier[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> None: ...
+    @typing.overload
+    def overwrite(
+        self: Classifier[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
     ) -> None:
         r"""
-        Overwrite this sequence classifier's weights in place from `delta`.
+        Overwrite this sequence classifier's weights in place with the tensors of `updates`, by
+        their checkpoint names.
 
         Raises:
-            TypeError: This sequence classifier is in `Storage`; load to `Host` or `Hbm` first.
-            ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
+            TypeError: This sequence classifier is in `host.Storage`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
         """
-    def forward(self, cache: decoder.Cache, batch: decoder.Batch) -> Tensor[Hbm]:
+    def forward(
+        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+    ) -> Tensor[device.Dram]:
         r"""
-        Run `batch` on `cache`, returning `[rows, columns]` FP32 scores with the label columns
-        first once the device accepted the call; reading them waits for it.
+        Run `batch` on `cache`, returning `[rows, columns]` FP32 scores of the kept rows with the
+        label columns first once the device accepted the call; reading them waits for it.
 
         Raises:
-            TypeError: This sequence classifier is not in `Hbm`; call `to_hbm(device)` first.
-            ValueError: The batch breaks a rule of the call, exceeds `AdapterSpec.SLOTS` distinct
-                adapters, or a cache, tensor or adapter lies on another device.
+            TypeError: This sequence classifier is not in `device.Dram`.
+            ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
+                adapters, or the model, cache or a tensor lies on another device.
             NotImplementedError: The batch asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
-    def __call__(self, cache: decoder.Cache, batch: decoder.Batch) -> Tensor[Hbm]:
+    def __call__(
+        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+    ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(cache, batch)`.
+        Alias for `forward(device, cache, batch)`.
         """
 
 @typing.final
 class Decoder(typing.Generic[_M]):
     r"""
-    Decoder root (`Decoder[Storage]`, `Decoder[Host]`, or `Decoder[Hbm]`): validates config in
-    `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and serves requests
-    via `forward` or `__call__` in `Hbm`.
+    Base model root in the memory its type names, whose calls return hidden values.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
-    def architecture(self) -> builtins.str:
+    def spec(self) -> decoder.Spec:
         r"""
-        The upstream architecture name the decoder implements.
-        """
-    @property
-    def size(self) -> builtins.str:
-        r"""
-        The checkpoint's size, as the hub spells it, such as `0.6B`.
-        """
-    @property
-    def precision(self) -> builtins.str:
-        r"""
-        The dtype of the projection weights.
-        """
-    @property
-    def chips(self) -> builtins.int:
-        r"""
-        The chips the model runs on.
-        """
-    @property
-    def kv_cache(self) -> builtins.str:
-        r"""
-        The dtype the cache stores keys and values in.
-        """
-    @property
-    def cache(self) -> decoder.CacheSpec:
-        r"""
-        The cache the model's calls read.
-        """
-    @property
-    def window(self) -> builtins.int:
-        r"""
-        Positions a request reaches at most: the context the model attends.
-        """
-    @property
-    def rows(self) -> builtins.int:
-        r"""
-        Rows of one call at most, across its requests.
-        """
-    @property
-    def prompt_slots(self) -> builtins.int | None:
-        r"""
-        Multi-row requests per call, or None when only the row budget applies.
-        """
-    @property
-    def output(self) -> decoder.Output:
-        r"""
-        What a call returns of each kept row.
-        """
-    @property
-    def num_labels(self) -> builtins.int | None:
-        r"""
-        Number of score labels when this decoder has a sequence score head, or None.
-        """
-    @property
-    def adapters(self) -> decoder.AdapterSpec | None:
-        r"""
-        The LoRA adapters the model's calls run with, or `None` for a model that runs none.
+        Capabilities and compiled limits of this decoder.
         """
     @staticmethod
-    def open(
+    def from_checkpoint(
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
@@ -554,82 +506,119 @@ class Decoder(typing.Generic[_M]):
         batch_invariant: builtins.bool = False,
         quantization: builtins.str | None = None,
         adapters: builtins.bool = False,
-    ) -> Decoder[Storage]:
+    ) -> Decoder[host.Storage]:
         r"""
-        Select and validate a decoder implementation from `checkpoint`'s config and options in
-        `Storage`, reading no weights and opening no device.
+        Select and validate a base model from `checkpoint`'s config and options, reading no weights
+        and opening no device.
 
         Raises:
             ValueError: The config names no listed architecture, no listed model serves the
                 checkpoint, or an option value is invalid.
-            NotImplementedError: The registry refuses the architecture or a requested option.
+            NotImplementedError: The checkpoint does not serve hidden states, or the registry
+                refuses the architecture or a requested option.
         """
-    def to_host(self) -> Decoder[Host]:
+    def adapter(self, checkpoint: Checkpoint) -> Adapter[host.Storage]:
         r"""
-        Stage this decoder's weights from `Storage` or download them from `Hbm` into host memory.
+        Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
+        an adapter this decoder's calls run with.
 
         Raises:
-            TypeError: This decoder is already in `Host`.
+            ValueError: The configuration is malformed.
+            NotImplementedError: This decoder runs no adapters, or the configuration asks for an
+                update no term holds, such as DoRA, a bias or a rank past `decoder.RANK`.
+        """
+    @typing.overload
+    def to_host(self: Decoder[host.Storage]) -> Decoder[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Decoder[device.Dram], device: Device) -> Decoder[host.Dram]:
+        r"""
+        Stage this decoder's weights from its checkpoint, or download them from `device`, which
+        holds them, into host memory.
+
+        Raises:
+            TypeError: This decoder is already in `host.Dram`, or `device` is given without one in
+                `device.Dram` or missing with one.
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def to_hbm(self, device: Device) -> Decoder[Hbm]:
+    def to_device(self, device: Device) -> Decoder[device.Dram]:
         r"""
-        Load this decoder's weights from `Storage` or `Host` into HBM of `device`.
+        Load this decoder's weights from its checkpoint or host memory into the memory of `device`.
 
         Raises:
-            TypeError: This decoder is already in HBM.
+            TypeError: This decoder is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
+    @typing.overload
     def replace(
-        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
-    ) -> Decoder[_M]:
+        self: Decoder[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> Decoder[host.Dram]: ...
+    @typing.overload
+    def replace(
+        self: Decoder[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> Decoder[device.Dram]:
         r"""
-        Build a new decoder in the same memory replacing leaves present in `delta` and sharing
-        untouched leaves zero-copy.
+        Build a new decoder in the same memory from the tensors of `updates`, by their checkpoint
+        names, sharing every other leaf zero-copy.
 
         Raises:
-            TypeError: This decoder is in `Storage`; load to `Host` or `Hbm` first.
-            ValueError: A delta tensor is malformed or incomplete.
+            TypeError: This decoder is in `host.Storage`, or `device` is given without one in
+                `device.Dram` or missing with one.
+            ValueError: An update is malformed or incomplete.
             RuntimeError: The device fails.
         """
+    @typing.overload
     def overwrite(
-        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+        self: Decoder[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> None: ...
+    @typing.overload
+    def overwrite(
+        self: Decoder[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
     ) -> None:
         r"""
-        Overwrite this decoder's weights in place from `delta`.
+        Overwrite this decoder's weights in place with the tensors of `updates`, by their checkpoint
+        names.
 
         Raises:
-            TypeError: This decoder is in `Storage`; load to `Host` or `Hbm` first.
-            ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
+            TypeError: This decoder is in `host.Storage`, or `device` is given without one in
+                `device.Dram` or missing with one.
+            ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
         """
-    def forward(self, cache: decoder.Cache, batch: decoder.Batch) -> Tensor[Hbm]:
+    def forward(
+        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+    ) -> Tensor[device.Dram]:
         r"""
-        The rows `batch` keeps, in sequence order and then position order, as `output` names them:
-        one-dimensional I32 token IDs, `[rows, hidden]` BF16 hidden values or `[rows, 256]` FP32
-        score storage, whose first `num_labels` columns are the labels and whose remaining columns
-        are unspecified. They are returned once the device accepted the call; reading them waits for
-        it. Each sequence binds its own LoRA adapter via `Sequence.adapter`.
+        Run `batch` on `cache`, returning the kept rows' hidden values, `[rows, hidden]` BF16 in
+        sequence order and then position order, once the device accepted the call; reading them
+        waits for it.
 
         Raises:
-            TypeError: This decoder is not in `Hbm`; call `to_hbm(device)` first.
-            ValueError: The batch breaks a rule of the call, exceeds `AdapterSpec.SLOTS` distinct
-                adapters, or a cache, tensor or adapter lies on another device.
+            TypeError: This decoder is not in `device.Dram`.
+            ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
+                adapters, or the model, cache or a tensor lies on another device.
             NotImplementedError: The batch asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
-    def __call__(self, cache: decoder.Cache, batch: decoder.Batch) -> Tensor[Hbm]:
+    def __call__(
+        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+    ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(cache, batch)`.
+        Alias for `forward(device, cache, batch)`.
         """
 
 @typing.final
 class Device:
     r"""
-    An opened device, which every tensor, buffer and cache on it keeps open; its memory sizes are
-    bytes per chip.
+    An opened device, which every transfer and call on it takes; its memory sizes are bytes per
+    chip. No tensor, buffer or model keeps it, so its chips close once nothing refers to it.
     """
     @property
     def placement(self) -> Placement:
@@ -660,7 +649,7 @@ class Device:
         Raises:
             RuntimeError: The device failed.
         """
-    def to_host(self, pairs: collections.abc.Sequence[tuple[HbmBuffer, HostBuffer]]) -> Submitted:
+    def to_host(self, pairs: collections.abc.Sequence[tuple[DramBuffer, HostBuffer]]) -> Submitted:
         r"""
         Copy each `(source, host)` pair on this device in one batch; return once submitted.
 
@@ -670,7 +659,9 @@ class Device:
             RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
                 the `Submitted` handle raises a later failure.
         """
-    def to_hbm(self, pairs: collections.abc.Sequence[tuple[HostBuffer, HbmBuffer]]) -> Submitted:
+    def to_device(
+        self, pairs: collections.abc.Sequence[tuple[HostBuffer, DramBuffer]]
+    ) -> Submitted:
         r"""
         Copy each `(host, target)` pair on this device in one batch; return once submitted.
 
@@ -683,83 +674,70 @@ class Device:
 @typing.final
 class Diffusion(typing.Generic[_M]):
     r"""
-    Diffusion pipeline root (`Diffusion[Storage]`, `Diffusion[Host]`, or `Diffusion[Hbm]`):
-    validates config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`,
-    and exposes component views in `Hbm`.
+    Diffusion pipeline root in the memory its type names, which lends each of its components as a
+    view in that memory.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
-    def chips(self) -> builtins.int:
+    def spec(self) -> diffusion.Spec:
         r"""
-        The chips the diffusion pipeline runs on.
-        """
-    @property
-    def boundary(self) -> builtins.float | None:
-        r"""
-        Optional noise-schedule boundary separating denoiser experts.
-        """
-    @property
-    def max_num_seqs(self) -> builtins.int | None:
-        r"""
-        Maximum number of concurrent sequences this pipeline serves, or `None` while not in `Hbm`.
+        Topology, concurrency, and noise-schedule boundary of this diffusion pipeline.
         """
     @staticmethod
-    def open(checkpoint: Checkpoint) -> Diffusion[Storage]:
+    def from_checkpoint(checkpoint: Checkpoint) -> Diffusion[host.Storage]:
         r"""
-        Validate `checkpoint`'s diffusion pipeline architecture and component documents in
-        `Storage`, reading no weights and opening no device.
+        Validate `checkpoint`'s diffusion pipeline architecture and component documents, reading no
+        weights and opening no device.
 
         Raises:
             ValueError: The checkpoint names no diffusion pipeline or a document is malformed.
             NotImplementedError: The registry refuses the pipeline architecture.
         """
-    def to_host(self) -> Diffusion[Host]:
+    @typing.overload
+    def to_host(self: Diffusion[host.Storage]) -> Diffusion[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Diffusion[device.Dram], device: Device) -> Diffusion[host.Dram]:
         r"""
-        Stage this diffusion pipeline's weights from `Storage` into host memory.
+        Stage this diffusion pipeline's weights from its checkpoint, or download them from `device`,
+        which holds them, into host memory.
 
         Raises:
-            TypeError: This diffusion pipeline is already in `Host`.
-            NotImplementedError: HBM-resident pipeline weights stay on the device they loaded onto.
+            TypeError: This diffusion pipeline is already in `host.Dram`, or `device` is given
+                without one in `device.Dram` or missing with one.
             ValueError: A tensor is missing, unexpected or malformed.
+            RuntimeError: The device fails.
         """
-    def to_hbm(self, device: Device) -> Diffusion[Hbm]:
+    def to_device(self, device: Device) -> Diffusion[device.Dram]:
         r"""
-        Load this diffusion pipeline's weights from `Storage` or `Host` onto `device`.
+        Load this diffusion pipeline's weights from its checkpoint or host memory into the memory of
+        `device`.
 
         Raises:
-            TypeError: This diffusion pipeline is already in HBM.
+            TypeError: This diffusion pipeline is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             NotImplementedError: `device` does not match the pipeline's required placement.
             RuntimeError: The device fails.
         """
-    def text(self) -> diffusion.Text:
+    def text(self) -> diffusion.Text[_M]:
         r"""
-        Text encoder view retaining this placed pipeline and its device context.
+        Text encoder view retaining this pipeline.
         """
-    def experts(self) -> dict[str, diffusion.Denoiser]:
+    def experts(self) -> dict[str, diffusion.Denoiser[_M]]:
         r"""
-        Named denoiser expert views retaining this placed pipeline and its device context.
+        Named denoiser expert views retaining this pipeline.
         """
-    def video(self) -> diffusion.VideoVae:
+    def video(self) -> diffusion.VideoVae[_M]:
         r"""
-        Video VAE decoder view retaining this placed pipeline and its device context.
+        Video VAE decoder view retaining this pipeline.
         """
-    def audio(self) -> diffusion.AudioVae | None:
+    def audio(self) -> diffusion.AudioVae[_M] | None:
         r"""
-        Optional audio VAE decoder view retaining this placed pipeline and its device context.
+        Optional audio VAE decoder view retaining this pipeline.
         """
 
 @typing.final
-class Hbm:
-    r"""
-    Memory marker for tensors, buffers, and models resident in device HBM.
-    """
-
-    ...
-
-@typing.final
-class HbmBuffer:
+class DramBuffer:
     r"""
     Device memory of `len` bytes on each chip, freed once no object refers to it; a copy moves every
     chip's bytes in chip order, so its host buffer holds `len(buffer)` times the chip count.
@@ -769,7 +747,7 @@ class HbmBuffer:
         r"""
         Device HBM base address in bytes.
         """
-    def __new__(cls, device: Device, size: builtins.int) -> HbmBuffer:
+    def __new__(cls, device: Device, size: builtins.int) -> DramBuffer:
         r"""
         Allocate device memory.
 
@@ -784,7 +762,7 @@ class HbmBuffer:
         r"""
         Size in bytes per chip.
         """
-    def slice(self, offset: builtins.int, size: builtins.int) -> HbmBuffer:
+    def slice(self, offset: builtins.int, size: builtins.int) -> DramBuffer:
         r"""
         Return a view of a byte range that shares this storage; the range starts and ends on 8-byte
         boundaries, as every device operand does.
@@ -798,26 +776,20 @@ class HbmBuffer:
                 allocation.
         """
     @typing.overload
-    def to_host(self, out: None = None) -> HostBuffer: ...
+    def to_host(self, device: Device, out: None = None) -> HostBuffer: ...
     @typing.overload
-    def to_host(self, out: HostBuffer) -> Submitted:
+    def to_host(self, device: Device, out: HostBuffer) -> Submitted:
         r"""
-        Copy the bytes on every chip to host memory, chip after chip; return a new `HostBuffer`
-        when `out` is `None`, or a `Submitted` handle once submitted into `out`.
+        Copy the bytes on every chip of `device`, which holds this buffer, to host memory, chip
+        after chip; return a new `HostBuffer` when `out` is `None`, or a `Submitted` handle once
+        submitted into `out`.
 
         Raises:
-            ValueError: `len(out)` is not this buffer's `len` times the chip count.
+            ValueError: This buffer lies on another device, or `len(out)` is not this buffer's `len`
+                times the chip count.
             RuntimeError: The transfer, or a call that writes the bytes, failed before this
                 returns; the `Submitted` handle raises a later failure.
         """
-
-@typing.final
-class Host:
-    r"""
-    Memory marker for tensors and buffers resident in host memory.
-    """
-
-    ...
 
 @typing.final
 class HostBuffer:
@@ -856,21 +828,16 @@ class HostBuffer:
             ValueError: `size` is zero, or the range is outside the buffer.
         """
     @typing.overload
-    def to_hbm(self, device: Device, *, out: None = None) -> HbmBuffer: ...
+    def to_device(self, device: Device, out: None = None) -> DramBuffer: ...
     @typing.overload
-    def to_hbm(self, device: HbmBuffer, *, out: None = None) -> Submitted: ...
-    @typing.overload
-    def to_hbm(self, device: None = None, *, out: HbmBuffer) -> Submitted:
+    def to_device(self, device: Device, out: DramBuffer) -> Submitted:
         r"""
-        Copy the bytes to device memory, chip after chip: allocate on `device` and return the new
-        `HbmBuffer`, or copy in place into `out` (or a positional `HbmBuffer`) and return a
-        `Submitted` handle once submitted.
+        Copy the bytes to the memory of `device`, chip after chip: allocate and return a new
+        `DramBuffer` when `out` is `None`, or return a `Submitted` handle once submitted into `out`.
 
         Raises:
-            TypeError: Neither `device` nor `out` is given, both are given, or `device` is neither
-                a `Device` nor an `HbmBuffer`.
-            ValueError: The byte length does not match `len(out)` times the chip count or does not
-                split evenly across `device`'s chips.
+            ValueError: `out` lies on another device, or the byte length does not match `len(out)`
+                times the chip count or does not split evenly across the chips.
             RuntimeError: The transfer failed before this returns; the `Submitted` handle raises a
                 later failure.
         """
@@ -892,6 +859,11 @@ class HostBuffer:
 class Placement:
     r"""
     Physical chips, in rank order, and the PEs used on each: where a `Device` opens.
+    """
+
+    PE_COUNT: builtins.int = 8
+    r"""
+    The PEs of a chip.
     """
     @property
     def chips(self) -> builtins.list[builtins.int]: ...
@@ -924,17 +896,24 @@ class Placement:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
-class Storage:
+class StorageBuffer:
     r"""
-    Memory marker for checkpoints and unallocated model roots on storage.
+    The bytes of a stored tensor: a range of a mapped checkpoint file, or of host memory. The buffer
+    protocol lets `memoryview` and NumPy read them without a copy.
     """
-
-    ...
+    def __len__(self) -> builtins.int:
+        r"""
+        Size in bytes.
+        """
+    def detach(self) -> StorageBuffer:
+        r"""
+        A copy in host memory, which no later change to the mapped file reaches.
+        """
 
 @typing.final
 class Submitted:
     r"""
-    A submitted copy between host and HBM memory. It runs to its end whether or not anyone keeps
+    A submitted copy between host and device memory. It runs to its end whether or not anyone keeps
     this handle or asks it.
     """
     def done(self) -> builtins.bool:
@@ -955,9 +934,9 @@ class Submitted:
 @typing.final
 class Tensor(typing.Generic[_M]):
     r"""
-    Runtime-typed tensor (`Tensor[Storage]`, `Tensor[Host]`, or `Tensor[Hbm]`) of dtype
-    `bool`, `uint8`, `int8`, `int16`, `int32`, `int64`, `float16`, `bfloat16`, `float32`,
-    `float64`, `float8_e4m3fn` or `float8_e5m2`.
+    Runtime-typed tensor in the memory its type names, of dtype `bool`, `uint8`, `int8`, `int16`,
+    `int32`, `int64`, `float16`, `bfloat16`, `float32`, `float64`, `float8_e4m3fn` or
+    `float8_e5m2`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
@@ -972,19 +951,14 @@ class Tensor(typing.Generic[_M]):
         Element type name.
         """
     @property
-    def buffer(self) -> HbmBuffer:
+    def buffer(self) -> StorageBuffer | HostBuffer | DramBuffer:
         r"""
-        The storage backing an HBM tensor.
-
-        Raises:
-            TypeError: This tensor is not in `Hbm`.
+        The buffer of this tensor's memory that holds its values, sharing them: a `StorageBuffer` in
+        `host.Storage`, a `HostBuffer` in `host.Dram` and a `DramBuffer` in `device.Dram`.
         """
     def __new__(
-        cls,
-        values: list[object] | tuple[object, ...] | float,
-        *,
-        dtype: builtins.str | None = None,
-    ) -> Tensor[Host]:
+        cls, values: list[object] | tuple[object, ...] | float, *, dtype: builtins.str | None = None
+    ) -> Tensor[host.Dram]:
         r"""
         Copy nested Python lists or tuples of numbers into a host tensor as `dtype`, by default
         int32, the engine's index type, when every value is an integer and float32 otherwise.
@@ -994,12 +968,12 @@ class Tensor(typing.Generic[_M]):
                 `float8_e4m3fn` or `float8_e5m2` (use `from_dlpack`).
         """
     @staticmethod
-    def empty(shape: list[int], *, dtype: builtins.str) -> Tensor[Host]:
+    def empty(shape: list[int], *, dtype: builtins.str) -> Tensor[host.Dram]:
         r"""
         Return a zero-filled host tensor.
         """
     @staticmethod
-    def from_dlpack(value: object) -> Tensor[Host]:
+    def from_dlpack(value: object) -> Tensor[host.Dram]:
         r"""
         Copy any host tensor that exports DLPack (NumPy, PyTorch, JAX); a strided source is
         copied in logical order.
@@ -1010,7 +984,7 @@ class Tensor(typing.Generic[_M]):
     @staticmethod
     def from_bytes(
         dtype: builtins.str, shape: list[int], data: typing_extensions.Buffer
-    ) -> Tensor[Storage]:
+    ) -> Tensor[host.Storage]:
         r"""
         Build a stored tensor from `dtype`, `shape`, and raw little-endian bytes of a C-contiguous
         buffer such as `bytes`, `bytearray`, or `memoryview`.
@@ -1020,10 +994,19 @@ class Tensor(typing.Generic[_M]):
             ValueError: `dtype` is unsupported or the byte length does not match `dtype` and
                 `shape`.
         """
-    @staticmethod
-    def from_buffer(buffer: HbmBuffer, shape: list[int], dtype: builtins.str) -> Tensor[Hbm]:
+    def detach(self) -> Tensor[host.Storage]:
         r"""
-        View `buffer` as an HBM tensor of `shape` and `dtype` on each chip.
+        This tensor with its bytes copied into host memory, apart from its checkpoint file.
+
+        Raises:
+            TypeError: This tensor is not in `host.Storage`.
+        """
+    @staticmethod
+    def from_buffer(
+        buffer: DramBuffer, shape: list[int], dtype: builtins.str
+    ) -> Tensor[device.Dram]:
+        r"""
+        View `buffer` as a device tensor of `shape` and `dtype` on each chip.
 
         Raises:
             ValueError: The buffer is too small for `shape` and `dtype`.
@@ -1033,7 +1016,7 @@ class Tensor(typing.Generic[_M]):
         Overwrite a host tensor's contents with raw little-endian `bytes`.
 
         Raises:
-            TypeError: This tensor is not in `Host`.
+            TypeError: This tensor is not in `host.Dram`.
             ValueError: `len(bytes)` differs from the tensor size.
         """
     def numpy(self) -> numpy.typing.NDArray[numpy.generic]:
@@ -1041,92 +1024,97 @@ class Tensor(typing.Generic[_M]):
         Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
 
         Raises:
-            TypeError: This tensor is not in `Host`.
+            TypeError: This tensor is not in `host.Dram`.
         """
     def wait(self) -> None:
         r"""
-        Wait for the calls submitted before this one that write an HBM tensor, without copying it.
+        Wait for the calls submitted before this one that write a device tensor, without copying it.
 
         Raises:
-            TypeError: This tensor is not in `Hbm`.
+            TypeError: This tensor is not in `device.Dram`.
             RuntimeError: One of them failed.
         """
     @typing.overload
-    def to_host(self, out: None = None) -> Tensor[Host]: ...
+    def to_host(self: Tensor[host.Storage]) -> Tensor[host.Dram]: ...
     @typing.overload
-    def to_host(self, out: Tensor[Host]) -> Submitted:
+    def to_host(
+        self: Tensor[device.Dram], device: Device, out: None = None
+    ) -> Tensor[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Tensor[device.Dram], device: Device, out: Tensor[host.Dram]) -> Submitted:
         r"""
-        Copy from `Storage` or the first chip of `Hbm` to host memory; return a new `Tensor[Host]`
-        when `out` is `None`, or a `Submitted` handle once submitted into `out`.
+        Copy a stored tensor, or a device tensor's values on the first chip of `device`, to host
+        memory; return a new `Tensor[host.Dram]` when `out` is `None`, or a `Submitted` handle once
+        submitted into `out`.
 
         Raises:
-            TypeError: This tensor is already in `Host`, `out` is given on a `Storage` tensor, or
-                `out` is not in `Host`.
-            ValueError: `out` has another shape or dtype.
-            OSError: Reading a `Storage` tensor fails.
-            RuntimeError: The transfer fails, or a call that writes an `Hbm` tensor failed.
+            TypeError: This tensor is already in `host.Dram`, `device` is given without a tensor in
+                `device.Dram` or missing with one, `out` is given with a tensor in `host.Storage`,
+                or `out` is not in `host.Dram`.
+            ValueError: This tensor lies on another device, or `out` has another shape or dtype.
+            OSError: Reading a stored tensor fails.
+            RuntimeError: The transfer fails, or a call that writes a device tensor failed.
         """
     @typing.overload
-    def to_hbm(self, device: Device, *, out: None = None) -> Tensor[Hbm]: ...
+    def to_device(self, device: Device, out: None = None) -> Tensor[device.Dram]: ...
     @typing.overload
-    def to_hbm(self, device: Tensor[Hbm], *, out: None = None) -> Submitted: ...
-    @typing.overload
-    def to_hbm(self, device: None = None, *, out: Tensor[Hbm]) -> Submitted:
+    def to_device(self, device: Device, out: Tensor[device.Dram]) -> Submitted:
         r"""
-        Copy to device memory, replicated on each chip: allocate on `device` and return the new
-        `Tensor[Hbm]`, or copy in place into `out` (or a positional `Tensor[Hbm]`) and return a
-        `Submitted` handle once submitted.
+        Copy to the memory of `device`, replicated on each chip: allocate and return a new
+        `Tensor[device.Dram]` when `out` is `None`, or return a `Submitted` handle once submitted
+        into `out`.
 
         Raises:
-            TypeError: This tensor is already in `Hbm`, neither `device` nor `out` is given, both
-                are given, or the target is neither a `Device` nor a `Tensor[Hbm]`.
-            ValueError: `out` has another shape or dtype.
-            OSError: Reading a `Storage` tensor fails.
+            TypeError: This tensor is already in `device.Dram`, or `out` is not in `device.Dram`.
+            ValueError: `out` lies on another device, or has another shape or dtype.
+            OSError: Reading a stored tensor fails.
             RuntimeError: The transfer fails.
         """
-    def __getitem__(self, rows: slice, /) -> Tensor[Hbm]:
+    def splice(
+        self, device: Device, runs: collections.abc.Sequence[tuple[int, Tensor[device.Dram]]]
+    ) -> Tensor[device.Dram]:
         r"""
-        The rows `start:stop` of an HBM tensor's leading axis, sharing storage.
+        One-dimensional I32 values on `device` with `runs`, each the row it starts at and its I32
+        values, copied over them in turn; this tensor keeps its own values.
 
         Raises:
-            TypeError: This tensor is not in `Hbm`.
+            TypeError: This tensor or a run is not in `device.Dram`.
+            ValueError: Values are not one-dimensional I32, a run passes the last row, or a tensor
+                lies on another device.
+            NotImplementedError: `device` has more than one chip.
+            RuntimeError: The device refuses the copies.
+        """
+    def __getitem__(self, rows: slice, /) -> Tensor[device.Dram]:
+        r"""
+        The rows `start:stop` of a device tensor's leading axis, sharing storage.
+
+        Raises:
+            TypeError: This tensor is not in `device.Dram`.
             ValueError: The tensor has no axes, or the slice steps by other than one row.
         """
 
 @typing.final
 class Vision(typing.Generic[_M]):
     r"""
-    Vision encoder root (`Vision[Storage]`, `Vision[Host]`, or `Vision[Hbm]`): validates config
-    in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds images
-    in `Hbm`.
+    Vision encoder root in the memory its type names, which embeds images.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
-    def input_width(self) -> builtins.int:
+    def spec(self) -> encoder.Spec:
         r"""
-        The number of BF16 values in each image or video patch row.
-        """
-    @property
-    def output_width(self) -> builtins.int:
-        r"""
-        The number of BF16 values in each output row.
-        """
-    @property
-    def chips(self) -> builtins.int:
-        r"""
-        The chips the vision encoder runs on.
+        Topology and input and output widths of this vision encoder.
         """
     @staticmethod
-    def open(
+    def from_checkpoint(
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
         architecture: builtins.str | None = None,
-    ) -> Vision[Storage]:
+    ) -> Vision[host.Storage]:
         r"""
-        Select and validate a vision encoder from `checkpoint`'s config and options in `Storage`,
-        reading no weights and opening no device.
+        Select and validate a vision encoder from `checkpoint`'s config and options, reading no
+        weights and opening no device.
 
         Raises:
             ValueError: The config names no listed architecture, no listed encoder serves the
@@ -1134,64 +1122,88 @@ class Vision(typing.Generic[_M]):
             NotImplementedError: The registry refuses the architecture, the encoder has no vision
                 path, or a requested option is unsupported.
         """
-    def to_host(self) -> Vision[Host]:
+    @typing.overload
+    def to_host(self: Vision[host.Storage]) -> Vision[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Vision[device.Dram], device: Device) -> Vision[host.Dram]:
         r"""
-        Stage this vision encoder's weights from `Storage` or download them from `Hbm` into host
-        memory.
+        Stage this vision encoder's weights from its checkpoint, or download them from `device`,
+        which holds them, into host memory.
 
         Raises:
-            TypeError: This vision encoder is already in `Host`.
+            TypeError: This vision encoder is already in `host.Dram`, or `device` is given without
+                one in `device.Dram` or missing with one.
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def to_hbm(self, device: Device) -> Vision[Hbm]:
+    def to_device(self, device: Device) -> Vision[device.Dram]:
         r"""
-        Load this vision encoder's weights from `Storage` or `Host` into HBM of `device`.
+        Load this vision encoder's weights from its checkpoint or host memory into the memory of
+        `device`.
 
         Raises:
-            TypeError: This vision encoder is already in HBM.
+            TypeError: This vision encoder is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
+    @typing.overload
     def replace(
-        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
-    ) -> Vision[_M]:
+        self: Vision[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> Vision[host.Dram]: ...
+    @typing.overload
+    def replace(
+        self: Vision[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> Vision[device.Dram]:
         r"""
-        Build a new vision encoder in the same memory replacing leaves present in `delta` and
-        sharing untouched leaves zero-copy.
+        Build a new vision encoder in the same memory from the tensors of `updates`, by their
+        checkpoint names, sharing every other leaf zero-copy.
 
         Raises:
-            TypeError: This vision encoder is in `Storage`; load to `Host` or `Hbm` first.
-            ValueError: A delta tensor is malformed or incomplete.
+            TypeError: This vision encoder is in `host.Storage`, or `device` is given without one in
+                `device.Dram` or missing with one.
+            ValueError: An update is malformed or incomplete.
             RuntimeError: The device fails.
         """
+    @typing.overload
     def overwrite(
-        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+        self: Vision[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> None: ...
+    @typing.overload
+    def overwrite(
+        self: Vision[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
     ) -> None:
         r"""
-        Overwrite this vision encoder's weights in place from `delta`.
+        Overwrite this vision encoder's weights in place with the tensors of `updates`, by their
+        checkpoint names.
 
         Raises:
-            TypeError: This vision encoder is in `Storage`; load to `Host` or `Hbm` first.
-            ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
+            TypeError: This vision encoder is in `host.Storage`, or `device` is given without one in
+                `device.Dram` or missing with one.
+            ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
         """
     def forward(
-        self, images: collections.abc.Sequence[encoder.Image]
-    ) -> builtins.list[Tensor[Hbm]]:
+        self, device: Device, inputs: collections.abc.Sequence[encoder.Image]
+    ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        The rows of each of `images`, `[patches, width]` BF16 in order, returned once the device
-        accepted the call; reading them waits for it.
+        The rows of each image of `inputs`, `[patches, width]` BF16 in order, returned once the
+        device accepted the call; reading them waits for it.
 
         Raises:
-            TypeError: This vision encoder is not in `Hbm`; call `to_hbm(device)` first.
+            TypeError: This vision encoder is not in `device.Dram`.
             ValueError: A patch is not of the model's features, a position is outside those the
-                model places, or a tensor lies on another device.
+                model places, or the model or a tensor lies on another device.
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, images: collections.abc.Sequence[encoder.Image]
-    ) -> builtins.list[Tensor[Hbm]]:
+        self, device: Device, inputs: collections.abc.Sequence[encoder.Image]
+    ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        Alias for `forward(images)`.
+        Alias for `forward(device, inputs)`.
         """

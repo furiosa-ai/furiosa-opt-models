@@ -112,6 +112,15 @@ impl Spec {
         limit
     }
 
+    /// Bytes one block spans on each chip, across all layers of all groups; panics if a group names
+    /// no pool.
+    pub fn block_bytes(&self) -> usize {
+        self.groups
+            .iter()
+            .map(|group| self.pools[group.pool].bytes * group.layers.len())
+            .sum()
+    }
+
     /// Maximum blocks fitting within `bytes_per_chip` across all layers of all groups, capped at
     /// [`Self::capacity`].
     pub fn blocks(&self, bytes_per_chip: usize) -> usize {
@@ -548,6 +557,29 @@ mod tests {
         };
         assert_eq!(no_groups.capacity(), 0);
         assert_eq!(no_groups.blocks(4096), 0);
+    }
+
+    /// `block_bytes` is the least budget that fits one more block, across groups of unequal pages.
+    #[test]
+    fn counts_the_bytes_of_a_block() {
+        let mut spec = paged(64, 0..2);
+        spec.pools.push(Pool {
+            block: 16,
+            bytes: 32,
+        });
+        spec.groups.push(Group {
+            pool: 1,
+            layers: 2..5,
+            kind: Kind::Recurrent,
+            window: Window::Full,
+        });
+        let bytes = spec.block_bytes();
+        assert_eq!(bytes, 2 * 64 + 3 * 32);
+        for blocks in [1, 2, 7] {
+            assert_eq!(spec.blocks(blocks * bytes), blocks);
+            assert_eq!(spec.blocks(blocks * bytes - 1), blocks - 1);
+        }
+        assert_eq!(paged(64, 0..0).block_bytes(), 0);
     }
 
     /// `Cache::new` allocates every layer's blocks and refuses an empty cache.

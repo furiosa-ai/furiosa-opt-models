@@ -19,9 +19,9 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
-from furiosa_opt_models.batch import Batch
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
 from furiosa_opt_sglang.generation import sequence
+from furiosa_opt_sglang.generation.inputs import Inputs
 from furiosa_opt_sglang.generation.model import Model
 
 if TYPE_CHECKING:
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.runner import Runner
 
     # One engine call's output rows, with the (request, row) pair each holds.
-    Output = tuple[list[tuple[int, int]], engine.Tensor[engine.Hbm]]
+    Output = tuple[list[tuple[int, int]], engine.Tensor[engine.device.Dram]]
 
 # PyTorch erases element types from tensor list conversion.
 integers = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
@@ -41,7 +41,7 @@ integers = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
 class Schedule:
     """Copy scheduler framing and score selection before device execution."""
 
-    inputs: Batch
+    inputs: Inputs
     extend: bool
     logprob: bool
     starts: tuple[int, ...]
@@ -59,7 +59,7 @@ class Schedule:
         if not (extend or batch.forward_mode.is_decode()):
             raise ValueError(f"unsupported forward mode {batch.forward_mode}")
         lengths = batch.extend_lens if extend else [1] * len(batch.reqs)
-        inputs = Batch.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
+        inputs = Inputs.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
         sources = batch.encoder_lens_cpu or [0] * len(lengths)
         return cls(
             inputs,
@@ -86,18 +86,18 @@ class Schedule:
 class Token:
     """A request slot's next token: a row of the tokens a greedy step selected on the device."""
 
-    tokens: engine.Tensor[engine.Hbm]
+    tokens: engine.Tensor[engine.device.Dram]
     row: int
 
-    def operand(self) -> engine.Tensor[engine.Hbm]:
+    def operand(self) -> engine.Tensor[engine.device.Dram]:
         return self.tokens[self.row : self.row + 1]
 
 
 @final
 class Sampled(GenerationBatchResult):
-    """A greedy step whose tokens stay on the device until SGLang processes the step."""
+    """A greedy step whose tokens stay on `device` until SGLang processes the step."""
 
-    def __init__(self, calls: tuple[Output, ...], size: int) -> None:
+    def __init__(self, calls: tuple[Output, ...], size: int, device: engine.Device) -> None:
         # SGLang copies and relays these zeros before it processes the step; the decode rows that
         # follow take the device's tokens instead.
         super().__init__(
@@ -107,6 +107,7 @@ class Sampled(GenerationBatchResult):
         )
         self.size = size
         self.calls = calls
+        self.device = device
 
     def collect(self) -> None:
         """Replace the step's tokens in the result SGLang is about to process, once."""
@@ -115,7 +116,8 @@ class Sampled(GenerationBatchResult):
         ids = torch.zeros(self.size, dtype=torch.int64)
         for kept, tokens in self.calls:
             rows = torch.tensor([i for i, _ in kept])
-            ids[rows] = torch.tensor(tokens.to_host().numpy()[: len(kept)], dtype=torch.int64)
+            host = tokens.to_host(self.device).numpy()
+            ids[rows] = torch.tensor(host[: len(kept)], dtype=torch.int64)
         self.next_token_ids = ids
         self.calls = ()
 
@@ -157,22 +159,20 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
     calls = tuple((kept, tokens) for kept, tokens in outputs if kept)
     for kept, tokens in calls:
         selected.update((slots[i], Token(tokens, row)) for row, (i, _) in enumerate(kept))
-    result = Sampled(calls, len(slots))
+    result = Sampled(calls, len(slots), model.core.device)
     issued.append(result)
     return result
 
 
 def device_argmax(
     model: Model, sampling: SamplingBatchInfo, *, logprob: bool
-) -> engine.Decoder[engine.Storage] | None:
+) -> engine.CausalLM[engine.host.Storage] | None:
     """The causal model whose device argmax selects the tokens SGLang's sampler would, if any: a
     greedy step without logprobs, penalties, grammar, logit bias or sampling masks."""
     match model:
         case Model(core=Decoder(loaded=None)):
             raise RuntimeError(RELEASED)
-        case Model(
-            core=Decoder(model=engine.Decoder(output=engine.decoder.Output.TOKENS) as causal)
-        ):
+        case Model(core=Decoder(model=engine.CausalLM() as causal)):
             pass
         case Model():
             return None

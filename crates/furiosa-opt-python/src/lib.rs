@@ -1,38 +1,32 @@
 //! The Python binding of the models crate: the extension module `furiosa_opt_models._native` that
-//! the `furiosa_opt_models` wheel installs. It holds devices, tensors and buffers across
-//! `Storage`, `Host`, and `Hbm`, checkpoints, model roots (`Decoder`, `CausalLM`, `Classifier`,
-//! `Diffusion`, `Vision`, `Audio`), and decoder batches and caches.
+//! the `furiosa_opt_models` wheel installs, whose classes bind the crate's items of the same names.
 //!
-//! - `Device(placement)` opens chips and retains that placement; every tensor, buffer, cache and
-//!   loaded model on it keeps the device open. Any thread may use and drop them; the transfers and
-//!   calls on one device run one at a time.
-//! - `Decoder.open`, `CausalLM.open`, `Classifier.open`, `Diffusion.open`, `Vision.open`, and
-//!   `Audio.open` validate a checkpoint in `Storage` without a device; `to_host()` stages weights
-//!   in `Host`, and `to_hbm(device)` loads weights into `Hbm`.
-//! - The submodule `decoder` holds the batches and cache a decoder's calls take, and what they
-//!   return; `encoder` holds the image and clip inputs `Vision` and `Audio` take; `diffusion`
-//!   holds the component views a `Diffusion` pipeline returns.
+//! - A tensor or model root names its memory as a type parameter: `host.Storage`, `host.Dram` or
+//!   `device.Dram`. It is one class at run time, and a call its memory does not serve raises
+//!   `TypeError`.
+//! - `Device(placement)` opens chips. Nothing else holds the device: every transfer and call on it
+//!   takes it as its first argument, and refuses memory of another device with `ValueError`. Any
+//!   thread may use it; its transfers and calls run one at a time.
+//! - `from_checkpoint` of a model root validates a checkpoint without a device; `to_host()` stages
+//!   its weights in host memory, and `to_device(device)` loads them onto a device.
+//! - The submodule `decoder` holds the batches and cache a decoder's calls take; `encoder` the
+//!   images and clips `Vision` and `Audio` take; `diffusion` the component views of a `Diffusion`
+//!   pipeline.
+//! - `Checkpoint` is a dataclass of the Python package; a root reads its `config` and `tensors`.
 //! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what
 //!   the models crate does not serve, `RuntimeError` for a device failure and `OSError` for a
 //!   file that cannot be read.
-//!
-//! # Implementation
-//!
-//! Every object on one device holds the same `Shared` context: the opened device and the runtime
-//! that drives it, behind one lock.
 
 use furiosa_opt_models as models;
-use furiosa_opt_std::prelude::Device;
-use furiosa_opt_std::runtime::{DeviceError, ToPlacements};
+use furiosa_opt_std::runtime::DeviceError;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use std::io::{self, ErrorKind};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
-use tokio::runtime::Runtime;
 
 mod decoder;
 mod encoder;
+mod memory;
 mod model;
 mod stub;
 mod tensor;
@@ -44,29 +38,34 @@ pub use stub::stub_info;
 fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = pyo3_log::try_init();
     // Model
-    module.add_class::<model::Storage>()?;
-    module.add_class::<model::Host>()?;
-    module.add_class::<model::Hbm>()?;
-    module.add_class::<model::Checkpoint>()?;
     module.add_class::<model::Decoder>()?;
     module.add_class::<model::CausalLM>()?;
     module.add_class::<model::Classifier>()?;
+    module.add_class::<model::Adapter>()?;
     module.add_class::<model::Diffusion>()?;
     module.add_class::<model::Vision>()?;
     module.add_class::<model::Audio>()?;
-    module.add_class::<tensor::Placement>()?;
+    // The package's `Checkpoint` calls it; set as an attribute, it stays out of `__all__`.
+    module.setattr(
+        "_checkpoint_from_dir",
+        wrap_pyfunction!(model::_checkpoint_from_dir, module)?,
+    )?;
     // Memory
+    module.add_class::<tensor::Placement>()?;
     module.add_class::<tensor::Device>()?;
-    module.add_class::<tensor::HbmBuffer>()?;
+    module.add_class::<tensor::StorageBuffer>()?;
     module.add_class::<tensor::HostBuffer>()?;
+    module.add_class::<tensor::DramBuffer>()?;
     module.add_class::<tensor::Submitted>()?;
     module.add_class::<tensor::Tensor>()?;
-    // Calls
+    // Submodules
     let native = module.name()?;
     let native = native.to_str()?;
     let package = native
         .rsplit_once('.')
         .map_or(native, |(package, _)| package);
+    add_submodule(module, package, "host", memory::host::register)?;
+    add_submodule(module, package, "device", memory::device::register)?;
     add_submodule(module, package, "decoder", decoder::register)?;
     add_submodule(module, package, "encoder", encoder::register)?;
     // The wheel ships a Python package `diffusion`, which a child of the same name would hide.
@@ -94,57 +93,6 @@ fn add_submodule(
         .getattr("modules")?
         .set_item(qualified, child)
 }
-
-/// The opened device and the runtime that drives its transfers and calls.
-struct Context {
-    device: Device,
-    runtime: Runtime,
-}
-
-impl Context {
-    /// Opens a device on the first of `placements` that is free, with the runtime that drives it.
-    fn open(placements: impl ToPlacements) -> Result<Shared, Error> {
-        Self::with_device(Device::new(placements)?)
-    }
-
-    fn with_device(device: Device) -> Result<Shared, Error> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        Ok(Arc::new(Mutex::new(Self { device, runtime })))
-    }
-
-    /// The context of `shared`, for a thread that holds the GIL: while another thread holds the
-    /// context, this one waits for it without the GIL.
-    fn lock<'a>(shared: &'a Shared, py: Python<'_>) -> MutexGuard<'a, Self> {
-        loop {
-            match shared.try_lock() {
-                Ok(context) => return context,
-                // A panicked call leaves the device and runtime usable, so later calls still run.
-                Err(TryLockError::Poisoned(context)) => return context.into_inner(),
-                Err(TryLockError::WouldBlock) => py.detach(|| drop(shared.lock())),
-            }
-        }
-    }
-
-    /// Runs `task`, a host copy or a wait for the device, on the device of `shared` without the
-    /// GIL.
-    fn transfer<T: Send>(
-        shared: &Shared,
-        py: Python<'_>,
-        task: impl AsyncFnOnce(&mut Device) -> Result<T, furiosa_opt_std::Error> + Send,
-    ) -> Result<T, Error> {
-        Ok(py.detach(move || {
-            let mut context = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            let Context { device, runtime } = &mut *context;
-            runtime.block_on(task(device))
-        })?)
-    }
-}
-
-/// The context every object on one device holds; the device stays open while any of them lives.
-/// Lock order: the context, then the GIL; a GIL holder only try-locks it (`Context::lock`).
-type Shared = Arc<Mutex<Context>>;
 
 /// An engine error, raised in Python by its cause as this module lists them, and a memory request
 /// the runtime refuses as `ValueError`; a Python error stays itself.
@@ -214,16 +162,6 @@ impl From<Error> for PyErr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furiosa_opt_std::prelude::Topology;
-
-    /// The context of a one-chip device, for objects that need a device but run no entry.
-    pub(super) fn context() -> Shared {
-        Context::with_device(furiosa_opt_kernels::tests::open(Topology {
-            chips: 1,
-            pes: 8,
-        }))
-        .unwrap()
-    }
 
     /// Each refusal reaches Python as the exception its cause names, with its message: invalid
     /// input or data a `ValueError`, what the engine does not serve a `NotImplementedError`, a

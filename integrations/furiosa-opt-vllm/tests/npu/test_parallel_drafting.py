@@ -110,8 +110,8 @@ def _propose_parallel_drafts(
     # and they hold the chip this load opens.
     _ = gc.collect()
     target = Decoder.load(config)
-    assert target.model.architecture == "Qwen3ForCausalLM"
-    block = target.model.cache.pools[0].block
+    assert target.model.spec.architecture == "Qwen3ForCausalLM"
+    block = target.model.spec.limits.cache.pools[0].block
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
     runner = Runner(config)
     runner.input_batch = InputBatch(
@@ -134,7 +134,7 @@ def _propose_parallel_drafts(
             )
         case _:
             raise TypeError("tokenizer loading must return a pretrained tokenizer")
-    rows = drafter.decoder.model.rows
+    rows = drafter.decoder.rows
     prompts = {
         "short": text,
         "long": (text * (rows // len(text) + 2))[: rows + 3],

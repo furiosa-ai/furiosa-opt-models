@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, TypeAlias, cast
 from unittest.mock import patch
 
 import numpy as np
-import numpy.typing as npt
 import pytest
 import torch
 from integrations.conftest import Device, Inventory
@@ -30,7 +29,7 @@ from integrations.h3 import JIT_SCRIPT_DEPRECATION
 from integrations.h3 import checkpoint as resolve_checkpoint
 from torch import nn
 
-from furiosa_opt_models.diffusion.minimax_h3 import transformer_inputs
+from furiosa_opt_vllm.omni.inputs import CHIPS, transformer_inputs
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
@@ -83,6 +82,7 @@ class Loaded:
     text: engine.diffusion.Text
     video: engine.diffusion.VideoVae
     audio: engine.diffusion.AudioVae
+    device: engine.Device
 
 
 @dataclass(repr=False)
@@ -197,7 +197,7 @@ def h3_distributed(
     rendezvous = tmp_path_factory.mktemp("h3-distributed") / "rendezvous"
     with ExitStack() as stack:
         environment = stack.enter_context(pytest.MonkeyPatch.context())
-        device = stack.enter_context(Device.open(4))
+        device = stack.enter_context(Device.open(CHIPS))
         stack.enter_context(device.bind())
         stack.enter_context(patch.object(vllm.platforms, "_current_platform", CpuPlatform()))
         stack.enter_context(patch.object(vllm_omni.platforms, "_current_omni_platform", Platform()))
@@ -254,13 +254,16 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     if not isinstance(model, MiniMaxH3Pipeline):
         pytest.fail("Runner did not load the H3 framework pipeline", pytrace=False)
     # Composition replaced the modules described by the upstream pipeline's annotations.
-    views: tuple[object, ...] = (
-        model.transformer,
-        model.text_encoder,
-        model.video_vae.model,
-        model.audio_vae.model,
-    )
-    transformer, text, video, audio = (cast(Adapter, view).component for view in views)
+    views = [
+        cast(Adapter, cast(object, view))
+        for view in (
+            model.transformer,
+            model.text_encoder,
+            model.video_vae.model,
+            model.audio_vae.model,
+        )
+    ]
+    transformer, text, video, audio = (view.component for view in views)
     if not (
         isinstance(transformer, engine.diffusion.Denoiser)
         and isinstance(text, engine.diffusion.Text)
@@ -268,11 +271,10 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
         and isinstance(audio, engine.diffusion.AudioVae)
     ):
         pytest.fail("Runner components are not the public diffusion native bindings", pytrace=False)
-    loaded = Loaded(model, transformer, text, video, audio)
-    device = loaded.transformer.device
-    for component in (loaded.text, loaded.video, loaded.audio):
-        if component.to_hbm(device) is not component:
-            pytest.fail("H3 component does not retain the pipeline's device", pytrace=False)
+    device = views[0].npu
+    if any(view.npu is not device for view in views):
+        pytest.fail("H3 adapters do not share the pipeline's device", pytrace=False)
+    loaded = Loaded(model, transformer, text, video, audio, device)
     # Preserve recorded()'s external-conditioning path while retaining the same owner's
     # text view for callback tests. This constructs a framework wrapper, not another engine.
     external = OmniDiffusionConfig(
@@ -287,12 +289,12 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
         "video_vae": loaded.video,
         "audio_vae": loaded.audio,
     }
-    wrapper = compose(construct(external, directory(external), components), components)
+    wrapper = compose(construct(external, directory(external), components), components, device)
     if not isinstance(wrapper, MiniMaxH3Pipeline):
         pytest.fail("external-conditioning wrapper is not an H3 pipeline", pytrace=False)
     loaded.model = wrapper
     runner.pipeline = wrapper
-    del model
+    del model, views
     try:
         yield loaded
     finally:
@@ -397,10 +399,10 @@ def h3_forward(h3_pipeline: Loaded) -> Forward:
 
 
 def finite_output(
-    output: tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]],
+    output: tuple[engine.Tensor[engine.host.Dram], engine.Tensor[engine.host.Dram]],
 ) -> None:
     for value in output:
-        if not bool(np.isfinite(value).all()):
+        if not bool(np.isfinite(value.numpy()).all()):
             pytest.fail("native H3 conversion returned no finite tensor", pytrace=False)
 
 
@@ -419,16 +421,19 @@ def callback_deadline(h3_forward: Forward) -> Iterator[None]:
 @pytest.mark.local_checkpoint
 @pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
 def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward: Forward) -> None:
-    native, inputs = h3_pipeline.transformer, transformer_inputs(**h3_forward.kwargs)
-    ids = torch.tensor([1], dtype=torch.int64)
-    video = torch.zeros(1, 24, 37, 48, 84, dtype=torch.float32)
-    audio = torch.zeros(2, 32, 207, dtype=torch.float32)
+    import furiosa_opt_models as engine
+    from furiosa_opt_vllm.omni.components import to_torch
+
+    native, device = h3_pipeline.transformer, h3_pipeline.device
+    inputs = transformer_inputs(**h3_forward.kwargs)
+    video = engine.Tensor.empty([1, 24, 37, 48, 84], dtype="float32")
+    audio = engine.Tensor.empty([2, 32, 207], dtype="float32")
     calls: list[tuple[str, Callable[[], object]]] = [
         ("reset", native.reset_cache),
-        ("transformer", lambda: native.forward(**inputs)),
-        ("text", lambda: h3_pipeline.text.forward(ids)),
-        ("video", lambda: h3_pipeline.video.forward(video, frame_num=1)),
-        ("audio", lambda: h3_pipeline.audio.forward(audio)),
+        ("transformer", lambda: native.forward(device, **inputs)),
+        ("text", lambda: h3_pipeline.text.forward(device, [1])),
+        ("video", lambda: h3_pipeline.video.forward(device, video, frame_num=1)),
+        ("audio", lambda: h3_pipeline.audio.forward(device, audio)),
     ]
     invoked = False
 
@@ -446,13 +451,13 @@ def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward:
         return True
 
     native.reset_cache()
-    finite_output(native.forward_cached(decide, **inputs))
+    finite_output(native.forward_cached(device, decide, **inputs))
     if not invoked:
         pytest.fail("native H3 did not invoke its decision callback", pytrace=False)
     # The caught refusals leave the outer evaluation and subsequent ordinary calls usable.
-    finite_output(native.forward(**inputs))
+    finite_output(native.forward(device, **inputs))
     _ = tensor(
-        torch.from_numpy(h3_pipeline.text.forward(ids)).view(torch.bfloat16),
+        to_torch(h3_pipeline.text.forward(device, [1])),
         (1, 5120),
         torch.bfloat16,
         "recovered encoder",
@@ -466,9 +471,10 @@ def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward:
 def test_callback_exception_invalidates_cache(
     h3_pipeline: Loaded, h3_forward: Forward, failure_kind: str
 ) -> None:
-    native, inputs = h3_pipeline.transformer, transformer_inputs(**h3_forward.kwargs)
+    native, device = h3_pipeline.transformer, h3_pipeline.device
+    inputs = transformer_inputs(**h3_forward.kwargs)
     native.reset_cache()
-    expected = native.forward_cached(lambda _: True, **inputs)
+    expected = native.forward_cached(device, lambda _: True, **inputs)
     failure = LookupError("opt H3 callback failure")
 
     def fail(means: Statistics) -> bool:
@@ -482,7 +488,7 @@ def test_callback_exception_invalidates_cache(
     kind = RuntimeError if failure_kind == "reentry" else LookupError
     reason = "cannot reenter" if failure_kind == "reentry" else "opt H3 callback failure"
     with pytest.raises(kind, match=reason) as caught:
-        _ = native.forward_cached(fail, **inputs)
+        _ = native.forward_cached(device, fail, **inputs)
     if failure_kind == "python" and caught.value is not failure:
         pytest.fail("native binding replaced the callback exception", pytrace=False)
 
@@ -491,12 +497,15 @@ def test_callback_exception_invalidates_cache(
             pytest.fail("failed callback left a published cache", pytrace=False)
         return True
 
-    actual = native.forward_cached(recover, **inputs)
+    actual = native.forward_cached(device, recover, **inputs)
     finite_output(actual)
-    if any(not np.array_equal(left, right) for left, right in zip(actual, expected, strict=True)):
+    if any(
+        not np.array_equal(left.numpy(), right.numpy())
+        for left, right in zip(actual, expected, strict=True)
+    ):
         pytest.fail("callback recovery changed a forced-compute output", pytrace=False)
     # The recovered anchor can also serve the cached branch on the next call.
-    finite_output(native.forward_cached(lambda _: False, **inputs))
+    finite_output(native.forward_cached(device, lambda _: False, **inputs))
 
 
 @pytest.mark.usefixtures("callback_deadline")
@@ -505,7 +514,8 @@ def test_callback_exception_invalidates_cache(
 def test_callback_allows_queued_other_thread_reset(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:
-    native, inputs = h3_pipeline.transformer, transformer_inputs(**h3_forward.kwargs)
+    native, device = h3_pipeline.transformer, h3_pipeline.device
+    inputs = transformer_inputs(**h3_forward.kwargs)
     started, finished = Event(), Event()
     errors: list[BaseException] = []
 
@@ -533,7 +543,7 @@ def test_callback_allows_queued_other_thread_reset(
 
     native.reset_cache()
     try:
-        finite_output(native.forward_cached(decide, **inputs))
+        finite_output(native.forward_cached(device, decide, **inputs))
     finally:
         # Never join inside the callback: the reset legitimately waits for this call to finish.
         if worker.ident is not None:
@@ -546,4 +556,4 @@ def test_callback_allows_queued_other_thread_reset(
             pytest.fail("queued reset did not invalidate the completed call's cache", pytrace=False)
         return True
 
-    finite_output(native.forward_cached(fresh, **inputs))
+    finite_output(native.forward_cached(device, fresh, **inputs))

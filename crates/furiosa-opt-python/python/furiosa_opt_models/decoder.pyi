@@ -11,63 +11,30 @@ import typing_extensions
 import furiosa_opt_models as engine
 
 __all__ = [
-    "Adapter",
-    "AdapterSpec",
     "Batch",
     "Cache",
     "CacheSpec",
+    "EmbeddingOverride",
     "Group",
     "History",
     "Input",
     "Keep",
     "Kind",
+    "Limits",
     "Mask",
-    "Output",
-    "Override",
     "Pool",
     "Position",
+    "RANK",
+    "SLOTS",
     "Sequence",
     "Slot",
+    "Spec",
+    "Tiling",
+    "Window",
 ]
 
-@typing.final
-class Adapter:
-    r"""
-    A PEFT LoRA checkpoint loaded onto a `Device` as a decoder's adapter tree: each adapted
-    module's `lora_A` and `lora_B`, the scale folded in. Nothing changes it, so a call reads it in
-    place; a framework binds it directly on `Sequence.adapter`.
-    """
-    def __new__(
-        cls, spec: AdapterSpec, device: engine.Device, checkpoint: engine.Checkpoint
-    ) -> Adapter:
-        r"""
-        Load `checkpoint`, a PEFT LoRA checkpoint opened with its `adapter_config.json` as its
-        config, onto `device` as an adapter of the decoder `spec` describes.
-
-        Raises:
-            ValueError: A factor is missing, malformed or of another shape, or the checkpoint
-                holds a tensor no adapted module reads.
-            NotImplementedError: The configuration asks for an update a term does not hold, such as
-                DoRA, a bias or a rank past `AdapterSpec.RANK`.
-            RuntimeError: The device fails.
-        """
-
-@typing.final
-class AdapterSpec:
-    r"""
-    The LoRA adapters a decoder's calls run their sequences with: `RANK`, the rank every update
-    holds, and `SLOTS`, the distinct adapters one call runs with at most.
-    `Adapter(spec, device, checkpoint)` loads one onto `device`.
-    """
-
-    RANK: builtins.int = 32
-    r"""
-    The rank an adapter's updates hold at most: a checkpoint of a lower rank is zero-padded.
-    """
-    SLOTS: builtins.int = 2
-    r"""
-    The distinct adapters one call runs with at most.
-    """
+RANK: builtins.int = 32
+SLOTS: builtins.int = 2
 
 @typing.final
 class Batch:
@@ -89,16 +56,14 @@ class Batch:
         r"""
         Per-sequence slices whose lengths sum to the batch token count.
         """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __new__(
-        cls,
-        input: Input,
-        sequences: typing.Sequence[Sequence],
-        *,
-        position: Position | None = None,
+        cls, input: Input, sequences: typing.Sequence[Sequence], *, position: Position | None = None
     ) -> Batch:
         r"""
         Build a flat batch from `input`, per-sequence `sequences`, and optional `position`.
         """
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Cache:
@@ -117,7 +82,7 @@ class Cache:
         HBM bytes all layers hold together on each chip.
         """
     @property
-    def layers(self) -> builtins.list[engine.HbmBuffer]:
+    def layers(self) -> builtins.list[engine.DramBuffer]:
         r"""
         Each layer's storage, group by group, for host snapshots of assigned blocks; a copy to the
         host waits for the calls submitted before it that write these bytes.
@@ -158,12 +123,43 @@ class CacheSpec:
         Blocks a `Cache` of this spec holds at most, whatever its memory: every layer addresses its
         blocks by I32 byte offsets.
         """
+    @property
+    def block_bytes(self) -> builtins.int:
+        r"""
+        Bytes one block spans on each chip, across all layers of all groups.
+        """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def blocks(self, bytes_per_chip: builtins.int) -> builtins.int:
         r"""
         Blocks whose layers fit `bytes_per_chip` together, `capacity` at most.
         """
     def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class EmbeddingOverride:
+    r"""
+    Embeddings, BF16 `[count, hidden]`, that `count` appended rows from `offset` take instead of
+    those of their token IDs.
+    """
+    @property
+    def offset(self) -> builtins.int:
+        r"""
+        Starting token offset within the flat batch.
+        """
+    @property
+    def embeddings(self) -> engine.Tensor[engine.device.Dram]:
+        r"""
+        The embedding rows.
+        """
+    def __new__(
+        cls, offset: builtins.int, embeddings: engine.Tensor[engine.device.Dram]
+    ) -> EmbeddingOverride:
+        r"""
+        Build an override replacing the embeddings of the rows starting at `offset`.
+
+        Raises:
+            ValueError: `embeddings` are not two-dimensional BF16 rows.
+        """
 
 @typing.final
 class Group:
@@ -186,9 +182,9 @@ class Group:
         What the group's blocks hold.
         """
     @property
-    def window(self) -> builtins.int | None:
+    def window(self) -> Window:
         r"""
-        Positions a row attends back to in a sliding window; `None` attends the whole history.
+        Attention history window enforced on the group.
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
@@ -208,18 +204,21 @@ class History:
         r"""
         One cache slot per group of the cache spec.
         """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __new__(cls, tokens: builtins.int, groups: typing.Sequence[Slot]) -> History:
         r"""
         Build cached sequence history from `tokens` written positions and per-group `groups`.
         """
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Input:
     r"""
     Flat batch input across all appended tokens of a step.
     """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     @staticmethod
-    def ids(ids: engine.Tensor[engine.Hbm]) -> Input:
+    def ids(ids: engine.Tensor[engine.device.Dram]) -> Input:
         r"""
         One-dimensional I32 token IDs across all appended tokens. The engine never reads an ID, so
         the framework keeps every ID within the model's vocabulary.
@@ -228,24 +227,31 @@ class Input:
             ValueError: `ids` are not one-dimensional I32 IDs.
         """
     @staticmethod
-    def mixed(ids: engine.Tensor[engine.Hbm], overrides: typing.Sequence[Override]) -> Input:
+    def mixed(
+        ids: engine.Tensor[engine.device.Dram], overrides: typing.Sequence[EmbeddingOverride]
+    ) -> Input:
         r"""
-        One-dimensional I32 token IDs with device-side embedding or token-ID `overrides`.
+        One-dimensional I32 token IDs with the embedding rows of `overrides` in place of some.
 
         Raises:
             ValueError: `ids` are not one-dimensional I32 IDs.
         """
     @staticmethod
-    def embeds(embeds: engine.Tensor[engine.Hbm]) -> Input:
+    def embeddings(embeddings: engine.Tensor[engine.device.Dram]) -> Input:
         r"""
         Two-dimensional BF16 embeddings `[tokens, hidden]` on the device.
+
+        Raises:
+            ValueError: `embeddings` are not two-dimensional BF16 rows.
         """
+    def __repr__(self) -> builtins.str: ...
 
 @typing_extensions.disjoint_base
 class Kind:
     r"""
     What the blocks of a group hold.
     """
+    def __repr__(self) -> builtins.str: ...
     @typing.final
     class Paged(Kind):
         r"""
@@ -276,13 +282,45 @@ class Kind:
         def length(self) -> builtins.int: ...
         def __new__(cls, length: builtins.int) -> Kind.Cross: ...
 
-    ...
+@typing.final
+class Limits:
+    r"""
+    What one call of a decoder may hold.
+    """
+    @property
+    def window(self) -> builtins.int:
+        r"""
+        Positions a request reaches at most: the context the model attends.
+        """
+    @property
+    def rows(self) -> builtins.int:
+        r"""
+        Rows of one call at most, across its requests.
+        """
+    @property
+    def prompt_slots(self) -> builtins.int | None:
+        r"""
+        Multi-row requests per call, or `None` when only the row budget applies.
+        """
+    @property
+    def cache(self) -> CacheSpec:
+        r"""
+        The cache the calls read.
+        """
+    @property
+    def adapters(self) -> builtins.int:
+        r"""
+        Distinct LoRA adapters one call runs with at most; zero for a model that runs none.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Mask:
     r"""
     In-step attention visibility mask for one sequence's appended rows.
     """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     @staticmethod
     def causal() -> Mask:
         r"""
@@ -302,31 +340,11 @@ class Mask:
             ValueError: A span has a step other than 1, a negative bound, or ends before it starts.
         """
     @staticmethod
-    def custom(mask: engine.Tensor[engine.Hbm]) -> Mask:
+    def custom(mask: engine.Tensor[engine.device.Dram]) -> Mask:
         r"""
         Arbitrary `[len, len]` boolean or uint8 visibility matrix.
         """
-
-@typing.final
-class Override:
-    r"""
-    Precomputed BF16 embedding rows `[count, hidden]` or I32 token IDs `[count]` overriding
-    appended batch rows starting at `offset`.
-    """
-    @property
-    def offset(self) -> builtins.int:
-        r"""
-        Starting token offset within the flat batch.
-        """
-    @property
-    def rows(self) -> engine.Tensor[engine.Hbm]:
-        r"""
-        Override tensor on the model's device.
-        """
-    def __new__(cls, offset: builtins.int, rows: engine.Tensor[engine.Hbm]) -> Override:
-        r"""
-        Build an override replacing batch rows starting at `offset` with `rows`.
-        """
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Pool:
@@ -351,16 +369,18 @@ class Position:
     r"""
     Flat position specification across a batch's appended tokens.
     """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     @staticmethod
     def sequential() -> Position:
         r"""
         Assign positions `history.tokens .. history.tokens + len` per sequence.
         """
     @staticmethod
-    def explicit(positions: engine.Tensor[engine.Hbm]) -> Position:
+    def explicit(positions: engine.Tensor[engine.device.Dram]) -> Position:
         r"""
         Explicit I32 positions `[tokens]` or `[sections, tokens]`.
         """
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Keep(enum.Enum):
@@ -382,22 +402,18 @@ class Keep(enum.Enum):
     """
 
 @typing.final
-class Output(enum.Enum):
+class Tiling(enum.Enum):
     r"""
-    What a decoder's call returns of each kept row.
+    How a call tiles the attention of its rows.
     """
 
-    TOKENS = ...
+    ADAPTIVE = ...
     r"""
-    Its greedy token ID.
+    By all rows of the call together, so a row's sums depend on the rows beside it.
     """
-    HIDDEN = ...
+    FIXED = ...
     r"""
-    Its hidden values.
-    """
-    SCORES = ...
-    r"""
-    Its scores.
+    Each row by its own history alone, so its bits do not change with the rows beside it.
     """
 
 @typing.final
@@ -426,10 +442,11 @@ class Sequence:
         In-step attention visibility mask for this sequence's appended rows.
         """
     @property
-    def adapter(self) -> Adapter | None:
+    def adapter(self) -> engine.Adapter | None:
         r"""
         Optional LoRA adapter this sequence runs with.
         """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __new__(
         cls,
         len: builtins.int,
@@ -437,20 +454,23 @@ class Sequence:
         keep: Keep | range = Keep.LAST,
         *,
         mask: Mask | None = None,
-        adapter: Adapter | None = None,
+        adapter: engine.Adapter[engine.device.Dram] | None = None,
     ) -> Sequence:
         r"""
         Build one sequence slice of `len` tokens after `history`, keeping `keep` rows.
 
         Raises:
+            TypeError: `adapter` is not in `device.Dram`.
             ValueError: `keep` is a range with a step other than 1 or a negative bound.
         """
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Slot:
     r"""
     Per-sequence cache addressing for one cache group.
     """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     @staticmethod
     def paged(blocks: typing.Sequence[builtins.int]) -> Slot:
         r"""
@@ -466,18 +486,114 @@ class Slot:
         """
     @staticmethod
     def recurrent(
-        id: builtins.int,
-        *,
-        restore: builtins.int | None = None,
-        save: builtins.int | None = None,
+        id: builtins.int, *, restore: builtins.int | None = None, save: builtins.int | None = None
     ) -> Slot:
         r"""
         Recurrent state slot `id`, with optional `restore` and `save` snapshot IDs.
         """
     @staticmethod
     def cross(
-        blocks: typing.Sequence[builtins.int], *, write: engine.Tensor[engine.Hbm] | None = None
+        blocks: typing.Sequence[builtins.int],
+        *,
+        write: engine.Tensor[engine.device.Dram] | None = None,
     ) -> Slot:
         r"""
         Cross-attention block IDs with optional encoder rows to `write` once.
         """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class Spec:
+    r"""
+    Capabilities and compiled limits of a `Decoder`, a `CausalLM` or a `Classifier`.
+    """
+    @property
+    def architecture(self) -> builtins.str:
+        r"""
+        The upstream architecture name the model implements.
+        """
+    @property
+    def size(self) -> builtins.str:
+        r"""
+        The checkpoint's size, as the hub spells it, such as `0.6B`.
+        """
+    @property
+    def precision(self) -> builtins.str:
+        r"""
+        The dtype of the projection weights.
+        """
+    @property
+    def kv_cache(self) -> builtins.str:
+        r"""
+        The dtype the cache stores keys and values in.
+        """
+    @property
+    def chips(self) -> builtins.int:
+        r"""
+        The chips the model runs on.
+        """
+    @property
+    def tiling(self) -> Tiling:
+        r"""
+        How a call tiles the attention of its rows.
+        """
+    @property
+    def limits(self) -> Limits:
+        r"""
+        What one call may hold.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing_extensions.disjoint_base
+class Window:
+    r"""
+    Attention history window enforced on a cache group.
+    """
+    def __repr__(self) -> builtins.str: ...
+    @typing.final
+    class Full(Window):
+        r"""
+        Attends to the entire cached history.
+        """
+
+        __match_args__ = ()
+        def __new__(cls) -> Window.Full: ...
+
+    @typing.final
+    class Sliding(Window):
+        r"""
+        Sliding window covering the `width` most recent positions.
+        """
+
+        __match_args__ = ("width",)
+        @property
+        def width(self) -> builtins.int: ...
+        def __new__(cls, width: builtins.int) -> Window.Sliding: ...
+
+    @typing.final
+    class Chunked(Window):
+        r"""
+        Fixed-size chunks of `width` positions.
+        """
+
+        __match_args__ = ("width",)
+        @property
+        def width(self) -> builtins.int: ...
+        def __new__(cls, width: builtins.int) -> Window.Chunked: ...
+
+    @typing.final
+    class Groups(Window):
+        r"""
+        Grouped window of `count` groups, each spanning `size` positions.
+        """
+
+        __match_args__ = (
+            "size",
+            "count",
+        )
+        @property
+        def size(self) -> builtins.int: ...
+        @property
+        def count(self) -> builtins.int: ...
+        def __new__(cls, size: builtins.int, count: builtins.int) -> Window.Groups: ...

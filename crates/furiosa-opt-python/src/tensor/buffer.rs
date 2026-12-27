@@ -1,10 +1,11 @@
-//! Device and host memory, and the submitted copies between them.
+//! Stored, host and device memory, and the submitted copies between the last two.
 
 use super::device::Device;
-use crate::{Context, Error, Shared};
+use crate::Error;
+use furiosa_opt_models as models;
 use furiosa_opt_std::prelude;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::types::{PyInt, PyMemoryView};
 use pyo3::{ffi, prelude::*};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
@@ -17,18 +18,55 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::task::{Poll, Waker};
 
+/// The bytes of a stored tensor: a range of a mapped checkpoint file, or of host memory. The buffer
+/// protocol lets `memoryview` and NumPy read them without a copy.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine")]
+pub(crate) struct StorageBuffer(pub(super) models::StorageBuffer);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl StorageBuffer {
+    /// Size in bytes.
+    fn __len__(&self) -> usize {
+        self.0.len()
+    }
+
+    /// A copy in host memory, which no later change to the mapped file reaches.
+    fn detach(&self, py: Python<'_>) -> Self {
+        Self(py.detach(|| self.0.detach()))
+    }
+
+    /// Export the bytes, read-only, without a copy.
+    #[gen_stub(skip)]
+    unsafe fn __getbuffer__(
+        slf: Bound<'_, Self>,
+        view: *mut ffi::Py_buffer,
+        flags: c_int,
+    ) -> PyResult<()> {
+        let bytes = slf.get().0.as_slice();
+        let (buf, len) = (
+            bytes.as_ptr().cast_mut().cast::<c_void>(),
+            bytes.len() as ffi::Py_ssize_t,
+        );
+        // SAFETY: the view is read-only and holds a reference to `slf`, whose bytes never move; the
+        // static `B` format leaves nothing for a release to free.
+        match unsafe { ffi::PyBuffer_FillInfo(view, slf.as_ptr(), buf, len, 1, flags) } {
+            0 => Ok(()),
+            _ => Err(PyErr::fetch(slf.py())),
+        }
+    }
+}
+
 /// Device memory of `len` bytes on each chip, freed once no object refers to it; a copy moves every
 /// chip's bytes in chip order, so its host buffer holds `len(buffer)` times the chip count.
 #[gen_stub_pyclass]
 #[pyclass(module = "engine")]
-pub(crate) struct HbmBuffer {
-    pub(crate) inner: prelude::HbmBuffer,
-    pub(crate) context: Shared,
-}
+pub(crate) struct DramBuffer(pub(crate) prelude::HbmBuffer);
 
 #[gen_stub_pymethods]
 #[pymethods]
-impl HbmBuffer {
+impl DramBuffer {
     /// Allocate device memory.
     ///
     /// Args:
@@ -39,22 +77,19 @@ impl HbmBuffer {
     ///     RuntimeError: The allocation fails.
     #[new]
     fn new(py: Python<'_>, device: &Device, size: usize) -> Result<Self, Error> {
-        let inner = prelude::HbmBuffer::alloc(&Context::lock(&device.shared, py).device, size)?;
-        Ok(Self {
-            inner,
-            context: device.shared.clone(),
-        })
+        let context = device.lock(py);
+        Ok(Self(prelude::HbmBuffer::alloc(&context.device, size)?))
     }
 
     /// Device HBM base address in bytes.
     #[getter]
     fn addr(&self) -> usize {
-        self.inner.addr()
+        self.0.addr()
     }
 
     /// Size in bytes per chip.
     fn __len__(&self) -> usize {
-        self.inner.size()
+        self.0.size()
     }
 
     /// Return a view of a byte range that shares this storage; the range starts and ends on 8-byte
@@ -75,44 +110,49 @@ impl HbmBuffer {
         }
         // An end past `usize::MAX` saturates, so the runtime refuses it as outside the buffer.
         let bytes = offset..offset.saturating_add(size);
-        Ok(Self {
-            inner: self.inner.alias(bytes).map_err(Error::from)?,
-            context: self.context.clone(),
-        })
+        Ok(Self(self.0.alias(bytes).map_err(Error::from)?))
     }
 
-    /// Copy the bytes on every chip to host memory, chip after chip; return a new `HostBuffer`
-    /// when `out` is `None`, or a `Submitted` handle once submitted into `out`.
+    /// Copy the bytes on every chip of `device`, which holds this buffer, to host memory, chip
+    /// after chip; return a new `HostBuffer` when `out` is `None`, or a `Submitted` handle once
+    /// submitted into `out`.
     ///
     /// Raises:
-    ///     ValueError: `len(out)` is not this buffer's `len` times the chip count.
+    ///     ValueError: This buffer lies on another device, or `len(out)` is not this buffer's `len`
+    ///         times the chip count.
     ///     RuntimeError: The transfer, or a call that writes the bytes, failed before this
     ///         returns; the `Submitted` handle raises a later failure.
-    #[pyo3(signature = (out=None))]
+    #[pyo3(signature = (device, out=None))]
     #[gen_stub(override_return_type(type_repr = "HostBuffer | Submitted"))]
     fn to_host(
         &self,
         py: Python<'_>,
+        device: &Device,
         #[gen_stub(override_type(type_repr = "HostBuffer | None"))] out: Option<&HostBuffer>,
     ) -> PyResult<Py<PyAny>> {
         if let Some(host) = out {
-            return Py::new(py, self.submit_to_host(py, host)?).map(Py::into_any);
+            return Py::new(py, self.submit_to_host(py, device, host)?).map(Py::into_any);
         }
-        let chips = usize::from(Context::lock(&self.context, py).device.topology().chips);
-        let host = HostBuffer::from(prelude::HostBuffer::zero(self.inner.size() * chips));
-        let _ = self.submit_to_host(py, &host)?;
+        let chips = usize::from(device.lock(py).device.topology().chips);
+        let host = HostBuffer::from(prelude::HostBuffer::zero(self.0.size() * chips));
+        let _ = self.submit_to_host(py, device, &host)?;
         Py::new(py, host).map(Py::into_any)
     }
 }
 
-impl HbmBuffer {
-    fn submit_to_host(&self, py: Python<'_>, host: &HostBuffer) -> PyResult<Submitted> {
-        let source = self.inner.alias(..).map_err(Error::from)?;
+impl DramBuffer {
+    fn submit_to_host(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        host: &HostBuffer,
+    ) -> PyResult<Submitted> {
+        let source = self.0.alias(..).map_err(Error::from)?;
         let memory = Arc::clone(&host.memory);
         let bytes = host.bytes.clone();
         Submitted::new(
             py,
-            Context::transfer(&self.context, py, async move |device| {
+            device.transfer(py, async move |device| {
                 let mut memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
                 Ok::<Running, _>(Box::pin(
                     source
@@ -203,60 +243,39 @@ impl HostBuffer {
         })
     }
 
-    /// Copy the bytes to device memory, chip after chip: allocate on `device` and return the new
-    /// `HbmBuffer`, or copy in place into `out` (or a positional `HbmBuffer`) and return a
-    /// `Submitted` handle once submitted.
+    /// Copy the bytes to the memory of `device`, chip after chip: allocate and return a new
+    /// `DramBuffer` when `out` is `None`, or return a `Submitted` handle once submitted into `out`.
     ///
     /// Raises:
-    ///     TypeError: Neither `device` nor `out` is given, both are given, or `device` is neither
-    ///         a `Device` nor an `HbmBuffer`.
-    ///     ValueError: The byte length does not match `len(out)` times the chip count or does not
-    ///         split evenly across `device`'s chips.
+    ///     ValueError: `out` lies on another device, or the byte length does not match `len(out)`
+    ///         times the chip count or does not split evenly across the chips.
     ///     RuntimeError: The transfer failed before this returns; the `Submitted` handle raises a
     ///         later failure.
-    #[pyo3(signature = (device=None, *, out=None))]
-    #[gen_stub(override_return_type(type_repr = "HbmBuffer | Submitted"))]
-    fn to_hbm(
+    #[pyo3(signature = (device, out=None))]
+    #[gen_stub(override_return_type(type_repr = "DramBuffer | Submitted"))]
+    fn to_device(
         &self,
         py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "Device | HbmBuffer | None"))] device: Option<
-            &Bound<'_, PyAny>,
-        >,
-        #[gen_stub(override_type(type_repr = "HbmBuffer | None"))] out: Option<&HbmBuffer>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "DramBuffer | None"))] out: Option<&DramBuffer>,
     ) -> PyResult<Py<PyAny>> {
-        match (device, out) {
-            (Some(_), Some(_)) => Err(PyTypeError::new_err(
-                "to_hbm() takes either a Device or out=HbmBuffer, not both",
-            )),
-            (None, None) => Err(PyTypeError::new_err(
-                "to_hbm() requires a Device or out=HbmBuffer",
-            )),
-            (None, Some(buffer)) => Py::new(py, self.submit_to_hbm(py, buffer)?).map(Py::into_any),
-            (Some(target), None) => {
-                if let Ok(buffer) = target.cast::<HbmBuffer>() {
-                    return Py::new(py, self.submit_to_hbm(py, &buffer.borrow())?)
-                        .map(Py::into_any);
-                }
-                if let Ok(device) = target.cast::<Device>() {
-                    let context = device.borrow().shared.clone();
-                    let inner = {
-                        let locked = Context::lock(&context, py);
-                        let chips = usize::from(locked.device.topology().chips);
-                        if !self.bytes.len().is_multiple_of(chips) {
-                            return Err(PyValueError::new_err(
-                                "the host bytes do not split evenly across the chips",
-                            ));
-                        }
-                        prelude::HbmBuffer::alloc(&locked.device, self.bytes.len() / chips)
-                            .map_err(Error::from)?
-                    };
-                    let buffer = HbmBuffer { inner, context };
-                    let _ = self.submit_to_hbm(py, &buffer)?;
-                    return Py::new(py, buffer).map(Py::into_any);
-                }
-                Err(PyTypeError::new_err("expected a Device or HbmBuffer"))
-            }
+        if let Some(target) = out {
+            return Py::new(py, self.submit_to_device(py, device, target)?).map(Py::into_any);
         }
+        let buffer = {
+            let context = device.lock(py);
+            let chips = usize::from(context.device.topology().chips);
+            if !self.bytes.len().is_multiple_of(chips) {
+                return Err(PyValueError::new_err(
+                    "the host bytes do not split evenly across the chips",
+                ));
+            }
+            prelude::HbmBuffer::alloc(&context.device, self.bytes.len() / chips)
+                .map_err(Error::from)?
+        };
+        let buffer = DramBuffer(buffer);
+        let _ = self.submit_to_device(py, device, &buffer)?;
+        Py::new(py, buffer).map(Py::into_any)
     }
 
     /// Read `size` bytes at `offset` from `path` into this host buffer.
@@ -335,13 +354,18 @@ impl HostBuffer {
 }
 
 impl HostBuffer {
-    fn submit_to_hbm(&self, py: Python<'_>, buffer: &HbmBuffer) -> PyResult<Submitted> {
-        let mut target = buffer.inner.alias(..).map_err(Error::from)?;
+    fn submit_to_device(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        buffer: &DramBuffer,
+    ) -> PyResult<Submitted> {
+        let mut target = buffer.0.alias(..).map_err(Error::from)?;
         let memory = Arc::clone(&self.memory);
         let bytes = self.bytes.clone();
         Submitted::new(
             py,
-            Context::transfer(&buffer.context, py, async move |device| {
+            device.transfer(py, async move |device| {
                 let memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
                 Ok::<Running, _>(Box::pin(
                     memory
@@ -355,7 +379,7 @@ impl HostBuffer {
     }
 }
 
-/// A submitted copy between host and HBM memory. It runs to its end whether or not anyone keeps
+/// A submitted copy between host and device memory. It runs to its end whether or not anyone keeps
 /// this handle or asks it.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
@@ -392,7 +416,7 @@ impl Submitted {
     ///
     /// Raises:
     ///     RuntimeError: The copy failed.
-    fn wait(&self, py: Python<'_>) -> PyResult<()> {
+    pub(super) fn wait(&self, py: Python<'_>) -> PyResult<()> {
         // A thread that waits holds the state and takes the GIL to end, so this one waits for the
         // state without the GIL.
         let mut state = loop {
@@ -513,7 +537,7 @@ mod tests {
     fn slices_buffers_at_whole_words() {
         run_on_device(
             c"
-buffer = engine.HbmBuffer(device, 16)
+buffer = engine.DramBuffer(device, 16)
 buffer.slice(8, 8)
 aligned = 'a buffer slice starts and ends at multiples of 8 bytes'
 outside = 'invalid request: the range is outside the buffer'
@@ -553,28 +577,39 @@ for buffer, offset, size in ((host, 0, 0), (host, 24, 16), (host, 2**63, 2**63),
         run_on_device(
             c"
 data = engine.HostBuffer(bytes(range(64)))
-buffer = data.slice(8, 32).to_hbm(device)
-assert bytes(buffer.to_host()) == bytes(range(8, 40))
+buffer = data.slice(8, 32).to_device(device)
+assert bytes(buffer.to_host(device)) == bytes(range(8, 40))
 back = engine.HostBuffer(64)
-buffer.slice(8, 16).to_host(out=back.slice(40, 16)).wait()
+buffer.slice(8, 16).to_host(device, out=back.slice(40, 16)).wait()
 assert bytes(back) == bytes(40) + bytes(range(16, 32)) + bytes(8)
 assert bytes(back.slice(40, 16)) == bytes(range(16, 32))
-target = engine.HbmBuffer(device, 32)
-data.slice(0, 32).to_hbm(out=target).wait()
-assert bytes(target.to_host()) == bytes(range(32))
+target = engine.DramBuffer(device, 32)
+data.slice(0, 32).to_device(device, out=target).wait()
+assert bytes(target.to_host(device)) == bytes(range(32))
 batch_out = engine.HostBuffer(32)
-device.to_hbm([(data.slice(0, 16), target.slice(0, 16)), (data.slice(32, 16), target.slice(16, 16))]).wait()
+device.to_device([(data.slice(0, 16), target.slice(0, 16)), (data.slice(32, 16), target.slice(16, 16))]).wait()
 device.to_host([(target.slice(0, 16), batch_out.slice(16, 16)), (target.slice(16, 16), batch_out.slice(0, 16))]).wait()
 assert bytes(batch_out) == bytes(range(32, 48)) + bytes(range(16))
 src_tensor = engine.Tensor([10, 20, 30, 40])
 dst_tensor = engine.Tensor.empty([4], dtype='int32')
-hbm_tensor = src_tensor.to_hbm(device)
-hbm_tensor.to_host(out=dst_tensor).wait()
+placed = src_tensor.to_device(device)
+placed.to_host(device, out=dst_tensor).wait()
 assert dst_tensor.numpy().tolist() == [10, 20, 30, 40]
-engine.Tensor([40, 30, 20, 10]).to_hbm(out=hbm_tensor).wait()
-assert hbm_tensor.to_host().numpy().tolist() == [40, 30, 20, 10]
+engine.Tensor([40, 30, 20, 10]).to_device(device, out=placed).wait()
+assert placed.to_host(device).numpy().tolist() == [40, 30, 20, 10]
 ",
         );
+    }
+
+    /// A stored buffer exports exactly its tensor's bytes, read-only, and a detached one the same.
+    #[test]
+    fn exports_stored_bytes_read_only() {
+        run(c"
+buffer = Tensor.from_bytes('uint8', [3], b'abc').buffer
+for stored in (buffer, buffer.detach()):
+    view = memoryview(stored)
+    assert (len(stored), view.readonly, bytes(view)) == (3, True, b'abc')
+");
     }
 
     /// Of two copies into overlapping host slices, the one submitted later lands last, even when
@@ -584,12 +619,12 @@ assert hbm_tensor.to_host().numpy().tolist() == [40, 30, 20, 10]
         run_on_device(
             c"
 size = 64 << 20
-ones = engine.HbmBuffer(device, size)
-engine.HostBuffer(bytes([1]) * size).to_hbm(ones).wait()
-twos = engine.HbmBuffer(device, 8)
-engine.HostBuffer(bytes([2]) * 8).to_hbm(twos).wait()
+ones = engine.DramBuffer(device, size)
+engine.HostBuffer(bytes([1]) * size).to_device(device, ones).wait()
+twos = engine.DramBuffer(device, 8)
+engine.HostBuffer(bytes([2]) * 8).to_device(device, twos).wait()
 host = engine.HostBuffer(size)
-copies = [ones.to_host(host), twos.to_host(host.slice(size - 8, 8))]
+copies = [ones.to_host(device, host), twos.to_host(device, host.slice(size - 8, 8))]
 for copy in copies:
     copy.wait()
 assert bytes(host.slice(size - 16, 16)) == bytes([1]) * 8 + bytes([2]) * 8

@@ -110,11 +110,7 @@ class Runner(ModelRunner):
             # Verification selects each draft position's token on the device, which only a causal
             # language model's head does.
             match loaded:
-                case Model(
-                    core=Decoder(
-                        model=engine.Decoder(output=engine.decoder.Output.TOKENS)
-                    ) as target,
-                ):
+                case Model(core=Decoder(model=engine.CausalLM()) as target):
                     pass
                 case _:
                     raise Refused(

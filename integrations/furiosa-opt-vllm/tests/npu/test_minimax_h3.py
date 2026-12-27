@@ -15,6 +15,8 @@ from integrations.h3 import (
     t2va_request,
 )
 
+from furiosa_opt_vllm.omni.inputs import CHIPS
+
 
 @pytest.mark.filterwarnings(JIT_SCRIPT_DEPRECATION)
 @pytest.mark.local_checkpoint
@@ -41,7 +43,7 @@ def test_t2va_generation(local_checkpoint: Path, tmp_path: Path) -> None:
             "preencode_mp4": True,
         },
     )
-    with Device.open(4) as device, device.bind():
+    with Device.open(CHIPS) as device, device.bind():
         generator = Omni(
             model=str(path),
             model_class_name="MiniMaxH3Pipeline",

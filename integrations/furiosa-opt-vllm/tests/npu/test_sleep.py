@@ -135,7 +135,7 @@ def hold(llm: LLM, name: str, size: int) -> None:
         assert runner is not None and runner.model is not None
         sizes = [GIB] * (size // GIB) + [size % GIB]
         device = runner.model.device
-        vars(worker)[name] = [engine.HbmBuffer(device, part) for part in sizes if part]
+        vars(worker)[name] = [engine.DramBuffer(device, part) for part in sizes if part]
 
     _ = llm.collective_rpc(allocate)
 

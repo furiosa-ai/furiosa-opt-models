@@ -1,5 +1,5 @@
 """Admission of a draft model: the mask token a parallel draft model reads, and the cache
-rollback a draft model needs. The engine's `DraftSession` tests cover the drafts themselves."""
+rollback a draft model needs."""
 
 from __future__ import annotations
 

@@ -53,26 +53,26 @@ def test_encoder_load_uses_decoder_checkpoint_location(
 
     class Vision:
         @classmethod
-        def open(cls, checkpoint_value: object) -> Vision:
+        def from_checkpoint(cls, checkpoint_value: object) -> Vision:
             instance = cls()
             calls["vision"] = instance
             calls["vision_checkpoint"] = checkpoint_value
             return instance
 
-        def to_hbm(self, device: object) -> object:
-            calls["vision_to_hbm"] = device
+        def to_device(self, device: object) -> object:
+            calls["vision_to_device"] = device
             return loaded_vision
 
     class Audio:
         @classmethod
-        def open(cls, checkpoint_value: object) -> Audio:
+        def from_checkpoint(cls, checkpoint_value: object) -> Audio:
             instance = cls()
             calls["audio"] = instance
             calls["audio_checkpoint"] = checkpoint_value
             return instance
 
-        def to_hbm(self, device: object) -> object:
-            calls["audio_to_hbm"] = device
+        def to_device(self, device: object) -> object:
+            calls["audio_to_device"] = device
             return loaded_audio
 
     monkeypatch.setattr(runtime_context, "get_disagg", lambda: SimpleNamespace(encoder_only=True))
@@ -99,8 +99,8 @@ def test_encoder_load_uses_decoder_checkpoint_location(
     assert isinstance(calls["audio"], Audio)
     assert calls["vision_checkpoint"] == "mapped-checkpoint"
     assert calls["audio_checkpoint"] == "mapped-checkpoint"
-    assert calls["vision_to_hbm"] is device
-    assert calls["audio_to_hbm"] is device
+    assert calls["vision_to_device"] is device
+    assert calls["audio_to_device"] is device
     assert isinstance(loaded, EncoderModel)
     assert loaded.vision is loaded_vision
     assert loaded.audio is loaded_audio
@@ -122,7 +122,8 @@ def test_encoder_model_preserves_adapter_item_order_without_device() -> None:
         def __len__(self) -> int:
             return len(self.raw)
 
-        def to_host(self, host: engine.HostBuffer) -> Transfer:
+        def to_host(self, device: object, host: engine.HostBuffer) -> Transfer:
+            assert device is accelerator
             memoryview(host)[:] = self.raw
             return Transfer()
 
@@ -131,18 +132,11 @@ def test_encoder_model_preserves_adapter_item_order_without_device() -> None:
             self.shape = (len(values), 1)
             self.buffer = Buffer(torch.tensor(values).reshape(-1, 1))
 
-    class Vision:
-        input_width = 1
-        output_width = 1
+    class Encoder:
+        spec = SimpleNamespace(input=1, output=1)
 
-        def forward(self, items: list[list[int]]) -> list[Rows]:
-            return [Rows(item) for item in items]
-
-    class Audio:
-        input_width = 1
-        output_width = 1
-
-        def forward(self, items: list[list[int]]) -> list[Rows]:
+        def forward(self, device: object, items: list[list[int]]) -> list[Rows]:
+            assert device is accelerator
             return [Rows(item) for item in items]
 
     class Adapter:
@@ -154,7 +148,8 @@ def test_encoder_model_preserves_adapter_item_order_without_device() -> None:
         def prepare_audio(self, item: object, _input_width: int, _device: object) -> list[int]:
             return item.audio_rows
 
-    model = EncoderModel(Vision(), Audio(), None, Adapter())
+    accelerator = object()
+    model = EncoderModel(Encoder(), Encoder(), accelerator, Adapter())
     first = SimpleNamespace(vision_rows=[2, 3], audio_rows=[7, 8])
     second = SimpleNamespace(vision_rows=[5], audio_rows=[9])
 

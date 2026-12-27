@@ -2,10 +2,8 @@
 
 import itertools
 from collections.abc import Callable
-from typing import cast, final
+from typing import TypeAlias, cast, final
 
-import numpy as np
-import numpy.typing as npt
 import pytest
 import torch
 from torch import nn
@@ -14,8 +12,11 @@ from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook, apply_teacache
 from vllm_omni.diffusion.cache.teacache.state import TeaCacheState
 from vllm_omni.diffusion.hooks import HookRegistry
 
+import furiosa_opt_models as engine
 from furiosa_opt_vllm.omni import components, teacache
 from furiosa_opt_vllm.omni.components import TransformerAdapter
+
+Velocities: TypeAlias = tuple[engine.Tensor[engine.host.Dram], engine.Tensor[engine.host.Dram]]
 
 
 @pytest.fixture(autouse=True)
@@ -103,20 +104,21 @@ class Component:
         self.fail = False
         self.resets = 0
 
-    def forward(self, **kwargs: object) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    def forward(self, _npu: object, **kwargs: object) -> Velocities:
         raise AssertionError("the installed cache hook must call forward_cached")
 
     def forward_cached(
         self,
+        _npu: object,
         decide: Callable[[tuple[float, float] | None], bool],
         /,
         **kwargs: object,
-    ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    ) -> Velocities:
         del kwargs
         self.decisions.append(decide(self.means))
         if self.fail:
             raise LookupError("native failure")
-        return np.array([1.0], dtype=np.float32), np.array([2.0], dtype=np.float32)
+        return engine.Tensor([1.0]), engine.Tensor([2.0])
 
     def reset_cache(self) -> None:
         self.resets += 1
@@ -132,4 +134,4 @@ class MiniMaxH3Pipeline(nn.Module):
     def __init__(self, component: Component) -> None:
         super().__init__()
         self.partition = "fl2va"
-        self.transformer = TransformerAdapter(component, MiniMaxH3DiTModel())
+        self.transformer = TransformerAdapter(component, MiniMaxH3DiTModel(), object())

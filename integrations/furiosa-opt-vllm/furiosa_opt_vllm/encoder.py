@@ -35,8 +35,8 @@ if TYPE_CHECKING:
 class Encoder:
     """Loaded media encoders, processor adapter, and host rows vLLM has not freed."""
 
-    vision: engine.Vision[engine.Hbm] | None
-    audio: engine.Audio[engine.Hbm] | None
+    vision: engine.Vision[engine.device.Dram] | None
+    audio: engine.Audio[engine.device.Dram] | None
     device: engine.Device
     adapter: Adapter
     # Host rows by hash are both the processed-hash set and the connector's source.
@@ -50,17 +50,19 @@ class Encoder:
         *,
         chips: int | None = None,
         architecture: str | None = None,
-    ) -> tuple[engine.Vision[engine.Storage] | None, engine.Audio[engine.Storage] | None]:
-        """Open the vision and audio encoders supported by `checkpoint` in `Storage`."""
-        vision: engine.Vision[engine.Storage] | None = None
-        audio: engine.Audio[engine.Storage] | None = None
+    ) -> tuple[engine.Vision[engine.host.Storage] | None, engine.Audio[engine.host.Storage] | None]:
+        """The vision and audio encoders `checkpoint` serves, in `host.Storage`."""
+        vision: engine.Vision[engine.host.Storage] | None = None
+        audio: engine.Audio[engine.host.Storage] | None = None
         error: NotImplementedError | None = None
         try:
-            vision = engine.Vision.open(checkpoint, chips=chips, architecture=architecture)
+            vision = engine.Vision.from_checkpoint(
+                checkpoint, chips=chips, architecture=architecture
+            )
         except NotImplementedError as err:
             error = err
         try:
-            audio = engine.Audio.open(checkpoint, chips=chips, architecture=architecture)
+            audio = engine.Audio.from_checkpoint(checkpoint, chips=chips, architecture=architecture)
         except NotImplementedError as err:
             error = error or err
         if vision is None and audio is None:
@@ -99,7 +101,7 @@ def step(
         for features in (vision_features, audio_features):
             if not features:
                 continue
-            host_rows = _host_rows(_embed(model, features))
+            host_rows = _host_rows(_embed(model, features), model.device)
             # vLLM's helper requires torch tensors, so run it after the required host transfer.
             sanity_check_mm_encoder_outputs(host_rows, expected_num_items=len(features))
             # The upstream check above establishes one 2D output per feature.
@@ -113,7 +115,7 @@ def step(
 
 def _embed(
     model: Encoder, features: Sequence[MultiModalFeatureSpec]
-) -> list[engine.Tensor[engine.Hbm]]:
+) -> list[engine.Tensor[engine.device.Dram]]:
     """Embed one nonempty, single-modality group from the scheduler."""
     modality = features[0].modality
     match modality:
@@ -124,14 +126,14 @@ def _embed(
                 raise NotImplementedError("the loaded encoder has no vision capability")
             # vLLM passes sampled video frames here; soundtrack has its own audio feature.
             items = [model.adapter.prepare_vision(feature, model.device) for feature in features]
-            rows = model.vision.forward(items)
+            rows = model.vision.forward(model.device, items)
         case "audio":
             if not isinstance(model.adapter, AudioAdapter):
                 raise NotImplementedError("the vLLM adapter cannot prepare audio inputs")
             if model.audio is None:
                 raise NotImplementedError("the loaded encoder has no audio capability")
             items = [model.adapter.prepare_audio(feature, model.device) for feature in features]
-            rows = model.audio.forward(items)
+            rows = model.audio.forward(model.device, items)
         case modality:
             raise NotImplementedError(f"the media encoder embeds no {modality}")
     # vLLM's helper checks item count and rank; it does not compare rows with each PlaceholderRange.
@@ -141,7 +143,9 @@ def _embed(
     return rows
 
 
-def _host_rows(items: Sequence[engine.Tensor[engine.Hbm]]) -> list[torch.Tensor]:
+def _host_rows(
+    items: Sequence[engine.Tensor[engine.device.Dram]], device: engine.Device
+) -> list[torch.Tensor]:
     """Expose BF16 host rows without widening through NumPy, overlapping multi-item transfers."""
     buffers: list[tuple[tuple[int, ...], engine.HostBuffer | None]] = []
     transfers: list[engine.Submitted] = []
@@ -153,7 +157,7 @@ def _host_rows(items: Sequence[engine.Tensor[engine.Hbm]]) -> list[torch.Tensor]
             continue
         host = engine.HostBuffer(size)
         buffers.append((shape, host))
-        transfers.append(buffer.to_host(host))
+        transfers.append(buffer.to_host(device, host))
     for transfer in transfers:
         transfer.wait()
     # PyTorch retains each buffer owner while the encoder cache connector consumes the tensor.

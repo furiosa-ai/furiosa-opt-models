@@ -8,8 +8,7 @@ from vllm.v1.sample.logits_processor import build_logitsprocs
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
 import furiosa_opt_models as engine
-from furiosa_opt_models.speculative import cache_memory_budget
-from furiosa_opt_vllm.cache import assigned
+from furiosa_opt_vllm.cache import assigned, budget
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.encoder import Encoder
 
@@ -26,17 +25,17 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
         case Encoder():
             return {}
         case Decoder(model=loaded):
-            cache = loaded.cache
+            cache = loaded.spec.limits.cache
         case _:
             assert_never(runner.model)
     config = runner.vllm_config.model_config
     # PyTorch exposes its named dtypes through an untyped module lookup.
-    dtype = cast("torch.dtype", getattr(torch, loaded.kv_cache))
+    dtype = cast("torch.dtype", getattr(torch, loaded.spec.kv_cache))
     specs: dict[str, KVCacheSpec] = {}
     for group in cache.groups:
         pool = cache.pools[group.pool]
-        match group.kind:
-            case engine.decoder.Kind.Paged() if group.window is None:
+        match group.kind, group.window:
+            case engine.decoder.Kind.Paged(), engine.decoder.Window.Full():
                 spec = FullAttentionSpec(
                     block_size=pool.block,
                     num_kv_heads=config.get_num_kv_heads(runner.vllm_config.parallel_config),
@@ -54,37 +53,30 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
 
 
 def available(runner: Runner) -> int:
-    model = runner.model
-    if model is None:
-        raise RuntimeError("load_model must precede cache configuration")
-    spec = describe(runner)
-    if not spec:
-        return 0
+    match runner.model:
+        case None:
+            raise RuntimeError("load_model must precede cache configuration")
+        case Encoder():
+            return 0
+        case Decoder(model=loaded, device=device):
+            cache = loaded.spec.limits.cache
+        case _:
+            assert_never(runner.model)
     config = runner.vllm_config.cache_config
-    block_bytes = sum(layer.page_size_bytes for layer in spec.values())
-    device = model.device
     if config.kv_cache_memory_bytes is not None:
         memory = device.available - runner.state.workspace
         if config.kv_cache_memory_bytes > memory:
             raise ValueError("requested KV memory exceeds available memory after workspace")
         memory = config.kv_cache_memory_bytes
     else:
-        memory = cache_memory_budget(
+        memory = budget(
             device.available,
             device.capacity,
             config.gpu_memory_utilization,
             runner.state.workspace,
         )
-    # A cache layer addresses its pages by I32 byte offsets.
-    max_blocks = min((2**31) // layer.page_size_bytes for layer in spec.values())
-    match model:
-        case Decoder():
-            blocks = min(max(0, memory) // block_bytes, max_blocks)
-            return runner.selection.capacity(blocks, block_bytes) * block_bytes
-        case Encoder():
-            return max(0, min(memory, max_blocks * block_bytes))
-        case _:
-            assert_never(model)
+    blocks = cache.blocks(memory)
+    return runner.selection.capacity(blocks, cache.block_bytes) * cache.block_bytes
 
 
 def initialize(runner: Runner, config: KVCacheConfig) -> None:
@@ -122,9 +114,10 @@ def initialize(runner: Runner, config: KVCacheConfig) -> None:
                 raise ValueError("the encoder has no persistent cache")
         case Decoder(model=loaded, device=device):
             expected = describe(runner)
+            cache = loaded.spec.limits.cache
             # A request names its blocks group by group, as vLLM's block tables list them.
             if [set(group.layer_names) for group in config.kv_cache_groups] != [
-                {f"layers.{index}" for index in group.layers} for group in loaded.cache.groups
+                {f"layers.{index}" for index in group.layers} for group in cache.groups
             ]:
                 raise ValueError("vLLM's cache groups differ from the loaded model's")
             if config.num_blocks <= 0:
@@ -135,7 +128,7 @@ def initialize(runner: Runner, config: KVCacheConfig) -> None:
                 for name in group.layer_names
             ):
                 raise ValueError("vLLM's cache spec differs from the loaded model's")
-            runner.cache = engine.decoder.Cache(loaded.cache, device, config.num_blocks)
+            runner.cache = engine.decoder.Cache(cache, device, config.num_blocks)
         case _:
             assert_never(model)
     runner.input_batch = batch

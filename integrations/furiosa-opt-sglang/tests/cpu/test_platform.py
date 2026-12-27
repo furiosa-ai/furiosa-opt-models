@@ -585,14 +585,14 @@ def test_refuses_speculation(flags: tuple[str, ...], option: str, requirement: s
 
 
 @pytest.mark.feature("Context extension past the trained length")
-def test_refuses_extension(tmp_path: Path) -> None:
+def test_refuses_extension() -> None:
     """The engine refuses a rotary scaling it does not compute before reading a weight."""
     config = AutoConfig.from_pretrained(
         "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
     ).to_dict()
     config["rope_parameters"] = {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1000000.0}
     with pytest.raises(ValueError, match=r'rope_type "dynamic"'):
-        _ = engine.Decoder.open(engine.Checkpoint(tmp_path, config=config))
+        _ = engine.CausalLM.from_checkpoint(engine.Checkpoint(config, {}))
 
 
 AWQ = {"quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 128}}

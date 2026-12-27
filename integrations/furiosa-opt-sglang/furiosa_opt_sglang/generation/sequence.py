@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
+from itertools import groupby
+from operator import itemgetter
 from typing import TYPE_CHECKING, cast
 
 import torch
 
 import furiosa_opt_models as engine
-from furiosa_opt_models.batch import Batch, Call, Row, operand
-from furiosa_opt_sglang.decoder import RELEASED, Decoder
+from furiosa_opt_sglang.decoder import RELEASED, Decoder, gather, upload
+from furiosa_opt_sglang.generation.inputs import Inputs
 from furiosa_opt_sglang.generation.model import Model
 
 if TYPE_CHECKING:
@@ -19,7 +21,7 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.runner import Runner
 
     # Each call's hidden values, sequence scores or greedy tokens, with the (request, row) pairs.
-    Rows = Iterator[tuple[list[tuple[int, int]], engine.Tensor[engine.Hbm]]]
+    Rows = Iterator[tuple[list[tuple[int, int]], engine.Tensor[engine.device.Dram]]]
 
 
 # PyTorch erases element types from integer tensor list conversion.
@@ -29,13 +31,13 @@ values = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
 def forward(
     runner: Runner,
     batch: ScheduleBatch,
-    snapshot: Batch,
+    snapshot: Inputs,
     *,
     every: bool,
-    feed: Mapping[int, engine.Tensor[engine.Hbm]],
+    feed: Mapping[int, engine.Tensor[engine.device.Dram]],
 ) -> Rows:
     """Each call's rows with their request rows: hidden values, sequence scores or a causal
-    decoder's greedy token; a request in `feed` takes its row's token on the device."""
+    decoder's greedy token; a request in `feed` takes its one row's token on the device."""
     model = runner.model.loaded
     pool = runner.req_to_token_pool
     if pool is None:
@@ -48,71 +50,55 @@ def paged(
     decoder: Decoder,
     pool: ReqToTokenPool,
     batch: ScheduleBatch,
-    snapshot: Batch,
+    snapshot: Inputs,
     *,
     every: bool,
-    feed: Mapping[int, engine.Tensor[engine.Hbm]],
+    feed: Mapping[int, engine.Tensor[engine.device.Dram]],
 ) -> Rows:
     """Model rows over the paged cache, as many calls as the decoder runs."""
     inputs = snapshot.tokens
-    positions = snapshot.cached
-    lengths = [len(tokens) for tokens in inputs]
     if model.cache is None:
         raise RuntimeError("cache initialization must precede paged generation")
     storage, loaded = model.cache.storage, decoder.loaded
     if storage is None or loaded is None:
         raise RuntimeError(RELEASED)
-    block = decoder.pool.block
-    queries = [(i, offset) for i, length in enumerate(lengths) for offset in range(length)]
+    block, device = decoder.pool.block, decoder.device
+    queries = [(i, offset) for i, tokens in enumerate(inputs) for offset in range(len(tokens))]
     for start in range(0, len(queries), decoder.rows):
         rows = queries[start : start + decoder.rows]
-        query_positions = [positions[i] + offset for i, offset in rows]
-        # Rows that take a selected token read none of the uploaded IDs.
-        ids = [0 if i in feed else inputs[i][offset] for i, offset in rows]
-        uploaded = (
-            engine.Tensor.from_dlpack(operand(ids, decoder.vocabulary)).to_hbm(decoder.device)
-            if any(i not in feed for i, _ in rows)
-            else None
-        )
         # --8<-- [start:forward]
-        call = Call[int].plan(
-            [Row(i, positions[i] + offset, offset + 1 == lengths[i]) for i, offset in rows],
-            every=every,
-        )
         sequences: list[engine.decoder.Sequence] = []
-        overrides: list[engine.decoder.Override] = []
-        for request in call.requests:
-            i = request.sequence
-            run = request.rows
-            blocks = (
-                pool.req_to_token[
-                    batch.reqs[i].kv.req_pool_idx, : query_positions[run[-1]] + 1 : block
-                ]
-                // block
-            )
-            last = engine.decoder.Keep.LAST if request.complete else engine.decoder.Keep.NONE
-            history = engine.decoder.History(
-                request.cached, [engine.decoder.Slot.paged(values(blocks))]
-            )
-            sequences.append(
-                engine.decoder.Sequence(
-                    len(run), history, engine.decoder.Keep.ALL if every else last
-                )
-            )
-            if (tokens := feed.get(i)) is not None:
-                overrides.append(engine.decoder.Override(run[0], tokens))
-        if uploaded is None:
-            if len(rows) == 1 and len(overrides) == 1:
-                batch_input = engine.decoder.Input.ids(overrides[0].rows)
+        kept: list[tuple[int, int]] = []
+        fed: list[tuple[int, engine.Tensor[engine.device.Dram]]] = []
+        row = 0
+        for i, run in groupby(rows, key=itemgetter(0)):
+            offsets = [offset for _, offset in run]
+            cached = snapshot.cached[i] + offsets[0]
+            end = cached + len(offsets)
+            blocks = pool.req_to_token[batch.reqs[i].kv.req_pool_idx, :end:block] // block
+            complete = offsets[-1] + 1 == len(inputs[i])
+            if every:
+                keep = engine.decoder.Keep.ALL
+                kept.extend((i, offset) for offset in offsets)
+            elif complete:
+                keep = engine.decoder.Keep.LAST
+                kept.append((i, offsets[-1]))
             else:
-                base = engine.Tensor.from_buffer(
-                    engine.HbmBuffer(decoder.device, len(rows) * 4), [len(rows)], "int32"
-                )
-                batch_input = engine.decoder.Input.mixed(base, overrides)
-        elif overrides:
-            batch_input = engine.decoder.Input.mixed(uploaded, overrides)
+                keep = engine.decoder.Keep.NONE
+            if (token := feed.get(i)) is not None:
+                fed.append((row, token))
+            history = engine.decoder.History(cached, [engine.decoder.Slot.paged(values(blocks))])
+            sequences.append(engine.decoder.Sequence(len(offsets), history, keep))
+            row += len(offsets)
+        if len(fed) == len(rows):
+            tokens = gather([token for _, token in fed], device)
         else:
-            batch_input = engine.decoder.Input.ids(uploaded)
-        output = loaded.forward(storage, engine.decoder.Batch(batch_input, sequences))
+            # Rows that take a selected token read none of the uploaded IDs.
+            ids = [0 if i in feed else inputs[i][offset] for i, offset in rows]
+            tokens = upload(ids, decoder.vocabulary, device)
+            if fed:
+                tokens = tokens.splice(device, fed)
+        call = engine.decoder.Batch(engine.decoder.Input.ids(tokens), sequences)
+        output = loaded.forward(device, storage, call)
         # --8<-- [end:forward]
-        yield [rows[row] for row in call.kept], output
+        yield kept, output

@@ -6,17 +6,20 @@ For a walkthrough, see [Using furiosa-opt-models from Python](../serving/python.
 
 ## Load a checkpoint
 
-`Checkpoint` maps a directory's config and tensors without reading weights. `Decoder.open`, `CausalLM.open`, `Classifier.open`, `Diffusion.open`, `Vision.open`, and `Audio.open` validate their choices against a `Checkpoint` in `Storage` without a device, then `to_host()` stages weights in `Host` or `to_hbm(device)` loads weights onto a `Device`.
+`Checkpoint.from_dir` maps a directory's config and tensors without reading weights.
+Each model root's `from_checkpoint` validates its choices against a `Checkpoint` without a device and returns the root in `host.Storage`; `to_host()` then stages its weights in `host.Dram`, or `to_device(device)` loads them into `device.Dram`.
 
 ::: furiosa_opt_models.Checkpoint
 
-::: furiosa_opt_models.Storage
+::: furiosa_opt_models.host.Storage
 
-::: furiosa_opt_models.Host
+::: furiosa_opt_models.host.Dram
 
-::: furiosa_opt_models.Hbm
+::: furiosa_opt_models.device.Dram
 
 ## Device memory
+
+A model, tensor, cache or buffer does not keep its `Device`: every call and transfer takes it, and the caller keeps it for as long as anything lies on it.
 
 ::: furiosa_opt_models.Placement
 
@@ -24,9 +27,11 @@ For a walkthrough, see [Using furiosa-opt-models from Python](../serving/python.
 
 `Device.placement` is the immutable physical placement used to open that device.
 
-::: furiosa_opt_models.HbmBuffer
+::: furiosa_opt_models.StorageBuffer
 
 ::: furiosa_opt_models.HostBuffer
+
+::: furiosa_opt_models.DramBuffer
 
 ::: furiosa_opt_models.Submitted
 
@@ -34,40 +39,59 @@ For a walkthrough, see [Using furiosa-opt-models from Python](../serving/python.
 
 ## Loaded models
 
-`Decoder.open(checkpoint, ...)`, `CausalLM.open(checkpoint, ...)`, and `Classifier.open(checkpoint, ...)` validate text models in `Storage` without opening a device; `to_host()` stages weights in `Host`, `to_hbm(device)` loads weights into `Hbm`, and `replace(delta)` and `overwrite(delta)` update weights in `Host` or `Hbm` from a `Checkpoint` or a `dict` of `Storage` or `Host` tensors by checkpoint name.
-Each `Hbm` model's `forward(cache, batch)` (or `__call__`) takes `Tensor[Hbm]` inputs in `Batch` and returns its device outputs directly once the device accepts the call; in-place `out=` transfers and batched `device.to_host(pairs)` / `device.to_hbm(pairs)` return a `Submitted` handle (`.done()`, `.wait()`), while `Submitted.wait`, `to_host()`, `Tensor.wait`, and `Device.synchronize` wait for the device ([asynchronous calls](../serving/python.md#run-calls-asynchronously)).
-
-::: furiosa_opt_models.Decoder
+The root names what a call returns of each kept row: `CausalLM` its greedy token ID, `Decoder` its hidden values and `Classifier` its scores.
+`spec` holds the model's topology and limits in every memory.
+`replace` and `overwrite` take a `dict` of `host.Storage` or `host.Dram` tensors by checkpoint name, after the device when the model lies on one.
+`forward(device, cache, batch)`, or calling the model, returns its output once the device accepts the call; a transfer into an existing buffer or tensor and the batched `device.to_host(pairs)` / `device.to_device(pairs)` return a `Submitted` handle ([asynchronous calls](../serving/python.md#run-calls-asynchronously)).
 
 ::: furiosa_opt_models.CausalLM
 
+::: furiosa_opt_models.Decoder
+
 ::: furiosa_opt_models.Classifier
 
-`Vision.open(checkpoint, ...)` and `Audio.open(checkpoint, ...)` validate media encoders in `Storage` without a device. Their `to_host()` stages weights in `Host`, `to_hbm(device)` loads weights into `Hbm`, `replace(delta)` and `overwrite(delta)` update weights as a text model's do, and `forward` turns media below into rows of the language model's width.
+::: furiosa_opt_models.decoder.Spec
+
+::: furiosa_opt_models.decoder.Limits
+
+::: furiosa_opt_models.decoder.Tiling
+
+`Vision` and `Audio` turn the media below into rows of the language model's width.
 
 ::: furiosa_opt_models.Vision
 
 ::: furiosa_opt_models.Audio
 
+::: furiosa_opt_models.encoder.Spec
+
 ::: furiosa_opt_models.encoder.Image
 
 ::: furiosa_opt_models.encoder.Clip
 
+## LoRA adapters
+
+A decoder root's `adapter(checkpoint)` validates a PEFT checkpoint, and `to_device(device)` loads it for `Sequence.adapter` ([LoRA adapters](../serving/python.md#run-sequences-with-lora-adapters)).
+`decoder.RANK` is the highest rank an adapter's updates hold, and `decoder.SLOTS` the distinct adapters one call runs with at most.
+
+::: furiosa_opt_models.Adapter
+
 ## Diffusion pipelines
 
-`Diffusion.open(checkpoint)` validates a diffusion checkpoint in `Storage` without reading weights or opening a device, `to_host()` stages weights in `Host`, and `to_hbm(device)` loads the pipeline onto `device` where `text()`, `experts()`, `video()`, and `audio()` return component views retaining the same pipeline and device.
-A component's `forward` checks its host operands against the pipeline, runs them on the device to completion, and returns NumPy arrays; the framework adapter converts those arrays into framework tensors.
-`Denoiser.forward` takes explicit prompt and media tensors, row indices, positions, timesteps and update masks.
+`Diffusion.to_device(device)` loads the pipeline, whose `text()`, `experts()`, `video()` and `audio()` return component views that retain it.
+A component's `forward` takes the device and operands in `host.Dram`, checks them against the pipeline, runs them to completion, and returns tensors in `host.Dram`, whose `buffer` a framework reads without a copy.
 A running `forward` holds the device, so calls on that device from other threads wait until it returns.
 
-`Denoiser.forward_cached(decide, ...)` takes the same operands and calls `decide` once while it runs. A call into the same pipeline from `decide` raises `RuntimeError`. Return from `decide` before waiting for a call on another thread, since that call waits for `decide` to finish. The running call holds the device, so using that device, or any tensor, buffer, cache or model on it, inside `decide` blocks forever.
+`Denoiser.forward_cached(device, decide, ...)` takes the operands of `forward` and calls `decide` once while it runs.
+A call into the same pipeline from `decide` raises `RuntimeError`.
+Return from `decide` before waiting for a call on another thread, since that call waits for `decide` to finish.
+The running call holds the device, so using that device, or any tensor, buffer, cache or model on it, inside `decide` blocks forever.
 `Denoiser.reset_cache()` discards the retained rows before a new generation.
 
 See [Diffusion serving](../serving/diffusion.md) for the supported serving profile.
 
 ::: furiosa_opt_models.Diffusion
 
-::: furiosa_opt_models.diffusion.Component
+::: furiosa_opt_models.diffusion.Spec
 
 ::: furiosa_opt_models.diffusion.Denoiser
 
@@ -79,8 +103,9 @@ See [Diffusion serving](../serving/diffusion.md) for the supported serving profi
 
 ## Batches and cache
 
-A call takes one flat `Batch` of `Tensor[Hbm]` inputs and the `Cache` its sequences append to; `Cache(spec, device, blocks)` allocates on `device` the `CacheSpec` that a `Decoder` describes.
-Size it before loading weights: `spec.blocks(bytes_per_chip)` is the block count that fits a memory budget, and `spec.capacity` the most a `Cache` can address. `cache.bytes` is what an allocated cache holds on each chip.
+A call takes one flat `Batch` of `device.Dram` tensors and the `Cache` its sequences append to; `Cache(spec, device, blocks)` allocates on `device` the `CacheSpec` that a model's `spec.limits.cache` describes.
+Size it before loading weights: `CacheSpec.blocks(bytes_per_chip)` is the block count that fits a memory budget, `block_bytes` what one block takes across all layers, and `capacity` the most blocks a `Cache` can address.
+`Cache.bytes` is what an allocated cache holds on each chip.
 
 ::: furiosa_opt_models.decoder.Batch
 
@@ -92,15 +117,13 @@ Size it before loading weights: `spec.blocks(bytes_per_chip)` is the block count
 
 ::: furiosa_opt_models.decoder.Input
 
-::: furiosa_opt_models.decoder.Override
+::: furiosa_opt_models.decoder.EmbeddingOverride
 
 ::: furiosa_opt_models.decoder.Position
 
 ::: furiosa_opt_models.decoder.Mask
 
 ::: furiosa_opt_models.decoder.Keep
-
-::: furiosa_opt_models.decoder.Output
 
 ::: furiosa_opt_models.decoder.CacheSpec
 
@@ -112,50 +135,4 @@ Size it before loading weights: `spec.blocks(bytes_per_chip)` is the block count
 
 ::: furiosa_opt_models.decoder.Kind
 
-::: furiosa_opt_models.decoder.AdapterSpec
-
-::: furiosa_opt_models.decoder.Adapter
-
-## Batch planning
-
-[Plan framework batches](../serving/python.md#plan-framework-batches) explains these helpers.
-
-::: furiosa_opt_models.batch.Batch
-
-::: furiosa_opt_models.batch.Framing
-
-::: furiosa_opt_models.batch.Call
-
-::: furiosa_opt_models.batch.Row
-
-::: furiosa_opt_models.batch.Request
-
-::: furiosa_opt_models.batch.admit
-
-::: furiosa_opt_models.batch.operand
-
-## Speculative drafting
-
-[Draft with another decoder](../serving/python.md#draft-with-another-decoder) explains the session.
-
-::: furiosa_opt_models.speculative.TokenSource
-
-::: furiosa_opt_models.placement.draft_device
-
-::: furiosa_opt_models.speculative.resolve_mask_token
-
-::: furiosa_opt_models.speculative.validate_draft_vocabulary
-
-::: furiosa_opt_models.speculative.validate_draft_decoder
-
-::: furiosa_opt_models.speculative.validate_mask_token
-
-::: furiosa_opt_models.speculative.cache_memory_budget
-
-::: furiosa_opt_models.speculative.cache_blocks_for_memory
-
-::: furiosa_opt_models.speculative.draft_blocks_for_shared_budget
-
-::: furiosa_opt_models.speculative.DraftRequest
-
-::: furiosa_opt_models.speculative.DraftSession
+::: furiosa_opt_models.decoder.Window

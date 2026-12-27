@@ -14,6 +14,7 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
     import furiosa_opt_models as engine
     from furiosa_opt_vllm import encoder as encoder_module
 
+    device = object()
     events: list[tuple[str, int]] = []
 
     class Transfer:
@@ -30,7 +31,8 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
         def __len__(self) -> int:
             return 4
 
-        def to_host(self, host: engine.HostBuffer) -> Transfer:
+        def to_host(self, actual: object, host: engine.HostBuffer) -> Transfer:
+            assert actual is device
             events.append(("submit", self.value))
             raw = torch.tensor([[self.value, self.value + 1]], dtype=torch.bfloat16)
             memoryview(host)[:] = raw.view(torch.uint8).numpy().tobytes()
@@ -46,7 +48,8 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
         def __init__(self) -> None:
             self.inputs: list[list[object]] = []
 
-        def forward(self, items: list[object]) -> list[Rows]:
+        def forward(self, actual: object, items: list[object]) -> list[Rows]:
+            assert actual is device
             self.inputs.append(items)
             values = {"fresh": 2, "other": 3}
             return [Rows(values[item]) for item in items]
@@ -55,7 +58,8 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
         def __init__(self) -> None:
             self.inputs: list[list[object]] = []
 
-        def forward(self, items: list[object]) -> list[Rows]:
+        def forward(self, actual: object, items: list[object]) -> list[Rows]:
+            assert actual is device
             self.inputs.append(items)
             return [Rows(4 + index) for index, _ in enumerate(items)]
 
@@ -86,7 +90,7 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
     vision = Vision()
     audio = Audio()
     adapter = Adapter()
-    model = encoder_module.Encoder(vision, audio, object(), adapter)
+    model = encoder_module.Encoder(vision, audio, device, adapter)
     model.transfers.update(
         kept=torch.tensor([[90, 91]], dtype=torch.bfloat16),
         evicted=torch.tensor([[91, 92]], dtype=torch.bfloat16),
@@ -167,6 +171,8 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
     import furiosa_opt_models as engine
     from furiosa_opt_vllm import encoder as encoder_module
 
+    device = object()
+
     class Transfer:
         def wait(self) -> None:
             pass
@@ -178,7 +184,8 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
         def __len__(self) -> int:
             return 4
 
-        def to_host(self, host: engine.HostBuffer) -> Transfer:
+        def to_host(self, actual: object, host: engine.HostBuffer) -> Transfer:
+            assert actual is device
             if self.fail_transfer:
                 raise RuntimeError("host transfer failed")
             raw = torch.tensor([[1, 2]], dtype=torch.bfloat16)
@@ -195,7 +202,8 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
         fail_transfer = True
         calls = 0
 
-        def forward(self, items: list[object]) -> list[Rows]:
+        def forward(self, actual: object, items: list[object]) -> list[Rows]:
+            assert actual is device
             assert items == ["fresh"]
             self.calls += 1
             return [Rows(self.fail_transfer)]
@@ -210,7 +218,7 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
         yield
 
     vision = Vision()
-    model = encoder_module.Encoder(vision, None, object(), Adapter())
+    model = encoder_module.Encoder(vision, None, device, Adapter())
     scheduler = SimpleNamespace(
         free_encoder_mm_hashes=[],
         scheduled_encoder_inputs={"request": [0]},

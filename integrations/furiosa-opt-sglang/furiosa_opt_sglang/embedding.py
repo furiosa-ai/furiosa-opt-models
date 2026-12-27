@@ -7,9 +7,8 @@ from typing import TYPE_CHECKING
 import torch
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput, pool_hidden_states
 
-import furiosa_opt_models as engine
-from furiosa_opt_models.batch import Batch
 from furiosa_opt_sglang.generation import integers, sequence
+from furiosa_opt_sglang.generation.inputs import Inputs
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -23,16 +22,14 @@ def pool(
     runner: Runner, model: Model, batch: ScheduleBatch, forward_batch: ForwardBatch
 ) -> EmbeddingPoolerOutput:
     """Pool hidden rows for embeddings and only the last score for each sequence."""
-    score_head = model.core.model.output == engine.decoder.Output.SCORES
-    num_labels = model.core.num_labels if score_head else None
-    if score_head and num_labels is None:
-        raise RuntimeError("a score output has no label count")
+    num_labels = model.core.num_labels
+    score_head = num_labels is not None
     lengths = batch.extend_lens
-    snapshot = Batch.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
+    snapshot = Inputs.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
     model_rows = sequence.forward(runner, batch, snapshot, every=not score_head, feed={})
     parts = []
     for _, block in model_rows:
-        part = torch.as_tensor(block.to_host().numpy())
+        part = torch.as_tensor(block.to_host(model.core.device).numpy())
         if num_labels is not None:
             part = part[:, :num_labels]
         parts.append(part)

@@ -5,60 +5,54 @@ import builtins
 import collections.abc
 import typing
 
-import numpy
-import numpy.typing
 import typing_extensions
 
 import furiosa_opt_models as engine
 
 __all__ = [
     "AudioVae",
-    "Component",
     "Denoiser",
+    "Spec",
     "Text",
     "VideoVae",
 ]
 
+_M = typing_extensions.TypeVar("_M", default=engine.device.Dram)
+
 @typing.final
-class AudioVae(Component):
+class AudioVae(typing.Generic[_M]):
     r"""
     Audio VAE decoder, returning channel-major FP32 waveform samples.
     """
-    def forward(self, z: typing.Any) -> numpy.typing.NDArray[numpy.float32]:
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
+    def forward(
+        self, device: engine.Device, latents: engine.Tensor[engine.host.Dram]
+    ) -> engine.Tensor[engine.host.Dram]:
         r"""
-        Decode host float32 latents `z` into waveform samples for each audio channel.
-        """
+        Decode FP32 `latents` on `device` into FP32 waveform samples for each audio channel.
 
-@typing_extensions.disjoint_base
-class Component:
-    r"""
-    Shared ownership and placement of a placed diffusion pipeline's component views.
-
-    `forward` returns once the device finished. It raises `ValueError` for operands the pipeline
-    refuses, and `RuntimeError` if the device fails or this thread already runs a call on it.
-    """
-    @property
-    def device(self) -> engine.Device:
-        r"""
-        The original device; every view retains it even after the pipeline object is dropped.
-        """
-    def to_hbm(self, device: engine.Device) -> typing.Self:
-        r"""
-        Return this view on the device it already owns.
+        Raises:
+            TypeError: This audio decoder is not in `device.Dram`, or `latents` not in `host.Dram`.
+            ValueError: The pipeline refuses `latents`, or lies on another device.
+            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
 
 @typing.final
-class Denoiser(Component):
+class Denoiser(typing.Generic[_M]):
     r"""
     Denoiser evaluations and optional retained rows, with solver updates in the framework.
     """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
         self,
+        device: engine.Device,
         *,
-        prompt: engine.Tensor[engine.Host],
-        video: engine.Tensor[engine.Host],
-        audio: engine.Tensor[engine.Host],
-        positions: engine.Tensor[engine.Host],
+        prompt: engine.Tensor[engine.host.Dram],
+        video: engine.Tensor[engine.host.Dram],
+        audio: engine.Tensor[engine.host.Dram],
+        positions: engine.Tensor[engine.host.Dram],
         times: tuple[builtins.float, builtins.float],
         text_rows: typing.Sequence[builtins.int],
         audio_rows: typing.Sequence[builtins.int],
@@ -67,20 +61,26 @@ class Denoiser(Component):
         bounds: typing.Sequence[builtins.int],
         video_mask: typing.Sequence[builtins.bool],
         audio_mask: typing.Sequence[builtins.bool],
-    ) -> tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.float32]]:
+    ) -> tuple[engine.Tensor[engine.host.Dram], engine.Tensor[engine.host.Dram]]:
         r"""
-        Evaluate one denoising step, computing every block and retaining no rows, and return the
-        video and audio velocities of the selected rows, `[rows, width]` each.
+        Evaluate one denoising step on `device`, computing every block and retaining no rows, and
+        return the FP32 video and audio velocities of the selected rows, `[rows, width]` each.
+
+        Raises:
+            TypeError: This denoiser is not in `device.Dram`, or an operand is not in `host.Dram`.
+            ValueError: The pipeline refuses an operand, or lies on another device.
+            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def forward_cached(
         self,
+        device: engine.Device,
         decide: collections.abc.Callable[[tuple[float, float] | None], bool],
         /,
         *,
-        prompt: engine.Tensor[engine.Host],
-        video: engine.Tensor[engine.Host],
-        audio: engine.Tensor[engine.Host],
-        positions: engine.Tensor[engine.Host],
+        prompt: engine.Tensor[engine.host.Dram],
+        video: engine.Tensor[engine.host.Dram],
+        audio: engine.Tensor[engine.host.Dram],
+        positions: engine.Tensor[engine.host.Dram],
         times: tuple[builtins.float, builtins.float],
         text_rows: typing.Sequence[builtins.int],
         audio_rows: typing.Sequence[builtins.int],
@@ -89,7 +89,7 @@ class Denoiser(Component):
         bounds: typing.Sequence[builtins.int],
         video_mask: typing.Sequence[builtins.bool],
         audio_mask: typing.Sequence[builtins.bool],
-    ) -> tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.float32]]:
+    ) -> tuple[engine.Tensor[engine.host.Dram], engine.Tensor[engine.host.Dram]]:
         r"""
         Evaluate one denoising step as `forward` does, retaining its rows for the next cached step.
 
@@ -97,39 +97,87 @@ class Denoiser(Component):
         that probe's mean norm, or `None` without a prior step. `True` computes every block and
         `False` reuses the residual. An exception it raises reaches the caller unchanged and
         discards the retained rows.
+
+        Raises:
+            TypeError: This denoiser is not in `device.Dram`, an operand is not in `host.Dram`, or
+                `decide` is not callable.
+            ValueError: The pipeline refuses an operand, or lies on another device.
+            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def reset_cache(self) -> None:
         r"""
         Discard the rows `forward_cached` retained, once a running step ends, for a new generation.
+
+        Raises:
+            TypeError: This denoiser is not in `device.Dram`.
+            RuntimeError: `decide` of a running step called this.
         """
 
 @typing.final
-class Text(Component):
+class Spec:
     r"""
-    Text encoder layers on the pipeline's shared device context.
+    Topology, concurrency, and optional noise-schedule boundary of a diffusion pipeline.
     """
-    def forward(
-        self, input_ids: typing.Any, **media: typing.Any
-    ) -> numpy.typing.NDArray[numpy.uint16]:
+    @property
+    def chips(self) -> builtins.int:
         r"""
-        Encode one-dimensional integer `input_ids` into rows before final normalization,
-        `[tokens, width]` BF16 values as their uint16 bits. This discards the rows a cached
-        denoising step retained. `media` other than `None` raises `NotImplementedError`.
+        The chips the diffusion pipeline runs on.
+        """
+    @property
+    def max_num_seqs(self) -> builtins.int:
+        r"""
+        Concurrent sequences the pipeline serves at most.
+        """
+    @property
+    def boundary(self) -> builtins.float | None:
+        r"""
+        Optional noise-schedule boundary separating denoiser experts.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class Text(typing.Generic[_M]):
+    r"""
+    Text encoder layers of the pipeline.
+    """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
+    def forward(
+        self, device: engine.Device, tokens: typing.Sequence[builtins.int]
+    ) -> engine.Tensor[engine.host.Dram]:
+        r"""
+        Encode formatted prompt `tokens` on `device` into BF16 rows before final normalization,
+        `[tokens, width]`, one for each token in order. This discards the rows a cached denoising
+        step retained.
+
+        Raises:
+            TypeError: This text encoder is not in `device.Dram`.
+            ValueError: The pipeline refuses `tokens`, or lies on another device.
+            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
 
 @typing.final
-class VideoVae(Component):
+class VideoVae(typing.Generic[_M]):
     r"""
     Video VAE decoder, tile order, and stitching, with optional last-frame trimming.
     """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
         self,
-        z: typing.Any,
+        device: engine.Device,
+        latents: engine.Tensor[engine.host.Dram],
         *,
         frame_num: builtins.int | None = None,
         process_image: builtins.bool = False,
-    ) -> numpy.typing.NDArray[numpy.float32]:
+    ) -> engine.Tensor[engine.host.Dram]:
         r"""
-        Decode host float32 latents `z` into frames `[batch, channel, frame, row, column]`, keeping
-        the last `frame_num` frames when given.
+        Decode FP32 `latents` on `device` into channel-first FP32 frames
+        `[batch, channel, frame, row, column]`, keeping the last `frame_num` frames when given.
+
+        Raises:
+            TypeError: This video decoder is not in `device.Dram`, or `latents` not in `host.Dram`.
+            ValueError: The pipeline refuses an operand, or lies on another device.
+            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """

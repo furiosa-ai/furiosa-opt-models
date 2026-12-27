@@ -1,16 +1,18 @@
 //! Where a device opens, the opened device, and its batched copies.
 
-use super::buffer::{HbmBuffer, HostBuffer, Running, Submitted};
-use crate::{Context, Error, Shared};
+use super::buffer::{DramBuffer, HostBuffer, Running, Submitted};
+use crate::Error;
 use furiosa_opt_std::{ToPlacements, prelude};
-use pyo3::exceptions::{PyIndexError, PyOSError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::collections::HashSet;
 use std::env::{self, VarError};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread::{self, ThreadId};
+use tokio::runtime::Runtime;
 
 /// Physical chips, in rank order, and the PEs used on each: where a `Device` opens.
 #[gen_stub_pyclass]
@@ -18,14 +20,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 #[derive(Clone, PartialEq)]
 pub(crate) struct Placement(furiosa_opt_std::Placement);
 
-impl Placement {
-    /// The PEs of an RNGD chip.
-    const PES: u8 = 8;
-}
-
 #[gen_stub_pymethods]
 #[pymethods]
 impl Placement {
+    /// The PEs of a chip.
+    #[classattr]
+    const PE_COUNT: u8 = 8;
+
     /// The distinct chips `chips`, in rank order, with the PEs `pes` on each.
     ///
     /// Raises:
@@ -47,10 +48,10 @@ impl Placement {
         let bound = |name: &str| pes.getattr(name)?.extract::<u8>();
         let step = pes.step()?;
         let pes = bound("start")?..bound("stop")?;
-        if step != 1 || pes.is_empty() || pes.end > Self::PES {
+        if step != 1 || pes.is_empty() || pes.end > Self::PE_COUNT {
             return Err(PyValueError::new_err(format!(
                 "pes must be a nonempty range of consecutive PEs within a chip's {}",
-                Self::PES
+                Self::PE_COUNT
             )));
         }
         Ok(Self(furiosa_opt_std::Placement { chips, pes }))
@@ -155,14 +156,118 @@ impl Placement {
     }
 }
 
-/// An opened device, which every tensor, buffer and cache on it keeps open; its memory sizes are
-/// bytes per chip.
+/// The runtime's device and the executor that drives its transfers and calls.
+pub(crate) struct Context {
+    pub(crate) device: prelude::Device,
+    pub(crate) runtime: Runtime,
+}
+
+/// An opened device, which every transfer and call on it takes; its memory sizes are bytes per
+/// chip. No tensor, buffer or model keeps it, so its chips close once nothing refers to it.
 #[gen_stub_pyclass]
-#[pyclass(module = "engine")]
-#[derive(Clone)]
+#[pyclass(frozen, module = "engine")]
 pub(crate) struct Device {
-    pub(crate) shared: Shared,
+    // Lock order: this, then a model, then the GIL; a GIL holder only try-locks it (`lock`).
+    context: Mutex<Context>,
+    /// The threads that run a diffusion call on the device.
+    callers: Mutex<HashSet<ThreadId>>,
     placement: Placement,
+}
+
+impl Device {
+    fn with_opened(device: prelude::Device, placement: Placement) -> Result<Self, Error> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            context: Mutex::new(Context { device, runtime }),
+            callers: Mutex::default(),
+            placement,
+        })
+    }
+
+    /// The device `value` names, for a call on a `kind` in `device.Dram`, which needs one.
+    pub(crate) fn require<'a>(value: Option<&'a Self>, kind: &str) -> PyResult<&'a Self> {
+        value.ok_or_else(|| {
+            PyTypeError::new_err(format!("{kind} is in device.Dram; pass its device"))
+        })
+    }
+
+    /// Refuses a device `value` names for a call on a `kind` in host memory, which reads none.
+    pub(crate) fn refuse(value: Option<&Self>, kind: &str) -> PyResult<()> {
+        match value {
+            Some(_) => Err(PyTypeError::new_err(format!(
+                "{kind} is in host memory; pass no device"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The device for a thread that holds the GIL: while another thread holds the device, this one
+    /// waits for it without the GIL.
+    pub(crate) fn lock(&self, py: Python<'_>) -> MutexGuard<'_, Context> {
+        loop {
+            match self.context.try_lock() {
+                Ok(context) => return context,
+                // A panicked call leaves the device and runtime usable, so later calls still run.
+                Err(TryLockError::Poisoned(context)) => return context.into_inner(),
+                Err(TryLockError::WouldBlock) => py.detach(|| drop(self.context.lock())),
+            }
+        }
+    }
+
+    /// Runs `task` on the device without the GIL.
+    pub(crate) fn run<T: Send>(
+        &self,
+        py: Python<'_>,
+        task: impl FnOnce(&mut Context) -> T + Send,
+    ) -> T {
+        py.detach(|| {
+            let mut context = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            task(&mut context)
+        })
+    }
+
+    /// Runs `task`, a host copy or a wait for the device, to completion without the GIL.
+    pub(super) fn transfer<T: Send>(
+        &self,
+        py: Python<'_>,
+        task: impl AsyncFnOnce(&mut prelude::Device) -> Result<T, prelude::Error> + Send,
+    ) -> Result<T, Error> {
+        Ok(self.run(py, |context| {
+            context.runtime.block_on(task(&mut context.device))
+        })?)
+    }
+
+    /// Admits this thread's one diffusion call on the device until the admission drops. A nested
+    /// call would wait for the device its own caller holds; other threads queue on it instead.
+    pub(crate) fn admit(&self) -> PyResult<Admission<'_>> {
+        let thread = thread::current().id();
+        let mut callers = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
+        if !callers.insert(thread) {
+            return Err(PyRuntimeError::new_err(
+                "cannot reenter a device while this thread runs a diffusion call on it",
+            ));
+        }
+        Ok(Admission {
+            callers: &self.callers,
+            thread,
+        })
+    }
+}
+
+pub(crate) struct Admission<'a> {
+    callers: &'a Mutex<HashSet<ThreadId>>,
+    thread: ThreadId,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        self.callers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.thread);
+    }
 }
 
 #[gen_stub_pymethods]
@@ -174,12 +279,9 @@ impl Device {
     ///     RuntimeError: The chips are taken or fail to open.
     #[new]
     fn new(py: Python<'_>, placement: &Placement) -> Result<Self, Error> {
-        let opened = placement.clone();
-        let placement = placement.0.clone();
-        Ok(Self {
-            shared: py.detach(|| Context::open(placement))?,
-            placement: opened,
-        })
+        let placement = placement.clone();
+        let device = py.detach(|| prelude::Device::new(placement.0.clone()))?;
+        Self::with_opened(device, placement)
     }
 
     /// The placement used to open this device.
@@ -190,18 +292,14 @@ impl Device {
 
     /// Total device memory in bytes per chip.
     #[getter]
-    fn capacity(&self, py: Python<'_>) -> PyResult<usize> {
-        Ok(Context::lock(&self.shared, py).device.memory().capacity())
+    fn capacity(&self, py: Python<'_>) -> usize {
+        self.lock(py).device.memory().capacity()
     }
 
     /// Unallocated device memory in bytes per chip.
     #[getter]
-    fn available(&self, py: Python<'_>) -> PyResult<usize> {
-        Ok(Context::lock(&self.shared, py)
-            .device
-            .memory()
-            .usage()
-            .available)
+    fn available(&self, py: Python<'_>) -> usize {
+        self.lock(py).device.memory().usage().available
     }
 
     /// Wait until every call submitted on the device before this one has ended.
@@ -209,7 +307,7 @@ impl Device {
     /// Raises:
     ///     RuntimeError: The device failed.
     fn synchronize(&self, py: Python<'_>) -> Result<(), Error> {
-        Context::transfer(&self.shared, py, async |device| device.synchronize().await)
+        self.transfer(py, async |device| device.synchronize().await)
     }
 
     /// Copy each `(source, host)` pair on this device in one batch; return once submitted.
@@ -223,10 +321,10 @@ impl Device {
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[HbmBuffer, HostBuffer]]",
+            type_repr = "collections.abc.Sequence[tuple[DramBuffer, HostBuffer]]",
             imports = ("collections.abc",)
         ))]
-        pairs: Vec<(PyRef<'_, HbmBuffer>, PyRef<'_, HostBuffer>)>,
+        pairs: Vec<(PyRef<'_, DramBuffer>, PyRef<'_, HostBuffer>)>,
     ) -> PyResult<Submitted> {
         if pairs.is_empty() {
             return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
@@ -235,10 +333,7 @@ impl Device {
         let items = pairs
             .iter()
             .map(|(source, host)| {
-                if !Arc::ptr_eq(&source.context, &self.shared) {
-                    return Err(PyValueError::new_err("a buffer lies on another device"));
-                }
-                let buffer = source.inner.alias(..).map_err(Error::from)?;
+                let buffer = source.0.alias(..).map_err(Error::from)?;
                 Ok((
                     buffer,
                     owner_index(&owners, &host.memory),
@@ -249,7 +344,7 @@ impl Device {
         drop(pairs);
         Submitted::new(
             py,
-            Context::transfer(&self.shared, py, async move |device| {
+            self.transfer(py, async move |device| {
                 let mut guards = owners
                     .iter()
                     .map(|owner| owner.lock().unwrap_or_else(PoisonError::into_inner))
@@ -294,14 +389,14 @@ impl Device {
     ///     ValueError: A buffer lies on another device, or a pair has unequal host and chip lengths.
     ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
     ///         later failure.
-    fn to_hbm(
+    fn to_device(
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[HostBuffer, HbmBuffer]]",
+            type_repr = "collections.abc.Sequence[tuple[HostBuffer, DramBuffer]]",
             imports = ("collections.abc",)
         ))]
-        pairs: Vec<(PyRef<'_, HostBuffer>, PyRef<'_, HbmBuffer>)>,
+        pairs: Vec<(PyRef<'_, HostBuffer>, PyRef<'_, DramBuffer>)>,
     ) -> PyResult<Submitted> {
         if pairs.is_empty() {
             return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
@@ -310,10 +405,7 @@ impl Device {
         let mut items = pairs
             .iter()
             .map(|(host, target)| {
-                if !Arc::ptr_eq(&target.context, &self.shared) {
-                    return Err(PyValueError::new_err("a buffer lies on another device"));
-                }
-                let buffer = target.inner.alias(..).map_err(Error::from)?;
+                let buffer = target.0.alias(..).map_err(Error::from)?;
                 Ok((
                     owner_index(&owners, &host.memory),
                     host.bytes.clone(),
@@ -324,7 +416,7 @@ impl Device {
         drop(pairs);
         Submitted::new(
             py,
-            Context::transfer(&self.shared, py, async move |device| {
+            self.transfer(py, async move |device| {
                 let guards = owners
                     .iter()
                     .map(|owner| owner.lock().unwrap_or_else(PoisonError::into_inner))
@@ -363,41 +455,63 @@ fn owner_index(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::tests::context;
     use pyo3::types::PyDict;
     use std::ffi::CStr;
+
+    /// An opened one-chip device, for objects that need a device but run no entry.
+    fn open() -> Device {
+        let topology = furiosa_opt_std::Topology { chips: 1, pes: 8 };
+        let placement = Placement(furiosa_opt_std::Placement {
+            chips: vec![0],
+            pes: 0..8,
+        });
+        Device::with_opened(furiosa_opt_kernels::tests::open(topology), placement).unwrap()
+    }
 
     /// Run `code` with the `engine` module and an opened single-chip `device` in scope.
     pub(crate) fn run_on_device(code: &CStr) {
         Python::initialize();
-        let context = context();
+        let device = open();
         Python::attach(|py| {
             let engine = PyModule::new(py, "engine").unwrap();
             crate::register(&engine).unwrap();
             let scope = PyDict::new(py);
             scope.set_item("engine", engine).unwrap();
-            scope
-                .set_item(
-                    "device",
-                    Py::new(
-                        py,
-                        Device {
-                            shared: context,
-                            placement: Placement(furiosa_opt_std::Placement {
-                                chips: vec![0],
-                                pes: 0..8,
-                            }),
-                        },
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
+            scope.set_item("device", device).unwrap();
             let result = py.run(code, Some(&scope), None);
             // Functions `code` defines hold `scope` as their globals; clearing it breaks that cycle,
             // so the device closes before the next test opens it.
             scope.clear();
             result.unwrap();
         });
+    }
+
+    /// A thread in a diffusion call is refused another one until that call ends; other threads are
+    /// admitted.
+    #[test]
+    fn refuses_reentry_until_call_ends() {
+        Python::initialize();
+        let device = open();
+        let call = device.admit().unwrap();
+        for _ in 0..2 {
+            assert!(device.admit().is_err());
+        }
+        thread::scope(|scope| {
+            scope.spawn(|| assert!(device.admit().is_ok()));
+        });
+        drop(call);
+        assert!(device.admit().is_ok());
+    }
+
+    /// `Placement.PE_COUNT` is the PEs of a chip, and every one of them is a placement.
+    #[test]
+    fn counts_the_pes_of_a_chip() {
+        run_on_device(
+            c"
+whole = engine.Placement([0], range(engine.Placement.PE_COUNT))
+assert engine.Placement.PE_COUNT == 8 and whole == device.placement
+",
+        );
     }
 
     /// A placement takes distinct chips and a nonempty range of consecutive PEs within a chip, and

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -44,7 +43,7 @@ class Location:
 
     def mapped(self) -> engine.Checkpoint:
         """The checkpoint's tensors, mapped from its files as they are now."""
-        return engine.Checkpoint(self.directory, config=self.config)
+        return engine.Checkpoint(self.config, engine.Checkpoint.from_dir(self.directory).tensors)
 
 
 def configured(model: ModelConfig, download_dir: str | None) -> engine.Checkpoint:
@@ -58,16 +57,14 @@ def configured(model: ModelConfig, download_dir: str | None) -> engine.Checkpoin
             )
         )
     config = json.loads(path.read_bytes()) | overrides(model)
-    with tempfile.TemporaryDirectory() as empty:
-        return engine.Checkpoint(empty, config=config)
+    return engine.Checkpoint(config, {})
 
 
 def located(model: ModelConfig, download_dir: str | None) -> Location:
     """Where the checkpoint of `model` is, in its directory or downloaded into `download_dir`,
     under its own config with the user's Hugging Face overrides."""
     directory = checkout(model.model, model.revision, download_dir)
-    config = json.loads((Path(directory) / "config.json").read_bytes())
-    return Location(directory, config | overrides(model))
+    return Location(directory, engine.Checkpoint.from_dir(directory).config | overrides(model))
 
 
 def overrides(model: ModelConfig) -> dict[str, object]:

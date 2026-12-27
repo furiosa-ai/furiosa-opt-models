@@ -22,13 +22,13 @@ Read them first.
 ### Memory states
 
 The type parameter of a tensor or model root names the memory it lives in, and the same weights move through three states.
-This page uses the Python names.
+Rust and Python use the same names; Python writes `host::Storage` as `host.Storage`.
 
-| State | Rust memory | A root holds | Callable |
-| --- | --- | --- | --- |
-| `Storage` | `host::Storage` | A validated load plan. No weight bytes are loaded. | No |
-| `Host` | `host::Dram` | Weights in kernel layout, in host memory | No |
-| `Hbm` | `device::Dram` | Weights in device HBM | Yes, a call runs on a device |
+| State | A root holds | Callable |
+| --- | --- | --- |
+| `host::Storage` | A validated load plan. No weight bytes are loaded. | No |
+| `host::Dram` | Weights in kernel layout, in host memory | No |
+| `device::Dram` | Weights in device HBM | Yes, a call runs on a device |
 
 ### Model taxonomy
 
@@ -50,7 +50,7 @@ Each row owns what its responsibility column names and leaves the rest to the ro
 | Layer | Components | Responsibility | Public surface | Leaves to others |
 | --- | --- | --- | --- | --- |
 | Framework integrations | `furiosa-opt-vllm`, `furiosa-opt-sglang` | Serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, HTTP and OpenAI API | Framework plugin interfaces | Device kernels, checkpoint packing, HBM layout |
-| Host serving | `furiosa-opt-models` (Rust crate), `furiosa-opt-python` (PyO3 binding, `furiosa_opt_models` wheel) | Checkpoint loading, config validation, registry, memory lifecycle, KV cache, batch planning, model roots | `Checkpoint`, `Tensor<M>`, `Cache`, `Batch`, `Adapter<M>`, `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, `Diffusion`, `to_host`, `to_device` (`to_hbm` in Python), `replace`, `overwrite`, and their `.pyi` stubs | Device vISA, request scheduling, cache block allocation, sampling, framework policy |
+| Host serving | `furiosa-opt-models` (Rust crate), `furiosa-opt-python` (PyO3 binding, `furiosa_opt_models` wheel) | Checkpoint loading, config validation, registry, memory lifecycle, KV cache, batch planning, model roots | `Checkpoint`, `Tensor<M>`, `Cache`, `Batch`, `Adapter<M>`, `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, `Diffusion`, `from_checkpoint`, `to_host`, `to_device`, `replace`, `overwrite`, and their `.pyi` stubs | Device vISA, request scheduling, cache block allocation, sampling, framework policy |
 | Device kernels | `furiosa-opt-kernels` | Numerical ops, reusable modules, sized model trees, schedules | `Module<Args>` (the only public device trait), `Memory` | Checkpoint I/O, host staging, registry, batching, serving |
 
 ## 1. Framework integrations
@@ -67,13 +67,14 @@ Each plugin registers the RNGD platform with its framework.
 
 - **Plugin interfaces:** the framework's own platform and model-runner hooks. Each plugin installs `furiosa_opt_models` as a dependency.
 - **Call path:** a framework request becomes a `Batch` of device tensors, and the plugin calls the host serving `forward` ([Execution contracts](#execution-contracts)).
-- **Model choice:** the plugin passes the checkpoint path and its options, and the host chooses the model ([Registry and pre-weight sizing](#registry-and-pre-weight-sizing)).
+- **Model choice:** the plugin picks the root by what it needs of each row (tokens, hidden values or scores) and passes the checkpoint and its options, and the host chooses the model ([Registry and pre-weight sizing](#registry-and-pre-weight-sizing)).
 
 ### Invariants
 
 - A plugin crosses one boundary only: the `furiosa_opt_models` Python package.
 - A plugin never touches device kernels, checkpoint packing, or HBM layout.
-- Framework policy stays in the plugin, so `furiosa-opt-models` carries no scheduler and no sampler.
+- Framework policy stays in the plugin, so `furiosa-opt-models` carries no scheduler, sampler or speculative drafting.
+- The plugin keeps the `Device` for as long as anything lies on it. No root, tensor, cache or buffer holds one.
 
 ## 2. Host serving
 
@@ -89,22 +90,22 @@ Batch planning and root wiring belong here too.
 
 #### Checkpoint and two-stage loading
 
-- **Checkpoint** maps a directory's tensors and config, or accepts tensors already in memory, without choosing an architecture.
+- **Checkpoint** is plain data, a config and named stored tensors, that names no architecture. `from_dir` maps both from a directory, and a caller may build one from tensors already in memory.
   A directory is one model (`.safetensors` beside `config.json`) or a pipeline (`model_index.json` naming a folder per component, whose tensor names take the folder path as a prefix).
   No weight bytes are read until a load converts and stages them ([`store.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/store.rs)).
-- **Stage 1, `checkpoint::Load`** maps a checkpoint to the weight tree of a `Storage` root. It parses unstructured tensors into kernel layouts (packing, sharding, tied storage, stacked layer backings, and online quantization), failing with `Error` ([Weights and loading](../develop/compose.md#weights-and-loading)).
-- **Stage 2, `checkpoint::Transfer`** moves and patches leaves between `Storage`, `Host`, and `Hbm`.
+- **Stage 1, `checkpoint::Load`** maps a checkpoint to the weight tree of a `host::Storage` root. It parses unstructured tensors into kernel layouts (packing, sharding, tied storage, stacked layer backings, and online quantization), failing with `Error` ([Weights and loading](../develop/compose.md#weights-and-loading)).
+- **Stage 2, `checkpoint::Transfer`** moves and patches leaves between `host::Storage`, `host::Dram`, and `device::Dram`.
   Both traits are crate-internal.
 
 #### Registry and pre-weight sizing
 
 - **Single source of truth:** every upstream architecture appears once, with its compiled implementations or an explicit refusal ([The model registry](../develop/compose.md#the-model-registry)).
-- **Pre-weight sizing:** opening in `Storage` fixes the exact chip count and cache spec while HBM is still empty.
+- **Pre-weight sizing:** `from_checkpoint` fixes the exact chip count and cache spec while HBM is still empty.
   The spec gives the blocks that fit a memory budget (`blocks`) and the most a cache can address (`capacity`), so callers can allocate contiguous KV caches before any weight is uploaded.
 
 #### Memory lifecycle
 
-- **Transitions:** `to_host` and `to_device` (`to_hbm` in Python) are inherent methods that move already kernel-laid-out values losslessly between `Host` and `Hbm`.
+- **Transitions:** `to_host` and `to_device` are inherent methods that move already kernel-laid-out values losslessly between `host::Dram` and `device::Dram`.
 - **Weight updates:** `replace` and `overwrite` take tensors by checkpoint name, without a config. `replace` builds a new handle and aliases untouched leaves zero-copy, so in-flight models never mutate.
   `overwrite` changes existing backings in place with zero extra HBM.
 - **Runtime memory:** a `Tensor<M>` is a runtime dtype and shape over the buffer of its memory: `StorageBuffer`, `HostBuffer`, or `DramBuffer`. Cloning one shares its bytes.
@@ -113,20 +114,20 @@ Batch planning and root wiring belong here too.
 #### Execution contracts
 
 - **Roots** own their serving limits as a `Spec`. Component views share backing storage zero-copy with their parent.
-  Each root exposes an inherent `forward` that takes self-contained call inputs and launches a compiled `#[device]` entry.
-- **Batch:** a decoder call takes a flat `Batch` of `Hbm` tensors with per-sequence history and LoRA adapter bindings (`Adapter<M>`).
+  Each root exposes an inherent `forward` that takes the device and self-contained call inputs and launches a compiled `#[device]` entry.
+- **Batch:** a decoder call takes a flat `Batch` of `device::Dram` tensors with per-sequence history and LoRA adapter bindings (`Adapter<M>`).
   Batch rules are checked on the host, and only compact request metadata is uploaded, so one launch derives per-layer attention context on device.
 - **Async execution:** buffer dependencies order later launches without host stalls. In-place `out=` and batched transfers return `Submitted` for non-blocking polling.
 - **Cache:** `Cache` exposes semantic pools, groups, and layer buffers for offload and RDMA. Physical lane packing stays private.
 - **Media and diffusion:** `Vision` and `Audio` validate domain inputs (`Image`, `Clip`) into hidden rows.
-  `Diffusion` validates, stages, and places a multi-component pipeline whose component views retain the shared owner and device.
-  A component's `forward` takes host operands and returns finished host values. A framework's own call metadata is checked in the Python package before it.
+  `Diffusion` validates, stages, and places a multi-component pipeline whose component views retain the shared owner.
+  A component's `forward` takes the device and `host::Dram` tensors and returns finished `host::Dram` tensors. The plugin checks its framework's own call metadata before it.
 
 #### Python surface
 
 The extension module of `furiosa-opt-python` is a 1:1 PyO3 projection of `furiosa-opt-models`.
 The crate packages the `furiosa_opt_models` wheel and generates its `.pyi` stubs, and its bindings add no abstraction beyond the FFI boundary.
-Python callers open a `Checkpoint`, validate a root in `Storage`, size and allocate `Cache`, move weights with `to_host` and `to_hbm`, and call `Hbm` roots directly.
+Python callers map a `Checkpoint`, validate a root with `from_checkpoint`, size and allocate `Cache`, move weights with `to_host` and `to_device`, and call `device.Dram` roots directly.
 
 ### Invariants
 
@@ -135,7 +136,7 @@ Each refusal happens at the earliest rung that can see it.
 | Rung | Refused | When |
 | --- | --- | --- |
 | Type | Mismatched composition or invalid typed Python usage | Compile or type check |
-| Construction | Unknown or unsupported architecture, options, or mismatched weights | `open`, `to_host`, `to_hbm` |
+| Construction | Unknown or unsupported architecture, options, or mismatched weights | `from_checkpoint`, `to_host`, `to_device` |
 | Runtime | Wrong memory (`TypeError`), invalid input or aliased `overwrite` (`ValueError`), unsupported capability (`NotImplementedError`), or device or poison failure (`RuntimeError`) | Each call |
 
 - Malformed files, byte-length mismatches, and duplicate tensor names are refused at open time.
@@ -171,11 +172,11 @@ This layer has no checkpoint I/O, weight loading, host staging, serving, or Pyth
 One model load and call, traced across the three layers. Every term used here is defined above.
 
 1. **Open.** `Checkpoint` maps the directory's tensors and config ([section 2](#checkpoint-and-two-stage-loading)). Malformed files and duplicate names are refused here, and no weight bytes are read.
-2. **Validate and size.** The registry resolves the config to a `Storage` root with zero bytes loaded.
+2. **Validate and size.** The registry resolves the config to a `host::Storage` root with zero bytes loaded.
    The root fixes the chip count and cache spec while HBM is still empty.
 3. **Allocate cache.** `Cache` reserves contiguous KV blocks in HBM, sized from step 2, before any weight arrives.
-4. **Stream weights.** Each leaf moves from `Storage` to `Hbm` through its kernel layout, one leaf at a time, with no host copy kept.
-5. **Forward.** A call passes a `Batch` of `Hbm` tensors and launches the `#[device]` entry of the tree ([section 3](#3-device-kernels)).
+4. **Stream weights.** Each leaf moves from `host::Storage` to `device::Dram` through its kernel layout, one leaf at a time, with no host copy kept.
+5. **Forward.** A call passes the device and a `Batch` of `device::Dram` tensors and launches the `#[device]` entry of the tree ([section 3](#3-device-kernels)).
    The call returns once the device accepts it, and buffer dependencies order later launches without host stalls.
 
 ## Enabling a model family

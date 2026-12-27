@@ -35,8 +35,8 @@ class EncoderModel:
 
     def __init__(
         self,
-        vision: engine.Vision[engine.Hbm] | None,
-        audio: engine.Audio[engine.Hbm] | None,
+        vision: engine.Vision[engine.device.Dram] | None,
+        audio: engine.Audio[engine.device.Dram] | None,
         device: engine.Device,
         adapter: Adapter,
     ) -> None:
@@ -49,19 +49,19 @@ class EncoderModel:
     @staticmethod
     def open(
         checkpoint: engine.Checkpoint,
-    ) -> tuple[engine.Vision[engine.Storage] | None, engine.Audio[engine.Storage] | None]:
-        """Open the vision and audio encoders supported by `checkpoint` in `Storage`."""
+    ) -> tuple[engine.Vision[engine.host.Storage] | None, engine.Audio[engine.host.Storage] | None]:
+        """The vision and audio encoders `checkpoint` supports, without reading a weight."""
         import furiosa_opt_models as engine
 
-        vision: engine.Vision[engine.Storage] | None = None
-        audio: engine.Audio[engine.Storage] | None = None
+        vision: engine.Vision[engine.host.Storage] | None = None
+        audio: engine.Audio[engine.host.Storage] | None = None
         error: NotImplementedError | None = None
         try:
-            vision = engine.Vision.open(checkpoint)
+            vision = engine.Vision.from_checkpoint(checkpoint)
         except NotImplementedError as err:
             error = err
         try:
-            audio = engine.Audio.open(checkpoint)
+            audio = engine.Audio.from_checkpoint(checkpoint)
         except NotImplementedError as err:
             error = error or err
         if vision is None and audio is None:
@@ -84,11 +84,10 @@ class EncoderModel:
             raise NotImplementedError("the loaded encoder has no audio capability")
         if not isinstance(self.adapter, AudioAdapter):
             raise NotImplementedError("the SGLang adapter cannot prepare audio inputs")
-        clips = [
-            self.adapter.prepare_audio(item, self.audio.input_width, self.device) for item in items
-        ]
-        rows = self.audio.forward(clips)
-        return _host_rows(rows, self.audio.output_width)
+        spec = self.audio.spec
+        clips = [self.adapter.prepare_audio(item, spec.input, self.device) for item in items]
+        rows = self.audio.forward(self.device, clips)
+        return _host_rows(self.device, rows, spec.output)
 
     def _vision_feature(
         self,
@@ -99,14 +98,14 @@ class EncoderModel:
             raise NotImplementedError("the loaded encoder has no vision capability")
         if not isinstance(self.adapter, VisionAdapter):
             raise NotImplementedError("the SGLang adapter cannot prepare vision inputs")
+        spec = self.vision.spec
         images = [
-            self.adapter.prepare_vision(item, modality, self.vision.input_width, self.device)
-            for item in items
+            self.adapter.prepare_vision(item, modality, spec.input, self.device) for item in items
         ]
-        rows = self.vision.forward(images)
+        rows = self.vision.forward(self.device, images)
         # Engine returns one tensor per item; MMEncoder.slice_embedding checks
         # the flattened row count against preprocessing token_counts.
-        return _host_rows(rows, self.vision.output_width)
+        return _host_rows(self.device, rows, spec.output)
 
 
 def load_encoder_model(
@@ -139,8 +138,8 @@ def load_encoder_model(
     checkpoint = Location(directory, config).mapped()
     vision_storage, audio_storage = EncoderModel.open(checkpoint)
     device = engine.Device(engine.Placement.visible([int(device_config.gpu_id)], PES))
-    vision = vision_storage.to_hbm(device) if vision_storage is not None else None
-    audio = audio_storage.to_hbm(device) if audio_storage is not None else None
+    vision = vision_storage.to_device(device) if vision_storage is not None else None
+    audio = audio_storage.to_device(device) if audio_storage is not None else None
     return EncoderModel(vision, audio, device, adapter)
 
 
@@ -188,10 +187,12 @@ async def preprocess_media(
     return await original(preprocessor, items, modality)
 
 
-def _host_rows(rows: Sequence[engine.Tensor[engine.Hbm]], width: int) -> torch.Tensor:
+def _host_rows(
+    device: engine.Device, rows: Sequence[engine.Tensor[engine.device.Dram]], width: int
+) -> torch.Tensor:
     import furiosa_opt_models as engine
 
-    # Vision and Audio encoders guarantee BF16 [rows, output_width] tensors.
+    # Vision and Audio encoders guarantee BF16 [rows, width] tensors.
     parts = [(row.buffer, len(row.buffer), row.shape[0]) for row in rows]
     row_count = sum(rows for _, _, rows in parts)
     total_size = sum(size for _, size, _ in parts)
@@ -208,7 +209,7 @@ def _host_rows(rows: Sequence[engine.Tensor[engine.Hbm]], width: int) -> torch.T
         if size:
             target = host.slice(offset, size)
             host_slices.append(target)
-            transfers.append(buffer.to_host(target))
+            transfers.append(buffer.to_host(device, target))
         offset += size
 
     for transfer in transfers:

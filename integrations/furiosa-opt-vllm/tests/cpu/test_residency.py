@@ -11,10 +11,10 @@ from typing import cast
 import pytest
 
 import furiosa_opt_models as engine
-from furiosa_opt_models.speculative import DraftSession
 from furiosa_opt_vllm.admission import Draft
 from furiosa_opt_vllm.checkpoint import Location
 from furiosa_opt_vllm.decoder import Decoder
+from furiosa_opt_vllm.draft_session import DraftSession
 from furiosa_opt_vllm.drafting import Drafter, Drafting
 from furiosa_opt_vllm.residency import reload
 from furiosa_opt_vllm.runner import Runner
@@ -22,7 +22,7 @@ from furiosa_opt_vllm.selection import RejectionSampler, Speculation
 
 
 class Loaded:
-    """An HBM decoder a fake Storage model loaded; weakly referenced to see when it frees."""
+    """A root on the device that a fake stored one loaded; weakly referenced to see it free."""
 
 
 class Model:
@@ -30,7 +30,11 @@ class Model:
         self.fails = fails
         self.loads: list[Loaded] = []
 
-    def to_hbm(self, _device: object) -> Loaded:
+    @staticmethod
+    def from_checkpoint(source: SimpleNamespace, **_options: object) -> Model:
+        return source.model
+
+    def to_device(self, _device: object) -> Loaded:
         if self.fails:
             raise ValueError("draft weights cannot load")
         loaded = Loaded()
@@ -59,8 +63,8 @@ class Session:
 def decoder(model: Model, loaded: object, copy: object) -> Decoder:
     device = SimpleNamespace(synchronize=lambda: None)
     return Decoder(
-        cast("engine.Decoder[engine.Storage]", cast(object, model)),
-        cast("engine.Decoder[engine.Hbm]", loaded),
+        cast("engine.CausalLM[engine.host.Storage]", cast(object, model)),
+        cast("engine.CausalLM[engine.device.Dram]", loaded),
         {},
         cast(engine.Checkpoint, copy),
         cast(Location, cast(object, Files(model))),
@@ -69,14 +73,7 @@ def decoder(model: Model, loaded: object, copy: object) -> Decoder:
     )
 
 
-def runner(
-    monkeypatch: pytest.MonkeyPatch, *, draft_fails: bool
-) -> tuple[Runner, Drafter, Session, object, object]:
-    monkeypatch.setattr(
-        engine,
-        "Decoder",
-        SimpleNamespace(open=lambda source, **_options: cast(SimpleNamespace, source).model),
-    )
+def runner(*, draft_fails: bool) -> tuple[Runner, Drafter, Session, object, object]:
     target_copy, draft_copy = object(), object()
     target = decoder(Model(), object(), target_copy)
     drafter = Drafter(
@@ -87,7 +84,7 @@ def runner(
     session = Session()
     drafting = cast(Drafting, Drafting.__new__(Drafting))
     drafting.drafter = drafter
-    drafting.session = cast(DraftSession[str], cast(object, session))
+    drafting.session = cast(DraftSession, cast(object, session))
     run = SimpleNamespace(
         model=target,
         selection=Speculation(cast(RejectionSampler, cast(object, None)), drafting),
@@ -97,11 +94,9 @@ def runner(
     return cast(Runner, cast(object, run)), drafter, session, target_copy, draft_copy
 
 
-def test_releases_the_target_when_the_draft_fails_to_load(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_releases_the_target_when_the_draft_fails_to_load() -> None:
     """A failed draft load drops the target's new weights too, and both keep their copies."""
-    run, drafter, session, target_copy, draft_copy = runner(monkeypatch, draft_fails=True)
+    run, drafter, session, target_copy, draft_copy = runner(draft_fails=True)
     target_model = cast(Model, cast(object, run.model.model))
 
     with pytest.raises(ValueError, match="draft weights cannot load"):
@@ -120,9 +115,9 @@ def test_releases_the_target_when_the_draft_fails_to_load(
     assert freed() is None, "the target's new weights stay referenced after the failure"
 
 
-def test_forgets_held_prefixes_on_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_forgets_held_prefixes_on_reload() -> None:
     """The draft cache's prefixes were computed by the replaced weights, so a reload clears them."""
-    run, drafter, session, target_copy, draft_copy = runner(monkeypatch, draft_fails=False)
+    run, drafter, session, target_copy, draft_copy = runner(draft_fails=False)
 
     reload(run)
 

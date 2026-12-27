@@ -114,16 +114,19 @@ class Worker:
 
 @final
 class Host(OffloadingWorker):
-    """The host tier of `cache`, whose layers span `chips` chips: `chunks` chunks of `blocks` rows
-    of every layer, and the jobs that copy blocks between them."""
+    """The host tier of `cache`, which lies on `device`: `chunks` chunks of `blocks` rows of every
+    layer, and the jobs that copy blocks between them."""
 
-    def __init__(self, cache: engine.decoder.Cache, chips: int, chunks: int, blocks: int) -> None:
+    def __init__(
+        self, cache: engine.decoder.Cache, device: engine.Device, chunks: int, blocks: int
+    ) -> None:
+        self.device = device
         self.layers = cache.layers
         # Bytes one block of each layer takes on each chip.
         self.sizes = [len(layer) // cache.blocks for layer in self.layers]
-        self.chips = chips
+        self.chips = len(device.placement.chips)
         self.blocks = blocks
-        self.rows = [engine.HostBuffer(chunks * blocks * size * chips) for size in self.sizes]
+        self.rows = [engine.HostBuffer(chunks * blocks * size * self.chips) for size in self.sizes]
         self.jobs = Jobs()
 
     @override
@@ -131,14 +134,14 @@ class Host(OffloadingWorker):
         self, job_id: int, src_spec: GPULoadStoreSpec, dst_spec: LoadStoreSpec
     ) -> bool:
         pieces = self.pieces(src_spec, dst_spec)
-        transfers = (block.to_host(row) for block, row in pieces)
+        transfers = (block.to_host(self.device, row) for block, row in pieces)
         self.jobs.submit(job_id, transfers, sum(len(row) for _, row in pieces))
         return True
 
     @override
     def submit_load(self, job_id: int, src_spec: LoadStoreSpec, dst_spec: GPULoadStoreSpec) -> bool:
         pieces = self.pieces(dst_spec, src_spec)
-        transfers = (row.to_hbm(block) for block, row in pieces)
+        transfers = (row.to_device(self.device, block) for block, row in pieces)
         self.jobs.submit(job_id, transfers, sum(len(row) for _, row in pieces))
         return True
 
@@ -156,7 +159,7 @@ class Host(OffloadingWorker):
 
     def pieces(
         self, device: GPULoadStoreSpec, host: LoadStoreSpec
-    ) -> list[tuple[engine.HbmBuffer, engine.HostBuffer]]:
+    ) -> list[tuple[engine.DramBuffer, engine.HostBuffer]]:
         """Each layer's runs of the cache blocks that `device` names, beside the host rows `host`
         holds them in, in order: a group's first block takes its chunk's row of the block's index
         in the request."""

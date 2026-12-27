@@ -2,32 +2,31 @@
 
 from __future__ import annotations
 
-from functools import partial
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import torch
 from torch import nn
 from typing_extensions import override
 
-from furiosa_opt_models.diffusion.minimax_h3 import host_to_tensor, transformer_inputs
+import furiosa_opt_models as engine
 
-if TYPE_CHECKING:
-    import furiosa_opt_models as engine
+from .inputs import transformer_inputs
 
 
-host_to_torch = partial(
-    host_to_tensor,
-    from_numpy=torch.from_numpy,
-    from_bf16_bits=lambda value: value.view(torch.bfloat16),
-)
+def _to_torch(value: engine.Tensor[engine.host.Dram]) -> torch.Tensor:
+    """`value` as a PyTorch tensor over its host buffer, which it keeps alive."""
+    # The engine names its dtypes as PyTorch does, BF16 included, which NumPy lacks.
+    dtype = cast("torch.dtype", getattr(torch, value.dtype))
+    return torch.frombuffer(value.buffer, dtype=dtype).reshape(value.shape)
 
 
 class _EngineModule(nn.Module):
-    """Retain one native component and convert its owned results to framework tensors."""
+    """Retain one native component and the device its calls run on, which it does not hold."""
 
-    def __init__(self, component: object) -> None:
+    def __init__(self, component: object, device: engine.Device) -> None:
         super().__init__()
         self.component = component
+        self.engine_device = device
 
 
 class _TextEncoderModule(_EngineModule):
@@ -37,15 +36,17 @@ class _TextEncoderModule(_EngineModule):
             raise TypeError("text encoder requires one input_ids argument")
         if kwargs:
             raise NotImplementedError("Furiosa H3 text-to-video does not accept media inputs")
-        return host_to_torch(self.component.forward(args[0]))
+        component = cast("engine.diffusion.Text", self.component)
+        tokens = cast("list[int]", cast(torch.Tensor, args[0]).tolist())
+        return _to_torch(component.forward(self.engine_device, tokens))
 
     def encode_ids(self, input_ids: object, **media: object) -> object:
         return self.forward(input_ids, **media)
 
 
 class _VideoDecoderModule(_EngineModule):
-    def __init__(self, component: object, *, processor: object) -> None:
-        super().__init__(component)
+    def __init__(self, component: object, device: engine.Device, *, processor: object) -> None:
+        super().__init__(component, device)
         self.processor = processor
 
     def prepare_decoder_autocast_weights(self, dtype: torch.dtype) -> int:
@@ -65,7 +66,9 @@ class _VideoDecoderModule(_EngineModule):
         unsupported = sorted(set(kwargs) - {"frame_num", "process_image"})
         if unsupported:
             raise NotImplementedError(f"Furiosa H3 video decoder options {unsupported}")
-        return host_to_torch(self.component.forward(args[0], **kwargs))
+        component = cast("engine.diffusion.VideoVae", self.component)
+        latents = engine.Tensor.from_dlpack(args[0])
+        return _to_torch(component.forward(self.engine_device, latents, **kwargs))
 
     def decode_base(
         self, z: object, frame_num: int | None = None, process_image: bool = False, **kwargs: object
@@ -74,8 +77,8 @@ class _VideoDecoderModule(_EngineModule):
 
 
 class _AudioDecoderModule(_EngineModule):
-    def __init__(self, component: object, *, sample_rate: int) -> None:
-        super().__init__(component)
+    def __init__(self, component: object, device: engine.Device, *, sample_rate: int) -> None:
+        super().__init__(component, device)
         self.sample_rate = sample_rate
 
     @override
@@ -84,15 +87,17 @@ class _AudioDecoderModule(_EngineModule):
             raise TypeError("audio decoder requires one latents argument")
         if kwargs:
             raise NotImplementedError(f"Furiosa H3 audio decoder options {sorted(kwargs)}")
-        return host_to_torch(self.component.forward(args[0]))
+        component = cast("engine.diffusion.AudioVae", self.component)
+        latents = engine.Tensor.from_dlpack(args[0])
+        return _to_torch(component.forward(self.engine_device, latents))
 
     def decode(self, z: object) -> object:
         return self.forward(z)
 
 
 class _TransformerModule(_EngineModule):
-    def __init__(self, component: object) -> None:
-        super().__init__(component)
+    def __init__(self, component: object, device: engine.Device) -> None:
+        super().__init__(component, device)
         self._resolved_attention_backend = None
 
     @override
@@ -153,8 +158,8 @@ class _TransformerModule(_EngineModule):
             )
         call = {name: value for name, value in kwargs.items() if name in supported}
         component = cast("engine.diffusion.Denoiser", self.component)
-        host = component.forward(**transformer_inputs(**call))
-        return cast(tuple[torch.Tensor, torch.Tensor], host_to_torch(host))
+        video, audio = component.forward(self.engine_device, **transformer_inputs(**call))
+        return _to_torch(video), _to_torch(audio)
 
     def _resolve_attention_backend_once(self) -> None:
         """Tell native H3 metadata builders the engine owns all attention work."""
