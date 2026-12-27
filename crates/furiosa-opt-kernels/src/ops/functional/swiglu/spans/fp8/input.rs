@@ -1,5 +1,9 @@
 use super::*;
-use crate::ops::functional::vector::RowQuantize;
+use crate::ops::functional::vector::SMALLEST;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{
+    Along, Contramap, Dense, Everywhere, Finite, Fold, Map, Monoid, Ordered, Packets,
+};
 use core::marker::PhantomData;
 
 /// A gate or up panel's channel scales, fetched into the VRF of each row slice.
@@ -15,13 +19,11 @@ impl<'a, Intermediate: AxisName, Rows: AxisName, D: MaterializableScalar + Fetch
         context: &mut Device,
         scale: &'a Channels<Intermediate, Rows, D>,
     ) -> Self::Output {
-        context
-            .sub
-            .begin(scale.view())
-            .fetch::<m![{ Out<Intermediate> } / 8], m![{ Out<Intermediate> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Out<Intermediate> } / 8], m![{ Out<Intermediate> } % 8]>()
-            .to_vrf()
+        Contramap::<
+            ChannelScale<Intermediate, Rows>,
+            Ordered<Packets<m![{ Out<Intermediate> } / 8], m![{ Out<Intermediate> } % 8]>, Sub>,
+        >::new()
+        .forward(context, scale.view())
     }
 }
 
@@ -32,26 +34,17 @@ impl<'a, Hidden: AxisName, Rows: AxisName> Module<&'a Owned<Hidden, Rows>> for I
     type Output = Scales<Rows>;
 
     fn forward(&self, context: &mut Device, rows: &'a Owned<Hidden, Rows>) -> Self::Output {
-        let mut scales: DmTensor<bf16, Chip, m![Rows / (Rows / 2)], m![1 # 256], Labels<Rows>> =
-            DmTensor::new();
-        context
-            .main
-            .begin(rows.view())
-            .fetch::<m![Rows % (Rows / 2), Hidden % 16 / 8], m![Hidden % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Rows % (Rows / 2), Hidden % 16 / 8], m![Hidden % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % (Rows / 2), Hidden % 16 / 4], m![Hidden % 4]>()
-            .vector_row_scale::<Hidden, m![Rows % (Rows / 2)]>()
-            .vector_inter_slice_reduce::<m![1 # 256], m![Rows % (Rows / 2)]>(
-                InterSliceReduceOpF32::Max,
-            )
-            .vector_final()
-            .cast::<bf16, m![1 # 16]>()
-            .transpose::<m![Rows % (Rows / 2) / 4], m![Rows % 4 # 16]>()
-            .commit_trim::<m![Rows % 4]>()
-            .commit_view(scales.view_mut());
+        type Order<Hidden, Rows> = Packets<m![Rows % (Rows / 2), Hidden % 16 / 8], m![Hidden % 8]>;
+        let scales = Fold::<
+            { Monoid::Max },
+            DmTensor<bf16, Chip, m![Rows / (Rows / 2)], m![1 # 256], Labels<Rows>>,
+            Along<Hidden, Order<Hidden, Rows>, m![Rows % (Rows / 2)], Dense, Everywhere>,
+        >::on(
+            Main,
+            |x| x.narrow().magnitude(),
+            |largest| largest.div(<f8e4m3 as Finite>::LARGEST).pad().max(SMALLEST),
+        )
+        .forward(&mut *context, rows.view());
         let mut stored: Scales<Rows> = HbmTensor::new();
         // SAFETY: the stored labels preserve the row order consumed by each gate/up wave.
         let labelled = unsafe {
@@ -81,13 +74,11 @@ impl<'i, Intermediate: AxisName, Rows: AxisName, S: M, D: MaterializableScalar +
         context: &mut Device,
         scales: DmTensorView<'i, D, Chip, Cluster<Intermediate>, S, m![Rows % (Rows / 8)]>,
     ) -> Self::Output {
-        context
-            .sub
-            .begin(scales)
-            .fetch::<m![Rows % (Rows / 8) / 8], m![Rows % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Rows % (Rows / 8) / 8], m![Rows % 8]>()
-            .to_vrf()
+        Contramap::<
+            VrfTensor<f32, Chip, Cluster<Intermediate>, S, m![Rows % (Rows / 8)]>,
+            Ordered<Packets<m![Rows % (Rows / 8) / 8], m![Rows % 8]>, Sub>,
+        >::new()
+        .forward(context, scales)
     }
 }
 
@@ -214,10 +205,15 @@ impl<
         context: &mut Device,
         (scales, wave): (&'a InDm<Hidden, Intermediate, Rows, D>, usize),
     ) -> Self::Output {
-        context.sub.begin(scales.view().tile::<m![Rows % (Rows / 8) / 16], 1,
-            m![Rows % (Rows / 8) / 16 = 1 # (Rows / 128), Rows % 16]>(wave))
-            .fetch::<m![Rows % 16 / 8], m![Rows % 8]>().fetch_cast::<f32>()
-            .collect::<m![Rows % 16 / 8], m![Rows % 8]>().to_vrf()
+        Contramap::<
+            TileScale<Hidden, Intermediate, Rows>,
+            Ordered<Packets<m![Rows % 16 / 8], m![Rows % 8]>, Sub>,
+        >::new()
+        .forward(
+            context,
+            scales.view().tile::<m![Rows % (Rows / 8) / 16], 1,
+                m![Rows % (Rows / 8) / 16 = 1 # (Rows / 128), Rows % 16]>(wave),
+        )
     }
 }
 
@@ -242,20 +238,22 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
             &'a mut Input<Hidden, Intermediate, Rows>,
         ),
     ) {
-        context.main.begin(input.view())
-            .fetch::<m![Hidden / 1024, Rows % 16, Hidden % 32 / 8], m![Hidden % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Hidden / 1024, Rows % 16, Hidden % 32 / 8], m![Hidden % 8]>()
-            .vector_init().vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Hidden / 1024, Rows % 16, Hidden % 32 / 4], m![Hidden % 4]>()
-            .vector_quantize::<
-                m![Hidden / 1024, Rows % 16, Hidden % 32 / 8],
-                m![Hidden % 8],
-                _,
-            >(scale)
-            .commit_view(output.view_mut().tile::<m![Rows % (Rows / 8) / 16], 1,
-                m![Hidden / 1024, Rows % (Rows / 8) / 16 = 1 #{!} (Rows / 128),
-                    Rows % 16, Hidden % 32]>(wave));
+        type Place<Hidden, Rows> = m![
+            Hidden / 1024, Rows % (Rows / 8) / 16 = 1 #{!} (Rows / 128), Rows % 16, Hidden % 32
+        ];
+        Map::<
+            DmTensor<f8e4m3, Chip, Cluster<Intermediate>, _, Place<Hidden, Rows>>,
+            Packets<m![Hidden / 1024, Rows % 16, Hidden % 32 / 8], m![Hidden % 8]>,
+        >::on(Main, |x| x.narrow().div(scale).widen())
+        .forward(
+            context,
+            (
+                input.view(),
+                output
+                    .view_mut()
+                    .tile::<m![Rows % (Rows / 8) / 16], 1, Place<Hidden, Rows>>(wave),
+            ),
+        );
     }
 }
 
@@ -272,19 +270,37 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
         context: &mut Device,
         (input, (panel, wave)): (&'a Input<Hidden, Intermediate, Rows>, (usize, usize)),
     ) -> Self::Output {
-        context.sub.begin(input.view()
-            .tile::<
-                m![Hidden / 1024],
-                1,
-                m![Hidden / 1024 = 1 # (Hidden / 1024), Rows % (Rows / 8), Hidden % 32],
-            >(panel)
-            .tile::<m![Rows % (Rows / 8) / 16], 1, m![Hidden / 1024 = 1 # (Hidden / 1024),
-                Rows % (Rows / 8) / 16 = 1 # (Rows / 128), Rows % 16, Hidden % 32]>(wave))
-            .fetch::<m![Rows % 8, Rows % 16 / 8], m![Hidden % 32]>()
-            .switch::<Partition<Hidden, Intermediate>,
-                m![Rows % 8, Rows % 16 / 8, Hidden % 128 / 32, Rows / (Rows / 8)]>(
-                SwitchConfig::TransposedBroadcast1 { slice1: 8, slice0: 32 })
-            .collect::<m![Rows % 8, Rows % 16 / 8, Hidden % 128 / 32, Rows / (Rows / 8)],
-                m![Hidden % 32]>().to_trf()
+        let route = SwitchConfig::TransposedBroadcast1 {
+            slice1: 8,
+            slice0: 32,
+        };
+        Contramap::<
+            Lanes<Hidden, Intermediate, Rows>,
+            Ordered<
+                Packets<
+                    m![Rows % 8, Rows % 16 / 8, Hidden % 128 / 32, Rows / (Rows / 8)],
+                    m![Hidden % 32],
+                    m![Hidden % 32],
+                    m![Rows % 8, Rows % 16 / 8],
+                >,
+                Sub,
+            >,
+        >::new()
+        .forward(
+            context,
+            (
+                input.view()
+                    .tile::<
+                        m![Hidden / 1024],
+                        1,
+                        m![Hidden / 1024 = 1 # (Hidden / 1024), Rows % (Rows / 8), Hidden % 32],
+                    >(panel)
+                    .tile::<m![Rows % (Rows / 8) / 16], 1, m![
+                        Hidden / 1024 = 1 # (Hidden / 1024),
+                        Rows % (Rows / 8) / 16 = 1 # (Rows / 128), Rows % 16, Hidden % 32
+                    ]>(wave),
+                route,
+            ),
+        )
     }
 }

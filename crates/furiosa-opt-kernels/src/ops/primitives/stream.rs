@@ -375,6 +375,19 @@ impl<
         )
     }
 
+    /// The absolute value, on the units of the arithmetic: the root of the square.
+    pub fn magnitude(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Fresh, ORDER> {
+        Lanes(
+            self.0
+                .vector_fp_binary_with_mode(
+                    FpBinaryOp::MulF(FpMulAlu::Mul0),
+                    BinaryArgMode::Mode00,
+                    0.0f32,
+                )
+                .vector_fp_unary(FpUnaryOp::Sqrt),
+        )
+    }
+
     /// `self * sigmoid(self)`.
     pub fn silu(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Spent, ORDER> {
         Lanes(
@@ -1111,10 +1124,10 @@ impl<
         ORDER,
         { Way8 },
     > {
-        Lanes(
-            self.0
-                .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(!(1 << SIGN))),
-        )
+        Lanes(self.0.vector_logic(
+            LogicBinaryOpF32::BitAnd,
+            const { f32::from_bits(i32::MAX as u32) },
+        ))
     }
 }
 

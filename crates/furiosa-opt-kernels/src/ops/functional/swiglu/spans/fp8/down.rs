@@ -1,6 +1,8 @@
 use super::*;
 use crate::Begin;
 use crate::ops::functional::normalization::span;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{Contramap, Map, Ordered, Packets, Prefix};
 use crate::tensor::axis;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
@@ -18,13 +20,11 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
         context: &mut Device,
         scales: &'a Scale<Hidden, Intermediate, Rows>,
     ) -> Self::Output {
-        context
-            .sub
-            .begin(scales.view())
-            .fetch::<m![{ Groups<Rows> }], m![{ RowLanes<Rows> }]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Groups<Rows> }], m![{ RowLanes<Rows> }]>()
-            .to_vrf()
+        Contramap::<
+            PanelScale<Hidden, Intermediate, Rows>,
+            Ordered<Packets<m![{ Groups<Rows> }], m![{ RowLanes<Rows> }]>, Sub>,
+        >::new()
+        .forward(context, scales.view())
     }
 }
 
@@ -67,24 +67,27 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
         >,
                           quarters: usize|
          -> Operand<Hidden, Intermediate, Rows, Batch<Rows>, WAVE> {
-            context
-                .sub
-                .begin(product)
-                .fetch::<m![
+            type Order<Intermediate, Rows> = Packets<
+                m![
                     { RowLanes<Rows> },
                     { Batch<Rows> } % { WAVE } / 32,
                     { Batch<Rows> } / { WAVE },
                     Rows % 32 / 8,
                     Intermediate % 64 / 32
-                ], m![Intermediate % 32]>()
-                .collect::<m![
-                    { RowLanes<Rows> },
-                    { Batch<Rows> } % { WAVE } / 32,
-                    { Batch<Rows> } / { WAVE },
-                    Rows % 32 / 8,
-                    Intermediate % 64 / 32
-                ], m![Intermediate % 32]>()
-                .to_trf_prefix::<m![{ Batch<Rows> } % { WAVE } / 32], _, _>(quarters)
+                ],
+                m![Intermediate % 32],
+            >;
+            Contramap::<
+                Operand<Hidden, Intermediate, Rows, Batch<Rows>, WAVE>,
+                Ordered<Order<Intermediate, Rows>, Sub>,
+            >::new()
+            .forward(
+                context,
+                (
+                    product,
+                    Prefix::<m![{ Batch<Rows> } % { WAVE } / 32]>::new(quarters),
+                ),
+            )
         };
         let project = |context: &mut Device,
                        (weight, lanes): (
@@ -235,23 +238,19 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
         (partial, (row, channel), groups): Scaled<'a, Hidden, Intermediate, Rows>,
     ) -> Self::Output {
         let mut output: Partial<Hidden, Intermediate, Rows> = DmTensor::new();
-        context.main.begin(partial.view())
-            .fetch::<m![{ Groups<Rows> }, { RowLanes<Rows> }, Hidden % 16 / 8], m![Hidden % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Groups<Rows> }, { RowLanes<Rows> }, Hidden % 16 / 8], m![Hidden % 8]>()
-            .vector_init().vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Groups<Rows> }, { RowLanes<Rows> }, Hidden % 16 / 4],
-                m![Hidden % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), row)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), channel)
-            .vector_widen_concat::<
-                m![{ Groups<Rows> }, { RowLanes<Rows> }, Hidden % 16 / 8],
-                m![Hidden % 8],
-            >()
-            .vector_final().cast::<bf16, m![Hidden % 8 # 16]>().commit_trim::<m![Hidden % 8]>()
-            .commit_prefix::<m![{ Groups<Rows> }], _, _>(output.view_mut(), groups);
+        type Order<Hidden, Rows> =
+            Packets<m![{ Groups<Rows> }, { RowLanes<Rows> }, Hidden % 16 / 8], m![Hidden % 8]>;
+        Map::<Partial<Hidden, Intermediate, Rows>, Order<Hidden, Rows>>::on(Main, |x| {
+            x.narrow().mul(row).mul1(channel).widen()
+        })
+        .forward(
+            context,
+            (
+                partial.view(),
+                output.view_mut(),
+                Prefix::<m![{ Groups<Rows> }]>::new(groups),
+            ),
+        );
         output
     }
 }
@@ -796,12 +795,11 @@ fn projected<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>(
     ),
     (live, rows): (usize, usize),
 ) -> Exchange<Hidden, Intermediate, Rows> {
-    let channels: ChannelScales<Hidden, Intermediate> = context
-        .sub
-        .begin(down.view())
-        .fetch::<m![Hidden % 16 / 8], m![Hidden % 8]>()
-        .collect::<m![Hidden % 16 / 8], m![Hidden % 8]>()
-        .to_vrf();
+    let channels = Contramap::<
+        ChannelScales<Hidden, Intermediate>,
+        Ordered<Packets<m![Hidden % 16 / 8], m![Hidden % 8]>, Sub>,
+    >::new()
+    .forward(&mut *context, down.view());
     let groups = (rows + 7) / 8;
     let project = |context: &mut Device,
                    (weight, (product, mut activation, mut scale)): (

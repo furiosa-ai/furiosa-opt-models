@@ -1,4 +1,6 @@
 use super::*;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, Prefix, ZipWith};
 
 /// Short contractions retain the eight normalization row owners but only their first
 /// eight local rows: a 64-row, 8 KiB operand rather than a 128-row, 16 KiB operand.
@@ -162,37 +164,42 @@ impl<'a, Intermediate: AxisName, Rows: AxisName> Module<Terms<'a, Intermediate, 
             Slice<Intermediate, Rows>,
             m![Rows % (Rows / 8), { Out<Intermediate> }],
         > = DmTensor::new();
-        context.main.begin_interleaved::<Side, _, _, _, _, _>(
-            side(left, term), side(right, term))
-            .fetch::<m![Rows % (Rows / 8), Side, { Out<Intermediate> } / 8],
-                m![{ Out<Intermediate> } % 8]>().fetch_cast::<f32>()
-            .collect::<m![Rows % (Rows / 8), Side, { Out<Intermediate> } / 8],
-                m![{ Out<Intermediate> } % 8]>()
-            .vector_init().vector_intra_slice_unzip::<Side,
-                m![Rows % (Rows / 8), { Out<Intermediate> } / 8]>()
-            .vector_clip_zip(ClipBinaryOpF32::Add).vector_final()
-            .commit_trim::<m![{ Out<Intermediate> } % 8]>()
-            .commit_prefix::<m![Rows % (Rows / 8)], _, _>(sum.view_mut(), live);
+        type Order<Intermediate, Rows> = Packets<
+            m![Rows % (Rows / 8), { Out<Intermediate> } / 8],
+            m![{ Out<Intermediate> } % 8],
+        >;
+        ZipWith::<
+            DmTensor<
+                f32,
+                Chip,
+                Cluster<Intermediate>,
+                Slice<Intermediate, Rows>,
+                m![Rows % (Rows / 8), { Out<Intermediate> }],
+            >,
+            Interleave<m![Rows % (Rows / 8)], m![{ Out<Intermediate> } / 8]>,
+        >::eights(Main, |sides, ()| sides.zip_add())
+        .forward(
+            &mut *context,
+            (
+                side(left, term),
+                side(right, term),
+                (),
+                sum.view_mut(),
+                Prefix::<m![Rows % (Rows / 8)]>::new(live),
+            ),
+        );
         let mut output: Projection<Intermediate, Rows> = DmTensor::new();
-        context.main.begin(sum.view())
-            .fetch::<
-                m![Rows % (Rows / 8), { Out<Intermediate> } / 8],
-                m![{ Out<Intermediate> } % 8],
-            >()
-            .collect::<
-                m![Rows % (Rows / 8), { Out<Intermediate> } / 8],
-                m![{ Out<Intermediate> } % 8],
-            >()
-            .vector_init().vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % (Rows / 8), { Out<Intermediate> } / 4],
-                m![{ Out<Intermediate> } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), row)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), channel)
-            .vector_widen_concat::<m![Rows % (Rows / 8), { Out<Intermediate> } / 8],
-                m![{ Out<Intermediate> } % 8]>()
-            .vector_final().cast::<bf16, m![{ Out<Intermediate> } % 8 # 16]>()
-            .commit_trim::<m![{ Out<Intermediate> } % 8]>()
-            .commit_prefix::<m![Rows % (Rows / 8)], _, _>(output.view_mut(), live);
+        Map::<Projection<Intermediate, Rows>, Order<Intermediate, Rows>>::on(Main, |sum| {
+            sum.narrow().mul(row).mul1(channel).widen()
+        })
+        .forward(
+            context,
+            (
+                sum.view(),
+                output.view_mut(),
+                Prefix::<m![Rows % (Rows / 8)]>::new(live),
+            ),
+        );
         output
     }
 }
@@ -313,12 +320,25 @@ fn compact_lanes<H: AxisName, I: AxisName, R: AxisName>(
     input: &Input<H, I, R>,
     panel: usize,
 ) -> CompactLanes<H, I, R> {
-    context.sub.begin(input.view()
-        .tile::<m![H / 1024],1,m![H / 1024 = 1 # (H / 1024), R % (R / 8), H % 32]>(panel)
-        .tile::<m![R % (R / 8) / 8],1,
-            m![H / 1024 = 1 # (H / 1024), R % (R / 8) / 8 = 1 # (R / 64), R % 8, H % 32]>(0))
-        .fetch::<m![R % 8],m![H % 32]>()
-        .switch::<Partition<H,I>,m![R % 8,H % 128 / 32,R / (R / 8)]>(
-            SwitchConfig::TransposedBroadcast1 {slice1:8,slice0:32})
-        .collect::<m![R % 8,H % 128 / 32,R / (R / 8)],m![H % 32]>().to_trf()
+    let route = SwitchConfig::TransposedBroadcast1 {
+        slice1: 8,
+        slice0: 32,
+    };
+    Contramap::<
+        CompactLanes<H, I, R>,
+        Ordered<
+            Packets<m![R % 8, H % 128 / 32, R / (R / 8)], m![H % 32], m![H % 32], m![R % 8]>,
+            Sub,
+        >,
+    >::new()
+    .forward(
+        context,
+        (
+            input.view()
+                .tile::<m![H / 1024],1,m![H / 1024 = 1 # (H / 1024), R % (R / 8), H % 32]>(panel)
+                .tile::<m![R % (R / 8) / 8],1,
+                    m![H / 1024 = 1 # (H / 1024), R % (R / 8) / 8 = 1 # (R / 64), R % 8, H % 32]>(0),
+            route,
+        ),
+    )
 }

@@ -5,6 +5,8 @@
 use super::*;
 use super::{channel_compute as compute, channel_down as down};
 use crate::ops::functional::vector::{self, Quantization};
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{Contramap, Fold, Monoid, Ordered, Packets, Prefix, Slices};
 use crate::tensor::form::fp8::{Channel, Rows as StoredRows};
 use crate::tensor::live::Live;
 
@@ -252,13 +254,11 @@ pub(crate) fn project_down<H: AxisName, I: AxisName, R: AxisName, C: AxisName, F
     };
     let channel: DmTensor<bf16, Chip, Cluster<I>, m![H / 16], m![H % 16]> =
         weights.1.to_dm(&mut device.tdma);
-    let channel: down::ChannelScales<H, I> = device
-        .sub
-        .begin(channel.view())
-        .fetch::<m![H % 16 / 8], m![H % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![H % 16 / 8], m![H % 8]>()
-        .to_vrf();
+    let channel = Contramap::<
+        down::ChannelScales<H, I>,
+        Ordered<Packets<m![H % 16 / 8], m![H % 8]>, Sub>,
+    >::new()
+    .forward(&mut *device, channel.view());
     let (sum, mut front) = down::panels(
         device,
         first,
@@ -331,18 +331,19 @@ fn product_scales<I: AxisName, R: AxisName>(
         local.to_dm(&mut device.tdma);
     let mut reduced: DmTensor<f32, Chip, Cluster<I>, m![R / (R / 8), 1 # 32], m![R % (R / 8)]> =
         DmTensor::new();
-    device
-        .main
-        .begin(ordered.view())
-        .fetch::<m![R % (R / 8) / 8], m![R % 8]>()
-        .collect::<m![R % (R / 8) / 8], m![R % 8]>()
-        .vector_init()
-        .vector_inter_slice_reduce::<m![R / (R / 8), 1 # 32], m![R % (R / 8) / 8]>(
-            InterSliceReduceOpF32::Max,
-        )
-        .vector_final()
-        .commit_trim::<m![R % 8]>()
-        .commit_prefix::<m![R % (R / 8) / 8], _, _>(reduced.view_mut(), local_rows / 8);
+    Fold::<
+        { Monoid::Max },
+        DmTensor<f32, Chip, Cluster<I>, m![R / (R / 8), 1 # 32], m![R % (R / 8)]>,
+        Slices<Packets<m![R % (R / 8) / 8], m![R % 8]>>,
+    >::new(Main)
+    .forward(
+        &mut *device,
+        (
+            ordered.view(),
+            reduced.view_mut(),
+            Prefix::<m![R % (R / 8) / 8]>::new(local_rows / 8),
+        ),
+    );
     let local: TokenScales<I, R> = reduced.to_dm(&mut device.tdma);
     vector::cluster_max(device, &local, local_rows)
 }
@@ -354,12 +355,8 @@ fn product_scale_operand<I: AxisName, R: AxisName>(
     // owner before quantization; reinterpreting that padding would read unwritten scales.
     let broadcast: DmTensor<f32, Chip, Cluster<I>, Slice<I, R>, m![R % (R / 8)]> =
         scales.to_dm(&mut device.tdma);
-    device
-        .sub
-        .begin(broadcast.view())
-        .fetch::<m![R % (R / 8) / 8], m![R % 8]>()
-        .collect::<m![R % (R / 8) / 8], m![R % 8]>()
-        .to_vrf()
+    Contramap::<ProductScales<I, R>, Ordered<Packets<m![R % (R / 8) / 8], m![R % 8]>, Sub>>::new()
+        .forward(device, broadcast.view())
 }
 /// One of the first three 64-feature panels, or the final native 32-feature panel, of every
 /// intermediate owner. Each panel is staged once and reused across the span's live waves.
@@ -797,13 +794,11 @@ mod tests {
         let row: DownScales<H, I, R> = tokens.to_dm(&mut device.tdma);
         let channel: DmTensor<bf16, Chip, Cluster<I>, m![H / 16], m![H % 16]> =
             weight.1.to_dm(&mut device.tdma);
-        let channel: down::ChannelScales<H, I> = device
-            .sub
-            .begin(channel.view())
-            .fetch::<m![H % 16 / 8], m![H % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![H % 16 / 8], m![H % 8]>()
-            .to_vrf();
+        let channel = Contramap::<
+            down::ChannelScales<H, I>,
+            Ordered<Packets<m![H % 16 / 8], m![H % 8]>, Sub>,
+        >::new()
+        .forward(&mut *device, channel.view());
         let weight = down::<H, I, B>(device, weight, panel);
         // SAFETY: split the complete intermediate width into the same cluster and 224-feature
         // owner runs as the weights; the selected B-feature bands retain their original strides.
