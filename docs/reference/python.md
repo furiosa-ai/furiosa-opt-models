@@ -42,7 +42,7 @@ A model, tensor, cache or buffer does not keep its `Device`: every call and tran
 The root names what a call returns of each kept row: `CausalLM` its greedy token ID, `Decoder` its hidden values and `Classifier` its scores.
 `spec` holds the model's topology and limits in every memory.
 `replace` and `overwrite` take a `dict` of `host.Storage` or `host.Dram` tensors by checkpoint name, after the device when the model lies on one.
-`forward(device, cache, batch)`, or calling the model, returns its output once the device accepts the call; a transfer into an existing buffer or tensor and the batched `device.to_host(pairs)` / `device.to_device(pairs)` return a `Submitted` handle ([asynchronous calls](../serving/python.md#run-calls-asynchronously)).
+`forward(device, cache, batch)`, or calling the model, returns its output once the device accepts the call; a transfer into an existing buffer or tensor and the batched `device.to_host(pairs)` / `device.to_device(pairs)` / `device.copy(pairs)` return a `Submitted` handle ([asynchronous calls](../serving/python.md#run-calls-asynchronously)).
 
 ::: furiosa_opt_models.CausalLM
 

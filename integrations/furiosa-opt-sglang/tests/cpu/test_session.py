@@ -26,31 +26,35 @@ from furiosa_opt_sglang.speculative.session import DraftRequest, DraftSession
 
 BLOCKS = 32
 VOCABULARY = 5
-DEVICE = cast(engine.Device, object())
 
 
-@dataclass(frozen=True, slots=True)
-class DramBuffer:
-    """Host stand-in for the device buffer a gathered token operand starts from."""
+class Device:
+    """Copies between arrays that stand in for device buffers."""
 
-    device: object
-    size: int
+    def copy(self, pairs: Sequence[tuple[NDArray[np.int32], NDArray[np.int32]]]) -> None:
+        for source, target in pairs:
+            assert source.shape == target.shape
+            target[:] = source
+
+
+DEVICE = cast(engine.Device, cast(object, Device()))
 
 
 @dataclass(frozen=True, slots=True)
 class Tensor:
-    """Host stand-in for token tensors; it has no device or kernel behavior."""
+    """Host stand-in for token tensors, whose slices share its rows; it has no device or kernel
+    behavior."""
 
-    values: tuple[int, ...]
+    buffer: NDArray[np.int32]
 
     @staticmethod
     def from_dlpack(value: NDArray[np.int32]) -> Tensor:
-        return Tensor(tuple(int(item) for item in value))
+        return Tensor(value.copy())
 
     @staticmethod
-    def from_buffer(buffer: DramBuffer, shape: list[int], dtype: str) -> Tensor:
-        assert dtype == "int32" and shape == [buffer.size // 4]
-        return Tensor((-1,) * shape[0])
+    def from_buffer(buffer: NDArray[np.int32], shape: list[int], dtype: str) -> Tensor:
+        assert dtype == "int32" and shape == [buffer.size]
+        return Tensor(buffer)
 
     def to_device(self, device: object) -> Tensor:
         assert device is DEVICE
@@ -60,18 +64,11 @@ class Tensor:
         assert device is DEVICE
         return self
 
-    def splice(self, device: object, runs: Sequence[tuple[int, Tensor]]) -> Tensor:
-        assert device is DEVICE
-        values = list(self.values)
-        for offset, run in runs:
-            values[offset : offset + len(run.values)] = run.values
-        return Tensor(tuple(values))
-
     def numpy(self) -> NDArray[np.int32]:
-        return np.asarray(self.values, dtype=np.int32)
+        return self.buffer
 
     def __getitem__(self, rows: slice) -> Tensor:
-        return Tensor(self.values[rows])
+        return Tensor(self.buffer[rows])
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +160,7 @@ class Model:
 
     def forward(self, device: object, cache: Cache, batch: Batch) -> Tensor:
         assert device is DEVICE
-        tokens = batch.input.tokens.values
+        tokens = batch.input.tokens.buffer.tolist()
         assert all(0 <= token < VOCABULARY for token in tokens)
         assert sum(seq.len for seq in batch.sequences) == len(tokens) <= self.rows
         prompts = sum(seq.len > 1 for seq in batch.sequences)
@@ -185,7 +182,7 @@ class Model:
         for seq in batch.sequences:
             drafts.extend((tokens[start + row] + 1) % VOCABULARY for row in seq.keep)
             start += seq.len
-        return Tensor(tuple(drafts))
+        return Tensor(np.asarray(drafts, dtype=np.int32))
 
 
 @pytest.fixture
@@ -193,7 +190,8 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     """A host-only decoder call recorder; it does not model or execute an RNGD kernel."""
     fake = SimpleNamespace(
         Tensor=Tensor,
-        DramBuffer=DramBuffer,
+        # Rows no copy fills hold an ID the recorder refuses.
+        DramBuffer=lambda _device, size: np.full(size // 4, -1, dtype=np.int32),
         decoder=SimpleNamespace(
             Batch=Batch, Sequence=Seq, History=History, Slot=Slot, Input=Input, Cache=Cache
         ),

@@ -83,11 +83,13 @@ def gather(
     """The token operand of a call whose rows are `tokens`, one token each, already on `device`."""
     if len(tokens) == 1:
         return tokens[0]
-    # The runs cover every row, so the base needs no values of its own.
-    base = engine.Tensor.from_buffer(
+    joined = engine.Tensor.from_buffer(
         engine.DramBuffer(device, len(tokens) * np.int32().itemsize), [len(tokens)], "int32"
     )
-    return base.splice(device, list(enumerate(tokens)))
+    _ = device.copy(
+        [(token.buffer, joined[row : row + 1].buffer) for row, token in enumerate(tokens)]
+    )
+    return joined
 
 
 def budget(device: engine.Device, utilization: float) -> int:

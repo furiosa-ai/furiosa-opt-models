@@ -1,4 +1,4 @@
-//! Stored, host and device memory, and the submitted copies between the last two.
+//! Stored, host and device memory, and the submitted copies between and within the last two.
 
 use super::device::Device;
 use crate::Error;
@@ -379,8 +379,8 @@ impl HostBuffer {
     }
 }
 
-/// A submitted copy between host and device memory. It runs to its end whether or not anyone keeps
-/// this handle or asks it.
+/// A submitted copy between host and device memory, or within device memory. It runs to its end
+/// whether or not anyone keeps this handle or asks it.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 pub(crate) struct Submitted(Mutex<State>);

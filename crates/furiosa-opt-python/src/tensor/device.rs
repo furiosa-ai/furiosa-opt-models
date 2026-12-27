@@ -2,6 +2,7 @@
 
 use super::buffer::{DramBuffer, HostBuffer, Running, Submitted};
 use crate::Error;
+use furiosa_opt_models as models;
 use furiosa_opt_std::{ToPlacements, prelude};
 use pyo3::exceptions::{PyIndexError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -431,6 +432,54 @@ impl Device {
             })?,
         )
     }
+
+    /// Copy each `(source, target)` pair on this device as if in turn, without the host; return
+    /// once submitted.
+    ///
+    /// Raises:
+    ///     ValueError: A buffer lies on another device, a pair has unequal lengths or bytes that
+    ///         are not whole aligned 4-byte words, or a target overlaps its own source.
+    ///     NotImplementedError: The device has more than one chip.
+    ///     RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
+    ///         failure.
+    fn copy(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[tuple[DramBuffer, DramBuffer]]",
+            imports = ("collections.abc",)
+        ))]
+        pairs: Vec<(PyRef<'_, DramBuffer>, PyRef<'_, DramBuffer>)>,
+    ) -> PyResult<Submitted> {
+        if pairs.is_empty() {
+            return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
+        }
+        let mut items = pairs
+            .iter()
+            .map(|(source, target)| Ok((source.0.alias(..)?, target.0.alias(..)?)))
+            .collect::<Result<Vec<_>, prelude::Error>>()
+            .map_err(Error::from)?;
+        drop(pairs);
+        let copies = self
+            .run(py, |context| {
+                models::copy(
+                    &mut context.device,
+                    items.iter_mut().map(|(source, target)| (&*source, target)),
+                )?;
+                let copies = items.iter().map(|(_, target)| target.ready());
+                Ok::<_, models::Error>(copies.collect::<Vec<_>>())
+            })
+            .map_err(Error::from)?;
+        Submitted::new(
+            py,
+            Box::pin(async move {
+                for copy in copies {
+                    copy.await?;
+                }
+                Ok::<_, prelude::Error>(())
+            }),
+        )
+    }
 }
 
 fn host_owners(
@@ -484,6 +533,32 @@ pub(super) mod tests {
             scope.clear();
             result.unwrap();
         });
+    }
+
+    /// A batch copies rows between device tensors in place and its handle ends with the copies; no
+    /// pairs end at once, and unequal lengths are refused with `ValueError`.
+    #[test]
+    fn copies_rows_on_the_device() {
+        run_on_device(
+            c"
+source = engine.Tensor([7, 8, 9]).to_device(device)
+target = engine.Tensor([10, 20, 30, 40]).to_device(device)
+copies = device.copy([
+    (source[:2].buffer, target[1:3].buffer),
+    (source[2:].buffer, target[:1].buffer),
+])
+copies.wait()
+assert copies.done() and device.copy([]).done()
+assert target.to_host(device).numpy().tolist() == [9, 7, 8, 40]
+assert source.to_host(device).numpy().tolist() == [7, 8, 9]
+try:
+    device.copy([(source.buffer, target.buffer)])
+except ValueError as error:
+    assert str(error) == 'a copy of 12 bytes has a target of 16 bytes', error
+else:
+    raise AssertionError('a pair of unequal lengths must be refused')
+",
+        );
     }
 
     /// A thread in a diffusion call is refused another one until that call ends; other threads are

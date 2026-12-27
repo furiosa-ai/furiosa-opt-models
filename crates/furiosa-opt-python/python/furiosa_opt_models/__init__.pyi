@@ -670,6 +670,18 @@ class Device:
             RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
                 later failure.
         """
+    def copy(self, pairs: collections.abc.Sequence[tuple[DramBuffer, DramBuffer]]) -> Submitted:
+        r"""
+        Copy each `(source, target)` pair on this device as if in turn, without the host; return
+        once submitted.
+
+        Raises:
+            ValueError: A buffer lies on another device, a pair has unequal lengths or bytes that
+                are not whole aligned 4-byte words, or a target overlaps its own source.
+            NotImplementedError: The device has more than one chip.
+            RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
+                failure.
+        """
 
 @typing.final
 class Diffusion(typing.Generic[_M]):
@@ -913,8 +925,8 @@ class StorageBuffer:
 @typing.final
 class Submitted:
     r"""
-    A submitted copy between host and device memory. It runs to its end whether or not anyone keeps
-    this handle or asks it.
+    A submitted copy between host and device memory, or within device memory. It runs to its end
+    whether or not anyone keeps this handle or asks it.
     """
     def done(self) -> builtins.bool:
         r"""
@@ -1074,20 +1086,6 @@ class Tensor(typing.Generic[_M]):
             ValueError: `out` lies on another device, or has another shape or dtype.
             OSError: Reading a stored tensor fails.
             RuntimeError: The transfer fails.
-        """
-    def splice(
-        self, device: Device, runs: collections.abc.Sequence[tuple[int, Tensor[device.Dram]]]
-    ) -> Tensor[device.Dram]:
-        r"""
-        One-dimensional I32 values on `device` with `runs`, each the row it starts at and its I32
-        values, copied over them in turn; this tensor keeps its own values.
-
-        Raises:
-            TypeError: This tensor or a run is not in `device.Dram`.
-            ValueError: Values are not one-dimensional I32, a run passes the last row, or a tensor
-                lies on another device.
-            NotImplementedError: `device` has more than one chip.
-            RuntimeError: The device refuses the copies.
         """
     def __getitem__(self, rows: slice, /) -> Tensor[device.Dram]:
         r"""

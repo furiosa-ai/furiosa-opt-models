@@ -75,7 +75,7 @@ The second sequence appends `token` after the three positions the first call wro
 furiosa-opt-models cannot check what the block holds: `History.tokens` must count positions this sequence already wrote.
 `token` stays on the device, so the next call takes it without a copy to the host.
 
-A batch that mixes uploaded IDs with tokens still on the device joins them first: `ids.splice(device, [(row, token)])` returns `ids` with `token` copied over the rows from `row`, on a device of one chip.
+A batch that mixes uploaded IDs with tokens still on the device joins them first: `device.copy([(token.buffer, ids[row : row + 1].buffer)])` copies the one-row `token` over row `row` of `ids` in place, on a device of one chip.
 Embeddings in place of some rows go in the input instead, as `Input.mixed(ids, [EmbeddingOverride(row, embeddings)])`.
 
 ## Run calls asynchronously
@@ -83,7 +83,7 @@ Embeddings in place of some rows go in the input instead, as `Input.mixed(ids, [
 Allocating calls (`forward`, `to_host(device)`, `to_device(device)`) return their result directly once the device accepts the call, before the device finishes, as PyTorch and JAX calls do.
 Pass a `Tensor[device.Dram]` output straight to the next call; reading what `to_host(device)` returned waits for the calls that write it, `wait()` waits without a copy, and `device.synchronize()` waits for every call submitted before it.
 
-A transfer into an existing buffer or tensor (or a batched `device.to_host(pairs)` / `device.to_device(pairs)` copy), such as a host snapshot of a cache layer into a pre-allocated `HostBuffer`, returns a `Submitted` handle (`.done()`, `.wait()`) once submitted:
+A transfer into an existing buffer or tensor (or a batched `device.to_host(pairs)` / `device.to_device(pairs)` / `device.copy(pairs)` copy), such as a host snapshot of a cache layer into a pre-allocated `HostBuffer`, returns a `Submitted` handle (`.done()`, `.wait()`) once submitted:
 
 ```python
 layer = cache.layers[0]  # (1)!

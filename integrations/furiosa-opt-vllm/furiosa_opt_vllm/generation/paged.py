@@ -43,11 +43,14 @@ def operand(
     if len(fed) == len(ids):
         return gather([fed[row] for row in range(len(ids))], decoder.device)
     known = upload(ids, decoder.vocabulary, decoder.device)
-    if not fed:
-        return known
-    return known.splice(
-        decoder.device, [(row, output[index : index + 1]) for row, (output, index) in fed.items()]
-    )
+    if fed:
+        _ = decoder.device.copy(
+            [
+                (output[index : index + 1].buffer, known[row : row + 1].buffer)
+                for row, (output, index) in fed.items()
+            ]
+        )
+    return known
 
 
 def forward(

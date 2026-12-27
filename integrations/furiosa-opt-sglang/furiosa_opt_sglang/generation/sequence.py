@@ -97,7 +97,9 @@ def paged(
             ids = [0 if i in feed else inputs[i][offset] for i, offset in rows]
             tokens = upload(ids, decoder.vocabulary, device)
             if fed:
-                tokens = tokens.splice(device, fed)
+                _ = device.copy(
+                    [(token.buffer, tokens[row : row + 1].buffer) for row, token in fed]
+                )
         call = engine.decoder.Batch(engine.decoder.Input.ids(tokens), sequences)
         output = loaded.forward(device, storage, call)
         # --8<-- [end:forward]

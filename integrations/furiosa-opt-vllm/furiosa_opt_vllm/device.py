@@ -33,12 +33,16 @@ def gather(tokens: Sequence[Token], device: engine.Device) -> engine.Tensor[engi
     output, first = tokens[0]
     if all(other is output and row == first + offset for offset, (other, row) in enumerate(tokens)):
         return output[first : first + len(tokens)]
-    base = engine.Tensor.from_buffer(
+    joined = engine.Tensor.from_buffer(
         engine.DramBuffer(device, len(tokens) * 4), [len(tokens)], "int32"
     )
-    return base.splice(
-        device, [(offset, other[row : row + 1]) for offset, (other, row) in enumerate(tokens)]
+    _ = device.copy(
+        [
+            (other[row : row + 1].buffer, joined[offset : offset + 1].buffer)
+            for offset, (other, row) in enumerate(tokens)
+        ]
     )
+    return joined
 
 
 def read(

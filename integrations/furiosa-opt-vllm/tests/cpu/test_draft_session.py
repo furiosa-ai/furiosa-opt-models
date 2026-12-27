@@ -19,26 +19,38 @@ from furiosa_opt_vllm.draft_session import DraftRequest, DraftSession, validate_
 BLOCKS = 32
 VOCABULARY = 5
 MASK = 4
-NPU = cast(engine.Device, object())
 
 CausalLM: TypeAlias = engine.CausalLM[engine.device.Dram]
 Stored: TypeAlias = engine.CausalLM[engine.host.Storage]
 
 
+class Device:
+    """Copies between arrays that stand in for device buffers."""
+
+    def copy(self, pairs: Sequence[tuple[NDArray[np.int32], NDArray[np.int32]]]) -> None:
+        for source, target in pairs:
+            assert source.shape == target.shape
+            target[:] = source
+
+
+NPU = cast(engine.Device, cast(object, Device()))
+
+
 @dataclass(frozen=True, slots=True)
 class Tensor:
-    """Token IDs on the host, each operation checking the device it is given."""
+    """Token IDs on the host, each operation checking the device it is given; a slice shares its
+    rows."""
 
-    values: tuple[int, ...]
+    buffer: NDArray[np.int32]
 
     @staticmethod
     def from_dlpack(value: NDArray[np.int32]) -> Tensor:
-        return Tensor(tuple(value.tolist()))
+        return Tensor(value.copy())
 
     @staticmethod
-    def from_buffer(size: int, shape: list[int], dtype: str) -> Tensor:
-        assert dtype == "int32" and [size] == [4 * count for count in shape]
-        return Tensor((0,) * shape[0])
+    def from_buffer(buffer: NDArray[np.int32], shape: list[int], dtype: str) -> Tensor:
+        assert dtype == "int32" and shape == [buffer.size]
+        return Tensor(buffer)
 
     def to_device(self, npu: object) -> Tensor:
         assert npu is NPU
@@ -48,19 +60,11 @@ class Tensor:
         assert npu is NPU
         return self
 
-    def splice(self, npu: object, runs: Sequence[tuple[int, Tensor]]) -> Tensor:
-        assert npu is NPU
-        values = list(self.values)
-        for start, run in runs:
-            values[start : start + len(run.values)] = run.values
-        assert len(values) == len(self.values)
-        return Tensor(tuple(values))
-
     def numpy(self) -> NDArray[np.int32]:
-        return np.asarray(self.values, dtype=np.int32)
+        return self.buffer
 
     def __getitem__(self, rows: slice) -> Tensor:
-        return Tensor(self.values[rows])
+        return Tensor(self.buffer[rows])
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +118,7 @@ class Model:
 
     def forward(self, npu: object, cache: SimpleNamespace, batch: Batch) -> Tensor:
         assert npu is NPU
-        tokens = batch.input.values
+        tokens = batch.input.buffer.tolist()
         assert sum(row.len for row in batch.sequences) == len(tokens) <= self.rows
         prompts = sum(row.len > 1 for row in batch.sequences)
         assert self.prompt_slots is None or prompts <= self.prompt_slots
@@ -138,7 +142,7 @@ class Model:
             kept = own[-1:] if row.keep == engine.decoder.Keep.LAST else [own[i] for i in row.keep]
             selected += [(token + 1) % VOCABULARY for token in kept]
             start += row.len
-        return Tensor(tuple(selected))
+        return Tensor(np.asarray(selected, dtype=np.int32))
 
 
 @pytest.fixture
@@ -146,7 +150,7 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     """A recorder, in a session module whose engine is these stand-ins."""
     fake = SimpleNamespace(
         Tensor=Tensor,
-        DramBuffer=lambda _npu, size: size,
+        DramBuffer=lambda _npu, size: np.zeros(size // 4, dtype=np.int32),
         decoder=SimpleNamespace(
             Batch=Batch,
             Sequence=Row,

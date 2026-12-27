@@ -3,16 +3,17 @@
 //! A framework copies inputs to the device before a call and reads results back after it. A
 //! `StorageBuffer` holds a checkpoint's bytes, a `HostBuffer` host bytes and a `DramBuffer` device
 //! bytes; `to_device` and `to_host` copy between the last two, returning a new buffer or a
-//! `Submitted` handle for in-place copies. A `Tensor` gives such bytes a shape and a dtype. For
-//! example, `Tensor.from_dlpack(rows).to_device(device)` copies a PyTorch tensor to `device`.
+//! `Submitted` handle for in-place copies, and `Device.copy` copies within the last. A `Tensor`
+//! gives such bytes a shape and a dtype. For example, `Tensor.from_dlpack(rows).to_device(device)`
+//! copies a PyTorch tensor to `device`.
 //! Device memory belongs to one `Device`, and a transfer refuses that of another.
 //!
 //! The device runs a call's launches after those of the calls submitted before it, and after the
 //! copies submitted before it on their bytes. A copy runs after the earlier calls and copies that
 //! write its bytes, through whichever tensor, slice or buffer names them, and also after those
-//! that read the bytes it writes. A copy of pinned `HostBuffer` memory may return before it ends;
-//! `Submitted.wait`, every other copy, `Tensor.wait` and `Device.synchronize` wait for the
-//! device, and nothing else waits for a launch.
+//! that read the bytes it writes. A copy of pinned `HostBuffer` memory or within device memory may
+//! return before it ends; `Submitted.wait`, every other copy, `Tensor.wait` and
+//! `Device.synchronize` wait for the device, and nothing else waits for a launch.
 
 use super::Error;
 use buffer::Running;
@@ -417,37 +418,6 @@ impl Tensor {
         let placed = Self::view(&buffer, 0..size, shape.to_vec(), dtype)?;
         let _ = host.submit_to_device(py, device, placed.as_device()?)?;
         placed.into_py_any(py)
-    }
-
-    /// One-dimensional I32 values on `device` with `runs`, each the row it starts at and its I32
-    /// values, copied over them in turn; this tensor keeps its own values.
-    ///
-    /// Raises:
-    ///     TypeError: This tensor or a run is not in `device.Dram`.
-    ///     ValueError: Values are not one-dimensional I32, a run passes the last row, or a tensor
-    ///         lies on another device.
-    ///     NotImplementedError: `device` has more than one chip.
-    ///     RuntimeError: The device refuses the copies.
-    #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
-    fn splice(
-        &self,
-        py: Python<'_>,
-        device: &Device,
-        #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[int, Tensor[device.Dram]]]",
-            imports = ("collections.abc",)
-        ))]
-        runs: Vec<(usize, PyRef<'_, Tensor>)>,
-    ) -> Result<Self, Error> {
-        let values = self.as_device()?;
-        let runs = runs
-            .iter()
-            .map(|(offset, run)| Ok((*offset, run.as_device()?.clone())))
-            .collect::<PyResult<Vec<_>>>()?;
-        let spliced = device.run(py, |Context { device, runtime }| {
-            runtime.block_on(values.splice(device, &runs))
-        })?;
-        Ok(Self::from_device(spliced))
     }
 
     /// The rows `start:stop` of a device tensor's leading axis, sharing storage.
@@ -917,26 +887,6 @@ for call, reason in (
         assert str(error) == reason, error
     else:
         raise AssertionError(reason)
-",
-        );
-    }
-
-    /// Spliced runs replace the rows they cover and leave their source unchanged; a run past the
-    /// last row is refused with `ValueError`.
-    #[test]
-    fn splices_runs_of_rows() {
-        run_on_device(
-            c"
-source = engine.Tensor([10, 20, 30, 40]).to_device(device)
-run = engine.Tensor([7, 8]).to_device(device)
-assert source.splice(device, [(1, run)]).to_host(device).numpy().tolist() == [10, 7, 8, 40]
-assert source.to_host(device).numpy().tolist() == [10, 20, 30, 40]
-try:
-    source.splice(device, [(3, run)])
-except ValueError:
-    pass
-else:
-    raise AssertionError('a run past the last row must be refused')
 ",
         );
     }

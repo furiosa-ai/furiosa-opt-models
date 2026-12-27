@@ -15,7 +15,7 @@ use std::io;
 use std::ops::{Range, RangeBounds};
 use std::sync::Arc;
 
-use furiosa_opt_kernels::ops::index::copy;
+use furiosa_opt_kernels::ops::index;
 use furiosa_opt_kernels::tensor::memory;
 use furiosa_opt_std::prelude::{
     self, Device, HbmBuffer, HbmTensor, HostTensor, M, MaterializableScalar, Pair, Scalar, bf16,
@@ -541,55 +541,67 @@ impl Tensor<device::Dram> {
         let host = HostBuffer::new(prelude::HostBuffer::from(host));
         Tensor::<host::Dram>::new(host, self.shape.clone(), self.dtype)
     }
+}
 
-    /// One-dimensional I32 values on `device` with `runs`, each the row it starts at and its I32
-    /// values, copied over them in turn; this tensor keeps its own values.
-    pub async fn splice(&self, device: &mut Device, runs: &[(usize, Self)]) -> Result<Self, Error> {
-        let counted = |values: &Self| match (values.dtype, values.shape()) {
-            (Dtype::I32, &[count]) if count > 0 => Ok(count),
-            (dtype, shape) => Err(Error::InvalidInput(format!(
-                "spliced values are non-empty one-dimensional I32, not {dtype} {shape:?}"
-            ))),
-        };
-        let rows = counted(self)?;
-        let mut spans: Vec<Range<usize>> = Vec::with_capacity(runs.len());
-        for (offset, run) in runs {
-            let count = counted(run)?;
-            let end = offset
-                .checked_add(count)
-                .filter(|&end| end <= rows)
-                .ok_or_else(|| {
-                    Error::InvalidInput(format!(
-                        "{count} values spliced at {offset} pass the {rows} values"
-                    ))
-                })?;
-            spans.push(*offset..end);
-        }
-        if device.topology().chips != 1 {
-            return Err(Error::Unsupported {
-                name: "splice".into(),
-                reason: "values are spliced on one chip".into(),
-            });
-        }
-
-        let mut buffer = HbmBuffer::alloc(device, self.buffer.size()).map_err(device_error)?;
-        copy(device, [(&self.buffer, &mut buffer)])?;
-        let word = size_of::<i32>();
-        let mut targets = spans
-            .iter()
-            .map(|span| buffer.alias(span.start * word..span.end * word))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(device_error)?;
-        let mut pairs = runs.iter().map(|(_, run)| &run.buffer).zip(&mut targets);
-        spans.sort_unstable_by_key(|span| span.start);
-        if spans.windows(2).any(|pair| pair[1].start < pair[0].end) {
-            // One launch orders its copies by length, so overlapping runs take a launch each.
-            pairs.try_for_each(|pair| copy(device, [pair]))?;
-        } else {
-            copy(device, pairs)?;
-        }
-        Ok(self.with(buffer))
+/// Copies each `(source, target)` pair on `device` as if in turn and returns once submitted; a
+/// later read of a target waits for its copy.
+///
+/// Refuses the whole batch when a pair's lengths differ, its bytes are not whole aligned 4-byte
+/// words, its target overlaps its own source, or `device` has more than one chip.
+pub fn copy<'a>(
+    device: &mut Device,
+    pairs: impl IntoIterator<Item = (&'a DramBuffer, &'a mut DramBuffer)>,
+) -> Result<(), Error> {
+    let pairs: Vec<_> = pairs.into_iter().collect();
+    if pairs.is_empty() {
+        return Ok(());
     }
+    let word = size_of::<i32>();
+    // Each buffer's start, its end and whether the batch writes it.
+    let mut spans = Vec::with_capacity(2 * pairs.len());
+    for (source, target) in &pairs {
+        let (from, to, size) = (source.addr(), target.addr(), source.size());
+        if size != target.size() {
+            return Err(Error::InvalidInput(format!(
+                "a copy of {size} bytes has a target of {} bytes",
+                target.size()
+            )));
+        }
+        if [from, to, size].iter().any(|at| !at.is_multiple_of(word)) {
+            return Err(Error::InvalidInput(
+                "a copy moves whole aligned 4-byte words".into(),
+            ));
+        }
+        if from < to + size && to < from + size {
+            return Err(Error::InvalidInput(
+                "a copy's target overlaps its source".into(),
+            ));
+        }
+        spans.extend([(from, from + size, false), (to, to + size, true)]);
+    }
+    if device.topology().chips != 1 {
+        return Err(Error::Unsupported {
+            name: "copy".into(),
+            reason: "device buffers are copied on one chip".into(),
+        });
+    }
+    spans.sort_unstable();
+    let (mut read, mut written) = (0, 0);
+    let dependent = spans.into_iter().any(|(start, end, write)| {
+        let overlaps = start < written || (write && start < read);
+        let last = if write { &mut written } else { &mut read };
+        *last = end.max(*last);
+        overlaps
+    });
+    if dependent {
+        // One launch orders its copies by length, so dependent pairs take a launch each.
+        pairs
+            .into_iter()
+            .try_for_each(|pair| index::copy(device, [pair]))?;
+    } else {
+        index::copy(device, pairs)?;
+    }
+    Ok(())
 }
 
 /// Refuses `size` bytes that do not hold exactly `shape` elements of `dtype`.
@@ -645,11 +657,11 @@ pub(crate) fn alias<D: Scalar, Chips: M, E: M>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Dtype, HostBuffer, Tensor, device, device_error, host};
+    use super::{Dtype, HostBuffer, Tensor, copy, device, device_error, host};
     use crate::Error;
-    use crate::model::diffusion::block_on;
     use furiosa_opt_std::prelude::{self, Device, HbmBuffer, Topology};
     use std::io;
+    use std::ops::Range;
     use std::sync::Arc;
 
     /// Every element type a safetensors header declares keeps its spelling and its width.
@@ -723,67 +735,61 @@ mod tests {
         );
     }
 
-    /// Spliced runs replace the values they cover, a later run over an earlier one, and leave the
-    /// source unchanged; values that are not one-dimensional I32 or pass the last are refused.
+    /// A batch leaves the bytes its pairs copied in turn leave, also when a pair reads or writes
+    /// bytes another writes; a pair it cannot copy is refused before any other moves.
     #[test]
-    fn splices_runs_on_the_device() -> Result<(), Error> {
-        let upload = |device: &mut Device, values: &[i32]| {
-            let bytes = values.iter().flat_map(|value| value.to_le_bytes());
-            Tensor::from_bytes(bytes.collect(), vec![values.len()], Dtype::I32)?.to_device(device)
-        };
-        let read = |device: &mut Device, values: &Tensor| {
-            let host = values.to_host(device)?.into_buffer();
-            let words = host.as_slice().as_chunks::<4>().0.iter();
-            Ok::<_, Error>(
-                words
-                    .map(|&word| i32::from_le_bytes(word))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let hold = |device: &Device, shape: &[usize], dtype: Dtype| {
-            let bytes = shape.iter().product::<usize>() * dtype.size();
-            let buffer = HbmBuffer::alloc(device, 64)
-                .and_then(|buffer| buffer.alias(..bytes))
-                .map_err(device_error)?;
-            Tensor::<device::Dram>::new(buffer, shape.to_vec(), dtype)
-        };
+    fn copies_pairs_in_turn() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let source = upload(&mut device, &[10, 20, 30, 40, 50, 60])?;
-        let long = upload(&mut device, &[91, 92, 93])?;
-        let short = upload(&mut device, &[77])?;
-        for (runs, expected) in [
-            (
-                [(2, long.clone()), (0, short.clone())],
-                [77, 20, 91, 92, 93, 60],
-            ),
-            (
-                [(2, long.clone()), (3, short.clone())],
-                [10, 20, 91, 77, 93, 60],
-            ),
+        let bytes: Vec<u8> = (0..64).collect();
+        let place = |device: &mut Device| {
+            Tensor::from_bytes(bytes.clone(), vec![bytes.len()], Dtype::U8)?.to_device(device)
+        };
+        let submit =
+            |device: &mut Device, values: &Tensor, batch: &[(Range<usize>, Range<usize>)]| {
+                let part = |range: &Range<usize>| {
+                    let part = values.buffer().alias(range.clone());
+                    part.map_err(device_error)
+                };
+                let mut pairs = batch
+                    .iter()
+                    .map(|(source, target)| Ok((part(source)?, part(target)?)))
+                    .collect::<Result<Vec<_>, Error>>()?;
+                copy(
+                    device,
+                    pairs.iter_mut().map(|(source, target)| (&*source, target)),
+                )
+            };
+        for batch in [
+            vec![],
+            vec![(0..4, 32..36), (4..20, 36..52)],
+            // A longer second copy writes the first's target, reads it, or writes its source.
+            vec![(0..4, 36..40), (4..20, 32..48)],
+            vec![(0..4, 16..20), (16..32, 32..48)],
+            vec![(16..20, 0..4), (32..48, 16..32)],
         ] {
-            let spliced = block_on(source.splice(&mut device, &runs))?;
-            assert_eq!(read(&mut device, &spliced)?, expected);
-            assert_eq!(read(&mut device, &source)?, [10, 20, 30, 40, 50, 60]);
+            let values = place(&mut device)?;
+            submit(&mut device, &values, &batch)?;
+            let mut expected = bytes.clone();
+            for (source, target) in &batch {
+                expected.copy_within(source.clone(), target.start);
+            }
+            assert_eq!(values.to_host(&mut device)?.bytes(), expected, "{batch:?}");
         }
 
-        let matrix = hold(&device, &[2, 2], Dtype::I32)?;
-        let empty = hold(&device, &[0], Dtype::I32)?;
-        let floats = hold(&device, &[2], Dtype::F32)?;
-        for (target, offset, run) in [
-            (&source, 4, &long),
-            (&source, usize::MAX, &short),
-            (&source, 0, &matrix),
-            (&source, 0, &empty),
-            (&source, 0, &floats),
-            (&matrix, 0, &short),
-            (&floats, 0, &short),
+        let values = place(&mut device)?;
+        for pair in [
+            (0..8, 16..20),
+            (0..2, 16..18),
+            (1..5, 16..20),
+            (0..8, 4..12),
         ] {
-            let refused = block_on(target.splice(&mut device, &[(offset, run.clone())]));
+            let refused = submit(&mut device, &values, &[(0..4, 60..64), pair]);
             assert!(
                 matches!(refused, Err(Error::InvalidInput(_))),
                 "{refused:?}"
             );
         }
+        assert_eq!(values.to_host(&mut device)?.bytes(), bytes);
         Ok(())
     }
 }
