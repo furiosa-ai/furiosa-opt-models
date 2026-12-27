@@ -5,13 +5,13 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, PositiveInt, model_validator
 
-from .algebra import Monoid
+from .algebra import Monoid, Stage
 from .plan import Factors, Kind, Layout, Method, Name, Op, Plan, PlanError, Tensor, Undecided
 from .scalar import Scalar
 from .schema import StrictModel
 from .work import MemorySpace
 
-__all__ = ["Graph", "Order", "Map", "ZipWith", "Contramap", "Fold", "FlatMap", "Monoid"]
+__all__ = ["Graph", "Order", "Map", "ZipWith", "Contramap", "Fold", "FlatMap", "Monoid", "Stage"]
 Order = tuple[Op[Undecided], ...]
 
 
@@ -32,12 +32,17 @@ class Operation(StrictModel):
     sfu: int = Field(default=0, ge=0)
 
 
-class Map(Operation):
+class Vector(Operation):
+    stages: int | None = Field(default=None, gt=0, le=sum(Stage))
+    fused: tuple[Name, ...] = ()
+
+
+class Map(Vector):
     kind: Literal["Map"]
     inputs: tuple[Name, ...] = Field(min_length=1, max_length=1)
 
 
-class ZipWith(Operation):
+class ZipWith(Vector):
     kind: Literal["ZipWith"]
     inputs: tuple[Name, ...] = Field(min_length=2)
 
@@ -49,7 +54,7 @@ class Contramap(Operation):
     offsets: dict[Name, int] = Field(default_factory=dict)
 
 
-class Fold(Operation):
+class Fold(Vector):
     kind: Literal["Fold"]
     monoid: Monoid
     reduce_axes: tuple[Name, ...] = Field(min_length=1)
@@ -184,15 +189,17 @@ class Graph(StrictModel):
                     kind = Kind.ROUTE
                 case Map() | ZipWith():
                     pass
+            stages = node.stages if isinstance(node, Vector) else None
             rows.append(
                 Op[Undecided](
                     id=node.id,
+                    fused=node.fused if isinstance(node, Vector) else (),
                     kind=kind,
                     inputs=node.inputs,
                     outputs=node.outputs,
                     dtype=node.dtype,
                     linear=node.linear,
-                    sfu=node.sfu,
+                    sfu=node.sfu or int(bool(stages and stages & Stage.SFU)),
                     reduce_axes=axes,
                     monoid=monoid,
                     offsets=offsets,
@@ -240,23 +247,21 @@ class Graph(StrictModel):
 
     @model_validator(mode="after")
     def validate_graph(self) -> Self:
-        if len(self.runtime) > 1 or any(
-            not sizes or tuple(sorted(set(sizes))) != sizes for sizes in self.runtime.values()
-        ):
+        if any(isinstance(o, Vector) and o.fused for o in self.ops):
+            raise PlanError("fusion is a plan decision")
+        counts = self.runtime.values()
+        if len(counts) > 1 or any(not ns or tuple(sorted(set(ns))) != ns for ns in counts):
             raise PlanError("expected one strictly increasing runtime axis")
         if {a for t in self.tensors for a in t.axes} != self.axes.keys() or "_" in self.axes:
             raise PlanError("unknown, reserved or unused axis")
         sizes = self.extents
         inputs = {n for op in self.ops for n in op.inputs}
-        if len({t.id for t in self.tensors}) != len(self.tensors) or len(
-            {o.id for o in self.ops}
-        ) != len(self.ops):
+        if any(len({v.id for v in group}) != len(group) for group in (self.tensors, self.ops)):
             raise PlanError("duplicate logical identifier")
         written = {n for op in self.ops for n in op.outputs}
         for t in self.tensors:
-            if len(set(t.axes)) != len(t.axes) or (
-                isinstance(t.axes, dict) and any(sizes[a] != n for a, n in t.axes.items())
-            ):
+            wrong = isinstance(t.axes, dict) and any(sizes[a] != n for a, n in t.axes.items())
+            if len(set(t.axes)) != len(t.axes) or wrong:
                 raise PlanError(f"{t.id}: inconsistent tensor axes")
             if t.id in written & inputs and (t.memory or t.space):
                 raise PlanError(f"{t.id}: intermediate placement must be undecided")
@@ -266,10 +271,8 @@ class Graph(StrictModel):
             for src, dst in self.layers.feedback.items():
                 if src not in inputs - written or dst not in written - inputs:
                     raise PlanError("feedback must join layer boundaries")
-                if (
-                    tensors[src].axes != tensors[dst].axes
-                    or tensors[src].dtype != tensors[dst].dtype
-                ):
+                a, b = tensors[src], tensors[dst]
+                if a.axes != b.axes or a.dtype != b.dtype:
                     raise PlanError("incompatible layer feedback")
         for op in plan.ops:
             axes = {a for n in op.inputs for a in tensors[n].axes} - set(op.reduce_axes)

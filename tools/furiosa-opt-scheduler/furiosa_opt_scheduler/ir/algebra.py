@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+from enum import STRICT, IntFlag
 from typing import Literal, Self
 
 from pydantic import model_validator
 
 from .schema import StrictModel
 
-__all__ = ["Monoid"]
+__all__ = ["Monoid", "Stage"]
+
+
+class Stage(IntFlag, boundary=STRICT):
+    ALU = 1
+    SFU = 2
+    REDUCE = 4
+    CLIP = 8
+
+    def precedes(self, other: int) -> bool:
+        return 0 < self.value < (other & -other)
 
 
 class MonoidError(ValueError):

@@ -145,6 +145,7 @@ class Tensor(StrictModel, Generic[State]):
 
 class Op(StrictModel, Generic[State]):
     id: Name
+    fused: tuple[Name, ...] = ()
     kind: Kind
     monoid: Monoid | None = None
     collective: Collective | None = None
@@ -269,10 +270,7 @@ class Plan(StrictModel, Generic[State]):
                         if (
                             initial not in op.inputs
                             or update not in tensors
-                            or not any(
-                                update in writer.outputs and writer.phase == "body"
-                                for writer in body
-                            )
+                            or not any(update in w.outputs and w.phase == "body" for w in body)
                         ):
                             raise PlanError(f"{op.id}: invalid loop recurrence")
                         a, b = tensors[initial], tensors[update]
