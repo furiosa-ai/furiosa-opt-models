@@ -13,7 +13,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
 from furiosa_opt_vllm.generation import draw, record, report
-from furiosa_opt_vllm.generation.sequence import prompt_prefix
+from furiosa_opt_vllm.generation.sequence import prompt_prefix, settled_prefix
 from furiosa_opt_vllm.request import update
 from furiosa_opt_vllm.runner import Runner
 from furiosa_opt_vllm.selection import Sampling
@@ -378,6 +378,28 @@ def test_restores_pending(runner: Runner) -> None:
     assert runner.draws == {}
     update(runner, replace(SchedulerOutput.make_empty(), finished_req_ids={"a"}))
     assert runner.requests == {} and runner.draws == {}
+
+
+def test_splits_reads_from_writes() -> None:
+    """A call holds no request that reads a cache block the call writes: a prefix shared with an
+    earlier request of the step, or the rows before a token still on the device."""
+
+    def rows(
+        sequence: str, start: int, end: int, *, ahead: bool = False
+    ) -> list[tuple[str, int, bool]]:
+        return [
+            (sequence, position, ahead and position + 1 == end) for position in range(start, end)
+        ]
+
+    blocks = {"a": [[0, 1]], "b": [[0, 2]], "c": [[3, 4]]}
+    # `b` shares block 0, which `a` fills in this call.
+    assert settled_prefix(rows("a", 0, 20) + rows("b", 16, 20), blocks, [16]) == 20
+    # `a` filled it before, and only appends to a block of its own.
+    assert settled_prefix(rows("a", 20, 21) + rows("b", 16, 20), blocks, [16]) == 5
+    assert settled_prefix(rows("a", 0, 20) + rows("c", 0, 20), blocks, [16]) == 40
+    # The token on the device follows rows this call writes, or stands alone.
+    assert settled_prefix(rows("a", 0, 20, ahead=True), blocks, [16]) == 19
+    assert settled_prefix(rows("a", 19, 20, ahead=True) + rows("c", 0, 4), blocks, [16]) == 5
 
 
 def test_prompt_prefix() -> None:

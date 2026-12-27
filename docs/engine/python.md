@@ -49,7 +49,8 @@ print(token.to_host().numpy(), following.to_host().numpy())
 
 It prints one token ID from each call.
 The second request appends `token` after the three positions the first call wrote, so `cached` is `3` and the block is the same: position `p` writes slot `p % block` of the request's block `p // block`.
-The engine cannot check what the block holds: `cached` must count positions this sequence already wrote.
+The engine cannot check what the block holds: `cached` must count positions this sequence already wrote in an earlier call.
+A call attends the cache as it was before the call, so a request must not count positions that another request of the same call appends.
 `token` stays on the device, so the next call takes it without a copy to the host.
 
 ## Plan framework batches
