@@ -42,7 +42,10 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - A checkpoint whose quantization SGLang reads from `text_config`, `compression_config` or a file beside config.json, which the engine does not read: the engine would load it as BF16.
 - Hierarchical cache storage backends, HiSparse, unified memory, LMCache, FlexKV and the unified cache external linker.
 - The memory saver (`--enable-memory-saver`) with speculative decoding, whose worker and draft model keep device memory a release does not reach yet, and with the hierarchical cache, whose host tier copies the cache storage a release frees.
-- Per-layer embedding offload (`ple_offload_embedding`).
+- Weight offloading: per-layer embeddings (`ple_offload_embedding`), `--cpu-offload-gb`, `--offload-group-size` and KTransformers experts (`--kt-weight-path`).
+- Options of the model and kernels the engine replaces: `--model-impl` other than `auto` or `sglang`, `--enable-fp32-lm-head`, `--enable-torch-compile`, `--enable-two-batch-overlap` and `--enable-pdmux`.
+- Quantizing at load with ModelOpt (`--modelopt-quant`) and a UNO draft adapter (`--uno-lora-path`).
+- A `--page-size` other than the model's in the table below.
 - Returning hidden states, routed experts or indexer top-k.
 - Diffusion LM algorithms (`dllm_algorithm`) and `prefill_only_disable_kv_cache`.
 - The language-only receiver (`--language-only`); this plugin serves the encoder producer only.

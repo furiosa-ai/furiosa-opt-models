@@ -47,9 +47,20 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - KV connectors other than `RNGDOffloadingConnector` (`--kv-transfer-config`), among them vLLM's own `OffloadingConnector`, an encoder cache connector other than the encoder-only one above (`--ec-transfer-config`), and weight offloading to the host (`--cpu-offload-gb`, `--offload-group-size`).
 - KV offloading through LMCache (`--kv-offloading-backend lmcache`), the simple CPU connector (`VLLM_USE_SIMPLE_KV_OFFLOAD=1`), an offloading spec other than `CPUOffloadingSpec` or `canonical_layout` in `kv_connector_extra_config`, `kv_load_failure_policy` `recompute`, over several chips (`--tensor-parallel-size`, `--pipeline-parallel-size`) or replicas (`--data-parallel-size`), or with sleep mode (`--enable-sleep-mode`).
 - Quantizing a BF16 checkpoint at load: only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor` and no `ignore`, `targets` or activation override. For native quantized weights, `--quantization` names the checkpoint's own method, such as `compressed-tensors` for the supported [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md) or `modelopt_fp4` for the supported [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) configuration; unsupported native formats or mismatched methods are refused.
+- Options of the model, kernels and loader the engine replaces: `--model-impl` other than `auto` or `vllm`, `--attention-backend`, `--linear-backend` and `linear_backend_per_quant`, and `--ignore-patterns`.
 - `--prefix-match-unit` for a hybrid model with `--mamba-cache-mode align`, because the plugin copies no cache blocks.
 
-Watermarking and requested prompt-token scoring are supported.
+## Requests
+
+A decoder call takes token IDs and returns each row's greedy token, without the scores of the vocabulary.
+The plugin answers a request that asks for sampling, logprobs, penalties, `min_tokens`, `logit_bias`, structured outputs (and so a `tool_choice` of `required` or a named function) or prompt embeddings with HTTP 400 and the reason.
+
+A request that names no `temperature` takes the default of the checkpoint's `generation_config.json`, or else vLLM's 1.0, and is refused as sampling.
+To serve such requests greedily, set the server's default:
+
+```bash
+vllm serve Qwen/Qwen3-1.7B --override-generation-config '{"temperature": 0}'
+```
 
 ## Speculative decoding
 
