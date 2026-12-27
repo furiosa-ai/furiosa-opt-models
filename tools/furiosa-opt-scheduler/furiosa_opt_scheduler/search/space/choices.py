@@ -171,7 +171,8 @@ class Choices:
                     {name: m for name, (m, _) in zip(op.inputs, edges, strict=True)},
                 )
                 continue
-            for unit in work.ComputeUnit:
+            dpe = machine.chip.cluster.pe.tu.dpe
+            for unit in (dpe.unit,) if op.kind == Kind.CONTRACT else work.ComputeUnit:
                 body: work.Item
                 prefix = before + turns
                 method = Method(unit.value)

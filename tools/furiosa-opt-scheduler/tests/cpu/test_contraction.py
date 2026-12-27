@@ -70,5 +70,9 @@ def test_stationary_rows(memory: MemorySpace, inputs: Sequence[str], parts: int)
         method=None,
         sequence=None,
     )
-    candidate = next(Choices(limits, op, 0).generate(places))
-    assert [i.rows for i in candidate.items if isinstance(i, Dpe)] == [16 // parts] * parts
+    candidates = list(Choices(limits, op, 0).generate(places))
+    assert candidates
+    for candidate in candidates:
+        dots = [i for i in candidate.items if isinstance(i, Dpe)]
+        assert [i.rows for i in dots] == [16 // parts] * parts
+        assert {i.unit for i in dots} == {ComputeUnit.MAIN}
