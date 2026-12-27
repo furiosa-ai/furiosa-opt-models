@@ -49,12 +49,28 @@ def test_launch_extent(tmp_path: Path, rows: int, count: int) -> None:
 
 
 def test_runtime_expression() -> None:
-    """A false runtime input in a comparison overrides the heavier-arm fallback."""
+    """A false runtime input excludes the only arm."""
     read = dma(0, fresh(10), (DRAM, MAIN))
     test = {"BinaryOp": ["Eq", {"Var": 5}, const(1)]}
     graph = build_event_graph(parsed(document([branch(test, ([read], []))])), {}, {5: False})
     assert isinstance(graph, Ok)
     assert not graph.value.events
+
+
+def test_dead_deletion() -> None:
+    """Deleting a dead branch with nested unbound control changes neither time endpoint."""
+    read = dma(0, fresh(10), (DRAM, MAIN))
+    dead = branch(
+        {"BinaryOp": ["Eq", {"Var": 5}, const(0)]}, ([branch({"Var": 9}, ([read], []))], [])
+    )
+    totals: list[Interval] = []
+    for body in ([dead, read], [read]):
+        graph = build_event_graph(parsed(document(body)), {}, {5: 1})
+        assert isinstance(graph, Ok) and len(graph.value.events) == 1
+        cost = simulate_fluid(graph.value, Machine())
+        assert isinstance(cost, Ok)
+        totals.append(cost.value[1])
+    assert totals[0] == totals[1] != Interval.ZERO
 
 
 def test_trip_ambiguity(tmp_path: Path) -> None:

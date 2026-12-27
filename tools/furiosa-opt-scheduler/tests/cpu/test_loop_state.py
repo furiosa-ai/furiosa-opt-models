@@ -99,7 +99,7 @@ def test_sibling_overlap() -> None:
 
 
 def test_runtime_branch() -> None:
-    """Runtime branches inside folded loops select the bound arm or the heavier arm by default."""
+    """Folded loops require the same reachable branch bindings as full replay."""
     heavy = (ProgCmd(2, "h", (), (dpe(2_000_000_000),), uses=(1,), defs=(3,), dm_bytes=2 * MIB),)
     light = (
         ProgCmd(3, "l", (), (ve(ComputeUnit.MAIN, 5_000_000),), uses=(1,), defs=(4,), dm_bytes=MIB),
@@ -108,7 +108,8 @@ def test_runtime_branch() -> None:
         ProgCmd(0, "in", (), (), defs=(1,), dm_bytes=MIB),
         ProgFor(0, 10, (ProgBranch(None, 7, light, heavy, ((5, 4, 3),)),), ()),
     )
-    for runtime in (None, {7: True}, {7: False}):
+    assert isinstance(price_resolved_stmts(stmts, MACHINE), Err)
+    for runtime in ({7: True}, {7: False}):
         got = price_resolved_stmts(stmts, MACHINE, runtime)
         assert isinstance(got, Ok), got
         assert_cost_matches(got.value, reference_cost(stmts, runtime))

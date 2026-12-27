@@ -36,31 +36,9 @@ __all__ = [
 ]
 
 
-def weight(stmts: tuple[ProgStmt, ...]) -> int:
-    """Sums unrolled work, taking the heavier arm of every runtime branch."""
-    total = 0
-    for st in stmts:
-        match st:
-            case ProgCmd(items=items):
-                total += sum(
-                    it.macs
-                    if isinstance(it, work.Dpe)
-                    else it.ops
-                    if isinstance(it, work.Ve)
-                    else it.bytes_count
-                    for it in items
-                )
-            case ProgFor(trips=trips, body=body):
-                total += trips * weight(body)
-            case ProgBranch(then_body=yes, else_body=no):
-                total += max(weight(yes), weight(no))
-    return total
-
-
 def takes_then(st: ProgBranch) -> bool:
-    if isinstance(st.condition, Const):
-        return bool(st.condition.value)
-    return weight(st.then_body) >= weight(st.else_body)
+    assert isinstance(st.condition, Const)
+    return bool(st.condition.value)
 
 
 def needs_replay(stmts: tuple[ProgStmt, ...], threshold: int) -> bool:
@@ -130,20 +108,20 @@ def bind_control(
                 out.append(st)
             case ProgBranch(then_body=yes, else_body=no, cond_var=var):
                 expr = st.condition or (Var(var) if var is not None else None)
-                if expr is not None:
-                    match eval_expr(expr, runtime):
-                        case Ok(value):
-                            st = replace(st, condition=Const(value))
-                        case Err(error) if error.site < 0:
-                            return Err(error.reason)
-                        case Err(error) if error.site in dict(st.parameters):
-                            src = dict(st.parameters)[error.site]
-                            return Err(MissingParameter(f"branch requires parameter tensor {src}"))
-                        case Err():
-                            pass
-                taken = takes_then(st)
+                if expr is None:
+                    return Err("BindingError: missing or unsupported branch condition")
+                if isinstance(result := eval_expr(expr, runtime), Err):
+                    error = result.error
+                    tensors = [src for v, src in st.parameters if v in error.missing]
+                    reason = f"BindingError: branch {error.reason}"
+                    if tensors:
+                        return Err(MissingParameter(f"{reason}; parameter tensors {tensors}"))
+                    return Err(reason)
+                taken = bool(result.value)
                 if isinstance(arm := bind_control(yes if taken else no, runtime), Err):
                     return arm
+                if not arm.value and not st.phis:
+                    continue
                 out.append(
                     replace(
                         st,
@@ -153,7 +131,7 @@ def bind_control(
                     )
                 )
             case ProgFor(trips=0):
-                out.append(st)
+                out.append(replace(st, body=()))
             case ProgFor(axis_var=axis, body=body, begin=begin, trips=n):
                 if axis is None or not st.varies:
                     if isinstance(inner := bind_control(body, runtime), Err):
@@ -270,7 +248,7 @@ def check_acyclic(graph: EventGraph) -> Result[EventGraph, str]:
 def build_event_graph(
     prog: VisaProgram, picks: PyMapping[str, bool], runtime: PyMapping[int, int] | None = None
 ) -> Result[EventGraph, str]:
-    """Unrolls `prog` under `picks`; an unlisted runtime branch takes its heavier arm."""
+    """Unrolls `prog` under `picks` and the reachable runtime bindings."""
 
     def unroll(body: tuple[ProgStmt, ...]) -> Result[EventGraph, str]:
         unroller = Unroller({**dict(prog.scalars), **(runtime or {})})

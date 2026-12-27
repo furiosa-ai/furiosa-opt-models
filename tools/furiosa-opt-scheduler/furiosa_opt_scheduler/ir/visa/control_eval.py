@@ -38,11 +38,18 @@ def eval_expr(expr: Expr, env: Mapping[int, int]) -> Result[int, BindingError]:
         case Const(value=v):
             return Ok(v)
         case Var(id=vid):
-            return Ok(env[vid]) if vid in env else Err(BindingError(vid, f"unbound var {vid}"))
+            if vid in env:
+                return Ok(env[vid])
+            return Err(BindingError(vid, f"unbound var {vid}", frozenset({vid})))
         case Widen(value=inner):
             return eval_expr(inner, env)
         case Binary(code=code, left=l, right=r):
             if isinstance(lr := eval_expr(l, env), Err):
+                if lr.error.missing and isinstance(other := eval_expr(r, env), Err):
+                    missing = lr.error.missing | other.error.missing
+                    return Err(
+                        BindingError(lr.error.site, f"unbound vars {sorted(missing)}", missing)
+                    )
                 return lr
             if isinstance(rr := eval_expr(r, env), Err):
                 return rr

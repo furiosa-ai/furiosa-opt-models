@@ -118,6 +118,7 @@ class BindingError:
 
     site: int
     reason: str
+    missing: frozenset[int] = frozenset()
 
 
 def parse_expr(raw: RawExpr | int | None) -> Expr | None:

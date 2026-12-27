@@ -104,20 +104,16 @@ def test_derived_condition(condition: Json) -> None:
     assert "strategy" in error_of(document(body))
 
 
-def test_heavier_branch() -> None:
-    """Work behind an unaddressable or unlisted condition is priced, never skipped."""
+def test_unbound_branch() -> None:
+    """A reachable predicate must identify all missing inputs instead of guessing an arm."""
     one = [dma(0, fresh(10), (DRAM, MAIN))]
     three = [loop(1, const(3), [dma(0, fresh(11), (DRAM, MAIN))])]
-    computed: Json = {"BinaryOp": ["Lt", {"Var": 5}, const(2)]}
+    computed: Json = {"BinaryOp": ["Lt", {"Var": 5}, {"Var": 7}]}
     empty: list[Json] = []
-    for arms, expected in (
-        ((empty, one), 1),
-        ((one, empty), 1),
-        ((one, three), 3),
-        ((three, one), 3),
-    ):
-        for condition in (computed, {"Var": 7}):
-            assert len(graph_of(document([branch(condition, arms)])).events) == expected
+    for arms in ((empty, one), (one, empty), (one, three), (three, one)):
+        result = build_event_graph(parsed(document([branch(computed, arms)])), {})
+        assert isinstance(result, Err)
+        assert "BindingError" in result.error and "[5, 7]" in result.error
     body = document([branch({"Var": 7}, (one, three))])
     assert [len(graph_of(body, runtime={7: run}).events) for run in (True, False)] == [1, 3]
 
@@ -133,7 +129,7 @@ def test_distinct_namespaces() -> None:
     ]
     prog = parsed(document(body))
     assert [cmd.uses for cmd in flat_cmds(prog.body)] == [(2,), (7,), (6,), (0,)]
-    assert graph_of(document(body)).edges == ()
+    assert graph_of(document(body), runtime={0: True}).edges == ()
 
 
 def test_operand_roles() -> None:
