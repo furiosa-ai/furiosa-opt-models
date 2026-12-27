@@ -234,7 +234,7 @@ class Parser:
 
 
 def parse_visa_program(
-    raw: bytes | str,
+    raw: bytes | bytearray | str,
     trip_bindings: PyMapping[int, int] | None = None,
     *,
     scalars: PyMapping[int, int] | None = None,

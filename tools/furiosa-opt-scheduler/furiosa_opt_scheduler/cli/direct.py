@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import math
+import subprocess
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, TypeVar
@@ -14,7 +16,7 @@ from ..ir.schema import InputModel
 from ..ir.visa.program import VisaProgram, parse_visa_program
 from ..machine import Machine
 from ..result import Err, Ok, Result
-from .analysis import Point, Report, Runtime
+from .analysis import Attribution, Comparison, Delta, Point, Report, Runtime
 from .io import CliError, CliResult, ExitCode
 
 __all__ = ["DirectOpts", "price", "verify"]
@@ -57,6 +59,12 @@ def parse_bindings(
     return Ok(out)
 
 
+@dataclass(frozen=True, slots=True)
+class Replay:
+    report: Report
+    times: list[Attribution]
+
+
 @Parameter(name="*")
 @dataclass(frozen=True, slots=True)
 class DirectOpts:
@@ -70,6 +78,7 @@ class DirectOpts:
     scalar: Bindings = ()
     param: Bindings = ()
     check_hazards: bool = False
+    diff: tuple[Path, Path] | None = None
 
     def load(self, visa: Path) -> Result[tuple[VisaProgram, dict[int, bool]], CliError]:
         """Parses the dump, lowered for `chips` when given, and the runtime branch values."""
@@ -85,7 +94,17 @@ class DirectOpts:
         if self.chips is not None and self.chips < 1:
             return Err(input_error("chips must be positive"))
         try:
-            raw = visa.read_text(encoding="utf-8")
+            raw: bytes | str | bytearray
+            if visa.suffix == ".zst":
+                raw = bytearray()
+                with subprocess.Popen(["zstd", "-dc", "--", visa], stdout=subprocess.PIPE) as proc:
+                    assert proc.stdout is not None
+                    while block := proc.stdout.read(1 << 20):
+                        raw.extend(block)
+                if proc.returncode:
+                    return Err(input_error(f"zstd failed to decompress {visa}"))
+            else:
+                raw = visa.read_bytes()
             if self.chips is not None:
                 raw = LaunchDocument.model_validate_json(raw).on_chips(self.chips)
         except (OSError, UnicodeDecodeError, ValidationError) as exc:
@@ -97,56 +116,82 @@ class DirectOpts:
             return Err(input_error(f"visa error ({visa}): {prog.error}"))
         return Ok((prog.value, runtime.value))
 
+    def replay(self, path: Path, arm: str, curve: list[Runtime]) -> Result[Replay, CliError]:
+        costs: list[Point] = []
+        times: list[Attribution] = []
+        bindings: dict[str, bool] = {}
+        chips = 0
+        for point in curve:
+            launch = replace(
+                self,
+                trip=self.trip + point.trip,
+                param=self.param + point.param,
+                scalar=self.scalar + point.scalar,
+                runtime=self.runtime + point.runtime,
+            )
+            if isinstance(loaded := launch.load(path), Err):
+                return loaded
+            prog, runtime = loaded.value
+            if len(arm) != len(prog.choices) or set(arm) - {"0", "1"}:
+                return Err(input_error(f"expected one --arm bit per choice: {prog.choices}"))
+            chips = prog.chips
+            bindings = dict(zip(prog.choices, (bit == "1" for bit in arm), strict=True))
+            if isinstance(graph := build_event_graph(prog, bindings, runtime), Err):
+                return Err(input_error(graph.error))
+            times.append(Attribution())
+            sample = Point.replay(
+                point, graph.value, Machine(chips=chips), times[-1] if self.diff else None
+            )
+            if isinstance(sample, Err):
+                return Err(input_error(sample.error))
+            if self.check_hazards and sample.value.hazards:
+                issue = sample.value.hazards[0]
+                return Err(CliError(ExitCode.VERIFICATION_FAILED, issue.model_dump_json()))
+            costs.append(sample.value)
+        return Ok(Replay(Report(chips=chips, bindings=bindings, points=tuple(costs)), times))
+
 
 DEFAULT_DIRECT = DirectOpts()
 
 
 def price(
     *,
-    dump_visa: Path,
+    dump_visa: Path | None = None,
     opts: DirectOpts = DEFAULT_DIRECT,
     arm: str = "",
     points: Path | None = None,
     out: Path | None = None,
 ) -> Result[CliResult, CliError]:
-    """Replay one fixed arm, optionally at several runtime bindings."""
+    """Replay --dump-visa or compare --diff BEFORE AFTER under identical bindings."""
+    if (dump_visa is None) == (opts.diff is None):
+        return Err(input_error("specify exactly one of --dump-visa and --diff"))
     try:
         curve = (
             TypeAdapter(list[Runtime]).validate_json(points.read_bytes()) if points else [Runtime()]
         )
         if not curve:
             return Err(input_error("expected at least one runtime point"))
-        costs: list[Point] = []
-        bindings: dict[str, bool] = {}
-        chips = 0
-        for point in curve:
-            launch = replace(
-                opts,
-                trip=opts.trip + point.trip,
-                param=opts.param + point.param,
-                scalar=opts.scalar + point.scalar,
-                runtime=opts.runtime + point.runtime,
+        if dump_visa is not None:
+            if isinstance(single := opts.replay(dump_visa, arm, curve), Err):
+                return single
+            report = single.value.report
+        else:
+            assert opts.diff is not None
+            with ProcessPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(opts.replay, opts.diff[0], arm, curve)
+                after = opts.replay(opts.diff[1], arm, curve)
+                before = future.result()
+            if isinstance(before, Err):
+                return before
+            if isinstance(after, Err):
+                return after
+            left, right = before.value.report, after.value.report
+            if left.chips != right.chips or left.bindings != right.bindings:
+                return Err(input_error("incompatible chip counts or choice bindings"))
+            pairs = zip(
+                before.value.times, after.value.times, left.points, right.points, strict=True
             )
-            if isinstance(loaded := launch.load(dump_visa), Err):
-                return loaded
-            prog, runtime = loaded.value
-            chips = prog.chips
-            if len(arm) != len(prog.choices) or set(arm) - {"0", "1"}:
-                return Err(input_error(f"expected one --arm bit per choice: {prog.choices}"))
-            bindings = dict(zip(prog.choices, (bit == "1" for bit in arm), strict=True))
-            if isinstance(graph := build_event_graph(prog, bindings, runtime), Err):
-                return Err(input_error(graph.error))
-            sample = Point.replay(point, graph.value, Machine(chips=chips))
-            if isinstance(sample, Err):
-                return Err(input_error(sample.error))
-            if opts.check_hazards and sample.value.hazards:
-                return Err(
-                    CliError(
-                        ExitCode.VERIFICATION_FAILED, sample.value.hazards[0].model_dump_json()
-                    )
-                )
-            costs.append(sample.value)
-        report = Report(chips=chips, bindings=bindings, points=tuple(costs))
+            report = Comparison(points=tuple(Delta.between(*pair) for pair in pairs))
         text = report.model_dump_json(indent=2) + "\n"
         if out:
             out.write_text(text)

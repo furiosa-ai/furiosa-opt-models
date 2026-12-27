@@ -1,10 +1,42 @@
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
-from test_visa_program import CAPTURE, DRAM, MAIN, dma, document, fresh, loop
+from test_visa_program import CAPTURE, DRAM, MAIN, const, dma, document, fresh, load, loop, stmt
 
 from furiosa_opt_scheduler.cli import ExitCode, run_cli
+from furiosa_opt_scheduler.cli.direct import DirectOpts
+from furiosa_opt_scheduler.result import Err, Ok
+
+
+@pytest.mark.skipif(not shutil.which("zstd"), reason="requires zstd")
+def test_compressed_dump(tmp_path: Path) -> None:
+    path = tmp_path / "kernel.json.zst"
+    data = subprocess.check_output(["zstd", "-c"], input=CAPTURE.encode())
+    path.write_bytes(data)
+    loaded = DirectOpts(chips=2).load(path)
+    assert isinstance(loaded, Ok) and loaded.value[0].chips == 2
+    path.write_bytes(data[:-1])
+    assert isinstance(DirectOpts().load(path), Err)
+
+
+def test_price_diff(tmp_path: Path) -> None:
+    before, after, report = (tmp_path / name for name in ("before", "after", "report"))
+    read = dma(0, fresh(1), (DRAM, MAIN))
+    read["metadata"] = stmt({}, scopes=("outer", "read"))["metadata"]
+    body = [load(2, 9), loop(3, {"Var": 2}, [read])]
+    before.write_text(document(body))
+    after.write_text(document([*body, loop(4, const(2), [read])]))
+    argv = ["price", "--diff", str(before), str(after), "--param", "9=2", "--out", str(report)]
+    assert run_cli(argv) == ExitCode.OK
+    delta = json.loads(report.read_bytes())["points"][0]
+    assert delta["sign"] == "+" and delta["delta_us"] == pytest.approx(delta["before_us"])
+    for field, key in (("scopes", "outer/read"), ("loops", "v4"), ("engines", "Tdma")):
+        assert delta[field][key] == pytest.approx(delta["delta_us"])
+    assert delta["top_scopes"] == ["outer/read"]
+    assert run_cli([*argv, "--dump-visa", str(before)]) == ExitCode.INPUT_ERROR
 
 
 def test_fixed_arm(tmp_path: Path) -> None:
