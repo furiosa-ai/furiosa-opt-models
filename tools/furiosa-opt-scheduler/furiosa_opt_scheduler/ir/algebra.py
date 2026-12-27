@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from enum import STRICT, IntFlag
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import model_validator
+from pydantic import Field, PositiveInt, model_validator
 
 from .schema import StrictModel
 
-__all__ = ["Monoid", "Stage"]
+__all__ = ["Monoid", "Stage", "Mask", "Pricing"]
 
 
 class Stage(IntFlag, boundary=STRICT):
@@ -16,8 +16,18 @@ class Stage(IntFlag, boundary=STRICT):
     REDUCE = 4
     CLIP = 8
 
-    def precedes(self, other: int) -> bool:
-        return 0 < self.value < (other & -other)
+    def then(self, other: int) -> Stage | None:
+        if 0 < self.value < (other & -other):
+            return self | Stage(other)
+        return None
+
+
+Mask = Annotated[int, Field(gt=0, le=sum(Stage))]
+
+
+class Pricing(StrictModel):
+    linear: PositiveInt = 1
+    sfu: int = Field(default=0, ge=0)
 
 
 class MonoidError(ValueError):

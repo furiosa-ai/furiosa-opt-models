@@ -5,7 +5,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, PositiveInt, model_validator
 
-from .algebra import Monoid, Stage
+from .algebra import Mask, Monoid, Pricing, Stage
 from .plan import Factors, Kind, Layout, Method, Name, Op, Plan, PlanError, Tensor, Undecided
 from .scalar import Scalar
 from .schema import StrictModel
@@ -23,17 +23,16 @@ class Value(StrictModel):
     space: Layout | None = None
 
 
-class Operation(StrictModel):
+class Operation(Pricing):
     id: Name
     inputs: tuple[Name, ...] = Field(min_length=1)
     outputs: tuple[Name, ...] = Field(min_length=1)
     dtype: Scalar
-    linear: PositiveInt = 1
-    sfu: int = Field(default=0, ge=0)
 
 
 class Vector(Operation):
-    stages: int | None = Field(default=None, gt=0, le=sum(Stage))
+    # Masks authorize ordered fusion; counts price work. An SFU bit implies at least one use.
+    stages: Mask | None = None
     fused: tuple[Name, ...] = ()
 
 
@@ -117,7 +116,7 @@ class Graph(StrictModel):
                     if not set((*node.inputs, *node.outputs)) <= values.keys():
                         raise PlanError("unknown online operand")
                     scores, data = node.inputs
-                    m, normalizer, o = node.outputs
+                    m, norm, o = node.outputs
                     seeds = self.carries[node.reduce_axes[0]]
                     if len(seeds) != 3 or seeds.keys() & values.keys():
                         raise PlanError("ambiguous online state")
@@ -128,22 +127,24 @@ class Graph(StrictModel):
                     sm, sl, so = seeds
                     names = ("decay", "weights", "total", "part")
                     decay, weights, total, part = (f"{node.id}_{n}" for n in names)
-                    for name, src in zip(
-                        (decay, weights, total, part), (m, scores, normalizer, o), strict=True
-                    ):
+                    sources = {decay: m, weights: scores, total: norm, part: o}
+                    for name, src in sources.items():
                         if name in values:
                             raise PlanError(f"reserved fold temporary {name}")
                         dtype = node.weight_dtype if name == weights else None
                         v = values[src]
                         values[name] = Value(id=name, axes=v.axes, dtype=dtype or v.dtype)
-                    for name, k, args, dst, linear, sfu in (
-                        ("max", Kind.REDUCE, (scores, sm), m, 1, 0),
-                        ("decay", Kind.POINTWISE, (m, sm), decay, 1, 1),
-                        ("exp", Kind.POINTWISE, (scores, m), weights, 1, 1),
-                        ("sum", Kind.REDUCE, (weights,), total, 1, 0),
-                        ("normalizer", Kind.POINTWISE, (total, decay, sl), normalizer, 2, 0),
-                        ("weighted", Kind.CONTRACT, (weights, data), part, 1, 0),
-                        ("output", Kind.POINTWISE, (part, decay, so), o, 2, 0),
+                    exp = Stage.ALU.then(Stage.SFU)
+                    maximum = Stage.REDUCE.then(Stage.CLIP)
+                    assert exp and maximum
+                    for name, k, args, dst, linear, mask in (
+                        ("max", Kind.REDUCE, (scores, sm), m, 1, maximum),
+                        ("decay", Kind.POINTWISE, (m, sm), decay, 1, exp),
+                        ("exp", Kind.POINTWISE, (scores, m), weights, 1, exp),
+                        ("sum", Kind.REDUCE, (weights,), total, 1, Stage.REDUCE),
+                        ("normalizer", Kind.POINTWISE, (total, decay, sl), norm, 2, Stage.ALU),
+                        ("weighted", Kind.CONTRACT, (weights, data), part, 1, None),
+                        ("output", Kind.POINTWISE, (part, decay, so), o, 2, Stage.ALU),
                     ):
                         rows.append(
                             Op[Undecided](
@@ -154,7 +155,8 @@ class Graph(StrictModel):
                                 dtype=values[dst].dtype,
                                 reduce_axes=() if k == Kind.POINTWISE else node.reduce_axes,
                                 linear=linear,
-                                sfu=sfu,
+                                stages=mask,
+                                sfu=int(bool(mask and mask & Stage.SFU)),
                                 monoid=node.monoid,
                                 method=None,
                                 sequence=None,
@@ -194,6 +196,7 @@ class Graph(StrictModel):
                     inputs=node.inputs,
                     outputs=node.outputs,
                     dtype=node.dtype,
+                    stages=stages,
                     linear=node.linear,
                     sfu=node.sfu or int(bool(stages and stages & Stage.SFU)),
                     reduce_axes=axes,

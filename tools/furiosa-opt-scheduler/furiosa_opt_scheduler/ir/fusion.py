@@ -32,7 +32,8 @@ def variants(graph: Graph) -> Iterator[Graph]:
                     continue
                 if source.dtype != target.dtype or len(target.outputs) != 1:
                     continue
-                if not Stage(source.stages).precedes(target.stages) or source.stages & Stage.REDUCE:
+                stages = Stage(source.stages).then(target.stages)
+                if not stages or source.stages & Stage.REDUCE:
                     continue
                 inputs = tuple(
                     x for n in target.inputs for x in (source.inputs if n == name else (n,))
@@ -41,7 +42,7 @@ def variants(graph: Graph) -> Iterator[Graph]:
                     continue
                 data = target.model_dump() | {
                     "inputs": inputs,
-                    "stages": source.stages | target.stages,
+                    "stages": stages,
                     "fused": (*source.fused, source.id, *target.fused),
                     "linear": max(source.linear, target.linear),
                     "sfu": source.sfu + target.sfu,

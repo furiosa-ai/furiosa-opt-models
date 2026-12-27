@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -73,6 +74,28 @@ def test_shared_value() -> None:
     data["ops"].append(dict(data["ops"][-1], id="other", outputs=["z"]))
     graph = Graph.model_validate_json(json.dumps(data))
     assert list(variants(graph)) == [graph]
+
+
+def test_online_passes() -> None:
+    """Each shifted exponential occupies one ordered pass, not two vector commands."""
+    graph = Graph.model_validate_json(Path(__file__).with_name("attention.json").read_bytes())
+    ops = {o.id.removeprefix("Attention_combine_"): o for o in graph.expand()[1]}
+    for name in ("decay", "exp"):
+        op = ops[name]
+        assert (op.stages, op.linear, op.sfu) == (Stage.ALU | Stage.SFU, 1, 1)
+    assert ops["max"].stages == Stage.REDUCE | Stage.CLIP
+    assert ops["sum"].stages == Stage.REDUCE
+    assert ops["weighted"].stages is None
+    for name in ("normalizer", "output"):
+        assert (ops[name].stages, ops[name].linear) == (Stage.ALU, 2)
+
+
+def test_mask_pricing() -> None:
+    """An explicit mask must include every priced special function."""
+    data = json.loads(chain(Stage.ALU, Stage.SFU, "Map").model_dump_json())
+    data["ops"][0]["sfu"] = 1
+    with pytest.raises(ValidationError):
+        Graph.model_validate_json(json.dumps(data))
 
 
 def test_split_engines() -> None:

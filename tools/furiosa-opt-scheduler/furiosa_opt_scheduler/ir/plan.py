@@ -8,7 +8,7 @@ from pydantic import AfterValidator, Field, NonNegativeInt, PositiveInt, model_v
 
 from ..structures.cycle import Clock, PlanError
 from . import mapping as mp
-from .algebra import Monoid
+from .algebra import Mask, Monoid, Pricing, Stage
 from .schema import StrictModel
 from .work import MemorySpace
 
@@ -143,7 +143,7 @@ class Tensor(StrictModel, Generic[State]):
         return self.dtype.byte_size(self.elements)
 
 
-class Op(StrictModel, Generic[State]):
+class Op(Pricing, Generic[State]):
     id: Name
     fused: tuple[Name, ...] = ()
     kind: Kind
@@ -160,12 +160,11 @@ class Op(StrictModel, Generic[State]):
     sequence: Slot[mp.Mapping, State]
     shifts: tuple[int, ...] = Field(default=(0,), min_length=1)
     stage: Name | None = None
+    stages: Mask | None = None
     ports: dict[Name, Layout] = Field(default_factory=dict)
     routes: dict[Name, Method] = Field(default_factory=dict)
     loop: Name | None = None
     phase: Literal["before", "window", "body", "after"] = "body"
-    linear: PositiveInt = 1
-    sfu: int = Field(default=0, ge=0)
     carry: dict[Name, Name] = Field(default_factory=dict)
     port_partitions: dict[Name, Partition] = Field(default_factory=dict)
     strip: Factors = Field(default_factory=dict)
@@ -204,6 +203,8 @@ class Plan(StrictModel, Generic[State]):
             raise PlanError("multiple writers")
         used = set[str]()
         for op in self.ops:
+            if op.stages and bool(op.stages & Stage.SFU) != bool(op.sfu):
+                raise PlanError(f"{op.id}: inconsistent special function mask")
             used.update((*op.inputs, *op.outputs))
             if not used <= tensors.keys() or pending.intersection(op.inputs):
                 raise PlanError(f"{op.id}: unknown or forward reference")

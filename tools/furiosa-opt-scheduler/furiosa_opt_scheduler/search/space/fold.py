@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from ...ir import work
-from ...ir.graph import Graph
+from ...ir.graph import Graph, Stage
 from ...ir.plan import Collective, Kind, Loop, Method, Op, Plan, PlanError, Tensor, Undecided
 from ...ir.work import Engine, MemorySpace
 from ...machine import Machine
@@ -144,6 +144,7 @@ def distribute(plan: Plan[Undecided]) -> Plan[Undecided]:
                 Op[Undecided](
                     id=f"{op.id}_merge",
                     kind=Kind.POINTWISE,
+                    stages=Stage.ALU,
                     inputs=(partial, seed),
                     outputs=(total,),
                     carry={seed: total},
