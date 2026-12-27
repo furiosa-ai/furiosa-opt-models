@@ -1,12 +1,12 @@
-//! Audio decoding on the pipeline's shared four-chip device context.
+//! Audio decoding on the pipeline's four-chip device.
 //!
 //! The host adapter packs channel-major latents into time-major rows, launches the complete
 //! decoder once and trims waveform padding per channel. Numerical work stays in the Module tree.
 
 use super::flight::{self, Flight};
-use crate::checkpoint::borrow;
-use crate::model::diffusion::{SharedDevice, block_on};
-use crate::tensor::alias;
+use crate::checkpoint::{borrow, download};
+use crate::model::diffusion::block_on;
+use crate::tensor::{Staged, alias};
 use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, embeddings::Chips};
 use furiosa_opt_kernels::ops::convolution::{
@@ -25,115 +25,84 @@ pub(super) const OUTPUT_SHAPE: [usize; 3] = [Stereo::SIZE, 1, audio::Samples::SA
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
     model: Arc<audio::Decoder<Chips, Hbm>>,
-    device: SharedDevice,
 }
 
 impl Decoder {
     /// Primes the four-chip audio decoder entry on `device` for already uploaded weights.
     pub(super) fn new(
         model: Arc<audio::Decoder<Chips, Hbm>>,
-        device: SharedDevice,
+        device: &mut Device,
     ) -> Result<Self, Error> {
-        device.with_device(|device| {
-            Loadable::<(&mut Device, &&audio::Decoder<Chips, &Hbm>, &audio::Input)>::load(
-                kernel::decode,
-                device,
-            )
-            .map_err(Error::device("audio decoder"))?;
-            Ok(())
-        })?;
-        Ok(Self { model, device })
+        Loadable::<(&mut Device, &&audio::Decoder<Chips, &Hbm>, &audio::Input)>::load(
+            kernel::decode,
+            device,
+        )
+        .map_err(Error::device("audio decoder"))?;
+        Ok(Self { model })
     }
 
     /// Pack and upload checked contiguous FP32 `[2,32,207]` latents without changing values
-    /// or folding latent statistics. Allocate the same waveform workspace before admission.
-    pub(super) async fn prepare(&self, input: Latents<'_>) -> Result<Prepared, Error> {
-        let packed = input.pack();
-        let input: audio::Input = self.device.with_device(|device| {
-            // Complete the replicated upload while its host source is still owned. There is
-            // no cancellation point between DMA submission and its completion.
-            block_on(packed.to_hbm(&mut device.pdma).into_future())
-                .map_err(Error::device("audio decoder"))
-        })?;
+    /// or folding latent statistics, then decode them into the unpadded waveform.
+    pub(super) async fn decode(
+        &self,
+        device: &mut Device,
+        latents: Latents<'_>,
+    ) -> Result<Vec<f32>, Error> {
+        // Complete the replicated upload while its host source is still owned. There is
+        // no cancellation point between DMA submission and its completion.
+        let input: audio::Input = block_on(latents.pack().to_hbm(&mut device.pdma).into_future())
+            .map_err(Error::device("audio decoder"))?;
         input
             .ready()
             .await
             .map_err(Error::device("audio decoder"))?;
-        let workspace = self
-            .device
-            .with_device(|device| Workspace::allocate(device, input))?;
-        Ok(Prepared(workspace))
-    }
-
-    /// Consume uploaded device operands and return as soon as the decoder launch is accepted.
-    pub(super) async fn decode(&self, input: Prepared) -> Result<Output, Error> {
-        let mut flight = Flight::new(input.0, 1);
-        self.device.with_device(|device| {
+        let mut flight = Flight::new(Workspace::allocate(device, input)?, 1);
+        let (waveform, accepted) = {
             let model = borrow::<audio::Decoder>(&self.model);
-            let (waveform, accepted) = {
-                let work = flight.held_mut();
-                let mut waveform: audio::Output = alias(&work.waveform, ..)?;
-                let accepted = flight::submit_into(
-                    device,
-                    &model,
-                    kernel::decode,
-                    &work.input,
-                    &mut waveform,
-                )?;
-                (waveform.into_buffer(), accepted)
-            };
-            flight.accepted(waveform, accepted);
-            Ok(())
-        })?;
-        Ok(Output(flight))
-    }
-
-    /// The same typed input and output allocations as a call; the entry is already primed.
-    pub(super) fn workspace_bytes(&self) -> Result<usize, Error> {
-        self.device.with_device(|device| {
-            super::memory::measure(device, |device| {
-                let input =
-                    audio::Input::<Chips>::alloc(device).map_err(Error::device("audio decoder"))?;
-                Workspace::allocate(device, input)
-            })
-        })
-    }
-}
-
-/// Uploaded, checked decoder operands; no latent upload occurs in `decode`.
-pub(super) struct Prepared(Workspace);
-
-/// Accepted decoder work retaining its device operands until conversion or cancellation.
-pub(super) struct Output(Flight<Workspace>);
-
-impl Output {
-    pub(super) async fn wait(&self) -> Result<(), Error> {
-        self.0.wait().await
-    }
-
-    pub(super) async fn to_host(self, device: &SharedDevice) -> Result<Vec<f32>, Error> {
-        let [waveform]: [HbmBuffer; 1] = self.0.finish().await?.try_into().map_err(|_| {
+            let work = flight.held_mut();
+            let mut waveform: audio::Output = alias(&work.waveform, ..)?;
+            let accepted =
+                flight::submit_into(device, &model, kernel::decode, &work.input, &mut waveform)?;
+            (waveform.into_buffer(), accepted)
+        };
+        flight.accepted(waveform, accepted);
+        let [waveform]: [HbmBuffer; 1] = flight.finish().await?.try_into().map_err(|_| {
             Error::Internal("H3 audio decoder returned an invalid output count".into())
         })?;
         let waveform =
             audio::Output::<Chips>::try_from(waveform).map_err(Error::device("audio decoder"))?;
-        let samples = device.with_device(|device| {
-            // Retain the waveform allocation until the download ends, including errors.
-            // Download all four replicas, then consume only the first replica below.
-            block_on(
-                waveform
-                    .to_host::<m![{ Chips }, Stereo, { Symbol<audio::Samples> }]>(&mut device.pdma)
-                    .into_future(),
-            )
-            .map(HostTensor::into_vec)
-            .map_err(Error::device("audio decoder"))
-        })?;
+        // Retain the waveform allocation until the download ends, including errors.
+        // Download all four replicas, then consume only the first replica below.
+        let samples = block_on(
+            waveform
+                .to_host::<m![{ Chips }, Stereo, { Symbol<audio::Samples> }]>(&mut device.pdma)
+                .into_future(),
+        )
+        .map(HostTensor::into_vec)
+        .map_err(Error::device("audio decoder"))?;
         let mut output = Vec::with_capacity(OUTPUT_SHAPE.into_iter().product());
         for channel in 0..Stereo::SIZE {
             let start = channel * audio::Samples::SIZE;
             output.extend_from_slice(&samples[start..start + audio::Samples::SAMPLES]);
         }
         Ok(output)
+    }
+
+    /// Downloads the decoder's weights into host memory.
+    pub(super) fn to_host(
+        &self,
+        device: &mut Device,
+    ) -> Result<audio::Decoder<Chips, Staged>, Error> {
+        download::<audio::Decoder>(&self.model, device)
+    }
+
+    /// The same typed input and output allocations as a call; the entry is already primed.
+    pub(super) fn workspace_bytes(&self, device: &mut Device) -> Result<usize, Error> {
+        super::memory::measure(device, |device| {
+            let input =
+                audio::Input::<Chips>::alloc(device).map_err(Error::device("audio decoder"))?;
+            Workspace::allocate(device, input)
+        })
     }
 }
 

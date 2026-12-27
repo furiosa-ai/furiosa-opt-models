@@ -5,9 +5,9 @@ use super::{
     flight::{self, Flight},
     request,
 };
-use crate::checkpoint::borrow;
-use crate::model::{diffusion::SharedDevice, forward};
-use crate::tensor::alias;
+use crate::checkpoint::{borrow, download};
+use crate::model::forward;
+use crate::tensor::{Staged, alias};
 use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{self as model, DEPTH, launch as kernel},
@@ -20,6 +20,36 @@ use std::sync::Arc;
 pub(super) type Times = HbmTensor<f32, Chips, m![{ Symbol<Rows<64>> }, 1 # 8]>;
 pub(super) type Video<V> = HbmTensor<f32, Chips, m![V, Patch]>;
 pub(super) type Audio<A> = HbmTensor<f32, Chips, m![A, Latent]>;
+
+/// Uploaded timesteps and noisy media rows of one denoising step.
+pub(super) struct Sample<A: AxisName, V: AxisName> {
+    pub(super) times: Times,
+    pub(super) video: Video<V>,
+    pub(super) audio: Audio<A>,
+}
+
+impl<A: AxisName, V: AxisName> Sample<A, V> {
+    pub(super) fn alloc(device: &Device) -> Result<Self, Error> {
+        Ok(Self {
+            times: Times::alloc(device).map_err(Error::device("denoiser"))?,
+            video: Video::<V>::alloc(device).map_err(Error::device("denoiser"))?,
+            audio: Audio::<A>::alloc(device).map_err(Error::device("denoiser"))?,
+        })
+    }
+
+    /// Waits for the uploads of every operand.
+    pub(super) async fn ready(&self) -> Result<(), Error> {
+        self.times
+            .ready()
+            .await
+            .map_err(Error::device("denoiser"))?;
+        self.video
+            .ready()
+            .await
+            .map_err(Error::device("denoiser"))?;
+        self.audio.ready().await.map_err(Error::device("denoiser"))
+    }
+}
 
 /// Conditioning and numerical metadata retained together for repeated denoising steps.
 /// Construction rejects different request geometry before any numerical launch.
@@ -44,7 +74,6 @@ impl<R: AxisName, K: AxisName, T: AxisName, A, V> State<R, K, T, A, V> {
 
 pub(super) struct Denoiser<R, K, T, A, V> {
     model: Arc<model::Denoiser<Hbm>>,
-    device: SharedDevice,
     shape: std::marker::PhantomData<(R, K, T, A, V)>,
 }
 
@@ -73,19 +102,15 @@ impl TimeBuffer {
 pub(super) struct EmbeddingSlots<'a, S, A: AxisName, V: AxisName> {
     /// Request metadata and conditioned text retained by the flight.
     pub(super) state: &'a S,
-    /// Unembedded video/audio timesteps supplied by the caller.
-    pub(super) timesteps: &'a Times,
-    /// Video sample rows to project into the hidden representation.
-    pub(super) video: &'a Video<V>,
-    /// Audio sample rows to project into the hidden representation.
-    pub(super) audio: &'a Audio<A>,
+    /// Timesteps and media rows to project into the hidden representation.
+    pub(super) sample: &'a Sample<A, V>,
     /// Destination for the joined text, audio and video hidden rows.
     pub(super) output: &'a mut HbmBuffer,
     /// Destination for the two embedded timesteps shared by blocks and heads.
     pub(super) time: &'a mut TimeBuffer,
 }
 
-/// Borrowed row slots for one block, selected while the device lock is held.
+/// Borrowed row slots for one block.
 pub(super) struct BlockSlots<'a, S> {
     /// Request metadata retained by the flight.
     pub(super) state: &'a S,
@@ -122,41 +147,38 @@ impl<
     /// Primes common and TeaCache denoising entries on `device` for already uploaded weights.
     pub(super) fn new(
         model: Arc<model::Denoiser<Hbm>>,
-        device: SharedDevice,
+        device: &mut Device,
     ) -> Result<Self, Error> {
-        device.with_device(|device| {
-            Loadable::<(
-                &mut Device,
-                &kernel::Embed<'_, '_>,
-                (
-                    (&Times, (&Video<V>, &Audio<A>), &Hidden<T>),
-                    &request::Inputs<R, K, T, A, V>,
-                ),
-            )>::load(forward, device)
-            .map_err(Error::device("denoiser"))?;
-            Loadable::<(
-                &mut Device,
-                &kernel::Block<'_, '_>,
-                (
-                    (Hidden<R>, &kernel::EmbeddedTime),
-                    &request::Inputs<R, K, T, A, V>,
-                ),
-            )>::load(forward, device)
-            .map_err(Error::device("denoiser"))?;
-            Loadable::<(
-                &mut Device,
-                &kernel::Heads<'_, '_>,
-                (
-                    (&Hidden<R>, &kernel::EmbeddedTime),
-                    &request::Inputs<R, K, T, A, V>,
-                ),
-            )>::load(forward, device)
-            .map_err(Error::device("denoiser"))?;
-            cache::prime::<R, K, T, A, V>(device)
-        })?;
+        Loadable::<(
+            &mut Device,
+            &kernel::Embed<'_, '_>,
+            (
+                (&Times, (&Video<V>, &Audio<A>), &Hidden<T>),
+                &request::Inputs<R, K, T, A, V>,
+            ),
+        )>::load(forward, device)
+        .map_err(Error::device("denoiser"))?;
+        Loadable::<(
+            &mut Device,
+            &kernel::Block<'_, '_>,
+            (
+                (Hidden<R>, &kernel::EmbeddedTime),
+                &request::Inputs<R, K, T, A, V>,
+            ),
+        )>::load(forward, device)
+        .map_err(Error::device("denoiser"))?;
+        Loadable::<(
+            &mut Device,
+            &kernel::Heads<'_, '_>,
+            (
+                (&Hidden<R>, &kernel::EmbeddedTime),
+                &request::Inputs<R, K, T, A, V>,
+            ),
+        )>::load(forward, device)
+        .map_err(Error::device("denoiser"))?;
+        cache::prime::<R, K, T, A, V>(device)?;
         Ok(Self {
             model,
-            device,
             shape: std::marker::PhantomData,
         })
     }
@@ -164,37 +186,31 @@ impl<
     /// Queue embeddings, all blocks in order and heads through two caller-owned
     /// local row slots. Ordered launches reuse those slots; no shared returned intermediate or
     /// host wait is inserted between blocks. The flight drains every accepted reader before
-    /// releasing the workspace on success, partial submission failure or cancellation.
+    /// releasing the workspace on success, partial submission failure or cancellation. Returns
+    /// the completed video rows, then the audio rows.
     pub(super) async fn forward(
         &self,
+        device: &mut Device,
         state: Arc<State<R, K, T, A, V>>,
-        times: Times,
-        video: Video<V>,
-        audio: Audio<A>,
-    ) -> Result<Flight<Workspace<R, K, T, A, V>>, Error> {
-        times.ready().await.map_err(Error::device("denoiser"))?;
-        video.ready().await.map_err(Error::device("denoiser"))?;
-        audio.ready().await.map_err(Error::device("denoiser"))?;
+        sample: Sample<A, V>,
+    ) -> Result<Vec<HbmBuffer>, Error> {
+        sample.ready().await?;
         state
             .text
             .rows
             .ready()
             .await
             .map_err(Error::device("denoiser"))?;
-        let workspace = self
-            .device
-            .with_device(|device| Workspace::allocate(device, state, times, video, audio))?;
+        let workspace = Workspace::allocate(device, state, sample)?;
         // One embedding, DEPTH blocks and one completion retained with each of two head outputs.
         let mut flight = Flight::new(workspace, DEPTH + 3);
-        self.submit_embeddings(&mut flight, |work| EmbeddingSlots {
+        self.submit_embeddings(device, &mut flight, |work| EmbeddingSlots {
             state: work.state.as_ref(),
-            timesteps: &work.times,
-            video: &work.video,
-            audio: &work.audio,
+            sample: &work.sample,
             output: &mut work.hidden[0],
             time: &mut work.time,
         })?;
-        self.submit_blocks(&mut flight, |at, work| {
+        self.submit_blocks(device, &mut flight, |at, work| {
             let [even, odd] = &mut work.hidden;
             let (input, output) = if at % 2 == 0 {
                 (&*even, odd)
@@ -208,86 +224,85 @@ impl<
                 output,
             }
         })?;
-        self.submit_heads(&mut flight, |work| HeadSlots {
+        self.submit_heads(device, &mut flight, |work| HeadSlots {
             state: work.state.as_ref(),
             input: &work.hidden[DEPTH % 2],
             time: &work.time,
             video: &mut work.velocities.0,
             audio: &mut work.velocities.1,
         })?;
-        Ok(flight)
+        flight.finish().await
     }
 
-    /// Borrow the bound device for TeaCache's stateless submissions and sizing.
-    pub(super) fn device(&self) -> &SharedDevice {
-        &self.device
+    /// Downloads the denoiser's weights into host memory.
+    pub(super) fn to_host(&self, device: &mut Device) -> Result<model::Denoiser<Staged>, Error> {
+        download::<model::Denoiser>(&self.model, device)
     }
 
     /// Submit embeddings into joined rows and timestep slots before the block chain.
     pub(super) fn submit_embeddings<W>(
         &self,
+        device: &mut Device,
         flight: &mut Flight<W>,
         slots: impl for<'a> FnOnce(&'a mut W) -> EmbeddingSlots<'a, State<R, K, T, A, V>, A, V>,
     ) -> Result<(), Error> {
-        self.device.with_device(|device| {
-            let model = borrow::<model::Embeddings>(&self.model.embeddings);
-            let accepted = {
-                let EmbeddingSlots {
-                    state,
-                    timesteps,
-                    video,
-                    audio,
-                    output: hidden,
-                    time,
-                } = slots(flight.held_mut());
-                let mut output: (Hidden<R>, kernel::EmbeddedTime) =
-                    (alias(hidden, ..)?, alias(time.buffer(), ..)?);
-                flight::submit_into(
-                    device,
-                    kernel::Embed { model: &model },
-                    forward,
+        let model = borrow::<model::Embeddings>(&self.model.embeddings);
+        let accepted = {
+            let EmbeddingSlots {
+                state,
+                sample,
+                output: hidden,
+                time,
+            } = slots(flight.held_mut());
+            let mut output: (Hidden<R>, kernel::EmbeddedTime) =
+                (alias(hidden, ..)?, alias(time.buffer(), ..)?);
+            flight::submit_into(
+                device,
+                kernel::Embed { model: &model },
+                forward,
+                (
                     (
-                        (timesteps, (video, audio), &state.text.rows),
-                        &state.request.inputs,
+                        &sample.times,
+                        (&sample.video, &sample.audio),
+                        &state.text.rows,
                     ),
-                    &mut output,
-                )?
-            };
-            flight.submitted(accepted);
-            Ok(())
-        })
+                    &state.request.inputs,
+                ),
+                &mut output,
+            )?
+        };
+        flight.submitted(accepted);
+        Ok(())
     }
 
     /// Submit all blocks in layer order using their selected input, time and output slots.
     pub(super) fn submit_blocks<W>(
         &self,
+        device: &mut Device,
         flight: &mut Flight<W>,
         mut slots: impl for<'a> FnMut(usize, &'a mut W) -> BlockSlots<'a, State<R, K, T, A, V>>,
     ) -> Result<(), Error> {
         for at in 0..DEPTH {
-            self.device.with_device(|device| {
-                let model = borrow::<model::Block>(&self.model.blocks.layers[at]);
-                let accepted = {
-                    let BlockSlots {
-                        state,
-                        input,
-                        time,
-                        output,
-                    } = slots(at, flight.held_mut());
-                    let input: Hidden<R> = alias(input, ..)?;
-                    let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
-                    let mut output: Hidden<R> = alias(output, ..)?;
-                    flight::submit_into(
-                        device,
-                        kernel::Block { model: &model },
-                        forward,
-                        ((input, &time), &state.request.inputs),
-                        &mut output,
-                    )?
-                };
-                flight.submitted(accepted);
-                Ok(())
-            })?;
+            let model = borrow::<model::Block>(&self.model.blocks.layers[at]);
+            let accepted = {
+                let BlockSlots {
+                    state,
+                    input,
+                    time,
+                    output,
+                } = slots(at, flight.held_mut());
+                let input: Hidden<R> = alias(input, ..)?;
+                let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
+                let mut output: Hidden<R> = alias(output, ..)?;
+                flight::submit_into(
+                    device,
+                    kernel::Block { model: &model },
+                    forward,
+                    ((input, &time), &state.request.inputs),
+                    &mut output,
+                )?
+            };
+            flight.submitted(accepted);
         }
         Ok(())
     }
@@ -295,74 +310,62 @@ impl<
     /// Submit media heads from the selected final rows and retain both velocity outputs.
     pub(super) fn submit_heads<W>(
         &self,
+        device: &mut Device,
         flight: &mut Flight<W>,
         slots: impl for<'a> FnOnce(&'a mut W) -> HeadSlots<'a, State<R, K, T, A, V>>,
     ) -> Result<(), Error> {
-        self.device.with_device(|device| {
-            let model = borrow::<model::Heads>(&self.model.heads);
-            let (video, audio, accepted) = {
-                let HeadSlots {
-                    state,
-                    input,
-                    time,
-                    video,
-                    audio,
-                } = slots(flight.held_mut());
-                let input: Hidden<R> = alias(input, ..)?;
-                let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
-                let mut output: (Video<V>, Audio<A>) = (alias(video, ..)?, alias(audio, ..)?);
-                let accepted = flight::submit_into(
-                    device,
-                    kernel::Heads {
-                        model: model.readout(),
-                    },
-                    forward,
-                    ((&input, &time), &state.request.inputs),
-                    &mut output,
-                )?;
-                (output.0.into_buffer(), output.1.into_buffer(), accepted)
-            };
-            flight.accepted(video, Arc::clone(&accepted));
-            flight.accepted(audio, accepted);
-            Ok(())
-        })
+        let model = borrow::<model::Heads>(&self.model.heads);
+        let (video, audio, accepted) = {
+            let HeadSlots {
+                state,
+                input,
+                time,
+                video,
+                audio,
+            } = slots(flight.held_mut());
+            let input: Hidden<R> = alias(input, ..)?;
+            let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
+            let mut output: (Video<V>, Audio<A>) = (alias(video, ..)?, alias(audio, ..)?);
+            let accepted = flight::submit_into(
+                device,
+                kernel::Heads {
+                    model: model.readout(),
+                },
+                forward,
+                ((&input, &time), &state.request.inputs),
+                &mut output,
+            )?;
+            (output.0.into_buffer(), output.1.into_buffer(), accepted)
+        };
+        flight.accepted(video, Arc::clone(&accepted));
+        flight.accepted(audio, accepted);
+        Ok(())
     }
 
-    /// TeaCache probes the first block without exposing the denoiser's stage bindings.
-    pub(super) fn with_first_block<O>(
-        &self,
-        call: impl for<'m, 'w> FnOnce(&mut Device, &'m model::Block<&'w Hbm>) -> Result<O, Error>,
-    ) -> Result<O, Error> {
-        self.device.with_device(|device| {
-            let first = borrow::<model::Block>(&self.model.blocks.layers[0]);
-            call(device, &first)
-        })
+    /// The first block, whose modulation and norm TeaCache probes.
+    pub(super) fn first_block(&self) -> model::Block<&Hbm> {
+        borrow::<model::Block>(&self.model.blocks.layers[0])
     }
 
     /// Measure call storage beside the separately retained request state. Allocate the same
     /// sample, row ring, time embedding and output types as `forward`, without launching them.
     pub(super) fn workspace_bytes(
         &self,
+        device: &mut Device,
         state: &Arc<State<R, K, T, A, V>>,
     ) -> Result<usize, Error> {
-        self.device.with_device(|device| {
-            super::memory::measure(device, |device| {
-                let times = Times::alloc(device).map_err(Error::device("denoiser"))?;
-                let video = Video::<V>::alloc(device).map_err(Error::device("denoiser"))?;
-                let audio = Audio::<A>::alloc(device).map_err(Error::device("denoiser"))?;
-                Workspace::allocate(device, Arc::clone(state), times, video, audio)
-            })
+        super::memory::measure(device, |device| {
+            let sample = Sample::alloc(device)?;
+            Workspace::allocate(device, Arc::clone(state), sample)
         })
     }
 }
 
 /// Own all step buffers and request state while individual launches borrow typed aliases.
 /// The flight retains this workspace until every accepted reader has finished.
-pub(super) struct Workspace<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> {
+struct Workspace<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> {
     state: Arc<State<R, K, T, A, V>>,
-    times: Times,
-    video: Video<V>,
-    audio: Audio<A>,
+    sample: Sample<A, V>,
     hidden: [HbmBuffer; 2],
     time: TimeBuffer,
     velocities: (HbmBuffer, HbmBuffer),
@@ -372,9 +375,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Workspace<
     fn allocate(
         device: &mut Device,
         state: Arc<State<R, K, T, A, V>>,
-        times: Times,
-        video: Video<V>,
-        audio: Audio<A>,
+        sample: Sample<A, V>,
     ) -> Result<Self, Error> {
         let row = || {
             Hidden::<R>::alloc(device)
@@ -383,9 +384,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Workspace<
         };
         Ok(Self {
             state,
-            times,
-            video,
-            audio,
+            sample,
             hidden: [row()?, row()?],
             time: TimeBuffer::allocate(device)?,
             velocities: (

@@ -125,18 +125,13 @@ impl<
     /// rows and two retained rows. No sizing buffer is read by a numerical launch.
     pub(super) fn workspace_bytes_cached(
         &self,
+        device: &mut Device,
         state: &Arc<denoiser::State<R, K, T, A, V>>,
     ) -> Result<usize, Error> {
-        self.device().with_device(|device| {
-            super::memory::measure(device, |device| {
-                let cache = Arc::new(Retained::allocate(device)?);
-                let times = denoiser::Times::alloc(device).map_err(Error::device("denoiser"))?;
-                let video =
-                    denoiser::Video::<V>::alloc(device).map_err(Error::device("denoiser"))?;
-                let audio =
-                    denoiser::Audio::<A>::alloc(device).map_err(Error::device("denoiser"))?;
-                Workspace::allocate(device, Arc::clone(state), cache, times, video, audio)
-            })
+        super::memory::measure(device, |device| {
+            let cache = Arc::new(Retained::allocate(device)?);
+            let sample = denoiser::Sample::alloc(device)?;
+            Workspace::allocate(device, Arc::clone(state), cache, sample)
         })
     }
 }
@@ -144,12 +139,10 @@ impl<
 /// Preserve the embedding separately while two slots carry the block chain. Reusing that
 /// embedding would destroy the original residual's right operand. Probe rows have their own
 /// slot; the previous probe and residual remain in `cache` until their readers finish.
-pub(super) struct Workspace<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> {
+struct Workspace<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> {
     state: Arc<denoiser::State<R, K, T, A, V>>,
     cache: Arc<Retained<R>>,
-    times: denoiser::Times,
-    video: denoiser::Video<V>,
-    audio: denoiser::Audio<A>,
+    sample: denoiser::Sample<A, V>,
     embedded: HbmBuffer,
     hidden: [HbmBuffer; 2],
     probe: HbmBuffer,
@@ -164,9 +157,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Workspace<
         device: &mut Device,
         state: Arc<denoiser::State<R, K, T, A, V>>,
         cache: Arc<Retained<R>>,
-        times: denoiser::Times,
-        video: denoiser::Video<V>,
-        audio: denoiser::Audio<A>,
+        sample: denoiser::Sample<A, V>,
     ) -> Result<Self, Error> {
         let row = || {
             Hidden::<R>::alloc(device)
@@ -187,9 +178,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Workspace<
         Ok(Self {
             state,
             cache,
-            times,
-            video,
-            audio,
+            sample,
             embedded,
             hidden,
             probe,

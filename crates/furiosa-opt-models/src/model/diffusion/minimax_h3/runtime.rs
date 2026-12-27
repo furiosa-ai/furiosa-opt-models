@@ -4,12 +4,10 @@
 //! adapter delegates encoding, denoising and decoding to the core. Component views must retain
 //! an `Arc<Pipeline>` and use this same owner.
 
-use super::{
-    audio, cache, denoiser, flight::Flight, layout::Layout, pipeline, text, video, weights,
-};
+use super::{audio, cache, denoiser, layout::Layout, pipeline, text, video, weights};
 use crate::Error;
 use crate::checkpoint::View;
-use crate::model::diffusion::{SharedDevice, block_on};
+use crate::model::diffusion::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::{Chips, Condition, Latent, Patch, Width},
     packing::{Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality},
@@ -21,17 +19,12 @@ use std::{
     sync::{Arc, PoisonError},
     thread::{self, ThreadId},
 };
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, MutexGuard};
 
 impl weights::Prepared {
     /// Prime component entries and measure their allocations before sizing the encoder.
-    /// All components share the supplied four-chip `device` context.
-    pub(crate) async fn place(self, device: SharedDevice) -> Result<Arc<Pipeline>, Error> {
-        if device.placement().chips.len() != Chips::SIZE || device.placement().pes != (0..8) {
-            return Err(invalid(
-                "H3 requires four chips with all eight PEs per chip",
-            ));
-        }
+    /// The caller has checked `device` with [`Pipeline::check_placement`].
+    pub(crate) fn place(self, device: &mut Device) -> Result<Arc<Pipeline>, Error> {
         // Allocate staging before device placement so a page-lock refusal leaves no placed
         // core behind. It remains the same storage for every component call's lifetime.
         let state = State {
@@ -49,21 +42,26 @@ impl weights::Prepared {
         )?;
         Ok(Arc::new(Pipeline {
             core,
-            state: Arc::new(Mutex::new(state)),
+            state: Mutex::new(state),
             decision: Decision::default(),
         }))
     }
 }
 
-/// Serialized framework component facade retaining the complete four-chip core.
+/// Framework component facade retaining the complete four-chip core.
 pub(crate) struct Pipeline {
-    core: Arc<Core>,
-    // Serialize component calls; the SharedDevice lock is never held across core await points.
-    state: Arc<Mutex<State>>,
+    core: Core,
+    // A cache reset borrows no device, so this lock orders it against the running step.
+    state: Mutex<State>,
     decision: Decision,
 }
 
-// SharedDevice locks only submissions and synchronous DMA boundaries; completion waits release it.
+impl fmt::Debug for Pipeline {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Pipeline").finish_non_exhaustive()
+    }
+}
+
 impl Pipeline {
     /// The size, as the hub spells it.
     pub(crate) const SIZE: &'static str = "FL2VA";
@@ -92,119 +90,146 @@ impl Pipeline {
         Ok(())
     }
 
-    /// The same shared context used by all components; a view must also retain this facade.
-    pub(crate) fn device(&self) -> &SharedDevice {
-        self.core.device()
+    /// Downloads the weights of every component into host memory.
+    pub(crate) fn to_host(&self, device: &mut Device) -> Result<weights::Prepared, Error> {
+        self.core.to_host(device)
     }
 
-    /// Other threads queue normally; the synchronous policy must not wait on its own call.
-    async fn state(&self) -> Result<OwnedMutexGuard<State>, Error> {
-        self.decision.check()?;
-        Ok(Arc::clone(&self.state).lock_owned().await)
-    }
-
-    /// Check, pack and upload framework operands explicitly, under the same state and core
-    /// admission leases that remain owned by the consuming device call and its result.
-    pub(crate) async fn prepare(self: &Arc<Self>, input: Input) -> Result<PreparedStep, Error> {
+    /// Runs one denoising step. With `decide`, the step retains its rows for the next one and
+    /// `decide` chooses whether to compute every block.
+    pub(crate) async fn denoise<F>(
+        &self,
+        device: &mut Device,
+        input: Input,
+        decide: Option<F>,
+    ) -> Result<Output, Error>
+    where
+        F: FnMut(Option<(f32, f32)>) -> Result<bool, Error> + Send,
+    {
         let mut state = self.state().await?;
+        let State { memo, video, audio } = &mut *state;
         let Checked {
             layout,
             input,
             positions,
             key,
         } = Checked::new(input)?;
-        if state.memo.as_ref().is_none_or(|memo| memo.key != key) {
-            // Release the prior retained region BEFORE preparing its replacement. Preparation
-            // can fail or be cancelled with the memo empty; it never contains a partial entry.
-            state.memo = None;
-            let request = self
-                .core
-                .prepare_encoded(layout.plan(), &positions, &input.prompt)
-                .await?;
-            state.memo = Some(Memo {
+        // Release the prior retained region BEFORE preparing its replacement. Preparation
+        // can fail or be cancelled with the memo empty; it never contains a partial entry.
+        let current = match memo.take().filter(|memo| memo.key == key) {
+            Some(current) => current,
+            None => Memo {
                 key,
-                request: request.retain(),
+                request: self
+                    .core
+                    .prepare(device, layout.plan(), &positions, &input.prompt)
+                    .await?,
                 cache: None,
-            });
-        }
-        let request = state
-            .memo
-            .as_ref()
-            .expect("completed memo above")
-            .request
-            .resume()
-            .await;
-        state
-            .video
-            .split::<VideoRows>(&layout, &input.video, Modality::Video, Patch::SIZE)?;
-        state
-            .audio
-            .split::<AudioRows>(&layout, &input.audio, Modality::Audio, Latent::SIZE)?;
-        let times = upload_times(self.device(), input.times)?;
-        let video = state.video.upload::<VideoRows, Patch>(self.device())?;
-        let audio = state.audio.upload::<AudioRows, Latent>(self.device())?;
-        Ok(PreparedStep {
-            call: StepLease {
-                request,
-                state,
-                owner: Arc::clone(self),
-                layout,
-                video_mask: input.video_mask,
-                audio_mask: input.audio_mask,
             },
-            times,
-            video,
-            audio,
-        })
+        };
+        let memo = memo.insert(current);
+        video.split::<VideoRows>(&layout, &input.video, Modality::Video, Patch::SIZE)?;
+        audio.split::<AudioRows>(&layout, &input.audio, Modality::Audio, Latent::SIZE)?;
+        let sample = denoiser::Sample {
+            times: upload_times(device, input.times)?,
+            video: video.upload::<VideoRows, Patch>(device)?,
+            audio: audio.upload::<AudioRows, Latent>(device)?,
+        };
+        let request = Arc::clone(&memo.request);
+        // Once numerical cache work begins, only a completed step publishes its replacement.
+        let previous = memo.cache.take();
+        let (rows, cache) = match decide {
+            Some(mut decide) => {
+                let elements = layout.sequence() * Width::SIZE;
+                let (rows, cache) = self
+                    .core
+                    .denoiser()
+                    .forward_cached(device, request, previous, sample, |statistics| {
+                        self.decision
+                            .call(|| decide(statistics.map(|s| s.means(elements))))
+                    })
+                    .await?;
+                (rows, Some(cache))
+            }
+            None => {
+                drop(previous);
+                let rows = self
+                    .core
+                    .denoiser()
+                    .forward(device, request, sample)
+                    .await?;
+                (rows, None)
+            }
+        };
+        let [video_rows, audio_rows]: [HbmBuffer; 2] = rows.try_into().map_err(|_| {
+            Error::Internal("H3 heads returned an invalid media output count".into())
+        })?;
+        video.download(
+            device,
+            denoiser::Video::<VideoRows>::try_from(video_rows)
+                .map_err(Error::device("pipeline"))?,
+        )?;
+        audio.download(
+            device,
+            denoiser::Audio::<AudioRows>::try_from(audio_rows)
+                .map_err(Error::device("pipeline"))?,
+        )?;
+        let output = Output {
+            video: layout.gather::<VideoRows>(
+                video.values()?,
+                Modality::Video,
+                Patch::SIZE,
+                &input.video_mask,
+            )?,
+            video_shape: [layout.selected_video().len(), Patch::SIZE],
+            audio: layout.gather::<AudioRows>(
+                audio.values()?,
+                Modality::Audio,
+                Latent::SIZE,
+                &input.audio_mask,
+            )?,
+            audio_shape: [layout.rows(Modality::Audio).len(), Latent::SIZE],
+        };
+        memo.cache = cache;
+        Ok(output)
     }
 
-    /// Check and upload formatted token IDs, retaining exclusive call admission.
-    pub(crate) async fn prepare_text(
-        self: &Arc<Self>,
+    /// Encodes formatted token IDs, first releasing the retained cache rows.
+    pub(crate) async fn encode(
+        &self,
+        device: &mut Device,
         tokens: &[i32],
-    ) -> Result<PreparedText, Error> {
-        let mut state = self.state().await?;
-        if let Some(memo) = &mut state.memo {
-            memo.cache = None;
-        }
-        let (prepared, lease) = self.core.prepare_text(tokens).await?;
-        Ok(PreparedText {
-            prepared,
-            call: Call::new(self, state, lease),
-        })
+    ) -> Result<Vec<bf16>, Error> {
+        self.reset_cache().await?;
+        self.core.encode(device, tokens).await
     }
 
-    /// Shape and frame-count refusals precede admission and the first group's upload.
-    pub(crate) async fn prepare_video(
-        self: &Arc<Self>,
+    /// Shape and frame-count refusals precede the first group's upload.
+    pub(crate) async fn decode_video(
+        &self,
+        device: &mut Device,
         shape: &[usize],
         values: Vec<f32>,
         frame_num: Option<usize>,
         process_image: bool,
-    ) -> Result<PreparedVideo, Error> {
-        let state = self.state().await?;
+    ) -> Result<Decoded<5>, Error> {
         let input = video::Input::new(shape, values, frame_num, process_image)?;
         let shape = input.output_shape();
-        let (prepared, lease) = self.core.prepare_video(input).await?;
-        Ok(PreparedVideo {
-            prepared,
-            call: Call::new(self, state, lease),
-            shape,
-        })
+        let values = self.core.video().decode(device, input).await?;
+        Ok(Decoded { values, shape })
     }
 
-    /// Check and upload waveform latents before any decoder launch.
-    pub(crate) async fn prepare_audio(
-        self: &Arc<Self>,
+    /// Checks waveform latents before any upload or decoder launch.
+    pub(crate) async fn decode_audio(
+        &self,
+        device: &mut Device,
         shape: &[usize],
         values: &[f32],
-    ) -> Result<PreparedAudio, Error> {
-        let state = self.state().await?;
-        let input = audio::Latents::new(shape, values)?;
-        let (prepared, lease) = self.core.prepare_audio(input).await?;
-        Ok(PreparedAudio {
-            prepared,
-            call: Call::new(self, state, lease),
+    ) -> Result<Decoded<3>, Error> {
+        let latents = audio::Latents::new(shape, values)?;
+        Ok(Decoded {
+            values: self.core.audio().decode(device, latents).await?,
+            shape: audio::OUTPUT_SHAPE,
         })
     }
 
@@ -215,6 +240,12 @@ impl Pipeline {
             memo.cache = None;
         }
         Ok(())
+    }
+
+    /// Other threads queue normally; the synchronous policy must not wait on its own call.
+    async fn state(&self) -> Result<MutexGuard<'_, State>, Error> {
+        self.decision.check()?;
+        Ok(self.state.lock().await)
     }
 }
 
@@ -259,7 +290,7 @@ struct State {
 
 struct Memo {
     key: Key,
-    request: Retained,
+    request: Arc<Request>,
     cache: Option<Arc<cache::Retained<JointRows>>>,
 }
 
@@ -298,293 +329,13 @@ pub struct Input {
     pub audio_mask: Vec<bool>,
 }
 
-/// Uploaded device operands and the exclusive call owner; consuming forward uploads no media.
-pub struct PreparedStep {
-    call: StepLease,
-    times: denoiser::Times,
-    video: denoiser::Video<VideoRows>,
-    audio: denoiser::Audio<AudioRows>,
-}
-
-// Retire core admission before unlocking staging, on every success/error/cancellation path.
-struct StepLease {
-    request: Request,
-    state: OwnedMutexGuard<State>,
-    owner: Arc<Pipeline>,
-    layout: Layout,
-    video_mask: Vec<bool>,
-    audio_mask: Vec<bool>,
-}
-
-impl PreparedStep {
-    pub async fn forward(self) -> Result<Output, Error> {
-        self.forward_with::<fn(Option<(f32, f32)>) -> Result<bool, Error>>(None)
-            .await
-    }
-
-    pub async fn forward_cached<F>(self, decide: F) -> Result<Output, Error>
-    where
-        F: FnMut(Option<(f32, f32)>) -> Result<bool, Error> + Send,
-    {
-        self.forward_with(Some(decide)).await
-    }
-
-    async fn forward_with<F>(self, mut decide: Option<F>) -> Result<Output, Error>
-    where
-        F: FnMut(Option<(f32, f32)>) -> Result<bool, Error> + Send,
-    {
-        let Self {
-            mut call,
-            times,
-            video,
-            audio,
-        } = self;
-        // Preparation can be discarded without invalidating the prior cache. Once numerical
-        // cache work begins, only successful explicit conversion may publish its replacement.
-        let previous = call
-            .state
-            .memo
-            .as_mut()
-            .expect("completed memo")
-            .cache
-            .take();
-        let (pending, next_cache) = if let Some(decide) = &mut decide {
-            let elements = call.layout.sequence() * Width::SIZE;
-            let (flight, retained) = call
-                .request
-                .forward_cached(times, video, audio, previous, |statistics| {
-                    call.owner
-                        .decision
-                        .call(|| decide(statistics.map(|s| s.means(elements))))
-                })
-                .await?;
-            (Pending::Cached(Box::new(flight)), Some(retained))
-        } else {
-            drop(previous);
-            (
-                Pending::Uncached(Box::new(call.request.forward(times, video, audio).await?)),
-                None,
-            )
-        };
-        Ok(Output {
-            pending,
-            call,
-            next_cache,
-        })
-    }
-}
-
-enum Pending {
-    Uncached(Box<Flight<denoiser::Workspace<JointRows, KeySpans, TextRows, AudioRows, VideoRows>>>),
-    Cached(Box<Flight<cache::Workspace<JointRows, KeySpans, TextRows, AudioRows, VideoRows>>>),
-}
-
-/// Accepted device velocities. Readiness never publishes TeaCache or releases the call lease.
-pub struct Output {
-    pending: Pending,
-    call: StepLease,
-    next_cache: Option<Arc<cache::Retained<JointRows>>>,
-}
-
-impl Output {
-    pub async fn wait(&self) -> Result<(), Error> {
-        match &self.pending {
-            Pending::Uncached(flight) => flight.wait().await,
-            Pending::Cached(flight) => flight.wait().await,
-        }
-    }
-
-    /// Download video then audio and apply the original checked gather before committing cache.
-    pub async fn to_host(self) -> Result<HostOutput, Error> {
-        let Self {
-            pending,
-            mut call,
-            next_cache,
-        } = self;
-        let rows = match pending {
-            Pending::Uncached(flight) => (*flight).finish().await?,
-            Pending::Cached(flight) => (*flight).finish().await?,
-        };
-        let [video, audio]: [HbmBuffer; 2] = rows.try_into().map_err(|_| {
-            Error::Internal("H3 heads returned an invalid media output count".into())
-        })?;
-        let video =
-            denoiser::Video::<VideoRows>::try_from(video).map_err(Error::device("pipeline"))?;
-        let audio =
-            denoiser::Audio::<AudioRows>::try_from(audio).map_err(Error::device("pipeline"))?;
-        call.state.video.download(call.owner.device(), video)?;
-        call.state.audio.download(call.owner.device(), audio)?;
-        let video = call.layout.gather::<VideoRows>(
-            call.state.video.values()?,
-            Modality::Video,
-            Patch::SIZE,
-            &call.video_mask,
-        )?;
-        let audio = call.layout.gather::<AudioRows>(
-            call.state.audio.values()?,
-            Modality::Audio,
-            Latent::SIZE,
-            &call.audio_mask,
-        )?;
-        let output = HostOutput {
-            video,
-            video_shape: [call.layout.selected_video().len(), Patch::SIZE],
-            audio,
-            audio_shape: [call.layout.rows(Modality::Audio).len(), Latent::SIZE],
-        };
-        drop(call.request);
-        call.state.memo.as_mut().expect("completed memo").cache = next_cache;
-        Ok(output)
-    }
-}
-
 /// Completed FP32 velocities in exactly the framework's selected order and shapes.
 #[derive(Clone, Debug, PartialEq)]
-pub struct HostOutput {
+pub struct Output {
     pub video: Vec<f32>,
     pub video_shape: [usize; 2],
     pub audio: Vec<f32>,
     pub audio_shape: [usize; 2],
-}
-
-// Field order releases core admission before another call can acquire the staging/state owner.
-struct Call {
-    _lease: OwnedMutexGuard<()>,
-    _state: OwnedMutexGuard<State>,
-    owner: Arc<Pipeline>,
-}
-
-impl Call {
-    fn new(
-        owner: &Arc<Pipeline>,
-        state: OwnedMutexGuard<State>,
-        lease: OwnedMutexGuard<()>,
-    ) -> Self {
-        Self {
-            _lease: lease,
-            _state: state,
-            owner: Arc::clone(owner),
-        }
-    }
-}
-
-/// Uploaded text operands and the call lease consumed by encoding.
-pub struct PreparedText {
-    prepared: text::Prepared,
-    call: Call,
-}
-
-impl PreparedText {
-    pub async fn forward(self) -> Result<Encoded, Error> {
-        let Self { prepared, call } = self;
-        let rows = call.owner.core.encode(prepared).await?;
-        Ok(Encoded { rows, call })
-    }
-}
-
-/// Separate device rows retaining final readers, streamed-layer cleanup and call admission.
-/// Conversion or drop retires those owners before another component can reuse the pipeline.
-pub struct Encoded {
-    rows: text::Output,
-    call: Call,
-}
-
-impl Encoded {
-    pub async fn wait(&self) -> Result<(), Error> {
-        self.rows.wait().await
-    }
-
-    /// Values in each encoder row.
-    pub fn width(&self) -> usize {
-        Condition::SIZE
-    }
-
-    pub async fn to_host(self) -> Result<Vec<bf16>, Error> {
-        let Self { rows, call } = self;
-        call.owner.core.download_encoded(rows.finish().await?)
-    }
-}
-
-/// Uploaded audio latents and the call lease consumed by decoding.
-pub struct PreparedAudio {
-    prepared: audio::Prepared,
-    call: Call,
-}
-
-impl PreparedAudio {
-    pub async fn forward(self) -> Result<AudioOutput, Error> {
-        let Self { prepared, call } = self;
-        let waveform = call.owner.core.decode_audio(prepared).await?;
-        Ok(AudioOutput { waveform, call })
-    }
-}
-
-pub struct AudioOutput {
-    waveform: audio::Output,
-    call: Call,
-}
-
-impl AudioOutput {
-    pub async fn wait(&self) -> Result<(), Error> {
-        self.waveform.wait().await
-    }
-
-    pub async fn to_host(self) -> Result<Decoded<3>, Error> {
-        let Self { waveform, call } = self;
-        Ok(Decoded {
-            values: waveform.to_host(call.owner.device()).await?,
-            shape: audio::OUTPUT_SHAPE,
-        })
-    }
-}
-
-/// The checked video input, first uploaded group and exclusive decoding lease.
-pub struct PreparedVideo {
-    prepared: video::Prepared,
-    call: Call,
-    shape: [usize; 5],
-}
-
-impl PreparedVideo {
-    pub async fn forward(self) -> Result<VideoDecoding, Error> {
-        let Self {
-            prepared,
-            call,
-            shape,
-        } = self;
-        let stream = call.owner.core.decode_video(prepared).await?;
-        Ok(VideoDecoding {
-            stream,
-            call,
-            shape,
-        })
-    }
-}
-
-/// Ongoing two-slot decode; final frames exist only after its ordered CPU stitching completes.
-pub struct VideoDecoding {
-    stream: video::Decoding,
-    call: Call,
-    shape: [usize; 5],
-}
-
-impl VideoDecoding {
-    /// Wait for the current group only; this does not advance the decoding stream.
-    pub async fn wait(&self) -> Result<(), Error> {
-        self.stream.wait().await
-    }
-
-    pub async fn to_host(self) -> Result<Decoded<5>, Error> {
-        let Self {
-            stream,
-            call,
-            shape,
-        } = self;
-        Ok(Decoded {
-            values: call.owner.core.finish_video(stream).await?,
-            shape,
-        })
-    }
 }
 
 /// Completed decoder values with the component's explicit output shape.
@@ -593,28 +344,6 @@ pub struct Decoded<const N: usize> {
     pub values: Vec<f32>,
     pub shape: [usize; N],
 }
-
-/// Prints a handle's name alone, as its device rows hold no value to show on the host.
-macro_rules! opaque {
-    ($($handle:ident),+ $(,)?) => {$(
-        impl fmt::Debug for $handle {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.debug_struct(stringify!($handle)).finish_non_exhaustive()
-            }
-        }
-    )+};
-}
-
-opaque!(
-    PreparedStep,
-    Output,
-    PreparedText,
-    Encoded,
-    PreparedAudio,
-    AudioOutput,
-    PreparedVideo,
-    VideoDecoding,
-);
 
 // One compiled profile; runtime valid counts and geometry still belong to the generic core.
 // The core's checked constructor verifies these allocations against the maximum packing plan.
@@ -625,10 +354,7 @@ type AudioRows = Rows<128>;
 type VideoRows = Rows<9344>;
 type Core =
     pipeline::Pipeline<{ DEFAULT_MAX_TEXT }, JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
-type Request =
-    pipeline::Request<{ DEFAULT_MAX_TEXT }, JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
-type Retained =
-    pipeline::Retained<{ DEFAULT_MAX_TEXT }, JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
+type Request = denoiser::State<JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
 
 /// All host contracts are checked before preparation can upload even the prompt. The core
 /// checks FP32 rotary phases with the checkpoint's theta before its first transfer as well.
@@ -727,28 +453,26 @@ impl Staging {
 
     fn upload<R: AxisName, W: AxisName>(
         &self,
-        device: &SharedDevice,
+        device: &mut Device,
     ) -> Result<HbmTensor<f32, Chips, m![R, W]>, Error> {
-        device.with_device(|device| {
-            // Allocate the device target before copying from the reusable pinned host rows.
-            // DMA completes synchronously with both source and target owners still alive.
-            let mut target = HbmTensor::<f32, Chips, m![R, W]>::alloc(device)
-                .map_err(Error::device("pipeline"))?
-                .into_buffer();
-            block_on(
-                self.rows
-                    .to_hbm(&mut device.pdma)
-                    .output(&mut target)
-                    .into_future(),
-            )
-            .map_err(Error::device("pipeline"))?;
-            HbmTensor::try_from(target).map_err(Error::device("pipeline"))
-        })
+        // Allocate the device target before copying from the reusable pinned host rows.
+        // DMA completes synchronously with both source and target owners still alive.
+        let mut target = HbmTensor::<f32, Chips, m![R, W]>::alloc(device)
+            .map_err(Error::device("pipeline"))?
+            .into_buffer();
+        block_on(
+            self.rows
+                .to_hbm(&mut device.pdma)
+                .output(&mut target)
+                .into_future(),
+        )
+        .map_err(Error::device("pipeline"))?;
+        HbmTensor::try_from(target).map_err(Error::device("pipeline"))
     }
 
     fn download<R: AxisName, W: AxisName>(
         &mut self,
-        device: &SharedDevice,
+        device: &mut Device,
         tensor: HbmTensor<f32, Chips, m![R, W]>,
     ) -> Result<(), Error> {
         let mut host = match self.velocities.take() {
@@ -756,16 +480,13 @@ impl Staging {
             None => pinned::<R, W>()?,
         };
         let source = tensor.into_buffer();
-        device.with_device(|device| {
-            block_on(
-                source
-                    .to_host(&mut device.pdma)
-                    .output(&mut host)
-                    .into_future(),
-            )
-            .map_err(Error::device("pipeline"))?;
-            Ok(())
-        })?;
+        block_on(
+            source
+                .to_host(&mut device.pdma)
+                .output(&mut host)
+                .into_future(),
+        )
+        .map_err(Error::device("pipeline"))?;
         self.velocities = Some(host);
         Ok(())
     }
@@ -787,25 +508,42 @@ fn pinned<R: AxisName, W: AxisName>() -> Result<HostBuffer, Error> {
         .map_err(Error::device("pipeline"))
 }
 
-fn upload_times(device: &SharedDevice, times: [f32; 2]) -> Result<denoiser::Times, Error> {
+fn upload_times(device: &mut Device, times: [f32; 2]) -> Result<denoiser::Times, Error> {
     // In the [64,8] time table, video and audio occupy column zero of rows 0 and 1.
     // All other cells are zero.
     let mut values = vec![0.0_f32; 64 * 8];
     values[0] = times[0];
     values[8] = times[1];
     let host = HostTensor::<f32, m![{ Symbol<Rows<64>> }, 1 # 8]>::from_vec(values);
-    device.with_device(|device| {
-        let mut target = denoiser::Times::alloc(device).map_err(Error::device("pipeline"))?;
-        block_on(
-            host.to_hbm(&mut device.pdma)
-                .output(&mut target)
-                .into_future(),
-        )
-        .map_err(Error::device("pipeline"))?;
-        Ok(target)
-    })
+    let mut target = denoiser::Times::alloc(device).map_err(Error::device("pipeline"))?;
+    block_on(
+        host.to_hbm(&mut device.pdma)
+            .output(&mut target)
+            .into_future(),
+    )
+    .map_err(Error::device("pipeline"))?;
+    Ok(target)
 }
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidInput(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Decision;
+    use std::thread;
+
+    /// A decision callback cannot reenter its own pipeline; other threads and later calls can.
+    #[test]
+    fn refuses_reentry_during_decision() {
+        let decision = Decision::default();
+        decision.call(|| {
+            assert!(decision.check().is_err());
+            thread::scope(|scope| {
+                scope.spawn(|| assert!(decision.check().is_ok()));
+            });
+        });
+        assert!(decision.check().is_ok());
+    }
 }

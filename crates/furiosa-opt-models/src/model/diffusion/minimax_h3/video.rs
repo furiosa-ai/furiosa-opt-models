@@ -1,4 +1,4 @@
-//! Video decoding on the pipeline's shared four-chip device context.
+//! Video decoding on the pipeline's four-chip device.
 //!
 //! One four-chip launch decodes each tile group. Across the 49 groups, submit the next
 //! group before downloading and stitching its predecessor.
@@ -8,10 +8,10 @@ mod stitch;
 use stitch::{FrameCount, Stitch};
 
 use super::flight::{self, Flight};
-use crate::checkpoint::{borrow, host_to_hbm};
-use crate::model::diffusion::{SharedDevice, block_on};
+use crate::checkpoint::{borrow, download, host_to_hbm};
+use crate::model::diffusion::block_on;
 use crate::model::forward;
-use crate::tensor::alias;
+use crate::tensor::{Staged, alias};
 use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rows as TileRows,
@@ -65,34 +65,31 @@ type DecoderState = [video::LayerState; video::DEPTH];
 pub(super) struct Decoder {
     model: Arc<video::Decoder<Chips, Hbm>>,
     context: Arc<video::Context>,
-    device: SharedDevice,
 }
 
 impl Decoder {
     /// Primes the four-chip video decoder entry and uploads tile rotation metadata on `device`.
     pub(super) fn new(
         model: Arc<video::Decoder<Chips, Hbm>>,
-        device: SharedDevice,
+        device: &mut Device,
     ) -> Result<Self, Error> {
-        let context = device.with_device(|device| {
-            Loadable::<(
-                &mut Device,
-                &&video::Decoder<Chips, &Hbm>,
-                (&video::Latent, &video::LayerContext<'_>, &mut DecoderState),
-            )>::load(forward, device)
-            .map_err(Error::device("video decoder"))?;
-            load_context(device).map(Arc::new)
-        })?;
-        Ok(Self {
-            model,
-            context,
-            device,
-        })
+        Loadable::<(
+            &mut Device,
+            &&video::Decoder<Chips, &Hbm>,
+            (&video::Latent, &video::LayerContext<'_>, &mut DecoderState),
+        )>::load(forward, device)
+        .map_err(Error::device("video decoder"))?;
+        let context = Arc::new(load_context(device)?);
+        Ok(Self { model, context })
     }
 
-    /// Allocate the two-slot workspace and upload the checked first group. Later
-    /// groups are packed and uploaded as the decoding stream consumes their predecessors.
-    pub(super) async fn prepare(&self, input: Input) -> Result<Prepared, Error> {
+    /// Decode every tile group through two reusable slots and stitch the checked frames. Each
+    /// group is submitted before its predecessor is downloaded, so the device stays busy.
+    pub(super) async fn decode(
+        &self,
+        device: &mut Device,
+        input: Input,
+    ) -> Result<Vec<f32>, Error> {
         self.context
             .rotation
             .low
@@ -110,54 +107,87 @@ impl Decoder {
             .ready()
             .await
             .map_err(Error::device("video decoder"))?;
-        let workspace = Arc::new(
-            self.device
-                .with_device(|device| Workspace::allocate(device, Arc::clone(&self.context)))?,
-        );
-        let stitch = Stitch::with_frames(input.frames)?;
-        // Reuse one host pixel-group target for the complete decode. A failed
-        // read ends this request, so its target is dropped before any later request can reuse it.
-        let host = HostBuffer::zero(
+        let workspace = Arc::new(Workspace::allocate(device, Arc::clone(&self.context))?);
+        let mut stitch = Stitch::with_frames(input.frames)?;
+        // Reuse one host pixel-group target for the complete decode.
+        let mut host = HostBuffer::zero(
             Chips::SIZE * TileRows::SIZE * PixelChannels::SIZE * std::mem::size_of::<f32>(),
         );
-        let first = video::tiling::GroupIndex::try_from(0)?;
-        self.upload(input.latents.pack(first)?, &workspace.inputs[0])?;
-        Ok(Prepared {
-            input,
-            workspace,
-            stitch,
-            host,
+        let mut previous = None;
+        for index in 0..video::tiling::GROUPS {
+            let group = video::tiling::GroupIndex::try_from(index)?;
+            let slot = index % 2;
+            {
+                let source = input.latents.pack(group)?.into_buffer();
+                let mut target = workspace.inputs[slot]
+                    .alias(..)
+                    .map_err(Error::device("video decoder"))?;
+                block_on(
+                    source
+                        .to_hbm(&mut device.pdma)
+                        .output(&mut target)
+                        .into_future(),
+                )
+                .map_err(Error::device("video decoder"))?;
+            }
+            let flight = self.submit(device, Arc::clone(&workspace), slot).await?;
+            if let Some((group, flight)) = previous.replace((group, flight)) {
+                Self::absorb(device, group, flight, &mut host, &mut stitch).await?;
+            }
+        }
+        let (group, flight) = previous.expect("the fixed profile contains groups");
+        Self::absorb(device, group, flight, &mut host, &mut stitch).await?;
+        Ok(stitch.finish()?)
+    }
+
+    /// Downloads the decoder's weights into host memory.
+    pub(super) fn to_host(
+        &self,
+        device: &mut Device,
+    ) -> Result<video::Decoder<Chips, Staged>, Error> {
+        download::<video::Decoder>(&self.model, device)
+    }
+
+    /// Size the actual queued workspace with both input slots and both pixel groups held.
+    /// Those are the buffers that can coexist during decode's download/prefetch overlap.
+    pub(super) fn workspace_bytes(&self, device: &mut Device) -> Result<usize, Error> {
+        super::memory::measure(device, |device| {
+            Workspace::allocate(device, Arc::clone(&self.context))
         })
     }
 
-    /// Submit the prepared first group. Remaining groups are explicitly prepared and submitted
-    /// as the host consumes the stream; the two reusable slots cannot hold final video frames.
-    pub(super) async fn decode(&self, prepared: Prepared) -> Result<Decoding, Error> {
-        let first = video::tiling::GroupIndex::try_from(0)?;
-        let flight = self.submit(Arc::clone(&prepared.workspace), 0).await?;
-        Ok(Decoding {
-            previous: Some((first, flight)),
-            prepared,
-        })
-    }
-
-    fn upload(&self, packed: video::tiling::Packed, target: &HbmBuffer) -> Result<(), Error> {
-        let source = packed.into_buffer();
-        let mut target = target.alias(..).map_err(Error::device("video decoder"))?;
-        self.device.with_device(|device| {
-            block_on(
-                source
-                    .to_hbm(&mut device.pdma)
-                    .output(&mut target)
-                    .into_future(),
-            )
+    async fn submit(
+        &self,
+        device: &mut Device,
+        workspace: Arc<Workspace>,
+        slot: usize,
+    ) -> Result<Flight<Arc<Workspace>>, Error> {
+        let input: video::Latent = alias(&workspace.inputs[slot], ..)?;
+        input
+            .ready()
+            .await
             .map_err(Error::device("video decoder"))?;
-            Ok(())
-        })
+        let mut flight = Flight::new(workspace, 1);
+        let (pixels, accepted) = {
+            let model = borrow::<video::Decoder>(&self.model);
+            let work = flight.held_mut();
+            let mut output: video::Pixels = alias(&work.pixels[slot], ..)?;
+            let mut state: DecoderState = [video::LayerState::default(); video::DEPTH];
+            let accepted = flight::submit_into(
+                device,
+                &model,
+                forward,
+                (&input, &work.context.layer(), &mut state),
+                &mut output,
+            )?;
+            (output.into_buffer(), accepted)
+        };
+        flight.accepted(pixels, accepted);
+        Ok(flight)
     }
 
     async fn absorb(
-        &self,
+        device: &mut Device,
         group: video::tiling::GroupIndex,
         flight: Flight<Arc<Workspace>>,
         host: &mut HostBuffer,
@@ -169,118 +199,18 @@ impl Decoder {
         let source = video::Pixels::<Chips>::try_from(pixels)
             .map_err(Error::device("video decoder"))?
             .into_buffer();
-        self.device.with_device(|device| {
-            // Retain the device pixel allocation until DMA completes. This synchronous
-            // boundary cannot be cancelled between submission and completion. The next copy
-            // starts only after this group's scoped unpacking and blending have finished.
-            block_on(
-                source
-                    .to_host(&mut device.pdma)
-                    .output(&mut *host)
-                    .into_future(),
-            )
-            .map_err(Error::device("video decoder"))?;
-            Ok(())
-        })?;
+        // Retain the device pixel allocation until DMA completes. This synchronous
+        // boundary cannot be cancelled between submission and completion.
+        block_on(
+            source
+                .to_host(&mut device.pdma)
+                .output(&mut *host)
+                .into_future(),
+        )
+        .map_err(Error::device("video decoder"))?;
         let values = bytemuck::try_cast_slice::<u8, f32>(host)
             .map_err(|error| Error::Internal(format!("pinned H3 video pixels: {error:?}")))?;
         stitch.accept(group, values)
-    }
-
-    /// Size the actual queued workspace with both input slots and both pixel groups held.
-    /// Those are the buffers that can coexist during decode's download/prefetch overlap.
-    pub(super) fn workspace_bytes(&self) -> Result<usize, Error> {
-        self.device.with_device(|device| {
-            super::memory::measure(device, |device| {
-                Workspace::allocate(device, Arc::clone(&self.context))
-            })
-        })
-    }
-
-    async fn submit(
-        &self,
-        workspace: Arc<Workspace>,
-        slot: usize,
-    ) -> Result<Flight<Arc<Workspace>>, Error> {
-        let input: video::Latent = alias(&workspace.inputs[slot], ..)?;
-        input
-            .ready()
-            .await
-            .map_err(Error::device("video decoder"))?;
-        let mut flight = Flight::new(workspace, 1);
-        self.device.with_device(|device| {
-            let model = borrow::<video::Decoder>(&self.model);
-            let (pixels, accepted) = {
-                let work = flight.held_mut();
-                let mut output: video::Pixels = alias(&work.pixels[slot], ..)?;
-                let mut state: DecoderState = [video::LayerState::default(); video::DEPTH];
-                let accepted = flight::submit_into(
-                    device,
-                    &model,
-                    forward,
-                    (&input, &work.context.layer(), &mut state),
-                    &mut output,
-                )?;
-                (output.into_buffer(), accepted)
-            };
-            flight.accepted(pixels, accepted);
-            Ok(())
-        })?;
-        Ok(flight)
-    }
-}
-
-/// Checked host latents, the original workspace and the uploaded first group's operands.
-pub(super) struct Prepared {
-    input: Input,
-    workspace: Arc<Workspace>,
-    stitch: Stitch,
-    host: HostBuffer,
-}
-
-/// A two-slot decoding stream, not a tensor of final frames. Drain accepted readers before
-/// releasing workspace storage, including a conversion failure after submitting a successor.
-pub(super) struct Decoding {
-    previous: Option<(video::tiling::GroupIndex, Flight<Arc<Workspace>>)>,
-    prepared: Prepared,
-}
-
-impl Decoding {
-    /// Wait for the currently submitted group without advancing or consuming the stream.
-    pub(super) async fn wait(&self) -> Result<(), Error> {
-        self.previous
-            .as_ref()
-            .expect("submitted group")
-            .1
-            .wait()
-            .await
-    }
-
-    pub(super) async fn to_host(mut self, decoder: &Decoder) -> Result<Vec<f32>, Error> {
-        for index in 1..video::tiling::GROUPS {
-            let group = video::tiling::GroupIndex::try_from(index)?;
-            let slot = index % 2;
-            let work = &mut self.prepared;
-            decoder.upload(
-                work.input.latents.pack(group)?,
-                &work.workspace.inputs[slot],
-            )?;
-            let flight = decoder.submit(Arc::clone(&work.workspace), slot).await?;
-            let (prior_group, prior) = self.previous.take().expect("submitted predecessor");
-            decoder
-                .absorb(prior_group, prior, &mut work.host, &mut work.stitch)
-                .await?;
-            self.previous = Some((group, flight));
-        }
-        let (group, flight) = self
-            .previous
-            .take()
-            .expect("the fixed profile contains groups");
-        let work = &mut self.prepared;
-        decoder
-            .absorb(group, flight, &mut work.host, &mut work.stitch)
-            .await?;
-        Ok(self.prepared.stitch.finish()?)
     }
 }
 

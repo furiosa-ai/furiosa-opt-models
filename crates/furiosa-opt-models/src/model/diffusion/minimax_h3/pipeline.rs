@@ -1,13 +1,12 @@
-//! One retained pipeline owner with exclusive, separately owned request state.
+//! The placed components of one pipeline; each request's state is owned by its caller.
 
 use super::{
-    audio, cache, condition, condition::Conditioner, denoiser, memory, request, text, video,
-    weights,
+    audio, condition, condition::Conditioner, denoiser, memory, request, text, video, weights,
 };
 use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::upload;
-use crate::model::diffusion::{SharedDevice, block_on};
+use crate::model::diffusion::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::{Chips, Condition, Width};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{Capacity, PARTS, Plan};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::request::Envelope;
@@ -17,17 +16,15 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 
-/// HBM denoiser and decoder weights, streamed encoder, and their shared device context.
+/// HBM denoiser and decoder weights beside the partly streamed encoder.
 pub(super) struct Pipeline<const N: usize, R, K, T: AxisName, A, V> {
     inputs: Inputs,
     envelope: Envelope<R, K>,
-    device: SharedDevice,
-    encoder: Arc<text::Encoder>,
+    encoder: text::Encoder,
     conditioner: Conditioner<N, T>,
     denoiser: denoiser::Denoiser<R, K, T, A, V>,
     video: video::Decoder,
     audio: audio::Decoder,
-    active: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<
@@ -43,9 +40,9 @@ impl<
     /// the text encoder prefix.
     pub(super) fn from_prepared(
         prepared: weights::Prepared,
-        device: SharedDevice,
+        device: &mut Device,
         limits: text::Limits,
-    ) -> Result<Arc<Self>, Error> {
+    ) -> Result<Self, Error> {
         if prepared.text.capacity() != N {
             return Err(Error::InvalidInput(
                 "prepared encoder capacity differs from the compiled pipeline".into(),
@@ -62,23 +59,17 @@ impl<
             text,
         } = prepared;
         let denoiser_weights =
-            Arc::new(device.with_device(|device| {
-                upload::<model_denoiser::Denoiser>(&host_denoiser, device)
-            })?);
+            Arc::new(upload::<model_denoiser::Denoiser>(&host_denoiser, device)?);
         drop(host_denoiser);
-        let video_weights = Arc::new(
-            device.with_device(|device| upload::<model_video::Decoder>(&host_video, device))?,
-        );
+        let video_weights = Arc::new(upload::<model_video::Decoder>(&host_video, device)?);
         drop(host_video);
-        let audio_weights = Arc::new(
-            device.with_device(|device| upload::<model_audio::Decoder>(&host_audio, device))?,
-        );
+        let audio_weights = Arc::new(upload::<model_audio::Decoder>(&host_audio, device)?);
         drop(host_audio);
-        let conditioner = Conditioner::new(Arc::clone(&denoiser_weights), device.clone())?;
-        let denoiser = denoiser::Denoiser::new(denoiser_weights, device.clone())?;
-        let video = video::Decoder::new(video_weights, device.clone())?;
-        let audio = audio::Decoder::new(audio_weights, device.clone())?;
-        let reserved = device.with_device(|device| {
+        let conditioner = Conditioner::new(Arc::clone(&denoiser_weights), device)?;
+        let denoiser = denoiser::Denoiser::new(denoiser_weights, device)?;
+        let video = video::Decoder::new(video_weights, device)?;
+        let audio = audio::Decoder::new(audio_weights, device)?;
+        let reserved = {
             let prepared = request::Prepared::<R, K, T, A, V>::new(
                 &envelope,
                 maximum,
@@ -92,98 +83,92 @@ impl<
                     .into_future(),
             )
             .map_err(Error::device("pipeline"))?;
-            denoiser::State::new(
+            Arc::new(denoiser::State::new(
                 request,
                 condition::Text {
                     plan: maximum,
                     rows,
                 },
-            )
-            .map(Arc::new)
-        })?;
+            )?)
+        };
         let memory = memory::Budget {
-            condition: conditioner.workspace_bytes()?,
+            condition: conditioner.workspace_bytes(device)?,
             denoising: denoiser
-                .workspace_bytes(&reserved)?
-                .max(denoiser.workspace_bytes_cached(&reserved)?),
-            video: video.workspace_bytes()?,
-            audio: audio.workspace_bytes()?,
+                .workspace_bytes(device, &reserved)?
+                .max(denoiser.workspace_bytes_cached(device, &reserved)?),
+            video: video.workspace_bytes(device)?,
+            audio: audio.workspace_bytes(device)?,
         };
         let limits = text::Limits {
             beside: limits.beside.max(memory.call()),
             ..limits
         };
-        let encoder = Arc::new(text::Encoder::from_prepared(text, device.clone(), limits)?);
+        let encoder = text::Encoder::from_prepared(text, device, limits)?;
         drop(reserved);
-        Ok(Arc::new(Self {
+        Ok(Self {
             inputs,
             envelope,
-            device,
             encoder,
             conditioner,
             denoiser,
             video,
             audio,
-            active: Arc::new(tokio::sync::Mutex::new(())),
-        }))
+        })
     }
 
-    pub(super) fn device(&self) -> &SharedDevice {
-        &self.device
+    pub(super) fn denoiser(&self) -> &denoiser::Denoiser<R, K, T, A, V> {
+        &self.denoiser
     }
 
-    /// Claim admission before the checked prompt metadata upload.
-    pub(super) async fn prepare_text(
+    pub(super) fn video(&self) -> &video::Decoder {
+        &self.video
+    }
+
+    pub(super) fn audio(&self) -> &audio::Decoder {
+        &self.audio
+    }
+
+    /// Encodes formatted prompt tokens into contiguous rows of `Condition::SIZE` values each.
+    pub(super) async fn encode(
         &self,
+        device: &mut Device,
         tokens: &[i32],
-    ) -> Result<(text::Prepared, tokio::sync::OwnedMutexGuard<()>), Error> {
-        let lease = Arc::clone(&self.active).lock_owned().await;
-        Ok((self.encoder.prepare(tokens)?, lease))
-    }
-
-    pub(super) async fn encode(&self, prepared: text::Prepared) -> Result<text::Output, Error> {
-        self.encoder.encode(prepared).await
-    }
-
-    /// One batched download of the first replica, after final readers and streamed copies retire.
-    pub(super) fn download_encoded(&self, rows: Vec<HbmBuffer>) -> Result<Vec<bf16>, Error> {
+    ) -> Result<Vec<bf16>, Error> {
+        let rows = self.encoder.encode(device, tokens).await?;
         let bytes_per_row = Condition::SIZE * std::mem::size_of::<bf16>();
         let mut bytes = vec![0_u8; rows.len() * bytes_per_row];
-        self.device.with_device(|device| {
-            let sources = rows
-                .iter()
-                .map(|row| row.slice(0..1, ..).map_err(Error::device("pipeline")))
-                .collect::<Result<Vec<_>, Error>>()?;
-            let copies = sources
-                .into_iter()
-                .zip(bytes.chunks_exact_mut(bytes_per_row));
-            block_on(device.pdma.to_host(copies).into_future())
-                .map_err(Error::device("pipeline"))?;
-            Ok(())
-        })?;
+        // Every chip holds the same rows, so one batched download reads the first replica.
+        let sources = rows
+            .iter()
+            .map(|row| row.slice(0..1, ..).map_err(Error::device("pipeline")))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let copies = sources
+            .into_iter()
+            .zip(bytes.chunks_exact_mut(bytes_per_row));
+        block_on(device.pdma.to_host(copies).into_future()).map_err(Error::device("pipeline"))?;
         Ok(bytes
             .chunks_exact(2)
             .map(|word| bf16::from_bits(u16::from_le_bytes([word[0], word[1]])))
             .collect())
     }
 
-    /// The framework boundary supplies one checked plan and contiguous BF16 prompt rows.
-    /// Preserve that boundary without running the encoder again. One replicated upload supplies
-    /// row views to the same conditioner used by token-ID preparation.
-    pub(super) async fn prepare_encoded(
-        self: &Arc<Self>,
+    /// Conditions one checked plan on the framework's contiguous BF16 prompt rows, without
+    /// running the encoder again. The result serves every denoising step of that prompt.
+    pub(super) async fn prepare(
+        &self,
+        device: &mut Device,
         plan: Plan,
         positions: &[[f64; 3]],
         encoded: &[bf16],
-    ) -> Result<Request<N, R, K, T, A, V>, Error> {
-        let lease = Arc::clone(&self.active).lock_owned().await;
+    ) -> Result<Arc<denoiser::State<R, K, T, A, V>>, Error> {
         let prepared = request::Prepared::<R, K, T, A, V>::new(
             &self.envelope,
             plan,
             positions,
             self.inputs.transformer().rope_theta(),
         )?;
-        let encoded = self.device.with_device(|device| {
+        // One replicated upload supplies a view of each prompt row.
+        let rows = {
             let source = HostBuffer::from(bf16::to_buf(encoded).repeat(PARTS));
             let buffer = block_on(source.to_hbm(&mut device.pdma).into_future())
                 .map_err(Error::device("pipeline"))?;
@@ -194,165 +179,21 @@ impl<
                         .alias(row * bytes..(row + 1) * bytes)
                         .map_err(Error::device("pipeline"))
                 })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        self.finish_preparation(lease, prepared, encoded).await
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let request = block_on(request::Request::upload(prepared, device))?;
+        let text = self.conditioner.prepare(device, plan, rows).await?;
+        Ok(Arc::new(denoiser::State::new(request, text)?))
     }
 
-    async fn finish_preparation(
-        self: &Arc<Self>,
-        lease: tokio::sync::OwnedMutexGuard<()>,
-        prepared: request::Prepared<R, K, T, A, V>,
-        encoded: Vec<HbmBuffer>,
-    ) -> Result<Request<N, R, K, T, A, V>, Error> {
-        let plan = prepared.plan();
-        // Encoder caches and streamed copies have retired. Only its completed output rows
-        // coexist with conditioning metadata; joint transports never burden the encoder probe.
-        let request = self
-            .device
-            .with_device(|device| block_on(request::Request::upload(prepared, device)))?;
-        let text = self.conditioner.prepare(plan, encoded).await?;
-        let state = Arc::new(denoiser::State::new(request, text)?);
-        Ok(Request {
-            owner: Arc::clone(self),
-            state,
-            _lease: lease,
+    /// Downloads every component's weights into the host form they were placed from.
+    pub(super) fn to_host(&self, device: &mut Device) -> Result<weights::Prepared, Error> {
+        Ok(weights::Prepared {
+            inputs: self.inputs.clone(),
+            denoiser: self.denoiser.to_host(device)?,
+            video: self.video.to_host(device)?,
+            audio: self.audio.to_host(device)?,
+            text: self.encoder.to_host(device)?,
         })
-    }
-
-    /// Standalone component preparation holds the same admission through explicit conversion.
-    pub(super) async fn prepare_video(
-        &self,
-        input: video::Input,
-    ) -> Result<(video::Prepared, tokio::sync::OwnedMutexGuard<()>), Error> {
-        let lease = Arc::clone(&self.active).lock_owned().await;
-        Ok((self.video.prepare(input).await?, lease))
-    }
-
-    pub(super) async fn decode_video(
-        &self,
-        input: video::Prepared,
-    ) -> Result<video::Decoding, Error> {
-        self.video.decode(input).await
-    }
-
-    pub(super) async fn finish_video(&self, stream: video::Decoding) -> Result<Vec<f32>, Error> {
-        stream.to_host(&self.video).await
-    }
-
-    pub(super) async fn prepare_audio(
-        &self,
-        input: audio::Latents<'_>,
-    ) -> Result<(audio::Prepared, tokio::sync::OwnedMutexGuard<()>), Error> {
-        let lease = Arc::clone(&self.active).lock_owned().await;
-        Ok((self.audio.prepare(input).await?, lease))
-    }
-
-    pub(super) async fn decode_audio(
-        &self,
-        input: audio::Prepared,
-    ) -> Result<audio::Output, Error> {
-        self.audio.decode(input).await
-    }
-}
-
-/// One request's text and immutable transport, with exclusive pipeline admission. Taking `&mut`
-/// for a step prevents concurrent solver steps from using the same request through this API.
-pub(super) struct Request<const N: usize, R: AxisName, K: AxisName, T: AxisName, A, V> {
-    owner: Arc<Pipeline<N, R, K, T, A, V>>,
-    state: Arc<denoiser::State<R, K, T, A, V>>,
-    _lease: tokio::sync::OwnedMutexGuard<()>,
-}
-
-/// Completed preparation retained by the framework's prompt/position memo between calls.
-/// It keeps the whole pipeline alive, but holds no admission while another component runs.
-/// The serving adapter retains only its current memo and retires it before preparing another.
-pub(super) struct Retained<const N: usize, R: AxisName, K: AxisName, T: AxisName, A, V> {
-    owner: Arc<Pipeline<N, R, K, T, A, V>>,
-    state: Arc<denoiser::State<R, K, T, A, V>>,
-}
-
-impl<
-    const N: usize,
-    R: AxisName + Send + Sync,
-    K: AxisName + Send + Sync,
-    T: AxisName + Send + Sync,
-    A: AxisName + Send + Sync,
-    V: AxisName + Send + Sync,
-> Retained<N, R, K, T, A, V>
-{
-    /// Reacquire exclusive admission for this same owner's already completed preparation.
-    pub(super) async fn resume(&self) -> Request<N, R, K, T, A, V> {
-        let lease = Arc::clone(&self.owner.active).lock_owned().await;
-        Request {
-            owner: Arc::clone(&self.owner),
-            state: Arc::clone(&self.state),
-            _lease: lease,
-        }
-    }
-}
-
-impl<
-    const N: usize,
-    R: AxisName + Send + Sync,
-    K: AxisName + Send + Sync,
-    T: AxisName + Send + Sync,
-    A: AxisName + Send + Sync,
-    V: AxisName + Send + Sync,
-> Request<N, R, K, T, A, V>
-{
-    /// Keep completed preparation across framework calls without blocking sibling components.
-    /// Preparation has completed before this conversion; pending step results retain the request.
-    pub(super) fn retain(self) -> Retained<N, R, K, T, A, V> {
-        let Self {
-            owner,
-            state,
-            _lease,
-        } = self;
-        drop(_lease);
-        Retained { owner, state }
-    }
-
-    pub(super) async fn forward(
-        &mut self,
-        times: denoiser::Times,
-        video: denoiser::Video<V>,
-        audio: denoiser::Audio<A>,
-    ) -> Result<super::flight::Flight<denoiser::Workspace<R, K, T, A, V>>, Error> {
-        self.owner
-            .denoiser
-            .forward(Arc::clone(&self.state), times, video, audio)
-            .await
-    }
-
-    /// The policy follows the completed probe. The result retains pending cache readers, and
-    /// the runtime publishes its cache only after successful host conversion.
-    pub(super) async fn forward_cached<
-        F: FnMut(Option<cache::Statistics>) -> Result<bool, Error> + Send,
-    >(
-        &mut self,
-        times: denoiser::Times,
-        video: denoiser::Video<V>,
-        audio: denoiser::Audio<A>,
-        previous: Option<Arc<cache::Retained<R>>>,
-        decide: F,
-    ) -> Result<
-        (
-            super::flight::Flight<cache::Workspace<R, K, T, A, V>>,
-            Arc<cache::Retained<R>>,
-        ),
-        Error,
-    > {
-        self.owner
-            .denoiser
-            .forward_cached(
-                Arc::clone(&self.state),
-                previous,
-                times,
-                video,
-                audio,
-                decide,
-            )
-            .await
     }
 }

@@ -56,13 +56,12 @@ Each `Hbm` model's `forward(cache, batch)` (or `__call__`) takes `Tensor[Hbm]` i
 ## Diffusion pipelines
 
 `Diffusion.open(checkpoint)` validates a diffusion checkpoint in `Storage` without reading weights or opening a device, `to_host()` stages weights in `Host`, and `to_hbm(device)` loads the pipeline onto `device` where `text()`, `experts()`, `video()`, and `audio()` return component views retaining the same pipeline and device.
-A component's `prepare` checks and uploads host operands, and its prepared call's `forward` submits device work and returns an owned result.
+A component's `prepare` takes host operands and touches no device. Its prepared call's `forward` checks those operands against the pipeline, runs them on the device, and returns the finished result in host memory.
 `Denoiser.prepare` takes explicit prompt and media tensors, row indices, positions, timesteps and update masks.
-Use `wait` to wait without converting, or `to_host` to consume the result into NumPy arrays; the framework adapter converts those arrays into framework tensors.
-The video result is an ongoing two-buffer decode: `wait` waits for the current group, while `to_host` advances the remaining groups and performs the original ordered stitching.
-On the thread that prepares a call or receives its result, consume or drop the handle before another call on the same pipeline. The pipeline raises `RuntimeError` if a handle still holds admission on that thread. Calling `wait()` leaves the handle active. Calls from other threads wait for admission.
+Use `to_host` to consume the result into NumPy arrays; the framework adapter converts those arrays into framework tensors. A result is complete once `forward` returns, so `wait` only checks that it is still unconsumed.
+On the thread that prepares a call or receives its result, consume or drop the handle before another call on the same pipeline. The pipeline raises `RuntimeError` if a handle still holds admission on that thread. Calling `wait()` leaves the handle active. A running `forward` holds the device, so calls on that device from other threads wait until it returns.
 
-The synchronous callback passed to `PreparedStep.forward_cached` runs while the pipeline holds admission. A call into the same pipeline from the callback thread raises `RuntimeError`. Return from the callback before waiting for a call on another thread, since that call waits for the callback to finish.
+The synchronous callback passed to `PreparedStep.forward_cached` runs while the pipeline holds admission. A call into the same pipeline from the callback thread raises `RuntimeError`. Return from the callback before waiting for a call on another thread, since that call waits for the callback to finish. The running call holds the device, so using that device, or any tensor, buffer, cache or model on it, inside the callback blocks forever.
 
 See [Diffusion serving](../serving/diffusion.md) for the supported serving profile.
 

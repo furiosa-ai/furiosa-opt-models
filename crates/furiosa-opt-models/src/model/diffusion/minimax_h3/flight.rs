@@ -89,18 +89,12 @@ impl<T> Flight<T> {
         self.work.push(work);
     }
 
-    /// Inspect accepted work without retiring its input, state or output owners.
-    pub(super) async fn wait(&self) -> Result<(), Error> {
-        for work in &self.work {
-            work.ended().await.map_err(failed)?;
-        }
-        Ok(())
-    }
-
     /// A layer's completed rows can replace the previous input set without retaining a chain
     /// of all prior layers. Cache storage may be reused only after these completions finish.
     pub(super) async fn finish(mut self) -> Result<Vec<HbmBuffer>, Error> {
-        self.wait().await?;
+        for work in &self.work {
+            work.ended().await.map_err(failed)?;
+        }
         Ok(std::mem::take(&mut self.rows))
     }
 }

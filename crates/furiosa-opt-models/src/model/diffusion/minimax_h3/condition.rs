@@ -3,10 +3,7 @@
 
 use super::flight::{self, Flight};
 use crate::checkpoint::borrow;
-use crate::model::{
-    diffusion::{SharedDevice, block_on},
-    forward,
-};
+use crate::model::{diffusion::block_on, forward};
 use crate::tensor::alias;
 use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
@@ -21,6 +18,7 @@ use furiosa_opt_kernels::ops::{
 };
 use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::DeviceOutput;
 use std::sync::Arc;
 
 type Projection = embeddings::Text<Encoded, Width, Chips>;
@@ -38,13 +36,12 @@ pub(super) struct Text<T: AxisName> {
 /// An internal view. External component views additionally retain the complete pipeline owner.
 pub(super) struct Conditioner<const N: usize, T: AxisName> {
     model: Arc<Denoiser<Hbm>>,
-    device: SharedDevice,
     shape: std::marker::PhantomData<T>,
 }
 
 impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     /// Validates text capacity and primes conditioning entries for already uploaded denoiser weights.
-    pub(super) fn new(model: Arc<Denoiser<Hbm>>, device: SharedDevice) -> Result<Self, Error> {
+    pub(super) fn new(model: Arc<Denoiser<Hbm>>, device: &mut Device) -> Result<Self, Error> {
         let capacity = Capacity::new(N)?;
         if N > DEFAULT_MAX_TEXT || !N.is_multiple_of(64) || T::SIZE < capacity.plan(N)?.text_rows()
         {
@@ -52,37 +49,31 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 "compiled text conditioning shapes do not hold the configured capacity",
             ));
         }
-        device.with_device(|device| {
-            Loadable::<(
-                &mut Device,
-                &kernel::Condition<'_, '_>,
+        Loadable::<(
+            &mut Device,
+            &kernel::Condition<'_, '_>,
+            (
+                &RowStorage<Encoded, bf16, Chips>,
+                &HbmTensor<i32, Chips, m![{ Symbol<Span<N, N>> }]>,
+            ),
+        )>::load(forward, device)
+        .map_err(Error::device("text conditioner"))?;
+        Loadable::<(
+            &mut Device,
+            &kernel::RefinerLayer<'_, '_>,
+            (
+                Hidden<N>,
                 (
-                    &RowStorage<Encoded, bf16, Chips>,
-                    &HbmTensor<i32, Chips, m![{ Symbol<Span<N, N>> }]>,
+                    &flash::Visible<RefinerKeys, Chips>,
+                    &flash::KeyCount<RefinerKeys, Chips>,
                 ),
-            )>::load(forward, device)
+            ),
+        )>::load(forward, device)
+        .map_err(Error::device("text conditioner"))?;
+        Loadable::<(&mut Device, &kernel::RefinerNorm<'_, '_>, &Hidden<N>)>::load(forward, device)
             .map_err(Error::device("text conditioner"))?;
-            Loadable::<(
-                &mut Device,
-                &kernel::RefinerLayer<'_, '_>,
-                (
-                    Hidden<N>,
-                    (
-                        &flash::Visible<RefinerKeys, Chips>,
-                        &flash::KeyCount<RefinerKeys, Chips>,
-                    ),
-                ),
-            )>::load(forward, device)
-            .map_err(Error::device("text conditioner"))?;
-            Loadable::<(&mut Device, &kernel::RefinerNorm<'_, '_>, &Hidden<N>)>::load(
-                forward, device,
-            )
-            .map_err(Error::device("text conditioner"))?;
-            Ok(())
-        })?;
         Ok(Self {
             model,
-            device,
             shape: std::marker::PhantomData,
         })
     }
@@ -90,90 +81,78 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     /// Launch projection, refiner layer 0, refiner layer 1 and final normalization in order.
     /// Read the first of four output replicas, zero non-token rows and distribute text to the
     /// four parts once per request. The checked plan determines each part's valid text rows.
-    pub(super) async fn prepare(&self, plan: Plan, rows: Vec<HbmBuffer>) -> Result<Text<T>, Error> {
-        let prepared = Prepared::<N>::new(plan, rows)?;
-        let metadata = Arc::new(
-            self.device
-                .with_device(|device| block_on(prepared.upload(device)))?,
-        );
+    pub(super) async fn prepare(
+        &self,
+        device: &mut Device,
+        plan: Plan,
+        rows: Vec<HbmBuffer>,
+    ) -> Result<Text<T>, Error> {
+        let metadata = Arc::new(block_on(Prepared::<N>::new(plan, rows)?.upload(device))?);
         for row in metadata.rows.iter() {
             row.ready()
                 .await
                 .map_err(Error::device("text conditioner"))?;
         }
-        let workspace = self
-            .device
-            .with_device(|device| Workspace::allocate(device, metadata))?;
+        let workspace = Workspace::allocate(device, metadata)?;
         let layers = self.model.refiner.0.0.layers.len();
         let mut flight = Flight::new(workspace, layers + 2);
-        self.device.with_device(|device| {
+        let accepted = {
             let model = borrow::<Projection>(&self.model.embeddings.text);
+            let work = flight.held_mut();
+            let mut output: Hidden<N> = alias(&work.hidden[0], ..)?;
+            flight::submit_into(
+                device,
+                kernel::Condition { model: &model },
+                forward,
+                (&work.metadata.rows, &work.metadata.offsets),
+                &mut output,
+            )?
+        };
+        flight.submitted(accepted);
+        for at in 0..layers {
             let accepted = {
+                let model = borrow::<Layer>(&self.model.refiner.0.0.layers[at]);
                 let work = flight.held_mut();
-                let mut output: Hidden<N> = alias(&work.hidden[0], ..)?;
+                let input: Hidden<N> = alias(&work.hidden[at % 2], ..)?;
+                let mut output: Hidden<N> = alias(&work.hidden[(at + 1) % 2], ..)?;
                 flight::submit_into(
                     device,
-                    kernel::Condition { model: &model },
+                    kernel::RefinerLayer { model: &model },
                     forward,
-                    (&work.metadata.rows, &work.metadata.offsets),
+                    (input, (&work.metadata.visible, &work.metadata.bound)),
                     &mut output,
                 )?
             };
             flight.submitted(accepted);
-            Ok(())
-        })?;
-        for at in 0..layers {
-            self.device.with_device(|device| {
-                let model = borrow::<Layer>(&self.model.refiner.0.0.layers[at]);
-                let accepted = {
-                    let work = flight.held_mut();
-                    let input: Hidden<N> = alias(&work.hidden[at % 2], ..)?;
-                    let mut output: Hidden<N> = alias(&work.hidden[(at + 1) % 2], ..)?;
-                    flight::submit_into(
-                        device,
-                        kernel::RefinerLayer { model: &model },
-                        forward,
-                        (input, (&work.metadata.visible, &work.metadata.bound)),
-                        &mut output,
-                    )?
-                };
-                flight.submitted(accepted);
-                Ok(())
-            })?;
         }
-        self.device.with_device(|device| {
+        let (output, accepted) = {
             let model = borrow::<Norm>(&self.model.refiner.1.0);
-            let (output, accepted) = {
-                let work = flight.held_mut();
-                let input: Hidden<N> = alias(&work.hidden[layers % 2], ..)?;
-                let mut output: Hidden<N> = alias(&work.refined, ..)?;
-                let accepted = flight::submit_into(
-                    device,
-                    kernel::RefinerNorm { model: &model },
-                    forward,
-                    &input,
-                    &mut output,
-                )?;
-                (output.into_buffer(), accepted)
-            };
-            flight.accepted(output, accepted);
-            Ok(())
-        })?;
+            let work = flight.held_mut();
+            let input: Hidden<N> = alias(&work.hidden[layers % 2], ..)?;
+            let mut output: Hidden<N> = alias(&work.refined, ..)?;
+            let accepted = flight::submit_into(
+                device,
+                kernel::RefinerNorm { model: &model },
+                forward,
+                &input,
+                &mut output,
+            )?;
+            (output.into_buffer(), accepted)
+        };
+        flight.accepted(output, accepted);
         let hidden = completed(flight).await?;
         let refined: Hidden<N> = alias(&hidden, ..)?;
         refined
             .ready()
             .await
             .map_err(Error::device("text conditioner"))?;
-        let refined = self.device.with_device(|device| {
-            block_on(
-                refined
-                    .to_host::<m![{Chips},{Symbol<Span<N,N>>},Width]>(&mut device.pdma)
-                    .into_future(),
-            )
-            .map(HostTensor::into_vec)
-            .map_err(Error::device("text conditioner"))
-        })?;
+        let refined = block_on(
+            refined
+                .to_host::<m![{Chips},{Symbol<Span<N,N>>},Width]>(&mut device.pdma)
+                .into_future(),
+        )
+        .map(HostTensor::into_vec)
+        .map_err(Error::device("text conditioner"))?;
         // Every chip refines the same prompt. Copy valid tokens from the first replica into
         // chip-local text parts, leaving every non-token row zero.
         let mut parts = vec![bf16::from_bits(0); PARTS * T::SIZE * Width::SIZE];
@@ -192,34 +171,30 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                     .copy_from_slice(&refined[source..source + Width::SIZE]);
             }
         }
-        let rows = self.device.with_device(|device| {
-            block_on(
-                HostTensor::<bf16, m![{ Chips }, T, Width]>::from_vec(parts)
-                    .to_hbm(&mut device.pdma)
-                    .into_future(),
-            )
-            .map_err(Error::device("text conditioner"))
-        })?;
+        let rows = block_on(
+            HostTensor::<bf16, m![{ Chips }, T, Width]>::from_vec(parts)
+                .to_hbm(&mut device.pdma)
+                .into_future(),
+        )
+        .map_err(Error::device("text conditioner"))?;
         Ok(Text { plan, rows })
     }
 
     /// Maximum conditioning storage, including independently allocated encoder rows. That
     /// source form also covers the framework's smaller single-upload row-view representation.
     /// Metadata copies initialize their own constants; no kernel reads the sizing rows.
-    pub(super) fn workspace_bytes(&self) -> Result<usize, Error> {
+    pub(super) fn workspace_bytes(&self, device: &mut Device) -> Result<usize, Error> {
         let plan = Capacity::new(N)?.plan(N)?;
-        self.device.with_device(|device| {
-            super::memory::measure(device, |device| {
-                let rows = (0..N)
-                    .map(|_| {
-                        <HbmTensor<bf16, Chips, m![Encoded]> as furiosa_opt_std::runtime::DeviceOutput>::alloc(device)
-                            .map(HbmTensor::into_buffer)
-                            .map_err(Error::device("text conditioner"))
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?;
-                let metadata = block_on(Prepared::<N>::new(plan, rows)?.upload(device))?;
-                Workspace::allocate(device, Arc::new(metadata))
-            })
+        super::memory::measure(device, |device| {
+            let rows = (0..N)
+                .map(|_| {
+                    <HbmTensor<bf16, Chips, m![Encoded]> as DeviceOutput>::alloc(device)
+                        .map(HbmTensor::into_buffer)
+                        .map_err(Error::device("text conditioner"))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let metadata = block_on(Prepared::<N>::new(plan, rows)?.upload(device))?;
+            Workspace::allocate(device, Arc::new(metadata))
         })
     }
 }

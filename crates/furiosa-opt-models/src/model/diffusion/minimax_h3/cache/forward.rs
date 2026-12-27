@@ -3,7 +3,7 @@
 use super::super::flight;
 use super::{
     Denoiser, Flight, Hidden, Retained, Statistics, Workspace,
-    denoiser::{self, Audio, BlockSlots, EmbeddingSlots, HeadSlots, Times, Video},
+    denoiser::{self, BlockSlots, EmbeddingSlots, HeadSlots, Sample},
     kernel, rows, stage,
 };
 use crate::Error;
@@ -26,21 +26,18 @@ impl<
 {
     /// Invoke the host decision exactly once after the probe's readers finish. A first call
     /// always computes. The caller removes `previous` from its memo before this call: only a
-    /// successful host conversion publishes retained rows again, after all readers have ended.
+    /// successful host conversion publishes retained rows again. Every reader has ended by return.
     pub(in crate::model::diffusion::minimax_h3) async fn forward_cached<
         F: FnMut(Option<Statistics>) -> Result<bool, Error> + Send,
     >(
         &self,
+        device: &mut Device,
         state: Arc<denoiser::State<R, K, T, A, V>>,
         previous: Option<Arc<Retained<R>>>,
-        times: Times,
-        video: Video<V>,
-        audio: Audio<A>,
+        sample: Sample<A, V>,
         mut decide: F,
-    ) -> Result<(Flight<Workspace<R, K, T, A, V>>, Arc<Retained<R>>), Error> {
-        times.ready().await.map_err(Error::device("denoiser"))?;
-        video.ready().await.map_err(Error::device("denoiser"))?;
-        audio.ready().await.map_err(Error::device("denoiser"))?;
+    ) -> Result<(Vec<HbmBuffer>, Arc<Retained<R>>), Error> {
+        sample.ready().await?;
         state
             .text
             .rows
@@ -51,25 +48,22 @@ impl<
         let has_previous = previous.is_some();
         let cache = match previous {
             Some(cache) => cache,
-            None => Arc::new(self.device().with_device(Retained::<R>::allocate)?),
+            None => Arc::new(Retained::<R>::allocate(device)?),
         };
-        let workspace = self.device().with_device(|device| {
-            Workspace::allocate(device, state, Arc::clone(&cache), times, video, audio)
-        })?;
+        let workspace = Workspace::allocate(device, state, Arc::clone(&cache), sample)?;
         // One embedding, modulation, norm, optional L1, DEPTH blocks, residual, probe copy
         // and two head-output records. The flight owns the cache even if this future is dropped.
         let mut flight = Flight::new(workspace, DEPTH + 10);
 
-        self.submit_embeddings(&mut flight, |work| EmbeddingSlots {
+        self.submit_embeddings(device, &mut flight, |work| EmbeddingSlots {
             state: work.state.as_ref(),
-            timesteps: &work.times,
-            video: &work.video,
-            audio: &work.audio,
+            sample: &work.sample,
             output: &mut work.embedded,
             time: &mut work.time,
         })?;
 
-        let probe_done = self.with_first_block(|device, first| {
+        let probe_done = {
+            let first = self.first_block();
             let accepted = {
                 let work = flight.held_mut();
                 let time: stage::EmbeddedTime = alias(work.time.buffer(), ..)?;
@@ -104,13 +98,12 @@ impl<
                 )?
             };
             flight.submitted(Arc::clone(&accepted));
-            Ok(accepted)
-        })?;
+            accepted
+        };
 
         let statistics = if has_previous {
-            // These stateless modules have no weight tree. Launch directly on the already
-            // bound device, and Flight records their completions before the lock is released.
-            let totals_done = self.device().with_device(|device| {
+            // This stateless module has no weight tree, so it launches without a borrowed model.
+            let totals_done = {
                 let work = flight.held_mut();
                 let probe: Hidden<R> = alias(&work.probe, ..)?;
                 let previous: Hidden<R> = alias(&work.cache.probe, ..)?;
@@ -118,7 +111,7 @@ impl<
                     launch(
                         forward,
                         (
-                            device,
+                            &mut *device,
                             &kernel::L1,
                             ((&probe, &previous), &work.state.request.inputs),
                         ),
@@ -130,34 +123,32 @@ impl<
                     .map_err(Error::device("denoiser"))?,
                 );
                 flight.submitted(Arc::clone(&accepted));
-                Ok(accepted)
-            })?;
+                accepted
+            };
             // End the device reader before either downloading totals or overwriting the
             // previous probe. The flight keeps the totals and both row owners throughout DMA.
             totals_done.ended().await.map_err(flight::failed)?;
-            Some(self.device().with_device(|device| {
-                let work = flight.held_mut();
-                let distance = block_on(
-                    work.totals
-                        .0
-                        .to_host::<m![{ Chips }, 1 # 8]>(&mut device.pdma)
-                        .into_future(),
-                )
-                .map_err(Error::device("denoiser"))?
-                .into_vec();
-                let norm = block_on(
-                    work.totals
-                        .1
-                        .to_host::<m![{ Chips }, 1 # 8]>(&mut device.pdma)
-                        .into_future(),
-                )
-                .map_err(Error::device("denoiser"))?
-                .into_vec();
-                Ok(Statistics {
-                    distance: std::array::from_fn(|chip| distance[chip * 8]),
-                    norm: std::array::from_fn(|chip| norm[chip * 8]),
-                })
-            })?)
+            let work = flight.held_mut();
+            let distance = block_on(
+                work.totals
+                    .0
+                    .to_host::<m![{ Chips }, 1 # 8]>(&mut device.pdma)
+                    .into_future(),
+            )
+            .map_err(Error::device("denoiser"))?
+            .into_vec();
+            let norm = block_on(
+                work.totals
+                    .1
+                    .to_host::<m![{ Chips }, 1 # 8]>(&mut device.pdma)
+                    .into_future(),
+            )
+            .map_err(Error::device("denoiser"))?
+            .into_vec();
+            Some(Statistics {
+                distance: std::array::from_fn(|chip| distance[chip * 8]),
+                norm: std::array::from_fn(|chip| norm[chip * 8]),
+            })
         } else {
             // Fresh retained storage has no readable probe or residual yet.
             probe_done.ended().await.map_err(flight::failed)?;
@@ -167,7 +158,7 @@ impl<
         let compute = !has_previous || requested_compute;
 
         let final_slot = if compute {
-            self.submit_blocks(&mut flight, |at, work| {
+            self.submit_blocks(device, &mut flight, |at, work| {
                 let [even, odd] = &mut work.hidden;
                 let (input, output) = if at == 0 {
                     (&work.embedded, even)
@@ -183,59 +174,53 @@ impl<
                     output,
                 }
             })?;
-            self.device().with_device(|device| {
-                let work = flight.held_mut();
-                let result: Hidden<R> = alias(&work.hidden[(DEPTH - 1) % 2], ..)?;
-                let embedded: Hidden<R> = alias(&work.embedded, ..)?;
-                let mut residual: Hidden<R> = alias(&work.cache.residual, ..)?;
-                let accepted = Arc::new(
-                    launch(
-                        crate::model::forward,
-                        (
-                            device,
-                            &rows::Subtract,
-                            ((&result, &embedded), &work.state.request.inputs),
-                        ),
-                    )
-                    .output(&mut residual)
-                    .submit()
-                    .accepted()
-                    .map(Completion::new)
-                    .map_err(Error::device("denoiser"))?,
-                );
-                flight.submitted(accepted);
-                Ok(())
-            })?;
+            let work = flight.held_mut();
+            let result: Hidden<R> = alias(&work.hidden[(DEPTH - 1) % 2], ..)?;
+            let embedded: Hidden<R> = alias(&work.embedded, ..)?;
+            let mut residual: Hidden<R> = alias(&work.cache.residual, ..)?;
+            let accepted = Arc::new(
+                launch(
+                    crate::model::forward,
+                    (
+                        &mut *device,
+                        &rows::Subtract,
+                        ((&result, &embedded), &work.state.request.inputs),
+                    ),
+                )
+                .output(&mut residual)
+                .submit()
+                .accepted()
+                .map(Completion::new)
+                .map_err(Error::device("denoiser"))?,
+            );
+            flight.submitted(accepted);
             (DEPTH - 1) % 2
         } else {
             // This branch is reachable only with a completed previous residual.
-            self.device().with_device(|device| {
-                let work = flight.held_mut();
-                let embedded: Hidden<R> = alias(&work.embedded, ..)?;
-                let residual: Hidden<R> = alias(&work.cache.residual, ..)?;
-                let mut output: Hidden<R> = alias(&work.hidden[0], ..)?;
-                let accepted = Arc::new(
-                    launch(
-                        crate::model::forward,
-                        (
-                            device,
-                            &rows::Add,
-                            ((&embedded, &residual), &work.state.request.inputs),
-                        ),
-                    )
-                    .output(&mut output)
-                    .submit()
-                    .accepted()
-                    .map(Completion::new)
-                    .map_err(Error::device("denoiser"))?,
-                );
-                flight.submitted(accepted);
-                Ok(())
-            })?;
+            let work = flight.held_mut();
+            let embedded: Hidden<R> = alias(&work.embedded, ..)?;
+            let residual: Hidden<R> = alias(&work.cache.residual, ..)?;
+            let mut output: Hidden<R> = alias(&work.hidden[0], ..)?;
+            let accepted = Arc::new(
+                launch(
+                    crate::model::forward,
+                    (
+                        &mut *device,
+                        &rows::Add,
+                        ((&embedded, &residual), &work.state.request.inputs),
+                    ),
+                )
+                .output(&mut output)
+                .submit()
+                .accepted()
+                .map(Completion::new)
+                .map_err(Error::device("denoiser"))?,
+            );
+            flight.submitted(accepted);
             0
         };
 
-        self.device().with_device(|device| {
+        {
             let work = flight.held_mut();
             let probe: Hidden<R> = alias(&work.probe, ..)?;
             let mut retained: Hidden<R> = alias(&work.cache.probe, ..)?;
@@ -243,7 +228,7 @@ impl<
                 launch(
                     crate::model::forward,
                     (
-                        device,
+                        &mut *device,
                         &rows::Copy,
                         (&probe, &work.state.request.inputs, &mut retained),
                     ),
@@ -255,16 +240,15 @@ impl<
                 .map_err(Error::device("denoiser"))?,
             );
             flight.submitted(accepted);
-            Ok(())
-        })?;
+        }
 
-        self.submit_heads(&mut flight, |work| HeadSlots {
+        self.submit_heads(device, &mut flight, |work| HeadSlots {
             state: work.state.as_ref(),
             input: &work.hidden[final_slot],
             time: &work.time,
             video: &mut work.velocities.0,
             audio: &mut work.velocities.1,
         })?;
-        Ok((flight, cache))
+        Ok((flight.finish().await?, cache))
     }
 }
