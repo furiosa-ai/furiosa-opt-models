@@ -82,7 +82,8 @@ Embeddings in place of some rows go in the input instead, as `Input.mixed(ids, [
 ## Run calls asynchronously
 
 Allocating calls (`forward`, `to_host(device)`, `to_device(device)`) return their result directly once the device accepts the call, before the device finishes, as PyTorch and JAX calls do.
-Pass a `Tensor[device.Dram]` output straight to the next call; reading what `to_host(device)` returned waits for the calls that write it, `wait()` waits without a copy, and `device.synchronize()` waits for every call submitted before it.
+Pass a `Tensor[device.Dram]` output straight to the next call; reading what `to_host(device)` returned waits for the calls that write it, and `device.synchronize()` waits for every call submitted before it.
+A `Tensor` in `device.Dram` or `host.Dram`, a `DramBuffer` and a `HostBuffer` each have `wait()`, which waits for the work submitted on their bytes without a copy, and `done()`, which returns whether that work ended.
 
 A transfer into an existing buffer or tensor (or a batched `device.to_host(pairs)` / `device.to_device(pairs)` / `device.copy(pairs)` copy), such as a host snapshot of a cache layer into a pre-allocated `HostBuffer`, returns a `Submitted` handle (`.done()`, `.wait()`) once submitted:
 
@@ -95,6 +96,10 @@ submitted.wait()
 
 1. The first cached layer's device storage, a `DramBuffer`.
 2. `len(layer)` bytes for each chip of the device, here one.
+
+`memoryview(host)`, or a NumPy array over it, reads and writes the bytes in place once the copies on them ended.
+While such an export is held, a copy from or into that memory raises `BufferError`; release the export first, for example with `with memoryview(host) as view:`.
+`torch.frombuffer(host)` keeps no export, so give it `memoryview(host)` to have the tensor hold one.
 
 ## Update weights
 

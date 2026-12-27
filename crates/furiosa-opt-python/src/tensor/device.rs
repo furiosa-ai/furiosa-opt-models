@@ -1,6 +1,6 @@
 //! Where a device opens, the opened device, and its batched copies.
 
-use super::buffer::{DramBuffer, HostBuffer, Running, Submitted};
+use super::buffer::{DramBuffer, HostBuffer, HostMemory, Running, Submitted};
 use crate::Error;
 use furiosa_opt_models as models;
 use furiosa_opt_std::{ToPlacements, prelude};
@@ -233,11 +233,11 @@ impl Device {
     pub(super) fn transfer<T: Send>(
         &self,
         py: Python<'_>,
-        task: impl AsyncFnOnce(&mut prelude::Device) -> Result<T, prelude::Error> + Send,
+        task: impl AsyncFnOnce(&mut prelude::Device) -> Result<T, Error> + Send,
     ) -> Result<T, Error> {
-        Ok(self.run(py, |context| {
+        self.run(py, |context| {
             context.runtime.block_on(task(&mut context.device))
-        })?)
+        })
     }
 
     /// Admits this thread's one diffusion call on the device until the admission drops. A nested
@@ -308,12 +308,15 @@ impl Device {
     /// Raises:
     ///     RuntimeError: The device failed.
     fn synchronize(&self, py: Python<'_>) -> Result<(), Error> {
-        self.transfer(py, async |device| device.synchronize().await)
+        self.transfer(py, async |device| {
+            Ok::<_, Error>(device.synchronize().await?)
+        })
     }
 
     /// Copy each `(source, host)` pair on this device in one batch; return once submitted.
     ///
     /// Raises:
+    ///     BufferError: A `memoryview` or another export of a host buffer's memory is held.
     ///     ValueError: A buffer lies on another device, a pair has unequal chip and host lengths,
     ///         or two destinations overlap in the same `HostBuffer`.
     ///     RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
@@ -330,7 +333,11 @@ impl Device {
         if pairs.is_empty() {
             return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
         }
-        let owners = host_owners(pairs.iter().map(|(_, host)| Arc::clone(&host.memory)));
+        let hosts: Vec<_> = pairs
+            .iter()
+            .map(|(_, host)| HostBuffer::clone(host))
+            .collect();
+        let owners = host_owners(&hosts);
         let items = pairs
             .iter()
             .map(|(source, host)| {
@@ -343,50 +350,49 @@ impl Device {
             })
             .collect::<PyResult<Vec<_>>>()?;
         drop(pairs);
-        Submitted::new(
-            py,
-            self.transfer(py, async move |device| {
-                let mut guards = owners
+        let copy = self.transfer(py, async move |device| {
+            let mut guards = owners
+                .iter()
+                .map(|owner| owner.lend())
+                .collect::<PyResult<Vec<_>>>()?;
+            let mut host_slices: Vec<Option<prelude::HostBufferSliceMut<'_>>> =
+                (0..items.len()).map(|_| None).collect();
+            for (owner_idx, guard) in guards.iter_mut().enumerate() {
+                let mut entries: Vec<(usize, Range<usize>)> = items
                     .iter()
-                    .map(|owner| owner.lock().unwrap_or_else(PoisonError::into_inner))
-                    .collect::<Vec<_>>();
-                let mut host_slices: Vec<Option<prelude::HostBufferSliceMut<'_>>> =
-                    (0..items.len()).map(|_| None).collect();
-                for (owner_idx, guard) in guards.iter_mut().enumerate() {
-                    let mut entries: Vec<(usize, Range<usize>)> = items
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, (_, owner, range))| {
-                            (*owner == owner_idx).then(|| (idx, range.clone()))
-                        })
-                        .collect();
-                    entries.sort_by_key(|(_, range)| (range.start, range.end));
-                    let mut rest = guard.slice_mut(..)?;
-                    let mut cursor = 0;
-                    for (idx, range) in entries {
-                        if range.start < cursor {
-                            return Err(prelude::Error::Invalid(
-                                "batched host destinations overlap",
-                            ));
-                        }
-                        let (_, tail) = rest.split_at(range.start - cursor)?;
-                        let (piece, next) = tail.split_at(range.len())?;
-                        rest = next;
-                        cursor = range.end;
-                        host_slices[idx] = Some(piece);
+                    .enumerate()
+                    .filter_map(|(idx, (_, owner, range))| {
+                        (*owner == owner_idx).then(|| (idx, range.clone()))
+                    })
+                    .collect();
+                entries.sort_by_key(|(_, range)| (range.start, range.end));
+                let mut rest = guard.slice_mut(..)?;
+                let mut cursor = 0;
+                for (idx, range) in entries {
+                    if range.start < cursor {
+                        return Err(
+                            prelude::Error::Invalid("batched host destinations overlap").into()
+                        );
                     }
+                    let (_, tail) = rest.split_at(range.start - cursor)?;
+                    let (piece, next) = tail.split_at(range.len())?;
+                    rest = next;
+                    cursor = range.end;
+                    host_slices[idx] = Some(piece);
                 }
-                let batch = items.iter().zip(host_slices).map(|((source, _, _), host)| {
-                    (source, host.expect("every pair receives a host slice"))
-                });
-                Ok::<Running, _>(Box::pin(device.pdma.to_host(batch).submit()))
-            })?,
-        )
+            }
+            let batch = items.iter().zip(host_slices).map(|((source, _, _), host)| {
+                (source, host.expect("every pair receives a host slice"))
+            });
+            Ok::<Running, Error>(Box::pin(device.pdma.to_host(batch).submit()))
+        })?;
+        Submitted::on(py, copy, &hosts)
     }
 
     /// Copy each `(host, target)` pair on this device in one batch; return once submitted.
     ///
     /// Raises:
+    ///     BufferError: A `memoryview` or another export of a host buffer's memory is held.
     ///     ValueError: A buffer lies on another device, or a pair has unequal host and chip lengths.
     ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
     ///         later failure.
@@ -402,7 +408,11 @@ impl Device {
         if pairs.is_empty() {
             return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
         }
-        let owners = host_owners(pairs.iter().map(|(host, _)| Arc::clone(&host.memory)));
+        let hosts: Vec<_> = pairs
+            .iter()
+            .map(|(host, _)| HostBuffer::clone(host))
+            .collect();
+        let owners = host_owners(&hosts);
         let mut items = pairs
             .iter()
             .map(|(host, target)| {
@@ -415,22 +425,20 @@ impl Device {
             })
             .collect::<PyResult<Vec<_>>>()?;
         drop(pairs);
-        Submitted::new(
-            py,
-            self.transfer(py, async move |device| {
-                let guards = owners
-                    .iter()
-                    .map(|owner| owner.lock().unwrap_or_else(PoisonError::into_inner))
-                    .collect::<Vec<_>>();
-                let batch = items
-                    .iter_mut()
-                    .map(|(owner, range, target)| {
-                        Ok((guards[*owner].slice(range.clone())?, &mut *target))
-                    })
-                    .collect::<Result<Vec<_>, prelude::Error>>()?;
-                Ok::<Running, _>(Box::pin(device.pdma.to_hbm(batch).submit()))
-            })?,
-        )
+        let copy = self.transfer(py, async move |device| {
+            let guards = owners
+                .iter()
+                .map(|owner| owner.lend())
+                .collect::<PyResult<Vec<_>>>()?;
+            let batch = items
+                .iter_mut()
+                .map(|(owner, range, target)| {
+                    Ok((guards[*owner].slice(range.clone())?, &mut *target))
+                })
+                .collect::<Result<Vec<_>, prelude::Error>>()?;
+            Ok::<Running, Error>(Box::pin(device.pdma.to_hbm(batch).submit()))
+        })?;
+        Submitted::on(py, copy, &hosts)
     }
 
     /// Copy each `(source, target)` pair on this device as if in turn, without the host; return
@@ -482,19 +490,14 @@ impl Device {
     }
 }
 
-fn host_owners(
-    hosts: impl Iterator<Item = Arc<Mutex<prelude::HostBuffer>>>,
-) -> Vec<Arc<Mutex<prelude::HostBuffer>>> {
-    let mut owners: Vec<_> = hosts.collect();
+fn host_owners(hosts: &[HostBuffer]) -> Vec<Arc<HostMemory>> {
+    let mut owners: Vec<_> = hosts.iter().map(|host| Arc::clone(&host.memory)).collect();
     owners.sort_by_key(|owner| Arc::as_ptr(owner).addr());
     owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
     owners
 }
 
-fn owner_index(
-    owners: &[Arc<Mutex<prelude::HostBuffer>>],
-    memory: &Arc<Mutex<prelude::HostBuffer>>,
-) -> usize {
+fn owner_index(owners: &[Arc<HostMemory>], memory: &Arc<HostMemory>) -> usize {
     let addr = Arc::as_ptr(memory).addr();
     owners
         .binary_search_by_key(&addr, |owner| Arc::as_ptr(owner).addr())

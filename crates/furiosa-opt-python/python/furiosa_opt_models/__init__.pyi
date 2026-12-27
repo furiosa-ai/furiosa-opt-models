@@ -651,6 +651,7 @@ class Device:
         Copy each `(source, host)` pair on this device in one batch; return once submitted.
 
         Raises:
+            BufferError: A `memoryview` or another export of a host buffer's memory is held.
             ValueError: A buffer lies on another device, a pair has unequal chip and host lengths,
                 or two destinations overlap in the same `HostBuffer`.
             RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
@@ -663,6 +664,7 @@ class Device:
         Copy each `(host, target)` pair on this device in one batch; return once submitted.
 
         Raises:
+            BufferError: A `memoryview` or another export of a host buffer's memory is held.
             ValueError: A buffer lies on another device, or a pair has unequal host and chip lengths.
             RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
                 later failure.
@@ -801,10 +803,26 @@ class DramBuffer:
         submitted into `out`.
 
         Raises:
+            BufferError: A `memoryview` or another export of the memory of `out` is held.
             ValueError: This buffer lies on another device, or `len(out)` is not this buffer's `len`
                 times the chip count.
             RuntimeError: The transfer, or a call that writes the bytes, failed before this
                 returns; the `Submitted` handle raises a later failure.
+        """
+    def wait(self) -> None:
+        r"""
+        Wait for the calls and copies submitted before this one that write the bytes, without
+        copying them.
+
+        Raises:
+            RuntimeError: One of them failed.
+        """
+    def done(self) -> builtins.bool:
+        r"""
+        Whether the calls and copies that `wait` waits for ended, without waiting for them.
+
+        Raises:
+            RuntimeError: One of them failed.
         """
 
 @typing.final
@@ -812,11 +830,10 @@ class HostBuffer:
     r"""
     Host memory that copies read and write, page-locked where the system provides it; a `slice`
     shares it, so one buffer holds the bytes of many copies. The buffer protocol lets `memoryview`,
-    NumPy and PyTorch read and change its bytes in place once a copy's `Submitted` handle is done.
+    NumPy and PyTorch read and change its bytes in place.
 
-    Exporting waits for the copies already submitted on the bytes, and only for those. A later
-    copy through any view of the same bytes reads or writes them while the export is held, so wait
-    for that copy's `Submitted` handle before using the export.
+    Exporting waits for the copies already submitted on the bytes, and only for those. A copy
+    through any view of the memory is refused with `BufferError` until every export is released.
     """
     def __new__(cls, source: int | typing_extensions.Buffer) -> HostBuffer:
         r"""
@@ -852,6 +869,7 @@ class HostBuffer:
         `DramBuffer` when `out` is `None`, or return a `Submitted` handle once submitted into `out`.
 
         Raises:
+            BufferError: A `memoryview` or another export of this memory is held.
             ValueError: `out` lies on another device, or the byte length does not match `len(out)`
                 times the chip count or does not split evenly across the chips.
             RuntimeError: The transfer failed before this returns; the `Submitted` handle raises a
@@ -869,6 +887,20 @@ class HostBuffer:
         Raises:
             ValueError: `size` does not match the buffer length.
             OSError: Opening, seeking, or reading `path` fails.
+        """
+    def wait(self) -> None:
+        r"""
+        Wait for every copy submitted before this call that reads or writes these bytes.
+
+        Raises:
+            RuntimeError: One of them failed.
+        """
+    def done(self) -> builtins.bool:
+        r"""
+        Whether every copy that `wait` waits for ended, without waiting for them.
+
+        Raises:
+            RuntimeError: One of them failed.
         """
 
 @typing.final
@@ -1047,10 +1079,19 @@ class Tensor(typing.Generic[_M]):
         """
     def wait(self) -> None:
         r"""
-        Wait for the calls submitted before this one that write a device tensor, without copying it.
+        Wait, without copying the tensor, for the calls and copies submitted before this one that
+        write a device tensor, or for the copies that read or write a host tensor.
 
         Raises:
-            TypeError: This tensor is not in `device.Dram`.
+            TypeError: This tensor is in `host.Storage`.
+            RuntimeError: One of them failed.
+        """
+    def done(self) -> builtins.bool:
+        r"""
+        Whether the calls and copies that `wait` waits for ended, without waiting for them.
+
+        Raises:
+            TypeError: This tensor is in `host.Storage`.
             RuntimeError: One of them failed.
         """
     @typing.overload
@@ -1072,6 +1113,7 @@ class Tensor(typing.Generic[_M]):
             TypeError: This tensor is already in `host.Dram`, `device` is given without a tensor in
                 `device.Dram` or missing with one, `out` is given with a tensor in `host.Storage`,
                 or `out` is not in `host.Dram`.
+            BufferError: A `memoryview` or another export of the memory of `out` is held.
             ValueError: This tensor lies on another device, or `out` has another shape or dtype.
             OSError: Reading a stored tensor fails.
             RuntimeError: The transfer fails, or a call that writes a device tensor failed.
@@ -1087,6 +1129,7 @@ class Tensor(typing.Generic[_M]):
 
         Raises:
             TypeError: This tensor is already in `device.Dram`, or `out` is not in `device.Dram`.
+            BufferError: A `memoryview` or another export of a host tensor's memory is held.
             ValueError: `out` lies on another device, or has another shape or dtype.
             OSError: Reading a stored tensor fails.
             RuntimeError: The transfer fails.

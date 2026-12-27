@@ -12,8 +12,9 @@
 //! copies submitted before it on their bytes. A copy runs after the earlier calls and copies that
 //! write its bytes, through whichever tensor, slice or buffer names them, and also after those
 //! that read the bytes it writes. A copy of pinned `HostBuffer` memory or within device memory may
-//! return before it ends; `Submitted.wait`, every other copy, `Tensor.wait` and
-//! `Device.synchronize` wait for the device, and nothing else waits for a launch.
+//! return before it ends; `wait` of its `Submitted` handle, of a tensor or of a buffer, every other
+//! copy and `Device.synchronize` wait for the device, and nothing else waits for a launch. `done`
+//! asks what `wait` waits for without waiting.
 
 use super::Error;
 use buffer::Running;
@@ -31,7 +32,7 @@ use pyo3::types::{
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 mod buffer;
 mod device;
@@ -43,7 +44,8 @@ pub(super) use device::{Context, Device, Placement};
 enum TensorMemory {
     Storage(models::Tensor<models::host::Storage>),
     Host {
-        buffer: Arc<Mutex<prelude::HostBuffer>>,
+        /// All of its memory.
+        buffer: HostBuffer,
         shape: Vec<usize>,
         dtype: Dtype,
     },
@@ -87,11 +89,7 @@ impl Tensor {
     fn buffer(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.0 {
             TensorMemory::Storage(tensor) => StorageBuffer(tensor.buffer().clone()).into_py_any(py),
-            TensorMemory::Host { buffer, .. } => {
-                let bytes = 0..buffer.lock().unwrap_or_else(PoisonError::into_inner).len();
-                let memory = Arc::clone(buffer);
-                HostBuffer { memory, bytes }.into_py_any(py)
-            }
+            TensorMemory::Host { buffer, .. } => buffer.clone().into_py_any(py),
             TensorMemory::Device(tensor) => {
                 DramBuffer(tensor.buffer().alias(..).map_err(Error::from)?).into_py_any(py)
             }
@@ -278,7 +276,7 @@ impl Tensor {
     ) -> PyResult<()> {
         let (buffer, _, _) = self.as_host()?;
         let written = py.detach(|| -> Result<bool, prelude::Error> {
-            let mut memory = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut memory = buffer.memory.lock();
             if bytes.len() != memory.len() {
                 return Ok(false);
             }
@@ -320,14 +318,35 @@ impl Tensor {
             .map(Bound::unbind)
     }
 
-    /// Wait for the calls submitted before this one that write a device tensor, without copying it.
+    /// Wait, without copying the tensor, for the calls and copies submitted before this one that
+    /// write a device tensor, or for the copies that read or write a host tensor.
     ///
     /// Raises:
-    ///     TypeError: This tensor is not in `device.Dram`.
+    ///     TypeError: This tensor is in `host.Storage`.
     ///     RuntimeError: One of them failed.
     fn wait(&self, py: Python<'_>) -> PyResult<()> {
-        let ready = self.as_device()?.buffer().ready();
-        Submitted::new(py, Box::pin(ready))?.wait(py)
+        match &self.0 {
+            TensorMemory::Storage(_) => Err(Self::refuse_wait()),
+            TensorMemory::Host { buffer, .. } => buffer.wait(py),
+            TensorMemory::Device(tensor) => {
+                DramBuffer(tensor.buffer().alias(..).map_err(Error::from)?).wait(py)
+            }
+        }
+    }
+
+    /// Whether the calls and copies that `wait` waits for ended, without waiting for them.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is in `host.Storage`.
+    ///     RuntimeError: One of them failed.
+    fn done(&self, py: Python<'_>) -> PyResult<bool> {
+        match &self.0 {
+            TensorMemory::Storage(_) => Err(Self::refuse_wait()),
+            TensorMemory::Host { buffer, .. } => buffer.done(py),
+            TensorMemory::Device(tensor) => {
+                DramBuffer(tensor.buffer().alias(..).map_err(Error::from)?).done(py)
+            }
+        }
     }
 
     /// Copy a stored tensor, or a device tensor's values on the first chip of `device`, to host
@@ -338,6 +357,7 @@ impl Tensor {
     ///     TypeError: This tensor is already in `host.Dram`, `device` is given without a tensor in
     ///         `device.Dram` or missing with one, `out` is given with a tensor in `host.Storage`,
     ///         or `out` is not in `host.Dram`.
+    ///     BufferError: A `memoryview` or another export of the memory of `out` is held.
     ///     ValueError: This tensor lies on another device, or `out` has another shape or dtype.
     ///     OSError: Reading a stored tensor fails.
     ///     RuntimeError: The transfer fails, or a call that writes a device tensor failed.
@@ -384,6 +404,7 @@ impl Tensor {
     ///
     /// Raises:
     ///     TypeError: This tensor is already in `device.Dram`, or `out` is not in `device.Dram`.
+    ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
     ///     ValueError: `out` lies on another device, or has another shape or dtype.
     ///     OSError: Reading a stored tensor fails.
     ///     RuntimeError: The transfer fails.
@@ -412,7 +433,7 @@ impl Tensor {
                 .into_py_any(py);
         }
         let (memory, shape, dtype) = host.as_host()?;
-        let size = memory.lock().unwrap_or_else(PoisonError::into_inner).len();
+        let size = memory.bytes.len();
         let buffer =
             prelude::HbmBuffer::alloc(&device.lock(py).device, size).map_err(Error::from)?;
         let placed = Self::view(&buffer, 0..size, shape.to_vec(), dtype)?;
@@ -459,6 +480,11 @@ impl Tensor {
         let buffer = buffer.alias(bytes).map_err(Error::from)?;
         let tensor = models::Tensor::<models::device::Dram>::new(buffer, shape, dtype);
         Ok(Self::from_device(tensor.map_err(Error::from)?))
+    }
+
+    /// Refuses a wait for a stored tensor, which no transfer uses.
+    fn refuse_wait() -> PyErr {
+        PyTypeError::new_err("tensor is in host.Storage; no transfer uses it")
     }
 
     pub(super) fn from_storage(tensor: models::Tensor<models::host::Storage>) -> Self {
@@ -508,13 +534,13 @@ impl Tensor {
         dtype: Dtype,
     ) -> Self {
         Self(TensorMemory::Host {
-            buffer: Arc::new(Mutex::new(buffer)),
+            buffer: buffer.into(),
             shape,
             dtype,
         })
     }
 
-    pub(super) fn as_host(&self) -> PyResult<(&Arc<Mutex<prelude::HostBuffer>>, &[usize], Dtype)> {
+    pub(super) fn as_host(&self) -> PyResult<(&HostBuffer, &[usize], Dtype)> {
         match &self.0 {
             TensorMemory::Host {
                 buffer,
@@ -528,7 +554,7 @@ impl Tensor {
     pub(super) fn read_host_bytes(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
         let (buffer, _, _) = self.as_host()?;
         let bytes = py.detach(|| -> Result<Vec<u8>, prelude::Error> {
-            let memory = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            let memory = buffer.memory.lock();
             let slice = memory.slice(..)?;
             Ok(slice.bytes()?.to_vec())
         });
@@ -564,29 +590,27 @@ impl Tensor {
         if dest.size() == 0 {
             return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
         }
-        let memory = Arc::clone(source);
-        Submitted::new(
-            py,
-            device.transfer(py, async move |device| {
-                let memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
-                let chips = usize::from(device.topology().chips);
-                let copy: Running = if chips == 1 {
-                    Box::pin(
-                        memory
-                            .slice(..)?
-                            .to_hbm(&mut device.pdma)
-                            .output(&mut dest)
-                            .submit(),
-                    )
-                } else {
-                    let slice = memory.slice(..)?;
-                    let bytes = slice.bytes()?;
-                    let copies = prelude::HostBuffer::from(bytes.repeat(chips).as_slice());
-                    Box::pin(copies.to_hbm(&mut device.pdma).output(&mut dest).submit())
-                };
-                Ok(copy)
-            })?,
-        )
+        let memory = Arc::clone(&source.memory);
+        let copy = device.transfer(py, async move |device| {
+            let memory = memory.lend()?;
+            let chips = usize::from(device.topology().chips);
+            let copy: Running = if chips == 1 {
+                Box::pin(
+                    memory
+                        .slice(..)?
+                        .to_hbm(&mut device.pdma)
+                        .output(&mut dest)
+                        .submit(),
+                )
+            } else {
+                let slice = memory.slice(..)?;
+                let bytes = slice.bytes()?;
+                let copies = prelude::HostBuffer::from(bytes.repeat(chips).as_slice());
+                Box::pin(copies.to_hbm(&mut device.pdma).output(&mut dest).submit())
+            };
+            Ok::<_, Error>(copy)
+        })?;
+        Submitted::on(py, copy, [source])
     }
 
     fn submit_to_host(
@@ -595,7 +619,7 @@ impl Tensor {
         source: &models::Tensor,
         target: &Tensor,
     ) -> PyResult<Submitted> {
-        let (host_buffer, shape, dtype) = target.as_host()?;
+        let (host, shape, dtype) = target.as_host()?;
         if source.shape() != shape || source.dtype() != dtype {
             return Err(PyValueError::new_err(
                 "host tensor shape or dtype does not match device tensor",
@@ -605,20 +629,18 @@ impl Tensor {
         if source.size() == 0 {
             return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
         }
-        let memory = Arc::clone(host_buffer);
-        Submitted::new(
-            py,
-            device.transfer(py, async move |device| {
-                let mut memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
-                Ok::<Running, _>(Box::pin(
-                    source
-                        .slice(0, ..)?
-                        .to_host(&mut device.pdma)
-                        .output(memory.slice_mut(..)?)
-                        .submit(),
-                ))
-            })?,
-        )
+        let memory = Arc::clone(&host.memory);
+        let copy = device.transfer(py, async move |device| {
+            let mut memory = memory.lend()?;
+            Ok::<Running, Error>(Box::pin(
+                source
+                    .slice(0, ..)?
+                    .to_host(&mut device.pdma)
+                    .output(memory.slice_mut(..)?)
+                    .submit(),
+            ))
+        })?;
+        Submitted::on(py, copy, [host])
     }
 }
 
@@ -869,7 +891,10 @@ assert stored.to_device(device).to_host(device).numpy().tolist() == [97, 98]
 assert placed.to_host(device).numpy().tolist() == [97, 98]
 assert bytes(stored.detach().buffer) == bytes(stored.buffer) == bytes(host.buffer) == b'ab'
 assert bytes(placed.buffer.to_host(device)) == b'ab'
-placed.wait()
+back = placed.to_host(device)
+for moved in (host, placed, back, host.buffer, placed.buffer, back.buffer):
+    moved.wait()
+    assert moved.done() is True
 buffers = [type(tensor.buffer) for tensor in (stored, host, placed)]
 assert buffers == [engine.StorageBuffer, engine.HostBuffer, engine.DramBuffer]
 for call, reason in (
@@ -879,7 +904,8 @@ for call, reason in (
     (lambda: placed.to_host(), 'tensor is in device.Dram; pass its device'),
     (lambda: placed.to_device(device), 'tensor is already in device.Dram'),
     (lambda: host.detach(), 'expected a Tensor[host.Storage]'),
-    (lambda: host.wait(), 'expected a Tensor[device.Dram]'),
+    (lambda: stored.wait(), 'tensor is in host.Storage; no transfer uses it'),
+    (lambda: stored.done(), 'tensor is in host.Storage; no transfer uses it'),
 ):
     try:
         call()

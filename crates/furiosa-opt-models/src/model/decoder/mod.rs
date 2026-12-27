@@ -1644,8 +1644,8 @@ mod tests {
 
     /// Flat batch planning deduplicates shared adapters into unique slots and refuses more than
     /// `SLOTS` distinct adapters before any launch.
-    #[test]
-    fn plans_batch_and_deduplicates_adapters() -> Result<(), Error> {
+    #[tokio::test]
+    async fn plans_batch_and_deduplicates_adapters() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let limits = Limits {
             window: 64,
@@ -1671,7 +1671,7 @@ mod tests {
             vec![6],
             Dtype::I32,
         )?;
-        let hbm_ids = host_ids.to_device(&mut device)?;
+        let hbm_ids = host_ids.to_device(&mut device).await?;
         let a1 = Adapter::new(1u32);
         let a2 = Adapter::new(2u32);
         let a3 = Adapter::new(3u32);

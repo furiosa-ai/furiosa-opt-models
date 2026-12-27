@@ -56,6 +56,16 @@ impl From<io::Error> for Error {
     }
 }
 
+/// A failed transfer or launch awaited outside any named part of the engine.
+impl From<furiosa_opt_std::Error> for Error {
+    fn from(source: furiosa_opt_std::Error) -> Self {
+        Self::Device {
+            path: "device".into(),
+            source,
+        }
+    }
+}
+
 /// Keeps each cause's class: invalid input, an unserved request, exhausted memory, or a device
 /// failure.
 impl From<furiosa_opt_kernels::Error> for Error {

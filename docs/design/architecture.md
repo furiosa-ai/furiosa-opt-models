@@ -117,7 +117,9 @@ Batch planning and root wiring belong here too.
   Each root exposes an inherent `forward` that takes the device and self-contained call inputs and launches a compiled `#[device]` entry.
 - **Batch:** a decoder call takes a flat `Batch` of `device::Dram` tensors with per-sequence history and LoRA adapter bindings (`Adapter<M>`).
   Batch rules are checked on the host, and only compact request metadata is uploaded, so one launch derives per-layer attention context on device.
-- **Async execution:** buffer dependencies order later launches without host stalls. In-place `out=` and batched transfers return `Submitted` for non-blocking polling.
+- **Async execution:** buffer dependencies order later launches without host stalls. A Rust `Tensor` copy between a host and a device is `Prepared` work: `.await` runs it, `.submit()` starts it as `Submitted`, and `.output(&mut target)` writes into an existing tensor.
+  A Python copy starts at once. An allocating one returns its result, and in-place `out=` and batched ones return `Submitted`. `wait` and `done` of a handle, a buffer, or a `Dram` tensor observe the same work.
+- **Host exports:** while Python holds an export of a `HostBuffer`, such as a `memoryview`, a transfer of that memory is refused with `BufferError`, so no DMA races the host's reads and writes.
 - **Cache:** `Cache` exposes semantic pools, groups, and layer buffers for offload and RDMA. Physical lane packing stays private.
 - **Media and diffusion:** `Vision` and `Audio` validate domain inputs (`Image`, `Clip`) into hidden rows.
   `Diffusion` validates, stages, and places a multi-component pipeline whose component views retain the shared owner.

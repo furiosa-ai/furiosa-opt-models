@@ -15,12 +15,16 @@
 //! - `to_device` loads a root's weights onto a device and returns a root whose `forward` calls
 //!   launch compiled device work and return once the runtime accepted it. A component of a
 //!   [`Diffusion`] pipeline instead returns finished values in host memory.
+//! - A [`Tensor`]'s `to_device`, and its `to_host` from a device, return [`Prepared`] work:
+//!   `.await` runs it, `.submit()` starts it and returns [`Submitted`], and
+//!   [`output`](PreparedExt::output) writes it into an existing tensor.
 //! - [`copy`] moves bytes between [`DramBuffer`]s of one device without the host.
 //! - `replace` and `overwrite` update a loaded root's weights from tensors by name, without a
 //!   config.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and plans them, then
 //!   launches on the views the decoder keeps of the cache.
-//! - Every load, transfer and call fails with [`Error`], so one `?` chains them.
+//! - Every load, transfer and call fails with [`Error`], or with a runtime error that `?` converts
+//!   to it, so one `?` chains them.
 //!   [`Error::InvalidInput`] refuses a shape, index, range or option the caller passed, and
 //!   [`Error::Unsupported`] refuses a well-formed request that nothing implements.
 //!   [`Error::Device`] is a failure of the device, [`Error::OutOfMemory`] host memory or an
@@ -45,10 +49,12 @@ pub(crate) mod tensor;
 
 pub use checkpoint::Checkpoint;
 pub use error::Error;
+pub use furiosa_opt_std::runtime::{Prepared, Submitted};
 pub use model::decoder::{Adapter, CausalLM, Classifier, Decoder};
 pub use model::diffusion::Diffusion;
 pub use model::encoder::{Audio, Vision};
 pub use model::{decoder, diffusion, encoder};
 pub use tensor::{
-    DramBuffer, Dtype, HostBuffer, HostMemory, Memory, StorageBuffer, Tensor, copy, device, host,
+    DramBuffer, Dtype, HostBuffer, HostMemory, Memory, PreparedExt, StorageBuffer, Tensor,
+    ToDevice, ToHost, copy, device, host,
 };
