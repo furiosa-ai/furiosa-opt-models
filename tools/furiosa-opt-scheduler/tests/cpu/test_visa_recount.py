@@ -54,7 +54,7 @@ def test_invalid_document() -> None:
 
 def test_dependency_cycle() -> None:
     """A dependency cycle is an error; an acyclic graph passes through unchanged."""
-    events = graph_of(PROD_ARM0).events[:2]
+    events = graph_of(PROD_ARM0, runtime={0: True}).events[:2]
     good = EventGraph(events, ((0, 1),))
     assert check_acyclic(good) == Ok(good)
     assert check_acyclic(EventGraph(events, ((0, 1), (1, 0)))) == Err("cycle in EventGraph")
