@@ -161,35 +161,6 @@ pub(crate) type Eight<
     { Way8 },
 >;
 
-/// The stream of `input` in the packets of `O`, before any stage.
-pub(super) fn read<'l, const T: Tu, O, In, As, Chip, Cluster, Slice, Source>(
-    unit: &'l mut TuContext<T>,
-    input: DmTensorView<'l, In, Chip, Cluster, Slice, Source>,
-) -> VectorInitTensor<'l, T, As, Chip, Cluster, Slice, O::Time, O::Packet>
-where
-    O: Fetching<In>,
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-{
-    unit.begin(input)
-        .fetch::<O::FetchTime, O::Fetch>()
-        .fetch_cast::<As>()
-        .collect::<O::Time, O::Packet>()
-        .vector_init()
-}
-
-/// How a slice's stream is tagged before its first stage.
-pub(super) const fn tagging<D: VeScalar>(tags: Tags<D>) -> TagMode<D> {
-    match tags {
-        Some(comparisons) => TagMode::Comparison(comparisons),
-        None => TagMode::Zero,
-    }
-}
-
 /// A call on one tensor, whose stage function takes its stream alone.
 pub struct Alone;
 
@@ -467,31 +438,6 @@ where
     }
 }
 
-/// The pass of `stages` over `input`: the one body of every primitive that reads one tensor of data
-/// memory a packet at a time.
-pub(super) fn run<const T: Tu, O, B, S, In, Out, Chip, Cluster, Slice, Source, Elem, Held>(
-    unit: &mut TuContext<T>,
-    stages: &B,
-    input: DmTensorView<'_, In, Chip, Cluster, Slice, Source>,
-    held: Held,
-    sink: S,
-) -> S::Output
-where
-    O: Fetching<In>,
-    B: Stages<T, Chip, Cluster, Slice, O, Out::Lane, Held>,
-    S: Sink<T, Out, Chip, Cluster, Slice, Elem>,
-    In: MaterializableScalar + FetchCast<B::As>,
-    Out: Stored,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Elem: M,
-{
-    let stream = stages.run(read::<T, O, _, _, _, _, _, _>(unit, input), held);
-    sink.store(Out::trim::<_, _, _, _, _, _, O::Kept>(stream))
-}
-
 /// The arguments of a primitive, in the shape of what it reads. They come alone, with the part of a
 /// tensor that takes the result, or with the number of rows of that part to write too.
 pub trait Call<Shape> {
@@ -636,4 +582,58 @@ impl<
     ) {
         stream.commit_prefix::<Row, _, _>(self.0, self.1.0);
     }
+}
+
+/// The stream of `input` in the packets of `O`, before any stage.
+pub(super) fn read<'l, const T: Tu, O, In, As, Chip, Cluster, Slice, Source>(
+    unit: &'l mut TuContext<T>,
+    input: DmTensorView<'l, In, Chip, Cluster, Slice, Source>,
+) -> VectorInitTensor<'l, T, As, Chip, Cluster, Slice, O::Time, O::Packet>
+where
+    O: Fetching<In>,
+    In: MaterializableScalar + FetchCast<As>,
+    As: VeScalar,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+{
+    unit.begin(input)
+        .fetch::<O::FetchTime, O::Fetch>()
+        .fetch_cast::<As>()
+        .collect::<O::Time, O::Packet>()
+        .vector_init()
+}
+
+/// How a slice's stream is tagged before its first stage.
+pub(super) const fn tagging<D: VeScalar>(tags: Tags<D>) -> TagMode<D> {
+    match tags {
+        Some(comparisons) => TagMode::Comparison(comparisons),
+        None => TagMode::Zero,
+    }
+}
+
+/// The pass of `stages` over `input`: the one body of every primitive that reads one tensor of data
+/// memory a packet at a time.
+pub(super) fn run<const T: Tu, O, B, S, In, Out, Chip, Cluster, Slice, Source, Elem, Held>(
+    unit: &mut TuContext<T>,
+    stages: &B,
+    input: DmTensorView<'_, In, Chip, Cluster, Slice, Source>,
+    held: Held,
+    sink: S,
+) -> S::Output
+where
+    O: Fetching<In>,
+    B: Stages<T, Chip, Cluster, Slice, O, Out::Lane, Held>,
+    S: Sink<T, Out, Chip, Cluster, Slice, Elem>,
+    In: MaterializableScalar + FetchCast<B::As>,
+    Out: Stored,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Elem: M,
+{
+    let stream = stages.run(read::<T, O, _, _, _, _, _, _>(unit, input), held);
+    sink.store(Out::trim::<_, _, _, _, _, _, O::Kept>(stream))
 }

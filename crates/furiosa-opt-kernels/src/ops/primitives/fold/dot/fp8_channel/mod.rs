@@ -5,10 +5,10 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Contract, ContractScalar};
 
+pub(crate) use stationary::Descale;
+
 mod act;
 mod stationary;
-
-pub(crate) use stationary::Descale;
 
 pub(super) const FP8_BYTES: usize = 1;
 pub(super) const FP8_CHUNK: usize = 64;

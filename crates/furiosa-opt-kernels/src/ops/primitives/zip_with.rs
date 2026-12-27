@@ -489,58 +489,6 @@ where
     }
 }
 
-/// The pass that `f` runs over two streams told apart by `Axis`, from where it begins to `sink`.
-fn join<
-    const T: Tu,
-    R,
-    F,
-    S,
-    In,
-    Out,
-    Chip,
-    Cluster,
-    Slice,
-    Begun,
-    Source,
-    Axis,
-    Outer,
-    Inner,
-    Elem,
-    Held,
-    const WIDTH: usize,
->(
-    begun: BeginTensor<'_, T, In, Chip, Cluster, Slice, Begun, Source>,
-    f: &F,
-    held: Held,
-    sink: S,
-) -> S::Output
-where
-    (R, Elem): Rounds,
-    F: Joins<T, Chip, Cluster, Slice, (R, Elem), Out::Lane, Held>,
-    S: Sink<T, Out, Chip, Cluster, Slice, Elem>,
-    In: MaterializableScalar + FetchCast<F::As>,
-    Out: Stored,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Begun: M,
-    Source: M,
-    Axis: AxisName,
-    Outer: M,
-    Inner: M,
-    Elem: M,
-{
-    let pair = Pairs(
-        begun
-            .fetch::<m![{ Outer }, Axis, { Inner }], m![{ Elem } % { WIDTH }]>()
-            .fetch_cast::<F::As>()
-            .collect::<m![{ Outer }, Axis, { Inner }, { Elem } % { WIDTH } / 8], <(R, Elem) as Rounds>::Packet>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Axis, <(R, Elem) as Rounds>::Time>(),
-    );
-    sink.store(Out::trim::<_, _, _, _, _, _, <(R, Elem) as Rounds>::Packet>(f.join(pair, held)))
-}
-
 impl<
     'a,
     'b,
@@ -757,4 +705,56 @@ where
             WIDTH,
         >(begun, &self.1, (), sink)
     }
+}
+
+/// The pass that `f` runs over two streams told apart by `Axis`, from where it begins to `sink`.
+fn join<
+    const T: Tu,
+    R,
+    F,
+    S,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    Begun,
+    Source,
+    Axis,
+    Outer,
+    Inner,
+    Elem,
+    Held,
+    const WIDTH: usize,
+>(
+    begun: BeginTensor<'_, T, In, Chip, Cluster, Slice, Begun, Source>,
+    f: &F,
+    held: Held,
+    sink: S,
+) -> S::Output
+where
+    (R, Elem): Rounds,
+    F: Joins<T, Chip, Cluster, Slice, (R, Elem), Out::Lane, Held>,
+    S: Sink<T, Out, Chip, Cluster, Slice, Elem>,
+    In: MaterializableScalar + FetchCast<F::As>,
+    Out: Stored,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Begun: M,
+    Source: M,
+    Axis: AxisName,
+    Outer: M,
+    Inner: M,
+    Elem: M,
+{
+    let pair = Pairs(
+        begun
+            .fetch::<m![{ Outer }, Axis, { Inner }], m![{ Elem } % { WIDTH }]>()
+            .fetch_cast::<F::As>()
+            .collect::<m![{ Outer }, Axis, { Inner }, { Elem } % { WIDTH } / 8], <(R, Elem) as Rounds>::Packet>()
+            .vector_init()
+            .vector_intra_slice_unzip::<Axis, <(R, Elem) as Rounds>::Time>(),
+    );
+    sink.store(Out::trim::<_, _, _, _, _, _, <(R, Elem) as Rounds>::Packet>(f.join(pair, held)))
 }

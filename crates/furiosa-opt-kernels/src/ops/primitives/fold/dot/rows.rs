@@ -81,6 +81,88 @@ type Partials<Out, Groups, const KEPT: usize> = m![
 ];
 type Reduced<Out, const KEPT: usize> = m![{ Out } % ({ Kept<KEPT> }) / 8, { Out } % 8];
 
+impl<'a, const KEPT: usize, X: M, C: M, S: M, DstS: M, E: M, Lane: M, Groups: M, In, Chunk, Out: M>
+    Module<(
+        &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
+        &'a Weight<X, C, S, Out, In, Chunk>,
+        DmTensorViewMut<'a, bf16, X, C, DstS, E>,
+    )> for ProjectRows<KEPT>
+where
+    In: AxisName,
+    Chunk: Count,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (register, weight, into): (
+            &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
+            &'a Weight<X, C, S, Out, In, Chunk>,
+            DmTensorViewMut<'a, bf16, X, C, DstS, E>,
+        ),
+    ) {
+        let sums = partials::<KEPT, _, _, _, _, _, _, _, _>(device, register, weight)
+            .vector_init()
+            .vector_inter_slice_reduce::<DstS, Reduced<Out, KEPT>>(InterSliceReduceOpF32::Add)
+            .vector_final();
+        Rounded::tail::<
+            _,
+            _,
+            _,
+            _,
+            Lane,
+            m![{ Out } % ({ Kept<KEPT> }) / 4, { Lane }],
+            m![{ Out } % 4],
+            _,
+            _,
+        >(sums, into);
+    }
+}
+
+impl<'a, const KEPT: usize, X: M, C: M, S: M, DstS: M, E: M, Lane: M, Groups: M, In, Chunk, Out: M>
+    Module<(
+        &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
+        &'a Weight<X, C, S, Out, In, Chunk>,
+        &'a VrfTensor<f32, X, C, S, Out>,
+        DmTensorViewMut<'a, bf16, X, C, DstS, E>,
+    )> for ProjectRows<KEPT>
+where
+    In: AxisName,
+    Chunk: Count,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (register, weight, bias, into): (
+            &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
+            &'a Weight<X, C, S, Out, In, Chunk>,
+            &'a VrfTensor<f32, X, C, S, Out>,
+            DmTensorViewMut<'a, bf16, X, C, DstS, E>,
+        ),
+    ) {
+        let sums = partials::<KEPT, _, _, _, _, _, _, _, _>(device, register, weight)
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(ClipBinaryOpF32::Add, bias)
+            .vector_inter_slice_reduce::<DstS, Reduced<Out, KEPT>>(InterSliceReduceOpF32::Add)
+            .vector_final();
+        Rounded::tail::<
+            _,
+            _,
+            _,
+            _,
+            Lane,
+            m![{ Out } % ({ Kept<KEPT> }) / 4, { Lane }],
+            m![{ Out } % 4],
+            _,
+            _,
+        >(sums, into);
+    }
+}
+
 /// A weight slab against one batch's lanes, `Packet` by `Q` a packet: each slice's `Rows`
 /// outputs over `Inputs` inputs for each `Time` group, `Folded` ordering the sums to reduce.
 pub(crate) fn packets<
@@ -168,86 +250,4 @@ fn partials<
         _,
         _,
     >(device, weight, register)
-}
-
-impl<'a, const KEPT: usize, X: M, C: M, S: M, DstS: M, E: M, Lane: M, Groups: M, In, Chunk, Out: M>
-    Module<(
-        &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
-        &'a Weight<X, C, S, Out, In, Chunk>,
-        DmTensorViewMut<'a, bf16, X, C, DstS, E>,
-    )> for ProjectRows<KEPT>
-where
-    In: AxisName,
-    Chunk: Count,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (register, weight, into): (
-            &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
-            &'a Weight<X, C, S, Out, In, Chunk>,
-            DmTensorViewMut<'a, bf16, X, C, DstS, E>,
-        ),
-    ) {
-        let sums = partials::<KEPT, _, _, _, _, _, _, _, _>(device, register, weight)
-            .vector_init()
-            .vector_inter_slice_reduce::<DstS, Reduced<Out, KEPT>>(InterSliceReduceOpF32::Add)
-            .vector_final();
-        Rounded::tail::<
-            _,
-            _,
-            _,
-            _,
-            Lane,
-            m![{ Out } % ({ Kept<KEPT> }) / 4, { Lane }],
-            m![{ Out } % 4],
-            _,
-            _,
-        >(sums, into);
-    }
-}
-
-impl<'a, const KEPT: usize, X: M, C: M, S: M, DstS: M, E: M, Lane: M, Groups: M, In, Chunk, Out: M>
-    Module<(
-        &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
-        &'a Weight<X, C, S, Out, In, Chunk>,
-        &'a VrfTensor<f32, X, C, S, Out>,
-        DmTensorViewMut<'a, bf16, X, C, DstS, E>,
-    )> for ProjectRows<KEPT>
-where
-    In: AxisName,
-    Chunk: Count,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (register, weight, bias, into): (
-            &'a RowRegister<X, C, S, Lane, Groups, In, Chunk>,
-            &'a Weight<X, C, S, Out, In, Chunk>,
-            &'a VrfTensor<f32, X, C, S, Out>,
-            DmTensorViewMut<'a, bf16, X, C, DstS, E>,
-        ),
-    ) {
-        let sums = partials::<KEPT, _, _, _, _, _, _, _, _>(device, register, weight)
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Add, bias)
-            .vector_inter_slice_reduce::<DstS, Reduced<Out, KEPT>>(InterSliceReduceOpF32::Add)
-            .vector_final();
-        Rounded::tail::<
-            _,
-            _,
-            _,
-            _,
-            Lane,
-            m![{ Out } % ({ Kept<KEPT> }) / 4, { Lane }],
-            m![{ Out } % 4],
-            _,
-            _,
-        >(sums, into);
-    }
 }

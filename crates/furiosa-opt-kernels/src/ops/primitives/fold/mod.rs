@@ -8,15 +8,15 @@ pub use along::{Along, Dense, Down, Everywhere, Slices};
 use dot::Contract;
 pub use parts::Parts;
 
-mod along;
-pub(crate) mod dot;
-mod parts;
-
-use super::pass::Eight;
-use super::{Fetched, Float, Lanes, Words, lanes, words};
+use super::pass::{Eight, Own, Plain, Quarter, read};
+use super::{Fetched, Float, Lanes, Words};
 use crate::Module;
 use crate::ops::primitives::method::{ContractMethod, TensorUnit};
 use crate::tensor::map::{ConstMapping, SizeOf};
+
+mod along;
+pub(crate) mod dot;
+mod parts;
 
 /// How a [`Fold`] combines values: an associative operator and its identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, core::marker::ConstParamTy)]
@@ -742,7 +742,7 @@ where
         };
         let first = load(device, 0);
         let mut folded: Self::Output = f32::commit(
-            (self.1)(lanes::<_, _, _, _, _, _, Elem>(
+            (self.1)(quarters::<_, _, _, _, _, _, Elem>(
                 Unit::context(device),
                 first.view(),
             ))
@@ -755,7 +755,7 @@ where
             let next = load(device, at);
             let held = registers(device, &folded);
             folded = f32::commit(
-                (self.1)(lanes::<_, _, _, _, _, _, Elem>(
+                (self.1)(quarters::<_, _, _, _, _, _, Elem>(
                     Unit::context(device),
                     next.view(),
                 ))
@@ -836,10 +836,9 @@ where
                 .clone()
                 .tile::<m![Over], 1, m![Over = 1 # Over, { Elem }]>(at)
         };
-        let mut folded: Self::Output = (self.1)(words::<_, _, _, _, _, Elem>(
-            Unit::context(device),
-            place(0),
-            None,
+        let mut folded: Self::Output = (self.1)(Lanes(
+            read::<T, Plain<Elem>, _, _, _, _, _, _>(Unit::context(device), place(0))
+                .vector_intra_slice_tag(TagMode::Zero),
         ))
         .0
         .vector_final()
@@ -848,10 +847,9 @@ where
         #[unroll]
         for at in 1..Over::SIZE {
             let held = registers(device, &folded);
-            folded = (self.1)(words::<_, _, _, _, _, Elem>(
-                Unit::context(device),
-                place(at),
-                None,
+            folded = (self.1)(Lanes(
+                read::<T, Plain<Elem>, _, _, _, _, _, _>(Unit::context(device), place(at))
+                    .vector_intra_slice_tag(TagMode::Zero),
             ))
             .or(&held)
             .0
@@ -930,6 +928,43 @@ where
     }
 }
 
+/// The slices a reduction over `Width` in `Part` chunks reduces across.
+pub trait SliceReduce<Width: AxisName, Part: Count>: M {
+    /// `Self` with the feature slices replaced by copies of their reduced value.
+    type Reduced: M;
+    /// Refuses slices that hold copies of a row, which a reduction would add too: pad them instead.
+    const NO_COPIES: ();
+}
+
+type Copies<S> = Resize<Broadcast<256>, Symbol<SizeOf<S>>>;
+
+impl<Width: AxisName, Part: Count + 'static> SliceReduce<Width, Part>
+    for Stride<Symbol<Width>, Part>
+{
+    type Reduced = Copies<Self>;
+    const NO_COPIES: () = ();
+}
+
+impl<Width: AxisName, Part: Count> SliceReduce<Width, Part>
+    for Padding<Stride<Symbol<Width>, Part>, Broadcast<256>>
+{
+    type Reduced = Broadcast<256>;
+    const NO_COPIES: () = ();
+}
+
+impl<Width: AxisName, Part: Count, Outer: ConstMapping, Inner: SliceReduce<Width, Part>>
+    SliceReduce<Width, Part> for Pair<Outer, Inner>
+{
+    type Reduced = Pair<Outer, Inner::Reduced>;
+    const NO_COPIES: () = {
+        assert!(
+            !Outer::MAP.has_copies(),
+            "a slice reduction adds the copies of a row"
+        );
+        Inner::NO_COPIES
+    };
+}
+
 fn registers<D: MaterializableScalar + VeScalar, Chip: M, Cluster: M, Slice: M, Elem: M>(
     device: &mut Device,
     folded: &DmTensor<D, Chip, Cluster, Slice, Elem>,
@@ -940,6 +975,27 @@ fn registers<D: MaterializableScalar + VeScalar, Chip: M, Cluster: M, Slice: M, 
         .fetch::<m![{ Elem } / 8], m![{ Elem } % 8]>()
         .collect::<m![{ Elem } / 8], m![{ Elem } % 8]>()
         .to_vrf()
+}
+
+/// The FP32 stream of `Elem` that `input` holds, four lanes wide.
+fn quarters<
+    'l,
+    const T: Tu,
+    In: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Elem: ConstMapping,
+>(
+    unit: &'l mut TuContext<T>,
+    input: DmTensorView<'l, In, Chip, Cluster, Slice, Source>,
+) -> Quarter<'l, T, Narrow, Chip, Cluster, Slice, Elem> {
+    Lanes(
+        read::<T, Own<Elem>, _, _, _, _, _, _>(unit, input)
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split(),
+    )
 }
 
 /// Each of the `Row` rows of `input`, `f` of its values `Part` of `Over` combined onto `seed`.
@@ -995,41 +1051,4 @@ where
         rows.vector_widen_pad::<m![1 # 8]>()
     };
     rows.vector_clip(const { BY.seed() }, seed)
-}
-
-/// The slices a reduction over `Width` in `Part` chunks reduces across.
-pub trait SliceReduce<Width: AxisName, Part: Count>: M {
-    /// `Self` with the feature slices replaced by copies of their reduced value.
-    type Reduced: M;
-    /// Refuses slices that hold copies of a row, which a reduction would add too: pad them instead.
-    const NO_COPIES: ();
-}
-
-type Copies<S> = Resize<Broadcast<256>, Symbol<SizeOf<S>>>;
-
-impl<Width: AxisName, Part: Count + 'static> SliceReduce<Width, Part>
-    for Stride<Symbol<Width>, Part>
-{
-    type Reduced = Copies<Self>;
-    const NO_COPIES: () = ();
-}
-
-impl<Width: AxisName, Part: Count> SliceReduce<Width, Part>
-    for Padding<Stride<Symbol<Width>, Part>, Broadcast<256>>
-{
-    type Reduced = Broadcast<256>;
-    const NO_COPIES: () = ();
-}
-
-impl<Width: AxisName, Part: Count, Outer: ConstMapping, Inner: SliceReduce<Width, Part>>
-    SliceReduce<Width, Part> for Pair<Outer, Inner>
-{
-    type Reduced = Pair<Outer, Inner::Reduced>;
-    const NO_COPIES: () = {
-        assert!(
-            !Outer::MAP.has_copies(),
-            "a slice reduction adds the copies of a row"
-        );
-        Inner::NO_COPIES
-    };
 }

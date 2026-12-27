@@ -14,9 +14,10 @@
 //! `|x| x.mul(inverse).mul1(gain)` is still one command. A pass whose order is not that of its
 //! destination names its [`Packets`].
 
+#![deny(clippy::arbitrary_source_item_ordering)]
+
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::stage::Tag;
 use furiosa_opt_std::prelude::*;
 
 use crate::tensor::map::{ConstMap, ConstMapping};
@@ -74,50 +75,4 @@ pub(crate) const fn innermost_divisible(map: ConstMap, factor: usize) -> bool {
         divisor *= 2;
     }
     true
-}
-
-/// The FP32 stream of `Elem` that `input` holds, four lanes wide.
-fn lanes<
-    'l,
-    const T: Tu,
-    In: Float,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Elem: ConstMapping,
->(
-    unit: &'l mut TuContext<T>,
-    input: DmTensorView<'l, In, Chip, Cluster, Slice, Source>,
-) -> Lanes<'l, T, stage::Narrow, Chip, Cluster, Slice, m![{ Elem } / 4], m![{ Elem } % 4]> {
-    Lanes(
-        unit.begin(input)
-            .fetch::<m![{ Elem } / ({ Symbol<Fetched<In, Elem>> })], m![{ Elem } % ({ Symbol<Fetched<In, Elem>> })]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Elem } / 8], m![{ Elem } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Elem } / 4], m![{ Elem } % 4]>(),
-    )
-}
-
-/// The comparisons that tag every value of an I32 stream, if it takes any.
-type Tags = Option<[Cmp<i32>; 4]>;
-
-/// The I32 stream of `Elem` that `input` holds, under `tags`.
-fn words<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Source: M, Elem: M>(
-    unit: &'l mut TuContext<T>,
-    input: DmTensorView<'l, i32, Chip, Cluster, Slice, Source>,
-    tags: Tags,
-) -> Words<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8]> {
-    Lanes(
-        unit.begin(input)
-            .fetch::<m![{ Elem } / 8], m![{ Elem } % 8]>()
-            .collect::<m![{ Elem } / 8], m![{ Elem } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(match tags {
-                Some(comparisons) => TagMode::Comparison(comparisons),
-                None => TagMode::Zero,
-            }),
-    )
 }

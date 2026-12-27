@@ -29,7 +29,16 @@ const PASS: &[&str] = &[
 const PRIMITIVES: &str = "src/ops/primitives/";
 const MODULES: &str = "src/modules/";
 /// Where a file may still wait for its migration.
-const LEGACY: &[&str] = &["src/ops/functional/", "src/models/decoder/"];
+const LEGACY: &str = "src/ops/functional/";
+
+/// What the crate and its operations hold, and nothing beside them.
+const TREE: &[(&str, &[&str])] = &[
+    (
+        "src",
+        &["lib.rs", "models", "module.rs", "modules", "ops", "tensor"],
+    ),
+    ("src/ops", &["functional", "mod.rs", "primitives"]),
+];
 
 /// Files that still name an operator, and run their own passes.
 const OPERATORS: &[&str] = &[
@@ -150,6 +159,19 @@ fn differences(known: &[&str], breaks: impl Fn(&str) -> bool) -> (Vec<String>, V
 }
 
 #[test]
+fn the_crate_holds_tensors_ops_modules_and_models() {
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    for (folder, entries) in TREE {
+        let mut found: Vec<String> = fs::read_dir(root.join(folder))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        found.sort();
+        assert_eq!(found, *entries, "{folder}");
+    }
+}
+
+#[test]
 fn only_primitives_name_an_operator() {
     let (new, done) = differences(OPERATORS, |code| names(code, OPERATOR));
     assert!(new.is_empty(), "call a stream's method instead: {new:#?}");
@@ -170,9 +192,9 @@ fn only_primitives_run_a_pass() {
 }
 
 #[test]
-fn only_old_ops_and_decoders_wait_for_their_migration() {
+fn only_old_ops_wait_for_their_migration() {
     let misplaced: Vec<_> = (OPERATORS.iter().chain(PASSES))
-        .filter(|path| !LEGACY.iter().any(|folder| path.starts_with(folder)))
+        .filter(|path| !path.starts_with(LEGACY))
         .collect();
     assert!(misplaced.is_empty(), "{misplaced:#?}");
 }

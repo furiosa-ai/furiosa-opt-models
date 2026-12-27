@@ -2,7 +2,6 @@
 
 use super::Collection;
 use crate::Module;
-use crate::modules::generic::Order;
 use furiosa_opt_std::prelude::{Device, DeviceSend, unroll};
 use std::marker::ConstParamTy;
 
@@ -11,7 +10,6 @@ use std::marker::ConstParamTy;
 pub enum Branch {
     First,
     Second,
-    Third,
 }
 
 impl Branch {
@@ -40,10 +38,8 @@ impl<A, B, const FIRST: usize, const SECOND: usize, const ORDER: &'static [Branc
     Interleave<([A; FIRST], [B; SECOND]), ORDER>
 {
     /// Positions in the complete composition, in each collection's storage order.
-    pub const POSITIONS: ([usize; FIRST], [usize; SECOND]) = {
-        let positions = Order::<FIRST, SECOND>::new(ORDER).positions;
-        (positions.0, positions.1)
-    };
+    pub const POSITIONS: ([usize; FIRST], [usize; SECOND]) =
+        { Order::<FIRST, SECOND>::new(ORDER).positions };
 }
 
 // Repeated periods stay rolled; each period is unrolled for its layer types. Device code reads
@@ -123,92 +119,52 @@ where
     }
 }
 
-impl<
-    's,
-    X,
-    P,
-    Q,
-    R,
-    PState,
-    QState,
-    RState,
-    PEnv: Copy,
-    QEnv: Copy,
-    REnv: Copy,
-    const FIRST: usize,
-    const SECOND: usize,
-    const THIRD: usize,
-    const ORDER: &'static [Branch],
->
-    Module<(
-        X,
-        (PEnv, QEnv, REnv),
-        &'s mut ([PState; FIRST], [QState; SECOND], [RState; THIRD]),
-    )> for Interleave<(P, Q, R), ORDER>
-where
-    P: Collection<(X, PEnv, &'s mut PState), Output = X>,
-    Q: Collection<(X, QEnv, &'s mut QState), Output = X>,
-    R: Collection<(X, REnv, &'s mut RState), Output = X>,
-{
-    type Output = X;
+/// Each layer's position in an interleaved order, per collection, and the order's period.
+pub(crate) struct Order<const A: usize, const B: usize> {
+    pub positions: ([usize; A], [usize; B]),
+    pub period: usize,
+    pub counts: [usize; 2],
+}
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (mut hidden, env, (first, second, third)): (
-            X,
-            (PEnv, QEnv, REnv),
-            &'s mut ([PState; FIRST], [QState; SECOND], [RState; THIRD]),
-        ),
-    ) -> X {
-        const {
-            assert!(
-                P::COUNT == FIRST && Q::COUNT == SECOND && R::COUNT == THIRD,
-                "one state slot for each layer"
-            )
+impl<const A: usize, const B: usize> Order<A, B> {
+    pub(crate) const fn new(order: &[Branch]) -> Self {
+        assert!(order.len() == A + B);
+        let mut table = Self {
+            positions: ([0; A], [0; B]),
+            period: 1,
+            counts: [0; 2],
         };
-        let (positions, period, groups, counts) = const {
-            let order = Order::<FIRST, SECOND, THIRD>::new(ORDER);
-            (
-                order.positions,
-                order.period,
-                ORDER.len() / order.period,
-                order.counts,
-            )
-        };
-        let mut slots = (first.iter_mut(), second.iter_mut(), third.iter_mut());
-        for group in 0..groups {
-            let (mut a, mut b, mut c) = (0, 0, 0);
-            #[unroll]
-            for offset in 0..period {
-                if a < counts[0] && positions.0[a] == offset {
-                    let slot = slots.0.next().expect("one slot for each first layer");
-                    let index = group * counts[0] + a;
-                    hidden = self
-                        .layers
-                        .0
-                        .apply(&mut *device, (hidden, env.0, slot), index);
-                    a += 1;
-                } else if b < counts[1] && positions.1[b] == offset {
-                    let slot = slots.1.next().expect("one slot for each second layer");
-                    let index = group * counts[1] + b;
-                    hidden = self
-                        .layers
-                        .1
-                        .apply(&mut *device, (hidden, env.1, slot), index);
-                    b += 1;
-                } else {
-                    let slot = slots.2.next().expect("one slot for each third layer");
-                    let index = group * counts[2] + c;
-                    hidden = self
-                        .layers
-                        .2
-                        .apply(&mut *device, (hidden, env.2, slot), index);
-                    c += 1;
-                }
+        let mut counts = [0; 2];
+        let mut index = 0;
+        while index < order.len() {
+            let branch = order[index] as usize;
+            let position = counts[branch];
+            match order[index] {
+                Branch::First => table.positions.0[position] = index,
+                Branch::Second => table.positions.1[position] = index,
             }
+            counts[branch] += 1;
+            index += 1;
         }
-        hidden
+        assert!(counts[0] == A && counts[1] == B);
+        while table.period < order.len() {
+            let mut equal = order.len().is_multiple_of(table.period);
+            index = table.period;
+            while index < order.len() {
+                equal = equal && order[index] as usize == order[index % table.period] as usize;
+                index += 1;
+            }
+            if equal {
+                break;
+            }
+            table.period += 1;
+        }
+        index = 0;
+        while index < table.period && index < order.len() {
+            table.counts[order[index] as usize] += 1;
+            index += 1;
+        }
+        table
     }
 }
 
@@ -220,7 +176,6 @@ mod tests {
 
     struct First;
     struct Second;
-    struct Third;
 
     impl Module<(i32, (), &mut i32)> for First {
         type Output = i32;
@@ -237,15 +192,6 @@ mod tests {
         fn forward(&self, _: &mut Device, (hidden, (), state): (i32, (), &mut i32)) -> i32 {
             *state *= hidden;
             *state
-        }
-    }
-
-    impl Module<(i32, i32, &mut i32)> for Third {
-        type Output = i32;
-
-        fn forward(&self, _: &mut Device, (hidden, step, count): (i32, i32, &mut i32)) -> i32 {
-            *count += 1;
-            hidden - step
         }
     }
 
@@ -272,12 +218,5 @@ mod tests {
         let mut state = ([], [2]);
         assert_eq!(second_only.forward(device, (3, ((), ()), &mut state)), 6);
         assert_eq!(state, ([], [6]));
-        const THREE: &[Branch] = &[Branch::First, Branch::Third, Branch::Second, Branch::First];
-        let three = Interleave::<_, THREE> {
-            layers: ([First, First], [Second], [Third]),
-        };
-        let mut state = ([1, 10], [2], [0]);
-        assert_eq!(three.forward(device, (3, ((), (), 1), &mut state)), 16);
-        assert_eq!(state, ([4, 16], [6], [1]));
     }
 }

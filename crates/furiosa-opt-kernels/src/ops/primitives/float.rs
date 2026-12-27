@@ -14,11 +14,20 @@ pub trait Float: MaterializableScalar + FetchCast<f32> {
     fn narrow<Chips: M, Cluster: M, Slice: M, Elements: M>(
         device: &mut Device,
         input: DmTensor<f32, Chips, Cluster, Slice, Elements>,
-    ) -> DmTensor<Self, Chips, Cluster, Slice, Elements>;
+    ) -> DmTensor<Self, Chips, Cluster, Slice, Elements> {
+        let stream = device
+            .main
+            .begin(input.view())
+            .fetch::<m![{ Elements } / 8], m![{ Elements } % 8]>()
+            .collect::<m![{ Elements } / 8], m![{ Elements } % 8]>();
+        Self::trim::<_, _, _, _, _, _, _, m![{ Elements } % 8]>(stream).commit()
+    }
 
     fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Output: M>(
         stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
-    ) -> DmTensor<Self, Chips, Cluster, Slice, Output>;
+    ) -> DmTensor<Self, Chips, Cluster, Slice, Output> {
+        Self::trim::<_, _, _, _, _, _, _, Packet>(stream).commit()
+    }
 
     fn commit_view<
         'l,
@@ -33,7 +42,9 @@ pub trait Float: MaterializableScalar + FetchCast<f32> {
     >(
         stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
         dst: DmTensorViewMut<'o, Self, Chips, Cluster, Slice, Output>,
-    );
+    ) {
+        Self::trim::<_, _, _, _, _, _, _, Packet>(stream).commit_view(dst);
+    }
 
     /// The values `Kept` of every packet, rounded to this type.
     fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
@@ -158,29 +169,6 @@ impl Float for f32 {
         input
     }
 
-    fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Output: M>(
-        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
-    ) -> DmTensor<Self, Chips, Cluster, Slice, Output> {
-        stream.commit_trim::<Packet>().commit()
-    }
-
-    fn commit_view<
-        'l,
-        'o,
-        const T: Tu,
-        Chips: M,
-        Cluster: M,
-        Slice: M,
-        Time: M,
-        Packet: M,
-        Output: M,
-    >(
-        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
-        dst: DmTensorViewMut<'o, Self, Chips, Cluster, Slice, Output>,
-    ) {
-        stream.commit_trim::<Packet>().commit_view(dst);
-    }
-
     fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
         stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Packet>,
     ) -> CommitTrimTensor<'l, { T }, Self, Chips, Cluster, Slice, Time, Kept>
@@ -217,49 +205,6 @@ impl Float for f32 {
 
 impl Float for bf16 {
     const ZERO: Self = bf16::from_bits(0);
-
-    fn narrow<Chips: M, Cluster: M, Slice: M, Elements: M>(
-        device: &mut Device,
-        input: DmTensor<f32, Chips, Cluster, Slice, Elements>,
-    ) -> DmTensor<Self, Chips, Cluster, Slice, Elements> {
-        device
-            .main
-            .begin(input.view())
-            .fetch::<m![{ Elements } / 8], m![{ Elements } % 8]>()
-            .collect::<m![{ Elements } / 8], m![{ Elements } % 8]>()
-            .cast::<bf16, m![{ Elements } % 8 # 16]>()
-            .commit_trim::<m![{ Elements } % 8]>()
-            .commit()
-    }
-
-    fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Output: M>(
-        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
-    ) -> DmTensor<Self, Chips, Cluster, Slice, Output> {
-        stream
-            .cast::<bf16, m![{ Packet } # 16]>()
-            .commit_trim::<Packet>()
-            .commit()
-    }
-
-    fn commit_view<
-        'l,
-        'o,
-        const T: Tu,
-        Chips: M,
-        Cluster: M,
-        Slice: M,
-        Time: M,
-        Packet: M,
-        Output: M,
-    >(
-        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
-        dst: DmTensorViewMut<'o, Self, Chips, Cluster, Slice, Output>,
-    ) {
-        stream
-            .cast::<bf16, m![{ Packet } # 16]>()
-            .commit_trim::<Packet>()
-            .commit_view(dst);
-    }
 
     fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
         stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Packet>,
@@ -299,49 +244,6 @@ impl Float for bf16 {
 
 impl Float for f8e4m3 {
     const ZERO: Self = f8e4m3::from_f32(0.0);
-
-    fn narrow<Chips: M, Cluster: M, Slice: M, Elements: M>(
-        device: &mut Device,
-        input: DmTensor<f32, Chips, Cluster, Slice, Elements>,
-    ) -> DmTensor<Self, Chips, Cluster, Slice, Elements> {
-        device
-            .main
-            .begin(input.view())
-            .fetch::<m![{ Elements } / 8], m![{ Elements } % 8]>()
-            .collect::<m![{ Elements } / 8], m![{ Elements } % 8]>()
-            .cast::<f8e4m3, m![{ Elements } % 8 # 32]>()
-            .commit_trim::<m![{ Elements } % 8]>()
-            .commit()
-    }
-
-    fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Output: M>(
-        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
-    ) -> DmTensor<Self, Chips, Cluster, Slice, Output> {
-        stream
-            .cast::<f8e4m3, m![{ Packet } # 32]>()
-            .commit_trim::<Packet>()
-            .commit()
-    }
-
-    fn commit_view<
-        'l,
-        'o,
-        const T: Tu,
-        Chips: M,
-        Cluster: M,
-        Slice: M,
-        Time: M,
-        Packet: M,
-        Output: M,
-    >(
-        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
-        dst: DmTensorViewMut<'o, Self, Chips, Cluster, Slice, Output>,
-    ) {
-        stream
-            .cast::<f8e4m3, m![{ Packet } # 32]>()
-            .commit_trim::<Packet>()
-            .commit_view(dst);
-    }
 
     fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
         stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Packet>,
