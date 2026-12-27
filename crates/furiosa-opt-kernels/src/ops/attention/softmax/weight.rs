@@ -338,9 +338,10 @@ fn raise_max<
     scores: &DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
     prev: &VrfTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>,
 ) -> DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]> {
+    // Every packet goes to the next slice of the rows, so no slice's float stage holds the reduce up.
     tu.begin(scores.view())
-        .fetch::<m![{ QSub }, R, KBlk / 8], m![KBlk % 8]>()
-        .collect::<m![{ QSub }, R, KBlk / 8], m![KBlk % 8]>()
+        .fetch::<m![R, KBlk / 8, { QSub }], m![KBlk % 8]>()
+        .collect::<m![R, KBlk / 8, { QSub }], m![KBlk % 8]>()
         .vector_init()
         .vector_inter_slice_reduce::<Pair<QSl, QSub>, m![R, KBlk / 8]>(InterSliceReduceOpF32::Max)
         .vector_intra_slice_tag(TagMode::Zero)
