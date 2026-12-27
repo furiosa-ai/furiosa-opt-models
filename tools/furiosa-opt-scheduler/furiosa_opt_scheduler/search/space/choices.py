@@ -150,7 +150,8 @@ class Choices:
                 if target is None:
                     return
                 port = target
-            offers.append(routes(p, Placement(p.tensor, p.memory, port)))
+            ports[name] = Placement(p.tensor, p.memory, port)
+            offers.append(routes(p, ports[name]))
         chips = max(p.tensor.volume // p.volume for p in (*inputs, out))
         count = (
             out.tensor.elements if op.kind in (Kind.GATHER, Kind.ROUTE) else prod(sizes.values())
@@ -190,27 +191,29 @@ class Choices:
                                 continue
                             prefix = before
                             method = Method(f"Switch<{unit.value}>")
-                        rows = machine.chip.cluster.pe.tu.dpe.mac_rows
+                        reg, other = inputs[::-1] if inputs[1].memory == Mem.TRF else inputs
+                        free = out.tensor.axes.keys() - other.tensor.axes.keys()
+                        rows = ports[reg.tensor.id].space.local_size(reg.tensor.axes, free)
+                        if (regs and op.strip) or any(
+                            a not in free or sizes[a] % n for a, n in op.strip.items()
+                        ):
+                            continue
+                        parts = prod(sizes[a] // n for a, n in op.strip.items())
+                        if rows % parts:
+                            continue
                         body = work.Dpe(
                             op.id,
-                            count,
+                            count // parts,
                             inputs[0].tensor.dtype,
                             unit,
                             active_slices=slices,
                             inter_slice=inter,
                             fetch=fetch,
                             output=out.tensor.dtype,
-                        ).mapped(machine.chip, rows)
+                        ).mapped(machine.chip, rows // parts)
                         if not regs:
-                            reg = inputs[0]
-                            if any(
-                                a not in reg.tensor.axes or a in op.reduce_axes or sizes[a] % n
-                                for a, n in op.strip.items()
-                            ):
-                                continue
-                            parts = prod(sizes[a] // n for a, n in op.strip.items())
                             size, tail = divmod(reg.per_slice, parts)
-                            if tail or size % 8 or size > machine.chip.cluster.pe.sram.trf // 2:
+                            if tail or size % 8 or size > machine.chip.cluster.pe.sram.trf:
                                 continue
                             fill = work.Sram(
                                 op.id,
@@ -220,10 +223,7 @@ class Choices:
                                 slice_bytes=size,
                                 unit=work.ComputeUnit.SUB,
                             )
-                            body = replace(body, macs=count // parts).mapped(machine.chip, rows)
                             prefix += (fill, body) * (parts - 1) + (fill,)
-                        elif op.strip:
-                            continue
                     case (
                         Kind.POINTWISE
                         | Kind.REDUCE
