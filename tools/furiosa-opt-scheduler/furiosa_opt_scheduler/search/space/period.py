@@ -1,44 +1,20 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import replace
 from functools import reduce
-from itertools import islice
 from operator import or_
 from typing import TYPE_CHECKING, NamedTuple
 
-from ...ir import mapping as mp
 from ...ir import work
 from ...structures.cycle import Clock, Cycle, Job, Pool
-from .domain import Timing
+from .legality import Placement
 from .pipeline import Pipeline
-from .resources import Demand, Resources
 
 if TYPE_CHECKING:
-    from .sequence import Frontier
-    from .tiles import Replay
+    from .sequence import Rows
 
-__all__ = ["schedules", "price_batches"]
-
-Costs = list[tuple[Timing, Resources]]
-Key = tuple[work.Memory, tuple[tuple[mp.Mapping | None, tuple[work.Item, ...]], ...]]
-
-
-def price_batches(
-    runs: Iterator[Replay], scheduler: Frontier | None, prices: dict[Key, Costs]
-) -> Iterator[tuple[Replay, Costs]]:
-    batch = 1
-    while chunk := list(islice(runs, batch)):
-        if scheduler:
-            costs = scheduler.evaluate(type(chunk[0]).costs, chunk)
-            yield from zip(chunk, costs, strict=True)
-            batch = min(2048, batch * 8)
-        else:
-            for run in chunk:
-                key = run.memory, tuple((r.op.sequence, r.items) for r in run.pipeline.rows)
-                if key not in prices:
-                    prices[key] = run.costs()
-                yield run, prices[key]
+__all__ = ["Scheduled", "cycle_of", "dependencies", "replay"]
 
 
 class Scheduled(NamedTuple):
@@ -46,64 +22,32 @@ class Scheduled(NamedTuple):
     memory: work.Memory
 
 
-def schedules(
-    pipes: Iterator[Pipeline],
-    clock: Clock | None,
-    scheduler: Frontier | None,
-    demand: Demand,
-    ceiling: Callable[[], int] | None,
-) -> Iterator[Scheduled]:
-    pending: list[Pipeline] = []
+def replay(base: Pipeline, groups: list[Rows], clock: Clock | None) -> Iterator[Scheduled]:
+    def compatible(groups: list[Rows], assigned: dict[str, Placement]) -> Iterator[Rows]:
+        if not groups:
+            yield ()
+            return
+        for row in groups[0]:
+            chosen = assigned.copy()
+            if all(chosen.setdefault(p.tensor.id, p) == p for p in (*row.inputs, *row.outputs)):
+                for rest in compatible(groups[1:], chosen):
+                    yield (row, *rest)
 
-    def flush() -> Iterator[Scheduled]:
-        assert scheduler
-        problems: list[Cycle] = []
-        active: list[Pipeline] = []
-        for pipe in pending:
-            problem = cycle_of(pipe)
-            if not problem:
-                if memory := pipe.memory():
-                    yield Scheduled(pipe, memory)
-                continue
-            if (
-                ceiling
-                and all(r.op.phase == "body" for r in pipe.rows)
-                and problem.minimum * (pipe.trips - 1) * demand.outer >= ceiling()
-            ):
-                continue
-            problems.append(problem)
-            active.append(pipe)
-        for pipe, result in zip(active, scheduler.solve(iter(problems)), strict=True):
-            if result:
-                pipeline = replace(pipe, clock=result)
-                if memory := pipeline.memory():
-                    yield Scheduled(pipeline, memory)
-        pending.clear()
-
-    batch = 1
-    for pipe in pipes:
-        if ceiling and demand.bound((r,) for r in pipe.rows) >= ceiling():
-            continue
-        if clock or not scheduler or pipe.trips == 1:
-            if clock and (problem := cycle_of(pipe)):
-                problem.verify(clock)
-                pipe = replace(pipe, clock=clock)
-            if memory := pipe.memory():
-                yield Scheduled(pipe, memory)
-            continue
-        pending.append(pipe)
-        if len(pending) >= batch:
-            yield from flush()
-            batch = min(2048, batch * 8)
-    if pending:
-        yield from flush()
+    for choice in compatible(groups, {}):
+        pipe = replace(base, rows=choice)
+        if clock and (problem := cycle_of(pipe)):
+            problem.verify(clock)
+            pipe = replace(pipe, clock=clock)
+        if memory := pipe.memory():
+            yield Scheduled(pipe, memory)
 
 
-def cycle_of(pipeline: Pipeline) -> Cycle | None:
-    memory = pipeline.memory()
-    if memory is None:
-        return None
-    machine = pipeline.limits.machine
+class Inputs(NamedTuple):
+    deps: dict[str, int]
+    previous: tuple[str, ...]
+
+
+def dependencies(pipeline: Pipeline) -> dict[str, Inputs]:
     rows = [r for r in pipeline.rows if r.op.phase == "body"]
     writers: dict[str, str] = {}
     for r in rows:
@@ -111,7 +55,7 @@ def cycle_of(pipeline: Pipeline) -> Cycle | None:
             writers.update(dict.fromkeys(r.op.outputs, r.op.id))
         elif r.op.inputs[0] in writers:
             writers[r.op.outputs[0]] = writers[r.op.inputs[0]]
-    jobs: dict[str, Job] = {}
+    result: dict[str, Inputs] = {}
     for r in rows:
         if not r.items:
             continue
@@ -119,13 +63,27 @@ def cycle_of(pipeline: Pipeline) -> Cycle | None:
         deps = dict.fromkeys(previous, pipeline.tiles) | {
             writers[n]: 0 for n in r.op.inputs if n in writers
         }
-        jobs[r.op.id] = Job(
+        result[r.op.id] = Inputs(deps, previous)
+    return result
+
+
+def cycle_of(pipeline: Pipeline) -> Cycle | None:
+    memory = pipeline.memory()
+    if memory is None:
+        return None
+    machine = pipeline.limits.machine
+    edges = dependencies(pipeline)
+    rows = [r for r in pipeline.rows if r.op.id in edges]
+    jobs = {
+        r.op.id: Job(
             duration=sum(cmd.ps for cmd in r.commands),
             locks=reduce(or_, (cmd.locks for cmd in r.commands)),
-            deps=deps,
-            previous=previous,
+            deps=edges[r.op.id].deps,
+            previous=edges[r.op.id].previous,
             size=sum(p.dm for p in r.outputs),
         )
+        for r in rows
+    }
     fixed = memory.dm - sum(j.size for j in jobs.values())
     if not jobs:
         return None
