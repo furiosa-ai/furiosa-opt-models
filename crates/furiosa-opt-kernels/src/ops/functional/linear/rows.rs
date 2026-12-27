@@ -13,10 +13,10 @@
 use super::kernel::{Tiling, Unrounded};
 use super::{Matrix, tiling};
 use crate::Module;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
-use crate::ops::primitives::contract::rounded::Rounded;
-use crate::ops::primitives::contract::rows::packets;
+use crate::ops::primitives::fold::dot::rounded::Rounded;
+use crate::ops::primitives::fold::dot::rows::packets;
+use crate::ops::primitives::method::{Direct, Sub};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 pub(crate) use live::Projection as LiveProjection;

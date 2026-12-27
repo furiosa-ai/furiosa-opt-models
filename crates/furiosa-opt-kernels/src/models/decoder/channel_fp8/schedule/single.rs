@@ -18,7 +18,7 @@ use crate::ops::{
         rotary::Rotary,
         transfer::{ClusterSwap, Transfer},
     },
-    method::Sub,
+    primitives::method::Sub,
 };
 use crate::tensor::{
     cache::Layer as Slot,

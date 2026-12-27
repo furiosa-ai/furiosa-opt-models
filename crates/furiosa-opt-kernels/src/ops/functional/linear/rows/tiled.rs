@@ -7,8 +7,8 @@
 //! is shared with ordinary row projections.
 
 use crate::Module;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 use core::marker::PhantomData;
 
 use super::live::{Projection, Slab};

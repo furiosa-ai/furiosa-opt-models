@@ -59,6 +59,7 @@ mod tests {
     use super::matrix::Dense;
     use super::*;
     use crate::Module;
+    use crate::module::Begin;
     use crate::modules::attention::{KeyValue, Projection};
     use crate::modules::generic::Either;
     use crate::ops::functional::attention::full::head;
@@ -68,7 +69,6 @@ mod tests {
     use crate::ops::functional::normalization::{Blocked, Scaled, span::Span};
     use crate::ops::functional::rotary::group::{InputHalf, OutputHalf, Rotation};
     use crate::ops::functional::rotary::{Rotary, Row, SplitHalf};
-    use crate::schedule::Begin;
     use crate::tensor::Weight;
     use crate::tensor::live::{self, Fill, Live, Spill};
     use crate::tensor::quant::fp8::Cancelled;

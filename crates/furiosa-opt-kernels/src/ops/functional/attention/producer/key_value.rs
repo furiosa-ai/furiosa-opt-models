@@ -1,8 +1,8 @@
 use super::*;
 use crate::Module;
 use crate::ops::functional::linear::Groups;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::mapping::RowGroups as Layout;
 use std::marker::PhantomData;
 

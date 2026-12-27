@@ -1,8 +1,8 @@
 //! Gains of an RMS norm whose epsilon is data: a learned offset from one, or none.
 
 use super::{Chunk, Cluster, FeatureSlices, Rms, Spread, rms_norm};
-use crate::ops::method::Sub;
 use crate::ops::primitives::Map;
+use crate::ops::primitives::method::Sub;
 use crate::{Module, tensor::axis::Single};
 use furiosa_opt_std::prelude::*;
 

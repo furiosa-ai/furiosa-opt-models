@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::super::{Contramap, check_dm_bounds};
 use crate::Module;
-use crate::ops::method::Tdma;
+use crate::ops::primitives::method::Tdma;
 use crate::tensor::map::{ConstMap, ConstMapping, SizeOf};
 
 /// The runs of a tile's elements HBM holds; each cluster holds the same run if `BCAST_CLUSTER`.

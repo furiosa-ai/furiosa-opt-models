@@ -5,7 +5,7 @@ use super::projection::{Block, Cluster, Reduced, Slices};
 use crate::Module;
 use crate::ops::functional::pointwise::cast::convert;
 use crate::ops::functional::scalar;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Fold, Monoid, Parts, ZipWith};
 use crate::tensor::memory::Hbm;
 use crate::tensor::parallel::Chip;

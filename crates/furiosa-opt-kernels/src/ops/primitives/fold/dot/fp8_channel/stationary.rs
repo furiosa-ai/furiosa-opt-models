@@ -11,8 +11,8 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Contract, FP8_BYTES};
 use crate::Module;
-use crate::ops::TRF;
-use crate::ops::method::{Main, Switch};
+use crate::ops::primitives::method::TRF;
+use crate::ops::primitives::method::{Main, Switch};
 use crate::tensor::map::{ConstMapping, SizeOf};
 
 /// All inputs of a slice's rows: a ring's slices hold `Low` of them each.

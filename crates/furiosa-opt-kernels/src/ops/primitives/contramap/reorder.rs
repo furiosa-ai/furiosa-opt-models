@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Contramap, Prefix};
 use crate::Module;
-use crate::ops::method::{self, Direct, Main, Sub, TensorUnit, TransferMethod};
+use crate::ops::primitives::method::{self, Direct, Main, Sub, TensorUnit, TransferMethod};
 use crate::tensor::mapping::Packet;
 
 /// Reorders the values of every slice on `Main`, read in the order of `E`.

@@ -15,8 +15,8 @@ use furiosa_opt_kernels::tensor::quant::nvfp4::{
     self, Early, GlobalScale, Held, Late, Summed, W4A4, W4A16,
 };
 use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
+use furiosa_opt_kernels::tensor::quant::scaled::{Fp8Channel, ScaleFormat, Scaled};
 use furiosa_opt_kernels::tensor::quant::{BlockScaled, ProjectionPart};
-use furiosa_opt_kernels::tensor::scaled::{Fp8Channel, ScaleFormat, Scaled};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;

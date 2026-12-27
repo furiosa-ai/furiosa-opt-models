@@ -1,7 +1,7 @@
 use super::{HeadScales, Stored, ValueScale, Weight, Weights};
 use crate::Module;
+use crate::module::Begin;
 use crate::ops::functional::linear::Affine;
-use crate::schedule::Begin;
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use crate::tensor::quant::fp8::Cancelled;

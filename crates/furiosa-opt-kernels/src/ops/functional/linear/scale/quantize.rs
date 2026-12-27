@@ -7,8 +7,8 @@ use furiosa_opt_std::prelude::*;
 use super::{Encode, Scale};
 use crate::Module;
 use crate::ops::functional::transfer::Transfer;
-use crate::ops::method::{Direct, Main, Sub};
-use crate::tensor::scaled::{ScaleFormat, Scaled};
+use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::tensor::quant::scaled::{ScaleFormat, Scaled};
 
 /// Scales each row by its largest magnitude and encodes it: `Codes` and `Scales` of format `F`.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]

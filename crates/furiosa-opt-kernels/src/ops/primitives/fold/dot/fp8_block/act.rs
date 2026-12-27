@@ -9,15 +9,15 @@ use super::{
     DmView, FP8_BYTES, GROUP, ScaledActTrf, ScaledDm, ScaledView, ScatterPad, ScatterReduce,
 };
 use crate::Module;
-use crate::ops::method::{Direct, Main};
-use crate::ops::primitives::contract::layout::{
+use crate::ops::primitives::fold::dot::layout::{
     ActDstOut, ActDstRows, FetchPo, Layout, Packet, PacketPk, PacketPo, SplitDm, SplitWiden, Stage,
 };
-use crate::ops::primitives::contract::{
+use crate::ops::primitives::fold::dot::{
     ActTrfElem, Contract, ContractScalar, OUT_PASS_MAX, WeightDmElem,
 };
+use crate::ops::primitives::method::{Direct, Main};
 use crate::tensor::map::{AxisFactor, ConstMapping, SizeOf};
-use crate::tensor::scaled::{Fp8Block, Scaled};
+use crate::tensor::quant::scaled::{Fp8Block, Scaled};
 
 #[derive(Clone, Debug)]
 struct RowPass<W, E>(PhantomData<fn() -> (W, E)>);

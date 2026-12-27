@@ -8,7 +8,7 @@ use super::{
     kernel::{by_part, whole},
 };
 use crate::Module;
-use crate::ops::method::{Direct, Main, Sub, Target};
+use crate::ops::primitives::method::{Direct, Main, Sub, Target};
 
 /// `Rows` rows, a `Part` of each in a slice, and `Rows` rows whole.
 type Parts<D, X, C, S, Rows, Width, Part> = DmTensor<D, X, C, S, m![{ Rows }, Width % ({ Part })]>;

@@ -5,7 +5,7 @@
 #![register_tool(furiosa_opt)]
 
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::ops::method::{Direct, Main, Sub, Tdma};
+use furiosa_opt_kernels::ops::primitives::method::{Direct, Main, Sub, Tdma};
 use furiosa_opt_kernels::ops::primitives::{
     Contramap, Fold, Interleave, Map, Monoid, Parts, Ring, Turn, ZipWith,
 };

@@ -1,6 +1,6 @@
 //! Which keys a query sees, as tags the vector engine reads.
 
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, ZipWith};
 use furiosa_opt_std::prelude::*;
 

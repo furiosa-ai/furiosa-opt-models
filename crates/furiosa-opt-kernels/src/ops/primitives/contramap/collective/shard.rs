@@ -4,8 +4,8 @@ use furiosa_opt_std::prelude::*;
 
 use super::AllGather;
 use crate::Module;
-use crate::ops::method::Tdma;
 use crate::ops::primitives::contramap::{Contramap, check_dm_bounds};
+use crate::ops::primitives::method::Tdma;
 
 type From<Two> = m![{ Two } = 1 # 2];
 type Into<Two> = m![{ Two } = 1 #{!} 2];

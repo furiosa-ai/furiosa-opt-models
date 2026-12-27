@@ -5,7 +5,7 @@ use furiosa_opt_std::prelude::*;
 use super::axis::{LeadingAxis, ReadTile, TileCount, TileRows, Tiles, WriteTile};
 use super::{Contramap, check_dm_bounds};
 use crate::Module;
-use crate::ops::method::Tdma;
+use crate::ops::primitives::method::Tdma;
 use crate::tensor::map::{ConstMapping, SizeOf};
 
 /// Tile `.0` of `COUNT` rows of the axis below the leading one, across all of that one.

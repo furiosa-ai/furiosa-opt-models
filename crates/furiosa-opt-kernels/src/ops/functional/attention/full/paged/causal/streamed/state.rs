@@ -1,6 +1,6 @@
 //! A block's running peak and unnormalized products across spans.
 
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Interleave, ZipWith};
 use furiosa_opt_std::prelude::*;
 

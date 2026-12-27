@@ -5,7 +5,7 @@
 //!   running maximum then covers fewer absent keys, which may round the weights differently.
 //! - The product of the half span is the full span's [`Product`], so the unit finishes as before.
 
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Turn, ZipWith};
 use furiosa_opt_std::prelude::*;
 

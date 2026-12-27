@@ -16,7 +16,7 @@ use crate::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 mod appended;
-mod cache;
+pub(crate) mod cache;
 mod cross;
 mod full;
 mod joint;

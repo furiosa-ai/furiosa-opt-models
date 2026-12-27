@@ -1,8 +1,8 @@
 use super::*;
 use crate::Module;
 use crate::ops::functional::vector::Quantization;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 
 /// A product panel's first `rows` rows as E4M3 rows and their BF16 row scales.
 pub(super) struct QuantizeProduct;

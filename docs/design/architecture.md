@@ -157,7 +157,7 @@ This layer has no checkpoint I/O, weight loading, host staging, serving, or Pyth
 - **`Module<Args>`:** the only public device trait. Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chip and PE topology it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **`Memory`:** implemented by `Hbm` (device tensors), by borrowed `&X` (kernel execution), and by `Layered<N, X>`, which stacks `N` layers as a `StackedTensor`.
 - **Module hierarchy:** `ops/` holds leaf operations, the scheduler's targets. `modules/` holds domain blocks such as `Attention`, `Residual`, `Layers`, and `Interleave`. `models/` holds sized definitions that fix constants and bind an upstream architecture to modules.
-- **Execution order:** `schedule/` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).
+- **Execution order:** `models/decoder/schedule.rs` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).
 - **Offline scheduling:** `tools/furiosa-opt-scheduler` generates schedules below `Module::forward`, so a schedule change never alters a serving signature.
 - **Launch boundary:** a kernel meets the host at the `#[device]` entry.
 

@@ -4,7 +4,7 @@ use core::marker::PhantomData;
 
 use super::{Contramap, check_dm_bounds};
 use crate::Module;
-use crate::ops::method::{Direct, Sub, Tdma};
+use crate::ops::primitives::method::{Direct, Sub, Tdma};
 
 use crate::tensor::map::SizeOf;
 use crate::tensor::mapping::Packet;
@@ -260,7 +260,7 @@ mod tests {
     use crate::Module;
     use crate::ops::{
         functional::normalization::tests::random,
-        method::{Direct, Sub},
+        primitives::method::{Direct, Sub},
     };
     use crate::tests::DEVICE;
     use furiosa_opt_std::{prelude::*, runtime::launch};

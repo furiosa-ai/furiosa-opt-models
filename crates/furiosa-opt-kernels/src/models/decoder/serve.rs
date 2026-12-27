@@ -22,7 +22,7 @@ use crate::ops::{
         },
         transfer::Transfer,
     },
-    method::Tdma,
+    primitives::method::Tdma,
 };
 use crate::tensor::{
     Weight,

@@ -1,7 +1,7 @@
 //! Attention weights and the values they sum.
 
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 use furiosa_opt_std::prelude::*;
 
 use super::score::masked;

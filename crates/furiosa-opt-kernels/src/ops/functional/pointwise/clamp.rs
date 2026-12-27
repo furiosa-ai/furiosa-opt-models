@@ -2,7 +2,7 @@
 
 use super::{Elements, Float, Rows, Window};
 use crate::Module;
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{InOrder, Map};
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;

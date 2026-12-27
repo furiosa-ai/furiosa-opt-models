@@ -21,7 +21,7 @@ use crate::models::decoder::{catalog::Head, form::BlockScaled};
 use crate::modules::attention::NormalizedQkv;
 use crate::ops::{
     functional::{normalization::RmsNorm, transfer::Transfer},
-    method::{Direct, Sub, Target, Tdma},
+    primitives::method::{Direct, Sub, Target, Tdma},
 };
 use crate::tensor::{
     memory::{Hbm, Layered},

@@ -1,6 +1,6 @@
 //! Attended rows out of a block's running products.
 
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, ZipWith};
 use furiosa_opt_std::prelude::*;
 

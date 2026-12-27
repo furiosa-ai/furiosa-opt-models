@@ -2,7 +2,7 @@
 //! for any other the widest legal one; the contraction derives its geometry from them.
 
 use self::Routing::*;
-use crate::ops::{SLICES, TRF, VRF};
+use crate::ops::primitives::method::{SLICES, TRF, VRF};
 
 /// How a projection's input rows reach the slices that hold its contraction parts, and how the
 /// parts' partial sums meet.

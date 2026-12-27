@@ -6,7 +6,7 @@ use super::{
     CoefficientRows, Lines, OutputHalf, RotateTile, Rotation, Row, TileCoefficients, tiles,
 };
 use crate::Module;
-use crate::ops::method::Sub;
+use crate::ops::primitives::method::Sub;
 use crate::ops::primitives::{Contramap, Ordered, Packets};
 use crate::tensor::live::Live;
 

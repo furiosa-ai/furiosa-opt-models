@@ -20,7 +20,7 @@ use super::{
 };
 use crate::Module;
 use crate::ops::functional::attention::{Attention, Flash, Strategy};
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Turn, ZipWith};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;

@@ -19,7 +19,7 @@ use crate::models::decoder::{
     form,
 };
 use crate::ops::functional::linear::nvfp4::tiled;
-use crate::ops::method::Sub;
+use crate::ops::primitives::method::Sub;
 use crate::ops::primitives::{Contramap, Ordered, Packets};
 use crate::tensor::{
     memory::{Depth, Hbm, Layered, StackedTensor},
@@ -202,7 +202,7 @@ pub mod many {
 /// One group of rows: its partials take the block scales, which costs less than restoring.
 pub mod few {
     use super::*;
-    use crate::ops::functional::linear::contract::blocks::ContractBlocks;
+    use crate::ops::functional::linear::dot::blocks::ContractBlocks;
 
     #[inline]
     pub fn ready<C: M, S: M, E: M, B: M>(

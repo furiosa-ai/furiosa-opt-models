@@ -4,7 +4,7 @@
 
 use crate::Module;
 use crate::ops::functional::pointwise::add::Add;
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Map, Ordered, Packets};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::{Parallel, Part, Shard};

@@ -9,7 +9,7 @@
 use super::*;
 use crate::Module;
 use crate::ops::functional::attention::softmax::merge::merge;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, ZipWith};
 
 /// A value a flit on slices `Slices`, `T` steps of them.

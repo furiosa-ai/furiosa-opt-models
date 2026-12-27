@@ -40,7 +40,7 @@ use crate::ops::{
         rotary::Rotary,
         transfer::Transfer,
     },
-    method::{Direct, Sub, Target, Tdma},
+    primitives::method::{Direct, Sub, Target, Tdma},
 };
 use crate::tensor::{cache::Layer as Slot, parallel::Chip, scalar::F32};
 

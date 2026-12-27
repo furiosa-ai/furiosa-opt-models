@@ -5,7 +5,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Blocked, Edge, Frames, LEAD, Pads, Row, Window, Zero};
 use crate::Module;
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Interleave, ZipWith};
 
 axes![Term = 2];

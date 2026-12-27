@@ -7,8 +7,8 @@ use furiosa_opt_std::prelude::*;
 use super::hbm::HbmDma;
 use super::{AllToAll, SlicePrefix};
 use crate::Module;
-use crate::ops::method::{Tdma, TransferMethod};
 use crate::ops::primitives::contramap::Contramap;
+use crate::ops::primitives::method::{Tdma, TransferMethod};
 use crate::tensor::map::SizeOf;
 
 /// `Chips` under a second name, for the chip on the other side of an exchange.
@@ -221,7 +221,7 @@ mod tests {
     use furiosa_opt_std::runtime::{HbmBuffer, launch};
 
     use super::*;
-    use crate::ops::method::Pdma;
+    use crate::ops::primitives::method::Pdma;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
 

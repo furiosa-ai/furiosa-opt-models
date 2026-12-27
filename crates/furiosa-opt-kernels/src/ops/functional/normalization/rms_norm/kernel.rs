@@ -7,9 +7,9 @@ use furiosa_opt_std::prelude::*;
 use super::gain::{IntraGain, Learned};
 use super::share;
 use crate::Module;
-use crate::ops::method::{Sub, TensorUnit};
+use crate::ops::primitives::method::VRF;
+use crate::ops::primitives::method::{Sub, TensorUnit};
 use crate::ops::primitives::{Along, Everywhere, Fold, Map, Monoid, Packets, SliceReduce};
-use crate::ops::VRF;
 use crate::tensor::mapping::Flat;
 
 /// As many of a tile's rows as a register holds the factors of, beside a gain of `Part` features.

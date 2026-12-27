@@ -13,9 +13,9 @@
 //! - A call names its live keys, a prefix of the spans' keys; a last span whose live keys fit its
 //!   first half takes that half alone, 32 keys a slice.
 
-use crate::ops::SLICES;
 use crate::ops::functional::attention::Attention;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::SLICES;
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Turn, ZipWith};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar;

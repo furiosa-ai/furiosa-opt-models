@@ -1,6 +1,6 @@
 //! Moves queries and cached keys and values into the slices that multiply them.
 
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Map, ZipWith};
 use furiosa_opt_std::prelude::*;
 

@@ -1,7 +1,7 @@
 //! Peaks, weights and running products of a query block across spans.
 
-use crate::ops::method::{Direct, Main, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use furiosa_opt_std::prelude::*;
 
 use super::score::head_mut;

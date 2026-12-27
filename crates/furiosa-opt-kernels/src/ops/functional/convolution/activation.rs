@@ -9,7 +9,7 @@ use furiosa_opt_std::prelude::*;
 use super::frames::{Blocks, Phase, Row, Stereo, Upsampled, Window};
 use super::transpose::INTEGER;
 use crate::Module;
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Interleave, Ordered, Packets, ZipWith};
 use crate::tensor::parallel::Chip;
 

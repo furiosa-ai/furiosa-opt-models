@@ -10,7 +10,7 @@ use super::layout::{
 };
 use super::{ActTrfElem, Contract, ContractScalar, WeightDmElem};
 use crate::Module;
-use crate::ops::method::{Direct, Main};
+use crate::ops::primitives::method::{Direct, Main};
 use crate::tensor::map::{ConstMapping, SizeOf};
 
 const FP8_BYTES: usize = 1;

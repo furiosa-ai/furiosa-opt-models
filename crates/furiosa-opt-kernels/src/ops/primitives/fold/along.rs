@@ -8,10 +8,11 @@ use furiosa_opt_std::prelude::stage::{
 };
 use furiosa_opt_std::prelude::*;
 
-use super::packets::{Packets, Read, Tags, Written, read};
-use super::{Float, Fold, Lanes, Monoid, Prefix};
+use super::{Fold, Monoid};
 use crate::Module;
-use crate::ops::method::TensorUnit;
+use crate::ops::primitives::method::TensorUnit;
+use crate::ops::primitives::packets::{Packets, Read, Tags, Written, read};
+use crate::ops::primitives::{Float, Lanes, Prefix};
 
 /// Axis `Axis` folded to one value for each of `Rows`, the lanes of a packet too.
 ///

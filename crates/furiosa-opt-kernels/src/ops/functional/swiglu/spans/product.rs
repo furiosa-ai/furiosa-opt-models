@@ -1,7 +1,7 @@
 use super::*;
 use crate::Module;
 use crate::ops::functional::pointwise::SwiGlu;
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, Prefix, ZipWith};
 use crate::tensor::live::Live;
 

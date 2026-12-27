@@ -26,8 +26,8 @@ use furiosa_opt_kernels::tensor::{
     cache::{Block, Blocks},
     memory::StackedTensor,
     parallel::Chip,
+    quant::scaled::{Fp8Channel, Scaled},
     scalar::Value,
-    scaled::{Fp8Channel, Scaled},
 };
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, HostBufferSlice};

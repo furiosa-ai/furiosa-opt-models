@@ -5,13 +5,13 @@ use furiosa_opt_std::prelude::*;
 
 use super::{ChannelScale, FP8_BYTES, FP8_CHUNK};
 use crate::Module;
-use crate::ops::method::{Direct, Main};
-use crate::ops::primitives::contract::layout::{
+use crate::ops::primitives::fold::dot::layout::{
     ActDstOut, ActDstRows, FetchPo, Layout, Packet, PacketKStep, PacketPk, PacketPo, Stage, Unsplit,
 };
-use crate::ops::primitives::contract::{ActTrfElem, Contract, ContractScalar, WeightDmElem};
+use crate::ops::primitives::fold::dot::{ActTrfElem, Contract, ContractScalar, WeightDmElem};
+use crate::ops::primitives::method::{Direct, Main};
 use crate::tensor::map::{ConstMapping, SizeOf};
-use crate::tensor::scaled::{Fp8Channel, Scaled};
+use crate::tensor::quant::scaled::{Fp8Channel, Scaled};
 
 /// FP8 per-channel Act-in-TRF (`Direct<Main>`): supports generic `(Po, Pk)` packet-packed weights
 /// and reduces full `K` (`VeOrder::InterFirst`) before scaling `weight_scales -> act_scales`.

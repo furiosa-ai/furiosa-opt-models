@@ -1,8 +1,8 @@
 use super::*;
 use crate::Module;
 use crate::ops::functional::vector::Quantization;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 
 /// Only the activation quantizer differs: Qwen's BF16 partition scales or native FP32 token
 /// scales agreed across input-half clusters. Weight staging and projection scheduling are shared.

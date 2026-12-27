@@ -6,7 +6,7 @@ use crate::ops::functional::attention::gqa::Cache;
 use crate::ops::functional::index::gather::RowStorage;
 use crate::ops::functional::linear::Groups;
 use crate::ops::functional::scalar;
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{self, Along, Contramap, Fold, Map, Monoid, Ordered};
 use crate::tensor::axis::{Lanes, Single};
 use crate::tensor::cache::Block;

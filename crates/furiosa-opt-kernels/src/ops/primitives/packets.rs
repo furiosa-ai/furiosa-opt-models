@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Contramap, Fetched, Float, Lanes, Map, Prefix};
 use crate::Module;
-use crate::ops::method::{Main, Sub, TensorUnit, TransferMethod, sealed};
+use crate::ops::primitives::method::{Main, Sub, TensorUnit, TransferMethod, sealed};
 use crate::tensor::mapping::Packet as Flit;
 
 /// The order in which a pass reads a tensor, where it is not that of its destination's elements:

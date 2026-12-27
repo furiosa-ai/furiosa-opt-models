@@ -2,7 +2,7 @@
 
 use super::{Lines, Operand, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Packets};
 use furiosa_opt_std::prelude::*;
 

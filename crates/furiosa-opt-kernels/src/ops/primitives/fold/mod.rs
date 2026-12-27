@@ -4,10 +4,17 @@ use furiosa_opt_std::prelude::stage::VeOrder::{InterFirst, IntraFirst};
 use furiosa_opt_std::prelude::stage::{Narrow, Tag, Way::Way4};
 use furiosa_opt_std::prelude::*;
 
-use super::contract::Contract;
+pub use along::{Along, Dense, Down, Everywhere, Slices};
+use dot::Contract;
+pub use parts::Parts;
+
+mod along;
+pub(crate) mod dot;
+mod parts;
+
 use super::{Fetched, Float, Lanes, Words, lanes, words};
 use crate::Module;
-use crate::ops::method::{ContractMethod, TensorUnit};
+use crate::ops::primitives::method::{ContractMethod, TensorUnit};
 use crate::tensor::map::{ConstMapping, SizeOf};
 
 /// How a [`Fold`] combines values: an associative operator and its identity.

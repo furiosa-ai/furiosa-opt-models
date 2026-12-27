@@ -1,6 +1,6 @@
 //! Running unnormalized products of a query block.
 
-use crate::ops::method::{Direct, Main};
+use crate::ops::primitives::method::{Direct, Main};
 use crate::ops::primitives::{Contramap, Interleave, ZipWith};
 use furiosa_opt_std::prelude::*;
 

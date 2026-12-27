@@ -6,7 +6,7 @@ use crate::ops::functional::linear::stream::{
     self, Block, Column, Columns, Logits, PassRows, ToDm,
 };
 use crate::ops::functional::{pointwise, scalar};
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{
     Along, Contramap, Down, Everywhere, Fold, Map, Monoid, Ordered, Packets,
 };

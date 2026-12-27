@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::functional::pointwise::Flat;
-use crate::ops::method::{Direct, Main};
+use crate::ops::primitives::method::{Direct, Main};
 use crate::ops::primitives::{Along, Dense, Everywhere, Fold, Map, Monoid, Packets, Slices};
 use crate::tensor::map::ConstMapping;
 

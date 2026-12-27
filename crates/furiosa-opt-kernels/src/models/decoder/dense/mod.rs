@@ -27,8 +27,8 @@ use super::{HiddenHalf, InterHalf};
 use crate::Module;
 use crate::models::decoder::catalog::KvHeads;
 use crate::ops::{
-    functional::linear::contract::Contract,
-    method::{Direct, Main},
+    functional::linear::dot::Contract,
+    primitives::method::{Direct, Main},
 };
 use crate::tensor::parallel::Chip;
 

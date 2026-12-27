@@ -7,7 +7,7 @@ use crate::ops::functional::index::table::{self, Access, Length, Offsets};
 use crate::ops::functional::normalization::{Chunk, RowMajor, Spread};
 use crate::ops::functional::reduction::Selected;
 use crate::ops::functional::transfer::InnerTile;
-use crate::ops::method::{Main, Target, Tdma};
+use crate::ops::primitives::method::{Main, Target, Tdma};
 use crate::ops::primitives::{Contramap, Map, Ordered, Packets};
 use crate::tensor::axis::{self, Lanes, Single, Tile};
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};

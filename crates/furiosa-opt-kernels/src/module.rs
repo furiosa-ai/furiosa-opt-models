@@ -1,6 +1,6 @@
 //! The `Module` trait every model piece implements.
 
-use furiosa_opt_std::prelude::{Device, Topology};
+use furiosa_opt_std::prelude::{Device, DeviceSend, Topology};
 
 // --8<-- [start:module]
 /// A parameterized computation on the device, over its arguments.
@@ -25,3 +25,11 @@ impl<Args, M: Module<Args> + ?Sized> Module<Args> for &M {
     }
 }
 // --8<-- [end:module]
+
+/// The model `M`, launched as the one device kernel that is compiled for all of it.
+#[derive(Clone, Copy, Debug, DeviceSend)]
+pub struct Optimized<M>(pub M);
+
+/// A module's input taken up to its first boundary, where it returns its state; given back, the
+/// state runs the next step, and the state types refuse any other order at compile time.
+pub(crate) struct Begin<T>(pub(crate) T);

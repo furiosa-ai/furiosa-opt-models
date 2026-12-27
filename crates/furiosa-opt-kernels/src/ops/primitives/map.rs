@@ -5,7 +5,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Float, Lanes, Tags, Words, lanes, words};
 use crate::Module;
-use crate::ops::method::{Sub, TensorUnit};
+use crate::ops::primitives::method::{Sub, TensorUnit};
 use crate::tensor::map::ConstMapping;
 
 /// A function of every value of a tensor, in one pass of `Unit` that ends in `Dst`. An I32

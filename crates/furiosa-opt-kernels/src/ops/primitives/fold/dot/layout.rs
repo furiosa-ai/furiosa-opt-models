@@ -9,7 +9,7 @@ use super::{
     ActTrfElem, ContractScalar, DPE_ACC_CAPACITY, DPE_CHUNK_BYTES, LANES, TRF_HALF,
     VRF_SCALE_LIMIT, WeightDmElem,
 };
-use crate::ops::SLICES;
+use crate::ops::primitives::method::SLICES;
 use crate::tensor::map::{ConstMap, ConstMapping, SizeOf};
 use crate::tensor::mapping;
 

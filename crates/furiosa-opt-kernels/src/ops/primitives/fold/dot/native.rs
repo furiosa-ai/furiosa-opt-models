@@ -6,8 +6,8 @@ use furiosa_opt_std::prelude::*;
 use super::layout::{ActDstOut, ActDstRows, DstOrder, Layout, WeightDstOut};
 use super::{Contract, ContractScalar};
 use crate::Module;
-use crate::ops::SLICES;
-use crate::ops::method::{Direct, Main, Switch};
+use crate::ops::primitives::method::SLICES;
+use crate::ops::primitives::method::{Direct, Main, Switch};
 use crate::tensor::map::{AxisFactor, ConstMapping, SizeOf};
 
 const BF16_BYTES: usize = 2;

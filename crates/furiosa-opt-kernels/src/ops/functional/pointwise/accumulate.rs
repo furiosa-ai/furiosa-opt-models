@@ -3,7 +3,7 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, ZipWith};
 
 type Tiled<Chips, C, S, Cap, I> = DmTensor<bf16, Chips, C, S, Pair<Symbol<Cap>, I>>;

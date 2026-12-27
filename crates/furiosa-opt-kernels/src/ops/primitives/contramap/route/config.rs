@@ -4,7 +4,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::ops::SLICES;
+use crate::ops::primitives::method::SLICES;
 use crate::tensor::map::{ConstMap, ConstMapping};
 
 type RouteMarker<S, E, DS, DE, P> = PhantomData<fn() -> (S, E, DS, DE, P)>;

@@ -7,7 +7,7 @@ use super::projection::{Block, Cluster, OneRow, Reduced, Slices};
 use super::quantize::{Group, Quantization};
 use crate::Module;
 use crate::ops::functional::scalar;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Fold, Monoid, Parts};
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;

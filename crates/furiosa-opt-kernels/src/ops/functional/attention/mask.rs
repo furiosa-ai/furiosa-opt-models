@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::method::{Direct, Main};
+use crate::ops::primitives::method::{Direct, Main};
 use crate::ops::primitives::{Contramap, Interleave, Map, Turn, ZipWith};
 
 const BIT0_ZERO: TagGuard =

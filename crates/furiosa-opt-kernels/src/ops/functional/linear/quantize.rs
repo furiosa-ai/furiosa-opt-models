@@ -4,7 +4,7 @@
 use crate::Module;
 use crate::ops::functional::pointwise::cast::Finite;
 use crate::ops::functional::vector;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, ZipWith};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::BitReq::{Ignore, One};

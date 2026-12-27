@@ -17,10 +17,10 @@ use crate::Module;
 use crate::models::decoder::catalog::Head;
 use crate::ops::{
     functional::{
-        linear::contract::{Contract, Descale},
+        linear::dot::{Contract, Descale},
         rotary::Rotary,
     },
-    method::{Direct, Main, Sub, Switch, Target},
+    primitives::method::{Direct, Main, Sub, Switch, Target},
 };
 use crate::tensor::{
     memory::{Hbm, Layered},

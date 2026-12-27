@@ -16,9 +16,9 @@ use crate::Module;
 use crate::ops::functional::index::packed::Timestep;
 use crate::ops::functional::pointwise::Zero;
 use crate::ops::functional::pointwise::activation::Silu;
-use crate::ops::method::{Direct, Main, Pdma, Sub, Switch, Tdma};
-use crate::ops::primitives::contract::rows::{ProjectRows, RowRegister};
 use crate::ops::primitives::contramap::{AllGather, AllToAll, InnerTile, TileWindow};
+use crate::ops::primitives::fold::dot::rows::{ProjectRows, RowRegister};
+use crate::ops::primitives::method::{Direct, Main, Pdma, Sub, Switch, Tdma};
 use crate::ops::primitives::{
     Across, Contramap, Fold, Interleave, Map, Monoid, ZipWith, at, at_mut,
 };
@@ -56,7 +56,7 @@ pub const HIDDEN_BYTES: usize = LocalCap::SIZE * Width::SIZE * size_of::<bf16>()
 pub mod mapping {
     use furiosa_opt_std::prelude::*;
 
-    use crate::ops::primitives::contract::rows::RowRegister;
+    use crate::ops::primitives::fold::dot::rows::RowRegister;
 
     axes![
         ChipAxis = 4,

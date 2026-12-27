@@ -4,7 +4,7 @@
 #![register_tool(furiosa_opt)]
 
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::ops::method::{Direct, Main, Sub, Tdma};
+use furiosa_opt_kernels::ops::primitives::method::{Direct, Main, Sub, Tdma};
 use furiosa_opt_kernels::ops::primitives::{
     Across, Along, Contramap, Dense, Down, Each, FlatMap, Fold, Interleave, Map, Monoid, Packets,
     Prefix, Scan, Slices, Unzip, ZipWith,

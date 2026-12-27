@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::contramap::Prefix;
 use crate::Module;
-use crate::ops::method::Tdma;
+use crate::ops::primitives::method::Tdma;
 
 /// The rows of a table that indices name at run time. An index is the byte offset of its row.
 ///

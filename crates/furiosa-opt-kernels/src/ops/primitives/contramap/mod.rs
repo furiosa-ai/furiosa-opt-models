@@ -17,10 +17,10 @@ pub use tile::{InnerTile, LeadingAxis};
 pub use view::{Prefix, at, at_mut};
 
 use crate::Module;
-use crate::ops::SLICES;
-use crate::ops::method::{Tdma, TransferMethod};
+use crate::ops::primitives::method::SLICES;
+use crate::ops::primitives::method::{Tdma, TransferMethod};
 use crate::tensor::memory::StackedTensor;
-use crate::tensor::scaled::{ScaleFormat, Scaled};
+use crate::tensor::quant::scaled::{ScaleFormat, Scaled};
 
 use register::check_vrf;
 

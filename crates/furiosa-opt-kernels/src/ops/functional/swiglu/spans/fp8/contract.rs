@@ -1,5 +1,5 @@
 use super::*;
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, Prefix, ZipWith};
 
 /// Short contractions retain the eight normalization row owners but only their first

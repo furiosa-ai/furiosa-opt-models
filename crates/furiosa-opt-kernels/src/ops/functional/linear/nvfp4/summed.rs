@@ -10,12 +10,12 @@
 
 use super::Vector;
 use crate::Module;
-use crate::ops::SLICES;
 use crate::ops::functional::linear::tiling::{self, SUMMED};
 use crate::ops::functional::normalization::Spread;
 use crate::ops::functional::scalar;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::SLICES;
+use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;

@@ -2,7 +2,7 @@ use super::tiling::{capacity, last};
 use crate::Module;
 use crate::ops::functional::normalization::rms_norm::share;
 use crate::ops::functional::normalization::{FeatureSlices, Offset, Part};
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Monoid, Prefix};
 use crate::tensor::axis::Rows;
 use crate::tensor::live::Live;

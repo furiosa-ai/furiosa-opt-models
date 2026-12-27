@@ -1,6 +1,6 @@
 use super::*;
 use crate::Module;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Ring, ZipWith};
 
 /// Attends each wide row of `items` over its history in `pool` into `attended`, 16 columns a wave

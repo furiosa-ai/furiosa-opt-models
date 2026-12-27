@@ -59,6 +59,7 @@ pub mod mixtral;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
+pub(crate) mod schedule;
 mod step;
 
 /// How a decode call of a model is compiled today, by the model's size: the rows of a call, the

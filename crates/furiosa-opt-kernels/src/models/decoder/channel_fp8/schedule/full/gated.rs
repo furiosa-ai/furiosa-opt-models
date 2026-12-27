@@ -16,19 +16,19 @@ use crate::Module;
 use crate::ops::{
     functional::{
         linear::{
-            contract::{Contract, Descale},
+            dot::{Contract, Descale},
             scale::{Encode, Magnitude, Scale},
         },
         pointwise::SwiGlu,
         reduction::Max,
         transfer::{ClusterSwap, Transfer},
     },
-    method::{Direct, Main, Sub, Switch, Target},
+    primitives::method::{Direct, Main, Sub, Switch, Target},
 };
 use crate::tensor::{
     memory::{Hbm, Layered},
     parallel::Chip,
-    scaled::Fp8Channel,
+    quant::scaled::Fp8Channel,
 };
 
 // # A half of a weight, and one scale an output in every slice of its group

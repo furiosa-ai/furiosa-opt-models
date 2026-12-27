@@ -11,15 +11,15 @@
 //!   FP32 sums add before the output scale, once, as for one row.
 
 use crate::Module;
-use crate::ops::VRF;
 use crate::ops::functional::linear::decode::Coded;
 use crate::ops::functional::linear::kernel::Contraction;
 use crate::ops::functional::linear::quantize::{Group, Quantization};
 use crate::ops::functional::linear::tiling;
 use crate::ops::functional::normalization::Spread;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
-use crate::ops::primitives::contract::rounded::Rounded;
+use crate::ops::primitives::fold::dot::rounded::Rounded;
+use crate::ops::primitives::method::VRF;
+use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::axis::Tile;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Memory;

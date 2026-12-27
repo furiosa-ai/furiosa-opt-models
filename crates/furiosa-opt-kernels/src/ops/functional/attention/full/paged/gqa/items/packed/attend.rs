@@ -1,7 +1,7 @@
 use super::*;
 use crate::Module;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 
 /// Attends each packed row of `items` over its history in `pool` into `attended`, 64 columns a wave
 /// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.

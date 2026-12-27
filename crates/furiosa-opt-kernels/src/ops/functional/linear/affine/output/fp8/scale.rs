@@ -1,7 +1,7 @@
 use super::*;
 use crate::Module;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 
 /// The row scales, gathered into the slices that rescale the partial sums.
 pub(super) struct Gather<P>(pub(super) PhantomData<P>);

@@ -8,7 +8,7 @@ use crate::ops::functional::normalization::adaptive::{
     Banded, Feature, Half, Operand, Slices, Strip, Strips, Tile,
 };
 use crate::ops::functional::normalization::{Chunk, FeatureSlices};
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, ZipWith};
 use crate::tensor::Weight;
 use crate::tensor::quant::split::{Sides, Stacked};

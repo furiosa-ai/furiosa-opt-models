@@ -5,7 +5,7 @@ use super::{Batch, BatchMut, Extent, Float, Rows, Slices, Width, Window};
 use crate::Module;
 use crate::ops::functional::normalization::{Chunk, Spread};
 use crate::ops::functional::scalar;
-use crate::ops::method::{Direct, Main, Target};
+use crate::ops::primitives::method::{Direct, Main, Target};
 use crate::ops::primitives::{Interleave, ZipWith};
 use crate::tensor::axis::Single;
 use crate::tensor::live::Live;

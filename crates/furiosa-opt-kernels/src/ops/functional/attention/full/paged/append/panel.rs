@@ -1,6 +1,6 @@
 use super::*;
 use crate::Module;
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Map, ZipWith};
 use furiosa_opt_std::prelude;
 

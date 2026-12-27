@@ -1,6 +1,6 @@
 use super::*;
 use crate::Module;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, Turn, ZipWith};
 
 axes![

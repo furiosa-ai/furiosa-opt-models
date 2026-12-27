@@ -7,7 +7,7 @@ use super::gain::Learned;
 use super::{RmsNorm, share};
 use crate::Module;
 use crate::ops::functional::scalar;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Packets};
 use crate::tensor::Weight;
 use crate::tensor::axis::Single;

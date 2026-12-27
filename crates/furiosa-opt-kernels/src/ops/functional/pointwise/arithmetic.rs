@@ -7,7 +7,7 @@ use super::prefix::windows;
 use super::subtract::Subtract;
 use super::sum::Windowed;
 use crate::Module;
-use crate::ops::method::{Direct, Target, TensorUnit};
+use crate::ops::primitives::method::{Direct, Target, TensorUnit};
 use crate::ops::primitives::{
     Contramap, Interleave, Map, Ordered, Packets, ZipWith, innermost_divisible,
 };

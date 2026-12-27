@@ -6,6 +6,8 @@
 //!   before attention and the other rows once attention no longer reads them; a family's schedule
 //!   calls the phases in that order.
 
+pub mod blocks;
+
 use super::{Attention, Context, History, Paged, Positioned};
 
 use crate::Module;

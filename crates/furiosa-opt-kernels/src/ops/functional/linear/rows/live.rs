@@ -7,8 +7,8 @@ use super::{
 };
 use crate::Module;
 use crate::ops::functional::collective::{Owners, Pieces, TileRows, Tiled};
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::live::{BlockPrefix, Live};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;

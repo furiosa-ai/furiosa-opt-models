@@ -1,7 +1,7 @@
 //! A first peak of each query over a few keys of every slice.
 
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 use furiosa_opt_std::prelude::*;
 
 use super::*;

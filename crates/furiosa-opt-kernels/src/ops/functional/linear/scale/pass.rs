@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 use super::{Dm, QuantLaw, ScaleRule};
 use crate::ops::functional::pointwise::Flat;
 use crate::tensor::map::{AxisFactor, ConstMapping};
-use crate::tensor::scaled::ScaleFormat;
+use crate::tensor::quant::scaled::ScaleFormat;
 
 /// Bitmask clearing the IEEE-754 FP32 sign bit.
 pub(super) const MAGNITUDE: f32 = f32::from_bits(0x7fff_ffff);

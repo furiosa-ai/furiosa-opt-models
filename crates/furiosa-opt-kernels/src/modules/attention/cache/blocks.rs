@@ -1,8 +1,8 @@
 //! The KV cache layout: blocks of token rows, each token's key and value stored together, the
 //! bytes they span, and one layer's range of a cache that holds several.
 
-use super::parallel::Chip;
 use crate::tensor::memory::blocks;
+use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer as Buffer;
 use std::fmt;

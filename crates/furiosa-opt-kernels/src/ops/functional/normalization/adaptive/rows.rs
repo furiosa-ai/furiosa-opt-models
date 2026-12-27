@@ -13,7 +13,7 @@ use super::{Run, Spread};
 use crate::Module;
 use crate::ops::functional::index::packed::{Group, Rows, Table};
 use crate::ops::functional::normalization::rms_norm::share;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Packets};
 use core::borrow::Borrow;
 use core::marker::PhantomData;

@@ -15,7 +15,7 @@ use furiosa_opt_std::prelude::*;
 use super::packets::Cast;
 use super::{Float, Lanes, Map, Pairs, Tags, Words, ZipWith, words};
 use crate::Module;
-use crate::ops::method::{Main, TensorUnit};
+use crate::ops::primitives::method::{Main, TensorUnit};
 use crate::tensor::mapping::Packet;
 
 /// `Time` packets of eight FP32 values, before the pass tags them.

@@ -1,7 +1,7 @@
 use super::*;
 use crate::Module;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 
 /// The staged weight resident in the TRF.
 pub(super) struct Stage;

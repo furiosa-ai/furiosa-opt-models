@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::ops::functional::index::table::{self, Access, Offsets};
-use crate::ops::method::{Target, Tdma};
+use crate::ops::primitives::method::{Target, Tdma};
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
 use crate::tensor::map::SizeOf;

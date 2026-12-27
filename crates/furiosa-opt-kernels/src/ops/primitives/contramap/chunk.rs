@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Contramap, check_dm_bounds, check_vrf};
 use crate::Module;
-use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::map::SizeOf;
 use crate::tensor::mapping::Packet;
 

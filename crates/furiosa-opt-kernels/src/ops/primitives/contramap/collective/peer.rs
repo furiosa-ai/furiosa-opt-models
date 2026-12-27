@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::super::check_dm_bounds;
 use crate::Module;
-use crate::ops::method::{Pdma, Tdma, TransferMethod};
+use crate::ops::primitives::method::{Pdma, Tdma, TransferMethod};
 
 mod sealed {
     pub trait Sealed {}

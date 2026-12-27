@@ -3,7 +3,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::method::{Main, TensorUnit};
+use crate::ops::primitives::method::{Main, TensorUnit};
 use crate::tensor::map::ConstMapping;
 
 /// A state carried along an axis, and what every step emits: `state = step(state, x[t])` for `t` in

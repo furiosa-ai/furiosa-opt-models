@@ -12,8 +12,8 @@ pub use fp8_channel::Descale;
 pub use layout::Packet;
 pub use native::{INTER_SLICE_VRF_MAX, vrf_reduce_fits};
 
-use crate::ops::method::ContractMethod;
-use crate::ops::{TRF, VRF};
+use crate::ops::primitives::method::ContractMethod;
+use crate::ops::primitives::method::{TRF, VRF};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 
 mod batched;
@@ -377,14 +377,14 @@ impl ContractScalar for bf16 {
 /// Only `Direct<Main>` and `Switch<Main>` implement [`ContractMethod`]:
 ///
 /// ```compile_fail,E0277
-/// use furiosa_opt_kernels::ops::primitives::contract::Contract;
-/// use furiosa_opt_kernels::ops::method::Tdma;
+/// use furiosa_opt_kernels::ops::primitives::fold::dot::Contract;
+/// use furiosa_opt_kernels::ops::primitives::method::Tdma;
 /// let _ = Contract::<(), Tdma>::new();
 /// ```
 ///
 /// ```compile_fail,E0277
-/// use furiosa_opt_kernels::ops::primitives::contract::Contract;
-/// use furiosa_opt_kernels::ops::method::{Direct, Sub};
+/// use furiosa_opt_kernels::ops::primitives::fold::dot::Contract;
+/// use furiosa_opt_kernels::ops::primitives::method::{Direct, Sub};
 /// let _ = Contract::<(), Direct<Sub>>::new();
 /// ```
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]

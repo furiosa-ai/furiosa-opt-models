@@ -5,7 +5,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Float, Lanes, Pairs, Prefix, Tags, Words, lanes, words};
 use crate::Module;
-use crate::ops::method::TensorUnit;
+use crate::ops::primitives::method::TensorUnit;
 use crate::tensor::map::ConstMapping;
 
 /// A function of the values of two tensors at the same place, in one pass of `Unit` that ends in

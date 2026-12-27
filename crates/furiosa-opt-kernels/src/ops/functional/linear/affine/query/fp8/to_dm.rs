@@ -1,7 +1,7 @@
 use super::activation::InDm;
 use super::*;
-use crate::ops::method::{Direct, Main};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Main};
 use core::marker::PhantomData;
 
 type Wave<Hidden> = DmTensor<

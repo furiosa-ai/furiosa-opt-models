@@ -2,10 +2,10 @@
 //! their projection a span at a time in three steps, of which the dense forms work in the last.
 
 use crate::Module;
+use crate::module::Begin;
 use crate::ops::functional::linear::Affine;
 use crate::ops::functional::normalization::span::{Owned, Span};
 use crate::ops::functional::pointwise::add::{Add, Term};
-use crate::schedule::Begin;
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;

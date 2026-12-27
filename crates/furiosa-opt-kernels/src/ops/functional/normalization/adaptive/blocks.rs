@@ -11,7 +11,7 @@ use super::rows::{Narrow, Wide};
 use crate::Module;
 use crate::ops::functional::index::packed::{Group, Join, Packed, Rows, Table};
 use crate::ops::functional::normalization::rms_norm::share;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{
     Along, Contramap, Everywhere, Fold, Interleave, Map, Monoid, Packets, ZipWith,
 };

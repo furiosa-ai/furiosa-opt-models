@@ -4,11 +4,11 @@
 use super::super::projection::{Block, Cluster, Reduced, Slices};
 use super::Vector;
 use crate::Module;
-use crate::ops::VRF;
 use crate::ops::functional::pointwise::cast::Finite;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
-use crate::ops::primitives::contract::rounded::Rounded;
+use crate::ops::primitives::fold::dot::rounded::Rounded;
+use crate::ops::primitives::method::VRF;
+use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::memory::Memory;
 use crate::tensor::quant::BlockScaled;
 use crate::tensor::quant::fp8::{self, Blocks, GROUP, Group, Scales};

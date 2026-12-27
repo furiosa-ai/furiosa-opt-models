@@ -1,6 +1,6 @@
 use super::*;
 use crate::Module;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, ZipWith};
 
 /// Keys and values as the pool stores them, and the schedule that fits their fetch rate.

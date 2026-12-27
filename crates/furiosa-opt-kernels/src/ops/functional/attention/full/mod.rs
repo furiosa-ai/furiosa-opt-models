@@ -770,8 +770,8 @@ impl<D: Scalar, Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<D
 pub(crate) mod heads {
     use crate::Module;
     use crate::ops::functional::normalization::{self, Root, Scale, Squares};
-    use crate::ops::method::{Direct, Sub};
     use crate::ops::primitives::Contramap;
+    use crate::ops::primitives::method::{Direct, Sub};
     use crate::tensor::live::Live;
     use core::borrow::Borrow;
     use furiosa_opt_std::prelude::*;
@@ -1261,8 +1261,8 @@ pub(crate) mod heads {
     /// next tile arrives, and the last one stores, while the current one computes.
     pub(crate) mod tiles {
         use crate::ops::functional::normalization::{Root, Scale, Squares};
-        use crate::ops::method::{Direct, Sub};
         use crate::ops::primitives::Contramap;
+        use crate::ops::primitives::method::{Direct, Sub};
         use core::borrow::Borrow;
         use furiosa_opt_std::prelude::*;
         use std::marker::PhantomData;

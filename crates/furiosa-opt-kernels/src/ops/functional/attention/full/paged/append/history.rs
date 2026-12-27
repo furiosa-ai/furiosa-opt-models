@@ -2,7 +2,7 @@ use super::*;
 use crate::Module;
 use crate::ops::functional::index::gather::Gather;
 use crate::ops::functional::index::gather::{Prefix, Read};
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, Turn, ZipWith};
 use std::marker::PhantomData;
 

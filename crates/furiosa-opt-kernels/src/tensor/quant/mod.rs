@@ -13,6 +13,7 @@ use crate::tensor::parallel::Chip;
 pub mod fp8;
 pub mod nvfp4;
 pub mod rounded;
+pub mod scaled;
 pub mod split;
 
 /// Codes of `E` in mapping `W` (default `[Out, In]`) with one `S` scale for each block of them

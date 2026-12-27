@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Peer, Swap2};
 use crate::Module;
-use crate::ops::method::Pdma;
+use crate::ops::primitives::method::Pdma;
 
 type From<Two> = m![{ Two } = 1 # 2];
 type Into<Two> = m![{ Two } = 1 #{!} 2];

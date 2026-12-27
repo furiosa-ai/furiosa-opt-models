@@ -11,7 +11,7 @@ use crate::ops::functional::collective::AllReduce;
 use crate::ops::functional::linear::experts::{Indices, Rows};
 use crate::ops::functional::normalization::{Chunk, FeatureSlices};
 use crate::ops::functional::scalar;
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Along, Contramap, Down, Fold, Map, Monoid, Ordered, Packets};
 use crate::tensor::mapping::{BroadcastClusters as Cluster, RowGroups as Layout};
 use crate::tensor::parallel::{Chip, Parallel, Parallelism};

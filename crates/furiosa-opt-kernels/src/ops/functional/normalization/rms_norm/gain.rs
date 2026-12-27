@@ -5,7 +5,7 @@ use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::method::{Direct, Sub};
 use crate::ops::primitives::{Contramap, Ordered, Packets};
 
 use super::super::{Chunk, Cluster, FeatureSlices};

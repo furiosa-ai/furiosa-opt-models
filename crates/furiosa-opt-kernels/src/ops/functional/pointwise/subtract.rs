@@ -4,7 +4,7 @@ use super::arithmetic::{Op, held, streamed, widen};
 use super::sum::Windowed;
 use super::{Float, Registers, Rows};
 use crate::Module;
-use crate::ops::method::{Direct, Main, Sub, Target};
+use crate::ops::primitives::method::{Direct, Main, Sub, Target};
 use crate::ops::primitives::{Contramap, Interleave, ZipWith};
 use furiosa_opt_std::prelude::*;
 

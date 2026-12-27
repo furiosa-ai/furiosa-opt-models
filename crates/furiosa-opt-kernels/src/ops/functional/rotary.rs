@@ -8,7 +8,7 @@ use crate::ops::functional::linear::Groups;
 use crate::ops::functional::pointwise::cast::Convert;
 use crate::ops::functional::pointwise::multiply::QueryScale;
 use crate::ops::functional::pointwise::{Flat, Float};
-use crate::ops::method::{Direct, Main, Sub, Target, TensorUnit};
+use crate::ops::primitives::method::{Direct, Main, Sub, Target, TensorUnit};
 use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, Unzip, ZipWith};
 use crate::tensor::axis::{self, Lanes};
 use crate::tensor::live::Live;

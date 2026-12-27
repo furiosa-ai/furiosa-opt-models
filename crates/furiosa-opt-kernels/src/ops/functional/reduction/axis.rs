@@ -10,7 +10,7 @@ use crate::ops::functional::pointwise::{
     Flat, Float,
     add::{Add, Term},
 };
-use crate::ops::method::{Direct, Main, Sub, Target, TensorUnit};
+use crate::ops::primitives::method::{Direct, Main, Sub, Target, TensorUnit};
 use crate::ops::primitives::{Along, Dense, Fold, Interleave, Monoid, Packets, Slices, ZipWith};
 use crate::tensor::map::ConstMapping;
 

@@ -33,8 +33,8 @@ use crate::ops::functional::rotary::Rotary;
 use crate::tensor::Weight;
 use crate::tensor::memory::{Hbm, Layered, Memory};
 use crate::tensor::parallel::Chip;
+use crate::tensor::quant::scaled::{Fp8Channel, Scaled};
 use crate::tensor::scalar::F32;
-use crate::tensor::scaled::{Fp8Channel, Scaled};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 

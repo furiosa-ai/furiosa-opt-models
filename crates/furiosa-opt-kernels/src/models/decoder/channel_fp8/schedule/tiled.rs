@@ -11,7 +11,7 @@ use crate::Module;
 use crate::models::decoder::catalog::Head;
 use crate::ops::functional::index::scatter::Scatter;
 use crate::ops::functional::rotary::Rotary;
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use furiosa_opt_std::prelude::*;
 
 /// A row's factor beside every cluster's outputs, or beside the cluster's own.

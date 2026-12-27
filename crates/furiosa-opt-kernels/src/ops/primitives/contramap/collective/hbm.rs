@@ -7,8 +7,8 @@ use furiosa_opt_std::prelude::*;
 use super::outer::{OuterJoined, joins_outer};
 use super::{AllGather, AllToAll, EveryChip, TileWindow};
 use crate::Module;
-use crate::ops::method::{Pdma, Tdma, TransferMethod};
 use crate::ops::primitives::contramap::Contramap;
+use crate::ops::primitives::method::{Pdma, Tdma, TransferMethod};
 use crate::tensor::map::ConstMapping;
 
 impl<D, SrcChips, Cluster, Slice, Elem, DstChips, HbmElem>

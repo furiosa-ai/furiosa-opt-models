@@ -3,8 +3,8 @@
 use crate::Module;
 use crate::ops::functional::pointwise::Flat;
 use crate::ops::functional::vector::{self, Scaled};
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -23,7 +23,8 @@ impl<E: M + 'static> AxisName for Span<E> {
     const NAME: Ident = Ident::new("Span");
     const SIZE: usize = {
         let mut tiles = 1;
-        while (E::SIZE / tiles / BLOCK + LANES) * size_of::<f32>() > crate::ops::VRF
+        while (E::SIZE / tiles / BLOCK + LANES) * size_of::<f32>()
+            > crate::ops::primitives::method::VRF
             || !E::SIZE.is_multiple_of(tiles * 8 * BLOCK)
         {
             tiles += 1;

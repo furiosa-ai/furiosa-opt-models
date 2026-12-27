@@ -4,8 +4,8 @@
 use super::*;
 use crate::Module;
 use crate::ops::functional::vector;
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::quant::fp8::Channel;
 
 pub type Stored<Hidden, QWidth> = super::Stored<Hidden, QWidth, Channel, bf16>;

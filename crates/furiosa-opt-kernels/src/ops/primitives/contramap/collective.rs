@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::Contramap;
 use crate::Module;
-use crate::ops::method::{self, Pdma, Tdma, TransferMethod};
+use crate::ops::primitives::method::{self, Pdma, Tdma, TransferMethod};
 use crate::tensor::map::SizeOf;
 
 pub use peer::{ChipPermutation, Cross4, Peer, Swap2, Swap4};

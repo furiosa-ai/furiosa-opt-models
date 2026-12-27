@@ -2,7 +2,7 @@ use super::{Attention, Chip, KeyValue, Strategy, TileGroups};
 use crate::Module;
 use crate::ops::functional::index::table::{BlockCounts, BlockIndex};
 use crate::ops::functional::linear;
-use crate::ops::method::Sub;
+use crate::ops::primitives::method::Sub;
 use crate::ops::primitives::{Contramap, Ring};
 use crate::tensor::axis::Lanes;
 use crate::tensor::cache::{Block, Blocks};

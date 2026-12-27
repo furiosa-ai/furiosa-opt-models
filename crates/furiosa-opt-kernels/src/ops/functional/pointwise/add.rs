@@ -12,7 +12,7 @@ use crate::ops::functional::normalization::{
     Cluster, Element, FeatureSlices, Offset, Operand, Spread, Tile, TileRows,
 };
 use crate::ops::functional::pointwise::gated;
-use crate::ops::method::{Direct, Main, Sub, Target, TensorUnit};
+use crate::ops::primitives::method::{Direct, Main, Sub, Target, TensorUnit};
 use crate::ops::primitives::{Contramap, InOrder, Interleave, Map, Prefix, ZipWith};
 use crate::tensor::{axis::Single, live::Live};
 use furiosa_opt_std::prelude::*;

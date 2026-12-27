@@ -86,7 +86,7 @@ pub(crate) struct Lines<W, const V: usize>(PhantomData<W>);
 
 impl<W: AxisName, const V: usize> AxisName for Lines<W, V> {
     const NAME: Ident = Ident::new("Lines");
-    const SIZE: usize = crate::ops::SLICES / TileParts::<W, V>::SIZE;
+    const SIZE: usize = crate::ops::primitives::method::SLICES / TileParts::<W, V>::SIZE;
 }
 
 /// Rows of a tile: both clusters' [`Lines`].

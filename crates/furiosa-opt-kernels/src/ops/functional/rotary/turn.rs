@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Ordered, Packets, Unzip, ZipWith};
 
 axes![One = 1, Half = 2, Turned = 2];

@@ -32,6 +32,7 @@ use crate::models::decoder::catalog::{
 };
 use crate::models::decoder::qwen3::{self, LmHead, QueryHeads};
 use crate::models::decoder::{self, Decode, Form, HeadMajorForm, SliceForm};
+use crate::module::Begin;
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
@@ -50,7 +51,6 @@ use crate::ops::functional::pointwise::add::Add;
 use crate::ops::functional::rotary::group::{self, ToDm};
 use crate::ops::functional::rotary::{Rotary, Row, SplitHalf};
 use crate::ops::functional::swiglu::{self, Mlp};
-use crate::schedule::Begin;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::{Fill, Live, Spill};
 use crate::tensor::memory::{Hbm, Layered, StackedTensor};

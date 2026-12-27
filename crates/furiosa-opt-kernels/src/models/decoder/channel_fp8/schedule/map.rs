@@ -14,7 +14,7 @@ use crate::ops::{
     functional::{
         attention,
         linear::{
-            contract::Contract,
+            dot::Contract,
             scale::{Encode, Magnitude, Quantize, Scale},
         },
         normalization::RmsNorm,
@@ -22,12 +22,12 @@ use crate::ops::{
         reduction::Max,
         transfer::{ClusterSwap, Transfer},
     },
-    method::{Direct, Main, Sub, Switch, Target, Tdma},
+    primitives::method::{Direct, Main, Sub, Switch, Target, Tdma},
 };
 use crate::tensor::{
     parallel::Chip,
+    quant::scaled::{Fp8Channel, Scaled},
     scalar::F32,
-    scaled::{Fp8Channel, Scaled},
 };
 
 /// A tensor by DMA, to or from HBM or between slices.

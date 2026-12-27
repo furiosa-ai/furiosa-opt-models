@@ -6,10 +6,10 @@ use furiosa_opt_std::prelude::*;
 use super::layout::Layout;
 use super::{Contract, ContractScalar};
 use crate::Module;
-use crate::ops::method::{Direct, Main, Switch};
 use crate::ops::primitives::contramap::route::{AlignSlice, switch_config};
+use crate::ops::primitives::method::{Direct, Main, Switch};
 use crate::tensor::map::{AxisFactor, ConstMapping, SizeOf};
-use crate::tensor::scaled::{Fp8Channel, Scaled};
+use crate::tensor::quant::scaled::{Fp8Channel, Scaled};
 
 mod act;
 mod stationary;

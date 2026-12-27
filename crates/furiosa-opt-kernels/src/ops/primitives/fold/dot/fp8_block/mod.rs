@@ -8,10 +8,10 @@ use furiosa_opt_std::prelude::*;
 use super::layout::{Layout, Stage, WeightDstOut, WeightDstRows};
 use super::{Contract, ContractScalar, OUT_PASS_MAX};
 use crate::Module;
-use crate::ops::method::{Direct, Main, Switch};
 use crate::ops::primitives::contramap::route::{AlignSlice, switch_config};
+use crate::ops::primitives::method::{Direct, Main, Switch};
 use crate::tensor::map::{AxisFactor, ConstMap, ConstMapping, SizeOf};
-use crate::tensor::scaled::{Fp8Block, ScaleFormat, Scaled};
+use crate::tensor::quant::scaled::{Fp8Block, ScaleFormat, Scaled};
 
 mod act;
 

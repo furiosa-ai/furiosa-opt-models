@@ -9,8 +9,8 @@
 //!   bits, so a non-finite partial is cleared before it is weighted, as zero times NaN is NaN.
 
 use crate::Module;
-use crate::ops::method::Main;
 use crate::ops::primitives::ZipWith;
+use crate::ops::primitives::method::Main;
 use furiosa_opt_std::prelude::*;
 
 /// The tag of a stream whose first comparison failed.

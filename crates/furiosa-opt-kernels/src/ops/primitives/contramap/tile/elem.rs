@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::super::{Contramap, check_dm_bounds};
 use crate::Module;
-use crate::ops::method::Tdma;
+use crate::ops::primitives::method::Tdma;
 
 impl<'a, D, Chips, SrcCluster, SrcSlice, Cap, Inner, DstCluster, DstSlice, DstElem>
     Module<(

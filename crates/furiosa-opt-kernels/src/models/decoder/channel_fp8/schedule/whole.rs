@@ -7,7 +7,7 @@ use crate::Module;
 use crate::models::decoder::catalog::Head;
 use crate::ops::functional::index::scatter::Scatter;
 use crate::ops::functional::rotary::Rotary;
-use crate::ops::method::Sub;
+use crate::ops::primitives::method::Sub;
 use furiosa_opt_std::prelude::*;
 use tile::*;
 

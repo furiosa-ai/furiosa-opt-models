@@ -1,7 +1,7 @@
 //! The tiles an RMS norm's rows run in, budgeted against a slice's vector registers: the inverse
 //! of each row of a tile, the gain, and what the preceding residual add still holds.
 
-use crate::ops::VRF;
+use crate::ops::primitives::method::VRF;
 use furiosa_opt_std::prelude::M;
 
 /// VRF bytes of one row's inverse: eight FP32 lanes.

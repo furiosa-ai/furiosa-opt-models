@@ -2,7 +2,7 @@
 
 use super::{Elements, Flat, Float, Registers, Rows, Window};
 use crate::Module;
-use crate::ops::method::{Direct, Main, Sub, Target};
+use crate::ops::primitives::method::{Direct, Main, Sub, Target};
 use crate::ops::primitives::{Contramap, InOrder, Interleave, Map, ZipWith};
 use furiosa_opt_std::prelude::*;
 

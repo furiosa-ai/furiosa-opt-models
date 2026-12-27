@@ -1,6 +1,6 @@
 use super::*;
 use crate::ops::functional::vector::SMALLEST;
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{
     Along, Contramap, Dense, Finite, Fold, Map, Monoid, Ordered, Packets, Slices,
 };

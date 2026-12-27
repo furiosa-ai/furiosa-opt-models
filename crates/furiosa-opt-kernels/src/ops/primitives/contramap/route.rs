@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Contramap, check_vrf};
 use crate::Module;
-use crate::ops::method::{Main, Sub, Switch};
+use crate::ops::primitives::method::{Main, Sub, Switch};
 use crate::tensor::map::{ConstMapping, SizeOf};
 use crate::tensor::mapping::Packet;
 

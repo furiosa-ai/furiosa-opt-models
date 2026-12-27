@@ -1,7 +1,7 @@
 use crate::Module;
 use crate::ops::functional::attention::softmax::merge::merge;
 use crate::ops::functional::vector;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, ZipWith};
 use furiosa_opt_std::prelude::*;
 

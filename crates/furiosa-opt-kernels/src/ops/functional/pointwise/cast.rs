@@ -2,7 +2,7 @@
 
 use super::{Flat, Float};
 use crate::Module;
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Map, Packets};
 use crate::tensor::mapping;
 use furiosa_opt_std::prelude::*;

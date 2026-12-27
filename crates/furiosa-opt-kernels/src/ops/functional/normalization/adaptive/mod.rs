@@ -7,7 +7,7 @@
 use crate::Module;
 use crate::ops::functional::index::packed::{Packed, Rows, Table};
 use crate::ops::functional::normalization::rms_norm::share;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Packets};
 use crate::tensor::Weight;
 use furiosa_opt_std::prelude::*;

@@ -1,4 +1,4 @@
-use crate::ops::method::{Direct, Main};
+use crate::ops::primitives::method::{Direct, Main};
 use crate::ops::primitives::{Contramap, Map};
 use furiosa_opt_std::prelude::*;
 

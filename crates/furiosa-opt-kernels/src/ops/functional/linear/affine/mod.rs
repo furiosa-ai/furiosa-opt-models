@@ -4,7 +4,7 @@ use crate::Module;
 use crate::ops::functional::index::gather;
 use crate::ops::functional::normalization;
 use crate::ops::functional::normalization::{Cluster, FeatureSlices};
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, ZipWith};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

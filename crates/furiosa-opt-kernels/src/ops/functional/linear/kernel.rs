@@ -1,5 +1,5 @@
-use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::mapping;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -11,7 +11,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::ops::functional::linear::Groups;
 use crate::ops::functional::linear::{Affine, Linear, Matrix};
-use crate::ops::primitives::contract::rounded::Rounded;
+use crate::ops::primitives::fold::dot::rounded::Rounded;
 use crate::tensor::axis;
 use crate::tensor::live::Live;
 use crate::tensor::mapping::RowGroups as Layout;

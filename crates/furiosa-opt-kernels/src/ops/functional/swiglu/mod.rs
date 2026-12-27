@@ -7,11 +7,11 @@
 //!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
 
 use crate::Module;
+use crate::module::Begin;
 use crate::ops::functional::normalization::span::Owned;
 use crate::ops::functional::pointwise::{Flat, Float, SwiGlu};
-use crate::ops::method::{Direct, Main, Sub, Target, TensorUnit};
+use crate::ops::primitives::method::{Direct, Main, Sub, Target, TensorUnit};
 use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, ZipWith};
-use crate::schedule::Begin;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;

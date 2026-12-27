@@ -2,7 +2,7 @@
 
 use super::{Elements, Extent, Flat, Float, Rows, Width, Window};
 use crate::Module;
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Along, Everywhere, Fold, InOrder, Monoid, Packets};
 use furiosa_opt_std::prelude::*;
 

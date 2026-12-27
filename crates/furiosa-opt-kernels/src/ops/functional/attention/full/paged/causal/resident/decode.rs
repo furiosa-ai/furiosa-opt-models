@@ -1,6 +1,6 @@
 //! Casts a span of cached keys and values to what the contractions read.
 
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Contramap, Turn, ZipWith};
 use furiosa_opt_std::prelude::*;
 

@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::SliceReduce;
 use crate::Module;
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Ordered, Packets};
 
 /// A row's statistic in each slice that holds a part of the row.

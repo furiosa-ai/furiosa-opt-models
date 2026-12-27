@@ -8,7 +8,7 @@ use core::mem;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::ops::{SLICES, TRF};
+use crate::ops::primitives::method::{SLICES, TRF};
 
 /// How a convolution's contraction maps onto a slice's lanes.
 pub(crate) enum Strategy {

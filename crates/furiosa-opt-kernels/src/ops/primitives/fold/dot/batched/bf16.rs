@@ -4,9 +4,9 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Check, Dm, Trf};
 use crate::Module;
-use crate::ops::method::{Direct, Main};
-use crate::ops::primitives::contract::layout::{FetchPo, Packet, PacketPk, PacketPo, Stage};
-use crate::ops::primitives::contract::{ActTrfElem, Contract, ContractScalar, WeightDmElem};
+use crate::ops::primitives::fold::dot::layout::{FetchPo, Packet, PacketPk, PacketPo, Stage};
+use crate::ops::primitives::fold::dot::{ActTrfElem, Contract, ContractScalar, WeightDmElem};
+use crate::ops::primitives::method::{Direct, Main};
 use crate::tensor::map::ConstMapping;
 
 const BF16_BYTES: usize = 2;

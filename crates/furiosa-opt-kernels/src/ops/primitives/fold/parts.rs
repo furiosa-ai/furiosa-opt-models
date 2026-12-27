@@ -6,10 +6,11 @@ use furiosa_opt_std::prelude::stage::Way::Way4;
 use furiosa_opt_std::prelude::stage::{CanTransitionTo, Narrow, Standalone, VeOrder, Widen};
 use furiosa_opt_std::prelude::*;
 
-use super::contract::rounded::Rounded;
-use super::{Fold, Lanes, Monoid};
+use super::dot::rounded::Rounded;
+use super::{Fold, Monoid};
 use crate::Module;
-use crate::ops::method::Main;
+use crate::ops::primitives::Lanes;
+use crate::ops::primitives::method::Main;
 
 /// What a [`Fold`] over slices removes: each holds a part of a row's value, in the first of eight
 /// lanes, and all of `Dst` that share the row take the whole.

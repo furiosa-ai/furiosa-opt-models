@@ -5,6 +5,15 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::{Device, DeviceSend, Tu, TuContext};
 
+/// Slices of a cluster.
+pub(crate) const SLICES: usize = 256;
+
+/// Bytes of the vector register file a slice holds.
+pub(crate) const VRF: usize = 8192;
+
+/// Bytes of the tensor register file a slice holds.
+pub(crate) const TRF: usize = 65_536;
+
 pub(super) mod sealed {
     pub trait Sealed {}
 }
@@ -54,7 +63,7 @@ impl TensorUnit for Sub {
 /// Only `Main` and `Sub` implement [`TensorUnit`]; invalid unit parameters do not compile:
 ///
 /// ```compile_fail,E0277
-/// use furiosa_opt_kernels::ops::method::{Direct, Tdma};
+/// use furiosa_opt_kernels::ops::primitives::method::{Direct, Tdma};
 /// let _ = Direct::<Tdma>::new();
 /// ```
 #[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]

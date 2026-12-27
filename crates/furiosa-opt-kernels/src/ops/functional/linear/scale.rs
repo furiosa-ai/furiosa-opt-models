@@ -7,9 +7,9 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::functional::pointwise::cast::Finite;
-use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::tensor::map::{AxisFactor, ConstMapping};
-use crate::tensor::scaled::{Fp8Channel, ScaleFormat};
+use crate::tensor::quant::scaled::{Fp8Channel, ScaleFormat};
 
 use pass::{
     MAGNITUDE, encode_bf16, encode_chunks, encode_f32, magnitude_compact, scale_amax, scale_bf16,

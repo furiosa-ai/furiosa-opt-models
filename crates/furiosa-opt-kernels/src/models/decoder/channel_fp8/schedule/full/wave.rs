@@ -8,9 +8,9 @@ use super::super::{map::*, whole::tile::*};
 use crate::Module;
 use crate::ops::{
     functional::linear::scale::Quantize,
-    method::{Direct, Sub, Target},
+    primitives::method::{Direct, Sub, Target},
 };
-use crate::tensor::{parallel::Chip, scaled::Fp8Channel};
+use crate::tensor::{parallel::Chip, quant::scaled::Fp8Channel};
 
 axes![Wave = 2, Quarter = 4];
 

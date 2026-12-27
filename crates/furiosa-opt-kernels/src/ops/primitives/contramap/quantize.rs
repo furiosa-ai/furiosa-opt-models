@@ -4,11 +4,11 @@ use furiosa_opt_std::prelude::*;
 
 use super::Contramap;
 use crate::Module;
-use crate::ops::method::{Direct, Main, Sub};
-use crate::ops::{SLICES, VRF};
+use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{SLICES, VRF};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::quant::fp8::{GROUP, Group};
-use crate::tensor::scaled::{Fp8Block, Fp8Channel, Scaled};
+use crate::tensor::quant::scaled::{Fp8Block, Fp8Channel, Scaled};
 
 use pass::{block_codes, block_scales, channel_codes, channel_scales};
 

@@ -8,11 +8,11 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::functional::linear::contract::rows::{FillRows, ProjectRows, RowRegister};
+use crate::ops::functional::linear::dot::rows::{FillRows, ProjectRows, RowRegister};
 use crate::ops::functional::linear::restore::Restore;
 use crate::ops::functional::pointwise::{SwiGlu, add::Add, cast::Convert};
 use crate::ops::functional::transfer::{Cross4, Peer, Swap4, Transfer};
-use crate::ops::method::{Direct, Main, Sub, Target, Tdma};
+use crate::ops::primitives::method::{Direct, Main, Sub, Target, Tdma};
 use crate::tensor::parallel::{Parallel, Parallelism};
 
 axes![Hidden = 6144, Local = 4608, Tokens = 256, Tile = 64];

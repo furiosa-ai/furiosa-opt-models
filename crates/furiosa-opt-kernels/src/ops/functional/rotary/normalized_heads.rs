@@ -7,7 +7,7 @@ use crate::ops::functional::normalization::Spread;
 use crate::ops::functional::normalization::panels::{
     DeferredHeadNorm, ProjectedHeads, blocked_heads, row_heads,
 };
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Map, Ordered, Packets, Unzip, ZipWith};
 use crate::tensor::live::BlockPrefix;
 use core::marker::PhantomData;

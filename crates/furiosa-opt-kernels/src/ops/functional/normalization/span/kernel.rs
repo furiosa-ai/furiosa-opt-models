@@ -3,7 +3,7 @@
 
 use crate::Module;
 use crate::ops::functional::normalization::Lanes;
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Map, Packets, Prefix};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;

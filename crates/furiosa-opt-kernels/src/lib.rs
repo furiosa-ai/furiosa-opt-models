@@ -14,10 +14,9 @@
 
 extern crate self as furiosa_opt_kernels;
 
-mod error;
 mod module;
-pub use error::Error;
-pub use module::Module;
+pub use module::{Module, Optimized};
+pub use tensor::Error;
 
 /// Implements the common traits of a `PhantomData` marker for every parameter, where a derive
 /// would bound each parameter by the trait.
@@ -58,7 +57,6 @@ pub mod models;
 pub mod modules;
 #[doc(hidden)]
 pub mod ops;
-pub(crate) mod schedule;
 pub mod tensor;
 
 #[cfg(any(test, feature = "test-support"))]

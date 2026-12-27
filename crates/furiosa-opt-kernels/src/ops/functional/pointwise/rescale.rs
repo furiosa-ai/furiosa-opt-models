@@ -2,7 +2,7 @@
 
 use super::{Elements, Rows, Window};
 use crate::Module;
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{InOrder, Map};
 use furiosa_opt_std::prelude::*;
 

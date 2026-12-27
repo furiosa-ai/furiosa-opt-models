@@ -4,7 +4,7 @@
 
 use super::{channel_compute as compute, channel_down as down, *};
 use crate::ops::functional::vector::{self, Quantization};
-use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Fold, Monoid, Ordered, Packets, Prefix, Slices};
 use crate::tensor::live::Live;
 use crate::tensor::quant::fp8::{Channel, ChannelScaled};

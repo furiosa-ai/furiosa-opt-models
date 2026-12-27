@@ -15,7 +15,7 @@ use crate::Module;
 use crate::ops::functional::linear::rows::RowBlock;
 use crate::ops::functional::linear::tiling::BAND;
 use crate::ops::functional::pointwise::SwiGlu;
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Interleave, ZipWith};
 use crate::tensor::axis::Rows;
 use crate::tensor::live::{BlockPrefix, Live};

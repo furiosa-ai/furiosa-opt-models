@@ -9,7 +9,7 @@ use crate::Module;
 use crate::ops::functional::linear::{Affine, Linear};
 use crate::ops::functional::normalization::{Chunk, FeatureSlices};
 use crate::ops::functional::scalar;
-use crate::ops::method::Main;
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Map, ZipWith};
 use crate::tensor::axis::SixtyFour;
 use crate::tensor::mapping::BroadcastClusters as Cluster;

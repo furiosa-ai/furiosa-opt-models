@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::ops::functional::normalization::Spread;
-pub use crate::ops::primitives::contract;
+pub(crate) use crate::ops::primitives::fold::dot;
 use crate::tensor::axis::Lanes;
 use crate::tensor::live::Live;
 use crate::tensor::{Weight, mapping};

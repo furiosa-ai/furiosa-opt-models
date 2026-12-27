@@ -16,7 +16,7 @@ use crate::ops::{
             Items, ItemsShape, LayerPool, PagedItems, ReadItemsShape, Records, Waves, WideTime128,
         },
         index::scatter::Scatter,
-        linear::{contract::Contract, scale::Encode},
+        linear::{dot::Contract, scale::Encode},
         normalization::moments::{InvNorm, SquareSum},
         pointwise::{AccumulateTile, SwiGlu, add::Add},
         rotary::turn::{LoadFirstTurns, LoadTurns, StoreCluster, StoreQueries, Turn},
@@ -25,14 +25,14 @@ use crate::ops::{
             Peer, SendHalves, SplitHalves, StageTile, StoreTile, Swap2, Transfer,
         },
     },
-    method::{Direct, Main, Sub, Target, Tdma},
+    primitives::method::{Direct, Main, Sub, Target, Tdma},
 };
 use crate::tensor::{
     cache::{Blocks, Layer},
     map::ConstMapping,
     memory::{Hbm, Memory},
     parallel::{Part, Shard},
-    scaled::Fp8Tensor,
+    quant::scaled::Fp8Tensor,
 };
 
 mod selected;
