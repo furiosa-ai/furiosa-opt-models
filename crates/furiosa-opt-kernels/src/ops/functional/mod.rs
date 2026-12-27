@@ -4,11 +4,13 @@
 
 // Elementwise functions.
 pub mod pointwise;
+pub(crate) mod scalar;
 pub(crate) mod vector;
 
 // Projection and normalization.
 pub mod linear;
 pub mod normalization;
+pub mod routing;
 pub mod swiglu;
 
 // Attention and sequence mixing.

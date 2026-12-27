@@ -11,6 +11,7 @@
 use super::Vector;
 use crate::Module;
 use crate::ops::functional::normalization::Spread;
+use crate::ops::functional::scalar;
 use crate::specialize::{
     SLICES,
     contraction::{self, SUMMED},
@@ -18,7 +19,6 @@ use crate::specialize::{
 use crate::tensor::form::BlockScaled;
 use crate::tensor::form::nvfp4::{Held, Scale, Scales, Summed, W4A16};
 use crate::tensor::memory::Memory;
-use crate::tensor::scalar;
 use crate::tensor::{live::Live, parallel::Chip};
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;

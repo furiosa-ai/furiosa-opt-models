@@ -3,7 +3,7 @@
 
 use super::{Flat, Part, Window};
 use crate::Module;
-use crate::tensor::scalar;
+use crate::ops::functional::scalar;
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Borrow, marker::PhantomData};
 

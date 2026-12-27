@@ -582,7 +582,7 @@ pub type Cosmos3ForConditionalGeneration<
     TEXT_DEPTH,
 >;
 
-/// Source: vLLM `vllm/models/deepseek_v41/__init__.py`.
+/// Source: vLLM's class of the same name.
 pub type DeepseekV41ForCausalLM<
     Embedding,
     Ngram,

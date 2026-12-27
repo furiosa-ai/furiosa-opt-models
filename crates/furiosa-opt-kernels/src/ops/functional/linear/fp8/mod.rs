@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 
 use crate::ops::functional::pointwise::cast::convert;
 use crate::tensor::form::BlockScaled;
-use crate::{Module, tensor::parallel::Chip, tensor::scalar};
+use crate::{Module, ops::functional::scalar, tensor::parallel::Chip};
 use furiosa_opt_std::prelude::*;
 
 use super::kernel::Contraction;

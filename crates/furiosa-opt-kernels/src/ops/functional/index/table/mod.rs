@@ -5,8 +5,8 @@ use crate::Module;
 use crate::ops::functional::attention::gqa::Cache;
 use crate::ops::functional::index::gather::RowStorage;
 use crate::ops::functional::linear::Groups;
+use crate::ops::functional::scalar;
 use crate::tensor::cache::Block;
-use crate::tensor::scalar;
 use crate::tensor::scalar::Value;
 use crate::tensor::{
     axis::{Lanes, Single},

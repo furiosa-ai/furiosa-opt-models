@@ -6,8 +6,8 @@ use crate::ops::functional::linear::stream::{
     self, Block, Column, Columns, Logits, PassRows, ToDm,
 };
 use crate::ops::functional::pointwise;
+use crate::ops::functional::scalar;
 use crate::tensor::mapping::Rows as Layout;
-use crate::tensor::scalar;
 use crate::tensor::{axis::Single, mapping::BroadcastClusters as Cluster, parallel::Chip};
 use core::borrow::Borrow;
 use core::marker::PhantomData;

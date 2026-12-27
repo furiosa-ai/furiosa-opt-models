@@ -1,13 +1,13 @@
 //! The weight forms a contraction reads as BF16 tiles: each decodes its stored coefficients and
 //! scales into the BF16 values the contraction multiplies.
 
+use crate::ops::functional::scalar;
 use crate::ops::functional::vector::{Restore, Scaled};
 use crate::specialize::contraction;
 use crate::tensor::form::nvfp4::{Early, Held, Scale, Scales, W4A16};
 use crate::tensor::form::{BlockScaled, sharded::Sharded};
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;
-use crate::tensor::scalar;
 use core::borrow::Borrow;
 use core::{fmt, marker::PhantomData};
 use furiosa_opt_std::prelude::*;

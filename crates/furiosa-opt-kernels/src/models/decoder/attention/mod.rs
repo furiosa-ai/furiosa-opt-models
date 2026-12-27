@@ -1283,7 +1283,7 @@ pub type DFlash2DraftModel<
     Head,
 >;
 
-/// Source: vLLM `vllm/models/deepseek_v4/__init__.py`.
+/// Source: vLLM's class of the same name.
 pub type DSparkDraftModel<
     Embedding,
     Join,
@@ -1368,7 +1368,7 @@ pub type DeepSeekMTPModel<
     DEPTH,
 >;
 
-/// Source: vLLM `vllm/models/deepseek_v4/__init__.py`.
+/// Source: vLLM's class of the same name.
 pub type DeepSeekV4MTPModel<
     Embedding,
     Join,
@@ -1519,7 +1519,7 @@ pub type DeepseekV3BidirectionalModel<
     Pool,
 >;
 
-/// Source: vLLM `vllm/models/deepseek_v4/__init__.py`.
+/// Source: vLLM's class of the same name.
 pub type DeepseekV4ForCausalLM<
     Embedding,
     Ngram,

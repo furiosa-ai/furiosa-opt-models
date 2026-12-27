@@ -14,7 +14,7 @@ use super::{
     pass::{Lanes, Root, Scale, Squares},
 };
 use crate::Module;
-use crate::tensor::scalar;
+use crate::ops::functional::scalar;
 use crate::tensor::{axis::Single, form::Weight};
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
