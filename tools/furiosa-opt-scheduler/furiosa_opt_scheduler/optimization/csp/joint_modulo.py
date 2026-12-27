@@ -128,7 +128,7 @@ class Joint:
             if self.cost is not None:
                 model.add(self.cost < ceiling)
             self.bound = ceiling
-        solver = configure_solver(len(self.jobs), 10)
+        solver = configure_solver(len(self.jobs), float("inf"))
         status = solver.solve(model)
         if status == cp.INFEASIBLE:
             return None
@@ -143,7 +143,7 @@ class Joint:
             fixed.clear_objective()
             for lit in self.master.decision_lits(choice):
                 fixed.add(lit == 1)
-            tie = configure_solver(1, 1)
+            tie = configure_solver(1, float("inf"))
             if tie.solve(fixed) == cp.OPTIMAL:
                 solver = tie
         picked = {t.name: t.alternatives[j] for t, j in zip(self.tasks, choice, strict=True)}
