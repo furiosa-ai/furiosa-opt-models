@@ -88,10 +88,6 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>
         .into_buffer()
     }
 
-    pub fn into_backing(self) -> HbmBuffer {
-        self.tensor.into_buffer()
-    }
-
     /// Every layer's tensor, in turn.
     pub(crate) fn layers(&self) -> &HbmTensor<D, C, m![{ Symbol<Depth<N>> }, { S }]> {
         &self.tensor

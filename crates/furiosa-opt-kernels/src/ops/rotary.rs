@@ -2362,15 +2362,11 @@ pub mod group {
     use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
     use std::marker::PhantomData;
-    use std::sync::Arc;
 
     axes![InputHalf = 2, OutputHalf = 2];
 
     pub type Table<Position, Half> =
         HbmTensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
-
-    pub type HostTable<Position, Half> =
-        Arc<HostTensor<bf16, m![{ Chip }, { m![Position, Half, OutputHalf, InputHalf] }]>>;
 
     pub type TableIn<Position, Half, X = Hbm> =
         <X as Memory>::Tensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;

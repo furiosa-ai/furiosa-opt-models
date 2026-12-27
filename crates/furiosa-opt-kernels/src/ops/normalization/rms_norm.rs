@@ -49,11 +49,6 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
     pub fn weight(&self) -> &Parameter {
         &self.weight
     }
-
-    /// The retained per-feature scale.
-    pub fn into_weight(self) -> Parameter {
-        self.weight
-    }
 }
 
 /// A copy reading the same scale; written out, as device code cannot clone a `PhantomData`.

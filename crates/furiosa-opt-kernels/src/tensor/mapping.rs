@@ -44,12 +44,6 @@ impl<R: AxisName> Rows<R> {
         rows.tile::<Self::Groups, 1, Self::Elements<I>>(at)
     }
 
-    pub fn selected_mut<'a, D: Scalar, Chips: M, S: M, I: M>(
-        rows: DmTensorViewMut<'a, D, m![1], Chips, S, m![{ Self::Groups }, { I }]>,
-        at: usize,
-    ) -> DmTensorViewMut<'a, D, m![1], Chips, S, m![{ Self::SelectedMut }, { I }]> {
-        rows.tile::<Self::Groups, 1, _>(at)
-    }
 }
 
 /// Generic DM copy into the mapping selected by the consumer; unlike embedding Reorder,

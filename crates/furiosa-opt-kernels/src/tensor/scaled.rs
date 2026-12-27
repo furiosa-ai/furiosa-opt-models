@@ -109,18 +109,6 @@ where
 pub type Fp8Hbm<CE, SE, Chips = Chip> =
     Scaled<HbmTensor<f8e4m3, Chips, CE>, HbmTensor<f32, Chips, SE>, Fp8Block>;
 
-pub type Fp8WeightHbm<C, S, CE, SE, Chips = Chip> =
-    Fp8Hbm<m![{ C }, { S }, { CE }], m![{ C }, { S }, { SE }], Chips>;
-
-pub type Fp8BlockHbm<C, S, Out, K, Chips = Chip> =
-    Fp8Hbm<m![{ C }, { S }, { Out }, { K }], m![{ C }, { S }, { Out }, { K } / 128], Chips>;
-
-pub type Fp8BlockDm<C, S, Out, K, Chips = Chip> =
-    Fp8Dm<C, S, m![{ Out }, { K }], m![{ Out }, { K } / 128], Chips>;
-
-pub type Fp8BlockSc<C, S, Out, K, Chips = Chip> =
-    VrfTensor<f32, Chips, C, S, m![{ Out }, { K } / 128]>;
-
 pub type Fp8Dm<C, S, CE, SE, Chips = Chip> =
     Scaled<DmTensor<f8e4m3, Chips, C, S, CE>, DmTensor<f32, Chips, C, S, SE>, Fp8Block>;
 
@@ -135,12 +123,3 @@ pub type Fp8ActTrf<C, S, R, In, Chips = Chip> =
 
 pub type Fp8ChannelHbm<CE, SE, Chips = Chip> =
     Scaled<HbmTensor<f8e4m3, Chips, CE>, HbmTensor<f32, Chips, SE>, Fp8Channel>;
-
-pub type Fp8ChannelWeightHbm<C, S, Out, K, Chips = Chip> =
-    Fp8ChannelHbm<m![{ C }, { S }, { Out }, { K }], m![{ C }, { S }, { Out }], Chips>;
-
-pub type Fp8ChannelDm<C, S, CE, SE, Chips = Chip> =
-    Scaled<DmTensor<f8e4m3, Chips, C, S, CE>, DmTensor<f32, Chips, C, S, SE>, Fp8Channel>;
-
-pub type Fp8ChannelTrf<C, S, L, CE, SE, Chips = Chip> =
-    Scaled<TrfTensor<f8e4m3, Chips, C, S, L, CE>, VrfTensor<f32, Chips, C, S, SE>, Fp8Channel>;
