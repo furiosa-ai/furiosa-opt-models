@@ -1,5 +1,7 @@
 //! A block's running peak and unnormalized products across spans.
 
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Interleave, ZipWith};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
@@ -15,12 +17,7 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName> Module<&Peak<Chips
     type Output = Top<Chips, KvHeads, Groups>;
 
     fn forward(&self, device: &mut Device, peak: &Peak<Chips, KvHeads, Groups>) -> Self::Output {
-        device
-        .sub
-        .begin(peak.view())
-        .fetch::<m![{ Q<KvHeads> } % 2, Groups / 2], m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2]>()
-        .collect::<m![{ Q<KvHeads> } % 2, Groups / 2], m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2]>()
-        .to_vrf()
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, peak.view())
     }
 }
 
@@ -38,12 +35,12 @@ impl<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName>
         device: &mut Device,
         (peaks, block): (&Peaks<Chips, QAxis, KvHeads, Groups>, usize),
     ) -> Self::Output {
-        device
-        .sub
-        .begin(peaks.view().tile::<m![{ B<QAxis, KvHeads> }], 1, BlockPeak<QAxis, KvHeads, Groups>>(block))
-        .fetch::<m![{ Q<KvHeads> } % 2, Groups / 2], m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2]>()
-        .collect::<m![{ Q<KvHeads> } % 2, Groups / 2], m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2]>()
-        .to_vrf()
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(
+            device,
+            peaks
+                .view()
+                .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockPeak<QAxis, KvHeads, Groups>>(block),
+        )
     }
 }
 
@@ -69,16 +66,20 @@ impl<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName>
             usize,
         ),
     ) -> Self::Output {
-        device
-        .main
-        .begin(peak.view())
-        .fetch::<m![{ Q<KvHeads> } % 2, Groups / 2], m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2]>()
-        .collect::<m![{ Q<KvHeads> } % 2, Groups / 2], m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2]>()
-        .commit_trim::<m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2]>()
-        .commit_view(
-            peaks
-                .view_mut()
-                .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockPeakSlot<QAxis, KvHeads, Groups>>(block),
+        Contramap::<
+            DmTensor<_, _, _, _, m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, 1 # 2]>,
+            Direct<Main>,
+        >::new()
+        .forward(
+            device,
+            (
+                peak.view(),
+                peaks
+                    .view_mut()
+                    .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockPeakSlot<QAxis, KvHeads, Groups>>(
+                        block,
+                    ),
+            ),
         );
     }
 }
@@ -96,23 +97,8 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>
         device: &mut Device,
         (peak, held): (&Peak<Chips, KvHeads, Groups>, &Top<Chips, KvHeads, Groups>),
     ) -> Self::Output {
-        device
-        .main
-        .begin(peak.view())
-        .fetch::<
-            m![{ Q<KvHeads> } % 2, Groups / 2],
-            m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2],
-        >()
-        .collect::<
-            m![{ Q<KvHeads> } % 2, Groups / 2],
-            m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2],
-        >()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_clip(ClipBinaryOpF32::Max, held)
-        .vector_final()
-        .commit_trim::<m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2]>()
-        .commit()
+        ZipWith::<Self::Output>::eights(Main, |x, held| x.plain().max(held))
+            .forward(device, (peak.view(), held))
     }
 }
 
@@ -138,36 +124,15 @@ impl<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName>
             &Top<Chips, KvHeads, Groups>,
         ),
     ) -> Self::Output {
-        device
-        .main
-        .begin(
-            peaks
-                .view()
-                .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockPeak<QAxis, KvHeads, Groups>>(block),
+        ZipWith::<Self::Output>::on(Main, |x, top| x.sub(top).exp()).forward(
+            device,
+            (
+                peaks
+                    .view()
+                    .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockPeak<QAxis, KvHeads, Groups>>(block),
+                top,
+            ),
         )
-        .fetch::<
-            m![{ Q<KvHeads> } % 2, Groups / 2],
-            m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2],
-        >()
-        .collect::<
-            m![{ Q<KvHeads> } % 2, Groups / 2],
-            m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2],
-        >()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![{ Q<KvHeads> } % 2, Groups / 2, Groups % 2],
-            m![{ Q<KvHeads> } % 4 / 2, 1 # 2],
-        >()
-        .vector_fp_binary(FpBinaryOp::SubF, top)
-        .vector_fp_unary(FpUnaryOp::Exp)
-        .vector_widen_concat::<
-            m![{ Q<KvHeads> } % 2, Groups / 2],
-            m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2],
-        >()
-        .vector_final()
-        .commit_trim::<m![Groups % 2, { Q<KvHeads> } % 4 / 2, 1 # 2]>()
-        .commit()
     }
 }
 
@@ -181,12 +146,7 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName> Module<&Peak<Chips
     type Output = Share<Chips, KvHeads, Groups>;
 
     fn forward(&self, device: &mut Device, kept: &Peak<Chips, KvHeads, Groups>) -> Self::Output {
-        device
-            .sub
-            .begin(kept.view())
-            .fetch::<m![{ Q<KvHeads> } % 4, Groups], m![1 # 8]>()
-            .collect::<m![{ Q<KvHeads> } % 4, Groups], m![1 # 8]>()
-            .to_vrf()
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, kept.view())
     }
 }
 
@@ -212,18 +172,15 @@ impl<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName, H
             usize,
         ),
     ) -> Self::Output {
-        device
-        .main
-        .begin(product.view())
-        .fetch::<m![{ Q<KvHeads> } % 4, Groups, { C<Head> } / 8], m![{ C<Head> } % 8]>()
-        .collect::<m![{ Q<KvHeads> } % 4, Groups, { C<Head> } / 8], m![{ C<Head> } % 8]>()
-        .commit_trim::<m![{ C<Head> } % 8]>()
-        .commit_view(
-            products
-                .view_mut()
-                .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockProductSlot<QAxis, KvHeads, Groups, Head>>(
-                    block,
-                ),
+        Contramap::<DmTensor<_, _, _, _, m![{ Q<KvHeads> } % 4, Groups, { C<Head> }]>, Direct<Main>>::new()
+        .forward(
+            device,
+            (
+                product.view(),
+                products
+                    .view_mut()
+                    .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockProductSlot<QAxis, KvHeads, Groups, Head>>(block),
+            ),
         );
     }
 }
@@ -249,25 +206,16 @@ impl<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName, H
             &Share<Chips, KvHeads, Groups>,
         ),
     ) -> Self::Output {
-        device
-        .main
-        .begin(
-            products
-                .view()
-                .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockProduct<QAxis, KvHeads, Groups, Head>>(
-                    block,
-                ),
+        ZipWith::<Self::Output>::on(Main, |x, share| x.mul(share))
+        .forward(
+            device,
+            (
+                products
+                    .view()
+                    .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockProduct<QAxis, KvHeads, Groups, Head>>(block),
+                share,
+            ),
         )
-        .fetch::<m![{ Q<KvHeads> } % 4, Groups, { C<Head> } / 8], m![{ C<Head> } % 8]>()
-        .collect::<m![{ Q<KvHeads> } % 4, Groups, { C<Head> } / 8], m![{ C<Head> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Q<KvHeads> } % 4, Groups, { C<Head> } / 4], m![{ C<Head> } % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), share)
-        .vector_widen_concat::<m![{ Q<KvHeads> } % 4, Groups, { C<Head> } / 8], m![{ C<Head> } % 8]>()
-        .vector_final()
-        .commit_trim::<m![{ C<Head> } % 8]>()
-        .commit()
     }
 }
 
@@ -291,16 +239,10 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
             &Product<Chips, KvHeads, Groups, Head>,
         ),
     ) -> Self::Output {
-        device
-        .main
-        .begin_interleaved::<Summand, _, _, _, _, _>(scaled.view(), product.view())
-        .fetch::<m![{ Q<KvHeads> } % 4, Groups, Summand, { C<Head> } / 8], m![{ C<Head> } % 8]>()
-        .collect::<m![{ Q<KvHeads> } % 4, Groups, Summand, { C<Head> } / 8], m![{ C<Head> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Summand, m![{ Q<KvHeads> } % 4, Groups, { C<Head> } / 8]>()
-        .vector_clip_zip(ClipBinaryOpF32::Add)
-        .vector_final()
-        .commit_trim::<m![{ C<Head> } % 8]>()
-        .commit()
+        ZipWith::<Self::Output, Interleave<m![{ Q<KvHeads> } % 4, Groups], m![{ C<Head> } / 8]>>::eights(
+            Main,
+            |pair| pair.zip_plus(),
+        )
+        .forward(device, (scaled.view(), product.view()))
     }
 }

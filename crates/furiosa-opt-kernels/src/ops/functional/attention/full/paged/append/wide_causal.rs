@@ -1,5 +1,7 @@
 use super::*;
 use crate::Module;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Map, Turn, ZipWith};
 
 axes![
     Panels4 = 4,
@@ -113,38 +115,22 @@ fn load_diag_bias<
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
         m![Rows % 8, Cache],
-    > = device
-        .main
-        .begin(diag_i8.view())
-        .fetch::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
-        .fetch_cast::<i32>()
-        .collect::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([
-            Cmp::Equal(0i32),
-            Cmp::False,
-            Cmp::False,
-            Cmp::False,
-        ]))
-        .vector_log(&mut device.sub);
+    > = Map::<VrfTensor<i4, _, _, _, _>>::tags([
+        Cmp::Equal(0i32),
+        Cmp::False,
+        Cmp::False,
+        Cmp::False,
+    ])
+    .forward(device, diag_i8.view());
     let mut zeros = DiagBias::<KvHeads, Groups>::new();
     zeros.view_mut().memset(0.0f32, &mut device.sub);
-    let bias = device
-        .main
-        .begin(zeros.view())
-        .fetch::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
-        .collect::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
-        .vector_init()
-        .vector_tagged(&visible)
-        .vector_narrow_split::<m![Rows % 8, Cache / 4], m![Cache % 4]>()
-        .vector_fp_binary(
-            FpBinaryOp::AddF,
-            Branched::imm(state::PRESENT, f32::NEG_INFINITY),
-        )
-        .vector_widen_concat::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
-        .vector_final()
-        .commit_trim::<m![Cache % 8]>()
-        .commit();
+    let bias = ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, visible| {
+        x.tagged(visible)
+            .narrow()
+            .add(Branched::imm(state::PRESENT, f32::NEG_INFINITY))
+            .widen()
+    })
+    .forward(device, (zeros.view(), &visible));
     drop(visible);
     bias
 }
@@ -239,14 +225,8 @@ fn transpose_vals<KvHeads: AxisName, Head: AxisName>(
     device: &mut Device,
     vals: WinValsDims<KvHeads, Head>,
 ) -> TransposedValsDims<KvHeads, Head> {
-    device
-        .main
-        .begin(vals.view())
-        .fetch::<m![Head / 32, Cache % 16], m![Head % 16]>()
-        .collect::<m![Head / 32, Cache % 16], m![Head % 16]>()
-        .transpose::<m![Head / 32, Cache % 16 / 4, Head % 16], m![Cache % 4 # 16]>()
-        .commit_trim::<m![Cache % 4]>()
-        .commit()
+    Contramap::<_, Turn<m![Head / 32], m![Head % 16], m![Cache % 16], Main>>::new()
+        .forward(device, vals.view())
 }
 
 fn broadcast_val_dims<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
@@ -430,35 +410,22 @@ fn fill_neginf_tile<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
     t: usize,
     p: usize,
 ) {
-    device
-        .main
-        .begin(diag_dm.view())
-        .fetch::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
-        .collect::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_clip(ClipBinaryOpF32::Min, f32::NEG_INFINITY)
-        .vector_final()
-        .commit_trim::<m![Cache % 8]>()
-        .commit_view(
+    ZipWith::<DmTensor<f32, _, _, _, m![Rows % 8, Cache]>>::eights(
+        Main,
+        |x,
+        ()| x.plain().min(f32::NEG_INFINITY),
+    )
+    .forward(
+        device,
+        (
+            diag_dm.view(),
+            (),
             scores
                 .view_mut()
-                .tile::<
-                    m![{ Symbol<Tiles> }],
-                    1,
-                    m![{ Symbol<Tiles> } = 1 #{!} ({ Symbol<Tiles> }), Rows % 8, Panels4, Cache],
-                >(t)
-                .tile::<
-                    m![Panels4],
-                    1,
-                    m![
-                        { Symbol<Tiles> } = 1 #{!} ({ Symbol<Tiles> }),
-                        Rows % 8,
-                        Panels4 = 1 #{!} Panels4,
-                        Cache
-                    ],
-                >(p),
-        );
+                .tile::<m![{ Symbol<Tiles> }], 1, m![{ Symbol<Tiles> } = 1 #{!} ({ Symbol<Tiles> }), Rows % 8, Panels4, Cache]>(t)
+                .tile::<m![Panels4], 1, m![{ Symbol<Tiles> } = 1 #{!} ({ Symbol<Tiles> }), Rows % 8, Panels4 = 1 #{!} Panels4, Cache]>(p),
+        ),
+    );
 }
 
 fn score_tail_tiles<
@@ -561,12 +528,7 @@ fn score_causal_8<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
         m![Rows % 8, Cache],
-    > = device
-        .sub
-        .begin(diag_dm.view())
-        .fetch::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
-        .collect::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
-        .to_vrf();
+    > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, diag_dm.view());
     let mut scores = WinScores::<TilePair, KvHeads, Groups>::new();
     let q_t = |t: usize| {
         q_all
@@ -688,12 +650,7 @@ fn score_causal_4<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
         m![Rows % 8, Cache],
-    > = device
-        .sub
-        .begin(diag_dm.view())
-        .fetch::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
-        .collect::<m![Rows % 8, Cache / 8], m![Cache % 8]>()
-        .to_vrf();
+    > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, diag_dm.view());
     let mut scores = WinScores::<TileGroup, KvHeads, Groups>::new();
     let q_t = |t: usize| {
         q_all
@@ -811,33 +768,17 @@ fn softmax_safe<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
-    let m_vrf: StatVrf<Tiles, KvHeads, Groups> = device
-        .sub
-        .begin(m.view())
-        .fetch::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
-        .collect::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
-        .to_vrf();
-    let flat_w: WinFlat<bf16, Tiles, KvHeads, Groups> = device
-        .main
-        .begin(flat.view())
-        .fetch::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
-        .collect::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
-        .vector_narrow_split::<
-            m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 4],
-            m![{ Keys<Half> } % 4],
-        >()
-        .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(state::PRESENT, &m_vrf))
-        .vector_fp_unary(FpUnaryOp::Exp)
-        .vector_widen_concat::<
-            m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8],
-            m![{ Keys<Half> } % 8],
-        >()
-        .vector_final()
-        .cast::<bf16, m![{ Keys<Half> } % 8 # 16]>()
-        .commit_trim::<m![{ Keys<Half> } % 8]>()
-        .commit();
+    let m_vrf: StatVrf<Tiles, KvHeads, Groups> =
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, m.view());
+    let flat_w: WinFlat<bf16, Tiles, KvHeads, Groups> =
+        ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, m_vrf| {
+            x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
+                .narrow()
+                .sub(Branched::rf(state::PRESENT, m_vrf))
+                .exp()
+                .widen()
+        })
+        .forward(device, (flat.view(), &m_vrf));
     drop(m_vrf);
     let l = Module::forward(&history::Totals::<Half>(PhantomData), &mut *device, &flat_w);
     let weights: WinWeights<Tiles, KvHeads, Groups> = unsafe { flat_w.reshape() };
@@ -849,26 +790,12 @@ fn lse_from_ml<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
     m: &Stat<Tiles, KvHeads, Groups>,
     l: &Stat<Tiles, KvHeads, Groups>,
 ) -> Stat<Tiles, KvHeads, Groups> {
-    let m_vrf: StatVrf<Tiles, KvHeads, Groups> = device
-        .sub
-        .begin(m.view())
-        .fetch::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
-        .collect::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
-        .to_vrf();
-    device
-        .main
-        .begin(l.view())
-        .fetch::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
-        .collect::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_trim::<m![1 # 4]>()
-        .vector_fp_unary(FpUnaryOp::Log)
-        .vector_fp_binary(FpBinaryOp::AddF, &m_vrf)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit()
+    let m_vrf: StatVrf<Tiles, KvHeads, Groups> =
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, m.view());
+    ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, m_vrf| {
+        x.plain().first().ln().add(m_vrf).pad()
+    })
+    .forward(device, (l.view(), &m_vrf))
 }
 
 fn softmax_lse<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Le: M>(
@@ -880,33 +807,17 @@ fn softmax_lse<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Le: M>(
     Stat<Tiles, KvHeads, Groups>,
 ) {
     let flat: WinFlat<f32, Tiles, KvHeads, Groups> = unsafe { win_scores.reshape() };
-    let lse_vrf: StatVrf<Tiles, KvHeads, Groups> = device
-        .sub
-        .begin(lse_view)
-        .fetch::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
-        .collect::<m![{ Symbol<Tiles> }, Rows % 8], m![1 # 8]>()
-        .to_vrf();
-    let flat_w: WinFlat<bf16, Tiles, KvHeads, Groups> = device
-        .main
-        .begin(flat.view())
-        .fetch::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
-        .collect::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
-        .vector_narrow_split::<
-            m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 4],
-            m![{ Keys<Half> } % 4],
-        >()
-        .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(state::PRESENT, &lse_vrf))
-        .vector_fp_unary(FpUnaryOp::Exp)
-        .vector_widen_concat::<
-            m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8],
-            m![{ Keys<Half> } % 8],
-        >()
-        .vector_final()
-        .cast::<bf16, m![{ Keys<Half> } % 8 # 16]>()
-        .commit_trim::<m![{ Keys<Half> } % 8]>()
-        .commit();
+    let lse_vrf: StatVrf<Tiles, KvHeads, Groups> =
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, lse_view);
+    let flat_w: WinFlat<bf16, Tiles, KvHeads, Groups> =
+        ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, lse_vrf| {
+            x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
+                .narrow()
+                .sub(Branched::rf(state::PRESENT, lse_vrf))
+                .exp()
+                .widen()
+        })
+        .forward(device, (flat.view(), &lse_vrf));
     drop(lse_vrf);
     let dl = Module::forward(&history::Totals::<Half>(PhantomData), &mut *device, &flat_w);
     let weights: WinWeights<Tiles, KvHeads, Groups> = unsafe { flat_w.reshape() };
@@ -1032,19 +943,11 @@ pub(super) fn attend_pair_fresh<
         >()
     }
     .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![Head]>>(0);
-    device
-        .main
-        .begin(pv0_h0)
-        .fetch::<m![{ Symbol<TileGroup> }, Rows % 8 / 2, Rows % 2, Head / 32, Head % 32 / 8], m![Head % 8]>()
-        .collect::<m![{ Symbol<TileGroup> }, Rows % 8, Head / 8], m![Head % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Symbol<TileGroup> }, Rows % 8, Head / 8, Head % 8 / 4], m![Head % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inv_l0_h0)
-        .vector_widen_concat::<m![{ Symbol<TileGroup> }, Rows % 8, Head / 8], m![Head % 8]>()
-        .vector_final()
-        .commit_trim::<m![Head % 8]>()
-        .commit_view(carry_h0_dst);
+    ZipWith::<DmTensor<f32, _, _, _, m![{ Symbol<TileGroup> }, Rows % 8, Head]>>::on(
+        Main,
+        |x, inv_l0_h0| x.mul(inv_l0_h0),
+    )
+    .forward(device, (pv0_h0, &inv_l0_h0, carry_h0_dst));
     drop(inv_l0_h0);
 
     let lse0_h0 = unsafe {
@@ -1065,32 +968,15 @@ pub(super) fn attend_pair_fresh<
         >()
     }
     .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![1 # 8]>>(0);
-    device
-        .main
-        .begin(lse0_h0)
-        .fetch::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .collect::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .commit_trim::<m![1 # 8]>()
-        .commit_view(run_h0_dst);
+    Contramap::<DmTensor<_, _, _, _, m![{ Symbol<TileGroup> }, Rows % 8, 1 # 8]>, Direct<Main>>::new()
+    .forward(device, (lse0_h0, run_h0_dst));
 
-    let denom: Stat<TileGroup, KvHeads, Groups> = device
-        .main
-        .begin(dl1.view())
-        .fetch::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .collect::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_clip(ClipBinaryOpF32::Add, 1.0f32)
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit();
+    let denom: Stat<TileGroup, KvHeads, Groups> =
+        ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, ()| x.plain().plus(1.0f32))
+            .forward(device, (dl1.view(), ()));
     drop(dl1);
-    let lse0_h1_vrf: StatVrf<TileGroup, KvHeads, Groups> = device
-        .sub
-        .begin(lse0_h1)
-        .fetch::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .collect::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .to_vrf();
+    let lse0_h1_vrf: StatVrf<TileGroup, KvHeads, Groups> =
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, lse0_h1);
     let run_h1_dst = unsafe {
         running.view_mut().reshape::<
             Chip,
@@ -1100,20 +986,11 @@ pub(super) fn attend_pair_fresh<
         >()
     }
     .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![1 # 8]>>(1);
-    device
-        .main
-        .begin(denom.view())
-        .fetch::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .collect::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_trim::<m![1 # 4]>()
-        .vector_fp_unary(FpUnaryOp::Log)
-        .vector_fp_binary(FpBinaryOp::AddF, &lse0_h1_vrf)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit_view(run_h1_dst);
+    ZipWith::<DmTensor<f32, _, _, _, m![{ Symbol<TileGroup> }, Rows % 8, 1 # 8]>>::eights(
+        Main,
+        |x, lse0_h1_vrf| x.plain().first().ln().add(lse0_h1_vrf).pad(),
+    )
+    .forward(device, (denom.view(), &lse0_h1_vrf, run_h1_dst));
     drop(lse0_h1_vrf);
 
     let l0_h1 = unsafe {

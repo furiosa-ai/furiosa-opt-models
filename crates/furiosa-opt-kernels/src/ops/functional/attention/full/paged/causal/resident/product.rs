@@ -1,5 +1,7 @@
 //! Running unnormalized products of a query block.
 
+use crate::ops::method::{Direct, Main};
+use crate::ops::primitives::{Contramap, Interleave, ZipWith};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
@@ -33,13 +35,8 @@ impl<Chips: M + 'static, All: AxisName, KvHeads: AxisName, Groups: AxisName, Hea
             { Row },
             { Ch<Head> }
         ]>(block);
-        device
-            .main
-            .begin(product.view())
-            .fetch::<m![KvHeads % 2, { Row }, { Ch<Head> } / 8], m![{ Ch<Head> } % 8]>()
-            .collect::<m![KvHeads % 2, { Row }, { Ch<Head> } / 8], m![{ Ch<Head> } % 8]>()
-            .commit_trim::<m![{ Ch<Head> } % 8]>()
-            .commit_view(cells);
+        Contramap::<DmTensor<_, _, _, _, m![KvHeads % 2, { Row }, { Ch<Head> }]>, Direct<Main>>::new()
+        .forward(device, (product.view(), cells));
     }
 }
 /// Reads the running products of block `.1`.
@@ -62,13 +59,7 @@ impl<Chips: M + 'static, All: AxisName, KvHeads: AxisName, Groups: AxisName, Hea
             { Row },
             { Ch<Head> }
         ]>(block);
-        device
-            .main
-            .begin(cells)
-            .fetch::<m![KvHeads % 2, { Row }, { Ch<Head> } / 8], m![{ Ch<Head> } % 8]>()
-            .collect::<m![KvHeads % 2, { Row }, { Ch<Head> } / 8], m![{ Ch<Head> } % 8]>()
-            .commit_trim::<m![{ Ch<Head> } % 8]>()
-            .commit()
+        Contramap::<Self::Output, Direct<Main>>::new().forward(device, cells)
     }
 }
 /// Sum of two products.
@@ -91,16 +82,10 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
             &Output<Chips, KvHeads, Groups, Head>,
         ),
     ) -> Self::Output {
-        device
-            .main
-            .begin_interleaved::<Summand, _, _, _, _, _>(earlier.view(), product.view())
-            .fetch::<m![KvHeads % 2, { Row }, Summand, { Ch<Head> } / 8], m![{ Ch<Head> } % 8]>()
-            .collect::<m![KvHeads % 2, { Row }, Summand, { Ch<Head> } / 8], m![{ Ch<Head> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Summand, m![KvHeads % 2, { Row }, { Ch<Head> } / 8]>()
-            .vector_clip_zip(ClipBinaryOpF32::Add)
-            .vector_final()
-            .commit_trim::<m![{ Ch<Head> } % 8]>()
-            .commit()
+        ZipWith::<Self::Output, Interleave<m![KvHeads % 2, { Row }], m![{ Ch<Head> } / 8]>>::eights(
+            Main,
+            |pair| pair.zip_plus(),
+        )
+        .forward(device, (earlier.view(), product.view()))
     }
 }

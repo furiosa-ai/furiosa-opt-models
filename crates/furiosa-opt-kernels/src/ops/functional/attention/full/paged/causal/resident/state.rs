@@ -1,5 +1,7 @@
 //! Peaks, weights and running products of a query block across spans.
 
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::Contramap;
 use furiosa_opt_std::prelude::*;
 
 use super::score::head_mut;
@@ -93,16 +95,14 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>
         ),
     ) -> Self::Output {
         let top_of = |device: &mut Device, at: usize| -> Top<Chips, KvHeads> {
-            device
-                .sub
-                .begin(peak.view().tile::<m![Groups], 1, m![
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(
+                device,
+                peak.view().tile::<m![Groups], 1, m![
                     Groups = 1 # 4,
                     Queries % { TILE_ROWS },
                     1 # 2
-                ]>(at))
-                .fetch::<m![Queries % { TILE_ROWS } / 4], m![Queries % 4, 1 # 2]>()
-                .collect::<m![Queries % { TILE_ROWS } / 4], m![Queries % 4, 1 # 2]>()
-                .to_vrf()
+                ]>(at),
+            )
         };
         let tops = [
             top_of(device, 0),
@@ -208,13 +208,8 @@ impl<Chips: M + 'static, All: AxisName, KvHeads: AxisName, Groups: AxisName>
                 Queries % { TILE_ROWS },
                 1 # 2
             ]>(head);
-        device
-            .main
-            .begin(peak.view())
-            .fetch::<m![Groups, Queries % { TILE_ROWS } / 4], m![Queries % 4, 1 # 2]>()
-            .collect::<m![Groups, Queries % { TILE_ROWS } / 4], m![Queries % 4, 1 # 2]>()
-            .commit_trim::<m![Queries % 4, 1 # 2]>()
-            .commit_view(cells);
+        Contramap::<DmTensor<_, _, _, _, m![Groups, Queries % { TILE_ROWS }, 1 # 2]>, Direct<Main>>::new()
+        .forward(device, (peak.view(), cells));
     }
 }
 /// Holds the kept base of a block's head as a vector operand.
@@ -247,12 +242,7 @@ impl<Chips: M + 'static, All: AxisName, KvHeads: AxisName, Groups: AxisName>
                 Queries % { TILE_ROWS },
                 1 # 2
             ]>(head);
-        device
-            .sub
-            .begin(cells)
-            .fetch::<m![Groups, Queries % { TILE_ROWS } / 4], m![Queries % 4, 1 # 2]>()
-            .collect::<m![Groups, Queries % { TILE_ROWS } / 4], m![Queries % 4, 1 # 2]>()
-            .to_vrf()
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, cells)
     }
 }
 /// Holds a block's peaks as a vector operand.
@@ -265,12 +255,7 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName> Module<&Peak<Chips
     type Output = Base<Chips, KvHeads, Groups>;
 
     fn forward(&self, device: &mut Device, peak: &Peak<Chips, KvHeads, Groups>) -> Self::Output {
-        device
-            .sub
-            .begin(peak.view())
-            .fetch::<m![Groups, Queries % { TILE_ROWS } / 4], m![Queries % 4, 1 # 2]>()
-            .collect::<m![Groups, Queries % { TILE_ROWS } / 4], m![Queries % 4, 1 # 2]>()
-            .to_vrf()
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, peak.view())
     }
 }
 

@@ -1,5 +1,7 @@
 //! Attended rows out of a block's running products.
 
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, ZipWith};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
@@ -32,12 +34,7 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
                 [1 # 8] # ({ Ch<Head> })
             ]>()
         };
-        device
-            .sub
-            .begin(mass)
-            .fetch::<m![KvHeads % 2, { Row }], m![1 # 8]>()
-            .collect::<m![KvHeads % 2, { Row }], m![1 # 8]>()
-            .to_vrf()
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, mass)
     }
 }
 
@@ -73,21 +70,8 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName, In
                     Head # ({ Ch<Head> })
                 ]>()
         };
-        device
-            .main
-            .begin(values)
-            .fetch::<m![KvHeads % 2, { Row }, Head / 8], m![Head % 8]>()
-            .collect::<m![KvHeads % 2, { Row }, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![KvHeads % 2, { Row }, Head / 4], m![Head % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inv)
-            .vector_fp_div(mass)
-            .vector_widen_concat::<m![KvHeads % 2, { Row }, Head / 8], m![Head % 8]>()
-            .vector_final()
-            .cast::<f8e4m3, m![Head % 8 # 32]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit()
+        ZipWith::<Self::Output>::on(Main, |x, (inv, mass)| x.mul(inv).div(mass))
+            .forward(device, (values, (inv, mass)))
     }
 }
 
@@ -105,13 +89,7 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
         device: &mut Device,
         coded: &Coded<Chips, KvHeads, Groups, Head>,
     ) -> Self::Output {
-        device
-            .main
-            .begin(coded.view())
-            .fetch::<m![KvHeads % 2, Head / 64, { Row }, Head % 64 / 32], m![Head % 32]>()
-            .collect::<m![KvHeads % 2, Head / 64, { Row }, Head % 64 / 32], m![Head % 32]>()
-            .commit_trim::<m![Head % 32]>()
-            .commit()
+        Contramap::<_, Direct<Main>>::new().forward(device, coded.view())
     }
 }
 

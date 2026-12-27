@@ -1,5 +1,7 @@
 //! Attention weights and the values they sum.
 
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use furiosa_opt_std::prelude::*;
 
 use super::score::masked;
@@ -58,18 +60,7 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>
         device: &mut Device,
         weights: &Weights<Chips, KvHeads, Groups>,
     ) -> Self::Output {
-        device
-        .sub
-        .begin(weights.view())
-        .fetch::<
-            m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, { K<KvHeads> } / 16],
-            m![{ K<KvHeads> } % 16],
-        >()
-        .collect::<
-            m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, { K<KvHeads> } / 16],
-            m![{ K<KvHeads> } % 16],
-        >()
-        .to_trf()
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, weights.view())
     }
 }
 

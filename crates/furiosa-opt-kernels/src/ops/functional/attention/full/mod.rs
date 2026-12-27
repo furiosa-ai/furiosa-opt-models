@@ -773,7 +773,10 @@ impl<D: Scalar, Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<D
 
 /// Head rows of a row sequence in HBM.
 pub(crate) mod heads {
+    use crate::Module;
     use crate::ops::functional::normalization::{self, Root, Scale, Squares};
+    use crate::ops::method::{Direct, Sub};
+    use crate::ops::primitives::Contramap;
     use crate::tensor::live::Live;
     use core::borrow::Borrow;
     use furiosa_opt_std::prelude::*;
@@ -1014,12 +1017,8 @@ pub(crate) mod heads {
                 Cluster<Count, Width, Head>,
                 Groups<Count, Width, Head>,
                 m![Head],
-            > = device
-                .sub
-                .begin(weight.view())
-                .fetch::<m![Head / 8], m![Head % 8]>()
-                .collect::<m![Head / 8], m![Head % 8]>()
-                .to_vrf();
+            > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                .forward(device, weight.view());
             // One copy a slice, shared by its rows: a copy a row is written as one slow 32-byte
             // write each.
             let epsilon: DmTensor<
@@ -1029,12 +1028,9 @@ pub(crate) mod heads {
                 Groups<Count, Width, Head>,
                 m![1 # 8],
             > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
-            let epsilon: Scalar<Count, Width, Head, Chips> = device
-                .sub
-                .begin(epsilon.view())
-                .fetch::<m![1], m![1 # 8]>()
-                .collect::<m![1], m![1 # 8]>()
-                .to_vrf();
+            let epsilon: Scalar<Count, Width, Head, Chips> =
+                Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                    .forward(device, epsilon.view());
             let tiles = <Bs<Count, Width, Head> as M>::SIZE;
             let last = tiles - 1;
             let mut output = HbmTensor::new();
@@ -1211,12 +1207,8 @@ pub(crate) mod heads {
                 Cluster<Count, Width, Head>,
                 Groups<Count, Width, Head>,
                 m![Head],
-            > = device
-                .sub
-                .begin(weight.view())
-                .fetch::<m![Head / 8], m![Head % 8]>()
-                .collect::<m![Head / 8], m![Head % 8]>()
-                .to_vrf();
+            > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                .forward(device, weight.view());
             // One copy a slice, shared by its rows: a copy a row is written as one slow 32-byte
             // write each.
             let epsilon: DmTensor<
@@ -1226,12 +1218,9 @@ pub(crate) mod heads {
                 Groups<Count, Width, Head>,
                 m![1 # 8],
             > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
-            let epsilon: Scalar<Count, Width, Head, Chips> = device
-                .sub
-                .begin(epsilon.view())
-                .fetch::<m![1], m![1 # 8]>()
-                .collect::<m![1], m![1 # 8]>()
-                .to_vrf();
+            let epsilon: Scalar<Count, Width, Head, Chips> =
+                Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                    .forward(device, epsilon.view());
             let last = tiles.max(1) - 1;
             let (mut current, mut next): (
                 Part<Count, Width, Head, Chips>,
@@ -1277,6 +1266,8 @@ pub(crate) mod heads {
     /// next tile arrives, and the last one stores, while the current one computes.
     pub(crate) mod tiles {
         use crate::ops::functional::normalization::{Root, Scale, Squares};
+        use crate::ops::method::{Direct, Sub};
+        use crate::ops::primitives::Contramap;
         use core::borrow::Borrow;
         use furiosa_opt_std::prelude::*;
         use std::marker::PhantomData;
@@ -1845,12 +1836,8 @@ pub(crate) mod heads {
                 ) = (self.weight.borrow(), self.epsilon.borrow());
                 let weight: DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]> =
                     weight.to_dm(&mut device.tdma);
-                let weight = device
-                    .sub
-                    .begin(weight.view())
-                    .fetch::<m![Head / 8], m![Head % 8]>()
-                    .collect::<m![Head / 8], m![Head % 8]>()
-                    .to_vrf();
+                let weight = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                    .forward(device, weight.view());
                 let epsilon: DmTensor<
                     f32,
                     Chips,
@@ -1858,12 +1845,8 @@ pub(crate) mod heads {
                     Slices<Width, Head>,
                     m![1 # 8],
                 > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
-                let epsilon = device
-                    .sub
-                    .begin(epsilon.view())
-                    .fetch::<m![1], m![1 # 8]>()
-                    .collect::<m![1], m![1 # 8]>()
-                    .to_vrf();
+                let epsilon = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                    .forward(device, epsilon.view());
                 let mut output = HbmTensor::new();
                 Strips::<Count, Width, Head, _, Chips, Columns<Width, Head>>(
                     PhantomData,
@@ -1976,12 +1959,8 @@ pub(crate) mod heads {
                 ) = (self.0.weight.borrow(), self.0.epsilon.borrow());
                 let weight: DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]> =
                     weight.to_dm(&mut device.tdma);
-                let weight = device
-                    .sub
-                    .begin(weight.view())
-                    .fetch::<m![Head / 8], m![Head % 8]>()
-                    .collect::<m![Head / 8], m![Head % 8]>()
-                    .to_vrf::<m![Head]>();
+                let weight = Contramap::<VrfTensor<_, _, _, _, m![Head]>, Direct<Sub>>::new()
+                    .forward(device, weight.view());
                 let epsilon: DmTensor<
                     f32,
                     Chips,
@@ -1989,12 +1968,8 @@ pub(crate) mod heads {
                     Slices<Width, Head>,
                     m![1 # 8],
                 > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
-                let epsilon = device
-                    .sub
-                    .begin(epsilon.view())
-                    .fetch::<m![1], m![1 # 8]>()
-                    .collect::<m![1], m![1 # 8]>()
-                    .to_vrf::<m![1 # 8]>();
+                let epsilon = Contramap::<VrfTensor<_, _, _, _, m![1 # 8]>, Direct<Sub>>::new()
+                    .forward(device, epsilon.view());
                 let mut output = HbmTensor::new();
                 Strips::<Count, Width, Head, _, Chips, Columns<Width, Head>>(
                     PhantomData,

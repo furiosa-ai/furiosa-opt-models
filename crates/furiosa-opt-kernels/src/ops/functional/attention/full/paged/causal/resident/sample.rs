@@ -1,5 +1,7 @@
 //! A first peak of each query over a few keys of every slice.
 
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use furiosa_opt_std::prelude::*;
 
 use super::*;
@@ -19,9 +21,8 @@ impl<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>
         device: &mut Device,
         (keys, head): (&Key<Chips, KvHeads, Head>, usize),
     ) -> Self::Output {
-        device
-        .sub
-        .begin(
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(
+            device,
             keys.view()
                 .tile::<m![KvHeads % 2], 1, m![KvHeads % 2 = 1 # 2, Keys % { SLICE_KEYS }, Head]>(
                     head,
@@ -33,9 +34,6 @@ impl<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>
                     Head
                 ]>(0),
         )
-        .fetch::<m![Keys % 8, Head / 16, Keys % 16 / 8], m![Head % 16]>()
-        .collect::<m![Keys % 8, Head / 16, Keys % 16 / 8], m![Head % 16]>()
-        .to_trf()
     }
 }
 

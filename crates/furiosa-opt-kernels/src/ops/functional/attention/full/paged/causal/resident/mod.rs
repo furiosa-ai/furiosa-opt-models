@@ -34,7 +34,7 @@ pub use state::{
 };
 pub use weigh::Weigh;
 
-axes![Keys = 2048, Queries = 1024, Summand = 2];
+axes![Keys = 2048, Queries = 1024];
 
 pub const TILE_ROWS: usize = 128;
 pub const SLICE_KEYS: usize = 64;

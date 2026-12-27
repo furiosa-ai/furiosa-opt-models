@@ -1,4 +1,6 @@
 use crate::Module;
+use crate::ops::method::Sub;
+use crate::ops::primitives::{Contramap, Ring};
 use crate::tensor::{axis::Lanes, live::Live, mapping::Rows as Layout};
 use furiosa_opt_std::prelude::*;
 
@@ -328,16 +330,8 @@ where
         if live.count::<Lanes<Rows>>() == <RowGroups<Rows> as M>::SIZE {
             // A slice holds the query rows of the head it owns: each head is copied once, then
             // broadcast to the eight shards inside its processing element.
-            let projected: Query<Rows, KvHeads, Groups, Head> = device
-                .sub
-                .begin(query.view())
-                .fetch::<m![{ RowGroups<Rows> }, Groups, Head / 16], m![Head % 16]>()
-                .switch::<CacheSlices<Rows, KvHeads>, m![{ RowGroups<Rows> }, Groups, Head / 16]>(
-                    SwitchConfig::CustomBroadcast { ring_size: 8 },
-                )
-                .collect::<m![{ RowGroups<Rows> }, Groups, Head / 16], m![Head % 16]>()
-                .commit_trim::<m![Head % 16]>()
-                .commit();
+            let projected: Query<Rows, KvHeads, Groups, Head> =
+                Contramap::<_, Ring<8, Sub>>::new().forward(device, query.view());
             return <Partition<Rows, KvHeads, Groups, Head, SCALE> as shard::Partition>::windows(
                 device,
                 rest.extent::<m![{ Symbol<Rest<Windows>> }]>(),
@@ -402,18 +396,16 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
     ) where
         Source: Module<(usize, Pass<N>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>>,
     {
-        let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>> = device
-            .sub
-            .begin(query.view().tile::<Tiles<Rows, N>, 1, m![
+        let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>> = Contramap::<
+            _,
+            Ring<8, Sub>,
+        >::new()
+        .forward(
+            device,
+            query.view().tile::<Tiles<Rows, N>, 1, m![
                 { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> }, Groups, Head
-            ]>(pass.0))
-            .fetch::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
-            .switch::<CacheSlices<Rows, KvHeads>, m![{ TileRows<Rows, N> }, Groups, Head / 16]>(
-                SwitchConfig::CustomBroadcast { ring_size: 8 },
-            )
-            .collect::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
-            .commit_trim::<m![Head % 16]>()
-            .commit();
+            ]>(pass.0),
+        );
         let merged =
             <TileShards<Rows, KvHeads, Groups, Head, SCALE, N> as shard::Partition>::windows(
                 device,
