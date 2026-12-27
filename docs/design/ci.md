@@ -112,7 +112,7 @@ A step's data sits beside its action: the dashboard definitions in `metrics/dash
 │   ├── lint.yml        # formatting, lints, docs and links
 │   ├── build.yml       # compiler, Rust test archive, wheels
 │   ├── test.yml        # CPU and NPU suites
-│   ├── bench.yml       # engine and serving measurements
+│   ├── bench.yml       # engine, fidelity, serving and accuracy measurements
 │   ├── record.yml      # metrics and dashboards
 │   └── release.yml     # docs site or wheels
 └── actions/
@@ -126,7 +126,8 @@ A step's data sits beside its action: the dashboard definitions in `metrics/dash
     │   ├── kernels/       # compiled kernels in S3
     │   └── sccache/       # Rust objects in S3
     ├── metrics/        # what a run measured
-    │   ├── collect/       # reads traces and sweeps
+    │   ├── series.json    # every published series and its tags
+    │   ├── collect/       # reads traces and records
     │   ├── publish/       # sends metrics and checks budgets
     │   └── dashboard/     # builds the dashboards
     └── runner/         # where jobs run

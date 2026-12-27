@@ -1,0 +1,23 @@
+{
+  "forward.step_ms": ["model", "test", "case"],
+  "kernel.cycles": ["model", "test", "case", "kernel"],
+  "serving.ttft_ms": ["model", "framework", "scenario", "batch"],
+  "serving.ttft_p99_ms": ["model", "framework", "scenario", "batch"],
+  "serving.tpot_ms": ["model", "framework", "scenario", "batch"],
+  "serving.tpot_p99_ms": ["model", "framework", "scenario", "batch"],
+  "serving.request_ms": ["model", "framework", "scenario", "batch"],
+  "serving.request_p99_ms": ["model", "framework", "scenario", "batch"],
+  "serving.requests_per_s": ["model", "framework", "scenario", "batch"],
+  "serving.tokens_per_s": ["model", "framework", "scenario", "batch"],
+  "serving.goodput": ["model", "framework", "scenario", "batch"],
+  "efficiency.watts": ["model", "framework", "scenario", "batch"],
+  "efficiency.watts_p95": ["model", "framework", "scenario", "batch"],
+  "efficiency.joules_per_request": ["model", "framework", "scenario", "batch"],
+  "efficiency.joules_per_token": ["model", "framework", "scenario", "batch"],
+  "fidelity.top1": ["model"],
+  "fidelity.kl": ["model"],
+  "fidelity.kl_p99": ["model"],
+  "fidelity.nll_delta": ["model"],
+  "accuracy.score": ["model", "framework", "task", "metric"],
+  "accuracy.stderr": ["model", "framework", "task", "metric"]
+}

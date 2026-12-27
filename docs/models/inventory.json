@@ -2,6 +2,12 @@
   "sweep": {"minimum_prompts": 4, "waves": 2, "warmup_waves": 1},
   "budgets": {"kernel": 1, "forward": 3},
   "cycles_per_ms": 2000000,
+  "fidelity": {
+    "dataset": "Salesforce/wikitext", "file": "wikitext-2-raw-v1/test-00000-of-00001.parquet",
+    "revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+    "windows": 8, "length": 512,
+    "limits": {"top1": 0.98, "kl": 0.002, "kl_p99": 0.02, "nll_delta": 0.01}
+  },
   "tasks": {
     "text": {
       "serve": ["--dtype", "bfloat16", "--generation-config", "vllm"],
@@ -9,6 +15,8 @@
         "--dataset-name", "random", "--temperature", "0", "--ignore-eos",
         "--percentile-metrics", "ttft,tpot,e2el"
       ],
+      "slo": {"ttft": 2000, "tpot": 100},
+      "accuracy": ["gsm8k"],
       "serving": {
         "pr": [{"input": 128, "output": 128, "widths": [16]}],
         "nightly": [
@@ -116,6 +124,7 @@
       "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "architecture": "LlamaForCausalLM", "task": "text",
       "doc": "llama3.1-8b-fp8", "revision": "442e7f522277df12f53d63e8384087af31fbfc4b",
       "forward": "llama31_8b_fp8_forward",
+      "limits": {"top1": 0.94},
       "chat": true,
       "disable_radix_cache": true,
       "quantization": {"weights": ["FP8"], "activations": ["FP8"]},

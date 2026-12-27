@@ -33,11 +33,11 @@ jobs:
         run: |
           bench=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" |
             jq -r '
-              [.[].jobs[] | select(.name | test("(^| / )bench / (plan|engine|serving)( |$)"))]
+              [.[].jobs[] | select(.name | test("(^| / )bench / (plan|engine|fidelity|serving)( |$)"))]
               | map(select(.conclusion != null and .conclusion != "skipped"))
               | if length == 0 then "skipped"
                 elif all(.conclusion == "success")
-                  and any(.name | test("(^| / )bench / (engine|serving)( |$)"))
+                  and any(.name | test("(^| / )bench / (engine|fidelity|serving)( |$)"))
                 then "success"
                 else "failure"
                 end

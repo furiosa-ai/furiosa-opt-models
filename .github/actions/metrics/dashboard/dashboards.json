@@ -8,9 +8,45 @@
       {
         "title": "Serving",
         "panels": [
-          {"title": "Throughput vs interactivity", "metric": "serving.tpot_ms", "chart": "capacity"},
-          {"title": "TTFT", "metric": "serving.ttft_ms", "tags": ["scenario", "batch"]},
-          {"title": "TPOT", "metric": "serving.tpot_ms", "tags": ["scenario", "batch"]}
+          {"title": "Throughput vs interactivity · vLLM", "metric": "serving.tpot_ms", "chart": "capacity", "framework": "vllm"},
+          {"title": "Throughput vs interactivity · SGLang", "metric": "serving.tpot_ms", "chart": "capacity", "framework": "sglang"},
+          {"title": "TTFT", "metric": "serving.ttft_ms", "tags": ["framework", "scenario", "batch"]},
+          {"title": "TPOT", "metric": "serving.tpot_ms", "tags": ["framework", "scenario", "batch"]},
+          {
+            "title": "Goodput", "metric": "serving.goodput", "tags": ["framework", "scenario", "batch"],
+            "chart": "value", "axis": "Requests/s within objectives"
+          }
+        ]
+      },
+      {
+        "title": "Fidelity to the upstream FP32 model",
+        "panels": [
+          {"title": "Top-1 agreement", "metric": "fidelity.top1", "tags": [], "chart": "value", "axis": "Share of positions"},
+          {"title": "KL divergence, mean", "metric": "fidelity.kl", "tags": [], "chart": "value", "axis": "Nats"},
+          {"title": "KL divergence, 99th percentile", "metric": "fidelity.kl_p99", "tags": [], "chart": "value", "axis": "Nats"},
+          {"title": "Change of negative log-likelihood", "metric": "fidelity.nll_delta", "tags": [], "chart": "value", "axis": "Nats a token"}
+        ]
+      },
+      {
+        "title": "Accuracy",
+        "panels": [
+          {
+            "title": "Score", "metric": "accuracy.score", "tags": ["framework", "task", "metric"],
+            "chart": "value", "axis": "Score", "legend": "Task"
+          }
+        ]
+      },
+      {
+        "title": "Efficiency (accelerator board power)",
+        "panels": [
+          {
+            "title": "Energy per output token", "metric": "efficiency.joules_per_token",
+            "tags": ["framework", "scenario", "batch"], "chart": "value", "axis": "Joules"
+          },
+          {
+            "title": "Average power", "metric": "efficiency.watts",
+            "tags": ["framework", "scenario", "batch"], "chart": "value", "axis": "Watts"
+          }
         ]
       },
       {
@@ -34,8 +70,9 @@
       {
         "title": "Serving",
         "panels": [
-          {"title": "Throughput vs latency", "metric": "serving.request_ms", "chart": "capacity"},
-          {"title": "Request latency", "metric": "serving.request_ms", "tags": ["scenario", "batch"]}
+          {"title": "Throughput vs latency · vLLM", "metric": "serving.request_ms", "chart": "capacity", "framework": "vllm"},
+          {"title": "Throughput vs latency · SGLang", "metric": "serving.request_ms", "chart": "capacity", "framework": "sglang"},
+          {"title": "Request latency", "metric": "serving.request_ms", "tags": ["framework", "scenario", "batch"]}
         ]
       }
     ]

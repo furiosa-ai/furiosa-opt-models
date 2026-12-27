@@ -167,6 +167,7 @@ jobs:
       scope: pr
       run-forward: ${{ needs.changes.outputs.rust != 'none' }}
       run-serving: ${{ needs.changes.outputs.vllm == 'true' }}
+      run-sglang: ${{ needs.changes.outputs.sglang == 'true' }}
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}

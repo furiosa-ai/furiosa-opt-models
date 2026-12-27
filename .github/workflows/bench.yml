@@ -1,13 +1,14 @@
 name: bench
 
-# Measures engine forward cases and serving workloads, uploading traces and sweep summaries for reporting.
+# Measures engine forward cases, fidelity and serving workloads, uploading traces, sweep summaries and records for reporting.
 on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
       run-forward: {description: Measure Rust forward benchmarks., type: boolean, default: true}
-      run-serving: {description: Measure vLLM serving benchmarks., type: boolean, default: true}
+      run-serving: {description: Measure fidelity and vLLM serving benchmarks., type: boolean, default: true}
+      run-sglang: {description: Measure SGLang serving benchmarks., type: boolean, default: true}
       image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
       archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, default: ''}
@@ -29,7 +30,8 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      served: ${{ steps.plan.outputs.served }}
+      fidelity: ${{ steps.plan.outputs.fidelity }}
+      serving: ${{ steps.plan.outputs.serving }}
       forward-filter: ${{ steps.plan.outputs.forward-filter }}
     steps:
       - name: Check out inventory
@@ -42,20 +44,31 @@ jobs:
           SCOPE: ${{ inputs.scope }}
           RUN_FORWARD: ${{ inputs.run-forward }}
           RUN_SERVING: ${{ inputs.run-serving }}
+          RUN_SGLANG: ${{ inputs.run-sglang }}
         run: |
           [[ $SCOPE =~ ^(pr|nightly)$ ]] || { echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2; exit 1; }
 
-          jq -re --arg scope "$SCOPE" --argjson forward "$RUN_FORWARD" --argjson serving "$RUN_SERVING" '
+          # The checkpoints whose serve flags SGLang can spell.
+          sglang=$(PYTHONPATH=docs/theme python3 -c '
+          import json, macros
+          rows = json.load(open("docs/models/inventory.json"))["models"]
+          print(json.dumps([row["id"] for row in rows if macros.sglang_args(row) is not None]))')
+
+          jq -re --arg scope "$SCOPE" --argjson forward "$RUN_FORWARD" --argjson serving "$RUN_SERVING" \
+            --argjson run_sglang "$RUN_SGLANG" --argjson sglang "$sglang" '
             (.models | INDEX(.id)) as $by_id | . as $inv |
-            (if $serving then
-              [.models[] | select((($inv.tasks[.task].serving[$scope] // []) | length) > 0
-                and (.measured_as == null or $by_id[.measured_as].task != .task)) | .id]
-             else [] end) as $served |
+            [.models[] | select((($inv.tasks[.task].serving[$scope] // []) | length) > 0
+              and (.measured_as == null or $by_id[.measured_as].task != .task))] as $served |
+            (if $serving then [$served[] | select(.task == "text") | .id] else [] end) as $fidelity |
+            ((if $serving then [$served[] | {framework: "vllm", checkpoint: .id}] else [] end)
+              + (if $run_sglang then [$served[] | select(.id | IN($sglang[])) |
+                  {framework: "sglang", checkpoint: .id}] else [] end)) as $sweeps |
             (if $forward then
               [.models[] | .forward // empty | "test(=\(.))"] |
               if length > 0 then "binary(=forward) & (\(join(" | ")))" else "" end
              else "" end) as $filter |
-            "served=\($served | tojson)",
+            "fidelity=\($fidelity | tojson)",
+            "serving=\($sweeps | tojson)",
             "forward-filter=\($filter)"
           ' docs/models/inventory.json >> "$GITHUB_OUTPUT"
 
@@ -126,19 +139,75 @@ jobs:
         if: ${{ !cancelled() }}
         with: {name: measure-forward, path: crates/furiosa-opt-engine/trace/, overwrite: true, if-no-files-found: error, retention-days: 7}
 
-  # A job per checkpoint so one failure keeps the others' numbers and sweeps run side by side.
-  serving:
+  # The chip's next-token distribution against the upstream model's, which the host computes in FP32.
+  fidelity:
     needs: plan
-    if: needs.plan.outputs.served != '[]'
+    if: needs.plan.outputs.fidelity != '[]'
+    # A checkpoint beyond its limits shows as failed and leaves the run's other measurements recorded.
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
-        checkpoint: ${{ fromJSON(needs.plan.outputs.served) }}
+        checkpoint: ${{ fromJSON(needs.plan.outputs.fidelity) }}
+    runs-on: furiosa-opt-models-rngd4-container
+    container:
+      image: ${{ inputs.image }}
+      credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
+    timeout-minutes: 30
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with: {ref: '${{ inputs.ref }}'}
+
+      - name: Configure cache paths
+        uses: ./.github/actions/cache/paths
+
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
+        with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
+      - name: Fetch checkpoint
+        uses: ./.github/actions/setup/checkpoints
+        with: {checkpoint: '${{ matrix.checkpoint }}'}
+
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with: {name: build-wheel, path: products}
+
+      # The plugin brings the Transformers release its own tests take as the reference; the quantized
+      # reference is those tests' own, which import pytest.
+      - name: Install dependencies
+        run: uv pip install --torch-backend cpu products/furiosa_opt_{engine,vllm}-*.whl pyarrow pytest
+
+      - name: Compare with the upstream model
+        env:
+          CHECKPOINT: ${{ matrix.checkpoint }}
+        run: python -m integrations.evaluation.fidelity --model "$CHECKPOINT" --output "records/fidelity-${{ strategy.job-index }}.jsonl"
+
+      - name: Upload records
+        uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: {name: 'measure-records-fidelity-${{ strategy.job-index }}', path: records/, overwrite: true, if-no-files-found: ignore, retention-days: 7}
+
+  # A job per framework and checkpoint so one failure keeps the others' numbers and sweeps run side by side.
+  serving:
+    needs: plan
+    if: needs.plan.outputs.serving != '[]'
+    # The nightly record waits on vLLM's sweeps alone; a failed SGLang one shows and holds nothing back.
+    continue-on-error: ${{ matrix.framework == 'sglang' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.serving) }}
     runs-on: furiosa-opt-models-rngd4-container
     container:
       image: ${{ inputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     timeout-minutes: ${{ inputs.scope == 'nightly' && 150 || 60 }}
+    env:
+      CHECKPOINT: ${{ matrix.checkpoint }}
+      FRAMEWORK: ${{ matrix.framework }}
+      SCOPE: ${{ inputs.scope }}
     steps:
       - name: Check out inventory
         uses: actions/checkout@v4
@@ -159,15 +228,19 @@ jobs:
         uses: actions/download-artifact@v4
         with: {name: build-wheel, path: products}
 
+      # vLLM's client measures both frameworks, so a difference between them is the servers'.
       - name: Install serving dependencies
         run: |
           # The serving sweep writes its summary with pandas, which vLLM does not install.
           uv pip install --torch-backend cpu products/furiosa_opt_{engine,vllm}-*.whl pandas
 
+          [[ $FRAMEWORK == sglang ]] || exit 0
+          uv venv --python 3.11 .venv-sglang
+          UV_PRERELEASE=allow uv pip install --python .venv-sglang/bin/python --torch-backend cpu \
+            products/furiosa_opt_{engine,sglang}-*.whl
+
       - name: Sweep serving concurrency
         env:
-          SCOPE: ${{ inputs.scope }}
-          CHECKPOINT: ${{ matrix.checkpoint }}
           VLLM_ENABLE_V1_MULTIPROCESSING: '0'
         run: |
           rev=$(jq -er --arg id "$CHECKPOINT" '
@@ -214,6 +287,16 @@ jobs:
             | join("\u001f")
           ' docs/models/inventory.json)
 
+          if [[ $FRAMEWORK == sglang ]]; then
+            flags=$(PYTHONPATH=docs/theme python3 -c '
+          import json, macros, os, shlex
+          rows = json.load(open("docs/models/inventory.json"))["models"]
+          row = next(row for row in rows if row["id"] == os.environ["CHECKPOINT"])
+          print(shlex.join(macros.sglang_args(row)))')
+            server="$PWD/.venv-sglang/bin/python -m sglang.launch_server --port 8000 --model-path $CHECKPOINT --revision $rev $flags"
+            reset="curl -fsS -X POST http://localhost:8000/flush_cache"
+          fi
+
           model="${CHECKPOINT,,}"
           dir="sweep/${model/\//--}"
 
@@ -224,16 +307,70 @@ jobs:
             fi
 
             printf '%s\n' "$widths" > widths.json
-            python3 -m vllm.benchmarks.sweep.serve \
+            [[ $FRAMEWORK == sglang ]] || server="vllm serve $CHECKPOINT $serve"
+
+            python3 -m integrations.evaluation.power run --output power.jsonl -- \
+              python3 -m vllm.benchmarks.sweep.serve \
               --output-dir "$dir" \
               --experiment-name "$lengths" \
               --num-runs 1 \
               --bench-params widths.json \
-              --serve-cmd "vllm serve $CHECKPOINT $serve" \
-              --bench-cmd "vllm bench serve --model $CHECKPOINT $bench"
+              --serve-cmd "$server" \
+              ${reset:+--after-bench-cmd "$reset"} \
+              --bench-cmd "vllm bench serve --model $CHECKPOINT --save-detailed $bench"
           done <<< "$rows"
+
+          echo "SERVER=$server" >> "$GITHUB_ENV"
+
+      # A sweep that stopped keeps the concurrencies it finished.
+      - name: Record serving measurements
+        if: ${{ !cancelled() }}
+        run: |
+          compgen -G 'sweep/*/*/*/summary.json' >/dev/null || { echo "::notice::No finished run of $CHECKPOINT."; exit 0; }
+          python3 -m integrations.evaluation.serving --sweep sweep --framework "$FRAMEWORK" \
+            --model "$CHECKPOINT" --power power.jsonl --output "records/serving-${{ strategy.job-index }}.jsonl"
+
+      # The harness fetches its dataset, so its failure must not lose the sweep beside it.
+      - name: Score accuracy
+        if: inputs.scope == 'nightly'
+        continue-on-error: true
+        env:
+          VLLM_ENABLE_V1_MULTIPROCESSING: '0'
+        run: |
+          tasks=$(jq -r --arg id "$CHECKPOINT" '
+            (.models[] | select(.id == $id) | .task) as $task | .tasks[$task].accuracy // [] | join(",")
+          ' docs/models/inventory.json)
+          [[ -n $tasks ]] || exit 0
+
+          eval "setsid $SERVER > server.log 2>&1 &"
+          pid=$!
+          trap 'kill -9 -- "-$pid" 2>/dev/null || true' EXIT
+          for _ in {1..300}; do
+            curl -fsS http://localhost:8000/health >/dev/null 2>&1 && break
+            kill -0 "$pid" 2>/dev/null || { tail -n 100 server.log; exit 1; }
+            sleep 2
+          done
+          curl -fsS http://localhost:8000/health >/dev/null || { tail -n 100 server.log; exit 1; }
+
+          uvx --from 'lm-eval[api]==0.4.13' lm-eval run --model local-completions \
+            --model_args "model=$CHECKPOINT,base_url=http://localhost:8000/v1/completions,num_concurrent=64,tokenizer_backend=None,tokenized_requests=False" \
+            --tasks "$tasks" --gen_kwargs temperature=0 --output_path results
+
+          python3 -m integrations.evaluation.accuracy --results results --framework "$FRAMEWORK" \
+            --model "$CHECKPOINT" --output "records/accuracy-${{ strategy.job-index }}.jsonl"
+
+      - name: Upload records
+        uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: {name: 'measure-records-serving-${{ strategy.job-index }}', path: records/, overwrite: true, if-no-files-found: ignore, retention-days: 7}
 
       - name: Upload serving sweeps
         uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
-        with: {name: 'measure-serving-${{ strategy.job-index }}', path: sweep/, overwrite: true, if-no-files-found: ignore, retention-days: 7}
+        with:
+          # The nightly summary reads `measure-serving-*`, vLLM's sweeps.
+          name: measure-${{ matrix.framework == 'vllm' && 'serving' || 'sglang' }}-${{ strategy.job-index }}
+          path: sweep/
+          overwrite: true
+          if-no-files-found: ignore
+          retention-days: 7

@@ -35,9 +35,20 @@ runs:
         run-id: ${{ inputs.run-id }}
         github-token: ${{ inputs.run-id != '' && github.token || '' }}
 
-    - name: Extract trace and serving metrics
+    - name: Download evaluation records
+      uses: actions/download-artifact@v4
+      with:
+        pattern: measure-records-*
+        merge-multiple: true
+        path: records
+        run-id: ${{ inputs.run-id }}
+        github-token: ${{ inputs.run-id != '' && github.token || '' }}
+
+    - name: Extract trace metrics and gather records
       id: extract
       shell: bash
+      env:
+        SERIES: ${{ github.action_path }}/../series.json
       run: |
         out="$RUNNER_TEMP/metrics.jsonl"
         shopt -s nullglob
@@ -91,20 +102,18 @@ runs:
           ' "$trace"
         done > "$out"
 
-        for summary in sweep/*/*/*/summary.json; do
-          IFS=/ read -r _ slug scenario _ <<< "$summary"
-
-          jq -c --arg model "${slug/--//}" --arg scenario "$scenario" '
-            def measure($m; $f):
-              {metric: "furiosa_opt.serving.\($m)_ms",
-               tags: ["model:\($model)", "batch:\(.max_concurrency)", "scenario:\($scenario)"],
-               value: .["median_\($f)_ms"]} | select(.value != null);
-
-            .[] |
-            if .completed != .num_prompts or (.failed // 0) != 0
-            then error("Incomplete serving measurements") else . end |
-            measure("ttft"; "ttft"), measure("tpot"; "tpot"), measure("request"; "e2el")
-          ' "$summary"
+        # A tool's records are data from the measured revision: only its own metrics, and no tag
+        # that names the run, which the publish step adds.
+        for records in records/*.jsonl; do
+          jq -c --slurpfile series "$SERIES" '
+            if (.metric | type) == "string" and (.value | type) == "number"
+              and ((.metric | ltrimstr("furiosa_opt.")) as $name | $series[0][$name] as $tags |
+                .metric == "furiosa_opt.\($name)" and $tags != null
+                and (.tags | map(split(":")[0]) | sort) == ($tags | sort)
+                and all(.tags[]; test("^[a-z_]+:[a-z0-9_./-]+\\z")))
+            then {metric, tags, value}
+            else error("Invalid record \(tojson)") end
+          ' "$records"
         done >> "$out"
 
         echo "path=$out" >> "$GITHUB_OUTPUT"

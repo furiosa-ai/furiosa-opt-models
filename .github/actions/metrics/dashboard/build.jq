@@ -22,6 +22,15 @@ def level($y; $mark): {data: {values: [{}]}, mark: ({type: "rule"} + $mark), enc
 # panel has no data.
 def legend($title): .layer |= map(if .name == "series" then .encoding.color.title = $title else . end);
 
+# A trend chart that draws the values themselves on `$axis`, not their change.
+def absolute($axis): .transform |= map(select(.filter != "isValid(datum.previous)"))
+    | .layer |= map(
+        if .name == "series" then
+          .encoding.y = {field: "value", type: "quantitative", title: $axis, scale: {zero: false}}
+          | .encoding.tooltip |= map(select(.field | IN("previous", "change") | not)
+              | if .field == "value" then .title = $axis | .format = ",.4~g" else . end)
+        else select(.mark.type != "rule") end);
+
 # A capacity chart's axes: a text workload trades tokens per user for tokens per chip, a pooling
 # one its request latency for requests per chip.
 def axes($metric):
@@ -46,7 +55,11 @@ def dashboard($tasks):
         | if .chart == "capacity" then
             .metric as $metric | $capacity | legend("Nightly · \($nightly | name) · latest commits") | axes($metric)
           else
-            (.legend // "Workload") as $legend | $trend | legend($legend)
+            (.legend // "Workload") as $legend
+            | $inventory.fidelity.limits[.metric | ltrimstr("fidelity.")] as $limit
+            | if .chart == "value" then .axis as $axis | $trend | absolute($axis) else $trend end
+            | legend($legend)
+            | if $limit then .layer += [level($limit; {color: "#c41200", strokeDash: [4, 4]})] else . end
             | if $budget then .layer += [
                 level($budget; {color: "#c41200", strokeDash: [4, 4]}),
                 level($budget; {type: "text", text: "budget +\($budget)%", color: "#c41200",
@@ -54,10 +67,10 @@ def dashboard($tasks):
               ] else . end
           end;
 
-    # A panel of a metric in milliseconds, a series per commit, CI run and tag; a kernel's cycles
+    # A panel of a metric, a series per commit, CI run and tag; a kernel's cycles
     # convert at the inventory's `cycles_per_ms`, its profile counter's rate.
     def panel:
-        ([if .chart == "capacity" then "scenario:\($nightly | scenario)" else empty end]
+        ([if .chart == "capacity" then "scenario:\($nightly | scenario)", "framework:\(.framework)" else empty end]
          | ["!stage:sample", "!event:pull_request"] + . + ["$model"] | join(",")) as $scope
         | (["commit", "run", "attempt"] + (if .chart == "capacity" then ["batch"] else .tags end)
            | join(",")) as $group

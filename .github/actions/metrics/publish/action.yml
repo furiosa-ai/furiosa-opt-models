@@ -35,6 +35,7 @@ runs:
       env:
         METRICS: ${{ inputs.path }}
         LANDED: ${{ inputs.landed }}
+        SERIES: ${{ github.action_path }}/../series.json
         BASE: ${{ inputs.baseline }}
         DATADOG_API_KEY: ${{ inputs.api-key }}
         DATADOG_APP_KEY: ${{ inputs.app-key }}
@@ -47,13 +48,8 @@ runs:
         EVENT: ${{ github.event.workflow_run.event || github.event_name }}
         FORK: ${{ github.event.workflow_run.head_repository.fork }}
       run: |
-        QUERIES=(
-          "forward.step_ms model,test,case"
-          "kernel.cycles model,test,case,kernel"
-          "serving.ttft_ms model,batch,scenario"
-          "serving.tpot_ms model,batch,scenario"
-          "serving.request_ms model,batch,scenario"
-        )
+        # Each series and the tags that tell its points apart.
+        mapfile -t QUERIES < <(jq -r 'to_entries[] | "\(.key) \(.value | join(","))"' "$SERIES")
 
         query_datadog() {
           local filter=$1 group=$2 from to metric dims
@@ -94,10 +90,12 @@ runs:
         fi
         [[ -n $METRICS ]] || { echo "::error::Either path or landed=true is required." >&2; exit 1; }
 
-        jq -s --arg tree "$tree" '
-          def valid: type == "number" and . > 0 and (isinfinite | not) and (isnan | not);
+        jq -s --arg tree "$tree" --slurpfile inv docs/models/inventory.json '
+          # A level with a budget is compared by ratio, so its measurements are above zero.
+          def valid: $inv[0].budgets[.metric | split(".")[1]] as $budget | .value |
+            type == "number" and (isinfinite | not) and (isnan | not) and ($budget == null or . > 0);
 
-          if length == 0 or (unique_by([.metric, (.tags | sort)]) | length) != length or any(.[]; .value | valid | not)
+          if length == 0 or (unique_by([.metric, (.tags | sort)]) | length) != length or any(.[]; valid | not)
           then error("Invalid measurements") else . end |
           {series: map(
             # Code from a fork wrote these measurements, so no other run takes them as a baseline.
@@ -149,9 +147,11 @@ runs:
           # `furiosa_opt.<level>.<name>`: each level has its own percentage budget.
           def budget: $inv[0].budgets[.metric | split(".")[1]];
           def rounded: . * 100 | round / 100;
-          def valid: type == "number" and . > 0 and (isinfinite | not) and (isnan | not);
+          def valid($budget): type == "number" and (isinfinite | not) and (isnan | not)
+            and ($budget == null or . > 0);
 
-          map(if (.value | valid) and (.baseline == null or (.baseline | valid)) then .
+          map(budget as $budget |
+              if (.value | valid($budget)) and (.baseline == null or (.baseline | valid($budget))) then .
               else error("Invalid measurement: \(.metric) \(.tags)") end) |
           map(select(.baseline != null and budget != null and .value > .baseline * (1 + budget / 100)) |
               . + {change: ((.value / .baseline - 1) * 100)}) |
