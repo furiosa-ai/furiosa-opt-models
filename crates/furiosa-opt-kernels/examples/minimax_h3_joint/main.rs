@@ -13,9 +13,10 @@ mod weights;
 
 use std::path::Path;
 
-use furiosa_opt_kernels::models::diffusion::minimax_h3::joint_v2::{
-    BlockWeights, Chip, HiddenHbm, PackedCap, Width, h3_v2_leave, h3_v2_prod,
+use furiosa_opt_kernels::models::diffusion::minimax_h3::joint::{
+    BlockWeights, Chip, HiddenHbm, Leave, PackedCap, PackedHbm, Request, TimeHbm, Width,
 };
+use furiosa_opt_kernels::{Module, Optimized};
 use furiosa_opt_std::prelude::*;
 
 use reference::Official;
@@ -31,8 +32,24 @@ fn env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+#[device(chip = 4)]
+fn joint(
+    device: &mut Device,
+    weights: &BlockWeights,
+    request: &Request,
+    input: &HiddenHbm,
+    time: &TimeHbm,
+) -> HiddenHbm {
+    Optimized(weights).forward(device, (request, input, time))
+}
+
+#[device(chip = 4)]
+fn leave(device: &mut Device, request: &Request, input: &HiddenHbm) -> PackedHbm {
+    Optimized(Leave).forward(device, (request, input))
+}
+
 async fn run(device: &mut Device, w: &BlockWeights, x: &Inputs) -> Result<HiddenHbm, Error> {
-    launch(h3_v2_prod, (device, w, &x.request, &x.hidden, &x.time)).await
+    launch(joint, (device, w, &x.request, &x.hidden, &x.time)).await
 }
 
 /// Whether the output is finite and within the parity bound of the published block.
@@ -43,7 +60,7 @@ async fn check(
     want: &Official,
 ) -> Result<bool, Failure> {
     let out = run(device, w, x).await?;
-    let out = launch(h3_v2_leave, (&mut *device, &x.request, &out)).await?;
+    let out = launch(leave, (&mut *device, &x.request, &out)).await?;
     let out = out
         .to_host::<m![{ Chip }, PackedCap, Width]>(&mut device.pdma)
         .await?

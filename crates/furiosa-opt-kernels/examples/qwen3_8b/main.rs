@@ -13,7 +13,7 @@
 mod checkpoint;
 mod model;
 mod reference;
-#[path = "../minimax_h3_v2_choice/trace.rs"]
+#[path = "../minimax_h3_joint/trace.rs"]
 #[allow(dead_code)]
 mod trace;
 

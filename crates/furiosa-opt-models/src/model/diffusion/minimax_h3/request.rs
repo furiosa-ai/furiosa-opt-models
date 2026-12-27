@@ -2,7 +2,7 @@
 
 use crate::Error;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    Rotation, RowInputs, joint_v2, packing::Plan,
+    Rotation, RowInputs, joint, packing::Plan,
 };
 use furiosa_opt_std::prelude::*;
 
@@ -12,7 +12,7 @@ pub(super) use furiosa_opt_kernels::models::diffusion::minimax_h3::request::{Inp
 pub(super) struct Request<R: AxisName, K: AxisName, T, A, V> {
     pub(super) plan: Plan,
     pub(super) inputs: Inputs<R, K, T, A, V>,
-    pub(super) joint: joint_v2::Request,
+    pub(super) joint: joint::Request,
 }
 
 impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Request<R, K, T, A, V> {

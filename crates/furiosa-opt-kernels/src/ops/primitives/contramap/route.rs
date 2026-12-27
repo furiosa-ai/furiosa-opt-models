@@ -207,19 +207,6 @@ where
     Route::resolve(SrcSlice::MAP, SrcTime::MAP, DstSlice::MAP, DstTime::MAP)
 }
 
-/// Resolves `SwitchConfig` from full in-slice `(SrcSlice, SrcElem) -> (DstSlice, DstElem)` split by
-/// innermost packet `Packet`.
-pub const fn route<SrcSlice, SrcElem, DstSlice, DstElem, Packet>() -> SwitchConfig
-where
-    SrcSlice: ConstMapping,
-    SrcElem: ConstMapping,
-    DstSlice: ConstMapping,
-    DstElem: ConstMapping,
-    Packet: Count,
-{
-    Route::<SrcSlice, SrcElem, DstSlice, DstElem, Packet>::CONFIG
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

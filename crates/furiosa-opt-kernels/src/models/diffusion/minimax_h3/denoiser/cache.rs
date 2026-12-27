@@ -1,5 +1,5 @@
 //! TeaCache statistics and residual compositions over checked H3 rows; the first block's probe is
-//! [`h3_v2_probe`](super::super::joint_v2::h3_v2_probe).
+//! [`Probe`](super::super::joint::Probe).
 //!
 //! Row operations use only the checked initialized prefix, retaining every rounding boundary.
 //! Callers own destinations, operands and metadata through completion of their readers.

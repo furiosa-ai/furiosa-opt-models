@@ -1,7 +1,7 @@
 //! Bind the numerical consumers' work to one checked H3 request before uploading metadata.
 
 use super::embeddings::Chips;
-use super::joint_v2;
+use super::joint;
 use super::packing::{
     Capacity, DEFAULT_MAX_TEXT, FIRST_TRANSFER, LAST_TRANSFER, PARTS, Plan, ROW_BLOCK, TABLE_ROWS,
     TEXT_STRIP,
@@ -126,10 +126,10 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R
     }
 
     /// Upload the same checked rows, angles and visibility for the joint blocks.
-    pub async fn upload_joint(&self, device: &mut Device) -> Result<joint_v2::Request, Error> {
+    pub async fn upload_joint(&self, device: &mut Device) -> Result<joint::Request, Error> {
         let rotation = self.positions.low().iter();
         let rotation: Vec<_> = rotation.map(|v| bf16::from_bits(v.to_bits())).collect();
-        Ok(joint_v2::Request::upload(device, &self.plan(), &rotation).await?)
+        Ok(joint::Request::upload(device, &self.plan(), &rotation).await?)
     }
 
     /// Supply formatted coefficients for the same checked metadata.
@@ -334,10 +334,6 @@ impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
 
     pub fn prefix(&self) -> &Prefix<R> {
         self.prefix.prefix()
-    }
-
-    pub(crate) fn prefix_plan(&self) -> &WorkPlan<R> {
-        &self.prefix
     }
 
     pub fn keys(&self) -> &Keys<R, K> {

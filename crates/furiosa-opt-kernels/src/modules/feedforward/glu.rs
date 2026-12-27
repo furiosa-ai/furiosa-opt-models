@@ -108,7 +108,6 @@ pub(crate) mod tests {
     use crate::tensor::live::{Live, tests::count};
     use crate::tensor::{parallel::Chip, scalar::Value};
     use crate::tests::DEVICE;
-    use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 
     /// BF16 gate, up and down projections around SiLU and the product.

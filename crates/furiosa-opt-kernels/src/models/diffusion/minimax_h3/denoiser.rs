@@ -5,17 +5,14 @@
 //! metadata, refined text and scratch remain outside this tree. The parent pipeline supplies
 //! the transformer's physical checkpoint prefix; this owner consumes its whole weight subtree.
 
-use super::{embeddings, joint_v2::BlockWeights, transformer};
+use super::{embeddings, joint::BlockWeights, transformer};
 use crate::modules::diffusion::PairedHead;
 use crate::modules::generic::{Layers, Named, Rolled};
 use crate::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::DeviceSend;
 
-pub use spans::WithSpans;
-
 pub mod cache;
 pub mod launch;
-mod spans;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// The default four-chip weight tree. Each joint block owns its parameters once, in the layouts its
@@ -82,8 +79,5 @@ pub struct Model<Embeddings, Refiner, Blocks, Heads> {
     pub blocks: Blocks,
     pub heads: Heads,
 }
-
-/// Unit child slot of one Live adaptive block; request tensors and metadata live separately.
-pub type BlockState = ();
 
 pub const DEPTH: usize = 50;

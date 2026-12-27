@@ -10,7 +10,7 @@ use crate::Module;
 use crate::ops::primitives::method::{self, Pdma, Tdma, TransferMethod};
 use crate::tensor::map::SizeOf;
 
-pub use peer::{ChipPermutation, Cross4, Peer, Swap2, Swap4};
+pub use peer::{Cross4, Peer, Swap2, Swap4};
 pub use shard::ChipShard;
 
 mod hbm;

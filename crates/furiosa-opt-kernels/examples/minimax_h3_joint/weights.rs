@@ -3,14 +3,15 @@
 use std::fs::File;
 use std::path::Path;
 
-use furiosa_opt_kernels::models::diffusion::minimax_h3::joint_v2::{
-    Chip, HiddenHbm, PackedCap, PackedHbm, Request, TimeFeatures, TimeHbm, TimeStep, Width,
-    h3_v2_enter, host::BlockSource,
+use furiosa_opt_kernels::models::diffusion::minimax_h3::joint::{
+    Chip, EmbeddedTimeHbm, Enter, HiddenHbm, PackedCap, PackedHbm, Request, TimeFeatures, TimeHbm,
+    TimeStep, Width, host::BlockSource,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{
     Capacity, DEFAULT_GATHER_ROWS, Modality, Plan,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::positions::Positions;
+use furiosa_opt_kernels::{Module, Optimized};
 use furiosa_opt_std::prelude::*;
 use memmap2::Mmap;
 use safetensors::SafeTensors;
@@ -20,6 +21,16 @@ pub const CHIPS: usize = 4;
 pub const WIDTH: usize = 5376;
 pub const AUDIO: usize = 414;
 pub const VIDEO: usize = 37296;
+
+#[device(chip = 4)]
+fn enter(
+    device: &mut Device,
+    request: &Request,
+    input: &PackedHbm,
+    time: &EmbeddedTimeHbm,
+) -> (HiddenHbm, TimeHbm) {
+    Optimized(Enter).forward(device, (request, input, time))
+}
 
 /// One block's checkpoint tensors in BF16.
 pub struct Checkpoint([Vec<bf16>; 10]);
@@ -148,7 +159,7 @@ pub async fn upload_inputs(
         HostTensor::<f32, m![{ Chip }, TimeStep, TimeFeatures]>::from_vec(time.repeat(CHIPS))
             .to_hbm(&mut device.pdma)
             .await?;
-    let (hidden, time) = launch(h3_v2_enter, (device, &request, &hidden, &time)).await?;
+    let (hidden, time) = launch(enter, (device, &request, &hidden, &time)).await?;
     Ok(Inputs {
         plan,
         request,

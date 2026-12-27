@@ -14,7 +14,6 @@ use std::marker::PhantomData;
 
 mod gather;
 pub mod packed;
-pub mod prefix;
 
 /// A slice's four columns of every 1024.
 type Columns<W> = Packets<m![W / 1024], m![W % 4 # 8], m![W % 4]>;

@@ -4,18 +4,18 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, TiedHeads, WithSpans};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, TiedHeads};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::joint_v2::mapping::{
+use furiosa_opt_kernels::models::diffusion::minimax_h3::joint::mapping::{
     AdalnLayout, Chip, DownLayout, FullMod, Head, HeadNormLayout, NormLayout, OutLayout, QkvLayout,
     TimeFeatures, UpLayout, Width,
 };
-use furiosa_opt_kernels::models::diffusion::minimax_h3::joint_v2::{BlockWeights, host};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::joint::{BlockWeights, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::text::{
     BlockedHeadProjection, DeferredQkv,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
-    LiveNormalizedQkv, Prefix, RefinerBlock, RefinerStack, Unpositioned, UnrolledRange,
+    RefinerBlock, RefinerStack, Unpositioned, UnrolledRange,
 };
 use furiosa_opt_kernels::modules::diffusion::PairedHead;
 use furiosa_opt_kernels::modules::generic::Named;
@@ -189,20 +189,12 @@ leaves! {
 }
 
 parameters! {
-    WithSpans<M> { 0 as "": M = "" }
-}
-
-parameters! {
     Embeddings<Text, Video, Audio, Time> {
         text: Text = "condition_proj",
         video: Video = "video_patch_proj",
         audio: Audio = "audio_patch_proj",
         time: Time = "time_embedder",
     }
-}
-
-parameters! {
-    LiveNormalizedQkv<M> { 0 as "": M = "" }
 }
 
 parameters! {
@@ -229,10 +221,6 @@ parameters! {
 }
 
 parameters! {
-    Prefix<M> { 0 as "": M = "" }
-}
-
-parameters! {
     [Projection; View] BlockedHeadProjection<Projection, View>;
     In<X> = BlockedHeadProjection<Projection::In<X>, View>;
     { projection: Projection = ""; reshape: Reshape::new() }
@@ -246,7 +234,7 @@ parameters! {
 mod tests {
     use std::collections::BTreeMap;
 
-    use furiosa_opt_kernels::models::diffusion::minimax_h3::joint_v2::BlockWeights;
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::joint::BlockWeights;
 
     use super::STORED;
     use crate::checkpoint::{View, load_at};

@@ -1,139 +1,32 @@
-//! H3's checkpoint-named refiner and joint-block weight compositions.
+//! H3's checkpoint-named text refiner.
 //!
-//! Joint attention takes fourteen heads per chip, orders Q/K features for partial rotary and
-//! gathers rows in nonuniform tiles. The refiner replicates all heads on four chips and keeps
-//! checkpoint feature order. These owning trees reuse public loaders and numerical leaves.
-//! The refiner uses a finite text envelope; joint Live execution uses [`super::joint::Context`].
-//! Request state supplies visibility and runtime lengths separately from these weights.
+//! The refiner replicates all heads on four chips, keeps checkpoint feature order and uses a finite
+//! text envelope. Request state supplies visibility and runtime lengths separately from its weights.
 
 use super::Placement;
-use super::embeddings::{Chips, EPSILON, Time, Width};
-use super::packing::{DEFAULT_GATHER_TILES, GATHER_BODY, GATHER_HEAD};
+use super::embeddings::{EPSILON, Width};
+
 use crate::Module;
 use crate::modules::generic::{Collection, Layers, Named};
-use crate::modules::parallel::{Exchanged, Gathered};
-use crate::modules::{attention, diffusion, feedforward};
+
+use crate::modules::{attention, feedforward};
 use crate::ops::functional::activation::SwiGlu;
 use crate::ops::functional::activation::elementwise::add::Add;
 use crate::ops::functional::activation::swiglu::GateUp;
 use crate::ops::functional::attention::{Attention, Flash, Strategy, flash, full, geometry};
-use crate::ops::functional::linear::collective::InTiles;
-use crate::ops::functional::linear::{Linear, grouped, modulation};
-use crate::ops::functional::normalization::adaptive::gated;
-use crate::ops::functional::normalization::{AdaptiveRms, RmsNorm};
+
+use crate::ops::functional::linear::Linear;
+
+use crate::ops::functional::normalization::RmsNorm;
 use crate::tensor::Weight;
-use crate::tensor::live::Live;
+
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Parallelism;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-pub use prefix::Prefix;
 use std::marker::PhantomData;
 
-mod prefix;
-
 type ChipsOf<P> = <P as Parallelism>::Chip;
-type Local<W> = <Placement as Parallelism>::Local<W>;
-
-/// Joint attention and feed-forward residuals, with exact checkpoint names for all children.
-///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Block<W = Width, A = Attended, F = Expanded, T = Time, X = Hbm, Tiles = GatherTiles> =
-    diffusion::Adaptive<
-        Named<"adaln_proj.linear", Modulation<T, W, X>>,
-        Named<"attn", BlockAttention<W, A, X, Tiles>>,
-        Named<"mlp", BlockFeedForward<W, F, X>>,
-        Named<"norm1", AdaptiveNorm<W, X>>,
-        gated::Add,
-        Named<"norm2", AdaptiveNorm<W, X>>,
-    >;
-
-/// Packed joined QKV, explicit head norms, optimized attention and whole head-to-row exchange.
-/// The Live call uses [`super::joint::Context`]; the adaptive block also binds request spans
-/// through [`super::denoiser::WithSpans`]. Loading alone does not validate the numerical call.
-///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> = attention::Full<
-    LiveNormalizedQkv<
-        attention::NormalizedQkv<
-            Named<
-                "qkv_proj",
-                Gathered<
-                    full::Joined<
-                        full::Projection<
-                            GroupedLinear<W, full::Joint<Local<A>>, X>,
-                            flash::Head,
-                            Rotated,
-                            { full::QkvSource::Sharded },
-                        >,
-                    >,
-                    Placement,
-                    Tiles,
-                >,
-            >,
-            Named<"q_norm", HeadNorm<Rotated, X>>,
-            Named<"k_norm", HeadNorm<Rotated, X>>,
-        >,
-    >,
-    Attention<PhantomData<Heads<Local<A>>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
-    Named<"out_proj", Exchanged<GroupedLinear<A, W, X>, Placement>>,
->;
-
-/// Lift a [`attention::NormalizedQkv`] composition over the shared live interval returned by its projection.
-/// The existing projection, gain loading, residency tree and three child state slots are reused.
-/// Both normalization children must preserve their input interval. Their tile-padding contracts
-/// still apply; this wrapper neither initializes nor exposes the allocation tail.
-#[derive(Debug, DeviceSend)]
-pub struct LiveNormalizedQkv<M>(pub M);
-
-impl<X, Q, K, V, NQ, NK, P, QN, KN, R: AxisName> Module<&X>
-    for LiveNormalizedQkv<attention::NormalizedQkv<P, QN, KN>>
-where
-    P: for<'x> Module<&'x X, Output = Live<(Q, K, V), R>>,
-    QN: for<'x> Module<Live<&'x Q, R>, Output = Live<NQ, R>>,
-    KN: for<'x> Module<Live<&'x K, R>, Output = Live<NK, R>>,
-{
-    type Output = Live<(NQ, NK, V), R>;
-
-    fn forward(&self, device: &mut Device, input: &X) -> Self::Output {
-        let projected = self.0.projection.forward(&mut *device, input);
-        let interval = projected.with(());
-        let (query, key, value) = projected.into_value();
-        let query = self
-            .0
-            .query_norm
-            .forward(&mut *device, interval.with(&query));
-        let key = self.0.key_norm.forward(device, interval.with(&key));
-        interval.with((query.into_value(), key.into_value(), value))
-    }
-}
-
-/// Replicated K-grouped gate/up and down matrices, with `bf16(bf16(silu(gate)) * up)` products.
-///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type BlockFeedForward<W = Width, F = Expanded, X = Hbm> = Prefix<
-    feedforward::Mlp<
-        Named<"fc1", GroupedLinear<W, GateUp<F>, X>>,
-        SwiGlu,
-        Named<"fc2", GroupedLinear<F, W, X>>,
-    >,
->;
-
-/// A quarter of every one of the eighteen modulation chunks on each chip.
-///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Modulation<T = Time, W = Width, X = Hbm> = modulation::Projection<
-    T,
-    W,
-    Chips,
-    Local<W>,
-    <X as Memory>::Tensor<bf16, Chips, m![{ Symbol<modulation::Modulations<Local<W>>> }, T]>,
-    <X as Memory>::Tensor<f32, Chips, m![{ Symbol<modulation::Modulations<Local<W>>> }, 1 # 8]>,
->;
-
-/// Packed adaptive RMS normalization with the family's epsilon.
-pub type AdaptiveNorm<W = Width, X = Hbm> =
-    AdaptiveRms<W, EPSILON, Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>;
 
 /// Unroll an explicit constant range when the device compiler cannot unroll enumeration.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
@@ -310,14 +203,8 @@ pub type Norm<W = Width, X = Hbm, P = Placement> = RmsNorm<
     Weight<m![W], ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![W]>>,
 >;
 
-/// Linear projection with K-grouped weights.
-pub type GroupedLinear<I, O, X = Hbm> = Linear<I, O, Chips, grouped::Grouped<I, O, Chips, X>>;
-
 pub type Dense<I, O, X = Hbm, P = Placement> =
     Linear<I, O, ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![O, I]>>;
-
-/// Maximum-2048 gather allocation: one 256-row first tile and ten 1024-row bodies.
-pub type GatherTiles = InTiles<GATHER_BODY, DEFAULT_GATHER_TILES, GATHER_HEAD>;
 
 /// Score multiplier fixed by the 128-feature heads.
 pub const SCALE: usize = geometry::scale(flash::Head::SIZE);

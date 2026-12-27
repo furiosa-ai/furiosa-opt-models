@@ -17,7 +17,6 @@ pub mod denoiser;
 pub mod embeddings;
 pub mod host;
 pub mod joint;
-pub mod joint_v2;
 pub mod packing;
 pub mod positions;
 pub mod request;

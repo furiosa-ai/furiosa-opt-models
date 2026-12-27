@@ -11,7 +11,7 @@
 #![feature(proc_macro_hygiene, stmt_expr_attributes)]
 #![register_tool(furiosa_opt)]
 
-#[path = "../minimax_h3_v2_choice/trace.rs"]
+#[path = "../minimax_h3_joint/trace.rs"]
 mod trace;
 mod weights;
 
@@ -58,7 +58,7 @@ const ARMS: [Arm; 3] = [Arm::Selected, Arm::WithoutCache, Arm::SubActivation];
 
 #[device(chip = 2)]
 #[allow(clippy::too_many_arguments)]
-fn nemo_v2_prod(
+fn nemo_prod(
     device: &mut Device,
     stack: &Layers<Hbm, DEPTH>,
     live: &Value<Chips>,
@@ -76,7 +76,7 @@ fn nemo_v2_prod(
 
 #[device(chip = 2)]
 #[allow(clippy::too_many_arguments)]
-fn nemo_v2_without_cache(
+fn nemo_without_cache(
     device: &mut Device,
     stack: &Layers<Hbm, DEPTH>,
     live: &Value<Chips>,
@@ -103,7 +103,7 @@ fn nemo_v2_without_cache(
 
 #[device(chip = 2)]
 #[allow(clippy::too_many_arguments)]
-fn nemo_v2_sub(
+fn nemo_sub(
     device: &mut Device,
     stack: &Layers<Hbm, DEPTH>,
     live: &Value<Chips>,
@@ -502,9 +502,9 @@ async fn step(
         &r.pages,
     );
     match arm {
-        Arm::Selected => launch(nemo_v2_prod, args).await,
-        Arm::WithoutCache => launch(nemo_v2_without_cache, args).await,
-        Arm::SubActivation => launch(nemo_v2_sub, args).await,
+        Arm::Selected => launch(nemo_prod, args).await,
+        Arm::WithoutCache => launch(nemo_without_cache, args).await,
+        Arm::SubActivation => launch(nemo_sub, args).await,
     }
 }
 
@@ -575,7 +575,7 @@ async fn run() -> Result<(), Failure> {
     let spans = SpanCollector::default();
     tracing::subscriber::set_global_default(spans.clone())?;
 
-    let mut device = Device::new(nemo_v2_prod.topology())?;
+    let mut device = Device::new(nemo_prod.topology())?;
     let start = Instant::now();
     let stack = upload(&mut device, &Checkpoint::open(Path::new(&checkpoint))?).await?;
     let mut cache = cache(&mut device).await?;

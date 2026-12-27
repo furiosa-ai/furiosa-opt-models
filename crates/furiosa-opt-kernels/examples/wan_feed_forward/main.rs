@@ -4,7 +4,7 @@
 #![feature(register_tool, proc_macro_hygiene)]
 #![register_tool(furiosa_opt)]
 
-#[path = "../minimax_h3_v2_choice/trace.rs"]
+#[path = "../minimax_h3_joint/trace.rs"]
 #[allow(dead_code)]
 mod trace;
 

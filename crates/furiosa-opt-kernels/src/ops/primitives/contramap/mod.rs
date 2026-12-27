@@ -5,13 +5,12 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub use collective::{
-    AllGather, AllToAll, ChipPermutation, ChipShard, ClusterSwap, Cross4, Peer, Swap2, Swap4,
-    TileWindow,
+    AllGather, AllToAll, ChipShard, ClusterSwap, Cross4, Peer, Swap2, Swap4, TileWindow,
 };
 pub use halves::{Halves, LandHalves, SendHalves, SplitHalves};
 pub use place::{LandTile, LoadTile, StageTile, StoreTile};
 pub use reorder::{Ring, Turn};
-pub use route::{AlignSlice, Route, route, switch_config};
+
 pub use tile::{InnerTile, LeadingAxis};
 pub use view::{Prefix, at, at_mut};
 
