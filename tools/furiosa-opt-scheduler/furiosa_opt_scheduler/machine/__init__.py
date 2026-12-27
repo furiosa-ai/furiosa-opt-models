@@ -35,6 +35,15 @@ class Machine:
     chips: int = 1
     chip: Chip = field(default_factory=lambda: Chip())
     interconnect: Interconnect = field(default_factory=lambda: Interconnect())
+    background: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.background < min(self.interconnect.peak, self.chip.hbm.peak):
+            raise ValueError("background bytes/s must be nonnegative and below PCIe and HBM peaks")
+
+    @property
+    def link_share(self) -> float:
+        return 1 - self.background / self.interconnect.peak
 
 
 @dataclass(frozen=True, slots=True)

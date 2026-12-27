@@ -89,11 +89,7 @@ class Pricing:
 
     def hbm(self, item: work.Hbm) -> Interval:
         if item.channel is work.Engine.PDMA:
-            dma, link = self.machine.chip.dma, self.machine.interconnect
-            hops = dma.pdma_hop_overhead_us * max(0, self.machine.chips - 2)
-            if item.bytes_count <= dma.pdma_small_swap_threshold:
-                return (item.bytes_count / dma.pdma_small_swap_bw).max(link.sync.interval) + hops
-            return item.bytes_count / link.rate.capped(link.peak) + link.sync.interval + hops
+            return self.pdma(item.bytes_count, self.machine.chips, work.LinkKind.PCIE)
         return hbm.duration(item, self.machine, self.contention)
 
     def sram(self, item: work.Sram) -> Interval:
@@ -184,18 +180,24 @@ class Pricing:
         return base
 
     def link(self, item: work.Link) -> Interval:
-        dma, link = self.machine.chip.dma, self.machine.interconnect
+        dma = self.machine.chip.dma
         if item.channel is work.Engine.TDMA:
-            body = (item.bytes_count / dma.tdma_peer_bw).max(
+            body = (item.bytes_count / (dma.tdma_peer_bw * self.machine.link_share)).max(
                 dma.tdma_peer_small_burst_floor.interval
             )
             return body + dma.sync.interval * max(0, item.chips - 2)
-        if item.kind in (work.LinkKind.ALL_TO_ALL, work.LinkKind.ALL_GATHER):
-            return item.bytes_count / link.rate.capped(link.peak) + link.sync.interval
-        extra = dma.pdma_hop_overhead_us * max(0, item.chips - 2)
-        if item.bytes_count <= dma.pdma_small_swap_threshold:
-            return (item.bytes_count / dma.pdma_small_swap_bw).max(link.sync.interval) + extra
-        return item.bytes_count / link.rate.capped(link.peak) + link.sync.interval + extra
+        return self.pdma(item.bytes_count, item.chips, item.kind)
+
+    def pdma(self, size: int, chips: int, kind: work.LinkKind) -> Interval:
+        dma, link = self.machine.chip.dma, self.machine.interconnect
+        share = self.machine.link_share
+        rate = (link.rate * share).capped(link.peak - self.machine.background)
+        if kind in (work.LinkKind.ALL_TO_ALL, work.LinkKind.ALL_GATHER):
+            return size / rate + link.sync.interval
+        extra = dma.pdma_hop_overhead_us * max(0, chips - 2)
+        if size <= dma.pdma_small_swap_threshold:
+            return (size / (dma.pdma_small_swap_bw * share)).max(link.sync.interval) + extra
+        return size / rate + link.sync.interval + extra
 
     def price(self, item: work.Item) -> Interval:
         """Dispatches one hardware-block `item` to its physical pricing method."""

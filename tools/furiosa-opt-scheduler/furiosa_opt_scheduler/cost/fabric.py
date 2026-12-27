@@ -7,7 +7,7 @@ import math
 from dataclasses import dataclass
 
 from ..ir import OpId
-from ..ir.work import Dpe, Engine
+from ..ir.work import Dpe, Engine, Hbm
 from ..machine import Duration, Interval, Machine, MemoryContention
 from ..result import Err, Ok, Result
 from .duration import duration
@@ -70,6 +70,7 @@ def simulate_fluid(
 
     def run_bound(*, upper: bool) -> tuple[list[float], list[float], float]:
         caps = FabricRates.of(machine, upper=upper)
+        hbm_share = 1 - machine.background / machine.chip.hbm.peak
         sram = machine.chip.cluster.pe.sram
         banks = caps.dm_port * sram.banks * sram.bank_bytes / sram.slice_bw_bytes_per_cycle
         launch_t, hold_t, body_t = [0.0] * count, [0.0] * count, [0.0] * count
@@ -82,8 +83,10 @@ def simulate_fluid(
             launch_t[i] = ln
             hold_t[i] = min(solo, max(ln, caps.pick(pf.hold)))
             body_t[i] = max(0.0, solo - ln)
+            item = events[i].item
+            if machine.background and isinstance(item, Hbm) and item.channel is Engine.TDMA:
+                body_t[i] /= hbm_share
             if (body := body_t[i]) > 0.0:
-                item = events[i].item
                 if isinstance(item, Dpe) and item.fetch_packets:
                     streamed = True
                     clock = (
@@ -176,7 +179,8 @@ def simulate_fluid(
             hbm_d = [(i, hbm_r[i]) for i in active if hbm_r[i] > 0.0]
             has_r = any(profs[i].is_read for i, _ in hbm_d)
             has_w = any(profs[i].is_write for i, _ in hbm_d)
-            h_sc = caps.water_fill(hbm_d, caps.hbm_rw if (has_r and has_w) else caps.hbm_seq)
+            ceiling = caps.hbm_rw if has_r and has_w else caps.hbm_seq
+            h_sc = caps.water_fill(hbm_d, ceiling * hbm_share)
             dm_d = [(i, dm_r[i]) for i in active if dm_r[i] > 0.0]
             mapped = any(
                 isinstance(item := events[i].item, Dpe) and item.read_bytes is not None
