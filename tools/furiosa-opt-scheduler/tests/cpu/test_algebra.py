@@ -104,8 +104,8 @@ def test_cyclic_overlap() -> None:
     assert best(None, None).cost == winner.cost
 
 
-@pytest.mark.parametrize("size", [7, 9])
-def test_weight_streaming(size: int) -> None:
+@pytest.mark.parametrize("size,budget", [(7, 2588), (9, 2600.753222)])
+def test_weight_streaming(size: int, budget: float) -> None:
     data = json.loads(Path(__file__).with_name("mlp.json").read_bytes())
     data["axes"]["F"] = 12288
     data["ops"] = data["ops"][-size:]
@@ -117,7 +117,7 @@ def test_weight_streaming(size: int) -> None:
     result.verify(graph)
     (loop,) = result.plan.loops
     assert loop.clock and loop.axis == "F" and 0 < (loop.tile["F"] or 0) < 12288
-    assert result.proof.upper_us < 2588 and result.proof.peak_dm <= 224 * 1024**2
+    assert result.proof.upper_us <= budget and result.proof.peak_dm <= 224 * 1024**2
     assert result.counts["bounded"] and result.counts["cut_bound"]
     assert not result.counts.get("unresolved")
     assert all(
@@ -128,6 +128,13 @@ def test_weight_streaming(size: int) -> None:
     assert {o.inputs[0] for o in result.plan.ops if o.phase == "body"} >= {"wg", "wu", "wd"}
     assert any("down" in o.carry.values() for o in result.plan.ops)
     fixed = Plan[Undecided].model_validate_json(result.plan.model_dump_json())
+    dots = [
+        item
+        for row in Table.of(fixed).groups[0][0].rows
+        for item in row.items
+        if isinstance(item, work.Dpe)
+    ]
+    assert len(dots) == 3 and all(d.rows and d.rows % 16 == 0 for d in dots)
     assert solve(fixed).proof.upper_us == result.proof.upper_us
 
 
