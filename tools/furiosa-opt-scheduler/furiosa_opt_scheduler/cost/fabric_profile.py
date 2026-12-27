@@ -33,6 +33,8 @@ class ItemProfile:
     is_write: bool
     dm_bytes: float
     dpe_slices: int
+    bank_cycles: float
+    sub_read: int
 
     @classmethod
     def of(cls, item: work.Item, machine: Machine) -> ItemProfile:
@@ -96,7 +98,27 @@ class ItemProfile:
             if owners:
                 mask &= ~ENG_BIT[Engine.TDMA]
             mask |= (owners or (1 << (chip.clusters * chip.cluster.pes)) - 1) << PE_SHIFT
-        return cls(mask, ln_iv, hd_iv, hbm_b, is_rd, is_wr, dm_b, dpe_sl)
+        read = written = 0
+        match item:
+            case work.Dpe():
+                read = item.fetch_bytes or (item.fetch.slice_bytes if item.fetch else 0) or 0
+                if not read and item.read_bytes:
+                    slices = item.active_slices or chip.slices
+                    read = (item.read_bytes + slices - 1) // slices
+                written = item.commit_bytes
+            case work.Ve():
+                read, written = item.fetch_bytes, item.commit_bytes
+            case work.Te():
+                read = written = item.slice_bytes or item.bytes_count // chip.slices
+            case work.Sram() | work.Switch():
+                read = item.slice_bytes or item.bytes_count // chip.slices
+            case work.Link() | work.Hbm():
+                pass
+        sram = chip.cluster.pe.sram
+        accesses = sum((n + sram.bank_bytes - 1) // sram.bank_bytes for n in (read, written))
+        cycles = 2 * accesses / sram.banks if item.engine is Engine.MAIN else 0.0
+        sub_read = read if item.engine is Engine.SUB else 0
+        return cls(mask, ln_iv, hd_iv, hbm_b, is_rd, is_wr, dm_b, dpe_sl, cycles, sub_read)
 
 
 @dataclass(frozen=True, slots=True)

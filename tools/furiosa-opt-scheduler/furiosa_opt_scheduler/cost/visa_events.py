@@ -41,9 +41,7 @@ def takes_then(st: ProgBranch) -> bool:
 
 
 def needs_replay(stmts: tuple[ProgStmt, ...], threshold: int) -> bool:
-    """Engine windows discard shared Switch demand and the ready set transferred by loop phis."""
-    streams: set[work.Engine] = set()
-    users: set[work.Engine] = set()
+    engines: set[work.Engine] = set()
     carried = False
 
     def visit(body: tuple[ProgStmt, ...]) -> None:
@@ -51,13 +49,7 @@ def needs_replay(stmts: tuple[ProgStmt, ...], threshold: int) -> bool:
         for st in body:
             match st:
                 case ProgCmd(items=items):
-                    for item in items:
-                        if isinstance(item, work.Dpe) and item.fetch_packets:
-                            streams.add(item.engine)
-                        if isinstance(item, work.Switch) or (
-                            isinstance(item, work.Ve) and item.inter_slice
-                        ):
-                            users.add(item.engine)
+                    engines.update(item.engine for item in items)
                 case ProgFor(trips=n):
                     if n:
                         carried |= n > threshold and bool(st.phis)
@@ -66,7 +58,7 @@ def needs_replay(stmts: tuple[ProgStmt, ...], threshold: int) -> bool:
                     visit(st.then_body if takes_then(st) else st.else_body)
 
     visit(stmts)
-    return carried or any(users - {engine} for engine in streams)
+    return carried or {work.Engine.MAIN, work.Engine.SUB} <= engines
 
 
 def replay_size(stmts: tuple[ProgStmt, ...], threshold: int) -> int:

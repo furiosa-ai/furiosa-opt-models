@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 
+import pytest
 from test_fluid_contention import BF16, FP8, assert_interval_close, fast_link_machine, make_graph
 
 from furiosa_opt_scheduler.cost import (
@@ -38,7 +39,32 @@ def test_dm_contention() -> None:
 
     assert res_full.value[1].midpoint > solo_full.midpoint * 1.02
     assert_interval_close(res_half.value[1], solo_half)
-    assert res_te.value[1].midpoint > solo_full.midpoint * 1.05
+    assert_interval_close(res_te.value[0][0].end, solo_full)
+
+
+@pytest.mark.parametrize("width,cycles", [(32, 2720), (16, 1440)])
+def test_bank_priority(width: int, cycles: int) -> None:
+    machine = Machine()
+    main = work.Dpe(
+        "dot",
+        2_684_354_560,
+        BF16,
+        ComputeUnit.MAIN,
+        fetch=work.Switch("x", 512 * 10240, 32, "Broadcast01", 1, 10240, slice1=32),
+        commit_bytes=5120 * width,
+    ).mapped(machine.chip, 8)
+    sub = work.Ve("max", 512 * 65536, 1, ComputeUnit.SUB, True, fetch_bytes=262144)
+    result = simulate_fluid(make_graph((sub, main)), machine)
+    assert isinstance(result, Ok)
+    reader, writer = result.value[0]
+    for item, span, extra in ((main, writer, 0), (sub, reader, cycles)):
+        solo = duration(item, MemoryContention.UNCONTENDED, machine)
+        assert span.end.lower.microseconds - span.start.lower.microseconds == pytest.approx(
+            solo.lower.microseconds
+        )
+        assert span.end.upper.microseconds - span.start.upper.microseconds == pytest.approx(
+            solo.upper.microseconds + extra * 1e6 / machine.chip.core_clock
+        )
 
 
 def test_parallel_ports() -> None:

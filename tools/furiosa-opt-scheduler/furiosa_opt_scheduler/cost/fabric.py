@@ -109,6 +109,7 @@ def simulate_fluid(
         launching: list[tuple[float, int]] = []
         finishing: list[tuple[float, int]] = []
         active: dict[int, float] = {}
+        charged: tuple[int, int] | None = None
         cp_done, starts, ends = [0.0] * count, [0.0] * count, [0.0] * count
         t, cp_end, busy, done, total = 0.0, 0.0, 0, 0, 0.0
 
@@ -170,7 +171,12 @@ def simulate_fluid(
             has_w = any(profs[i].is_write for i, _ in hbm_d)
             ceiling = caps.hbm_rw if has_r and has_w else caps.hbm_seq
             h_sc = caps.water_fill(hbm_d, ceiling * hbm_share)
-            dm_d = [(i, dm_r[i]) for i in active if dm_r[i] > 0.0]
+            main = next((i for i in active if events[i].item.engine is Engine.MAIN), None)
+            sub = next((i for i in active if profs[i].sub_read), None)
+            if upper and main is not None and sub is not None and charged != (main, sub):
+                charged = main, sub
+                active[sub] += profs[main].bank_cycles * 1e6 / machine.chip.core_clock
+            dm_d = [(i, dm_r[i]) for i in active if dm_r[i] > 0.0 and (main is None or i != sub)]
             mapped = any(
                 isinstance(item := events[i].item, Dpe) and item.read_bytes is not None
                 for i in active

@@ -107,7 +107,6 @@ def test_compute_overlap() -> None:
 
 
 def test_switch_overlap() -> None:
-    """Choices must preserve contention between a streamed fetch and concurrent reductions."""
     fetch = wk.Switch("fetch", 512 * 4096, 32, "Broadcast01", 1, 4096, slice1=32)
     score = wk.Dpe("score", 2_684_354_560, Scalar.BF16, ComputeUnit.MAIN, fetch=fetch)
     reduce = wk.Ve("reduce", 655360, 1, ComputeUnit.SUB, inter_slice=True)
