@@ -5,6 +5,9 @@
 // Execution methods.
 pub mod method;
 
+// The primitives ops are written in.
+pub mod algebra;
+
 // Elementwise functions.
 pub mod pointwise;
 pub(crate) mod vector;

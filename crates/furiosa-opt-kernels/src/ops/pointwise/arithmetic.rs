@@ -367,7 +367,7 @@ pub(super) fn fp_vrf<const T: Tu, D: Float, X: M, C: M, S: M, E: M + 'static, Y:
         .commit()
 }
 
-const fn innermost_divisible(map: ConstMap, factor: usize) -> bool {
+pub(crate) const fn innermost_divisible(map: ConstMap, factor: usize) -> bool {
     let Some((_, tail)) = map.try_split_tail(factor) else {
         return false;
     };
