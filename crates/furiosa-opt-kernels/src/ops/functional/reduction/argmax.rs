@@ -7,6 +7,10 @@ use crate::ops::functional::linear::stream::{
 };
 use crate::ops::functional::pointwise;
 use crate::ops::functional::scalar;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{
+    Along, Contramap, Down, Everywhere, Fold, Map, Monoid, Ordered, Packets,
+};
 use crate::tensor::mapping::Rows as Layout;
 use crate::tensor::{axis::Single, mapping::BroadcastClusters as Cluster, parallel::Chip};
 use core::borrow::Borrow;
@@ -100,91 +104,46 @@ impl<V: AxisName, Chip: M> Module<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, C
 
     fn forward(&self, device: &mut Device, logits: &HbmTensor<bf16, Chip, m![V]>) -> Self::Output {
         let logits: Rows<bf16, V, Chip> = logits.to_dm(&mut device.tdma);
-        let maximum: Reduced<f32, Chip> = device
-            .main
-            .begin(logits.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<Time<V>, m![V % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Segments<V>, m![V % 4]>()
-            .vector_intra_slice_reduce::<V, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_inter_slice_reduce::<m![1 # 256], m![1]>(InterSliceReduceOpF32::Max)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        type Order<V> = Packets<Time<V>, m![V % 8]>;
+        type Whole<V> = Along<V, Order<V>, m![1], m![1 # 8], Everywhere>;
+        let maximum = Fold::<{ Monoid::Max }, Reduced<f32, Chip>, Whole<V>>::on(
+            Main,
+            |logit| logit.narrow(),
+            |maximum| maximum.pad(),
+        )
+        .forward(&mut *device, logits.view());
         // Every reduced slice holds the same scalar; restore the original slice labels.
         let maximum: DmTensor<f32, Chip, Cluster, Slices<V>, m![1 # 8]> =
             unsafe { maximum.reshape() };
         let maximum = scalar::register(device, &maximum);
-        let shifted: Rows<f32, V, Chip> = device
-            .main
-            .begin(logits.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<Time<V>, m![V % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Segments<V>, m![V % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, &maximum)
-            .vector_widen_concat::<Time<V>, m![V % 8]>()
-            // Canonicalize -0 so equal signed zeros obey the same first-index rule.
-            .vector_clip(ClipBinaryOpF32::Add, 0.0_f32)
-            .vector_final()
-            .commit_trim::<m![V % 8]>()
-            .commit();
+        // Canonicalize -0 so equal signed zeros obey the same first-index rule.
+        let shifted = Map::<Rows<f32, V, Chip>, Order<V>>::on(Main, |logit| {
+            logit.narrow().sub(&maximum).widen().plus(0.0_f32)
+        })
+        .forward(&mut *device, logits.view());
         let indices: Rows<i32, V, Chip> = self.indices.to_dm(&mut device.tdma);
-        let indices: VrfTensor<i32, Chip, Cluster, Slices<V>, Elements<V>> = device
-            .sub
-            .begin(indices.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .collect::<Time<V>, m![V % 8]>()
-            .to_vrf();
+        let indices = Contramap::<
+            VrfTensor<i32, Chip, Cluster, Slices<V>, Elements<V>>,
+            Ordered<Order<V>, Sub>,
+        >::new()
+        .forward(&mut *device, indices.view());
         // Zero differences rank by reverse index. Negative differences remain negative even
         // after adding the largest index, including a subtraction that overflows to -infinity.
-        let ranked: Rows<i32, V, Chip> = device
-            .main
-            .begin(shifted.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .collect::<Time<V>, m![V % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_reinterpret::<i32>()
-            .vector_fxp(FxpBinaryOp::AddFxpSat, &indices)
-            .vector_final()
-            .commit_trim::<m![V % 8]>()
-            .commit();
-        let rank: Reduced<i32, Chip> = device
-            .main
-            .begin(ranked.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .collect::<Time<V>, m![V % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Segments<V>, m![V % 4]>()
-            .vector_intra_slice_reduce::<V, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_inter_slice_reduce::<m![1 # 256], m![1]>(InterSliceReduceOpI32::Max)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let token: DmTensor<i32, Chip, Cluster, m![1 # 256], m![1 # 4]> = device
-            .main
-            .begin(rank.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp_with_mode(
-                FxpBinaryOp::SubFxp,
-                BinaryArgMode::Mode10,
-                const { V::SIZE as i32 - 1 },
-            )
-            .vector_final()
-            .commit_trim::<m![1 # 4]>()
-            .commit();
+        let ranked = Map::<Rows<i32, V, Chip>, Order<V>>::floats(Main, |difference| {
+            difference.bits().add_sat(&indices)
+        })
+        .forward(&mut *device, shifted.view());
+        let rank = Fold::<{ Monoid::Max }, Reduced<i32, Chip>, Whole<V>>::on(
+            Main,
+            |rank| rank.narrow(),
+            |rank| rank.pad(),
+        )
+        .forward(&mut *device, ranked.view());
+        let token = Map::<
+            DmTensor<i32, Chip, Cluster, m![1 # 256], m![1 # 4]>,
+            Packets<m![1], m![1 # 8], m![1 # 4]>,
+        >::on(Main, |rank| rank.rsub(const { V::SIZE as i32 - 1 }))
+        .forward(&mut *device, rank.view());
         token.to_hbm(&mut device.tdma)
     }
 }
@@ -213,6 +172,12 @@ type Index<Hidden, V> = m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> }
 type Lanes<Rows> = m![{ Layout<Rows>::Lanes } # 8];
 type Half<Rows> = m![{ Layout<Rows>::Lanes } # 8 % 4];
 type Times<Rows> = m![{ Groups<Rows> }, { Layout<Rows>::Lanes } # 8 / 4];
+
+/// The rows' lanes, a group a packet.
+type OfRows<Rows> = Packets<Groups<Rows>, Lanes<Rows>>;
+/// Each row's fold over its `Count` summaries, the rows of `Batch` at a time.
+type OverSummaries<V, Count, Batch, Rows> =
+    Down<V, Packets<m![{ Batch }, { Count }], Lanes<Rows>>, Batch, Lanes<Rows>>;
 
 #[derive(Clone, Debug)]
 struct BatchSize<Rows>(PhantomData<Rows>);
@@ -281,72 +246,87 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
             .tile::<Index<Hidden, V>, 1, Column<Hidden, V>>(at);
         // Two lane halves remain in the reduction, of an eight-slot accumulator; the tensor unit
         // commits both summaries to their pass's slots, leaving DMA to the weight stream.
-        Maximum::<V, P<Hidden, V>, Rows>::of(&mut context.main, logits.view())
-            .commit_view(candidates.maximum.view_mut().tile::<Index<Hidden, V>, 1,
-                m![1 #{!} ({ Index<Hidden, V> }), { Groups<Rows> }, { Lanes<Rows> }],
-            >(at));
-        let maximum: VrfTensor<
-            f32, Chips, stream::Cluster<V>, stream::Reduced<Hidden, V>,
-            m![{ Groups<Rows> }, { Lanes<Rows> }],
-        > = context.sub.begin(candidates.maximum.view().tile::<Index<Hidden, V>, 1,
-            m![1 # ({ Index<Hidden, V> }), { Groups<Rows> }, { Lanes<Rows> }],
-        >(at))
-            .fetch::<Groups<Rows>, Lanes<Rows>>()
-            .collect::<Groups<Rows>, Lanes<Rows>>()
-            .to_vrf();
+        type Slot<Hidden, V, Rows> =
+            m![1 #{!} ({ Index<Hidden, V> }), { Groups<Rows> }, { Lanes<Rows> }];
+        type Kept<Chips, D, Hidden, V, Rows> = DmTensor<
+            D,
+            Chips,
+            stream::Cluster<V>,
+            stream::Reduced<Hidden, V>,
+            Slot<Hidden, V, Rows>,
+        >;
+        type OverPass<Hidden, V, Rows> = OverSummaries<V, P<Hidden, V>, Groups<Rows>, Rows>;
+        Fold::<{ Monoid::Max }, Kept<Chips, f32, Hidden, V, Rows>, OverPass<Hidden, V, Rows>>::on(
+            Main,
+            |logit| logit.narrow(),
+            |maximum| maximum.widen(),
+        )
+        .forward(
+            &mut *context,
+            (
+                logits.view(),
+                candidates
+                    .maximum
+                    .view_mut()
+                    .tile::<Index<Hidden, V>, 1, Slot<Hidden, V, Rows>>(at),
+            ),
+        );
+        let maximum = Contramap::<
+            VrfTensor<
+                f32,
+                Chips,
+                stream::Cluster<V>,
+                stream::Reduced<Hidden, V>,
+                m![{ Groups<Rows> }, { Lanes<Rows> }],
+            >,
+            Ordered<OfRows<Rows>, Sub>,
+        >::new()
+        .forward(
+            &mut *context,
+            candidates.maximum.view().tile::<Index<Hidden, V>, 1,
+                m![1 # ({ Index<Hidden, V> }), { Groups<Rows> }, { Lanes<Rows> }],
+            >(at),
+        );
         // The token numbers as floats, the factor of a row's maxima below.
-        let numbers: DmTensor<
-            f32,
-            Chips,
-            stream::Cluster<V>,
-            stream::Reduced<Hidden, V>,
-            P<Hidden, V>,
-        > = context
-            .main
-            .begin(iota)
-            .fetch::<m![{ P<Hidden, V> } / 8], m![V % 8]>()
-            .collect::<m![{ P<Hidden, V> } / 8], m![V % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp_to_fp(31)
-            .vector_final()
-            .commit_trim::<m![V % 8]>()
-            .commit();
-        let numbers: VrfTensor<
-            f32,
-            Chips,
-            stream::Cluster<V>,
-            stream::Reduced<Hidden, V>,
-            P<Hidden, V>,
-        > = context
-            .sub
-            .begin(numbers.view())
-            .fetch::<m![{ P<Hidden, V> } / 8], m![V % 8]>()
-            .collect::<m![{ P<Hidden, V> } / 8], m![V % 8]>()
-            .to_vrf();
+        type OfTokens<Hidden, V> = Packets<m![{ P<Hidden, V> } / 8], m![V % 8]>;
+        let numbers = Map::<
+            DmTensor<f32, Chips, stream::Cluster<V>, stream::Reduced<Hidden, V>, P<Hidden, V>>,
+            OfTokens<Hidden, V>,
+        >::words(Main, |token| token.from_fixed(31))
+        .forward(&mut *context, iota);
+        let numbers = Contramap::<
+            VrfTensor<f32, Chips, stream::Cluster<V>, stream::Reduced<Hidden, V>, P<Hidden, V>>,
+            Ordered<OfTokens<Hidden, V>, Sub>,
+        >::new()
+        .forward(&mut *context, numbers.view());
         // Only a maximum's difference is zero, the scale taking the rest past -2^26 or to -inf: exp
         // is 1 at the maxima, 0 elsewhere, and its largest token-number product is the first's.
-        context.main.begin(logits.view())
-            .fetch::<m![{ Groups<Rows> }, { P<Hidden, V> }], Lanes<Rows>>()
-            .collect::<m![{ Groups<Rows> }, { P<Hidden, V> }], Lanes<Rows>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Groups<Rows> }, { P<Hidden, V> }, { Layout<Rows>::Lanes } # 8 / 4],
-                Half<Rows>,
-            >()
-            .vector_fp_binary(FpBinaryOp::SubF, &maximum)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), SCALE)
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &numbers)
-            .vector_intra_slice_reduce::<V, Times<Rows>, Half<Rows>>(IntraSliceReduceOpF32::Max)
-            .vector_widen_concat::<Groups<Rows>, Lanes<Rows>>()
-            .vector_fp_to_fxp(31)
-            .vector_final()
-            .commit_trim::<Lanes<Rows>>()
-            .commit_view(candidates.rank.view_mut().tile::<Index<Hidden, V>, 1,
-                m![1 #{!} ({ Index<Hidden, V> }), { Groups<Rows> }, { Lanes<Rows> }],
-            >(at));
+        Fold::<
+            { Monoid::Max },
+            Kept<Chips, i32, Hidden, V, Rows>,
+            OverPass<Hidden, V, Rows>,
+        >::floats(
+            Main,
+            |logit| {
+                logit
+                    .narrow()
+                    .sub(&maximum)
+                    .mul(SCALE)
+                    .exp()
+                    .mul1(&numbers)
+            },
+            |rank| rank.widen().to_fixed(31),
+        )
+        .forward(
+            context,
+            (
+                logits.view(),
+                candidates
+                    .rank
+                    .view_mut()
+                    .tile::<Index<Hidden, V>, 1, Slot<Hidden, V, Rows>>(at),
+            ),
+        );
     }
 }
 
@@ -377,9 +357,12 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
     ) -> Self::Output {
         // Tensor-unit operations run on one live slice per vocabulary group, where each group
         // settles its maximum and rank; tensor DMA gathers the summaries to fold per cluster.
-        let local: Summary<Chips, f32, V, stream::Reduced<Hidden, V>, Rows> =
-            Maximum::<V, Index<Hidden, V>, Rows>::of(&mut context.main, candidates.maximum.view())
-                .commit();
+        let local = Fold::<
+            { Monoid::Max },
+            Summary<Chips, f32, V, stream::Reduced<Hidden, V>, Rows>,
+            OverSummaries<V, Index<Hidden, V>, Groups<Rows>, Rows>,
+        >::on(Main, |maximum| maximum.narrow(), |maximum| maximum.widen())
+        .forward(&mut *context, candidates.maximum.view());
         let rank = Ranks::<V, Index<Hidden, V>, stream::Reduced<Hidden, V>, Rows>(PhantomData)
             .forward(
                 &mut *context,
@@ -392,75 +375,48 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
             .to_dm_view(&mut context.tdma, maxima.view_mut());
         let mut ranks: Gathered<Chips, i32, Hidden, V, Rows> = DmTensor::new();
         rank.view().to_dm_view(&mut context.tdma, ranks.view_mut());
-        let maximum: Global<Chips, f32, V, Rows> =
-            Maximum::<V, Blocks<Hidden, V>, Rows>::of(&mut context.main, maxima.view()).commit();
+        let maximum = Fold::<
+            { Monoid::Max },
+            Global<Chips, f32, V, Rows>,
+            OverSummaries<V, Blocks<Hidden, V>, Groups<Rows>, Rows>,
+        >::on(Main, |maximum| maximum.narrow(), |maximum| maximum.widen())
+        .forward(&mut *context, maxima.view());
         let other: Global<Chips, f32, V, Rows> =
             maximum.view().cluster_swap().to_dm(&mut context.tdma);
-        let other: VrfTensor<
-            f32,
-            Chips,
-            stream::Cluster<V>,
-            m![1 # 256],
-            m![{ Groups<Rows> }, { Lanes<Rows> }],
-        > = context
-            .sub
-            .begin(other.view())
-            .fetch::<Groups<Rows>, Lanes<Rows>>()
-            .collect::<Groups<Rows>, Lanes<Rows>>()
-            .to_vrf();
-        let maximum: Global<Chips, f32, V, Rows> = context
-            .main
-            .begin(maximum.view())
-            .fetch::<Groups<Rows>, Lanes<Rows>>()
-            .collect::<Groups<Rows>, Lanes<Rows>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Max, &other)
-            .vector_final()
-            .commit_trim::<Lanes<Rows>>()
-            .commit();
+        let other = Contramap::<
+            VrfTensor<
+                f32,
+                Chips,
+                stream::Cluster<V>,
+                m![1 # 256],
+                m![{ Groups<Rows> }, { Lanes<Rows> }],
+            >,
+            Ordered<OfRows<Rows>, Sub>,
+        >::new()
+        .forward(&mut *context, other.view());
+        let maximum = Map::<Global<Chips, f32, V, Rows>, OfRows<Rows>>::on(Main, |x| x.max(&other))
+            .forward(&mut *context, maximum.view());
         let rank = Ranks::<V, Blocks<Hidden, V>, m![1 # 256], Rows>(PhantomData)
             .forward(&mut *context, (&ranks, &maxima, &maximum));
         let other: Global<Chips, i32, V, Rows> =
             rank.view().cluster_swap().to_dm(&mut context.tdma);
-        let other: VrfTensor<
-            i32,
-            Chips,
-            stream::Cluster<V>,
-            m![1 # 256],
-            m![{ Groups<Rows> }, { Lanes<Rows> }],
-        > = context
-            .sub
-            .begin(other.view())
-            .fetch::<Groups<Rows>, Lanes<Rows>>()
-            .collect::<Groups<Rows>, Lanes<Rows>>()
-            .to_vrf();
-        let rank: Global<Chips, i32, V, Rows> = context
-            .main
-            .begin(rank.view())
-            .fetch::<Groups<Rows>, Lanes<Rows>>()
-            .collect::<Groups<Rows>, Lanes<Rows>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpI32::Max, &other)
-            .vector_final()
-            .commit_trim::<Lanes<Rows>>()
-            .commit();
-        let token: Global<Chips, i32, V, Rows> = context
-            .main
-            .begin(rank.view())
-            .fetch::<Groups<Rows>, Lanes<Rows>>()
-            .collect::<Groups<Rows>, Lanes<Rows>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp_with_mode(
-                FxpBinaryOp::SubFxp,
-                BinaryArgMode::Mode10,
-                V::SIZE as i32 - 1,
-            )
-            .vector_final()
-            .commit_trim::<Lanes<Rows>>()
-            .commit();
+        let other = Contramap::<
+            VrfTensor<
+                i32,
+                Chips,
+                stream::Cluster<V>,
+                m![1 # 256],
+                m![{ Groups<Rows> }, { Lanes<Rows> }],
+            >,
+            Ordered<OfRows<Rows>, Sub>,
+        >::new()
+        .forward(&mut *context, other.view());
+        let rank = Map::<Global<Chips, i32, V, Rows>, OfRows<Rows>>::on(Main, |x| x.max(&other))
+            .forward(&mut *context, rank.view());
+        let token = Map::<Global<Chips, i32, V, Rows>, OfRows<Rows>>::on(Main, |rank| {
+            rank.rsub(V::SIZE as i32 - 1)
+        })
+        .forward(&mut *context, rank.view());
         Chosen::<V, Rows>(PhantomData).forward(context, token)
     }
 }
@@ -496,39 +452,6 @@ impl<V: AxisName, Rows: AxisName, Chips: M + 'static> Module<Global<Chips, i32, 
     }
 }
 
-/// Each row's maximum over its `Count` summaries in each slice, ready to commit.
-struct Maximum<V, Count, Rows>(PhantomData<(V, Count, Rows)>);
-
-impl<V: AxisName, Count: M, Rows: AxisName> Maximum<V, Count, Rows> {
-    fn of<'l, Slices: M, E: M, Chips: M + 'static>(
-        main: &'l mut TuContext<{ Tu::Main }>,
-        summaries: DmTensorView<'l, f32, Chips, stream::Cluster<V>, Slices, E>,
-    ) -> CommitTrimTensor<
-        'l,
-        { Tu::Main },
-        f32,
-        Chips,
-        stream::Cluster<V>,
-        Slices,
-        Groups<Rows>,
-        Lanes<Rows>,
-    > {
-        main.begin(summaries)
-            .fetch::<m![{ Groups<Rows> }, { Count }], Lanes<Rows>>()
-            .collect::<m![{ Groups<Rows> }, { Count }], Lanes<Rows>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Groups<Rows> }, { Count }, { Layout<Rows>::Lanes } # 8 / 4],
-                Half<Rows>,
-            >()
-            .vector_intra_slice_reduce::<V, Times<Rows>, Half<Rows>>(IntraSliceReduceOpF32::Max)
-            .vector_widen_concat::<Groups<Rows>, Lanes<Rows>>()
-            .vector_final()
-            .commit_trim::<Lanes<Rows>>()
-    }
-}
-
 /// Each row's largest rank among its `Count` summaries that tie its maximum, in every slice of
 /// `Slices`.
 struct Ranks<V, Count, Slices, Rows>(PhantomData<(V, Count, Slices, Rows)>);
@@ -550,74 +473,62 @@ impl<'a, V: AxisName, Count: M, Slices: M, Rows: AxisName, Chips: M + 'static>
         context: &mut Device,
         (ranks, maxima, maximum): Tied<'a, Chips, V, Count, Slices, Rows>,
     ) -> Self::Output {
-        let maximum: VrfTensor<
-            f32,
-            Chips,
-            stream::Cluster<V>,
-            Slices,
-            m![{ Groups<Rows> }, { Lanes<Rows> }],
-        > = context
-            .sub
-            .begin(maximum.view())
-            .fetch::<Groups<Rows>, Lanes<Rows>>()
-            .collect::<Groups<Rows>, Lanes<Rows>>()
-            .to_vrf();
-        let shifted: Summaries<Chips, f32, V, Count, Slices, Rows> = context
-            .main
-            .begin(maxima.view())
-            .fetch::<m![{ Count }, { Groups<Rows> }], Lanes<Rows>>()
-            .collect::<m![{ Count }, { Groups<Rows> }], Lanes<Rows>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Count }, { Times<Rows> }], Half<Rows>>()
-            .vector_fp_binary(FpBinaryOp::SubF, &maximum)
-            .vector_widen_concat::<m![{ Count }, { Groups<Rows> }], Lanes<Rows>>()
-            .vector_final()
-            .commit_trim::<Lanes<Rows>>()
-            .commit();
-        let mut rank: Summary<Chips, i32, V, Slices, Rows> = DmTensor::new();
-        #[unroll]
-        for batch in 0..<Batches<Rows> as M>::SIZE {
-            let ranks: VrfTensor<
-                i32,
+        let maximum = Contramap::<
+            VrfTensor<
+                f32,
                 Chips,
                 stream::Cluster<V>,
                 Slices,
-                m![{ Batch<Rows> }, { Count }, { Lanes<Rows> }],
-            > = context
-                .sub
-                .begin(ranks.view().tile::<Batches<Rows>, 1,
-                    m![{ Count }, 1 # ({ Batches<Rows> }), { Batch<Rows> }, { Lanes<Rows> }],
-                >(batch))
-                .fetch::<m![{ Batch<Rows> }, { Count }], Lanes<Rows>>()
-                .collect::<m![{ Batch<Rows> }, { Count }], Lanes<Rows>>()
-                .to_vrf();
-            context
-                .main
-                .begin(shifted.view().tile::<Batches<Rows>, 1,
-                    m![{ Count }, 1 # ({ Batches<Rows> }), { Batch<Rows> }, { Lanes<Rows> }],
-                >(batch))
-                .fetch::<m![{ Batch<Rows> }, { Count }], Lanes<Rows>>()
-                .collect::<m![{ Batch<Rows> }, { Count }], Lanes<Rows>>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_reinterpret::<i32>()
-                .vector_fxp(FxpBinaryOp::AddFxpSat, &ranks)
-                .vector_narrow_split::<
-                    m![{ Batch<Rows> }, { Count }, { Layout<Rows>::Lanes } # 8 / 4],
-                    Half<Rows>,
-                >()
-                .vector_intra_slice_reduce::<
-                    V,
-                    m![{ Batch<Rows> }, { Layout<Rows>::Lanes } # 8 / 4],
-                    Half<Rows>,
-                >(IntraSliceReduceOpI32::Max)
-                .vector_widen_concat::<Batch<Rows>, Lanes<Rows>>()
-                .vector_final()
-                .commit_trim::<Lanes<Rows>>()
-                .commit_view(rank.view_mut().tile::<Batches<Rows>, 1,
-                    m![1 #{!} ({ Batches<Rows> }), { Batch<Rows> }, { Lanes<Rows> }],
-                >(batch));
+                m![{ Groups<Rows> }, { Lanes<Rows> }],
+            >,
+            Ordered<OfRows<Rows>, Sub>,
+        >::new()
+        .forward(&mut *context, maximum.view());
+        let shifted = Map::<
+            Summaries<Chips, f32, V, Count, Slices, Rows>,
+            Packets<m![{ Count }, { Groups<Rows> }], Lanes<Rows>>,
+        >::on(Main, |x| x.narrow().sub(&maximum).widen())
+        .forward(&mut *context, maxima.view());
+        type Tile<Count, Rows> =
+            m![{ Count }, 1 # ({ Batches<Rows> }), { Batch<Rows> }, { Lanes<Rows> }];
+        type Place<Rows> = m![1 #{!} ({ Batches<Rows> }), { Batch<Rows> }, { Lanes<Rows> }];
+        let mut rank: Summary<Chips, i32, V, Slices, Rows> = DmTensor::new();
+        #[unroll]
+        for batch in 0..<Batches<Rows> as M>::SIZE {
+            let ranks = Contramap::<
+                VrfTensor<
+                    i32,
+                    Chips,
+                    stream::Cluster<V>,
+                    Slices,
+                    m![{ Batch<Rows> }, { Count }, { Lanes<Rows> }],
+                >,
+                Ordered<Packets<m![{ Batch<Rows> }, { Count }], Lanes<Rows>>, Sub>,
+            >::new()
+            .forward(
+                &mut *context,
+                ranks
+                    .view()
+                    .tile::<Batches<Rows>, 1, Tile<Count, Rows>>(batch),
+            );
+            Fold::<
+                { Monoid::Max },
+                DmTensor<i32, Chips, stream::Cluster<V>, Slices, Place<Rows>>,
+                OverSummaries<V, Count, Batch<Rows>, Rows>,
+            >::floats(
+                Main,
+                |difference| difference.bits().add_sat(&ranks).narrow(),
+                |rank| rank.widen(),
+            )
+            .forward(
+                &mut *context,
+                (
+                    shifted
+                        .view()
+                        .tile::<Batches<Rows>, 1, Tile<Count, Rows>>(batch),
+                    rank.view_mut().tile::<Batches<Rows>, 1, Place<Rows>>(batch),
+                ),
+            );
         }
         rank
     }

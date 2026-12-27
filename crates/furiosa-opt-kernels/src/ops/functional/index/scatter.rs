@@ -8,7 +8,8 @@ use crate::ops::functional::normalization::Chunk;
 use crate::ops::functional::normalization::{RowMajor, Spread};
 use crate::ops::functional::reduction::Selected;
 use crate::ops::functional::transfer::InnerTile;
-use crate::ops::method::{Target, Tdma};
+use crate::ops::method::{Main, Target, Tdma};
+use crate::ops::primitives::{Contramap, Map, Ordered, Packets};
 use crate::specialize::index::store;
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
@@ -59,45 +60,30 @@ impl Store {
         input: &Spread<Width, Rows, Chips>,
     ) -> Stored<Chips, Width, Rows> {
         type Slice<Width> = Symbol<Chunk<Width>>;
+        type Order<Time, Fetched, Width> =
+            Packets<Time, m![Width % 16], m![Width % 16], Fetched, m![Width % 16]>;
+        type Whole<Rows, Width> =
+            Order<m![Rows, Width % ({ Spanned<Width> }) / 16], m![Rows], Width>;
+        // The switch delivers the other slices' packets innermost.
+        type Parts<Rows, Width> = Order<
+            m![
+                Rows,
+                Width % ({ Slice<Width> }) / 16,
+                Width % ({ Spanned<Width> }) / ({ Slice<Width> })
+            ],
+            m![Rows, Width % ({ Slice<Width> }) / 16],
+            Width,
+        >;
+        let route = SwitchConfig::Broadcast1 {
+            slice1: 16,
+            slice0: 1,
+        };
         if const { <Chunk<Width> as AxisName>::SIZE == 16 } {
-            return device
-                .main
-                .begin(input.view())
-                .fetch::<m![Rows], m![Width % 16]>()
-                .switch::<m![Width / ({ Spanned<Width> }) # 16, 1 # 16], m![
-                    Rows,
-                    Width % ({ Spanned<Width> }) / 16
-                ]>(SwitchConfig::Broadcast1 {
-                    slice1: 16,
-                    slice0: 1,
-                })
-                .collect::<m![Rows, Width % ({ Spanned<Width> }) / 16], m![Width % 16]>()
-                .commit_trim::<m![Width % 16]>()
-                .commit();
+            return Contramap::<Stored<Chips, Width, Rows>, Ordered<Whole<Rows, Width>>>::new()
+                .forward(device, (input.view(), route));
         }
-        // A slice holds several switch packets, and the switch delivers the other slices'
-        // packets innermost, so the rows are written in feature order through a view.
-        let mut stored: Stored<Chips, Width, Rows> = DmTensor::new();
-        device
-            .main
-            .begin(input.view())
-            .fetch::<m![Rows, Width % ({ Slice<Width> }) / 16], m![Width % 16]>()
-            .switch::<m![Width / ({ Spanned<Width> }) # 16, 1 # 16], m![
-                Rows,
-                Width % ({ Slice<Width> }) / 16,
-                Width % ({ Spanned<Width> }) / ({ Slice<Width> })
-            ]>(SwitchConfig::Broadcast1 {
-                slice1: 16,
-                slice0: 1,
-            })
-            .collect::<m![
-                Rows,
-                Width % ({ Slice<Width> }) / 16,
-                Width % ({ Spanned<Width> }) / ({ Slice<Width> })
-            ], m![Width % 16]>()
-            .commit_trim::<m![Width % 16]>()
-            .commit_view(stored.view_mut());
-        stored
+        Contramap::<Stored<Chips, Width, Rows>, Ordered<Parts<Rows, Width>>>::new()
+            .forward(device, (input.view(), route))
     }
 }
 
@@ -1377,16 +1363,17 @@ impl KvScatter {
                 .view_mut()
                 .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(1),
         );
-        let cast: DmTensor<f8e4m3, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]> =
-            device
-                .main
-                .begin(token.view())
-                .fetch::<m![KeyValue, Heads, Head / 16], m![Head % 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![KeyValue, Heads, Head / 8], m![Head % 8]>()
-                .cast::<f8e4m3, m![Head % 8 # 32]>()
-                .commit_trim::<m![Head % 8]>()
-                .commit();
+        let cast = Map::<
+            DmTensor<f8e4m3, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]>,
+            Packets<
+                m![KeyValue, Heads, Head / 8],
+                m![Head % 8],
+                m![Head % 8],
+                m![KeyValue, Heads, Head / 16],
+                m![Head % 16],
+            >,
+        >::cast(Main)
+        .forward(&mut *device, token.view());
         // SAFETY: the immutable window contains the chunk's slots in row order.
         let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
             slots

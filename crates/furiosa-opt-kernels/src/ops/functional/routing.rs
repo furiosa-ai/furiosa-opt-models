@@ -11,6 +11,8 @@ use crate::ops::functional::collective::AllReduce;
 use crate::ops::functional::linear::experts::{Indices, Rows};
 use crate::ops::functional::normalization::{Chunk, FeatureSlices};
 use crate::ops::functional::scalar;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{Along, Contramap, Down, Fold, Map, Monoid, Ordered, Packets};
 use crate::tensor::mapping::{BroadcastClusters as Cluster, Rows as Layout};
 use crate::tensor::parallel::{Chip, Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
@@ -28,6 +30,11 @@ type PerRow<D, R, C> = DmTensor<D, C, Cluster, m![R # 256], m![1 # 8]>;
 
 /// One value a row and selection, each in an eight-byte pair.
 type PerSelection<D, R, K, C> = DmTensor<D, C, Cluster, m![R # 256], m![K, 1 # 2]>;
+
+/// A row's experts, eight at a time.
+type OfExperts<E> = Packets<m![E / 8], m![E % 8]>;
+/// A row's selections, one a packet, stored as `Kept`.
+type OfSelection<K, Kept = m![1 # 2]> = Packets<m![{ K }], m![1 # 8], Kept, m![{ K }], m![1 # 2]>;
 
 /// Masks a selected key below every other; key differences stay within 2^25.
 const MASKED: i32 = -(1 << 30);
@@ -75,185 +82,128 @@ impl<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>
         let logits: PerExpert<bf16, R, Experts, C> = logits.to_dm(&mut device.tdma);
         let ranks: DmTensor<i32, C, Cluster, m![256], m![Experts]> =
             self.ranks.to_dm(&mut device.tdma);
-        let ranks: VrfTensor<i32, C, Cluster, m![256], m![Experts]> = device
-            .sub
-            .begin(ranks.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .to_vrf();
+        let ranks = Contramap::<
+            VrfTensor<i32, C, Cluster, m![256], m![Experts]>,
+            Ordered<OfExperts<Experts>, Sub>,
+        >::new()
+        .forward(&mut *device, ranks.view());
         // SAFETY: every slice holds all ranks, so each row's slice holds its own.
         let ranks: VrfTensor<i32, C, Cluster, m![R # 256], m![Experts]> =
             unsafe { ranks.reshape() };
         // Flipping a negative logit's magnitude bits makes the signed key follow the float.
         let zero = TagGuard::matches([Ignore, One, Ignore, Ignore]);
-        let keys: PerExpert<i32, R, Experts, C> = device
-            .main
-            .begin(logits.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Less(0.0),
-                Cmp::Equal(0.0),
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_reinterpret::<i32>()
-            .vector_logic(
-                LogicBinaryOpI32::BitXor,
-                Branched::imm(NEGATIVE, 0x7fff_0000),
-            )
-            .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(zero, 0))
-            .vector_fxp(FxpBinaryOp::ArithRightShift, 7)
-            .vector_clip(ClipBinaryOpI32::AddFxp, &ranks)
-            .vector_final()
-            .commit_trim::<m![Experts % 8]>()
-            .commit();
+        let keys = Map::<PerExpert<i32, R, Experts, C>, OfExperts<Experts>>::tagged(
+            Main,
+            [Cmp::Less(0.0f32), Cmp::Equal(0.0), Cmp::False, Cmp::False],
+            |logit| {
+                logit
+                    .bits()
+                    .xor(Branched::imm(NEGATIVE, 0x7fff_0000))
+                    .and(Branched::imm(zero, 0))
+                    .sar(7)
+                    .plus(&ranks)
+            },
+        )
+        .forward(&mut *device, logits.view());
+        type Choice<Selected> = m![Selected = 1 #{!} (Selected), 1 # 2];
+        type Largest<R, Selected, C> = DmTensor<i32, C, Cluster, m![R # 256], Choice<Selected>>;
+        type OverExperts<E, Kept = m![1 # 8]> = Along<E, OfExperts<E>, m![1], Kept>;
         let mut chosen: PerSelection<i32, R, Selected, C> = DmTensor::new();
-        device
-            .main
-            .begin(keys.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-            .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit_view(
+        Fold::<{ Monoid::Max }, Largest<R, Selected, C>, OverExperts<Experts, m![1 # 2]>>::on(
+            Main,
+            |key| key.narrow(),
+            |largest| largest.pad(),
+        )
+        .forward(
+            &mut *device,
+            (
+                keys.view(),
                 chosen
                     .view_mut()
-                    .tile::<m![Selected], 1, m![Selected = 1 #{!} (Selected), 1 # 2]>(0),
-            );
+                    .tile::<m![Selected], 1, Choice<Selected>>(0),
+            ),
+        );
         // Each selection is the largest key below the one before: keys at or above it are masked.
         let selected = TagGuard::matches([Zero, Ignore, Ignore, Ignore]);
         #[unroll]
         for at in 0..Selected::SIZE - 1 {
-            let previous: VrfTensor<i32, C, Cluster, m![R # 256], m![1 # 8]> = device
-                .sub
-                .begin(
-                    chosen
-                        .view()
-                        .tile::<m![Selected], 1, m![Selected = 1 # (Selected), 1 # 2]>(at),
-                )
-                .fetch::<m![1], m![1 # 2]>()
-                .collect::<m![1], m![1 # 8]>()
-                .to_vrf();
-            let distance: PerExpert<i32, R, Experts, C> = device
-                .main
-                .begin(keys.view())
-                .fetch::<m![Experts / 8], m![Experts % 8]>()
-                .collect::<m![Experts / 8], m![Experts % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_fxp(FxpBinaryOp::SubFxp, &previous)
-                .vector_final()
-                .commit_trim::<m![Experts % 8]>()
-                .commit();
-            device
-                .main
-                .begin(distance.view())
-                .fetch::<m![Experts / 8], m![Experts % 8]>()
-                .collect::<m![Experts / 8], m![Experts % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Comparison([
-                    Cmp::Less(0),
-                    Cmp::False,
-                    Cmp::False,
-                    Cmp::False,
-                ]))
-                .vector_logic(LogicBinaryOpI32::BitOr, Branched::imm(selected, MASKED))
-                .vector_fxp(FxpBinaryOp::AddFxp, &previous)
-                .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-                .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_final()
-                .commit_trim::<m![1 # 2]>()
-                .commit_view(
+            let previous = Contramap::<
+                VrfTensor<i32, C, Cluster, m![R # 256], m![1 # 8]>,
+                Ordered<OfSelection<m![1], m![1 # 8]>, Sub>,
+            >::new()
+            .forward(
+                &mut *device,
+                chosen
+                    .view()
+                    .tile::<m![Selected], 1, m![Selected = 1 # (Selected), 1 # 2]>(at),
+            );
+            let distance =
+                Map::<PerExpert<i32, R, Experts, C>, OfExperts<Experts>>::on(Main, |key| {
+                    key.sub(&previous)
+                })
+                .forward(&mut *device, keys.view());
+            Fold::<
+                { Monoid::Max },
+                Largest<R, Selected, C>,
+                OverExperts<Experts, m![1 # 2]>,
+            >::tagged(
+                Main,
+                [Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False],
+                |distance| {
+                    distance
+                        .or(Branched::imm(selected, MASKED))
+                        .add(&previous)
+                        .narrow()
+                },
+                |largest| largest.pad(),
+            )
+            .forward(
+                &mut *device,
+                (
+                    distance.view(),
                     chosen
                         .view_mut()
-                        .tile::<m![Selected], 1, m![Selected = 1 #{!} (Selected), 1 # 2]>(at + 1),
-                );
+                        .tile::<m![Selected], 1, Choice<Selected>>(at + 1),
+                ),
+            );
         }
-        let maximum: PerRow<f32, R, C> = device
-            .main
-            .begin(logits.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-            .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let maximum = Fold::<{ Monoid::Max }, PerRow<f32, R, C>, OverExperts<Experts>>::on(
+            Main,
+            |logit| logit.narrow(),
+            |maximum| maximum.pad(),
+        )
+        .forward(&mut *device, logits.view());
         let maximum = scalar::register(device, &maximum);
-        let total: PerRow<f32, R, C> = device
-            .main
-            .begin(logits.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, &maximum)
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let total = Fold::<{ Monoid::Sum }, PerRow<f32, R, C>, OverExperts<Experts>>::on(
+            Main,
+            |logit| logit.narrow().sub(&maximum).exp(),
+            |total| total.pad(),
+        )
+        .forward(&mut *device, logits.view());
         let total = scalar::register(device, &total);
-        let indices: PerSelection<i32, R, Selected, C> = device
-            .main
-            .begin(chosen.view())
-            .fetch::<m![Selected], m![1 # 2]>()
-            .collect::<m![Selected], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_logic(LogicBinaryOpI32::BitAnd, 511)
-            .vector_fxp_with_mode(
-                FxpBinaryOp::SubFxp,
-                BinaryArgMode::Mode10,
-                const { Experts::SIZE as i32 - 1 },
-            )
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit();
+        let indices =
+            Map::<PerSelection<i32, R, Selected, C>, OfSelection<m![Selected]>>::on(Main, |key| {
+                key.and(511).rsub(const { Experts::SIZE as i32 - 1 })
+            })
+            .forward(&mut *device, chosen.view());
         // A key without its rank, shifted back and unflipped, is the logit's FP32 bits.
-        let probabilities: PerSelection<f32, R, Selected, C> = device
-            .main
-            .begin(chosen.view())
-            .fetch::<m![Selected], m![1 # 2]>()
-            .collect::<m![Selected], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Less(0),
-                Cmp::False,
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_logic(LogicBinaryOpI32::BitAnd, -512)
-            .vector_logic(
-                LogicBinaryOpI32::BitXor,
-                Branched::imm(NEGATIVE, 0x00ff_fe00),
+        let probabilities =
+            Map::<PerSelection<f32, R, Selected, C>, OfSelection<m![Selected]>>::tagged(
+                Main,
+                [Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False],
+                |key| {
+                    key.and(-512)
+                        .xor(Branched::imm(NEGATIVE, 0x00ff_fe00))
+                        .shl1(7)
+                        .floats()
+                        .first()
+                        .sub(&maximum)
+                        .exp()
+                        .div(&total)
+                        .pad()
+                },
             )
-            .vector_fxp(FxpBinaryOp::LeftShift, 7)
-            .vector_reinterpret::<f32>()
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, &maximum)
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_fp_div(&total)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit();
+            .forward(&mut *device, chosen.view());
         (
             indices.to_hbm(&mut device.tdma),
             probabilities.to_hbm(&mut device.tdma),
@@ -271,33 +221,18 @@ impl<R: AxisName, K: AxisName, C: M> Module<Probabilities<R, K, C>> for Normaliz
     fn forward(&self, device: &mut Device, probabilities: Probabilities<R, K, C>) -> Self::Output {
         const { assert!(R::SIZE <= 256) };
         let probabilities: PerSelection<f32, R, K, C> = probabilities.to_dm(&mut device.tdma);
-        let sum: PerRow<f32, R, C> = device
-            .main
-            .begin(probabilities.view())
-            .fetch::<m![K], m![1 # 2]>()
-            .collect::<m![K], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_intra_slice_reduce::<K, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let sum =
+            Fold::<{ Monoid::Sum }, PerRow<f32, R, C>, Along<K, OfSelection<m![K]>, m![1]>>::on(
+                Main,
+                |p| p.first(),
+                |sum| sum.pad(),
+            )
+            .forward(&mut *device, probabilities.view());
         let sum = scalar::register(device, &sum);
-        let normalized: PerSelection<f32, R, K, C> = device
-            .main
-            .begin(probabilities.view())
-            .fetch::<m![K], m![1 # 2]>()
-            .collect::<m![K], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_div(&sum)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit();
+        let normalized = Map::<PerSelection<f32, R, K, C>, OfSelection<m![K]>>::on(Main, |p| {
+            p.first().div(&sum).pad()
+        })
+        .forward(&mut *device, probabilities.view());
         normalized.to_hbm(&mut device.tdma)
     }
 }
@@ -373,54 +308,40 @@ fn fold<R: AxisName, K: AxisName, W: AxisName, C: M>(
         DmTensor::new();
     // A group's probabilities take a 32-byte VRF packet each, so each group loads its own.
     for group in 0..<Layout<R>::Groups as M>::SIZE {
-        let weight: VrfTensor<f32, C, Cluster, FeatureSlices<W>, m![{ Lanes<R> }, K, 1 # 8]> =
-            device
-                .sub
-                .begin(
-                    probabilities
-                        .view()
-                        .tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![K, 1 # 2]>>(group),
-                )
-                .fetch::<m![{ Lanes<R> }, K], m![1 # 2]>()
-                .collect::<m![{ Lanes<R> }, K], m![1 # 8]>()
-                .to_vrf();
-        device
-            .main
-            .begin(
+        let weight = Contramap::<
+            VrfTensor<f32, C, Cluster, FeatureSlices<W>, m![{ Lanes<R> }, K, 1 # 8]>,
+            Ordered<OfSelection<m![{ Lanes<R> }, K], m![1 # 8]>, Sub>,
+        >::new()
+        .forward(
+            &mut *device,
+            probabilities
+                .view()
+                .tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![K, 1 # 2]>>(group),
+        );
+        type Order<R, K, W> = Packets<m![{ Lanes<R> }, K, W % ({ Cs<W> }) / 8], m![W % 8]>;
+        type Place<R, W> = Layout<R>::GroupMut<m![W % ({ Cs<W> })]>;
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, C, Cluster, FeatureSlices<W>, Place<R, W>>,
+            Down<K, Order<R, K, W>, m![{ Lanes<R> }, W % ({ Cs<W> }) / 8], m![W % 8]>,
+        >::on(Main, |x| x.narrow().mul(&weight), |sum| sum.widen())
+        .forward(
+            &mut *device,
+            (
                 rows.view()
                     .tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![K, W % ({ Cs<W> })]>>(
                         group,
                     ),
-            )
-            .fetch::<m![{ Lanes<R> }, K, W % ({ Cs<W> }) / 8], m![W % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Lanes<R> }, K, W % ({ Cs<W> }) / 8], m![W % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Lanes<R> }, K, W % ({ Cs<W> }) / 4], m![W % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
-            .vector_intra_slice_reduce::<K, m![{ Lanes<R> }, W % ({ Cs<W> }) / 4], m![W % 4]>(
-                IntraSliceReduceOpF32::Add,
-            )
-            .vector_widen_concat::<m![{ Lanes<R> }, W % ({ Cs<W> }) / 8], m![W % 8]>()
-            .vector_final()
-            .commit_trim::<m![W % 8]>()
-            .commit_view(
                 sums.view_mut()
-                    .tile::<Layout<R>::Groups, 1, Layout<R>::GroupMut<m![W % ({ Cs<W> })]>>(group),
-            );
+                    .tile::<Layout<R>::Groups, 1, Place<R, W>>(group),
+            ),
+        );
     }
-    let rounded: DmTensor<bf16, C, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]> = device
-        .main
-        .begin(sums.view())
-        .fetch::<m![R, W % ({ Cs<W> }) / 8], m![W % 8]>()
-        .collect::<m![R, W % ({ Cs<W> }) / 8], m![W % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_final()
-        .cast::<bf16, m![W % 8 # 16]>()
-        .commit_trim::<m![W % 8]>()
-        .commit();
+    let rounded = Map::<
+        DmTensor<bf16, C, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]>,
+        Packets<m![R, W % ({ Cs<W> }) / 8], m![W % 8]>,
+    >::on(Main, |sum| sum)
+    .forward(&mut *device, sums.view());
     rounded.to_hbm(&mut device.tdma)
 }
 
