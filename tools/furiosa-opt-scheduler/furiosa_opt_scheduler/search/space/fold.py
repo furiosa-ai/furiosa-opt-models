@@ -93,9 +93,13 @@ def distribute(plan: Plan[Undecided]) -> Plan[Undecided]:
     for op in plan.ops:
         dst = op.outputs[0]
         tile = loop.tile[loop.axis]
-        reduced = loop.axis in op.reduce_axes and not (
-            op.monoid and op.monoid.op == "OnlineSoftmax"
-        )
+        online = op.monoid is not None and op.monoid.op == "OnlineSoftmax"
+        reduced = loop.axis in op.reduce_axes and not online
+        if online:
+            completed.update(op.carry.values())
+        elif completed.intersection(op.inputs):
+            op = op.model_copy(update={"phase": "after"})
+            completed.update(op.outputs)
         temporal = (
             reduced and tile and any(tensors[n].axes.get(loop.axis, 0) > tile for n in op.inputs)
         )
@@ -107,10 +111,11 @@ def distribute(plan: Plan[Undecided]) -> Plan[Undecided]:
             else None
         )
         if not temporal and not collective:
-            if completed.intersection(op.inputs):
-                op = op.model_copy(update={"phase": "after"})
-                completed.update(op.outputs)
-            elif streaming and all(loop.axis not in tensors[n].axes for n in op.inputs):
+            if (
+                op.phase == "body"
+                and streaming
+                and all(loop.axis not in tensors[n].axes for n in op.inputs)
+            ):
                 op = op.model_copy(update={"phase": "before"})
             rows.append(op)
             continue

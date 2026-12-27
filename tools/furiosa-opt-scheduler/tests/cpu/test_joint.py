@@ -5,6 +5,7 @@ from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.optimization.csp.joint_modulo import Alternative, Joint, Task
 from furiosa_opt_scheduler.optimization.csp.launch import Launch
 from furiosa_opt_scheduler.search.space.legality import Limits
+from furiosa_opt_scheduler.search.space.projection import splits
 from furiosa_opt_scheduler.search.space.topology import Region
 from furiosa_opt_scheduler.search.synthesis import cuts
 
@@ -109,3 +110,20 @@ def test_indivisible_fold() -> None:
         frozenset({order[0].id}),
         frozenset(op.id for op in order),
     ]
+
+
+def test_shard_work() -> None:
+    graph = Graph.model_validate_json(Path(__file__).with_name("h3_block.json").read_bytes())
+    first = next(splits(graph, {}))
+    assert first.keys() <= {"Heads", "D"} and first
+
+
+def test_final_state() -> None:
+    graph = Graph.model_validate_json(Path(__file__).with_name("h3_block.json").read_bytes())
+    order = graph.bind({}).ops
+    names = Region.members(order, "K", graph.carries["K"]) | {"Score"}
+    region = Region.cut(graph, tuple(o for o in order if o.id in names), Limits(Machine(4)), {})
+    assert region
+    loop = next(t for t in region.tiles(graph.extents) if t.tile["K"] != graph.extents["K"])
+    plan = next(region.stages(loop))
+    assert next(o for o in plan.ops if o.id == "Mean").phase == "after"
