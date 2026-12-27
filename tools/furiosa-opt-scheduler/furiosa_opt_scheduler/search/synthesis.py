@@ -173,11 +173,8 @@ class Search:
                     if not start < end:
                         continue
                     budget = incumbent - prefix - lower[end]
-                    if (
-                        self.graph.chips == 1
-                        and states[end]
-                        and not any(t.space for t in source.tensors)
-                    ):
+                    # Within a fixed split, every unpinned HBM boundary has one canonical layout.
+                    if states[end] and not any(t.space for t in source.tensors):
                         budget = min(
                             budget,
                             min(sum(b.cost for b in p) for p in states[end].values()) - prefix,
