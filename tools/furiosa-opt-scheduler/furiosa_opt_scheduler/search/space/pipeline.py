@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import reduce
+from operator import or_
 
 from ...cost.events import Event, EventGraph
 from ...ir import OpId, work
@@ -108,6 +110,8 @@ class Pipeline:
         events: list[Event] = []
         edges: list[tuple[int, int]] = []
         priority: list[int] = []
+        issues: dict[int, int] = {}
+        locks = [reduce(or_, (cmd.locks for cmd in r.commands), 0) for r in self.rows]
         writers: dict[str, tuple[int, ...]] = {}
         readers: dict[tuple[str, int], set[int]] = defaultdict(set)
         last: dict[str, tuple[str, int]] = {}
@@ -149,6 +153,7 @@ class Pipeline:
                     start = self.clock.positions[op.id].start(self.clock.ii)
                     rank = prologue + time * self.clock.ii + start - origin
                     release = rank / 1e6
+                    issues[len(events)] = i
                 elif isinstance(seq, mp.Shift):
                     assert isinstance(seq.axis, mp.At)
                     rank = (
@@ -195,6 +200,19 @@ class Pipeline:
                     readers[last[name]].update(deps)
             if self.tiles > 1 and phase == "body":
                 boundary[tile] = {name: writers[name] for name in feedback}
+        # A delayed producer must keep its place even if a later trip is already ready.
+        tails: dict[int, int] = {}
+        for idx in sorted(issues, key=priority.__getitem__):
+            mask = locks[issues[idx]]
+            end = idx + len(self.rows[issues[idx]].items) - 1
+            prior: set[int] = set()
+            while mask:
+                bit = mask & -mask
+                if bit in tails:
+                    prior.add(tails[bit])
+                tails[bit] = end
+                mask ^= bit
+            edges.extend((src, idx) for src in prior)
         return EventGraph(tuple(events), tuple(edges), memory), tuple(priority)
 
 
