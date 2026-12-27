@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 
 def test_object_serves_and_drops_on_another_thread() -> None:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     created = [engine.Tensor([1, 2, 3])]
 

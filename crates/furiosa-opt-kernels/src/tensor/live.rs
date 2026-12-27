@@ -11,9 +11,9 @@
 //! - A tile's rows move between a place in HBM and the chip through [`Fill`] and [`Spill`].
 
 use super::scalar::Value;
+use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 /// `value` and its live rows: `rows` rows from row `start` of an envelope of `R` rows, never past
 /// it. A leaf computes those rows of `value`; a row outside them is padding nothing reads.
@@ -91,24 +91,51 @@ impl<X, R: AxisName, B: AxisName> BlockPrefix<X, R, B> {
     }
 }
 
-/// A nonempty, evenly spaced range of fixed row extents, including both endpoints.
-/// A caller supplies this type once for its envelope.
-pub trait Extents {
-    /// The smallest extent.
-    type First: AxisName;
-    /// The largest extent.
-    type Last: AxisName;
-    /// The positive row increment between extents.
-    type Step: AxisName;
+impl<X: Clone, R, B> Clone for BlockPrefix<X, R, B> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            blocks: self.blocks,
+            shape: PhantomData,
+        }
+    }
 }
 
-/// Fixed row extents from `First` through `Last` in increments of `Step`.
+impl<X: Copy, R, B> Copy for BlockPrefix<X, R, B> {}
+
+impl<X: fmt::Debug, R, B> fmt::Debug for BlockPrefix<X, R, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockPrefix")
+            .field("value", &self.value)
+            .field("blocks", &self.blocks)
+            .finish()
+    }
+}
+
+/// A nonempty, evenly spaced range of fixed row extents: from `First` through `Last`, both
+/// included, in increments of `Step`. A caller supplies this type once for its envelope.
 pub struct ExtentRange<First, Last, Step>(PhantomData<(First, Last, Step)>);
 
-impl<First: AxisName, Last: AxisName, Step: AxisName> Extents for ExtentRange<First, Last, Step> {
-    type First = First;
-    type Last = Last;
-    type Step = Step;
+marker!([First, Last, Step] ExtentRange<First, Last, Step>);
+
+impl<First: AxisName, Last: AxisName, Step: AxisName> ExtentRange<First, Last, Step> {
+    /// Whether every extent is a whole number of `B`-row blocks within capacity `R`.
+    const fn fits<R: AxisName, B: AxisName>() -> bool {
+        B::SIZE > 0
+            && R::SIZE.is_multiple_of(B::SIZE)
+            && R::SIZE / B::SIZE <= i32::MAX as usize
+            && First::SIZE > 0
+            && First::SIZE <= Last::SIZE
+            && Last::SIZE <= R::SIZE
+            && First::SIZE.is_multiple_of(B::SIZE)
+            && Step::SIZE > 0
+            && Step::SIZE.is_multiple_of(B::SIZE)
+            && (Last::SIZE - First::SIZE).is_multiple_of(Step::SIZE)
+    }
+
+    const fn contains(rows: usize) -> bool {
+        rows >= First::SIZE && rows <= Last::SIZE && (rows - First::SIZE).is_multiple_of(Step::SIZE)
+    }
 }
 
 /// The next fixed extent in a checked range.
@@ -127,13 +154,14 @@ pub struct PrefixPlan<X, R, G, B> {
     extents: PhantomData<G>,
 }
 
-impl<R: AxisName, G: Extents, B: AxisName> PrefixPlan<(), R, G, B> {
+impl<R: AxisName, First: AxisName, Last: AxisName, Step: AxisName, B: AxisName>
+    PrefixPlan<(), R, ExtentRange<First, Last, Step>, B>
+{
     /// Refuse work outside the fixed extent set before allocating device metadata.
-    pub fn new(prefix: BlockPrefix<(), R, B>) -> io::Result<Self> {
-        const { assert!(valid::<R, G, B>()) };
-        if !contains::<G>(prefix.rows()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+    pub fn new(prefix: BlockPrefix<(), R, B>) -> Result<Self, crate::Error> {
+        const { assert!(ExtentRange::<First, Last, Step>::fits::<R, B>()) };
+        if !ExtentRange::<First, Last, Step>::contains(prefix.rows()) {
+            return Err(crate::Error::invalid(
                 "prefix work is not one of the fixed extents",
             ));
         }
@@ -144,7 +172,7 @@ impl<R: AxisName, G: Extents, B: AxisName> PrefixPlan<(), R, G, B> {
     }
 }
 
-impl<X, R: AxisName, G: Extents, B: AxisName> PrefixPlan<X, R, G, B> {
+impl<X, R: AxisName, G, B: AxisName> PrefixPlan<X, R, G, B> {
     /// Borrow the same bounded, aligned block prefix.
     pub fn prefix(&self) -> &BlockPrefix<X, R, B> {
         &self.prefix
@@ -159,6 +187,25 @@ impl<X, R: AxisName, G: Extents, B: AxisName> PrefixPlan<X, R, G, B> {
     }
 }
 
+impl<X: Clone, R, G, B> Clone for PrefixPlan<X, R, G, B> {
+    fn clone(&self) -> Self {
+        Self {
+            prefix: self.prefix.clone(),
+            extents: PhantomData,
+        }
+    }
+}
+
+impl<X: Copy, R, G, B> Copy for PrefixPlan<X, R, G, B> {}
+
+impl<X: fmt::Debug, R, G, B> fmt::Debug for PrefixPlan<X, R, G, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrefixPlan")
+            .field("prefix", &self.prefix)
+            .finish()
+    }
+}
+
 /// Immutable uploaded metadata; only a checked [`PrefixPlan`] can construct it.
 #[derive(DeviceSend)]
 pub struct PrefixInputs<R, G, B, Chips: M> {
@@ -166,13 +213,15 @@ pub struct PrefixInputs<R, G, B, Chips: M> {
     shape: PhantomData<(R, G, B)>,
 }
 
-impl<R: AxisName, G: Extents, B: AxisName, Chips: M> PrefixInputs<R, G, B, Chips> {
+impl<R: AxisName, G, B: AxisName, Chips: M> PrefixInputs<R, G, B, Chips> {
     /// Upload the checked block count once; its immutable owner must outlive every reader.
-    pub async fn upload(device: &mut Device, plan: &PrefixPlan<(), R, G, B>) -> io::Result<Self> {
+    pub async fn upload(
+        device: &mut Device,
+        plan: &PrefixPlan<(), R, G, B>,
+    ) -> Result<Self, crate::Error> {
         let count = HostTensor::<i32, m![1]>::from_vec([plan.prefix.blocks() as i32])
             .to_hbm::<Chips, m![1]>(&mut device.pdma)
-            .await
-            .map_err(io::Error::other)?;
+            .await?;
         Ok(PrefixInputs {
             count,
             shape: PhantomData,
@@ -185,6 +234,14 @@ impl<R: AxisName, G: Extents, B: AxisName, Chips: M> PrefixInputs<R, G, B, Chips
             prefix: BlockPrefix::read(&self.count),
             extents: PhantomData,
         }
+    }
+}
+
+impl<R, G, B, Chips: M> fmt::Debug for PrefixInputs<R, G, B, Chips> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrefixInputs")
+            .field("count", &self.count)
+            .finish()
     }
 }
 
@@ -201,6 +258,16 @@ impl<X: Clone, R> Clone for Live<X, R> {
 }
 
 impl<X: Copy, R> Copy for Live<X, R> {}
+
+impl<X: fmt::Debug, R> fmt::Debug for Live<X, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Live")
+            .field("value", &self.value)
+            .field("rows", &self.rows)
+            .field("start", &self.start)
+            .finish()
+    }
+}
 
 /// Equal parts of `value`, each with the same live interval inside its `R`-row slot.
 /// The parts keep their capacity stride: their live rows need not form one contiguous prefix.
@@ -238,6 +305,26 @@ impl<X, R: AxisName, const N: usize> Partitioned<X, R, N> {
     }
 }
 
+impl<X: Clone, R, const N: usize> Clone for Partitioned<X, R, N> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            interval: self.interval,
+        }
+    }
+}
+
+impl<X: Copy, R, const N: usize> Copy for Partitioned<X, R, N> {}
+
+impl<X: fmt::Debug, R, const N: usize> fmt::Debug for Partitioned<X, R, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Partitioned")
+            .field("value", &self.value)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
 impl<R: AxisName> Live<(), R> {
     /// The live rows a step's count names, at most `R`; leaves take these rows, never the count,
     /// so only the code that binds the step reads it.
@@ -250,14 +337,14 @@ impl<R: AxisName> Live<(), R> {
         Self::first(R::SIZE)
     }
 
+    /// The first `rows` rows of a count the host holds, or `None` when they exceed `R`.
+    pub fn try_over(rows: usize) -> Option<Self> {
+        (rows <= R::SIZE).then(|| Self::first(rows))
+    }
+
     /// The first `rows` rows of a count the host holds, which must be at most `R`.
     pub fn over(rows: usize) -> Self {
-        assert!(
-            rows <= R::SIZE,
-            "{rows} live rows exceed the {} of the envelope",
-            R::SIZE
-        );
-        Self::first(rows)
+        Self::try_over(rows).expect("live rows fit the envelope")
     }
 
     /// The first `rows` rows, `rows` at most `R`.
@@ -426,25 +513,6 @@ pub(crate) trait OnTile<D, W> {
     fn run(&mut self, context: &mut D, index: usize);
 }
 
-const fn valid<R: AxisName, G: Extents, B: AxisName>() -> bool {
-    B::SIZE > 0
-        && R::SIZE.is_multiple_of(B::SIZE)
-        && R::SIZE / B::SIZE <= i32::MAX as usize
-        && G::First::SIZE > 0
-        && G::First::SIZE <= G::Last::SIZE
-        && G::Last::SIZE <= R::SIZE
-        && G::First::SIZE.is_multiple_of(B::SIZE)
-        && G::Step::SIZE > 0
-        && G::Step::SIZE.is_multiple_of(B::SIZE)
-        && (G::Last::SIZE - G::First::SIZE).is_multiple_of(G::Step::SIZE)
-}
-
-const fn contains<G: Extents>(rows: usize) -> bool {
-    rows >= G::First::SIZE
-        && rows <= G::Last::SIZE
-        && (rows - G::First::SIZE).is_multiple_of(G::Step::SIZE)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -459,11 +527,11 @@ pub(crate) mod tests {
             let error = PrefixPlan::<(), C, G, Rows<256>>::new(prefix)
                 .err()
                 .unwrap();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(
-                error.to_string(),
-                "prefix work is not one of the fixed extents"
-            );
+            assert!(matches!(
+                error,
+                crate::Error::Invalid(reason)
+                    if reason == "prefix work is not one of the fixed extents"
+            ));
         }
     }
 

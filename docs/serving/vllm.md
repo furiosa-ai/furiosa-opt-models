@@ -4,7 +4,7 @@
 {% set score_head = inventory.models | selectattr("doc", "equalto", "qwen3-reranker") | selectattr("task", "equalto", "classification") | first %}
 This page lists the vLLM options the plugin overrides or checks; other options keep vLLM's behavior.
 For vLLM-Omni diffusion support, see [Diffusion serving](diffusion.md).
-[Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
+[Serving](index.md) shows each serving task, and [Integrating frameworks](../develop/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
 
 ## Gemma 4 encoder-only producer
 
@@ -26,21 +26,21 @@ The platform accepts these values:
 | `--dtype` | `auto` (for BF16 checkpoints), `bfloat16` |
 | `--block-size` | The model's compiled cache block; a refused size names it |
 | `--max-model-len` | At most the decoder's compiled window, which startup names otherwise |
-| `--kv-cache-dtype` | `auto`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](index.md#features-not-supported-yet) is not supported yet) |
+| `--kv-cache-dtype` | `auto`, `bfloat16`; startup refuses a dtype the model does not cache in with furiosa-opt-models' reason ([FP8 KV cache](index.md#features-not-supported-yet) is not supported yet) |
 | `--tensor-parallel-size` | 1, or a chip count the model is compiled to split over; a refused count names the accepted ones |
 | `--convert classify` | A `Qwen3ForSequenceClassification` checkpoint with a score head of 1 to 256 labels; `classifier_from_token` is refused ([Qwen3 Reranker](../models/qwen3-reranker.md#supported-sequence-score-head)) |
 | `head_dtype` in `--hf-overrides` | `float32`, the pooling default, for a score head |
-| `rope_parameters` and `max_position_embeddings` in `--hf-overrides` | A `rope_type` the engine computes, with `rope_theta`, within the compiled window ([Extend the context](index.md#extend-the-context-past-the-trained-length)) |
+| `rope_parameters` and `max_position_embeddings` in `--hf-overrides` | A `rope_type` furiosa-opt-models computes, with `rope_theta`, within the compiled window ([Extend the context](index.md#extend-the-context-past-the-trained-length)) |
 | Data, prefill context and decode context parallel degrees, `--nnodes` | 1 |
 | `--logits-processors` | Processors of vLLM's V1 interface, under `VLLM_USE_V2_MODEL_RUNNER=0` |
 | `VLLM_BATCH_INVARIANT` | `0`, or `1` to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) |
-| `--ec-transfer-config` | An encoder-only instance (`ec_role` `ec_producer`) through `ECExampleConnector`, for a checkpoint whose media encoder the engine loads alone |
+| `--ec-transfer-config` | An encoder-only instance (`ec_role` `ec_producer`) through `ECExampleConnector`, for a checkpoint whose media encoder furiosa-opt-models loads alone |
 | `--kv-offloading-size` | Native offloading through `RNGDOffloadingConnector` ([Offload the KV cache to host memory](index.md#offload-the-kv-cache-to-host-memory)), at tensor, pipeline and data parallel degrees 1, without sleep mode, for a model without recurrent state or encoder memory and not on an encoder-only instance; `--kv-transfer-config` beside it adds `kv_connector_extra_config` options of vLLM's CPU offloading |
 
 These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
 
 - Dynamic KV scales and mixed layer KV dtypes (`kv_cache_dtype_skip_layers`).
-- LoRA settings past the engine's adapter terms: `--enable-lora` with a model or an online quantization whose load runs no adapter, such as the block-scaled FP8 Qwen3 8B or `--quantization fp8_per_tensor`, `--max-lora-rank` above 32, `--max-loras` above 2, `--lora-target-modules` that leave out an attention or MLP projection, `--lora-dtype` other than `auto` or `bfloat16`, `--fully-sharded-loras`, and LoRA on vision towers, experts or classification heads; an adapter saved as `adapter_model.bin` is refused when it loads.
+- LoRA settings past furiosa-opt-models' adapter terms: `--enable-lora` with a model or an online quantization whose load runs no adapter, such as the block-scaled FP8 Qwen3 8B or `--quantization fp8_per_tensor`, `--max-lora-rank` above 32, `--max-loras` above 2, `--lora-target-modules` that leave out an attention or MLP projection, `--lora-dtype` other than `auto` or `bfloat16`, `--fully-sharded-loras`, and LoRA on vision towers, experts or classification heads; an adapter saved as `adapter_model.bin` is refused when it loads.
 - Speculative decoding with a method other than `ngram`, `suffix` or `draft_model`, with a `rejection_sample_method` other than `standard`, or with a recurrent model; suffix decoding with a batch-size schedule (`num_speculative_tokens_per_batch_size`); a draft model with `draft_load_config.load_format` other than `auto`, `draft_sample_method` `probabilistic`, `use_heterogeneous_vocab`, or a `kv_cache_dtype` outside the values above; `parallel_drafting` with a missing or out-of-range mask token from `dflash_config.mask_token_id`, `mask_token_id`, `dspark_noise_token_id`, `pard_token` or `ptd_token_id`.
 - `additional_config.furiosa.draft_placement` whose chips overlap the target without matching its full chip and PE placement.
 - Expert parallelism.

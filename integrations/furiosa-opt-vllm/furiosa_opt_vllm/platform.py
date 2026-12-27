@@ -76,7 +76,7 @@ class FuriosaPlatform(Platform):
             # A worker publishes the chips vLLM assigned its replica, whose ranks index them.
             return super().device_id_to_physical_device_id(device_id)
         # The engine loads once vLLM maps a device, not when vLLM imports the platform.
-        import furiosa_opt_engine as engine
+        import furiosa_opt_models as engine
         from furiosa_opt_vllm.decoder import PES
 
         return engine.Placement.visible([device_id], PES).chips[0]
@@ -117,8 +117,6 @@ class FuriosaPlatform(Platform):
         # count, every CPU by default, on which each later sampling kernel waits for busy cores.
         os.environ.setdefault("NUMBA_NUM_THREADS", str(torch.get_num_threads()))
         if model_config:
-            import furiosa_opt_engine as engine
-
             recurrent_state(model_config, vllm_config.cache_config)
             if vllm_config.is_mm_encoder_only:
                 from furiosa_opt_vllm.encoder import Encoder
@@ -136,12 +134,14 @@ class FuriosaPlatform(Platform):
                     lambda ckpt: Encoder.open(ckpt, **encoder_loads),
                 )
             else:
+                from furiosa_opt_vllm.decoder import root
+
                 decoder_loads = decoder_options(vllm_config)
                 verify_checkpoint(
                     model_config,
                     vllm_config.load_config,
                     "model",
-                    lambda ckpt: engine.Decoder.open(ckpt, **decoder_loads),
+                    lambda ckpt: root(ckpt, decoder_loads),
                 )
             adapters(vllm_config)
         if parallel_config.worker_cls == "auto":

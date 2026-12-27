@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::attention::Qwen2Layer;
+use crate::models::decoder::catalog::Qwen2Layer;
 use crate::modules::{attention, feedforward::glu::Glu, language};
 use crate::ops::attention::gqa::Read;
 use crate::ops::embedding::Embedding;

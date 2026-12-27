@@ -59,18 +59,18 @@ pub struct Loop<Body, Norms> {
     pub norms: Norms,
 }
 
-/// An iteration runs the body with its state slot, then the iteration's norm.
-impl<X, S, Body, Norm, const N: usize, Env> Collection<X, Env, S> for Loop<Body, [Norm; N]>
+/// An iteration runs the body, then the iteration's norm.
+impl<Args, X, Body, Norm, const N: usize> Collection<Args> for Loop<Body, [Norm; N]>
 where
-    Body: Module<(X, Env, S), Output = X>,
+    Body: Module<Args, Output = X>,
     Norm: for<'x> Module<&'x X, Output = X>,
 {
     type Output = X;
 
     const COUNT: usize = N;
 
-    fn apply(&self, device: &mut Device, env: Env, state: S, hidden: X, index: usize) -> X {
-        let hidden = self.body.forward(&mut *device, (hidden, env, state));
+    fn apply(&self, device: &mut Device, args: Args, index: usize) -> X {
+        let hidden = self.body.forward(&mut *device, args);
         self.norms[index].forward(device, &hidden)
     }
 }

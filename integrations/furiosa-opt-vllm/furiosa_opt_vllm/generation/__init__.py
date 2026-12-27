@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import KVConnectorOutput, LogprobsLists, SamplingMaskLists
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +45,7 @@ class Scored:
 class Sampled:
     """Rows' greedy tokens from the device argmax, before the model call that writes them ends."""
 
-    tokens: engine.Tensor[engine.Hbm]
+    tokens: engine.Tensor[engine.device.Dram]
 
 
 @final
@@ -79,7 +79,9 @@ class Collected(AsyncModelRunnerOutput):
 def collect(runner: Runner, ids: list[str], tokens: Tokens) -> ModelRunnerOutput:
     """The step's device `tokens` on the host, reported for the step's requests `ids`; a request's
     selection by a later step stays."""
-    host = read({req_id: [selected] for req_id, selected in tokens.values.items()})
+    host = read(
+        {req_id: [selected] for req_id, selected in tokens.values.items()}, runner.state.device
+    )
     for req_id, selected in tokens.values.items():
         if runner.selecting.get(req_id) == selected:
             del runner.selecting[req_id]
@@ -166,7 +168,7 @@ def sample(
                     runner.issued.append(collected)
                     return collected
                 case Speculation() as speculation:
-                    drawn = speculation.accept(values, runner.input_batch)
+                    drawn = speculation.accept(values, runner.input_batch, runner.state.device)
                 case _:
                     assert_never(runner.selection)
         case Logits(values=values):
@@ -267,8 +269,8 @@ def record(
 
 
 def device_argmax(
-    runner: Runner, model: engine.Decoder[engine.Storage] | None, scheduled: Iterable[str]
-) -> engine.Decoder[engine.Storage] | None:
+    runner: Runner, model: engine.CausalLM[engine.host.Storage] | None, scheduled: Iterable[str]
+) -> engine.CausalLM[engine.host.Storage] | None:
     """`model` when its tokens may replace vLLM's sampler and greedy rejection: no pooling and an
     unmodified distribution."""
     unmodified = all(

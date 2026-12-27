@@ -13,7 +13,7 @@ pub use layout::Packet;
 pub use native::{INTER_SLICE_VRF_MAX, vrf_reduce_fits};
 
 use crate::ops::method::ContractMethod;
-use crate::specialize::{TRF, VRF};
+use crate::ops::{TRF, VRF};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 
 mod batched;

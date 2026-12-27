@@ -11,7 +11,7 @@
 use crate::Module;
 use crate::models::encoder::NormalizedEncoder;
 use crate::models::encoder::Unpositioned;
-pub use crate::models::{Ids, Scalar};
+pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::attention::relative;
 use crate::modules::multimodal;
 use crate::modules::{attention, feedforward, feedforward::glu::Glu, transformer};
@@ -214,38 +214,28 @@ pub struct Body<Embedding, Layers, Norm, Bias> {
     pub bias: Bias,
 }
 
-/// The layers' attention reads the masked relative-position bias in its context; the state holds
-/// one slot a layer, lent by index.
+/// The layers' attention reads the masked relative-position bias in its context.
 impl<
-    's,
     'c,
     Embedding,
     Layer,
     Norm,
     B,
-    LayerState,
     Width: AxisName,
     Count: AxisName,
     Heads: AxisName,
     const LAYERS: usize,
-    Env,
->
-    Module<(
-        &'c mut Context<Width, Count, LAYERS>,
-        Env,
-        &'s mut [LayerState; LAYERS],
-    )> for Body<Embedding, [Layer; LAYERS], Norm, B>
+> Module<&'c mut Context<Width, Count, LAYERS>> for Body<Embedding, [Layer; LAYERS], Norm, B>
 where
     Embedding: Module<&'c Ids<Count>, Output = Rows<Width, Count>>,
     B: for<'x> Module<
             (&'x relative::Positions<&'x Ids<Count>>, &'x Mask<Count>),
             Output = Bias<Heads, Count>,
         >,
-    Layer: for<'t, 'b> Module<
+    Layer: for<'b> Module<
             (
                 Rows<Width, Count>,
                 &'b attention::Context<&'static (), (), &'b Bias<Heads, Count>>,
-                &'t mut LayerState,
             ),
             Output = Rows<Width, Count>,
         >,
@@ -256,11 +246,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (context, _, layers): (
-            &'c mut Context<Width, Count, LAYERS>,
-            Env,
-            &'s mut [LayerState; LAYERS],
-        ),
+        context: &'c mut Context<Width, Count, LAYERS>,
     ) -> Self::Output {
         let Context {
             tokens,
@@ -282,33 +268,9 @@ where
         #[unroll]
         for index in 0..LAYERS {
             Store.forward(&mut *device, (&hidden, &mut features[index]));
-            hidden =
-                self.layers[index].forward(&mut *device, (hidden, &attention, &mut layers[index]));
+            hidden = self.layers[index].forward(&mut *device, (hidden, &attention));
         }
         self.norm.forward(device, &hidden)
-    }
-}
-
-impl<'c, Embedding, Layer, Norm, B, Width: AxisName, Count: AxisName, const LAYERS: usize>
-    Module<&'c mut Context<Width, Count, LAYERS>> for Body<Embedding, [Layer; LAYERS], Norm, B>
-where
-    Self: for<'s> Module<
-            (
-                &'c mut Context<Width, Count, LAYERS>,
-                (),
-                &'s mut [(); LAYERS],
-            ),
-            Output = Rows<Width, Count>,
-        >,
-{
-    type Output = Rows<Width, Count>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        context: &'c mut Context<Width, Count, LAYERS>,
-    ) -> Self::Output {
-        self.forward(device, (context, (), &mut [(); LAYERS]))
     }
 }
 
@@ -318,7 +280,7 @@ pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<f32, m![1], m![Vocabula
 type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
     attention::Full<
         attention::Positioned<attention::Projection<Linear<Width, KvWidth>>, Unpositioned>,
-        Attention<PhantomData<Heads>, Scalar>,
+        Attention<PhantomData<Heads>, ScalarTensor>,
         Linear<KvWidth, Width>,
     >,
     F,
@@ -330,7 +292,7 @@ type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
 pub type Linear<In, Out> = Coefficients<f32, In, Out, 0>;
 
 /// Per-row RMS normalization with a placed epsilon.
-pub type Norm<Width> = Rms<HbmTensor<f32, m![1], m![Width]>, Scalar>;
+pub type Norm<Width> = Rms<HbmTensor<f32, m![1], m![Width]>, ScalarTensor>;
 
 /// Two-projection feed-forward residual branch.
 pub type Dense<Width, Inner, A> = feedforward::Mlp<Linear<Width, Inner>, A, Linear<Inner, Width>>;

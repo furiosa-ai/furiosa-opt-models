@@ -15,13 +15,13 @@
 
 use furiosa_opt_std::prelude::*;
 
+use crate::Error;
 use crate::Module;
+use crate::ops::SLICES;
 use crate::ops::attention::Attention;
-use crate::specialize::SLICES;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar;
 use core::marker::PhantomData;
-use std::io;
 
 mod single_pass;
 
@@ -49,32 +49,26 @@ pub struct KeyCount<Spans, Chips: M = Chip, const MIN: usize = MULTI_SPAN_MIN_KE
 
 impl<Spans: AxisName, Chips: M, const MIN: usize> KeyCount<Spans, Chips, MIN> {
     /// Check the host extent and upload one copy per chip.
-    pub async fn upload(device: &mut Device, keys: usize) -> io::Result<Self> {
+    pub async fn upload(device: &mut Device, keys: usize) -> Result<Self, Error> {
         let count = HostTensor::<i32, m![1]>::from_vec([Self::encode(keys)?])
             .to_hbm::<Chips, m![1]>(&mut device.pdma)
-            .await
-            .map_err(io::Error::other)?;
+            .await?;
         Ok(Self {
             count,
             shape: PhantomData,
         })
     }
 
-    fn encode(keys: usize) -> io::Result<i32> {
+    fn encode(keys: usize) -> Result<i32, Error> {
         if keys < MIN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("key extent {keys} is below the minimum of {MIN} keys"),
-            ));
+            return Err(Error::invalid(format!(
+                "key extent {keys} is below the minimum of {MIN} keys"
+            )));
         }
         if keys.div_ceil(Span::SIZE) > Spans::SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "key extent exceeds the key span capacity",
-            ));
+            return Err(Error::invalid("key extent exceeds the key span capacity"));
         }
-        i32::try_from(keys)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "key extent exceeds I32"))
+        i32::try_from(keys).map_err(|_| Error::invalid("key extent exceeds I32"))
     }
 
     fn extent(&self) -> usize {
@@ -2351,9 +2345,8 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
 
     use super::{Duo, Head, KeyCount, Queries, Rows, Span, Tokens, Visible};
-    use crate::ops::attention::Attention;
+    use crate::ops::attention::{Attention, Flash, Strategy};
     use crate::ops::normalization::tests::random;
-    use crate::specialize::attention::{Flash, Strategy};
     use crate::tensor::axis::Single;
     use crate::tensor::live::{Live, tests::count};
     use crate::tensor::scalar::F32;
@@ -2883,10 +2876,10 @@ mod tests {
     fn key_extent_requires_a_third_span() {
         type Keys = KeyCount<Three>;
         let error = Keys::encode(2 * Span::SIZE).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(matches!(error, crate::Error::Invalid(_)));
         assert_eq!(
             error.to_string(),
-            "key extent 4096 is below the minimum of 4097 keys"
+            "invalid request: key extent 4096 is below the minimum of 4097 keys"
         );
         assert_eq!(Keys::encode(2 * Span::SIZE + 1).unwrap(), 4097);
     }

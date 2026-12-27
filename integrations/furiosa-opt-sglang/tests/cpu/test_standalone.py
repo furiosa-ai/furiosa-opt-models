@@ -1,5 +1,5 @@
-"""SGLang decoding requests as the engine's draft session reads them, and the worker's calls that
-forget drafted prefixes. The engine's tests read the mask token."""
+"""SGLang decoding requests as the draft session reads them, and the worker's calls that forget
+drafted prefixes."""
 
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -16,10 +16,10 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
 
-from furiosa_opt_engine.speculative import DraftRequest, DraftSession
 from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.speculative import Decoding, Speculative
 from furiosa_opt_sglang.speculative import Worker as SpeculativeWorker
+from furiosa_opt_sglang.speculative.session import DraftRequest, DraftSession
 from furiosa_opt_sglang.speculative.standalone import Draft, pinned
 
 
@@ -36,7 +36,7 @@ def test_decoding_requires_room_for_the_last_token(room: int) -> None:
 
 
 def test_translates_decodings_to_shared_draft_requests() -> None:
-    """Adapt request IDs, token prefixes, block tables and lifecycle into the engine session."""
+    """Adapt request IDs, token prefixes, block tables and lifecycle into the draft session."""
 
     class Session:
         retained: tuple[str, ...] = ()

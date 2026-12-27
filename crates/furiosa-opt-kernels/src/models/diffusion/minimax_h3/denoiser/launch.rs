@@ -3,9 +3,9 @@
 use super::super::request;
 use crate::Module;
 use crate::models::diffusion::minimax_h3::{
-    denoiser::{self, BlockState},
+    denoiser,
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},
-    joint, transformer,
+    transformer,
 };
 use crate::modules::attention;
 use crate::ops::{
@@ -17,6 +17,7 @@ use crate::ops::{
 };
 use crate::tensor::{axis::Rows, memory::Hbm};
 use furiosa_opt_std::prelude::*;
+use std::fmt;
 
 /// Joined text/audio/video hidden rows on the pipeline's four chips.
 pub type Hidden<R> = HbmTensor<bf16, Chips, m![R, Width]>;
@@ -35,6 +36,12 @@ pub struct Condition<'a, 'w: 'a> {
     pub model: &'a embeddings::Text<Encoded, Width, Chips, &'w Hbm>,
 }
 
+impl fmt::Debug for Condition<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Condition").finish_non_exhaustive()
+    }
+}
+
 /// Encoder row storage and checked gather offsets, including a zero-padding row.
 pub type EncoderRows<'a, R> = (
     &'a RowStorage<Encoded, bf16, Chips>,
@@ -43,6 +50,8 @@ pub type EncoderRows<'a, R> = (
 
 impl<'i, R: AxisName> Module<EncoderRows<'i, R>> for Condition<'_, '_> {
     type Output = Hidden<R>;
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
     fn forward(&self, device: &mut Device, (storage, offsets): EncoderRows<'i, R>) -> Self::Output {
         let encoded = Gather.forward(device, (storage, offsets));
@@ -58,6 +67,12 @@ pub struct RefinerLayer<'a, 'w: 'a> {
         &'a transformer::RefinerLayer<Width, transformer::Attended, transformer::Expanded, &'w Hbm>,
 }
 
+impl fmt::Debug for RefinerLayer<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefinerLayer").finish_non_exhaustive()
+    }
+}
+
 impl<'e, const N: usize, K: AxisName>
     Module<(
         Hidden<Span<N, N>>,
@@ -65,6 +80,9 @@ impl<'e, const N: usize, K: AxisName>
     )> for RefinerLayer<'_, '_>
 {
     type Output = Hidden<Span<N, N>>;
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(
         &self,
         device: &mut Device,
@@ -78,7 +96,7 @@ impl<'e, const N: usize, K: AxisName>
             write: (),
             read: (mask, bound),
         };
-        self.model.forward(device, (input, &context, &mut ()))
+        self.model.forward(device, (input, &context))
     }
 }
 
@@ -89,8 +107,17 @@ pub struct RefinerNorm<'a, 'w: 'a> {
     pub model: &'a transformer::Norm<Width, &'w Hbm>,
 }
 
+impl fmt::Debug for RefinerNorm<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefinerNorm").finish_non_exhaustive()
+    }
+}
+
 impl<'i, const N: usize> Module<&'i Hidden<Span<N, N>>> for RefinerNorm<'_, '_> {
     type Output = Hidden<Span<N, N>>;
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(&self, device: &mut Device, input: &'i Hidden<Span<N, N>>) -> Self::Output {
         self.model.forward(device, input)
     }
@@ -108,10 +135,19 @@ pub struct Embed<'a, 'w: 'a> {
     pub model: &'a denoiser::Embeddings<&'w Hbm>,
 }
 
+impl fmt::Debug for Embed<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Embed").finish_non_exhaustive()
+    }
+}
+
 impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
     Module<(StepInput<'i, T, A, V>, &'e request::Inputs<R, K, T, A, V>)> for Embed<'_, '_>
 {
     type Output = (Hidden<R>, EmbeddedTime);
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(
         &self,
         device: &mut Device,
@@ -131,49 +167,17 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
     }
 }
 
-/// One launch per transformer block. The request owns transport; the model owns only this layer.
-#[derive(DeviceSend)]
-pub struct Block<'a, 'w: 'a> {
-    /// Borrowed transformer block weights.
-    pub model: &'a denoiser::Block<&'w Hbm>,
-}
-
-impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
-    Module<(
-        (Hidden<R>, &'i EmbeddedTime),
-        &'e request::Inputs<R, K, T, A, V>,
-    )> for Block<'_, '_>
-{
-    type Output = Hidden<R>;
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((hidden, time), inputs): (
-            (Hidden<R>, &'i EmbeddedTime),
-            &'e request::Inputs<R, K, T, A, V>,
-        ),
-    ) -> Self::Output {
-        let call = inputs.blocks.read();
-        let context = joint::Context::new(&call, &inputs.rotation, &inputs.visible);
-        let mut state: BlockState = Default::default();
-        self.model
-            .forward(
-                device,
-                (
-                    call.prefix().interval().with(hidden),
-                    (time, (call.spans(), context.environment())),
-                    &mut state,
-                ),
-            )
-            .into_value()
-    }
-}
-
 /// Split the final joint rows and project video and audio velocities.
 #[derive(DeviceSend)]
 pub struct Heads<'a, 'w: 'a> {
     /// Borrowed video and audio readout weights.
     pub model: &'a denoiser::Readout<&'w Hbm>,
+}
+
+impl fmt::Debug for Heads<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Heads").finish_non_exhaustive()
+    }
 }
 
 impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
@@ -183,6 +187,9 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
     )> for Heads<'_, '_>
 {
     type Output = (Video<V>, Audio<A>);
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(
         &self,
         device: &mut Device,

@@ -253,7 +253,6 @@ where
 /// coordinate reads.
 impl media::Encoder for Encoder<Hbm> {
     type Text = Text;
-    type View<'a> = Encoder<&'a Hbm>;
 }
 
 impl media::Vision for Encoder<Hbm> {

@@ -14,8 +14,8 @@ use core::marker::PhantomData;
 
 use super::Matrix;
 use super::kernel::{Contraction, Rounded, Tiling, Unrounded};
+use super::tiling;
 use crate::Module;
-use crate::specialize::contraction;
 use furiosa_opt_std::prelude::*;
 
 pub(crate) use live::Projection as LiveProjection;
@@ -62,7 +62,7 @@ struct Config {
 /// slab and slice geometry so a tile that cannot hold fails to compile.
 impl Config {
     const fn new(input: usize, output: usize, rows: usize) -> Self {
-        let (parts, kept, passes) = contraction::row_tile(input, output, contraction::half(rows));
+        let (parts, kept, passes) = tiling::row_tile(input, output, tiling::half(rows));
         let tiling = Config {
             parts,
             kept,
@@ -71,8 +71,8 @@ impl Config {
         let chunk = input / parts;
         let outputs = tiling.outputs(rows);
         assert!(input.is_multiple_of(parts) && chunk.is_multiple_of(4));
-        assert!(contraction::half(rows) * chunk <= REGISTER);
-        assert!(kept.is_multiple_of(8) && outputs * chunk * 2 <= contraction::SLAB);
+        assert!(tiling::half(rows) * chunk <= REGISTER);
+        assert!(kept.is_multiple_of(8) && outputs * chunk * 2 <= tiling::SLAB);
         assert!(256 / parts * outputs * passes == output);
         tiling
     }
@@ -80,7 +80,7 @@ impl Config {
     /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a
     /// slice.
     const fn outputs(self, rows: usize) -> usize {
-        self.parts / (contraction::half(rows) / 8) * self.kept
+        self.parts / (tiling::half(rows) / 8) * self.kept
     }
 }
 
@@ -159,7 +159,7 @@ pub(crate) struct Half<R>(PhantomData<(R,)>);
 
 impl<R: AxisName> AxisName for Half<R> {
     const NAME: Ident = Ident::new("RowHalf");
-    const SIZE: usize = contraction::half(R::SIZE);
+    const SIZE: usize = tiling::half(R::SIZE);
 }
 
 /// The rows of one block, both clusters'.

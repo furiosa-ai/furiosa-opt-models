@@ -2,30 +2,32 @@
 
 use super::{ChipMap, Exchange, O, Pieces, Rows};
 use crate::tensor::{
-    live::{Extents, Live, Next, PrefixPlan},
+    live::{ExtentRange, Live, Next, PrefixPlan},
     parallel::{Parallel, Part, Shard},
 };
 use furiosa_opt_std::prelude::*;
 
 impl<const N: usize> Exchange<Parallel<N>> {
     /// Exchange one initialized prefix with one whole TDMA copy, preserving destination tails.
-    /// The checked prefix guarantees a zero start and membership in `G`.
+    /// The checked prefix guarantees a zero start and one of the range's extents.
     /// Source parts use that compact row count as their stride, within allocation capacity `C`.
     /// Only the DMA mapping varies internally; callers use the same operation for every request.
     pub fn write_prefix<
         D: MaterializableScalar,
         C: AxisName,
         W: AxisName,
-        G: Extents,
+        First: AxisName,
+        Last: AxisName,
+        Step: AxisName,
         B: AxisName,
     >(
         &self,
         device: &mut Device,
-        input: &PrefixPlan<&Split<D, N, C, W>, C, G, B>,
+        input: &PrefixPlan<&Split<D, N, C, W>, C, ExtentRange<First, Last, Step>, B>,
         output: &mut Rows<D, N, C, W>,
     ) {
         let prefix = input.prefix();
-        self.write_selected::<D, C, W, G::First, G::Last, G::Step>(
+        self.write_selected::<D, C, W, First, Last, Step>(
             device,
             &prefix.interval().with(prefix.value()),
             output,
@@ -115,10 +117,9 @@ mod tests {
         //! Live attention with single-pass maximum updates and whole prefix exchange in one four-chip module call.
 
         use crate::Module;
-        use crate::ops::attention::Attention;
         use crate::ops::attention::flash::{Duo, Head, KeyCount, Queries, Span, Tokens, Visible};
+        use crate::ops::attention::{Attention, Flash, Strategy};
         use crate::ops::collective::{Exchange, Pieces};
-        use crate::specialize::attention::{Flash, Strategy};
         use crate::tensor::axis::Rows;
         use crate::tensor::live::{BlockPrefix, ExtentRange, Live, PrefixInputs, PrefixPlan};
         use crate::tensor::parallel::{Parallel, Part, Shard};
@@ -190,11 +191,15 @@ mod tests {
                 let attended: Split = unsafe { attended.reshape() };
                 let exchange = Exchange::<Parallel<4>>::default();
                 // The actual owned attention result feeds one Live exchange, within one compiled entry.
-                exchange.write_prefix::<bf16, Capacity, Width, Transfers, Rows<1>>(
-                    device,
-                    &checked.with(&attended),
-                    output,
-                );
+                exchange.write_prefix::<
+                    bf16,
+                    Capacity,
+                    Width,
+                    Rows<9472>,
+                    Rows<9984>,
+                    Rows<256>,
+                    Rows<1>,
+                >(device, &checked.with(&attended), output);
             }
         }
 
@@ -433,12 +438,11 @@ mod tests {
         _geometries: &std::marker::PhantomData<(First, Last, Step)>,
     ) {
         let rows = rows.read();
-        Exchange::<Parallel<4>>::default()
-            .write_prefix::<bf16, C, W, ExtentRange<First, Last, Step>, Rows<1>>(
-                device,
-                &rows.with(input),
-                output,
-            );
+        Exchange::<Parallel<4>>::default().write_prefix::<bf16, C, W, First, Last, Step, Rows<1>>(
+            device,
+            &rows.with(input),
+            output,
+        );
     }
 
     async fn check_device_prefix<

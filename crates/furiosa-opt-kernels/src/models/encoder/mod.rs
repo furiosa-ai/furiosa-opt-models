@@ -31,6 +31,21 @@ pub struct OptionalPreNorm<Attention, Mlp, Norm, Add> {
     pub mlp: residual::Residual<Norm, Mlp, Add>,
 }
 
+impl<X, H, O, Attention, Mlp, Norm, Add, Ctx> Module<(X, Ctx)>
+    for OptionalPreNorm<Attention, Mlp, Norm, Add>
+where
+    Either<residual::Unnormed<Attention, Add>, residual::Residual<Norm, Attention, Add>>:
+        Module<(X, Ctx), Output = H>,
+    residual::Residual<Norm, Mlp, Add>: for<'h> Module<&'h H, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, ctx): (X, Ctx)) -> O {
+        let hidden = self.attention.forward(&mut *device, (input, ctx));
+        self.mlp.forward(device, &hidden)
+    }
+}
+
 impl<'s, X, H, O, AttentionState, Attention, Mlp, Norm, Add, Env>
     Module<(X, Env, &'s mut AttentionState)> for OptionalPreNorm<Attention, Mlp, Norm, Add>
 where

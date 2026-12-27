@@ -136,7 +136,7 @@ pub async fn upload_inputs(
     let cap = DEFAULT_GATHER_ROWS;
     let mut hidden = vec![bf16::from_f32(f32::NAN); CHIPS * cap * WIDTH];
     for chip in hidden.chunks_exact_mut(cap * WIDTH) {
-        chip[..plan.work_rows_per_part() * WIDTH].fill(bf16::from_f32(3.0));
+        chip[..plan.work_rows() * WIDTH].fill(bf16::from_f32(3.0));
     }
     for (row, (chip, local)) in rows.chunks_exact(WIDTH).zip(tokens(&plan)) {
         hidden[(chip * cap + local) * WIDTH..][..WIDTH].copy_from_slice(row);

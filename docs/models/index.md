@@ -81,7 +81,7 @@ The performance comparison fails when a measurement rises above the same measure
 
 A kernel slowdown of more than {{ inventory.budgets.kernel }}% fails the comparison even when the forward time stays within its {{ inventory.budgets.forward }}% budget.
 A measurement that neither the base commit nor a nightly run recorded has nothing to compare against; the comment names what each run was compared with.
-Serving measurements are recorded without a budget: each cell is one run compared with one run of the base commit, and a saturated cell's time to first token moves by about 15% between runs that leave the engine unchanged.
+Serving measurements are recorded without a budget: each cell is one run compared with one run of the base commit, and a saturated cell's time to first token moves by about 15% between runs that leave furiosa-opt-models unchanged.
 The pull request's comment lists each measurement over its budget.
 
 ## What is measured

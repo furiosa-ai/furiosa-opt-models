@@ -1,6 +1,6 @@
 use super::*;
 use crate::ops::linear::Groups;
-use crate::tensor::mapping::Rows as Layout;
+use crate::tensor::mapping::RowGroups as Layout;
 use std::marker::PhantomData;
 
 type ProjectionSlices<KvHeads> = m![KvHeads % 4 / 2, Hidden / 32];

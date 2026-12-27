@@ -16,6 +16,53 @@ pub struct Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardN
     pub gate: Gate,
 }
 
+impl<'e, X, E, M, G, Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>
+    Module<(X, &'e E)> for Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>
+where
+    Modulation: Module<&'e E, Output = ((M, G), (M, G))>,
+    Norm: for<'a, 'b> Module<(&'a X, &'b M), Output = X>,
+    FeedForwardNorm: for<'a, 'b> Module<(&'a X, &'b M), Output = X>,
+    Attention: for<'a> Module<&'a X, Output = X>,
+    FeedForward: for<'x> Module<&'x X, Output = X>,
+    Gate: for<'a, 'b, 'c> Module<(&'a X, &'b X, &'c G), Output = X>,
+{
+    type Output = X;
+
+    fn forward(&self, device: &mut Device, (hidden, condition): (X, &'e E)) -> X {
+        let ((attention_norm, attention_gate), (feedforward_norm, feedforward_gate)) =
+            self.modulation.forward(&mut *device, condition);
+        let hidden = Modulated(&self.norm, &self.attention, &self.gate)
+            .forward(&mut *device, (&hidden, (&attention_norm, &attention_gate)));
+        Modulated(&self.feedforward_norm, &self.feedforward, &self.gate)
+            .forward(device, (&hidden, (&feedforward_norm, &feedforward_gate)))
+    }
+}
+
+impl<'e, X, E, M, G, Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm, Env>
+    Module<(X, (&'e E, Env))>
+    for Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>
+where
+    Modulation: Module<&'e E, Output = ((M, G), (M, G))>,
+    Norm: for<'a, 'b> Module<(&'a X, &'b M), Output = X>,
+    FeedForwardNorm: for<'a, 'b> Module<(&'a X, &'b M), Output = X>,
+    Attention: for<'a> Module<(&'a X, Env), Output = X>,
+    FeedForward: for<'x> Module<&'x X, Output = X>,
+    Gate: for<'a, 'b, 'c> Module<(&'a X, &'b X, &'c G), Output = X>,
+{
+    type Output = X;
+
+    fn forward(&self, device: &mut Device, (hidden, (condition, env)): (X, (&'e E, Env))) -> X {
+        let ((attention_norm, attention_gate), (feedforward_norm, feedforward_gate)) =
+            self.modulation.forward(&mut *device, condition);
+        let hidden = Modulated(&self.norm, &self.attention, &self.gate).forward(
+            &mut *device,
+            ((&hidden, (&attention_norm, &attention_gate)), env),
+        );
+        Modulated(&self.feedforward_norm, &self.feedforward, &self.gate)
+            .forward(device, (&hidden, (&feedforward_norm, &feedforward_gate)))
+    }
+}
+
 /// The env holds the condition the modulation reads, then the attention's context; the state
 /// holds the attention's slot.
 impl<
@@ -73,6 +120,28 @@ pub struct Conditioned<Norm, Attention, FeedForwardNorm, FeedForward, Add> {
     pub feedforward_norm: FeedForwardNorm,
     pub feedforward: FeedForward,
     pub add: Add,
+}
+
+impl<'e, X, E, N, A, F, Y, Norm, Attention, FeedForwardNorm, FeedForward, Add, Env>
+    Module<(X, (&'e E, Env))> for Conditioned<Norm, Attention, FeedForwardNorm, FeedForward, Add>
+where
+    Norm: for<'a, 'b> Module<(&'a X, &'b E), Output = N>,
+    Attention: for<'a> Module<(&'a N, Env), Output = A>,
+    Add: for<'a, 'b> Module<(&'a X, &'b A), Output = X>
+        + for<'a, 'b> Module<(&'a X, &'b Y), Output = X>,
+    FeedForwardNorm: for<'x> Module<&'x X, Output = F>,
+    FeedForward: for<'x> Module<&'x F, Output = Y>,
+{
+    type Output = X;
+
+    fn forward(&self, device: &mut Device, (hidden, (condition, env)): (X, (&'e E, Env))) -> X {
+        let normalized = self.norm.forward(&mut *device, (&hidden, condition));
+        let attention = self.attention.forward(&mut *device, (&normalized, env));
+        let hidden = self.add.forward(&mut *device, (&hidden, &attention));
+        let normalized = self.feedforward_norm.forward(&mut *device, &hidden);
+        let feedforward = self.feedforward.forward(&mut *device, &normalized);
+        self.add.forward(device, (&hidden, &feedforward))
+    }
 }
 
 impl<
@@ -208,6 +277,31 @@ pub struct Single<Modulation, Norm, Attention, FeedForward, Join, Projection, Ga
     pub join: Join,
     pub projection: Projection,
     pub gate: Gate,
+}
+
+impl<'e, X, E, M, G, A, F, J, Modulation, Norm, Attention, FeedForward, Join, Projection, Gate, Env>
+    Module<(X, (&'e E, Env))>
+    for Single<Modulation, Norm, Attention, FeedForward, Join, Projection, Gate>
+where
+    Modulation: Module<&'e E, Output = (M, G)>,
+    Norm: for<'a, 'b> Module<(&'a X, &'b M), Output = X>,
+    Attention: for<'a> Module<(&'a X, Env), Output = A>,
+    FeedForward: for<'x> Module<&'x X, Output = F>,
+    Join: for<'a, 'b> Module<(&'a A, &'b F), Output = J>,
+    Projection: for<'x> Module<&'x J, Output = X>,
+    Gate: for<'a, 'b, 'c> Module<(&'a X, &'b X, &'c G), Output = X>,
+{
+    type Output = X;
+
+    fn forward(&self, device: &mut Device, (hidden, (condition, env)): (X, (&'e E, Env))) -> X {
+        let (modulation, gate) = self.modulation.forward(&mut *device, condition);
+        let normalized = self.norm.forward(&mut *device, (&hidden, &modulation));
+        let attended = self.attention.forward(&mut *device, (&normalized, env));
+        let fed = self.feedforward.forward(&mut *device, &normalized);
+        let joined = self.join.forward(&mut *device, (&attended, &fed));
+        let projected = self.projection.forward(&mut *device, &joined);
+        self.gate.forward(device, (&hidden, &projected, &gate))
+    }
 }
 
 /// The env holds the condition, then the attention's context; the state holds the attention's slot.

@@ -3,11 +3,11 @@
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Begin;
 use crate::Module;
 use crate::ops::linear::Affine;
 use crate::ops::normalization::span::{Owned, Span};
 use crate::ops::pointwise::add::{Add, Term};
+use crate::schedule::Begin;
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
@@ -210,7 +210,7 @@ mod tests {
         };
         check(&mut device, &matrix, run, &weights, 0.004).await;
         let quantized_weights = Affine::new(
-            crate::tensor::form::fp8::Rows::new(
+            crate::tensor::quant::fp8::ChannelScaled::new(
                 HostTensor::<f8e4m3, m![H, QWidth]>::from_vec(codes)
                     .to_hbm::<Chip, Blocked<H, QWidth>>(&mut device.pdma)
                     .await

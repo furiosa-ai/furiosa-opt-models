@@ -43,7 +43,7 @@ mod tests {
         span::{Owned, Span},
     };
     use crate::ops::swiglu::{Down, GateUp, Intermediate, Mlp};
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use crate::tensor::live::{Fill, Live, Spill, tests::count};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;

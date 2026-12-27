@@ -14,10 +14,10 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+use super::{Run, Spread};
 use crate::Module;
 use crate::ops::index::packed::{Group, Rows, Table};
 use crate::ops::normalization::{Lanes, Root, Squares};
-use crate::specialize::diffusion::{Run, Spread};
 
 /// A strip of `2 * ROWS` rows: `ROWS` rows a cluster, `SLICES` slices a row, each `E` features
 /// of the row.

@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, TypeAlias, final
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
     import torch
@@ -51,12 +51,12 @@ class Buffer:
 class Window:
     """A view of a layer's device buffer whose copies to host pages record their transfers."""
 
-    def __init__(self, window: engine.HbmBuffer, copies: Copies) -> None:
+    def __init__(self, window: engine.DramBuffer, copies: Copies) -> None:
         self.window = window
         self.copies = copies
 
-    def to_host(self, view: View) -> engine.Submitted:
-        transfer = self.window.to_host(view.host)
+    def to_host(self, device: engine.Device, view: View) -> engine.Submitted:
+        transfer = self.window.to_host(device, view.host)
         self.copies.append((view.pages, transfer))
         return transfer
 
@@ -65,7 +65,7 @@ class Window:
 class Layer:
     """A layer's device buffer whose views record their copies to host pages."""
 
-    def __init__(self, layer: engine.HbmBuffer, copies: Copies) -> None:
+    def __init__(self, layer: engine.DramBuffer, copies: Copies) -> None:
         self.layer = layer
         self.copies = copies
 
@@ -81,7 +81,7 @@ def register() -> None:
     written: dict[int, list[engine.Submitted]] = {}
     # The device of each token pool lent, which its host tier's scratch copies run on.
     devices: list[engine.Device] = []
-    scratch: list[tuple[engine.HbmBuffer, engine.HostBuffer]] = []
+    scratch: list[tuple[engine.DramBuffer, engine.HostBuffer]] = []
     host, tokens = offload.Host, paging.tokens
     init, alloc, backup = host.__init__, host.alloc, host.backup_from_device_all_layer
 
@@ -93,7 +93,7 @@ def register() -> None:
         self: offload.Host, cache: Cache, ratio: float, size: int, page_size: int
     ) -> None:
         init(self, cache, ratio, size, page_size)
-        device = engine.HbmBuffer(devices[-1], SCRATCH)
+        device = engine.DramBuffer(devices[-1], SCRATCH)
         scratch.append((device, engine.HostBuffer(SCRATCH * cache.pages.chips)))
 
     def watched(
@@ -105,7 +105,7 @@ def register() -> None:
     ) -> None:
         # The device runs copies in submission order, so this backup's pages wait behind it.
         source, target = scratch[0]
-        _ = source.to_host(target)
+        _ = source.to_host(self.accelerator, target)
         copies: Copies = []
         layers, buffers = self.layers, self.buffers
         # The backup copies through these views as through the buffers they wrap.

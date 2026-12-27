@@ -9,11 +9,9 @@ from contextlib import ExitStack, suppress
 from copy import copy
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Protocol, TypeAlias, cast
+from typing import ClassVar, Protocol, cast
 from unittest.mock import patch
 
-import numpy as np
-import numpy.typing as npt
 import safetensors
 import safetensors.torch
 import torch
@@ -27,36 +25,29 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.registry import initialize_model
 
-from furiosa_opt_engine.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
-
-if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
-
-Array: TypeAlias = npt.NDArray[np.float32] | npt.NDArray[np.uint16]
+import furiosa_opt_models as engine
+from furiosa_opt_vllm.omni.inputs import transformer_inputs
 
 
-host_to_torch = partial(
-    host_to_tensor,
-    from_numpy=torch.from_numpy,
-    from_bf16_bits=lambda value: value.view(torch.bfloat16),
-)
-
-
-class DeviceResult(Protocol):
-    """An owned native result whose explicit conversion completes its host contract."""
-
-    def to_host(self) -> Array | tuple[Array, Array]: ...
-
-
-class PreparedCall(Protocol):
-    def forward(self) -> DeviceResult: ...
+def to_torch(host: engine.Tensor[engine.host.Dram]) -> torch.Tensor:
+    """The values of `host` as a PyTorch tensor that shares its memory."""
+    # The engine's tensor exports no DLPack capsule, only its buffer.
+    memory = memoryview(cast("engine.HostBuffer", host.buffer))
+    dtype = cast("torch.dtype", getattr(torch, host.dtype))
+    return torch.frombuffer(memory, dtype=dtype).reshape(host.shape)
 
 
 class Component(Protocol):
-    """Native preparation and upload of the component's operands."""
+    """An engine component, which runs host operands on a device to finished host values."""
 
     @property
-    def prepare(self) -> Callable[..., PreparedCall]: ...
+    def forward(
+        self,
+    ) -> Callable[
+        ...,
+        engine.Tensor[engine.host.Dram]
+        | tuple[engine.Tensor[engine.host.Dram], engine.Tensor[engine.host.Dram]],
+    ]: ...
 
 
 class Pretrained(Protocol):
@@ -76,22 +67,21 @@ class Config(BaseModel):
 class Adapter(nn.Module):
     """A tensor-free module that computes through an engine component in place of `skeleton`."""
 
-    def __init__(
-        self,
-        component: Component,
-        skeleton: nn.Module,
-        prepare: Callable[..., PreparedCall] | None = None,
-    ) -> None:
+    def __init__(self, component: Component, skeleton: nn.Module, npu: engine.Device) -> None:
         super().__init__()
         self.component = component
-        self._prepare = component.prepare if prepare is None else prepare
+        # The device the component's weights lie on, which closes once nothing refers to it.
+        self.npu = npu
         # Outside the module registry, so traversals and device moves skip the replaced module.
         object.__setattr__(self, "skeleton", skeleton)
 
     @override
     def forward(self, *args: object, **kwargs: object) -> object:
-        host = self._prepare(*args, **kwargs).forward().to_host()
-        return host_to_torch(host)
+        match self.component.forward(self.npu, *args, **kwargs):
+            case (video, audio):
+                return to_torch(video), to_torch(audio)
+            case values:
+                return to_torch(values)
 
     # The engine answers architecture calls; the skeleton keeps host state such as a processor.
     @override
@@ -106,17 +96,35 @@ class Adapter(nn.Module):
 
 
 class TextEncoderAdapter(Adapter):
-    """Expose the text-encoder entry point supported by its framework module."""
+    """Expose the text-encoder entry points supported by its framework module."""
 
-    def encode_ids(self, input_ids: object, **media: object) -> object:
+    def load_to_device(self) -> None:
+        """The framework calls this before encoding; the engine streams its own layers."""
+
+    @override
+    def forward(self, input_ids: torch.Tensor, **media: object) -> object:
+        if any(value is not None for value in media.values()):
+            raise NotImplementedError(
+                "the engine encodes text; image and video inputs are not served"
+            )
+        return super().forward(input_ids.tolist())
+
+    def encode_ids(self, input_ids: torch.Tensor, **media: object) -> object:
         return self.forward(input_ids, **media)
 
 
 class VideoDecoderAdapter(Adapter):
     """Expose the video decoder entry point supported by its framework module."""
 
+    @override
+    def forward(
+        self, z: torch.Tensor, *, frame_num: int | None = None, process_image: bool = False
+    ) -> object:
+        latents = engine.Tensor.from_dlpack(z)
+        return super().forward(latents, frame_num=frame_num, process_image=process_image)
+
     def decode_base(
-        self, z: object, frame_num: int | None = None, process_image: bool = False
+        self, z: torch.Tensor, frame_num: int | None = None, process_image: bool = False
     ) -> object:
         return self.forward(z, frame_num=frame_num, process_image=process_image)
 
@@ -132,7 +140,7 @@ class ChunkedVideoDecoderAdapter(Adapter):
     ) -> None:
         # The wrapper's full path denormalizes latents, calls the inner engine adapter,
         # then reverts the checkpoint's pixel normalization to [B,C,T,H,W] in [0,1].
-        # Engine to_host completes stitching; views bound encoder work without copying pixels.
+        # The engine returns stitched frames; views bound encoder work without copying pixels.
         frames = self.skeleton.decode_latent(z)
         if frames.numel():
             for chunk in frames.split(self._CHUNK_FRAMES, dim=2):
@@ -142,21 +150,30 @@ class ChunkedVideoDecoderAdapter(Adapter):
 class AudioDecoderAdapter(Adapter):
     """Expose the audio decoder entry point supported by its framework module."""
 
-    def decode(self, z: object) -> object:
+    @override
+    def forward(self, z: torch.Tensor) -> object:
+        return super().forward(engine.Tensor.from_dlpack(z))
+
+    def decode(self, z: torch.Tensor) -> object:
         return self.forward(z)
 
 
 class TransformerAdapter(Adapter):
-    """Expose the denoiser cache contract supported by its framework module."""
+    """Expose the denoiser call and cache contract supported by its framework module."""
+
+    @override
+    def forward(self, *args: object, **kwargs: object) -> object:
+        if args:
+            raise TypeError("transformer takes forward keyword arguments")
+        return super().forward(**transformer_inputs(**kwargs))
 
     def cached_forward(
         self, decide: Callable[[tuple[float, float] | None], bool], /, **kwargs: object
     ) -> tuple[torch.Tensor, torch.Tensor]:
         component = cast("engine.diffusion.Denoiser", self.component)
-        prepared = cast("engine.diffusion.PreparedStep", self._prepare(**kwargs))
-        host = prepared.forward_cached(decide).to_host()
+        video, audio = component.forward_cached(self.npu, decide, **transformer_inputs(**kwargs))
         try:
-            return cast(tuple[torch.Tensor, torch.Tensor], host_to_torch(host))
+            return to_torch(video), to_torch(audio)
         except BaseException:
             # The framework conversion follows native cache publication. Clear those rows if
             # conversion fails, preserving the original exception.
@@ -193,9 +210,11 @@ def construct(od_config: OmniDiffusionConfig, directory: Path, names: Iterable[s
         return initialize_model(resolved)
 
 
-def compose(pipeline: nn.Module, components: Mapping[str, Component]) -> nn.Module:
-    """`pipeline` with each engine component, by its `model_index.json` name, in place of its
-    module."""
+def compose(
+    pipeline: nn.Module, components: Mapping[str, Component], npu: engine.Device
+) -> nn.Module:
+    """`pipeline` with each engine component on `npu`, by its `model_index.json` name, in place of
+    its module."""
     discovered = ModuleDiscovery.discover(pipeline)
     modules = dict(
         zip(
@@ -217,18 +236,13 @@ def compose(pipeline: nn.Module, components: Mapping[str, Component]) -> nn.Modu
     for name, component in components.items():
         # A framework wrapper keeps its tiling and reaches the checkpoint architecture as `model`.
         architecture = dict(modules[name].named_children()).get("model", modules[name])
-        prepare = (
-            partial(prepare_transformer, cast("engine.diffusion.Denoiser", component))
-            if name == "transformer"
-            else None
-        )
         adapter_type = {
             "text_encoder": TextEncoderAdapter,
             "transformer": TransformerAdapter,
             "video_vae": VideoDecoderAdapter,
             "audio_vae": AudioDecoderAdapter,
         }.get(name, Adapter)
-        adapter = adapter_type(component, architecture, prepare)
+        adapter = adapter_type(component, architecture, npu)
         for alias, child in [*pipeline.named_modules(remove_duplicate=False)]:
             if child is architecture:
                 pipeline.set_submodule(alias, adapter)
@@ -240,7 +254,7 @@ def compose(pipeline: nn.Module, components: Mapping[str, Component]) -> nn.Modu
         ):
             # The upstream chunk loop calls private decoder primitives, bypassing decode_base.
             # Intercept that outer protocol while retaining the engine-backed inner model.
-            chunked = ChunkedVideoDecoderAdapter(component, wrapper)
+            chunked = ChunkedVideoDecoderAdapter(component, wrapper, npu)
             for alias, child in [*pipeline.named_modules(remove_duplicate=False)]:
                 if child is wrapper:
                     pipeline.set_submodule(alias, chunked)

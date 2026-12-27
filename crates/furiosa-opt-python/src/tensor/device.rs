@@ -1,0 +1,576 @@
+//! Where a device opens, the opened device, and its batched copies.
+
+use super::buffer::{DramBuffer, HostBuffer, Running, Submitted};
+use crate::Error;
+use furiosa_opt_std::{ToPlacements, prelude};
+use pyo3::exceptions::{PyIndexError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyRange, PyRangeMethods};
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+use std::collections::HashSet;
+use std::env::{self, VarError};
+use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread::{self, ThreadId};
+use tokio::runtime::Runtime;
+
+/// Physical chips, in rank order, and the PEs used on each: where a `Device` opens.
+#[gen_stub_pyclass]
+#[pyclass(frozen, eq, module = "engine")]
+#[derive(Clone, PartialEq)]
+pub(crate) struct Placement(furiosa_opt_std::Placement);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Placement {
+    /// The PEs of a chip.
+    #[classattr]
+    const PE_COUNT: u8 = 8;
+
+    /// The distinct chips `chips`, in rank order, with the PEs `pes` on each.
+    ///
+    /// Raises:
+    ///     ValueError: `chips` is empty or names a chip twice, or `pes` is no nonempty range of
+    ///         consecutive PEs within a chip's 8.
+    ///     OverflowError: A chip or PE index is past 255.
+    #[new]
+    fn new(
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int]", imports = ("collections.abc",)))]
+        chips: Vec<u8>,
+        #[gen_stub(override_type(type_repr = "range"))] pes: &Bound<'_, PyRange>,
+    ) -> PyResult<Self> {
+        let distinct = chips.iter().collect::<HashSet<_>>().len() == chips.len();
+        if chips.is_empty() || !distinct {
+            return Err(PyValueError::new_err(
+                "chips must name one or more distinct chips",
+            ));
+        }
+        let bound = |name: &str| pes.getattr(name)?.extract::<u8>();
+        let step = pes.step()?;
+        let pes = bound("start")?..bound("stop")?;
+        if step != 1 || pes.is_empty() || pes.end > Self::PE_COUNT {
+            return Err(PyValueError::new_err(format!(
+                "pes must be a nonempty range of consecutive PEs within a chip's {}",
+                Self::PE_COUNT
+            )));
+        }
+        Ok(Self(furiosa_opt_std::Placement { chips, pes }))
+    }
+
+    /// The chips at `positions` of `FURIOSA_VISIBLE_CHIPS`, with `pes` on each: position `i` is
+    /// the `i`-th chip the variable lists, or the `i`-th installed chip while it lists none, as a
+    /// framework numbers the devices a process sees.
+    ///
+    /// Raises:
+    ///     ValueError: An entry of the variable is no chip index, or the chips and `pes` are no
+    ///         placement, as `Placement` refuses them.
+    ///     IndexError: A position lies past the chips the variable lists, or past the installed
+    ///         chips while it lists none.
+    ///     OSError: No chip is listed and the installed chips cannot be read.
+    #[staticmethod]
+    fn visible(
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int]", imports = ("collections.abc",)))]
+        positions: Vec<u8>,
+        #[gen_stub(override_type(type_repr = "range"))] pes: &Bound<'_, PyRange>,
+    ) -> PyResult<Self> {
+        // The runtime lists the installed chips; one placement a chip and PE names each chip once.
+        let installed = || {
+            let topology = furiosa_opt_std::Topology { chips: 1, pes: 1 };
+            let placements = <furiosa_opt_std::Topology as ToPlacements>::to_placements(&topology)
+                .map_err(|why| PyOSError::new_err(why.to_string()))?;
+            let mut chips: Vec<u8> = placements
+                .into_iter()
+                .flat_map(|placement| placement.chips)
+                .collect();
+            chips.dedup();
+            Ok(chips)
+        };
+        Self::new(
+            Self::listed(env::var("FURIOSA_VISIBLE_CHIPS"), installed, &positions)?,
+            pes,
+        )
+    }
+
+    #[getter]
+    fn chips(&self) -> Vec<usize> {
+        self.0.chips.iter().map(|&chip| chip.into()).collect()
+    }
+
+    #[getter]
+    #[gen_stub(override_return_type(type_repr = "range"))]
+    fn pes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyRange>> {
+        PyRange::new(py, self.0.pes.start.into(), self.0.pes.end.into())
+    }
+
+    fn __repr__(&self) -> String {
+        let furiosa_opt_std::Placement { chips, pes } = &self.0;
+        format!(
+            "Placement(chips={chips:?}, pes=range({}, {}))",
+            pes.start, pes.end
+        )
+    }
+}
+
+impl Placement {
+    /// The chips `Placement.visible` places at `positions` while `FURIOSA_VISIBLE_CHIPS` holds
+    /// `value`, read as the runtime reads it: split at commas, entries trimmed, empty ones skipped;
+    /// `installed` is read only while the variable lists none.
+    fn listed(
+        value: Result<String, VarError>,
+        installed: impl FnOnce() -> PyResult<Vec<u8>>,
+        positions: &[u8],
+    ) -> PyResult<Vec<u8>> {
+        let value = match value {
+            Err(VarError::NotPresent) => String::new(),
+            value => value
+                .map_err(|why| PyValueError::new_err(format!("FURIOSA_VISIBLE_CHIPS: {why}")))?,
+        };
+        let listed = value
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                entry.parse().map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "FURIOSA_VISIBLE_CHIPS: `{entry}` is not a chip index"
+                    ))
+                })
+            })
+            .collect::<PyResult<Vec<u8>>>()?;
+        let (chips, source) = if listed.is_empty() {
+            (installed()?, "chips are installed")
+        } else {
+            (listed, "chips are listed in FURIOSA_VISIBLE_CHIPS")
+        };
+        positions
+            .iter()
+            .map(|&position| {
+                chips.get(usize::from(position)).copied().ok_or_else(|| {
+                    PyIndexError::new_err(format!(
+                        "{} {source}, none at position {position}",
+                        chips.len()
+                    ))
+                })
+            })
+            .collect()
+    }
+}
+
+/// The runtime's device and the executor that drives its transfers and calls.
+pub(crate) struct Context {
+    pub(crate) device: prelude::Device,
+    pub(crate) runtime: Runtime,
+}
+
+/// An opened device, which every transfer and call on it takes; its memory sizes are bytes per
+/// chip. No tensor, buffer or model keeps it, so its chips close once nothing refers to it.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine")]
+pub(crate) struct Device {
+    // Lock order: this, then a model, then the GIL; a GIL holder only try-locks it (`lock`).
+    context: Mutex<Context>,
+    /// The threads that run a diffusion call on the device.
+    callers: Mutex<HashSet<ThreadId>>,
+    placement: Placement,
+}
+
+impl Device {
+    fn with_opened(device: prelude::Device, placement: Placement) -> Result<Self, Error> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            context: Mutex::new(Context { device, runtime }),
+            callers: Mutex::default(),
+            placement,
+        })
+    }
+
+    /// The device `value` names, for a call on a `kind` in `device.Dram`, which needs one.
+    pub(crate) fn require<'a>(value: Option<&'a Self>, kind: &str) -> PyResult<&'a Self> {
+        value.ok_or_else(|| {
+            PyTypeError::new_err(format!("{kind} is in device.Dram; pass its device"))
+        })
+    }
+
+    /// Refuses a device `value` names for a call on a `kind` in host memory, which reads none.
+    pub(crate) fn refuse(value: Option<&Self>, kind: &str) -> PyResult<()> {
+        match value {
+            Some(_) => Err(PyTypeError::new_err(format!(
+                "{kind} is in host memory; pass no device"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The device for a thread that holds the GIL: while another thread holds the device, this one
+    /// waits for it without the GIL.
+    pub(crate) fn lock(&self, py: Python<'_>) -> MutexGuard<'_, Context> {
+        loop {
+            match self.context.try_lock() {
+                Ok(context) => return context,
+                // A panicked call leaves the device and runtime usable, so later calls still run.
+                Err(TryLockError::Poisoned(context)) => return context.into_inner(),
+                Err(TryLockError::WouldBlock) => py.detach(|| drop(self.context.lock())),
+            }
+        }
+    }
+
+    /// Runs `task` on the device without the GIL.
+    pub(crate) fn run<T: Send>(
+        &self,
+        py: Python<'_>,
+        task: impl FnOnce(&mut Context) -> T + Send,
+    ) -> T {
+        py.detach(|| {
+            let mut context = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            task(&mut context)
+        })
+    }
+
+    /// Runs `task`, a host copy or a wait for the device, to completion without the GIL.
+    pub(super) fn transfer<T: Send>(
+        &self,
+        py: Python<'_>,
+        task: impl AsyncFnOnce(&mut prelude::Device) -> Result<T, prelude::Error> + Send,
+    ) -> Result<T, Error> {
+        Ok(self.run(py, |context| {
+            context.runtime.block_on(task(&mut context.device))
+        })?)
+    }
+
+    /// Admits this thread's one diffusion call on the device until the admission drops. A nested
+    /// call would wait for the device its own caller holds; other threads queue on it instead.
+    pub(crate) fn admit(&self) -> PyResult<Admission<'_>> {
+        let thread = thread::current().id();
+        let mut callers = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
+        if !callers.insert(thread) {
+            return Err(PyRuntimeError::new_err(
+                "cannot reenter a device while this thread runs a diffusion call on it",
+            ));
+        }
+        Ok(Admission {
+            callers: &self.callers,
+            thread,
+        })
+    }
+}
+
+pub(crate) struct Admission<'a> {
+    callers: &'a Mutex<HashSet<ThreadId>>,
+    thread: ThreadId,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        self.callers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.thread);
+    }
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Device {
+    /// Open the chips and PEs of `placement`.
+    ///
+    /// Raises:
+    ///     RuntimeError: The chips are taken or fail to open.
+    #[new]
+    fn new(py: Python<'_>, placement: &Placement) -> Result<Self, Error> {
+        let placement = placement.clone();
+        let device = py.detach(|| prelude::Device::new(placement.0.clone()))?;
+        Self::with_opened(device, placement)
+    }
+
+    /// The placement used to open this device.
+    #[getter]
+    fn placement(&self) -> Placement {
+        self.placement.clone()
+    }
+
+    /// Total device memory in bytes per chip.
+    #[getter]
+    fn capacity(&self, py: Python<'_>) -> usize {
+        self.lock(py).device.memory().capacity()
+    }
+
+    /// Unallocated device memory in bytes per chip.
+    #[getter]
+    fn available(&self, py: Python<'_>) -> usize {
+        self.lock(py).device.memory().usage().available
+    }
+
+    /// Wait until every call submitted on the device before this one has ended.
+    ///
+    /// Raises:
+    ///     RuntimeError: The device failed.
+    fn synchronize(&self, py: Python<'_>) -> Result<(), Error> {
+        self.transfer(py, async |device| device.synchronize().await)
+    }
+
+    /// Copy each `(source, host)` pair on this device in one batch; return once submitted.
+    ///
+    /// Raises:
+    ///     ValueError: A buffer lies on another device, a pair has unequal chip and host lengths,
+    ///         or two destinations overlap in the same `HostBuffer`.
+    ///     RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
+    ///         the `Submitted` handle raises a later failure.
+    fn to_host(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[tuple[DramBuffer, HostBuffer]]",
+            imports = ("collections.abc",)
+        ))]
+        pairs: Vec<(PyRef<'_, DramBuffer>, PyRef<'_, HostBuffer>)>,
+    ) -> PyResult<Submitted> {
+        if pairs.is_empty() {
+            return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
+        }
+        let owners = host_owners(pairs.iter().map(|(_, host)| Arc::clone(&host.memory)));
+        let items = pairs
+            .iter()
+            .map(|(source, host)| {
+                let buffer = source.0.alias(..).map_err(Error::from)?;
+                Ok((
+                    buffer,
+                    owner_index(&owners, &host.memory),
+                    host.bytes.clone(),
+                ))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        drop(pairs);
+        Submitted::new(
+            py,
+            self.transfer(py, async move |device| {
+                let mut guards = owners
+                    .iter()
+                    .map(|owner| owner.lock().unwrap_or_else(PoisonError::into_inner))
+                    .collect::<Vec<_>>();
+                let mut host_slices: Vec<Option<prelude::HostBufferSliceMut<'_>>> =
+                    (0..items.len()).map(|_| None).collect();
+                for (owner_idx, guard) in guards.iter_mut().enumerate() {
+                    let mut entries: Vec<(usize, Range<usize>)> = items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, (_, owner, range))| {
+                            (*owner == owner_idx).then(|| (idx, range.clone()))
+                        })
+                        .collect();
+                    entries.sort_by_key(|(_, range)| (range.start, range.end));
+                    let mut rest = guard.slice_mut(..)?;
+                    let mut cursor = 0;
+                    for (idx, range) in entries {
+                        if range.start < cursor {
+                            return Err(prelude::Error::Invalid(
+                                "batched host destinations overlap",
+                            ));
+                        }
+                        let (_, tail) = rest.split_at(range.start - cursor)?;
+                        let (piece, next) = tail.split_at(range.len())?;
+                        rest = next;
+                        cursor = range.end;
+                        host_slices[idx] = Some(piece);
+                    }
+                }
+                let batch = items.iter().zip(host_slices).map(|((source, _, _), host)| {
+                    (source, host.expect("every pair receives a host slice"))
+                });
+                Ok::<Running, _>(Box::pin(device.pdma.to_host(batch).submit()))
+            })?,
+        )
+    }
+
+    /// Copy each `(host, target)` pair on this device in one batch; return once submitted.
+    ///
+    /// Raises:
+    ///     ValueError: A buffer lies on another device, or a pair has unequal host and chip lengths.
+    ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
+    ///         later failure.
+    fn to_device(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[tuple[HostBuffer, DramBuffer]]",
+            imports = ("collections.abc",)
+        ))]
+        pairs: Vec<(PyRef<'_, HostBuffer>, PyRef<'_, DramBuffer>)>,
+    ) -> PyResult<Submitted> {
+        if pairs.is_empty() {
+            return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
+        }
+        let owners = host_owners(pairs.iter().map(|(host, _)| Arc::clone(&host.memory)));
+        let mut items = pairs
+            .iter()
+            .map(|(host, target)| {
+                let buffer = target.0.alias(..).map_err(Error::from)?;
+                Ok((
+                    owner_index(&owners, &host.memory),
+                    host.bytes.clone(),
+                    buffer,
+                ))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        drop(pairs);
+        Submitted::new(
+            py,
+            self.transfer(py, async move |device| {
+                let guards = owners
+                    .iter()
+                    .map(|owner| owner.lock().unwrap_or_else(PoisonError::into_inner))
+                    .collect::<Vec<_>>();
+                let batch = items
+                    .iter_mut()
+                    .map(|(owner, range, target)| {
+                        Ok((guards[*owner].slice(range.clone())?, &mut *target))
+                    })
+                    .collect::<Result<Vec<_>, prelude::Error>>()?;
+                Ok::<Running, _>(Box::pin(device.pdma.to_hbm(batch).submit()))
+            })?,
+        )
+    }
+}
+
+fn host_owners(
+    hosts: impl Iterator<Item = Arc<Mutex<prelude::HostBuffer>>>,
+) -> Vec<Arc<Mutex<prelude::HostBuffer>>> {
+    let mut owners: Vec<_> = hosts.collect();
+    owners.sort_by_key(|owner| Arc::as_ptr(owner).addr());
+    owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    owners
+}
+
+fn owner_index(
+    owners: &[Arc<Mutex<prelude::HostBuffer>>],
+    memory: &Arc<Mutex<prelude::HostBuffer>>,
+) -> usize {
+    let addr = Arc::as_ptr(memory).addr();
+    owners
+        .binary_search_by_key(&addr, |owner| Arc::as_ptr(owner).addr())
+        .expect("every host buffer owner was collected")
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use pyo3::types::PyDict;
+    use std::ffi::CStr;
+
+    /// An opened one-chip device, for objects that need a device but run no entry.
+    fn open() -> Device {
+        let topology = furiosa_opt_std::Topology { chips: 1, pes: 8 };
+        let placement = Placement(furiosa_opt_std::Placement {
+            chips: vec![0],
+            pes: 0..8,
+        });
+        Device::with_opened(furiosa_opt_kernels::tests::open(topology), placement).unwrap()
+    }
+
+    /// Run `code` with the `engine` module and an opened single-chip `device` in scope.
+    pub(crate) fn run_on_device(code: &CStr) {
+        Python::initialize();
+        let device = open();
+        Python::attach(|py| {
+            let engine = PyModule::new(py, "engine").unwrap();
+            crate::register(&engine).unwrap();
+            let scope = PyDict::new(py);
+            scope.set_item("engine", engine).unwrap();
+            scope.set_item("device", device).unwrap();
+            let result = py.run(code, Some(&scope), None);
+            // Functions `code` defines hold `scope` as their globals; clearing it breaks that cycle,
+            // so the device closes before the next test opens it.
+            scope.clear();
+            result.unwrap();
+        });
+    }
+
+    /// A thread in a diffusion call is refused another one until that call ends; other threads are
+    /// admitted.
+    #[test]
+    fn refuses_reentry_until_call_ends() {
+        Python::initialize();
+        let device = open();
+        let call = device.admit().unwrap();
+        for _ in 0..2 {
+            assert!(device.admit().is_err());
+        }
+        thread::scope(|scope| {
+            scope.spawn(|| assert!(device.admit().is_ok()));
+        });
+        drop(call);
+        assert!(device.admit().is_ok());
+    }
+
+    /// `Placement.PE_COUNT` is the PEs of a chip, and every one of them is a placement.
+    #[test]
+    fn counts_the_pes_of_a_chip() {
+        run_on_device(
+            c"
+whole = engine.Placement([0], range(engine.Placement.PE_COUNT))
+assert engine.Placement.PE_COUNT == 8 and whole == device.placement
+",
+        );
+    }
+
+    /// A placement takes distinct chips and a nonempty range of consecutive PEs within a chip, and
+    /// refuses others with `ValueError`.
+    #[test]
+    fn refuses_strided_pes() {
+        Python::initialize();
+        Python::attach(|py| {
+            let placement = py.get_type::<Placement>();
+            let pes = |start, stop, step| PyRange::new_with_step(py, start, stop, step).unwrap();
+            assert!(placement.call1((vec![0u8, 1], pes(2, 6, 1))).is_ok());
+            let refused = |chips: Vec<u8>, pes| {
+                let error = placement.call1((chips, pes)).unwrap_err();
+                assert!(error.is_instance_of::<PyValueError>(py));
+                error.value(py).to_string()
+            };
+            let chips = "chips must name one or more distinct chips";
+            let range = "pes must be a nonempty range of consecutive PEs within a chip's 8";
+            assert_eq!(refused(vec![], pes(0, 8, 1)), chips);
+            assert_eq!(refused(vec![1, 1], pes(0, 8, 1)), chips);
+            assert_eq!(refused(vec![0], pes(0, 8, 2)), range);
+            assert_eq!(refused(vec![0], pes(4, 2, 1)), range);
+            assert_eq!(refused(vec![0], pes(0, 9, 1)), range);
+        });
+    }
+
+    /// A visible placement takes the `i`-th listed chip for position `i`, or the `i`-th installed
+    /// chip while none is listed, reads the list as the runtime does and refuses a bad entry or a
+    /// position past the chips it chose from.
+    #[test]
+    fn places_positions_on_visible_chips() {
+        Python::initialize();
+        let placed = |value: Option<&str>, positions: &[u8]| {
+            let value = value.map(str::to_owned).ok_or(VarError::NotPresent);
+            Placement::listed(value, || Ok(vec![4, 5, 6, 7]), positions)
+                .map_err(|error| error.to_string())
+        };
+        let refused = |reason: &str| Err(reason.to_owned());
+        assert_eq!(placed(None, &[0, 1]), Ok(vec![4, 5]));
+        assert_eq!(placed(None, &[2, 3]), Ok(vec![6, 7]));
+        assert_eq!(placed(Some(""), &[1]), Ok(vec![5]));
+        assert_eq!(
+            placed(None, &[4]),
+            refused("IndexError: 4 chips are installed, none at position 4"),
+        );
+        assert_eq!(placed(Some("5,3"), &[0, 1]), Ok(vec![5, 3]));
+        assert_eq!(placed(Some("5,3"), &[1]), Ok(vec![3]));
+        assert_eq!(placed(Some(" 5, ,3,"), &[0, 1]), Ok(vec![5, 3]));
+        assert_eq!(
+            placed(Some("0-3"), &[0]),
+            refused("ValueError: FURIOSA_VISIBLE_CHIPS: `0-3` is not a chip index"),
+        );
+        assert_eq!(
+            placed(Some("5,a"), &[0]),
+            refused("ValueError: FURIOSA_VISIBLE_CHIPS: `a` is not a chip index"),
+        );
+        assert_eq!(
+            placed(Some("5,3"), &[2]),
+            refused("IndexError: 2 chips are listed in FURIOSA_VISIBLE_CHIPS, none at position 2"),
+        );
+    }
+}

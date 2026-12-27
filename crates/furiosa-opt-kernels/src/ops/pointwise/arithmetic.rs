@@ -8,7 +8,7 @@ use super::subtract::Subtract;
 use super::sum::Windowed;
 use crate::Module;
 use crate::ops::method::{Direct, Main, Sub, Target};
-use crate::ops::vector::Zip;
+use crate::ops::vector;
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::map::{ConstMap, ConstMapping};
 use furiosa_opt_std::prelude::*;
@@ -271,13 +271,15 @@ fn fp_dm_as<const T: Tu, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static
     op: FpBinaryOp,
 ) -> DmTensor<DstD, X, C, S, E> {
     const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-    let stream = tu
-        .begin_interleaved::<Term, _, _, _, _, _>(lhs.view(), rhs.view())
-        .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
-        .vector_init()
-        .vector_zip::<Term, m![{ E } / 8], m![{ E } / 4], m![{ E } % 4]>(op)
+    let stream =
+        vector::zip::<Term, m![{ E } / 8], m![{ E } / 4], m![{ E } % 4], _, _, _, _, _, _>(
+            tu.begin_interleaved::<Term, _, _, _, _, _>(lhs.view(), rhs.view())
+                .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
+                .vector_init(),
+            op,
+        )
         .vector_final();
     DstD::commit(stream)
 }

@@ -1,6 +1,7 @@
 //! Per-head `[query, key, value]` projection composition.
 
 use core::borrow::Borrow;
+use core::fmt;
 
 use super::{AttentionWidth, Chips, HeadWidth, Hidden, Major, Normalized};
 use crate::Module;
@@ -20,6 +21,12 @@ pub type Projection<C = Chips, X = Hbm> = Fused<
 #[derive(DeviceSend)]
 pub struct Fused<C: M, T, B> {
     pub projection: attention::Projection<Part<C, T, B>>,
+}
+
+impl<C: M, T, B> fmt::Debug for Fused<C, T, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fused").finish_non_exhaustive()
+    }
 }
 
 impl<C: M, T, B> Module<&Normalized<C>> for Fused<C, T, B>

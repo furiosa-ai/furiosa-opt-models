@@ -61,7 +61,7 @@ mod tests {
     use super::super::Passes;
     use super::*;
     use crate::ops::normalization::{EPSILON, UnitRmsNorm, panels::normalize};
-    use crate::tensor::{form::Weight, scalar::Value};
+    use crate::tensor::{Weight, scalar::Value};
     use furiosa_opt_std::runtime::launch;
 
     axes![Capacity = 512, Tile = 128, Width = 4096, Expansion = 5120];

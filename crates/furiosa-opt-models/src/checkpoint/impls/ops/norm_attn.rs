@@ -1,5 +1,5 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for normalization,
-//! embedding, rotary, and attention ops.
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
+//! normalization, embedding, rotary, and attention ops.
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
@@ -9,74 +9,29 @@ use furiosa_opt_kernels::ops::attention::full::{
     HeadNorm, Joined as FullJoined, Joint, Projection, QkvSource, UnitDivision, head,
 };
 use furiosa_opt_kernels::ops::attention::gqa::causal::Causal;
-use furiosa_opt_kernels::ops::attention::{Attention, Packed, Split};
+use furiosa_opt_kernels::ops::attention::{Attention, Flash, Packed, Split, Strategy};
 use furiosa_opt_kernels::ops::embedding::{Embedding, Factorized};
 use furiosa_opt_kernels::ops::linear::Linear;
 use furiosa_opt_kernels::ops::normalization::{
     AdaptiveRms, FinalNorm, LayerNorm, PerRow, RmsNorm, UnitRmsNorm,
 };
 use furiosa_opt_kernels::ops::rotary::{Coefficients, Component, Rotary, SplitHalf};
-use furiosa_opt_kernels::specialize::attention::{Flash, Strategy};
-use furiosa_opt_kernels::tensor::form::Weight;
+use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
-use super::super::{HostReader, HostTarget, ready_vec};
-use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
-};
+use super::super::{HostReader, Target, load_host, load_host_const, ready_vec};
+use crate::Error;
+use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::tensor::{Dtype, dtype};
 
-// RmsNorm
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Load> Load
-    for RmsNorm<Width, EPSILON, Chips, Parameter>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| l.field("weight", "weight", Parameter::load).map(Self::new))
-    }
-}
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Tree> Tree
-    for RmsNorm<Width, EPSILON, Chips, Parameter>
-{
-    type In<X: Memory> = RmsNorm<Width, EPSILON, Chips, Parameter::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("weight", |p| {
-            Parameter::map::<From, To, O>(&from.weight, op, p)
-        })
-        .map(RmsNorm::new)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("weight", |p| {
-            Parameter::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })
-        .map(RmsNorm::new)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("weight", |p| {
-            Parameter::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })
-    }
+parameters! {
+    [Parameter; Width: AxisName, const EPSILON: usize, Chips: M]
+    RmsNorm<Width, EPSILON, Chips, Parameter>;
+    In<X> = RmsNorm<Width, EPSILON, Chips, Parameter::In<X>>;
+    RmsNorm::new { weight: Parameter }
 }
 
 // UnitRmsNorm
@@ -84,13 +39,13 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Tree> Tree
 impl<Width: AxisName, const EPSILON: usize, Chips: M + 'static, T> Load
     for UnitRmsNorm<Width, EPSILON, Chips, T>
 where
-    T: HostTarget<bf16, m![{ Chips }, { m![Width] }]>,
+    T: Target<HostReader<bf16, m![{ Chips }, { m![Width] }]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("weight", "weight", |l| {
-                Weight::<m![Width], Chips, T>::from_const(l, |_| {
-                    Ok(ready_vec(vec![
+                load_host_const(l, |_| {
+                    Ok(ready_vec::<bf16, m![{ Chips }, { m![Width] }]>(vec![
                         bf16::from_f32(1.0);
                         Chips::SIZE * Width::SIZE
                     ]))
@@ -101,335 +56,84 @@ where
     }
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Tree> Tree
-    for UnitRmsNorm<Width, EPSILON, Chips, T>
-{
-    type In<X: Memory> = UnitRmsNorm<Width, EPSILON, Chips, T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("0", |p| {
-            RmsNorm::<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>::map::<From, To, O>(
-                &from.0, op, p,
-            )
-        })
-        .map(UnitRmsNorm)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("0", |p| {
-            RmsNorm::<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>::zip::<
-                Base,
-                Patch,
-                Out,
-                O,
-            >(&base.0, &patch.0, op, p)
-        })
-        .map(UnitRmsNorm)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("0", |p| {
-            RmsNorm::<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>::overwrite::<
-                Target,
-                Patch,
-                O,
-            >(&mut target.0, &patch.0, op, p)
-        })
-    }
+leaves! {
+    [T; Width: AxisName, const EPSILON: usize, Chips: M] UnitRmsNorm<Width, EPSILON, Chips, T>;
+    In<X> = UnitRmsNorm<Width, EPSILON, Chips, T::In<X>>;
+    { 0: RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>> }
 }
 
 // LayerNorm
 
 impl<W: Load, Epsilon, const EPSILON: usize> Load for LayerNorm<W, Epsilon, EPSILON>
 where
-    Epsilon: HostTarget<f32, m![{ m![1] }, { m![1] }]>,
+    Epsilon: Target<HostReader<f32, m![{ m![1] }, { m![1] }]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", W::load))?;
             let bias = children.ask(l.field("bias", "bias", W::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             let epsilon = l.field("epsilon", "epsilon", |l| {
-                Epsilon::from_const(l, |_| Ok(ready_vec(vec![f32::from_bits(EPSILON as u32)])))
+                load_host_const(l, |_| {
+                    Ok(ready_vec::<f32, m![{ m![1] }, { m![1] }]>(vec![
+                        f32::from_bits(EPSILON as u32),
+                    ]))
+                })
             })?;
             Ok(Self::new(weight, bias, epsilon))
         })
     }
 }
 
-impl<W: Tree, Epsilon: Tree, const EPSILON: usize> Tree for LayerNorm<W, Epsilon, EPSILON> {
-    type In<X: Memory> = LayerNorm<W::In<X>, Epsilon::In<X>, EPSILON>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let weight = path.push("weight", |p| W::map::<From, To, O>(&from.weight, op, p))?;
-        let bias = path.push("bias", |p| W::map::<From, To, O>(&from.bias, op, p))?;
-        let epsilon = path.push("epsilon", |p| {
-            Epsilon::map::<From, To, O>(&from.epsilon, op, p)
-        })?;
-        Ok(LayerNorm::new(weight, bias, epsilon))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            W::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            W::zip::<Base, Patch, Out, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        let epsilon = path.push("epsilon", |p| {
-            Epsilon::zip::<Base, Patch, Out, O>(&base.epsilon, &patch.epsilon, op, p)
-        })?;
-        Ok(LayerNorm::new(weight, bias, epsilon))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("weight", |p| {
-            W::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            W::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })?;
-        path.push("epsilon", |p| {
-            Epsilon::overwrite::<Target, Patch, O>(&mut target.epsilon, &patch.epsilon, op, p)
-        })
+leaves! {
+    [W, Epsilon; const EPSILON: usize] LayerNorm<W, Epsilon, EPSILON>;
+    In<X> = LayerNorm<W::In<X>, Epsilon::In<X>, EPSILON>;
+    LayerNorm::new {
+        weight: W,
+        bias: W,
+        epsilon: Epsilon,
     }
 }
 
-// AdaptiveRms
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Load> Load
-    for AdaptiveRms<Width, EPSILON, Chips, T>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            l.field("weight", "weight", Weight::<m![Width], Chips, T>::load)
-                .map(|weight| Self { weight })
-        })
-    }
+parameters! {
+    [T; Width: AxisName, const EPSILON: usize, Chips: M] AdaptiveRms<Width, EPSILON, Chips, T>;
+    In<X> = AdaptiveRms<Width, EPSILON, Chips, T::In<X>>;
+    { weight: Weight<m![Width], Chips, T> }
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Tree> Tree
-    for AdaptiveRms<Width, EPSILON, Chips, T>
-{
-    type In<X: Memory> = AdaptiveRms<Width, EPSILON, Chips, T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Weight::<m![Width], Chips, T>::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        Ok(AdaptiveRms { weight })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Weight::<m![Width], Chips, T>::zip::<Base, Patch, Out, O>(
-                &base.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })?;
-        Ok(AdaptiveRms { weight })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("weight", |p| {
-            Weight::<m![Width], Chips, T>::overwrite::<Target, Patch, O>(
-                &mut target.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })
-    }
+parameters! {
+    [T; Width: AxisName, const EPSILON: usize, Chips: M] FinalNorm<Width, EPSILON, Chips, T>;
+    In<X> = FinalNorm<Width, EPSILON, Chips, T::In<X>>;
+    { weight: Weight<m![Width], Chips, T> }
 }
 
-// FinalNorm
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Load> Load
-    for FinalNorm<Width, EPSILON, Chips, T>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            l.field("weight", "weight", Weight::<m![Width], Chips, T>::load)
-                .map(|weight| Self { weight })
-        })
-    }
-}
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Tree> Tree
-    for FinalNorm<Width, EPSILON, Chips, T>
-{
-    type In<X: Memory> = FinalNorm<Width, EPSILON, Chips, T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Weight::<m![Width], Chips, T>::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        Ok(FinalNorm { weight })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Weight::<m![Width], Chips, T>::zip::<Base, Patch, Out, O>(
-                &base.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })?;
-        Ok(FinalNorm { weight })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("weight", |p| {
-            Weight::<m![Width], Chips, T>::overwrite::<Target, Patch, O>(
-                &mut target.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })
-    }
-}
-
-// PerRow
-
-impl<Norm: Load> Load for PerRow<Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| l.field("0", "", Norm::load).map(Self))
-    }
-}
-
-impl<Norm: Tree> Tree for PerRow<Norm> {
-    type In<X: Memory> = PerRow<Norm::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("0", |p| Norm::map::<From, To, O>(&from.0, op, p))
-            .map(PerRow)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("0", |p| {
-            Norm::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, p)
-        })
-        .map(PerRow)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("0", |p| {
-            Norm::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
+parameters! {
+    PerRow<Norm> { 0: Norm = "" }
 }
 
 // Embedding
 
 fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<bf16, m![Vocabulary, Hidden]>, LoadError> {
+) -> Result<HostReader<bf16, m![Vocabulary, Hidden]>, Error> {
     loader.compare()?;
     // Check the tensor header before reading config so absent delta leaves stay cleanly optional.
     let (name, (dtype, shape)) = loader.header()?;
-    let (config_name, tokens) = loader.config_value("vocab_size")?;
-    let rows = tokens
-        .as_u64()
-        .and_then(|count| usize::try_from(count).ok())
-        .filter(|count| (1..=Vocabulary::SIZE).contains(count))
-        .ok_or_else(|| LoadError::InvalidData {
-            name: config_name,
-            reason: format!(
-                "{tokens} is not a token count of at most {}",
-                Vocabulary::SIZE
-            ),
-        })?;
+    let rows = loader.vocab_rows(shape, Vocabulary::SIZE)?;
     Checkpoint::admit_bf16(dtype, &name)?;
     if shape != [rows, Hidden::SIZE] {
-        return Err(LoadError::InvalidData {
+        return Err(Error::InvalidData {
             name,
             reason: format!(
-                "shape {shape:?}, the leaf holds the config's {rows} rows of {}",
+                "shape {shape:?}, the leaf holds {rows} rows of {}",
                 Hidden::SIZE
             ),
         });
     }
-    let stored = loader
-        .source()
-        .tensor(&name)
-        .expect("header found this tensor");
+    let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name);
+        let view = stored.view(&name)?;
         let total = Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>();
         let table = match Checkpoint::bf16(&view, &name)? {
             Cow::Owned(mut table) => {
@@ -443,7 +147,7 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
                 table
             }
         };
-        HostTensor::try_from(HostBuffer::from_vec(table)).map_err(|error| LoadError::InvalidData {
+        HostTensor::try_from(HostBuffer::from_vec(table)).map_err(|error| Error::InvalidData {
             name: name.clone(),
             reason: error.to_string(),
         })
@@ -453,400 +157,62 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
 impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter> Load
     for Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
-    Parameter: HostTarget<bf16, m![Vocabulary, Hidden]>,
+    Parameter: Target<HostReader<bf16, m![Vocabulary, Hidden]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("weight", "weight", |l| {
-                Parameter::from_builder(l, embedding_table::<Vocabulary, Hidden>)
+                load_host(l, embedding_table::<Vocabulary, Hidden>)
             })
             .map(Self::new)
         })
     }
 }
 
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter: Tree> Tree
-    for Embedding<Vocabulary, Hidden, Chips, Parameter>
-{
-    type In<X: Memory> = Embedding<Vocabulary, Hidden, Chips, Parameter::In<X>>;
+leaves! {
+    [Parameter; Vocabulary: AxisName, Hidden: AxisName, Chips: M]
+    Embedding<Vocabulary, Hidden, Chips, Parameter>;
+    In<X> = Embedding<Vocabulary, Hidden, Chips, Parameter::In<X>>;
+    Embedding::new { weight: Parameter }
+}
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("weight", |p| {
-            Parameter::map::<From, To, O>(&from.weight, op, p)
-        })
-        .map(Embedding::new)
-    }
+parameters! {
+    Factorized<Table> { table: Table = "" }
+}
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("weight", |p| {
-            Parameter::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })
-        .map(Embedding::new)
-    }
+parameters! {
+    [Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M]
+    Rotary<Head, Rotated, D, Chips> => Self::new(),
+}
 
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("weight", |p| {
-            Parameter::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })
+// SplitHalf (Transfer only; decoder.rs owns config-derived TableIn Load)
+
+leaves! {
+    [Frequency; Head: AxisName] SplitHalf<Head, Frequency>;
+    In<X> = SplitHalf<Head, Frequency::In<X>>;
+    { frequency: Frequency; head: PhantomData }
+}
+
+parameters! {
+    Component<T> { phase: T, sign: T }
+}
+
+parameters! {
+    [T; Rotated: AxisName, Chips: M] Coefficients<Rotated, Chips, T>;
+    In<X> = Coefficients<Rotated, Chips, T::In<X>>;
+    {
+        low: Component<T>,
+        high: Component<T>,
+        amplitude: T;
+        shape: PhantomData,
     }
 }
 
-// Factorized
-
-impl<Table: Load> Load for Factorized<Table> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            l.field("table", "", Table::load)
-                .map(|table| Self { table })
-        })
-    }
-}
-
-impl<Table: Tree> Tree for Factorized<Table> {
-    type In<X: Memory> = Factorized<Table::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let table = path.push("table", |p| Table::map::<From, To, O>(&from.table, op, p))?;
-        Ok(Factorized { table })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let table = path.push("table", |p| {
-            Table::zip::<Base, Patch, Out, O>(&base.table, &patch.table, op, p)
-        })?;
-        Ok(Factorized { table })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("table", |p| {
-            Table::overwrite::<Target, Patch, O>(&mut target.table, &patch.table, op, p)
-        })
-    }
-}
-
-// Rotary
-
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Load
-    for Rotary<Head, Rotated, D, Chips>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self::new()))
-    }
-}
-
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Tree
-    for Rotary<Head, Rotated, D, Chips>
-{
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::new())
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::new())
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// SplitHalf (Tree only; decoder.rs owns config-derived TableIn Load)
-
-impl<Head: AxisName, Frequency: Tree> Tree for SplitHalf<Head, Frequency> {
-    type In<X: Memory> = SplitHalf<Head, Frequency::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let frequency = path.push("frequency", |p| {
-            Frequency::map::<From, To, O>(&from.frequency, op, p)
-        })?;
-        Ok(SplitHalf {
-            frequency,
-            head: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let frequency = path.push("frequency", |p| {
-            Frequency::zip::<Base, Patch, Out, O>(&base.frequency, &patch.frequency, op, p)
-        })?;
-        Ok(SplitHalf {
-            frequency,
-            head: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("frequency", |p| {
-            Frequency::overwrite::<Target, Patch, O>(&mut target.frequency, &patch.frequency, op, p)
-        })
-    }
-}
-
-// Component
-
-impl<T: Load> Load for Component<T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let phase = children.ask(l.field("phase", "phase", T::load))?;
-            let sign = children.ask(l.field("sign", "sign", T::load))?;
-            children
-                .node(phase.zip(sign))
-                .map(|(phase, sign)| Self { phase, sign })
-        })
-    }
-}
-
-impl<T: Tree> Tree for Component<T> {
-    type In<X: Memory> = Component<T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let phase = path.push("phase", |p| T::map::<From, To, O>(&from.phase, op, p))?;
-        let sign = path.push("sign", |p| T::map::<From, To, O>(&from.sign, op, p))?;
-        Ok(Component { phase, sign })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let phase = path.push("phase", |p| {
-            T::zip::<Base, Patch, Out, O>(&base.phase, &patch.phase, op, p)
-        })?;
-        let sign = path.push("sign", |p| {
-            T::zip::<Base, Patch, Out, O>(&base.sign, &patch.sign, op, p)
-        })?;
-        Ok(Component { phase, sign })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("phase", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.phase, &patch.phase, op, p)
-        })?;
-        path.push("sign", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.sign, &patch.sign, op, p)
-        })
-    }
-}
-
-// Coefficients
-
-impl<Rotated: AxisName, Chips: M, T: Load> Load for Coefficients<Rotated, Chips, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let low = children.ask(l.field("low", "low", Component::<T>::load))?;
-            let high = children.ask(l.field("high", "high", Component::<T>::load))?;
-            let amplitude = children.ask(l.field("amplitude", "amplitude", T::load))?;
-            let node = match (low, high, amplitude) {
-                (Some(low), Some(high), Some(amplitude)) => Some(Self {
-                    low,
-                    high,
-                    amplitude,
-                    shape: PhantomData,
-                }),
-                _ => None,
-            };
-            children.node(node)
-        })
-    }
-}
-
-impl<Rotated: AxisName, Chips: M, T: Tree> Tree for Coefficients<Rotated, Chips, T> {
-    type In<X: Memory> = Coefficients<Rotated, Chips, T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let low = path.push("low", |p| {
-            Component::<T>::map::<From, To, O>(&from.low, op, p)
-        })?;
-        let high = path.push("high", |p| {
-            Component::<T>::map::<From, To, O>(&from.high, op, p)
-        })?;
-        let amplitude = path.push("amplitude", |p| {
-            T::map::<From, To, O>(&from.amplitude, op, p)
-        })?;
-        Ok(Coefficients {
-            low,
-            high,
-            amplitude,
-            shape: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let low = path.push("low", |p| {
-            Component::<T>::zip::<Base, Patch, Out, O>(&base.low, &patch.low, op, p)
-        })?;
-        let high = path.push("high", |p| {
-            Component::<T>::zip::<Base, Patch, Out, O>(&base.high, &patch.high, op, p)
-        })?;
-        let amplitude = path.push("amplitude", |p| {
-            T::zip::<Base, Patch, Out, O>(&base.amplitude, &patch.amplitude, op, p)
-        })?;
-        Ok(Coefficients {
-            low,
-            high,
-            amplitude,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("low", |p| {
-            Component::<T>::overwrite::<Target, Patch, O>(&mut target.low, &patch.low, op, p)
-        })?;
-        path.push("high", |p| {
-            Component::<T>::overwrite::<Target, Patch, O>(&mut target.high, &patch.high, op, p)
-        })?;
-        path.push("amplitude", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.amplitude, &patch.amplitude, op, p)
-        })
-    }
-}
-
-// Attention
-
-impl<Heads: Load, Scale: Load, const STRATEGY: Strategy, const FLASH: Flash> Load
-    for Attention<Heads, Scale, STRATEGY, FLASH>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let heads = children.ask(l.field("heads", "heads", Heads::load))?;
-            let scale = children.ask(l.field("scale", "scale", Scale::load))?;
-            children
-                .node(heads.zip(scale))
-                .map(|(heads, scale)| Self { heads, scale })
-        })
-    }
-}
-
-impl<Heads: Tree, Scale: Tree, const STRATEGY: Strategy, const FLASH: Flash> Tree
-    for Attention<Heads, Scale, STRATEGY, FLASH>
-{
-    type In<X: Memory> = Attention<Heads::In<X>, Scale::In<X>, STRATEGY, FLASH>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let heads = path.push("heads", |p| Heads::map::<From, To, O>(&from.heads, op, p))?;
-        let scale = path.push("scale", |p| Scale::map::<From, To, O>(&from.scale, op, p))?;
-        Ok(Attention { heads, scale })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let heads = path.push("heads", |p| {
-            Heads::zip::<Base, Patch, Out, O>(&base.heads, &patch.heads, op, p)
-        })?;
-        let scale = path.push("scale", |p| {
-            Scale::zip::<Base, Patch, Out, O>(&base.scale, &patch.scale, op, p)
-        })?;
-        Ok(Attention { heads, scale })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("heads", |p| {
-            Heads::overwrite::<Target, Patch, O>(&mut target.heads, &patch.heads, op, p)
-        })?;
-        path.push("scale", |p| {
-            Scale::overwrite::<Target, Patch, O>(&mut target.scale, &patch.scale, op, p)
-        })
-    }
+parameters! {
+    [Heads, Scale; const STRATEGY: Strategy, const FLASH: Flash]
+    Attention<Heads, Scale, STRATEGY, FLASH>;
+    In<X> = Attention<Heads::In<X>, Scale::In<X>, STRATEGY, FLASH>;
+    { heads: Heads, scale: Scale }
 }
 
 // full::HeadNorm and replicated BF16 gain target
@@ -867,19 +233,18 @@ fn replicate_gain<Head: AxisName, Chips: M>(
     HostTensor::from_vec(replicated)
 }
 
-impl<Head: AxisName, Chips: M + 'static, T> HostTarget<f32, m![{ Chips }, { m![Head] }]>
+impl<Head: AxisName, Chips: M + 'static, T> Target<HostReader<f32, m![{ Chips }, { m![Head] }]>>
     for Weight<head::Replicated<Head>, Chips, T>
 where
-    T: HostTarget<bf16, m![{ Chips }, { head::Replicated<Head> }]>,
+    T: Target<HostReader<bf16, m![{ Chips }, { head::Replicated<Head> }]>>,
 {
-    fn from_builder(
+    fn load_with(
         loader: &mut Loader<'_>,
         mut parse: impl FnMut(
             &mut Loader<'_>,
-        )
-            -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, LoadError>,
-    ) -> Result<Self, LoadError> {
-        T::from_builder(loader, |l| {
+        ) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, Error>,
+    ) -> Result<Self, Error> {
+        load_host::<bf16, m![{ Chips }, { head::Replicated<Head> }], T>(loader, |l| {
             let reader = parse(l)?;
             Ok(Arc::new(move || {
                 Ok(replicate_gain::<Head, Chips>(reader()?))
@@ -888,13 +253,13 @@ where
         .map(Self::new)
     }
 
-    fn from_const(
+    fn load_const(
         loader: &mut Loader<'_>,
         build: impl FnOnce(
             &mut Loader<'_>,
-        ) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, LoadError>,
-    ) -> Result<Self, LoadError> {
-        T::from_const(loader, |l| {
+        ) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, Error>,
+    ) -> Result<Self, Error> {
+        load_host_const::<bf16, m![{ Chips }, { head::Replicated<Head> }], T>(loader, |l| {
             let reader = build(l)?;
             Ok(Arc::new(move || {
                 Ok(replicate_gain::<Head, Chips>(reader()?))
@@ -906,10 +271,10 @@ where
 
 fn head_gain<Head: AxisName, Rotated: AxisName, Chips: M>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, LoadError> {
+) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, Error> {
     loader.compare()?;
     let (name, (dtype, shape)) = loader.header()?;
-    let invalid = |reason| LoadError::InvalidData {
+    let invalid = |reason| Error::InvalidData {
         name: name.clone(),
         reason,
     };
@@ -919,17 +284,14 @@ fn head_gain<Head: AxisName, Rotated: AxisName, Chips: M>(
             [Head::SIZE]
         )));
     }
-    if !matches!(dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) {
+    if !matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16) {
         return Err(invalid(format!(
-            "stored as {dtype:?}, the leaf holds FP32 values"
+            "stored as {dtype}, the leaf holds FP32 values"
         )));
     }
-    let stored = loader
-        .source()
-        .tensor(&name)
-        .expect("header found this tensor");
+    let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name);
+        let view = stored.view(&name)?;
         let values = Checkpoint::floats(&view).expect("float dtype admitted above");
         let mut ordered = vec![0.0_f32; Head::SIZE];
         for (dim, value) in values.into_iter().enumerate() {
@@ -948,17 +310,20 @@ impl<
     Rotated: AxisName,
 > Load for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
 where
-    Parameter: HostTarget<f32, m![{ Chips }, { m![Head] }]>,
-    Epsilon: HostTarget<f32, m![{ Chips }, { m![1] }]>,
+    Parameter: Target<HostReader<f32, m![{ Chips }, { m![Head] }]>>,
+    Epsilon: Target<HostReader<f32, m![{ Chips }, { m![1] }]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let weight = l.field("weight", "weight", |l| {
-                Parameter::from_builder(l, head_gain::<Head, Rotated, Chips>)
+                load_host(l, head_gain::<Head, Rotated, Chips>)
             })?;
             let epsilon = l.field("epsilon", "epsilon", |l| {
-                Epsilon::from_const(l, |_| {
-                    Ok(ready_vec(vec![f32::from_bits(EPSILON as u32); Chips::SIZE]))
+                load_host_const(l, |_| {
+                    Ok(ready_vec::<f32, m![{ Chips }, { m![1] }]>(vec![
+                        f32::from_bits(EPSILON as u32);
+                        Chips::SIZE
+                    ]))
                 })
             })?;
             Ok(Self {
@@ -970,61 +335,11 @@ where
     }
 }
 
-impl<Head: AxisName, Chips: M, Parameter: Tree, Epsilon: Tree, const EPSILON: usize, Rotated> Tree
-    for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-{
-    type In<X: Memory> = HeadNorm<Head, Chips, Parameter::In<X>, Epsilon::In<X>, EPSILON, Rotated>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Parameter::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        let epsilon = path.push("epsilon", |p| {
-            Epsilon::map::<From, To, O>(&from.epsilon, op, p)
-        })?;
-        Ok(HeadNorm {
-            weight,
-            epsilon,
-            head: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            Parameter::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let epsilon = path.push("epsilon", |p| {
-            Epsilon::zip::<Base, Patch, Out, O>(&base.epsilon, &patch.epsilon, op, p)
-        })?;
-        Ok(HeadNorm {
-            weight,
-            epsilon,
-            head: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("weight", |p| {
-            Parameter::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("epsilon", |p| {
-            Epsilon::overwrite::<Target, Patch, O>(&mut target.epsilon, &patch.epsilon, op, p)
-        })
-    }
+leaves! {
+    [Parameter, Epsilon; Head: AxisName, Chips: M, const EPSILON: usize, Rotated]
+    HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>;
+    In<X> = HeadNorm<Head, Chips, Parameter::In<X>, Epsilon::In<X>, EPSILON, Rotated>;
+    { weight: Parameter, epsilon: Epsilon; head: PhantomData }
 }
 
 // full::Projection
@@ -1038,11 +353,11 @@ fn joint_qkv<
     const SOURCE: QkvSource,
 >(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>, LoadError> {
+) -> Result<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>, Error> {
     const { assert!(W::SIZE > 0 && In::SIZE > 0 && W::SIZE.is_multiple_of(Head::SIZE)) };
     loader.compare()?;
     let (name, (dtype, shape)) = loader.header()?;
-    let invalid = |reason: String| LoadError::InvalidData {
+    let invalid = |reason: String| Error::InvalidData {
         name: name.clone(),
         reason,
     };
@@ -1066,12 +381,9 @@ fn joint_qkv<
         }
     };
     Checkpoint::admit_bf16(dtype, &name)?;
-    let stored = loader
-        .source()
-        .tensor(&name)
-        .expect("header found this tensor");
+    let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name);
+        let view = stored.view(&name)?;
         let data = Checkpoint::bf16(&view, &name)?;
         let src: &[u8] = &data;
         let (heads, row) = (W::SIZE / Head::SIZE, In::SIZE * size_of::<bf16>());
@@ -1104,7 +416,7 @@ fn joint_qkv<
                 .enumerate()
                 .for_each(|(chip, image)| fill(chip * heads, image));
         }
-        HostTensor::try_from(HostBuffer::from_vec(joint)).map_err(|error| LoadError::InvalidData {
+        HostTensor::try_from(HostBuffer::from_vec(joint)).map_err(|error| Error::InvalidData {
             name: name.clone(),
             reason: error.to_string(),
         })
@@ -1122,236 +434,44 @@ impl<
 > Load for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
 where
     Linear<In, Joint<W>, Chips, T>:
-        HostTarget<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>,
+        Target<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("0", "weight", |l| {
-                Linear::<In, Joint<W>, Chips, T>::from_builder(
-                    l,
-                    joint_qkv::<In, W, Chips, Head, Rotated, SOURCE>,
-                )
+                load_host(l, joint_qkv::<In, W, Chips, Head, Rotated, SOURCE>)
             })
             .map(Self::new)
         })
     }
 }
 
-impl<L: Tree, Head, Rotated, const SOURCE: QkvSource> Tree
-    for Projection<L, Head, Rotated, SOURCE>
-{
-    type In<X: Memory> = Projection<L::In<X>, Head, Rotated, SOURCE>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("0", |p| L::map::<From, To, O>(&from.0, op, p))
-            .map(Projection::new)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("0", |p| {
-            L::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, p)
-        })
-        .map(Projection::new)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("0", |p| {
-            L::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
+leaves! {
+    [L; Head, Rotated, const SOURCE: QkvSource] Projection<L, Head, Rotated, SOURCE>;
+    In<X> = Projection<L::In<X>, Head, Rotated, SOURCE>;
+    Projection::new { 0: L }
 }
 
-// full::UnitDivision
-
-impl<Head: AxisName, const EPSILON: usize> Load for UnitDivision<Head, EPSILON> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self(PhantomData)))
-    }
+parameters! {
+    [Head: AxisName, const EPSILON: usize] UnitDivision<Head, EPSILON> => Self(PhantomData),
 }
 
-impl<Head: AxisName, const EPSILON: usize> Tree for UnitDivision<Head, EPSILON> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
+parameters! {
+    FullJoined<P> { 0: P = "" }
 }
 
-// full::Joined
-
-impl<P: Load> Load for FullJoined<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| l.field("0", "", P::load).map(Self))
-    }
-}
-
-impl<P: Tree> Tree for FullJoined<P> {
-    type In<X: Memory> = FullJoined<P::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("0", |p| P::map::<From, To, O>(&from.0, op, p))
-            .map(FullJoined)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("0", |p| {
-            P::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, p)
-        })
-        .map(FullJoined)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("0", |p| {
-            P::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
-}
-
-// gqa::causal::Causal
-
-impl<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-> Load for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self::default()))
-    }
-}
-
-impl<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-> Tree for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::default())
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::default())
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// attention::Split and attention::Packed
-
-impl<Width, KvHeads, Groups, Head> Load for Split<Width, KvHeads, Groups, Head> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self::new()))
-    }
-}
-
-impl<Width, KvHeads, Groups, Head> Tree for Split<Width, KvHeads, Groups, Head> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::new())
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::new())
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
+parameters! {
+    [
+        Placement: M, Query: AxisName, LocalKv: AxisName, Groups: AxisName, Head: AxisName,
+        const SCALE: usize,
+    ]
+    Causal<Placement, Query, LocalKv, Groups, Head, SCALE> => Self::default(),
+    [Width, KvHeads, Groups, Head] Split<Width, KvHeads, Groups, Head> => Self::new(),
 }
 
 fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<D, m![{ m![1] }, { S }]>, LoadError> {
+) -> Result<HostReader<D, m![{ m![1] }, { S }]>, Error> {
     let name = loader.name();
     let parent = name.strip_suffix("weight").unwrap_or(&name);
     let names = ["q_proj", "k_proj", "v_proj"].map(|part| format!("{parent}{part}.weight"));
@@ -1362,19 +482,19 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
         .cloned()
         .collect();
     if !missing.is_empty() {
-        return Err(LoadError::Missing(missing));
+        return Err(Error::Missing(missing));
     }
     let parts = names.map(|part| {
         let (stored_dtype, shape) = loader.source().header(&part).expect("checked above");
         (part, stored_dtype, shape)
     });
-    let held = dtype::<D>().map_err(|error| LoadError::Unsupported {
+    let held = dtype::<D>().map_err(|error| Error::Unsupported {
         name: parts[0].0.clone(),
         reason: error.to_string(),
     })?;
     let width = parts[0].2.last().copied().unwrap_or(0);
     for (part, _, shape) in &parts {
-        let invalid = |reason: String| LoadError::InvalidData {
+        let invalid = |reason: String| Error::InvalidData {
             name: part.clone(),
             reason,
         };
@@ -1390,7 +510,7 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
     }
     let rows: usize = parts.iter().map(|(_, _, shape)| shape[0]).sum();
     if rows * width != <S as M>::SIZE {
-        return Err(LoadError::InvalidData {
+        return Err(Error::InvalidData {
             name: parts[0].0.clone(),
             reason: format!(
                 "{rows} rows of {width} joined, the leaf holds {} elements",
@@ -1400,27 +520,30 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
     }
     for (part, stored_dtype, _) in &parts {
         match held {
-            Dtype::BF16 => Checkpoint::admit_bf16(*stored_dtype, part)?,
+            Dtype::Bf16 => Checkpoint::admit_bf16(*stored_dtype, part)?,
             _ if *stored_dtype == held => {}
             _ => {
-                return Err(LoadError::InvalidData {
+                return Err(Error::InvalidData {
                     name: part.clone(),
-                    reason: format!("stored as {stored_dtype:?}, the leaf holds {held:?}"),
+                    reason: format!("stored as {stored_dtype}, the leaf holds {held}"),
                 });
             }
         }
     }
     let stored = parts.map(|(part, ..)| {
-        let tensor = loader.source().tensor(&part).expect("header found tensor");
-        (part, tensor)
+        let entry = loader.stored(&part);
+        (part, entry)
     });
     Ok(Arc::new(move || {
-        let views = stored.each_ref().map(|(part, tensor)| tensor.view(part));
+        let views = stored
+            .iter()
+            .map(|(part, entry)| entry.view(part))
+            .collect::<Result<Vec<_>, _>>()?;
         let data = views
             .iter()
             .zip(&stored)
             .map(|(view, (part, _))| match held {
-                Dtype::BF16 => Checkpoint::bf16(view, part),
+                Dtype::Bf16 => Checkpoint::bf16(view, part),
                 _ => Ok(Cow::Borrowed(view.data())),
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1433,7 +556,7 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
             })
             .copied()
             .collect();
-        HostTensor::try_from(HostBuffer::from_vec(joined)).map_err(|error| LoadError::InvalidData {
+        HostTensor::try_from(HostBuffer::from_vec(joined)).map_err(|error| Error::InvalidData {
             name: stored[0].0.clone(),
             reason: error.to_string(),
         })
@@ -1443,46 +566,17 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
 impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar> Load
     for Packed<KvHeads, S, X, D>
 where
-    X::Tensor<D, m![1], S>: HostTarget<D, m![{ m![1] }, { S }]>,
+    X::Tensor<D, m![1], S>: Target<HostReader<D, m![{ m![1] }, { S }]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            <X::Tensor<D, m![1], S>>::from_builder(l, join_packed::<KvHeads, S, D>)
-                .map(|tensor| Self(tensor, PhantomData))
+            load_host(l, join_packed::<KvHeads, S, D>).map(|tensor| Self(tensor, PhantomData))
         })
     }
 }
 
-impl<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar> Tree
-    for Packed<KvHeads, S, Hbm, D>
-{
-    type In<X: Memory> = Packed<KvHeads, S, X, D>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        op.leaf::<D, m![1], S>(&from.0, path)
-            .map(|tensor| Packed(tensor, PhantomData))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        op.leaf::<D, m![1], S>(&base.0, &patch.0, path)
-            .map(|tensor| Packed(tensor, PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        op.leaf::<D, m![1], S>(&mut target.0, &patch.0, path)
-    }
+leaves! {
+    [; KvHeads: AxisName, S: M + 'static, D: MaterializableScalar] Packed<KvHeads, S, Hbm, D>;
+    In<X> = Packed<KvHeads, S, X, D>;
+    { 0 as "": HbmTensor<D, m![1], S>; 1: PhantomData }
 }

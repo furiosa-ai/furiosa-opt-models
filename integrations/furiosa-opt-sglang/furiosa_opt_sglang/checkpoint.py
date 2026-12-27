@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -10,7 +9,7 @@ from typing import TYPE_CHECKING, cast
 from pydantic import JsonValue, TypeAdapter
 
 if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.decoder import Decoder
     from furiosa_opt_sglang.generation.model import Model
 
@@ -22,14 +21,13 @@ def configured(
     overrides: no weight is mapped or downloaded."""
     import huggingface_hub
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     path = Path(directory) / "config.json"
     if not path.parent.is_dir():
         path = Path(huggingface_hub.hf_hub_download(directory, "config.json", revision=revision))
     config = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
-    with tempfile.TemporaryDirectory() as empty:
-        return engine.Checkpoint(empty, config=config | dict(overrides))
+    return engine.Checkpoint(config | dict(overrides), {})
 
 
 def checkout(directory: str, revision: str | None) -> str:

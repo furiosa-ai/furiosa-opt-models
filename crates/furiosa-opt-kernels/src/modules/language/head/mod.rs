@@ -319,7 +319,8 @@ where
 }
 
 /// A sequence classifier's score head: one FP32 row of `H` coefficients per label, at most
-/// [`COLUMNS`] labels, whose scores are dot products plus any loaded per-label bias.
+/// [`COLUMNS`](crate::ops::linear::affine::COLUMNS) labels, whose scores are dot products plus any
+/// loaded per-label bias.
 #[derive(DeviceSend)]
 pub struct Classifier<H: AxisName, X: Memory = Hbm>(
     pub Affine<Slice<X::Tensor<f32, m![1], m![H]>>, Slice<X::Tensor<f32, m![1], m![4]>>>,

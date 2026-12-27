@@ -137,7 +137,6 @@ mod tests {
     use crate::ops::linear::Affine;
     use crate::ops::normalization::tests::blocked;
     use crate::ops::reduction::Argmax;
-
     use crate::tests::DEVICE;
 
     axes![Hidden = 4096, Padded = 152064];

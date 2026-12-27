@@ -1,5 +1,5 @@
 use crate::ops::attention::softmax::merge::merge;
-use crate::ops::vector::Zip;
+use crate::ops::vector;
 use furiosa_opt_std::prelude::*;
 
 type Chip<G> = <G as Partition>::Chip;
@@ -380,7 +380,7 @@ pub(crate) trait Partition: Sized {
         let mut b = Partial::<Self, Count>::new();
         weighted_sum::<Self, Count, _, _>(device, &high, &total, value.clone(), a.view_mut());
         weighted_sum::<Self, Count, _, _>(device, &low, &total, value, b.view_mut());
-        device
+        let stream = device
             .main
             .begin_interleaved::<Summand, _, _, _, _, _>(a.view(), b.view())
             .fetch::<
@@ -391,16 +391,22 @@ pub(crate) trait Partition: Sized {
                 m![{ Count }, { Self::Groups }, { Self::Head } / 8, Summand],
                 m![{ Self::Head } % 8],
             >()
-            .vector_init()
-            .vector_zip::<
-                Summand,
-                m![{ Count }, { Self::Groups }, { Self::Head } / 8],
-                m![{ Count }, { Self::Groups }, { Self::Head } / 4],
-                m![{ Self::Head } % 4],
-            >(FpBinaryOp::AddF)
-            .vector_final()
-            .commit_trim::<m![{ Self::Head } % 8]>()
-            .commit_view(partial);
+            .vector_init();
+        vector::zip::<
+            Summand,
+            m![{ Count }, { Self::Groups }, { Self::Head } / 8],
+            m![{ Count }, { Self::Groups }, { Self::Head } / 4],
+            m![{ Self::Head } % 4],
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(stream, FpBinaryOp::AddF)
+        .vector_final()
+        .commit_trim::<m![{ Self::Head } % 8]>()
+        .commit_view(partial);
     }
 
     fn fold(

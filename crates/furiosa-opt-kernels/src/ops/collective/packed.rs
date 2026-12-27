@@ -1,13 +1,12 @@
 //! Pairwise reduction and residual add in the layout used for the final HBM write.
 
-use super::{AllReduce, ChipMap};
+use super::{AllReduce, ChipMap, rounds};
 use crate::Module;
 use crate::ops::index::panels::Count;
 use crate::ops::pointwise::{
     add::{Add, Term},
     cast::convert,
 };
-use crate::specialize::collective;
 use crate::tensor::{axis::Rows, live::BlockPrefix, parallel::Parallel};
 use furiosa_opt_std::prelude::*;
 
@@ -107,7 +106,7 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
             .to_dm(&mut device.tdma);
         let mut sum = widen(device, &tile);
         #[unroll]
-        for round in 0..const { collective::rounds(N) } {
+        for round in 0..const { rounds(N) } {
             sum = AllReduce::<Parallel<N>>::round(device, sum, round);
         }
         let rounded: Packed<bf16, W, N> = convert(device, sum);

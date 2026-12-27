@@ -10,7 +10,7 @@ from pydantic_core import PydanticCustomError
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 # A chip or PE index, which no bool or float stands for.
 Index = Annotated[int, Field(strict=True, ge=0)]
@@ -35,7 +35,7 @@ class Placement(BaseModel):
 
     def engine(self) -> engine.Placement:
         """These chips and PEs as the engine's placement."""
-        import furiosa_opt_engine as engine
+        import furiosa_opt_models as engine
 
         return engine.Placement(list(self.chips), range(*self.pes))
 

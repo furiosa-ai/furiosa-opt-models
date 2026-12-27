@@ -1,46 +1,52 @@
-//! Build model roots from checkpoint configs in [`Storage`], load their weight trees into [`Hbm`]
-//! on a device, and run them for a serving framework.
+//! Build model roots from checkpoint configs in [`host::Storage`], load their weight trees into
+//! [`device::Dram`], and run them for a serving framework.
 //!
-//! - `Checkpoint` maps a checkpoint directory; a weight tree loads from it into HBM tensor by
-//!   tensor.
+//! - A [`Checkpoint`] is a config and tensors by name, given in memory or mapped from a directory;
+//!   a weight tree loads from it onto a device tensor by tensor.
+//! - A [`Memory`] is a place and its medium. A [`Tensor`] or model root in [`host::Storage`] reads
+//!   its checkpoint, in [`host::Dram`] is staged for upload, and in [`device::Dram`] runs.
 //! - The `registry` lists every upstream architecture name with the decoders, media encoders, and
-//!   pipelines that implement it. [`Decoder::open`], [`Vision::open`], [`Audio::open`], and
-//!   [`Diffusion::open`] validate config in `Storage` before any weight is read or device opened.
-//! - Calling `to_hbm` on a `Storage` root loads its weights into HBM and returns an `Hbm` root
-//!   whose `forward` calls launch compiled device work and return once the runtime accepted it.
+//!   pipelines that implement it. `from_checkpoint` of [`Decoder`], [`CausalLM`], [`Classifier`],
+//!   [`Vision`], [`Audio`] and [`Diffusion`] validates config before any weight
+//!   is read or device opened.
+//! - The first three share one engine and differ in what a call returns: hidden values, token IDs
+//!   or scores. Each refuses a checkpoint of another.
+//! - `to_device` loads a root's weights onto a device and returns a root whose `forward` calls
+//!   launch compiled device work and return once the runtime accepted it. A component of a
+//!   [`Diffusion`] pipeline instead returns finished values in host memory.
+//! - `replace` and `overwrite` update a loaded root's weights from tensors by name, without a
+//!   config.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and plans them, then
 //!   launches on the views the decoder keeps of the cache.
-//! - A load refuses with a `LoadError` and a call with an `io::Error`, the error the runtime's
-//!   calls fail with: each tells invalid data or input (`InvalidData`, `InvalidInput`) apart from
-//!   what no implementation serves (`Unsupported`).
+//! - Every load, transfer and call fails with [`Error`], so one `?` chains them.
+//!   [`Error::InvalidInput`] refuses a shape, index, range or option the caller passed, and
+//!   [`Error::Unsupported`] refuses a well-formed request that nothing implements.
+//!   [`Error::Device`] is a failure of the device, [`Error::OutOfMemory`] host memory or an
+//!   allocation budget that does not suffice, [`Error::Internal`] a broken invariant of the engine,
+//!   and [`Error::Io`] a failed file or other operating system call.
 //! - [`Vision`] and [`Audio`] turn images, video frames, and audio clips into rows of their
 //!   language model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the
-//!   `furiosa_opt_engine` wheel.
+//!   `furiosa_opt_models` wheel.
 //! - Scheduling, cache block assignment and sampling stay in the framework.
 
 #![feature(adt_const_params, register_tool, unsized_const_params)]
 #![register_tool(furiosa_opt)]
+#![deny(rustdoc::broken_intra_doc_links)]
+#![warn(unreachable_pub)]
 
-pub mod checkpoint;
-pub mod config;
-pub mod decoder;
-pub mod diffusion;
-pub mod encoder;
-pub mod inventory;
-pub mod load;
-mod module;
-pub mod registry;
-pub mod tensor;
+pub(crate) mod checkpoint;
+mod error;
+pub(crate) mod model;
+pub(crate) mod registry;
+pub(crate) mod tensor;
 
-pub use checkpoint::{Checkpoint, LoadError};
-pub use decoder::{CausalLM, Classifier, Decoder};
-pub use diffusion::Diffusion;
-pub use encoder::{Audio, Vision};
-pub use furiosa_opt_kernels::modules::lora::RANK;
-pub use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
-pub use furiosa_opt_kernels::tensor::memory::Hbm;
-pub use load::Quantization;
-pub(crate) use module::entry;
-pub(crate) use module::entry::one as forward;
-pub use tensor::{Dtype, Host, Storage, Tensor};
+pub use checkpoint::Checkpoint;
+pub use error::Error;
+pub use model::decoder::{Adapter, CausalLM, Classifier, Decoder};
+pub use model::diffusion::Diffusion;
+pub use model::encoder::{Audio, Vision};
+pub use model::{decoder, diffusion, encoder};
+pub use tensor::{
+    DramBuffer, Dtype, HostBuffer, HostMemory, Memory, StorageBuffer, Tensor, device, host,
+};

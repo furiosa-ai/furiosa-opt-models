@@ -8,11 +8,11 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 from integrations.conftest import Inventory
 
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.minimax_h3 import config as h3_config
 from furiosa_opt_sglang.minimax_h3 import modules as h3_modules
 from furiosa_opt_sglang.minimax_h3 import pipeline as h3_pipeline
@@ -87,71 +87,72 @@ for path in paths:
     assert result.returncode == 0, result.stderr
 
 
-class _Prepared:
-    def __init__(self, output: object) -> None:
-        self.output = output
-
-    def forward(self) -> _Prepared:
-        return self
-
-    def to_host(self) -> object:
-        return self.output
-
-
 class _Component:
     def __init__(self, output: object) -> None:
         self.output = output
         self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-    def prepare(self, *args: object, **kwargs: object) -> _Prepared:
+    def forward(self, *args: object, **kwargs: object) -> object:
         self.calls.append((args, kwargs))
-        return _Prepared(self.output)
+        return self.output
+
+
+def _decoded(component: _Component, device: object) -> list[tuple[object, dict[str, object]]]:
+    """The latents and options of `component`'s calls, each of which ran on `device`."""
+    calls: list[tuple[object, dict[str, object]]] = []
+    for (used, latents), options in component.calls:
+        assert used is device
+        assert isinstance(latents, engine.Tensor)
+        calls.append((latents.numpy().tolist(), options))
+    return calls
 
 
 def test_component_ownership() -> None:
+    device = object()
     ids = torch.tensor([1, 2], dtype=torch.int64)
-    bits = np.array([[0x3F80, 0xBF80, 0, 0], [0xBF80, 0x3F80, 0, 0]], dtype=np.uint16)
-    text_component = _Component(bits)
-    text = _TextEncoderModule(text_component)
+    rows = [[1.0, -1.0, 0.0, 0.0], [-1.0, 1.0, 0.0, 0.0]]
+    text_component = _Component(engine.Tensor(rows, dtype="bfloat16"))
+    text = _TextEncoderModule(text_component, device)
     encoded = text.encode_ids(ids)
     assert isinstance(encoded, torch.Tensor) and encoded.dtype == torch.bfloat16
-    assert encoded.tolist() == [[1.0, -1.0, 0.0, 0.0], [-1.0, 1.0, 0.0, 0.0]]
-    assert text_component.calls == [((ids,), {})]
+    assert encoded.tolist() == rows
+    assert text_component.calls == [((device, [1, 2]), {})]
 
-    video_component = _Component(np.zeros((1, 3, 2, 2, 2), dtype=np.float32))
-    video = _VideoDecoderModule(video_component, processor=object())
+    latents = torch.tensor([[0.5, 1.5]])
+    video_component = _Component(engine.Tensor.empty([1, 3, 2, 2, 2], dtype="float32"))
+    video = _VideoDecoderModule(video_component, device, processor=object())
     assert video.prepare_decoder_autocast_weights(torch.bfloat16) == 0
     with pytest.raises(ValueError, match="fp16 or bf16"):
         video.prepare_decoder_autocast_weights(torch.float32)
-    _ = video.decode_base(ids, frame_num=2, process_image=True)
-    _ = video.decode_base(ids, on_frames=None)
-    assert video_component.calls == [((ids, 2, True), {}), ((ids, None, False), {})]
+    _ = video.decode_base(latents, frame_num=2, process_image=True)
+    _ = video.decode_base(latents, on_frames=None)
+    assert _decoded(video_component, device) == [
+        ([[0.5, 1.5]], {"frame_num": 2, "process_image": True}),
+        ([[0.5, 1.5]], {"frame_num": None, "process_image": False}),
+    ]
     with pytest.raises(NotImplementedError, match="does not stream frames"):
-        video.decode_base(ids, on_frames=lambda _: None)
+        video.decode_base(latents, on_frames=lambda _: None)
     with pytest.raises(NotImplementedError, match="video decoder options"):
-        video.decode_base(ids, unsupported=True)
+        video.decode_base(latents, unsupported=True)
 
-    audio_component = _Component(np.zeros((1, 2, 4), dtype=np.float32))
-    audio = _AudioDecoderModule(audio_component, sample_rate=32_000)
-    decoded = audio.decode(ids)
+    audio_component = _Component(engine.Tensor.empty([1, 2, 4], dtype="float32"))
+    audio = _AudioDecoderModule(audio_component, device, sample_rate=32_000)
+    decoded = audio.decode(latents)
     assert isinstance(decoded, torch.Tensor) and decoded.shape == (1, 2, 4)
     assert audio.sample_rate == 32_000
-    assert audio_component.calls == [((ids,), {})]
+    assert _decoded(audio_component, device) == [([[0.5, 1.5]], {})]
     with pytest.raises(NotImplementedError, match="audio decoder options"):
-        audio.forward(ids, unsupported=True)
+        audio.forward(latents, unsupported=True)
 
 
 def test_transformer_adapter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    observed: dict[str, object] = {}
-
-    def prepare(component: object, *args: object, **kwargs: object) -> _Prepared:
-        observed.update(kwargs)
-        return _Prepared((np.zeros((1,), dtype=np.float32), np.zeros((1,), dtype=np.float32)))
-
-    monkeypatch.setattr(h3_modules, "prepare_transformer", prepare)
-    transformer = _TransformerModule(_Component(None))
+    # The operand tests check the conversion; this one reads what the adapter passes on.
+    monkeypatch.setattr(h3_modules, "transformer_inputs", dict)
+    device = object()
+    component = _Component((engine.Tensor([0.25]), engine.Tensor([0.5])))
+    transformer = _TransformerModule(component, device)
     assert transformer.prepare_adaln_plans([torch.tensor([0.5])]) is None
     tags = torch.tensor([1], dtype=torch.int64)
     positions = torch.zeros((1, 1, 3), dtype=torch.float32)
@@ -163,7 +164,9 @@ def test_transformer_adapter(
         block_combined_indices=torch.zeros((1,), dtype=torch.int64),
         local_embedding_layout={"unused": True},
     )
-    assert isinstance(output, tuple)
+    assert [velocity.tolist() for velocity in output] == [[0.25], [0.5]]
+    ((args, observed),) = component.calls
+    assert args == (device,)
     assert observed["token_tags"] is tags
     assert observed["img_position_ids"].dtype == torch.float64
     assert "block_combined_indices" not in observed
@@ -438,8 +441,6 @@ def test_video_postprocessor_config() -> None:
 def test_placement_precedes_checkpoint_load(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import furiosa_opt_engine as engine
-
     monkeypatch.setattr(h3_config.current_platform, "is_cpu", lambda: True)
 
     def unavailable(*_args: object) -> object:
@@ -448,7 +449,7 @@ def test_placement_precedes_checkpoint_load(
     def checkpoint_must_not_load(*_args: object) -> None:
         pytest.fail("checkpoint loading started before chip placement was validated")
 
-    monkeypatch.setattr(engine, "Placement", SimpleNamespace(visible=unavailable))
+    monkeypatch.setattr(engine, "Placement", SimpleNamespace(visible=unavailable, PE_COUNT=8))
     monkeypatch.setattr(h3_pipeline.MiniMaxH3Pipeline, "__init__", checkpoint_must_not_load)
     with pytest.raises(IndexError, match="not enough visible chips"):
         h3_pipeline.FuriosaMiniMaxH3Pipeline("/unavailable/checkpoint", _server_args())

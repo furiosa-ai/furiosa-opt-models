@@ -12,7 +12,7 @@
 //!   their outputs into the row.
 
 use super::*;
-use crate::specialize::attention::{DECODES, INPUTS, SLOTS};
+use crate::ops::attention::{DECODES, INPUTS, SLOTS};
 use crate::tensor::axis::Rows;
 use std::io;
 

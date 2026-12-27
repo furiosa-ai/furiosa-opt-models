@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::path::Path;
 
-use furiosa_opt_kernels::models::decoder::attention::qwen3::fp8::Capacity;
+use furiosa_opt_kernels::models::decoder::qwen3::fp8::Capacity;
 use furiosa_opt_std::prelude::*;
 use memmap2::Mmap;
 use safetensors::SafeTensors;

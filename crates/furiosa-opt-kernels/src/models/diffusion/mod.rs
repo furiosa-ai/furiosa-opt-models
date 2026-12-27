@@ -1,6 +1,6 @@
 //! Diffusion families, pipelines, codecs and the catalog of generation compositions.
 
-use super::decoder::attention::{
+use super::decoder::catalog::{
     MiMoAudioLLMModel, MingLLMModel, MiniCPMO45OmniTTSForConditionalGeneration,
     Qwen2_5OmniTalkerModel, Qwen3TTSTalkerForConditionalGeneration,
 };
@@ -11,12 +11,11 @@ use super::vision_language::{
     Qwen3OmniMoeThinkerForConditionalGeneration, StepAudio2ThinkerForConditionalGeneration,
 };
 use crate::Module;
-use crate::Named;
-use crate::modules::generic::{Layers, Unrolled};
+use crate::modules::generic::{Layers, Named, Unrolled};
 use crate::modules::{
     attention, audio, convolution, diffusion, feedforward, language, residual, transformer,
 };
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use furiosa_opt_std::prelude::{Device, DeviceSend, Topology};
 
 pub mod autoencoder;
 pub mod dit;
@@ -876,6 +875,8 @@ where
     Waveform: for<'t> Module<&'t S, Output = O>,
 {
     type Output = O;
+
+    const TOPOLOGY: Topology = Normalization::TOPOLOGY;
 
     fn forward(&self, device: &mut Device, input: I) -> O {
         let hidden = self.normalization.forward(&mut *device, input);

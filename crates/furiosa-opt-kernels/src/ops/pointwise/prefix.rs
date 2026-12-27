@@ -152,7 +152,8 @@ mod tests {
         let prefix = BlockPrefix::<(), Capacity, Block>::read(blocks);
         let operands = prefix.with((left, right));
         let norm = prefix.with(right);
-        distance.forward(device, (&operands, &norm))
+        let diff = distance.0.forward(&mut *device, &operands);
+        (diff, distance.1.forward(device, &norm))
     }
 
     /// Each chip's prefix L1 norm and rounded-difference distance agree with independent FP64

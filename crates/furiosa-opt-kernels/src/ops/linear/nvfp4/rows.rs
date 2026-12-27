@@ -12,14 +12,15 @@
 
 use core::marker::PhantomData;
 
+use crate::ops::VRF;
 use crate::ops::linear::decode::Coded;
 use crate::ops::linear::kernel::{Contraction, Rounded};
 use crate::ops::linear::quantize::{Group, Quantization};
+use crate::ops::linear::tiling;
 use crate::ops::normalization::Spread;
-use crate::specialize::{VRF, contraction};
-use crate::tensor::form::BlockScaled;
-use crate::tensor::form::nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16};
 use crate::tensor::memory::Memory;
+use crate::tensor::quant::BlockScaled;
+use crate::tensor::quant::nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16};
 use crate::tensor::{axis::Tile, live::Live};
 use crate::{Module, tensor::parallel::Chip};
 use core::borrow::Borrow;
@@ -38,7 +39,7 @@ struct Chunk<I>(PhantomData<I>);
 
 impl<I: AxisName> AxisName for Chunk<I> {
     const NAME: Ident = Ident::new("Chunk");
-    const SIZE: usize = I::SIZE / contraction::parts(I::SIZE);
+    const SIZE: usize = I::SIZE / tiling::parts(I::SIZE);
 }
 
 /// Output rows one slice owns: its cluster's half of the output over the cluster's owners.
@@ -57,7 +58,7 @@ struct Height<I, O>(PhantomData<(I, O)>);
 
 impl<I: AxisName, O: AxisName> AxisName for Height<I, O> {
     const NAME: Ident = Ident::new("Height");
-    const SIZE: usize = contraction::height(Owned::<I, O>::SIZE, Chunk::<I>::SIZE);
+    const SIZE: usize = tiling::height(Owned::<I, O>::SIZE, Chunk::<I>::SIZE);
 }
 
 type Width<I> = Symbol<Chunk<I>>;
@@ -152,11 +153,12 @@ where
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
-impl<I: AxisName, O: AxisName, R: AxisName, A, K, V, Y: Memory> Module<(Live<(), R>, &Rows<R, I>)>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, K, V>
+impl<I: AxisName, O: AxisName, R: AxisName, A, X: Memory, Y: Memory>
+    Module<(Live<(), R>, &Rows<R, I>)>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
@@ -174,12 +176,12 @@ where
 
 /// The live rows of a launch on chip through one projection, into the feature slices the next
 /// projection reads; the projected rows keep the launch's live rows.
-impl<'x, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, F: M, K, V, Y: Memory>
+impl<'x, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, F: M, X: Memory, Y: Memory>
     Module<&'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, K, V>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
@@ -197,14 +199,14 @@ where
 
 /// The live rows of a launch read in place from any on-chip placement through one projection,
 /// into the feature slices the next projection reads.
-impl<'v, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, E: M, K, V, Y: Memory>
+impl<'v, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, E: M, X: Memory, Y: Memory>
     Module<(
         Live<PhantomData<R>, R>,
         DmTensorView<'v, bf16, Chip, C, S, E>,
-    )> for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, K, V>
+    )> for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
@@ -224,11 +226,11 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName, A, K, V, Y: Memory>
-    BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, K, V>
+impl<I: AxisName, O: AxisName, A, X: Memory, Y: Memory>
+    BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
 {
     /// The live rows of `staged` in their output owners, each holding its part of every row: each
@@ -363,7 +365,7 @@ where
         }
         // SAFETY: every slice holds the same broadcast value, so any partition names it.
         let scale: VrfTensor<f32, Chip, Clusters<O>, Reduced<I, O>, m![1 # 8]> =
-            unsafe { broadcast(device, self.contract.output.borrow()).reshape() };
+            unsafe { broadcast(device, self.contract.scale.borrow()).reshape() };
         let scaled = device
             .main
             .begin(sums.view())

@@ -30,9 +30,10 @@ if TYPE_CHECKING:
     from vllm.v1.sample.metadata import SamplingMetadata
     from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_vllm.admission import Speculative
     from furiosa_opt_vllm.decoder import Decoder
+    from furiosa_opt_vllm.device import Token
     from furiosa_opt_vllm.replay import Replay
 
 
@@ -160,13 +161,14 @@ class Speculation:
 
     def accept(
         self,
-        tokens: Mapping[str, Sequence[tuple[engine.Tensor[engine.Hbm], int]]],
+        tokens: Mapping[str, Sequence[Token]],
         batch: InputBatch,
+        device: engine.Device,
     ) -> dict[str, list[int]]:
-        """The tokens greedy rejection keeps of each request's device argmax `tokens`, one per draft
-        vLLM's `batch` holds for it and one more: each the output of the call that writes it and
-        its row there."""
-        host = read(tokens)
+        """The tokens greedy rejection keeps of each request's argmax `tokens` on `device`, one per
+        draft vLLM's `batch` holds for it and one more: each the output of the call that writes it
+        and its row there."""
+        host = read(tokens, device)
         return {
             req_id: accepted(host[req_id], batch.spec_token_ids[index])
             for index, req_id in enumerate(batch.req_ids)

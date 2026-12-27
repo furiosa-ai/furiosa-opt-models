@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11,<3.15"
 dependencies = [
-    "furiosa-opt-engine",
+    "furiosa-opt-models",
     "huggingface-hub>=0.34",
     "typing-extensions>=4.12",
     "numpy>=1.26",
@@ -42,4 +42,4 @@ furiosa = "furiosa_opt_vllm:register_omni"
 module-root = ""
 
 [tool.uv.sources]
-furiosa-opt-engine = { path = "../../crates/furiosa-opt-python" }
+furiosa-opt-models = { path = "../../crates/furiosa-opt-python" }

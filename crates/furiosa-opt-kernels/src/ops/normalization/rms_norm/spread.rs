@@ -14,7 +14,7 @@ use super::{
     pass::{Lanes, Root, Scale, Squares},
 };
 use crate::Module;
-use crate::tensor::{axis::Single, form::Weight, scalar};
+use crate::tensor::{Weight, axis::Single, scalar};
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
     Module<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Parameter>

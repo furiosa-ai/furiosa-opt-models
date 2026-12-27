@@ -3,6 +3,36 @@
 use pyo3_stub_gen::pyproject::PyProject;
 use std::{env, fs, io, path::Path, process::Command};
 
+/// The model roots whose weights `replace` and `overwrite` update.
+const ROOTS: [&str; 5] = ["Audio", "CausalLM", "Classifier", "Decoder", "Vision"];
+
+const UPDATES: &str = "dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]]";
+
+const CHECKPOINT: &str = r#"
+@dataclasses.dataclass
+class Checkpoint:
+    r"""
+    The config and stored tensors of one model or pipeline, as plain data.
+    """
+    config: dict[str, typing.Any]
+    tensors: dict[str, Tensor[host.Storage]]
+    @classmethod
+    def from_dir(cls, path: builtins.str | os.PathLike | pathlib.Path) -> Checkpoint:
+        r"""
+        The checkpoint of a model's or a pipeline's directory `path`, its tensors mapped; a model
+        without `config.json` has an empty config.
+
+        Raises:
+            ValueError: A file is malformed, or two files hold one tensor.
+            OSError: A file cannot be read.
+        """
+    def read(self) -> Checkpoint:
+        r"""
+        This checkpoint with every tensor copied into host memory, where neither the page cache's
+        eviction nor a later change to its files reaches them.
+        """
+"#;
+
 fn main() -> pyo3_stub_gen::Result<()> {
     let mut ruff = None;
     let mut arguments = env::args_os().skip(1);
@@ -32,10 +62,6 @@ fn main() -> pyo3_stub_gen::Result<()> {
         .python_source()
         .ok_or_else(|| io::Error::other("maturin needs python-source"))?
         .join(package);
-    let patch = |text: String, anchor: &str, replacement: &str| {
-        assert_eq!(text.matches(anchor).count(), 1, "stub anchor: {anchor}");
-        text.replacen(anchor, replacement, 1)
-    };
     let mut paths = Vec::new();
     for (name, module) in &info.modules {
         // Attribute docstrings indent their blank lines too, which ruff refuses.
@@ -46,13 +72,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
             .collect();
         // Native classes that permit subclasses are disjoint bases for type checkers.
         for class in module.class.values().filter(|class| class.subclass) {
-            if !text.lines().any(|line| line == "import typing_extensions") {
-                text = patch(
-                    text,
-                    "\n__all__ = [",
-                    "\nimport typing_extensions\n\n__all__ = [",
-                );
-            }
+            text = import_extensions(text);
             let suffix = if class.bases.is_empty() { ":" } else { "(" };
             let anchor = format!("\nclass {}{suffix}", class.name);
             let replacement = format!("\n@typing_extensions.disjoint_base{anchor}");
@@ -62,66 +82,82 @@ fn main() -> pyo3_stub_gen::Result<()> {
             None => {
                 text = patch(
                     text,
-                    "def __getitem__(self, name: builtins.str)",
-                    "def __getitem__(self, name: builtins.str, /)",
-                );
-                text = patch(
-                    text,
                     "def __getitem__(self, rows: slice)",
                     "def __getitem__(self, rows: slice, /)",
                 );
                 text = patch(
                     text,
-                    "\n    def to_host(self, out: HostBuffer | None = None) -> HostBuffer | Submitted:\n",
-                    "\n    @typing.overload\n    def to_host(self, out: None = None) -> HostBuffer: ...\n    @typing.overload\n    def to_host(self, out: HostBuffer) -> Submitted:\n",
+                    "\n    def to_host(self, device: Device, out: HostBuffer | None = None) -> HostBuffer | Submitted:\n",
+                    "\n    @typing.overload\n    def to_host(self, device: Device, out: None = None) -> HostBuffer: ...\n    @typing.overload\n    def to_host(self, device: Device, out: HostBuffer) -> Submitted:\n",
                 );
                 text = patch(
                     text,
-                    "\n    def to_host(self, out: Tensor[Host] | None = None) -> Tensor[Host] | Submitted:\n",
-                    "\n    @typing.overload\n    def to_host(self, out: None = None) -> Tensor[Host]: ...\n    @typing.overload\n    def to_host(self, out: Tensor[Host]) -> Submitted:\n",
+                    "\n    def to_device(self, device: Device, out: DramBuffer | None = None) -> DramBuffer | Submitted:\n",
+                    "\n    @typing.overload\n    def to_device(self, device: Device, out: None = None) -> DramBuffer: ...\n    @typing.overload\n    def to_device(self, device: Device, out: DramBuffer) -> Submitted:\n",
                 );
                 text = patch(
                     text,
-                    "\n    def to_hbm(self, device: Device | HbmBuffer | None = None, *, out: HbmBuffer | None = None) -> HbmBuffer | Submitted:\n",
-                    "\n    @typing.overload\n    def to_hbm(self, device: Device, *, out: None = None) -> HbmBuffer: ...\n    @typing.overload\n    def to_hbm(self, device: HbmBuffer, *, out: None = None) -> Submitted: ...\n    @typing.overload\n    def to_hbm(self, device: None = None, *, out: HbmBuffer) -> Submitted:\n",
+                    "\n    def to_host(self, device: Device | None = None, out: Tensor[host.Dram] | None = None) -> Tensor[host.Dram] | Submitted:\n",
+                    "\n    @typing.overload\n    def to_host(self: Tensor[host.Storage], device: None = None, out: None = None) -> Tensor[host.Dram]: ...\n    @typing.overload\n    def to_host(self: Tensor[device.Dram], device: Device, out: None = None) -> Tensor[host.Dram]: ...\n    @typing.overload\n    def to_host(self: Tensor[device.Dram], device: Device, out: Tensor[host.Dram]) -> Submitted:\n",
                 );
                 text = patch(
                     text,
-                    "\n    def to_hbm(self, device: Device | Tensor[Hbm] | None = None, *, out: Tensor[Hbm] | None = None) -> Tensor[Hbm] | Submitted:\n",
-                    "\n    @typing.overload\n    def to_hbm(self, device: Device, *, out: None = None) -> Tensor[Hbm]: ...\n    @typing.overload\n    def to_hbm(self, device: Tensor[Hbm], *, out: None = None) -> Submitted: ...\n    @typing.overload\n    def to_hbm(self, device: None = None, *, out: Tensor[Hbm]) -> Submitted:\n",
+                    "\n    def to_device(self, device: Device, out: Tensor[device.Dram] | None = None) -> Tensor[device.Dram] | Submitted:\n",
+                    "\n    @typing.overload\n    def to_device(self, device: Device, out: None = None) -> Tensor[device.Dram]: ...\n    @typing.overload\n    def to_device(self, device: Device, out: Tensor[device.Dram]) -> Submitted:\n",
                 );
-                text = patch(
-                    text,
-                    "\n@typing.final\nclass Audio:",
-                    "\n_M = typing_extensions.TypeVar(\"_M\", default=\"Hbm\")\n\n@typing.final\nclass Audio:",
-                );
-                for class in [
-                    "Audio",
-                    "CausalLM",
-                    "Classifier",
-                    "Decoder",
-                    "Diffusion",
-                    "Tensor",
-                    "Vision",
-                ] {
-                    let header = format!("\n@typing.final\nclass {class}:\n");
-                    let start = text
-                        .find(&header)
-                        .ok_or_else(|| io::Error::other(format!("missing {class} class")))?;
-                    let after = start + header.len();
-                    let prop = text[after..]
-                        .find("\n    @property\n")
-                        .ok_or_else(|| io::Error::other(format!("missing {class} properties")))?;
-                    text.insert_str(
-                        after + prop,
-                        "\n    @classmethod\n    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...",
-                    );
+                for class in ROOTS.iter().chain(&["Adapter", "Diffusion"]) {
                     text = patch(
                         text,
-                        &header,
-                        &format!("\n@typing.final\nclass {class}(typing.Generic[_M]):\n"),
+                        &format!(
+                            "\n    def to_host(self, device: Device | None = None) -> {class}[host.Dram]:\n"
+                        ),
+                        &format!(
+                            "\n    @typing.overload\n    def to_host(self: {class}[host.Storage], device: None = None) -> {class}[host.Dram]: ...\n    @typing.overload\n    def to_host(self: {class}[device.Dram], device: Device) -> {class}[host.Dram]:\n"
+                        ),
                     );
                 }
+                for class in ROOTS {
+                    let updated = ["_M", "host.Dram", "device.Dram"];
+                    for (method, [any, host, device]) in [
+                        (
+                            "replace",
+                            updated.map(|memory| format!("{class}[{memory}]")),
+                        ),
+                        ("overwrite", updated.map(|_| "None".to_owned())),
+                    ] {
+                        text = edit_class(text, class, |body| {
+                            patch(
+                                body,
+                                &format!(
+                                    "\n    def {method}(self, *args: typing.Any, **kwargs: typing.Any) -> {any}:\n"
+                                ),
+                                &format!(
+                                    "\n    @typing.overload\n    def {method}(self: {class}[host.Dram], updates: {UPDATES}) -> {host}: ...\n    @typing.overload\n    def {method}(self: {class}[device.Dram], device: Device, updates: {UPDATES}) -> {device}:\n"
+                                ),
+                            )
+                        });
+                    }
+                }
+                // The package defines `Checkpoint` in Python, where no binding describes it.
+                text = patch(
+                    text,
+                    "    \"Classifier\",\n",
+                    "    \"Checkpoint\",\n    \"Classifier\",\n",
+                );
+                text = patch(
+                    text,
+                    "\nimport typing\n",
+                    "\nimport dataclasses\nimport typing\n",
+                );
+                text = patch(
+                    text,
+                    "\n@typing.final\nclass Classifier:",
+                    &format!("{CHECKPOINT}\n@typing.final\nclass Classifier:"),
+                );
+                for class in ROOTS.iter().chain(&["Adapter", "Diffusion", "Tensor"]) {
+                    text = place_class(text, class);
+                }
+                text = declare_memory(text, "Adapter", "device.Dram");
                 "__init__.pyi".to_string()
             }
             Some(submodule) => {
@@ -147,6 +183,12 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 "\n@typing.final\nclass Sequence:",
                 &format!("{enums}\n@typing.final\nclass Sequence:"),
             );
+        }
+        if name == "engine.diffusion" {
+            for class in ["AudioVae", "Denoiser", "Text", "VideoVae"] {
+                text = place_class(text, class);
+            }
+            text = declare_memory(text, "AudioVae", "engine.device.Dram");
         }
         let path = directory.join(file);
         fs::write(&path, text)?;
@@ -178,4 +220,61 @@ fn main() -> pyo3_stub_gen::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `text` with its one `anchor` replaced.
+fn patch(text: String, anchor: &str, replacement: &str) -> String {
+    assert_eq!(text.matches(anchor).count(), 1, "stub anchor: {anchor}");
+    text.replacen(anchor, replacement, 1)
+}
+
+/// `text` with `edit` applied to `class` alone, from its decorator to the next class.
+fn edit_class(text: String, class: &str, edit: impl FnOnce(String) -> String) -> String {
+    let header = format!("\n@typing.final\nclass {class}:\n");
+    let start = text
+        .find(&header)
+        .unwrap_or_else(|| panic!("stub class: {class}"));
+    let body = start + header.len();
+    let end = text[body..]
+        .find("\n@typing.final\nclass ")
+        .map_or(text.len(), |next| body + next);
+    let edited = edit(text[start..end].to_owned());
+    [&text[..start], &edited, &text[end..]].concat()
+}
+
+/// `text` with `class` generic over `_M`, the memory its values lie in.
+fn place_class(text: String, class: &str) -> String {
+    edit_class(text, class, |body| {
+        let body = patch(
+            body,
+            &format!("\nclass {class}:\n"),
+            &format!("\nclass {class}(typing.Generic[_M]):\n"),
+        );
+        let end = "\n    \"\"\"";
+        body.replacen(
+            end,
+            &format!(
+                "{end}\n    @classmethod\n    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ..."
+            ),
+            1,
+        )
+    })
+}
+
+/// `text` with `_M` declared before its first generic class `first`, `default` its default.
+fn declare_memory(text: String, first: &str, default: &str) -> String {
+    let anchor = format!("\n@typing.final\nclass {first}(");
+    let memory = format!("\n_M = typing_extensions.TypeVar(\"_M\", default={default})\n{anchor}");
+    patch(import_extensions(text), &anchor, &memory)
+}
+
+fn import_extensions(text: String) -> String {
+    if text.lines().any(|line| line == "import typing_extensions") {
+        return text;
+    }
+    patch(
+        text,
+        "\n__all__ = [",
+        "\nimport typing_extensions\n\n__all__ = [",
+    )
 }

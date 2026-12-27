@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, assert_never
 import torch
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import speculative
 from furiosa_opt_vllm.decoder import Decoder
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
     from furiosa_opt_vllm import lora
     from furiosa_opt_vllm.admission import Speculative
+    from furiosa_opt_vllm.device import Token
     from furiosa_opt_vllm.generation import Collected
     from furiosa_opt_vllm.request import TokenScores
     from furiosa_opt_vllm.selection import Sampling, Speculation
@@ -65,7 +66,7 @@ class Tokens:
     """The device argmax token of each request that completed its scheduled rows: the output of
     the model call that writes it and its row there."""
 
-    values: Mapping[str, tuple[engine.Tensor[engine.Hbm], int]]
+    values: Mapping[str, Token]
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,7 +75,7 @@ class Argmax:
     row, and one more per scheduled draft; each is the output of the call that writes it and its
     row there."""
 
-    values: Mapping[str, list[tuple[engine.Tensor[engine.Hbm], int]]]
+    values: Mapping[str, list[Token]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +107,7 @@ class Runner:
         # Greedy steps whose output vLLM has not collected, oldest first.
         self.issued: list[Collected] = []
         # req_id -> the uncollected output that selects the request's next token, and its row.
-        self.selecting: dict[str, tuple[engine.Tensor[engine.Hbm], int]] = {}
+        self.selecting: dict[str, Token] = {}
         # Chosen once the target loads, since a draft model loads beside it.
         self.selection: Sampling | Speculation
         self.pooler: Pooler | None = None

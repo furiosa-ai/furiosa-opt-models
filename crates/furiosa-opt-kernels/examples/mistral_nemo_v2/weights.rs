@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 
-use furiosa_opt_kernels::models::decoder::attention::mistral::{
+use furiosa_opt_kernels::models::decoder::mistral::{
     Head, Hidden, Intermediate,
     nemo::{
         Chips, DEPTH, DownSlabs, HalfHidden, Layers, MlpSlabs, OSlabs, QkvScaleElem, QkvSlabs,
@@ -121,7 +121,7 @@ where
     let rows = HostTensor::<D, m![{ Chips }, { Symbol<Depth<DEPTH>> }, { S }]>::from_vec(flat)
         .to_hbm::<Chips, m![{ Symbol<Depth<DEPTH>> }, { S }]>(&mut device.pdma)
         .await?;
-    Ok(StackedTensor::from_backing(rows.into_buffer()))
+    StackedTensor::try_from(rows.into_buffer())
 }
 
 fn scalar(value: f32) -> Vec<f32> {

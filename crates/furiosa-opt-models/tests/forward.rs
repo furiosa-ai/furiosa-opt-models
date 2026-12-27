@@ -8,16 +8,14 @@
 //! - A case's measured calls are `forward` spans of its `case` and `step`, in
 //!   `trace/<org>--<name>/forward.json`; kernel spans join them under `FURIOSA_OPT_PROFILE`.
 
-use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Hbm, Storage, Tensor};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, device, host};
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
-use safetensors::Dtype;
 use tracing::Instrument;
 
 /// Unmeasured calls before a case's samples, while the device and the host's caches settle.
@@ -52,15 +50,19 @@ forward! {
 /// One call of each case the workloads reach on the decoder that the checkpoint of hub `repo` at
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
-    let path = snapshot((repo, revision));
-    let config = repo.ends_with("NVFP4").then(|| weight_only(&path));
-    let checkpoint = Checkpoint::new(path, config).unwrap();
+    let mut checkpoint = Checkpoint::from_dir(snapshot((repo, revision))).unwrap();
+    if repo.ends_with("NVFP4") {
+        // The published config quantizes activations too; the model keeps them in BF16.
+        let quantization = &mut checkpoint.config["quantization_config"];
+        quantization["quant_algo"] = "W4A16_NVFP4".into();
+        quantization["config_groups"]["group_0"]["input_activations"] = serde_json::Value::Null;
+    }
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
+    let model = CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new())
         .unwrap()
-        .to_hbm(&mut device)
+        .to_device(&mut device)
         .unwrap();
-    let limits = model.limits();
+    let limits = &model.spec().limits;
     let (chunk, block) = (
         limits.rows,
         limits.cache.pools[limits.cache.groups[0].pool].block,
@@ -107,26 +109,25 @@ fn measure((repo, revision): (&str, &str)) {
         for (case, cached, tokens, count) in cases {
             let total = count * tokens;
             let buffer = ids.alias(0..total * size_of::<i32>()).unwrap();
-            let batch = Batch {
-                input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![total], Dtype::I32)),
-                position: Position::Sequential,
-                sequences: (0..count)
-                    .map(|row| Sequence {
-                        len: tokens,
-                        history: History {
-                            tokens: cached,
-                            groups: vec![cache::Slot::Paged(
-                                (0..used(cached, tokens))
-                                    .map(|block| (block + row * blocks) as u32)
-                                    .collect(),
-                            )],
-                        },
-                        mask: Mask::Causal,
-                        keep: Keep::Last,
-                        adapter: None,
-                    })
-                    .collect(),
-            };
+            let input =
+                Input::Ids(Tensor::<device::Dram>::new(buffer, vec![total], Dtype::I32).unwrap());
+            let sequences = (0..count)
+                .map(|row| Sequence {
+                    len: tokens.try_into().unwrap(),
+                    history: History {
+                        tokens: cached,
+                        groups: vec![cache::Slot::Paged(
+                            (0..used(cached, tokens))
+                                .map(|block| (block + row * blocks) as u32)
+                                .collect(),
+                        )],
+                    },
+                    mask: Mask::Causal,
+                    keep: Keep::Last,
+                    adapter: None,
+                })
+                .collect();
+            let batch = Batch::new(input, Position::Sequential, sequences).unwrap();
             for sample in 0..WARMUPS + REPETITIONS {
                 let span = match sample.checked_sub(WARMUPS) {
                     Some(step) => tracing::info_span!("forward", case, step = step + 1),
@@ -136,7 +137,10 @@ fn measure((repo, revision): (&str, &str)) {
                     let _rows = model.forward(&mut device, &cache, &batch).await?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
-                    device.synchronize().await.map_err(io::Error::other)
+                    (device.synchronize().await).map_err(|source| Error::Device {
+                        path: "device".into(),
+                        source,
+                    })
                 }
                 .instrument(span)
                 .await
@@ -198,16 +202,6 @@ fn trace(
         tracing::subscriber::set_default(tracing_subscriber::registry().with(layer)),
         trace,
     )
-}
-
-/// The config of the NVFP4 checkpoint at `path` with its activations left in BF16.
-fn weight_only(path: &std::path::Path) -> serde_json::Value {
-    let mut config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    config["quantization_config"]["quant_algo"] = "W4A16_NVFP4".into();
-    config["quantization_config"]["config_groups"]["group_0"]["input_activations"] =
-        serde_json::Value::Null;
-    config
 }
 
 /// The directory of the weights and configs of hub checkpoint `repo` at `revision`, fetched into

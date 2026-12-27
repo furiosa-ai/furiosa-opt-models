@@ -1,9 +1,9 @@
 //! Channel-scaled FP8 head projections' stored weights.
 
 use super::*;
-use crate::tensor::form::fp8::{Channel, Rows as StoredRows};
+use crate::tensor::quant::fp8::{Channel, ChannelScaled};
 
-pub type WeightsIn<Hidden, Heads, Head, X = Hbm> = StoredRows<
+pub type WeightsIn<Hidden, Heads, Head, X = Hbm> = ChannelScaled<
     m![Hidden],
     m![Heads, Head],
     StoredIn<Hidden, Heads, Head, X>,

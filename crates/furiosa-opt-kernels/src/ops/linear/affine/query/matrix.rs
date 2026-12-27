@@ -6,13 +6,13 @@
 use super::group::{Group, TilePair};
 use super::launch::{Launch, Next, Normalized};
 use super::{Cluster, Output, PairLocal, Pairs, Queries, QueryLocal, QuerySpread, Reduced, Tile};
-use crate::Begin;
 use crate::Module;
 use crate::modules::lora::{self, Term};
 use crate::ops::linear::{Affine, Matrix, fp8};
-use crate::tensor::form::Weight;
+use crate::schedule::Begin;
+use crate::tensor::Weight;
 use crate::tensor::live::Live;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::Hbm;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -31,30 +31,12 @@ pub type Dense<Hidden, Heads, Head> = HbmTensor<bf16, Chip, m![Heads, Head, Hidd
 
 /// A dense weight as the contraction reads it, its heads' rows one output axis.
 type Flat<Hidden, Heads, Head> = HbmTensor<bf16, Chip, m![{ Symbol<Width<Heads, Head>> }, Hidden]>;
+type Coded<Hidden, Heads, Head> = fp8::ChannelScaled<Hidden, Width<Heads, Head>>;
 
 /// A projection's channel-scaled weight: `Heads` heads of `Head` rows over `Hidden` inputs, the
 /// E4M3 codes and the FP32 scale of each row in memory `X`.
-pub type ChannelScaled<Hidden, Heads, Head, X = Hbm> = Weight<
-    m![Heads, Head, Hidden],
-    Chip,
-    Coded<
-        Hidden,
-        Heads,
-        Head,
-        <X as Memory>::Tensor<f8e4m3, Chip, m![{ Symbol<Width<Heads, Head>> }, Hidden]>,
-        <X as Memory>::Tensor<f32, Chip, m![{ Symbol<Width<Heads, Head>> }, 1 # 8]>,
-    >,
->;
-
-/// A channel-scaled weight as the contraction reads it, its heads' rows one output axis, the codes
-/// held as `W` and the scales as `T`.
-type Coded<
-    Hidden,
-    Heads,
-    Head,
-    W = HbmTensor<f8e4m3, Chip, m![{ Symbol<Width<Heads, Head>> }, Hidden]>,
-    T = HbmTensor<f32, Chip, m![{ Symbol<Width<Heads, Head>> }, 1 # 8]>,
-> = fp8::ChannelScaled<Hidden, Width<Heads, Head>, W, T>;
+pub type ChannelScaled<Hidden, Heads, Head, X = Hbm> =
+    Weight<m![Heads, Head, Hidden], Chip, fp8::ChannelScaled<Hidden, Width<Heads, Head>, X>>;
 
 /// A period's live rows where the launch stored them, as the dense contraction reads them.
 #[must_use]
@@ -167,15 +149,16 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
     }
 }
 
-/// The dense key or value projection lands nothing before its rows arrive.
+/// The dense key or value projection lands nothing before its rows arrive. It lands as a pair,
+/// which copies each run of heads over the slices, where a query projection spreads it.
 impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
-    Module<(Begin<()>, Live<(), All>)> for Affine<(Dense<Hidden, Heads, Head>, ()), ()>
+    Module<(Begin<()>, Live<(), All>)> for Affine<Dense<Hidden, Heads, Head>, ()>
 {
     type Output = Affine<(Flat<Hidden, Heads, Head>, ()), ()>;
 
     fn forward(&self, _: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
         // SAFETY: as for the queries.
-        Affine::new((unsafe { self.weight.0.view().alias() }, ()), ())
+        Affine::new((unsafe { self.weight.view().alias() }, ()), ())
     }
 }
 
@@ -207,14 +190,14 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
     }
 }
 
-/// Nor the channel-scaled key or value projection.
+/// Nor the channel-scaled key or value projection, which lands as a pair like the dense one.
 impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
-    Module<(Begin<()>, Live<(), All>)> for (ChannelScaled<Hidden, Heads, Head>, ())
+    Module<(Begin<()>, Live<(), All>)> for ChannelScaled<Hidden, Heads, Head>
 {
     type Output = Affine<(Coded<Hidden, Heads, Head>, ()), ()>;
 
     fn forward(&self, _: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
-        Affine::new((self.0.held().clone(), ()), ())
+        Affine::new((self.held().clone(), ()), ())
     }
 }
 

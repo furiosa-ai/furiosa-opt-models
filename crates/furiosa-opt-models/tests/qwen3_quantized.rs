@@ -1,16 +1,14 @@
 //! Qwen3 quantized to FP8 at load through the engine's Rust API: a BF16 checkpoint loaded with each
 //! quantization decodes; the quantizations it refuses are refused before any weight is read.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_kernels::tensor::form::fp8::Granularity;
 use furiosa_opt_models::decoder::{
-    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+    self, Batch, Cache, History, Input, Keep, Mask, Position, Quantization, Sequence, cache,
 };
-use furiosa_opt_models::{
-    Checkpoint, Decoder, Dtype, Hbm, LoadError, Quantization, Storage, Tensor,
-};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
 
 /// The hub revision of Qwen/Qwen3-0.6B these tests read.
@@ -48,7 +46,7 @@ fn snapshot(include: &[&str]) -> PathBuf {
 }
 
 fn checkpoint() -> Checkpoint {
-    Checkpoint::new(snapshot(&["*.json", "*.safetensors"]), None).unwrap()
+    Checkpoint::from_dir(snapshot(&["*.json", "*.safetensors"])).unwrap()
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -68,24 +66,22 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    Batch {
-        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![1], Dtype::I32)),
-        position: Position::Sequential,
-        sequences: vec![Sequence {
-            len: 1,
-            history: History {
-                tokens: position,
-                groups: vec![cache::Slot::Paged(BLOCKS.to_vec())],
-            },
-            mask: Mask::Causal,
-            keep: Keep::Last,
-            adapter: None,
-        }],
-    }
+    let ids = Tensor::<device::Dram>::new(buffer, vec![1], Dtype::I32).unwrap();
+    let sequence = Sequence {
+        len: NonZeroUsize::MIN,
+        history: History {
+            tokens: position,
+            groups: vec![cache::Slot::Paged(BLOCKS.to_vec())],
+        },
+        mask: Mask::Causal,
+        keep: Keep::Last,
+        adapter: None,
+    };
+    Batch::new(Input::Ids(ids), Position::Sequential, vec![sequence]).unwrap()
 }
 
 /// The I32 token of a one-row output, read back once its call completed.
-async fn token(device: &mut Device, tokens: Tensor<Hbm>) -> i32 {
+async fn token(device: &mut Device, tokens: Tensor) -> i32 {
     let mut host = [0; 4];
     tokens
         .buffer()
@@ -103,15 +99,15 @@ fn continues_the_prompt_quantized_at_load() {
     let checkpoint = checkpoint();
     let mut device = device();
     for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-        let model = Decoder::<Storage>::open(
+        let model = CausalLM::<host::Storage>::from_checkpoint(
             &checkpoint,
             decoder::Options::new().quantization(quantization),
         )
         .unwrap()
-        .to_hbm(&mut device)
+        .to_device(&mut device)
         .unwrap();
         runtime().block_on(async {
-            let cache = Cache::new(&mut device, &model.limits().cache, 4).unwrap();
+            let cache = Cache::new(&mut device, &model.spec().limits.cache, 4).unwrap();
             let (mut selected, mut continued) = (0, Vec::new());
             for position in 0..QWEN.len() + CONTINUATION.len() - 1 {
                 let input = QWEN.get(position).copied().unwrap_or(selected);
@@ -127,53 +123,50 @@ fn continues_the_prompt_quantized_at_load() {
     }
 }
 
-/// A quantization selects the FP8 line of the checkpoint's size, which serves only the checkpoint
-/// read quantized, and no BF16 line of a base model or classifier, from the config alone, an absent
+/// A quantization selects the FP8 line of the checkpoint's size, which serves only a load that
+/// quantizes, and no BF16 line of a base model or classifier, from the config alone, an absent
 /// or null `quantization_config` alike; a declared one is refused with and without a quantization.
 #[test]
 fn selects_the_line_of_the_quantization_from_the_config() {
-    let directory = tempfile::tempdir().unwrap();
     let config = std::fs::read(snapshot(&["config.json"]).join("config.json")).unwrap();
     let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
     let declaring = |declared: serde_json::Value| {
         let mut config = config.clone();
         config["quantization_config"] = declared;
-        Checkpoint::new(directory.path(), Some(config)).unwrap()
+        Checkpoint {
+            config,
+            ..Default::default()
+        }
     };
     let online = |quantization| decoder::Options::new().quantization(quantization);
     let precision = |options: decoder::Options, checkpoint: &Checkpoint| {
-        let selected = Decoder::<Storage>::open(checkpoint, options).unwrap();
-        (selected.size(), selected.precision())
+        let selected = CausalLM::<host::Storage>::from_checkpoint(checkpoint, options).unwrap();
+        (selected.spec().size, selected.spec().precision)
     };
-    let refusal =
-        |options: decoder::Options, checkpoint: &Checkpoint| match Decoder::<Storage>::open(
-            checkpoint, options,
-        ) {
-            Err(LoadError::InvalidData { name, .. }) => name,
+    let refusal = |options: decoder::Options, checkpoint: &Checkpoint| {
+        match CausalLM::<host::Storage>::from_checkpoint(checkpoint, options) {
+            Err(Error::InvalidData { name, .. }) => name,
             other => panic!("{:?} is not `InvalidData`", other.map(drop)),
-        };
+        }
+    };
     for stored in [
-        Checkpoint::new(directory.path(), Some(config.clone())).unwrap(),
+        Checkpoint {
+            config: config.clone(),
+            ..Default::default()
+        },
         declaring(serde_json::Value::Null),
     ] {
         assert_eq!(
             precision(decoder::Options::new(), &stored),
-            ("0.6B", Dtype::BF16)
+            ("0.6B", Dtype::Bf16)
         );
-        for granularity in [Granularity::Tensor, Granularity::Channel] {
-            let quantized = stored.quantized(granularity).unwrap();
-            assert_eq!(
-                precision(decoder::Options::new(), &quantized),
-                ("0.6B", Dtype::F8_E4M3)
-            );
-        }
         for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
             assert_eq!(
                 precision(online(quantization), &stored),
-                ("0.6B", Dtype::F8_E4M3)
+                ("0.6B", Dtype::F8E4M3)
             );
             for architecture in ["Qwen3Model", "Qwen3ForSequenceClassification"] {
-                let other = online(quantization).architecture(architecture).unwrap();
+                let other = online(quantization).architecture(architecture);
                 assert_eq!(refusal(other, &stored), architecture);
             }
         }

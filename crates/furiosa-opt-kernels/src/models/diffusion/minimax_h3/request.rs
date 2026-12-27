@@ -5,6 +5,7 @@ use super::packing::{
     TEXT_STRIP,
 };
 use super::{embeddings::Chips, joint_v2, positions::Positions};
+use crate::Error;
 use crate::ops::attention::{
     flash,
     full::{PackInputs, PackPlan},
@@ -17,7 +18,7 @@ use crate::tensor::{
     live::{BlockPrefix, ExtentRange, PrefixInputs, PrefixPlan},
 };
 use furiosa_opt_std::prelude::*;
-use std::{io, marker::PhantomData};
+use std::{fmt, marker::PhantomData};
 
 /// Bind the pipeline's checked capacity to its compiled joint rows and key spans once.
 pub struct Envelope<R, K> {
@@ -25,18 +26,25 @@ pub struct Envelope<R, K> {
     axes: PhantomData<fn() -> (R, K)>,
 }
 
+impl<R, K> fmt::Debug for Envelope<R, K> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Envelope")
+            .field("capacity", &self.capacity)
+            .finish()
+    }
+}
+
 impl<R: AxisName, K: AxisName> Envelope<R, K> {
-    pub fn new(capacity: Capacity) -> io::Result<Self> {
+    pub fn new(capacity: Capacity) -> Result<Self, Error> {
         if capacity.max_text() > DEFAULT_MAX_TEXT {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("joint execution supports maximum text capacity {DEFAULT_MAX_TEXT}"),
-            ));
+            return Err(Error::Unsupported(format!(
+                "joint execution supports maximum text capacity {DEFAULT_MAX_TEXT}"
+            )));
         }
         capacity.check_rows::<R>()?;
         if K::SIZE != capacity.key_spans() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(Error::invalid(
                 "compiled key spans differ from the request capacity",
             ));
         }
@@ -46,10 +54,9 @@ impl<R: AxisName, K: AxisName> Envelope<R, K> {
         })
     }
 
-    fn check(&self, plan: Plan) -> io::Result<()> {
+    fn check(&self, plan: Plan) -> Result<(), Error> {
         if plan.capacity() != self.capacity {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(Error::invalid(
                 "packing plan differs from the pipeline capacity",
             ));
         }
@@ -57,7 +64,7 @@ impl<R: AxisName, K: AxisName> Envelope<R, K> {
     }
 
     /// Check the largest request geometry before the engine places any weights.
-    pub fn check_maximum<T: AxisName, A: AxisName, V: AxisName>(&self) -> io::Result<Plan> {
+    pub fn check_maximum<T: AxisName, A: AxisName, V: AxisName>(&self) -> Result<Plan, Error> {
         let plan = self.capacity.plan(self.capacity.max_text())?;
         BlockPlan::<R, K>::from_checked(plan)?;
         plan.row_plan::<R, T, A, V>()?;
@@ -73,6 +80,18 @@ pub struct Prepared<R, K, T, A, V> {
     positions: Positions,
 }
 
+impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> fmt::Debug
+    for Prepared<R, K, T, A, V>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Prepared")
+            .field("blocks", &self.blocks)
+            .field("rows", &self.rows)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R, K, T, A, V> {
     /// Return the one packing plan shared by all prepared numerical inputs.
     pub fn plan(&self) -> Plan {
@@ -86,7 +105,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R
         plan: Plan,
         positions: &[[f64; 3]],
         theta: f32,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         envelope.check(plan)?;
         let blocks = BlockPlan::from_checked(plan)?;
         let rows = plan.row_plan()?;
@@ -107,12 +126,10 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R
     }
 
     /// Upload the same checked rows, angles and visibility for the joint blocks.
-    pub async fn upload_joint(&self, device: &mut Device) -> io::Result<joint_v2::Request> {
+    pub async fn upload_joint(&self, device: &mut Device) -> Result<joint_v2::Request, Error> {
         let rotation = self.positions.low().iter();
         let rotation: Vec<_> = rotation.map(|v| bf16::from_bits(v.to_bits())).collect();
-        joint_v2::Request::upload(device, &self.plan(), &rotation)
-            .await
-            .map_err(io::Error::other)
+        Ok(joint_v2::Request::upload(device, &self.plan(), &rotation).await?)
     }
 
     /// Supply formatted coefficients for the same checked metadata.
@@ -152,20 +169,28 @@ pub struct BlockPlan<R, K> {
     keys: Keys<R, K>,
 }
 
+impl<R: AxisName, K: AxisName> fmt::Debug for BlockPlan<R, K> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BlockPlan")
+            .field("plan", &self.plan)
+            .field("spans", &self.spans)
+            .field("prefix", &self.prefix)
+            .field("keys", &self.keys)
+            .finish()
+    }
+}
+
 impl<R: AxisName, K: AxisName> BlockPlan<R, K> {
-    pub fn new(plan: Plan) -> io::Result<Self> {
+    pub fn new(plan: Plan) -> Result<Self, Error> {
         Envelope::<R, K>::new(plan.capacity())?;
         Self::from_checked(plan)
     }
 
-    fn from_checked(plan: Plan) -> io::Result<Self> {
+    fn from_checked(plan: Plan) -> Result<Self, Error> {
         let spans = plan.spans::<R>()?;
-        let prefix = Prefix::try_over(spans.work_rows()).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "work must consist of whole projection blocks",
-            )
-        })?;
+        let prefix = Prefix::try_over(spans.work_rows())
+            .ok_or_else(|| Error::invalid("work must consist of whole projection blocks"))?;
         let prefix = PrefixPlan::new(prefix)?;
         let keys = Keys::try_from_runs(
             0..plan.query_rows(),
@@ -198,7 +223,7 @@ impl<R: AxisName, K: AxisName> BlockPlan<R, K> {
 
     /// Upload outside the repeated block loop. Keep the returned owner through every launch
     /// borrowing it. A failed upload drops only this preparation's completed partial inputs.
-    pub async fn upload(&self, device: &mut Device) -> io::Result<BlockInputs<R, K>> {
+    pub async fn upload(&self, device: &mut Device) -> Result<BlockInputs<R, K>, Error> {
         let spans = SpanInputs::upload(device, &self.spans).await?;
         let keys = PackInputs::upload(device, &self.keys).await?;
         let blocks = PrefixInputs::upload(device, &self.prefix).await?;
@@ -223,6 +248,15 @@ pub struct Inputs<R: AxisName, K: AxisName, T, A, V> {
     pub(crate) rotation: Rotation<flash::Head, Chips, Pieces<R, PARTS>>,
     /// Attention visibility for the packed key spans.
     pub(crate) visible: flash::Visible<K, Chips>,
+}
+
+impl<R: AxisName, K: AxisName, T, A, V> fmt::Debug for Inputs<R, K, T, A, V> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Inputs")
+            .field("blocks", &self.blocks)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<R: AxisName, K: AxisName, T, A, V> Inputs<R, K, T, A, V> {
@@ -251,6 +285,15 @@ pub struct BlockInputs<R, K> {
     keys: PackInputs<Pieces<R, PARTS>, K, Chips, KEY_RUNS, { flash::MULTI_SPAN_MIN_KEYS }>,
 }
 
+impl<R, K> fmt::Debug for BlockInputs<R, K> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BlockInputs")
+            .field("blocks", &self.blocks)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
     /// Decode once at numerical entry and reuse the resulting call through the layer stack.
     /// Metadata is prepared as one unit; do not bind another request's tensor work to this call.
@@ -271,6 +314,17 @@ pub struct BlockCall<'a, R, K> {
     prefix: WorkPlan<R>,
     keys: Keys<R, K>,
     key_count: &'a flash::KeyCount<K, Chips>,
+}
+
+impl<R: AxisName, K: AxisName> fmt::Debug for BlockCall<'_, R, K> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BlockCall")
+            .field("spans", &self.spans)
+            .field("prefix", &self.prefix)
+            .field("keys", &self.keys)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
@@ -343,20 +397,14 @@ mod tests {
     #[test]
     fn preparation_refuses_capacity_mismatches_before_any_device_is_opened() {
         let source = Capacity::default().plan(77).unwrap();
-        assert_eq!(
-            BlockPlan::<Rows<9984>, Twenty>::new(source)
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            BlockPlan::<Local, Nineteen>::new(source)
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert!(matches!(
+            BlockPlan::<Rows<9984>, Twenty>::new(source),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            BlockPlan::<Local, Nineteen>::new(source),
+            Err(Error::Invalid(_))
+        ));
         let exact = Capacity::new(1202).unwrap().plan(1202).unwrap();
         let prepared = BlockPlan::<Local, Nineteen>::new(exact).unwrap();
         assert_eq!(prepared.keys().key_count(), 38912);
@@ -370,7 +418,7 @@ mod tests {
             .plan(1)
             .unwrap();
         let error = BlockPlan::<Local, Twenty>::new(source).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(matches!(error, Error::Unsupported(_)));
         assert!(error.to_string().contains("maximum text capacity 2048"));
     }
 }
@@ -386,7 +434,7 @@ mod device_tests {
     use crate::ops::normalization::AdaptiveRms;
     use crate::ops::pointwise::SwiGlu;
     use crate::ops::swiglu::{GateUp, Intermediate};
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use crate::tests::DEVICE;
     use flash::{Duo, Head, Span};
     use furiosa_opt_std::prelude::*;

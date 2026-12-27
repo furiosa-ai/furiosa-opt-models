@@ -1,7 +1,7 @@
 //! Class-conditioned DDIM generation; noise and the complete timestep schedule are caller inputs.
 use super::{Channels, Columns, Height, IN_CHANNELS, OUT_CHANNELS, SAMPLE_SIZE};
 use crate::Module;
-use crate::models::Scalar;
+use crate::models::ScalarTensor;
 use crate::{
     models::diffusion::autoencoder,
     modules::diffusion::{self, ddim},
@@ -16,10 +16,10 @@ use furiosa_opt_std::prelude::*;
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct PassCondition;
 
-impl<X, Env> Module<(X, Env, &mut ())> for PassCondition {
+impl<X> Module<X> for PassCondition {
     type Output = X;
 
-    fn forward(&self, _: &mut Device, (input, _, _): (X, Env, &mut ())) -> X {
+    fn forward(&self, _: &mut Device, input: X) -> X {
         input
     }
 }
@@ -28,10 +28,10 @@ impl<X, Env> Module<(X, Env, &mut ())> for PassCondition {
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct SelectNoise;
 
-impl<X, Y, Env> Module<((X, Y), Env, &mut ())> for SelectNoise {
+impl<X, Y> Module<(X, Y)> for SelectNoise {
     type Output = X;
 
-    fn forward(&self, _: &mut Device, ((noise, _), _, _): ((X, Y), Env, &mut ())) -> X {
+    fn forward(&self, _: &mut Device, (noise, _): (X, Y)) -> X {
         noise
     }
 }
@@ -73,17 +73,6 @@ where
     }
 }
 
-impl<I, O, Env> Module<(I, Env, &mut ())> for Decode
-where
-    Self: Module<I, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, _, _): (I, Env, &mut ())) -> O {
-        self.forward(device, input)
-    }
-}
-
 /// Three-stage convolutional decoder with a projected four-channel latent.
 pub type Decoder = autoencoder::Decoder<
     Channels<3>,
@@ -122,6 +111,6 @@ pub type PixelShape = m![
 pub type Pixels = HbmTensor<f32, m![1], PixelShape>;
 
 /// Paired prediction times, classifier-free scale, and DDIM update timestep.
-pub type Step = (([Scalar; 2], guidance::Factor), ddim::Timestep);
+pub type Step = (([ScalarTensor; 2], guidance::Factor), ddim::Timestep);
 
 axes![Training = 1000];

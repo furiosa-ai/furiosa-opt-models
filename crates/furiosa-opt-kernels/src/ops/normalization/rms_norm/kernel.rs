@@ -8,8 +8,8 @@ use super::{
     gain::{IntraGain, Learned},
     pass::{Lanes, Root, Scale, Squares},
 };
+use crate::ops::VRF;
 use crate::ops::pointwise::Flat;
-use crate::specialize::VRF;
 use crate::tensor::map::{ConstMapping, SizeOf};
 
 /// The slices a norm over `Width` in `Part` chunks reduces across.

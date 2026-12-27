@@ -5,8 +5,8 @@
 use super::*;
 use super::{channel_compute as compute, channel_down as down};
 use crate::ops::vector::{self, Quantization};
-use crate::tensor::form::fp8::{Channel, Rows as StoredRows};
 use crate::tensor::live::Live;
+use crate::tensor::quant::fp8::{Channel, ChannelScaled};
 
 type InputQuantizer<H, R> = Quantization<
     m![R % (R / 2), H % 16 / 8],
@@ -30,7 +30,7 @@ type ProductQuantizer<I, R> = Quantization<
     m![R % 4],
 >;
 
-pub type GateUpWeights<H, I, X = Hbm> = StoredRows<
+pub type GateUpWeights<H, I, X = Hbm> = ChannelScaled<
     m![H],
     m![Term, I],
     <X as Memory>::Tensor<f8e4m3, Chip, Blocked<H, I>>,
@@ -41,7 +41,7 @@ pub type Stored<H, const B: usize, const N: usize> = m![
     Panels = {N}, {Cluster<Inputs<B>>}, H / (H / 8), {Blocks<Inputs<B>>},
     H % (H / 8), {Symbol<Inputs<B>>} % {B}
 ];
-pub type DownWeights<H, I, X = Hbm> = StoredRows<
+pub type DownWeights<H, I, X = Hbm> = ChannelScaled<
     m![I],
     m![H],
     (
@@ -711,7 +711,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let weight: DownWeights<H, I> = StoredRows::new(codes, scales);
+        let weight: DownWeights<H, I> = ChannelScaled::new(codes, scales);
         let value = |input: usize| {
             if input == I::SIZE - 1 {
                 448.0
@@ -872,7 +872,7 @@ mod tests {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-        let weight: DownWeights<H, I> = StoredRows::new(codes, scales);
+        let weight: DownWeights<H, I> = ChannelScaled::new(codes, scales);
         for rows in [
             1, 8, 9, 16, 17, 24, 25, 32, 33, 129, 255, 256, 257, 497, 512,
         ] {

@@ -5,7 +5,7 @@ use super::add::Term;
 use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
 use crate::Module;
 use crate::ops::method::{Direct, Main, Target};
-use crate::ops::vector::Zip;
+use crate::ops::vector;
 use furiosa_opt_std::prelude::*;
 
 /// Above it torch's `softplus` returns its argument.
@@ -145,14 +145,16 @@ fn fp_zip<X: M, C: M, S: M, E: M>(
     b: DmTensorView<'_, f32, X, C, S, E>,
     op: FpBinaryOp,
 ) -> DmTensor<f32, X, C, S, E> {
-    main.begin_interleaved::<Term, _, _, _, _, _>(a, b)
-        .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
-        .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
-        .vector_init()
-        .vector_zip::<Term, m![{ E } / 8], m![{ E } / 4], m![{ E } % 4]>(op)
-        .vector_final()
-        .commit_trim::<m![{ E } % 8]>()
-        .commit()
+    vector::zip::<Term, m![{ E } / 8], m![{ E } / 4], m![{ E } % 4], _, _, _, _, _, _>(
+        main.begin_interleaved::<Term, _, _, _, _, _>(a, b)
+            .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
+            .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
+            .vector_init(),
+        op,
+    )
+    .vector_final()
+    .commit_trim::<m![{ E } % 8]>()
+    .commit()
 }
 
 fn bit_zip<X: M, C: M, S: M, E: M>(

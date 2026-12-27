@@ -10,19 +10,17 @@ use super::Placement;
 use super::embeddings::{Chips, EPSILON, Time, Width};
 use super::packing::{DEFAULT_GATHER_TILES, GATHER_BODY, GATHER_HEAD};
 use crate::Module;
-use crate::Named;
-use crate::modules::generic::{Collection, Layers};
+use crate::modules::generic::{Collection, Layers, Named};
 use crate::modules::parallel::{Exchanged, Gathered};
 use crate::modules::{attention, diffusion, feedforward};
 use crate::ops::attention::flash;
-use crate::ops::attention::{Attention, full, geometry};
+use crate::ops::attention::{Attention, Flash, Strategy, full, geometry};
 use crate::ops::collective::InTiles;
-use crate::ops::linear::{Linear, modulation};
+use crate::ops::linear::{Linear, grouped, modulation};
 use crate::ops::normalization::{AdaptiveRms, RmsNorm};
 use crate::ops::pointwise::{SwiGlu, add::Add, gated};
 use crate::ops::swiglu::GateUp;
-use crate::specialize::attention::{Flash, Strategy};
-use crate::tensor::form::{Weight, grouped};
+use crate::tensor::Weight;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Parallelism;
@@ -85,7 +83,7 @@ pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> =
 /// The existing projection, gain loading, residency tree and three child state slots are reused.
 /// Both normalization children must preserve their input interval. Their tile-padding contracts
 /// still apply; this wrapper neither initializes nor exposes the allocation tail.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct LiveNormalizedQkv<M>(pub M);
 
 impl<X, Q, K, V, NQ, NK, P, QN, KN, R: AxisName> Module<&X>
@@ -138,13 +136,30 @@ pub type AdaptiveNorm<W = Width, X = Hbm> =
     AdaptiveRms<W, EPSILON, Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>;
 
 /// Unroll an explicit constant range when the device compiler cannot unroll enumeration.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct UnrolledRange;
+
+impl<X, C, Ctx: Copy> Module<(X, Ctx)> for Layers<C, UnrolledRange>
+where
+    C: Collection<(X, Ctx), Output = X>,
+{
+    type Output = X;
+
+    fn forward(&self, device: &mut Device, (mut hidden, ctx): (X, Ctx)) -> X {
+        if C::COUNT > 0 {
+            #[unroll]
+            for index in 0..C::COUNT {
+                hidden = self.layers.apply(&mut *device, (hidden, ctx), index);
+            }
+        }
+        hidden
+    }
+}
 
 impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<(X, Env, &'s mut [LayerState; N])>
     for Layers<C, UnrolledRange>
 where
-    C: Collection<X, Env, &'s mut LayerState, Output = X>,
+    C: Collection<(X, Env, &'s mut LayerState), Output = X>,
 {
     type Output = X;
 
@@ -161,7 +176,7 @@ where
                 // The explicit constant range is the device compiler's unroll boundary. The
                 // iterator lends disjoint state slots for the full call lifetime.
                 let slot = slots.next().expect("one state slot for each layer");
-                hidden = self.layers.apply(&mut *device, env, slot, hidden, index);
+                hidden = self.layers.apply(&mut *device, (hidden, env, slot), index);
             }
         }
         hidden
@@ -169,7 +184,7 @@ where
 }
 
 /// Refiner layer stack followed by its final normalization.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct RefinerStack<Blocks, FinalNorm>(pub Blocks, pub FinalNorm);
 
 impl<Args, Y, Z, Blocks, FinalNorm> Module<Args> for RefinerStack<Blocks, FinalNorm>
@@ -186,7 +201,7 @@ where
 }
 
 /// Pre-norm attention and feed-forward residuals with `norm1`/`attn`/`norm2`/`mlp` weights.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct RefinerBlock<Attention, FeedForward, Norm, Add> {
     pub norm1: Norm,
     pub attn: Attention,
@@ -196,26 +211,20 @@ pub struct RefinerBlock<Attention, FeedForward, Norm, Add> {
     pub mlp_add: Add,
 }
 
-impl<'s, X, N1, A, H, N2, F, O, AttentionState, Attention, FeedForward, Norm, Add, Env>
-    Module<(X, Env, &'s mut AttentionState)> for RefinerBlock<Attention, FeedForward, Norm, Add>
+impl<X, N1, A, H, N2, F, O, Attention, FeedForward, Norm, Add, Ctx> Module<(X, Ctx)>
+    for RefinerBlock<Attention, FeedForward, Norm, Add>
 where
     Norm: for<'x> Module<&'x X, Output = N1> + for<'h> Module<&'h H, Output = N2>,
-    Attention: for<'y> Module<(&'y N1, Env, &'s mut AttentionState), Output = A>,
+    Attention: for<'y> Module<(&'y N1, Ctx), Output = A>,
     FeedForward: for<'y> Module<&'y N2, Output = F>,
     Add: for<'x, 'a> Module<(&'x X, &'a A), Output = H>
         + for<'h, 'f> Module<(&'h H, &'f F), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, env, attention): (X, Env, &'s mut AttentionState),
-    ) -> O {
+    fn forward(&self, device: &mut Device, (input, ctx): (X, Ctx)) -> O {
         let normalized = self.norm1.forward(&mut *device, &input);
-        let branch = self
-            .attn
-            .forward(&mut *device, (&normalized, env, attention));
+        let branch = self.attn.forward(&mut *device, (&normalized, ctx));
         let hidden = self.attention_add.forward(&mut *device, (&input, &branch));
         let normalized = self.norm2.forward(&mut *device, &hidden);
         let branch = self.mlp.forward(&mut *device, &normalized);
@@ -224,7 +233,7 @@ where
 }
 
 /// Drops unused attention positions before delegating to the QKV projection.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, Debug, DeviceSend)]
 pub struct Unpositioned<Qkv>(pub Qkv);
 
 impl<X, P, O, Qkv> Module<(X, P)> for Unpositioned<Qkv>
@@ -302,12 +311,7 @@ pub type Norm<W = Width, X = Hbm, P = Placement> = RmsNorm<
 >;
 
 /// Linear projection with K-grouped weights.
-pub type GroupedLinear<I, O, X = Hbm> = Linear<
-    I,
-    O,
-    Chips,
-    grouped::Grouped<I, O, Chips, <X as Memory>::Tensor<bf16, Chips, grouped::Layout<I, O>>>,
->;
+pub type GroupedLinear<I, O, X = Hbm> = Linear<I, O, Chips, grouped::Grouped<I, O, Chips, X>>;
 
 pub type Dense<I, O, X = Hbm, P = Placement> =
     Linear<I, O, ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![O, I]>>;

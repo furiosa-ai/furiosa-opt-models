@@ -19,7 +19,7 @@ use furiosa_opt_std::prelude::{AxisName, Device, DeviceSend};
 /// boundary and preserve the interval through the composition.
 ///
 /// Loading and residency preserve the wrapped child's existing names and leaf identities.
-#[derive(Clone, Copy, DeviceSend)]
+#[derive(Clone, Copy, Debug, DeviceSend)]
 pub struct Prefix<M>(pub M);
 
 impl<'i, 'p, T, Y, Z, O, R: AxisName, B: AxisName, Up, Activation, Down, E>

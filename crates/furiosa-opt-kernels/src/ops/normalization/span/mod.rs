@@ -1,8 +1,8 @@
 use furiosa_opt_std::prelude::*;
 
+use super::tiling::{capacity, last};
 use crate::Module;
 use crate::ops::normalization::{FeatureSlices, Offset, Part, Squares};
-use crate::specialize::normalization::{capacity, last};
 use crate::tensor::{axis::Rows, live::Live, parallel::Chip};
 
 pub(crate) use residency::Selection;
@@ -205,7 +205,7 @@ mod tests {
     use crate::ops::normalization::tests::random;
     use crate::ops::normalization::{Blocked, EPSILON, RmsNorm};
     use crate::ops::pointwise::add::Add;
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use crate::tensor::live::tests::count;
     use crate::tensor::live::{Fill, Spill};
     use crate::tensor::scalar::Value;

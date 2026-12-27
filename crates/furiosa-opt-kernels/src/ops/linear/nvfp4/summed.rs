@@ -4,20 +4,18 @@
 //! E4M3 scale, adds a row's blocks, divides by the tensor scale and adds the slices that hold parts
 //! of the row. The live rows of a launch through such a weight are a todo.
 //!
-//! - A row splits into the input parts [`contraction::summed_parts`] derives, each in a slice.
-//! - Each cluster keeps half of the outputs in the blocks [`contraction::summed_blocks`] derives, a
+//! - A row splits into the input parts [`tiling::summed_parts`] derives, each in a slice.
+//! - Each cluster keeps half of the outputs in the blocks [`tiling::summed_blocks`] derives, a
 //!   block's parts in adjacent slices; the slices no block fills idle.
 
 use super::Vector;
 use crate::Module;
+use crate::ops::SLICES;
+use crate::ops::linear::tiling::{self, SUMMED};
 use crate::ops::normalization::Spread;
-use crate::specialize::{
-    SLICES,
-    contraction::{self, SUMMED},
-};
-use crate::tensor::form::BlockScaled;
-use crate::tensor::form::nvfp4::{Held, Scale, Scales, Summed, W4A16};
 use crate::tensor::memory::Memory;
+use crate::tensor::quant::BlockScaled;
+use crate::tensor::quant::nvfp4::{Held, Scale, Scales, Summed, W4A16};
 use crate::tensor::{live::Live, parallel::Chip, scalar};
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
@@ -28,7 +26,7 @@ struct Parts<I>(std::marker::PhantomData<I>);
 
 impl<I: AxisName> AxisName for Parts<I> {
     const NAME: Ident = Ident::new("Parts");
-    const SIZE: usize = contraction::summed_parts(I::SIZE);
+    const SIZE: usize = tiling::summed_parts(I::SIZE);
 }
 
 /// Blocks each cluster keeps.
@@ -37,7 +35,7 @@ struct Blocks<I, O>(std::marker::PhantomData<(I, O)>);
 
 impl<I: AxisName, O: AxisName> AxisName for Blocks<I, O> {
     const NAME: Ident = Ident::new("Blocks");
-    const SIZE: usize = contraction::summed_blocks(I::SIZE, O::SIZE);
+    const SIZE: usize = tiling::summed_blocks(I::SIZE, O::SIZE);
 }
 
 /// Slices of a block's span no part fills, so the blocks span a cluster's slices.
@@ -74,11 +72,11 @@ type Part<I> = m![I % (I / ({ Ways<I> }))];
 type Elements<I, O> = m![O % ({ Block<I, O> }) = { SUMMED }];
 
 /// One contiguous BF16 row through a weight under the summed contract.
-impl<I: AxisName, O: AxisName, K, V, Y: Memory> Module<&Vector<I>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, K, V>
+impl<I: AxisName, O: AxisName, X: Memory, Y: Memory> Module<&Vector<I>>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
 {
     type Output = Vector<O>;
@@ -86,18 +84,18 @@ where
     /// The codes decode to BF16 straight into the contraction, and the scales apply to the block
     /// sums, so no tile is restored.
     fn forward(&self, device: &mut Device, input: &Vector<I>) -> Self::Output {
-        let global: &Scale = self.contract.global.borrow();
+        let global: &Scale = self.contract.scale.borrow();
         project(device, self.codes(), self.scales(), global, input.view())
     }
 }
 
 /// The live rows of a launch in HBM through a weight under the summed contract, into HBM.
-impl<I: AxisName, O: AxisName, R: AxisName, K, V, Y: Memory>
+impl<I: AxisName, O: AxisName, R: AxisName, X: Memory, Y: Memory>
     Module<(Live<(), R>, &HbmTensor<bf16, Chip, m![R, I]>)>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, K, V>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
 {
     type Output = HbmTensor<bf16, Chip, m![R, O]>;
@@ -113,12 +111,12 @@ where
 
 /// The live rows of a launch on chip through a weight under the summed contract, into the feature
 /// slices the next projection reads.
-impl<'x, I: AxisName, O: AxisName, R: AxisName, C: M, S: M, F: M, K, V, Y: Memory>
+impl<'x, I: AxisName, O: AxisName, R: AxisName, C: M, S: M, F: M, X: Memory, Y: Memory>
     Module<&'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, K, V>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
 {
     type Output = Live<Spread<O, R>, R>;
@@ -219,10 +217,9 @@ fn project<I: AxisName, O: AxisName>(
 #[cfg(test)]
 mod tests {
     use crate::Module;
-    use crate::tensor::form::BlockScaled;
-    use crate::tensor::form::nvfp4::{Scales, Summed, W4A16};
     use crate::tensor::parallel::Chip;
-    use core::marker::PhantomData;
+    use crate::tensor::quant::BlockScaled;
+    use crate::tensor::quant::nvfp4::{Scales, Summed, W4A16};
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::iter;
@@ -283,24 +280,23 @@ mod tests {
                     .sum()
             })
             .collect();
-        let linear: Coded<I, O> = BlockScaled {
-            weight: HostTensor::<f4e2m1, m![O, I]>::from_vec(codes)
+        let linear = Coded::<I, O>::new(
+            HostTensor::<f4e2m1, m![O, I]>::from_vec(codes)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            weight_scale: HostTensor::<f8e4m3, Scales<I, O>>::from_vec(scales)
+            HostTensor::<f8e4m3, Scales<I, O>>::from_vec(scales)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            contract: Summed {
-                input: W4A16,
-                global: HostTensor::<f32, m![1 # 8]>::from_vec(iter::once(global).chain([0.0; 7]))
+            Summed::new(
+                W4A16,
+                HostTensor::<f32, m![1 # 8]>::from_vec(iter::once(global).chain([0.0; 7]))
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap(),
-            },
-            shape: PhantomData,
-        };
+            ),
+        );
         let input = HostTensor::<bf16, m![I]>::from_vec(row)
             .to_hbm(&mut device.pdma)
             .await
@@ -338,7 +334,7 @@ mod tests {
     /// and one that 256 split takes every slice.
     #[test]
     fn derives_the_widest_tiling() {
-        use crate::specialize::contraction::{summed_blocks, summed_parts};
+        use crate::ops::linear::tiling::{summed_blocks, summed_parts};
         let tiling = |i, o| (summed_parts(i), summed_blocks(i, o));
         assert_eq!(tiling(3840, 15360), (1, 128));
         assert_eq!(tiling(15360, 3840), (4, 32));

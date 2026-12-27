@@ -5,13 +5,22 @@ use super::{
     self as text,
     launch::{ChunkRows, KeyPanel, Tokens},
 };
-use crate::tensor::{mapping::Packet, memory::alias};
+use crate::{Error, tensor::mapping::Packet};
 use furiosa_opt_std::prelude::*;
-use std::io;
+use std::fmt;
 
 pub struct Prepared {
     image: Vec<u8>,
     rows: usize,
+}
+
+impl fmt::Debug for Prepared {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Prepared")
+            .field("rows", &self.rows)
+            .finish_non_exhaustive()
+    }
 }
 
 const WORD: usize = size_of::<i32>();
@@ -22,7 +31,7 @@ impl Prepared {
     /// The fixed allocation for prompt metadata, including padding for a full panel.
     pub const IMAGE_BYTES: usize = BYTES;
 
-    pub fn new(tokens: &[i32], capacity: usize) -> io::Result<Self> {
+    pub fn new(tokens: &[i32], capacity: usize) -> Result<Self, Error> {
         let rows = tokens.len();
         if !(1..=DEFAULT_MAX_TEXT).contains(&capacity)
             || !(1..=capacity).contains(&rows)
@@ -47,18 +56,17 @@ impl Prepared {
     }
 
     /// Bind the launch operands after uploading this prompt's image.
-    pub fn bind(self, storage: &HbmBuffer) -> io::Result<(usize, Tokens)> {
+    pub fn bind(self, storage: &HbmBuffer) -> Result<(usize, Tokens), Error> {
         let tokens = Tokens {
-            blocks: alias(storage, 0..WORD)?,
-            ids: alias(storage, IDS..Self::IMAGE_BYTES)?,
+            blocks: HbmTensor::try_from(storage.alias(0..WORD)?)?,
+            ids: HbmTensor::try_from(storage.alias(IDS..Self::IMAGE_BYTES)?)?,
         };
         Ok((self.rows, tokens))
     }
 }
 
-fn invalid_tokens() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
+fn invalid_tokens() -> Error {
+    Error::invalid(
         "H3 text requires nonempty in-vocabulary tokens within its configured capacity (at most 2048)",
     )
 }
@@ -108,7 +116,7 @@ mod tests {
             let error = Prepared::new(&tokens, capacity)
                 .err()
                 .expect("invalid text accepted");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(matches!(error, Error::Invalid(_)));
         }
     }
 }

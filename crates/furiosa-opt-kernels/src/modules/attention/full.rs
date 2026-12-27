@@ -31,24 +31,6 @@ where
     }
 }
 
-impl<'e, X, P: Copy, R: Copy, Q, K, V, Y, Z, Qkv, Attend, Project>
-    Module<(&X, &'e Context<P, (), R>, &mut ())> for Full<Qkv, Attend, Project>
-where
-    Qkv: for<'x> Module<(&'x X, P), Output = (Q, K, V)>,
-    Attend: for<'b> Module<(&'b Q, &'b K, &'b V, R), Output = Y>,
-    Project: for<'x> Module<&'x Y, Output = Z>,
-{
-    type Output = Z;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, context, _): (&X, &'e Context<P, (), R>, &mut ()),
-    ) -> Z {
-        self.forward(device, (input, context))
-    }
-}
-
 /// Without a context the attend reads Q/K/V alone.
 impl<X, Q, K, V, Y, Z, Qkv, Attend, Project> Module<&X> for Full<Qkv, Attend, Project>
 where
@@ -62,20 +44,6 @@ where
         let (query, keys, values) = self.qkv.forward(&mut *device, input);
         let hidden = self.attend.forward(&mut *device, (&query, &keys, &values));
         self.output.forward(device, &hidden)
-    }
-}
-
-impl<X, Q, K, V, Y, Z, Qkv, Attend, Project> Module<(&X, (), &mut ())>
-    for Full<Qkv, Attend, Project>
-where
-    Qkv: for<'x> Module<&'x X, Output = (Q, K, V)>,
-    Attend: for<'b> Module<(&'b Q, &'b K, &'b V), Output = Y>,
-    Project: for<'x> Module<&'x Y, Output = Z>,
-{
-    type Output = Z;
-
-    fn forward(&self, device: &mut Device, (input, (), _): (&X, (), &mut ())) -> Z {
-        self.forward(device, input)
     }
 }
 
@@ -98,22 +66,5 @@ where
         let (query, keys, values) = self.qkv.forward(&mut *device, (input, context.positions));
         self.attend
             .forward(device, (&query, &keys, &values, context.read))
-    }
-}
-
-impl<'e, X, P: Copy, R: Copy, Q, K, V, Y, Qkv, Attend> Module<(&X, &'e Context<P, (), R>, &mut ())>
-    for Unprojected<Qkv, Attend>
-where
-    Qkv: for<'x> Module<(&'x X, P), Output = (Q, K, V)>,
-    Attend: for<'b> Module<(&'b Q, &'b K, &'b V, R), Output = Y>,
-{
-    type Output = Y;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, context, _): (&X, &'e Context<P, (), R>, &mut ()),
-    ) -> Y {
-        self.forward(device, (input, context))
     }
 }

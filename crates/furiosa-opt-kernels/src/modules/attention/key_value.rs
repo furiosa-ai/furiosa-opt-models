@@ -22,6 +22,7 @@ use crate::tensor::scalar::Value;
 use crate::tensor::{live::Live, parallel::Chip};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
+use std::fmt;
 use std::marker::PhantomData;
 
 /// Logical history operands, a copy on each chip of `Chips`; extents name segments, stored blocks
@@ -32,6 +33,19 @@ pub struct History<Segments: AxisName, Blocks: AxisName, Selected: AxisName, Chi
     pub blocks: HbmTensor<i32, Chips, m![Blocks]>,
     pub selected: HbmTensor<i32, Chips, m![Selected]>,
     pub extents: HbmTensor<i32, Chips, m![3]>,
+}
+
+impl<Segments: AxisName, Blocks: AxisName, Selected: AxisName, Chips: M> fmt::Debug
+    for History<Segments, Blocks, Selected, Chips>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("History")
+            .field("segments", &self.segments)
+            .field("blocks", &self.blocks)
+            .field("selected", &self.selected)
+            .field("extents", &self.extents)
+            .finish()
+    }
 }
 
 /// One attention geometry's context of a one-row step, prepared from the step's compact history.
@@ -169,7 +183,6 @@ pub struct Paging<
     X: Memory = Hbm,
     Chips: M + 'static = Chip,
     Rotated: AxisName = Head,
-    Layer = (),
 > {
     /// The frequency of each coordinate, on every row.
     pub frequencies: X::Tensor<f32, Chips, m![Rows, Rotated]>,
@@ -185,7 +198,7 @@ pub struct Paging<
     pub zeros: X::Tensor<i32, Chips, m![Rows]>,
     /// The middle of each window slot, `t + 1/2`, on every row.
     pub slots: X::Tensor<f32, Chips, m![Rows, Cache]>,
-    pub shape: PhantomData<fn() -> (Heads, Head, D, Layer)>,
+    pub shape: PhantomData<fn() -> (Heads, Head, D)>,
 }
 
 /// The multi-row paged context of a step: the derive recipe's logical rows, then this geometry's
@@ -202,9 +215,8 @@ impl<
     X: Memory,
     Chips: M + 'static,
     Rotated: AxisName,
-    Layer,
 > Module<(Live<(), Rows>, &mut (A, History<Rows, B, K, Chips>))>
-    for Preparation<Rows, Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>, Chips, X>
+    for Preparation<Rows, Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated>, Chips, X>
 where
     Heads: AxisName,
     Head: AxisName,
@@ -218,7 +230,7 @@ where
             ),
             Output = Logical<Rows, Chips>,
         >,
-    Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>: for<'l, 'h> Module<
+    Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated>: for<'l, 'h> Module<
             (
                 Live<(), Rows>,
                 (&'l Logical<Rows, Chips>, &'h History<Rows, B, K, Chips>),
@@ -268,7 +280,6 @@ impl<
     W,
     Chips: M + 'static,
     Rotated: AxisName,
-    Layer,
 >
     Module<(
         Live<(), Rows>,
@@ -279,8 +290,7 @@ impl<
                 &'x paged::Work<S, Heads, G, Head, Waves, W>,
             ),
         ),
-    )>
-    for Preparation<Rows, Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>, Chips, X>
+    )> for Preparation<Rows, Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated>, Chips, X>
 where
     Heads: AxisName,
     Head: AxisName,
@@ -355,12 +365,11 @@ impl<
     X: Memory,
     Chips: M + 'static,
     Rotated: AxisName,
-    Layer,
 >
     Module<(
         Live<(), Rows>,
         (&Logical<Rows, Chips>, &History<G, B, K, Chips>),
-    )> for Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>
+    )> for Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated>
 where
     Heads: AxisName,
     Head: AxisName,

@@ -7,12 +7,8 @@ use crate::ops::linear::Groups;
 use crate::ops::normalization::span::Owned;
 use crate::ops::normalization::{Blocked, Chunk, Spread};
 use crate::ops::pointwise::{Float, add::Add};
-use crate::specialize::index::{
-    FEATURES,
-    embedding::{BLOCK, REST, SPAN},
-};
-use crate::tensor::form::Weight;
-use crate::tensor::mapping::{self, Clusters, Packets, Rows as Layout};
+use crate::tensor::Weight;
+use crate::tensor::mapping::{self, Clusters, Packets, RowGroups as Layout};
 use crate::tensor::parallel::Chip;
 use crate::tensor::{
     axis::{self, Lanes},
@@ -21,6 +17,19 @@ use crate::tensor::{
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
+
+/// Features one gather moves of a row: 16 divides it and it divides 4096 = 256 * 16, so a tile
+/// fills 32 slices and `Hidden / FEATURES` gathers cover any such width.
+const FEATURES: usize = 512;
+
+/// Rows of a gather of whole rows, one DMA element a row.
+const SPAN: usize = 512;
+
+/// Rows of a gather of feature tiles.
+const BLOCK: usize = 128;
+
+/// Rows of the last gather of feature tiles.
+const REST: usize = 8;
 
 /// The ids of `Rows` tokens, a packet of eight per row group as the DMA moves them; the lanes past
 /// `Rows` are ignored.
@@ -494,10 +503,10 @@ mod tests {
 
     use crate::Module;
     use crate::ops::normalization::{Blocked, RowMajor};
+    use crate::tensor::Weight;
     use crate::tensor::axis::{Eight, Single, Sixteen};
-    use crate::tensor::form::Weight;
     use crate::tensor::live::Live;
-    use crate::tensor::parallel::{Parallelism, Replicated};
+    use crate::tensor::parallel::{Parallel, Parallelism};
     use crate::tensor::{live::tests::count, scalar::Value};
 
     use super::{Embedding, Ids};
@@ -509,7 +518,7 @@ mod tests {
 
     type Chip = m![1];
 
-    type Two = <Replicated<2> as Parallelism>::Chip;
+    type Two = <Parallel<2> as Parallelism>::Chip;
 
     axes![Model = 4096];
 

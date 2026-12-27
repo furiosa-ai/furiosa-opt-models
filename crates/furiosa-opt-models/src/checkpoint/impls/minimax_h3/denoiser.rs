@@ -1,12 +1,16 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for denoiser,
-//! embedding, transformer, and text projection wrappers.
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
+//! denoiser, embedding, transformer, and text projection wrappers.
 
-use furiosa_opt_kernels::tensor::memory::Memory;
-use std::marker::PhantomData;
+use std::borrow::Cow;
+use std::sync::Arc;
 
-use furiosa_opt_kernels::Named;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, TiedHeads, WithSpans};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::joint_v2::mapping::{
+    AdalnLayout, Chip, DownLayout, FullMod, Head, HeadNormLayout, NormLayout, OutLayout, QkvLayout,
+    TimeFeatures, UpLayout, Width,
+};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::joint_v2::{BlockWeights, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::text::{
     BlockedHeadProjection, DeferredQkv,
 };
@@ -14,109 +18,29 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
     LiveNormalizedQkv, Prefix, RefinerBlock, RefinerStack, Unpositioned, UnrolledRange,
 };
 use furiosa_opt_kernels::modules::diffusion::PairedHead;
+use furiosa_opt_kernels::modules::generic::Named;
 use furiosa_opt_kernels::tensor::mapping::Reshape;
+use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_std::prelude::*;
 
-use crate::checkpoint::{
-    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
-};
+use crate::Error;
+use crate::checkpoint::view::StoredEntry;
+use crate::checkpoint::{Checkpoint, Children, Load, Loader};
+use crate::tensor::{Lazy, Source};
 
-// Model
-
-impl<E: Load, R: Load, B: Load, H: Load> Load for Model<E, R, B, H> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let embeddings = children.ask(l.field("embeddings", "", E::load))?;
-            let refiner = children.ask(l.field("refiner", "token_refiner", R::load))?;
-            let blocks = children.ask(l.field("blocks", "blocks", B::load))?;
-            let heads = children.ask(l.field("heads", "", H::load))?;
-            let node = match (embeddings, refiner, blocks, heads) {
-                (Some(embeddings), Some(refiner), Some(blocks), Some(heads)) => Some(Self {
-                    embeddings,
-                    refiner,
-                    blocks,
-                    heads,
-                }),
-                _ => None,
-            };
-            children.node(node)
-        })
-    }
-}
-
-impl<E: Tree, R: Tree, B: Tree, H: Tree> Tree for Model<E, R, B, H> {
-    type In<X: Memory> = Model<E::In<X>, R::In<X>, B::In<X>, H::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let embeddings = path.push("embeddings", |p| {
-            E::map::<From, To, O>(&from.embeddings, op, p)
-        })?;
-        let refiner = path.push("refiner", |p| R::map::<From, To, O>(&from.refiner, op, p))?;
-        let blocks = path.push("blocks", |p| B::map::<From, To, O>(&from.blocks, op, p))?;
-        let heads = path.push("heads", |p| H::map::<From, To, O>(&from.heads, op, p))?;
-        Ok(Model {
-            embeddings,
-            refiner,
-            blocks,
-            heads,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let embeddings = path.push("embeddings", |p| {
-            E::zip::<Base, Patch, Out, O>(&base.embeddings, &patch.embeddings, op, p)
-        })?;
-        let refiner = path.push("refiner", |p| {
-            R::zip::<Base, Patch, Out, O>(&base.refiner, &patch.refiner, op, p)
-        })?;
-        let blocks = path.push("blocks", |p| {
-            B::zip::<Base, Patch, Out, O>(&base.blocks, &patch.blocks, op, p)
-        })?;
-        let heads = path.push("heads", |p| {
-            H::zip::<Base, Patch, Out, O>(&base.heads, &patch.heads, op, p)
-        })?;
-        Ok(Model {
-            embeddings,
-            refiner,
-            blocks,
-            heads,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("embeddings", |p| {
-            E::overwrite::<Target, Patch, O>(&mut target.embeddings, &patch.embeddings, op, p)
-        })?;
-        path.push("refiner", |p| {
-            R::overwrite::<Target, Patch, O>(&mut target.refiner, &patch.refiner, op, p)
-        })?;
-        path.push("blocks", |p| {
-            B::overwrite::<Target, Patch, O>(&mut target.blocks, &patch.blocks, op, p)
-        })?;
-        path.push("heads", |p| {
-            H::overwrite::<Target, Patch, O>(&mut target.heads, &patch.heads, op, p)
-        })
+parameters! {
+    Model<E, R, B, H> {
+        embeddings: E = "",
+        refiner: R = "token_refiner",
+        blocks: B,
+        heads: H = "",
     }
 }
 
 // TiedHeads
 
 impl<V: Load, A: Load> Load for TiedHeads<Named<"final_layer", PairedHead<V, A>>> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("final_layer", "final_layer", |l| {
                 // Both heads read these checkpoint subtrees at the same physical prefix.
@@ -133,608 +57,236 @@ impl<V: Load, A: Load> Load for TiedHeads<Named<"final_layer", PairedHead<V, A>>
     }
 }
 
-impl<T: Tree> Tree for TiedHeads<T> {
-    type In<X: Memory> = TiedHeads<T::In<X>>;
+leaves! {
+    TiedHeads<T> { 0 as "": T }
+}
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        T::map::<From, To, O>(&from.0, op, path).map(TiedHeads)
+// BlockWeights
+
+const ATTENDED: usize = 7168;
+const INTERMEDIATE: usize = 14336;
+
+/// A joint block's tensors as its checkpoint stores them, `[outputs, inputs]`.
+const STORED: [(&str, &[usize]); 10] = [
+    (
+        "adaln_proj.linear.weight",
+        &[FullMod::SIZE, TimeFeatures::SIZE],
+    ),
+    ("adaln_proj.linear.bias", &[FullMod::SIZE]),
+    ("norm1.weight", &[Width::SIZE]),
+    ("norm2.weight", &[Width::SIZE]),
+    ("attn.qkv_proj.weight", &[3 * ATTENDED, Width::SIZE]),
+    ("attn.q_norm.weight", &[Head::SIZE]),
+    ("attn.k_norm.weight", &[Head::SIZE]),
+    ("attn.out_proj.weight", &[Width::SIZE, ATTENDED]),
+    ("mlp.fc1.weight", &[2 * INTERMEDIATE, Width::SIZE]),
+    ("mlp.fc2.weight", &[Width::SIZE, INTERMEDIATE]),
+];
+
+/// A stored BF16 tensor, read when a leaf that takes from it is packed.
+struct Stored {
+    name: String,
+    entry: Box<dyn StoredEntry>,
+}
+
+impl Stored {
+    fn find(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Arc<Self>, Error> {
+        let (name, (dtype, stored)) = loader.header()?;
+        Checkpoint::admit_bf16(dtype, &name)?;
+        if stored != shape {
+            return Err(Error::InvalidData {
+                name,
+                reason: format!("expected shape {shape:?}, stored as {stored:?}"),
+            });
+        }
+        let entry = loader.stored(&name);
+        Ok(Arc::new(Self { name, entry }))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        T::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, path).map(TiedHeads)
+    fn read<T>(&self, take: impl FnOnce(&[bf16]) -> T) -> Result<T, Error> {
+        let view = self.entry.view(&self.name)?;
+        let bytes = Checkpoint::bf16(&view, &self.name)?;
+        // SAFETY: every bit pattern is a BF16, a transparent `u16`.
+        let values = match unsafe { bytes.align_to::<bf16>() } {
+            ([], values, []) => Cow::Borrowed(values),
+            _ => Cow::Owned(
+                bytes
+                    .chunks_exact(2)
+                    .map(|bits| bf16::from_bits(u16::from_le_bytes([bits[0], bits[1]])))
+                    .collect(),
+            ),
+        };
+        Ok(take(&values))
     }
 
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        T::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
+    /// The leaf that `pack` lays this tensor out as.
+    fn leaf<E: M + 'static>(
+        self: &Arc<Self>,
+        pack: impl Fn(&[bf16]) -> HostTensor<bf16, m![{ Chip }, { E }]> + Send + Sync + 'static,
+    ) -> Source<bf16, Chip, E> {
+        let stored = Arc::clone(self);
+        Source::new(move || stored.read(&pack))
     }
 }
 
-// WithSpans
-
-impl<M: Load> Load for WithSpans<M> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| l.field("0", "", M::load).map(Self))
-    }
-}
-
-impl<M: Tree> Tree for WithSpans<M> {
-    type In<X: Memory> = WithSpans<M::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        M::map::<From, To, O>(&from.0, op, path).map(WithSpans)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        M::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, path).map(WithSpans)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        M::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
-    }
-}
-
-// Embeddings
-
-impl<Text: Load, Video: Load, Audio: Load, Time: Load> Load
-    for Embeddings<Text, Video, Audio, Time>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+/// Every leaf is packed from the mapped checkpoint on its own, when a later stage takes it.
+impl Load for BlockWeights<Lazy> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let text = children.ask(l.field("text", "condition_proj", Text::load))?;
-            let video = children.ask(l.field("video", "video_patch_proj", Video::load))?;
-            let audio = children.ask(l.field("audio", "audio_patch_proj", Audio::load))?;
-            let time = children.ask(l.field("time", "time_embedder", Time::load))?;
-            let node = match (text, video, audio, time) {
-                (Some(text), Some(video), Some(audio), Some(time)) => Some(Self {
-                    text,
-                    video,
-                    audio,
-                    time,
+            let stored = STORED
+                .iter()
+                .map(|(name, shape)| children.ask(l.field(name, name, |l| Stored::find(l, shape))))
+                .collect::<Result<Vec<_>, _>>()?;
+            let stored = children.node(stored.into_iter().collect::<Option<Vec<_>>>())?;
+            let [
+                adaln,
+                bias,
+                norm1,
+                norm2,
+                qkv,
+                q_norm,
+                k_norm,
+                out_proj,
+                fc1,
+                fc2,
+            ] = <[Arc<Stored>; STORED.len()]>::try_from(stored)
+                .ok()
+                .expect("one tensor per name");
+            Ok(Self {
+                adaln: Source::new(move || {
+                    bias.read(|bias| adaln.read(|weight| host::pack_adaln(weight, bias)))?
                 }),
-                _ => None,
-            };
-            children.node(node)
-        })
-    }
-}
-
-impl<Text: Tree, Video: Tree, Audio: Tree, Time: Tree> Tree
-    for Embeddings<Text, Video, Audio, Time>
-{
-    type In<X: Memory> = Embeddings<Text::In<X>, Video::In<X>, Audio::In<X>, Time::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let text = path.push("text", |p| Text::map::<From, To, O>(&from.text, op, p))?;
-        let video = path.push("video", |p| Video::map::<From, To, O>(&from.video, op, p))?;
-        let audio = path.push("audio", |p| Audio::map::<From, To, O>(&from.audio, op, p))?;
-        let time = path.push("time", |p| Time::map::<From, To, O>(&from.time, op, p))?;
-        Ok(Embeddings {
-            text,
-            video,
-            audio,
-            time,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let text = path.push("text", |p| {
-            Text::zip::<Base, Patch, Out, O>(&base.text, &patch.text, op, p)
-        })?;
-        let video = path.push("video", |p| {
-            Video::zip::<Base, Patch, Out, O>(&base.video, &patch.video, op, p)
-        })?;
-        let audio = path.push("audio", |p| {
-            Audio::zip::<Base, Patch, Out, O>(&base.audio, &patch.audio, op, p)
-        })?;
-        let time = path.push("time", |p| {
-            Time::zip::<Base, Patch, Out, O>(&base.time, &patch.time, op, p)
-        })?;
-        Ok(Embeddings {
-            text,
-            video,
-            audio,
-            time,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("text", |p| {
-            Text::overwrite::<Target, Patch, O>(&mut target.text, &patch.text, op, p)
-        })?;
-        path.push("video", |p| {
-            Video::overwrite::<Target, Patch, O>(&mut target.video, &patch.video, op, p)
-        })?;
-        path.push("audio", |p| {
-            Audio::overwrite::<Target, Patch, O>(&mut target.audio, &patch.audio, op, p)
-        })?;
-        path.push("time", |p| {
-            Time::overwrite::<Target, Patch, O>(&mut target.time, &patch.time, op, p)
-        })
-    }
-}
-
-// LiveNormalizedQkv
-
-impl<M: Load> Load for LiveNormalizedQkv<M> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| l.field("0", "", M::load).map(Self))
-    }
-}
-
-impl<M: Tree> Tree for LiveNormalizedQkv<M> {
-    type In<X: Memory> = LiveNormalizedQkv<M::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        M::map::<From, To, O>(&from.0, op, path).map(LiveNormalizedQkv)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        M::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, path).map(LiveNormalizedQkv)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        M::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
-    }
-}
-
-// RefinerStack
-
-impl<Blocks: Load, FinalNorm: Load> Load for RefinerStack<Blocks, FinalNorm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let blocks = children.ask(l.field("0", "", Blocks::load))?;
-            let final_norm = children.ask(l.field("1", "", FinalNorm::load))?;
-            children
-                .node(blocks.zip(final_norm))
-                .map(|(blocks, final_norm)| Self(blocks, final_norm))
-        })
-    }
-}
-
-impl<Blocks: Tree, FinalNorm: Tree> Tree for RefinerStack<Blocks, FinalNorm> {
-    type In<X: Memory> = RefinerStack<Blocks::In<X>, FinalNorm::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let blocks = path.push("0", |p| Blocks::map::<From, To, O>(&from.0, op, p))?;
-        let final_norm = path.push("1", |p| FinalNorm::map::<From, To, O>(&from.1, op, p))?;
-        Ok(RefinerStack(blocks, final_norm))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let blocks = path.push("0", |p| {
-            Blocks::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, p)
-        })?;
-        let final_norm = path.push("1", |p| {
-            FinalNorm::zip::<Base, Patch, Out, O>(&base.1, &patch.1, op, p)
-        })?;
-        Ok(RefinerStack(blocks, final_norm))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("0", |p| {
-            Blocks::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })?;
-        path.push("1", |p| {
-            FinalNorm::overwrite::<Target, Patch, O>(&mut target.1, &patch.1, op, p)
-        })
-    }
-}
-
-// RefinerBlock
-
-impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
-    for RefinerBlock<Attention, FeedForward, Norm, Add>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let norm1 = children.ask(l.field("norm1", "norm1", Norm::load))?;
-            let attn = children.ask(l.field("attn", "attn", Attention::load))?;
-            let attention_add = children.ask(l.field("attention_add", "", Add::load))?;
-            let norm2 = children.ask(l.field("norm2", "norm2", Norm::load))?;
-            let mlp = children.ask(l.field("mlp", "mlp", FeedForward::load))?;
-            let mlp_add = children.ask(l.field("mlp_add", "", Add::load))?;
-            let node = match (norm1, attn, attention_add, norm2, mlp, mlp_add) {
-                (
-                    Some(norm1),
-                    Some(attn),
-                    Some(attention_add),
-                    Some(norm2),
-                    Some(mlp),
-                    Some(mlp_add),
-                ) => Some(Self {
-                    norm1,
-                    attn,
-                    attention_add,
-                    norm2,
-                    mlp,
-                    mlp_add,
+                norm1: norm1.leaf(host::pack_norm),
+                qkv_proj: qkv.leaf(host::pack_qkv),
+                qk_norm: Source::new(move || {
+                    q_norm.read(|query| k_norm.read(|key| host::pack_head_norms(query, key)))?
                 }),
-                _ => None,
-            };
-            children.node(node)
+                out_proj: out_proj.leaf(host::pack_out),
+                norm2: norm2.leaf(host::pack_norm),
+                gate_proj: [0, 1].map(|half| fc1.leaf(move |weight| host::pack_gate(weight, half))),
+                up_proj: [0, 1].map(|half| fc1.leaf(move |weight| host::pack_up(weight, half))),
+                down_proj: [0, 1].map(|half| fc2.leaf(move |weight| host::pack_down(weight, half))),
+            })
         })
     }
 }
 
-impl<Attention: Tree, FeedForward: Tree, Norm: Tree, Add: Tree> Tree
-    for RefinerBlock<Attention, FeedForward, Norm, Add>
-{
-    type In<X: Memory> =
-        RefinerBlock<Attention::In<X>, FeedForward::In<X>, Norm::In<X>, Add::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let norm1 = path.push("norm1", |p| Norm::map::<From, To, O>(&from.norm1, op, p))?;
-        let attn = path.push("attn", |p| Attention::map::<From, To, O>(&from.attn, op, p))?;
-        let attention_add = path.push("attention_add", |p| {
-            Add::map::<From, To, O>(&from.attention_add, op, p)
-        })?;
-        let norm2 = path.push("norm2", |p| Norm::map::<From, To, O>(&from.norm2, op, p))?;
-        let mlp = path.push("mlp", |p| FeedForward::map::<From, To, O>(&from.mlp, op, p))?;
-        let mlp_add = path.push("mlp_add", |p| Add::map::<From, To, O>(&from.mlp_add, op, p))?;
-        Ok(RefinerBlock {
-            norm1,
-            attn,
-            attention_add,
-            norm2,
-            mlp,
-            mlp_add,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let norm1 = path.push("norm1", |p| {
-            Norm::zip::<Base, Patch, Out, O>(&base.norm1, &patch.norm1, op, p)
-        })?;
-        let attn = path.push("attn", |p| {
-            Attention::zip::<Base, Patch, Out, O>(&base.attn, &patch.attn, op, p)
-        })?;
-        let attention_add = path.push("attention_add", |p| {
-            Add::zip::<Base, Patch, Out, O>(&base.attention_add, &patch.attention_add, op, p)
-        })?;
-        let norm2 = path.push("norm2", |p| {
-            Norm::zip::<Base, Patch, Out, O>(&base.norm2, &patch.norm2, op, p)
-        })?;
-        let mlp = path.push("mlp", |p| {
-            FeedForward::zip::<Base, Patch, Out, O>(&base.mlp, &patch.mlp, op, p)
-        })?;
-        let mlp_add = path.push("mlp_add", |p| {
-            Add::zip::<Base, Patch, Out, O>(&base.mlp_add, &patch.mlp_add, op, p)
-        })?;
-        Ok(RefinerBlock {
-            norm1,
-            attn,
-            attention_add,
-            norm2,
-            mlp,
-            mlp_add,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("norm1", |p| {
-            Norm::overwrite::<Target, Patch, O>(&mut target.norm1, &patch.norm1, op, p)
-        })?;
-        path.push("attn", |p| {
-            Attention::overwrite::<Target, Patch, O>(&mut target.attn, &patch.attn, op, p)
-        })?;
-        path.push("attention_add", |p| {
-            Add::overwrite::<Target, Patch, O>(
-                &mut target.attention_add,
-                &patch.attention_add,
-                op,
-                p,
-            )
-        })?;
-        path.push("norm2", |p| {
-            Norm::overwrite::<Target, Patch, O>(&mut target.norm2, &patch.norm2, op, p)
-        })?;
-        path.push("mlp", |p| {
-            FeedForward::overwrite::<Target, Patch, O>(&mut target.mlp, &patch.mlp, op, p)
-        })?;
-        path.push("mlp_add", |p| {
-            Add::overwrite::<Target, Patch, O>(&mut target.mlp_add, &patch.mlp_add, op, p)
-        })
+leaves! {
+    [] BlockWeights<Hbm>;
+    In<X> = BlockWeights<X>;
+    {
+        adaln: HbmTensor<bf16, Chip, AdalnLayout>,
+        norm1: HbmTensor<bf16, Chip, NormLayout>,
+        qkv_proj: HbmTensor<bf16, Chip, QkvLayout>,
+        qk_norm: HbmTensor<bf16, Chip, HeadNormLayout>,
+        out_proj: HbmTensor<bf16, Chip, OutLayout>,
+        norm2: HbmTensor<bf16, Chip, NormLayout>,
+        gate_proj: [HbmTensor<bf16, Chip, UpLayout>; 2],
+        up_proj: [HbmTensor<bf16, Chip, UpLayout>; 2],
+        down_proj: [HbmTensor<bf16, Chip, DownLayout>; 2],
     }
 }
 
-// Unpositioned
+parameters! {
+    WithSpans<M> { 0 as "": M = "" }
+}
 
-impl<Qkv: Load> Load for Unpositioned<Qkv> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| l.field("0", "", Qkv::load).map(Self))
+parameters! {
+    Embeddings<Text, Video, Audio, Time> {
+        text: Text = "condition_proj",
+        video: Video = "video_patch_proj",
+        audio: Audio = "audio_patch_proj",
+        time: Time = "time_embedder",
     }
 }
 
-impl<Qkv: Tree> Tree for Unpositioned<Qkv> {
-    type In<X: Memory> = Unpositioned<Qkv::In<X>>;
+parameters! {
+    LiveNormalizedQkv<M> { 0 as "": M = "" }
+}
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        Qkv::map::<From, To, O>(&from.0, op, path).map(Unpositioned)
-    }
+parameters! {
+    RefinerStack<Blocks, FinalNorm> { 0: Blocks = "", 1: FinalNorm = "" }
+}
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        Qkv::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, path).map(Unpositioned)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        Qkv::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
+parameters! {
+    RefinerBlock<Attention, FeedForward, Norm, Add> {
+        norm1: Norm,
+        attn: Attention,
+        attention_add: Add = "",
+        norm2: Norm,
+        mlp: FeedForward,
+        mlp_add: Add = "",
     }
 }
 
-// UnrolledRange
-
-impl Load for UnrolledRange {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
+parameters! {
+    Unpositioned<Qkv> { 0 as "": Qkv = "" }
 }
 
-impl Tree for UnrolledRange {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
+parameters! {
+    UnrolledRange => Self,
 }
 
-// Prefix
-
-impl<M: Load> Load for Prefix<M> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| l.field("0", "", M::load).map(Self))
-    }
+parameters! {
+    Prefix<M> { 0 as "": M = "" }
 }
 
-impl<M: Tree> Tree for Prefix<M> {
-    type In<X: Memory> = Prefix<M::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        M::map::<From, To, O>(&from.0, op, path).map(Prefix)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        M::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, path).map(Prefix)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        M::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
-    }
+parameters! {
+    [Projection; View] BlockedHeadProjection<Projection, View>;
+    In<X> = BlockedHeadProjection<Projection::In<X>, View>;
+    { projection: Projection = ""; reshape: Reshape::new() }
 }
 
-// BlockedHeadProjection
-
-impl<Projection: Load, View> Load for BlockedHeadProjection<Projection, View> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            l.field("projection", "", Projection::load)
-                .map(|projection| Self {
-                    projection,
-                    reshape: Reshape(PhantomData),
-                })
-        })
-    }
+parameters! {
+    DeferredQkv<Qkv> { 0 as "": Qkv = "" }
 }
 
-impl<Projection: Tree, View> Tree for BlockedHeadProjection<Projection, View> {
-    type In<X: Memory> = BlockedHeadProjection<Projection::In<X>, View>;
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let projection = path.push("projection", |p| {
-            Projection::map::<From, To, O>(&from.projection, op, p)
-        })?;
-        Ok(BlockedHeadProjection {
-            projection,
-            reshape: Reshape(PhantomData),
-        })
-    }
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::joint_v2::BlockWeights;
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let projection = path.push("projection", |p| {
-            Projection::zip::<Base, Patch, Out, O>(&base.projection, &patch.projection, op, p)
-        })?;
-        Ok(BlockedHeadProjection {
-            projection,
-            reshape: Reshape(PhantomData),
-        })
-    }
+    use super::STORED;
+    use crate::checkpoint::{View, load_at};
+    use crate::tensor::{Lazy, TensorMeta};
+    use crate::{Dtype, Error};
 
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("projection", |p| {
-            Projection::overwrite::<Target, Patch, O>(
-                &mut target.projection,
-                &patch.projection,
-                op,
-                p,
-            )
-        })
-    }
-}
+    /// A joint block reads its ten stored tensors and no other; it names every absent one, and
+    /// refuses a tensor of another shape.
+    #[test]
+    fn a_joint_block_takes_the_tensors_its_checkpoint_stores() {
+        let headers: BTreeMap<String, TensorMeta> = STORED
+            .iter()
+            .map(|(name, shape)| {
+                let meta = TensorMeta {
+                    dtype: Dtype::Bf16,
+                    shape: shape.to_vec(),
+                };
+                (format!("blocks.0.{name}"), meta)
+            })
+            .collect();
+        let load = |headers: &BTreeMap<String, TensorMeta>| {
+            load_at::<BlockWeights<Lazy>>(View::from_tensors(headers), "blocks.0").map(drop)
+        };
+        load(&headers).unwrap();
 
-// DeferredQkv
+        let mut partial = headers.clone();
+        partial.retain(|name, _| !name.contains("norm"));
+        let Err(Error::Missing(mut absent)) = load(&partial) else {
+            panic!("a block without its norms loads");
+        };
+        absent.sort();
+        let norms = ["attn.k_norm", "attn.q_norm", "norm1", "norm2"];
+        assert_eq!(absent, norms.map(|norm| format!("blocks.0.{norm}.weight")));
 
-impl<Qkv: Load> Load for DeferredQkv<Qkv> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| l.field("0", "", Qkv::load).map(Self))
-    }
-}
-
-impl<Qkv: Tree> Tree for DeferredQkv<Qkv> {
-    type In<X: Memory> = DeferredQkv<Qkv::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        Qkv::map::<From, To, O>(&from.0, op, path).map(DeferredQkv)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        Qkv::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, path).map(DeferredQkv)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        Qkv::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
+        let mut turned = headers;
+        turned
+            .get_mut("blocks.0.mlp.fc2.weight")
+            .unwrap()
+            .shape
+            .reverse();
+        assert!(matches!(load(&turned), Err(Error::InvalidData { .. })));
     }
 }

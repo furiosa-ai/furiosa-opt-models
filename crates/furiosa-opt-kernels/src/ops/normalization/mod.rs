@@ -14,7 +14,6 @@ pub(crate) use rms_norm::{Lanes, Root, Scale, Squares};
 pub use rows::PerRow;
 pub use standardize::Standardize;
 
-use crate::specialize;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -29,6 +28,7 @@ mod rms_norm;
 mod rows;
 pub(crate) mod span;
 pub mod standardize;
+pub(crate) mod tiling;
 
 /// Feature slices retain every row in both clusters for the projections that consume them.
 pub type Cluster = m![2];
@@ -77,7 +77,7 @@ pub(crate) struct TileParts<W, const V: usize>(PhantomData<W>);
 
 impl<W: AxisName, const V: usize> AxisName for TileParts<W, V> {
     const NAME: Ident = Ident::new("TileParts");
-    const SIZE: usize = specialize::normalization::parts(W::SIZE, V);
+    const SIZE: usize = tiling::parts(W::SIZE, V);
 }
 
 /// Rows of a tile a cluster holds: one a group of [`TileParts`] slices.
@@ -86,7 +86,7 @@ pub(crate) struct Lines<W, const V: usize>(PhantomData<W>);
 
 impl<W: AxisName, const V: usize> AxisName for Lines<W, V> {
     const NAME: Ident = Ident::new("Lines");
-    const SIZE: usize = specialize::SLICES / TileParts::<W, V>::SIZE;
+    const SIZE: usize = crate::ops::SLICES / TileParts::<W, V>::SIZE;
 }
 
 /// Rows of a tile: both clusters' [`Lines`].

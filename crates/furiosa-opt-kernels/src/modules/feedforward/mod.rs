@@ -132,17 +132,3 @@ where
         self.2.forward(device, (input, &branch))
     }
 }
-
-impl<X, Y, Z, O, Env, Norm, FeedForward, Add> Module<(X, Env, &mut ())>
-    for Layer<Norm, FeedForward, Add>
-where
-    Norm: for<'x> Module<&'x X, Output = Y>,
-    FeedForward: for<'y> Module<&'y Y, Output = Z>,
-    Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, _, _): (X, Env, &mut ())) -> O {
-        self.forward(device, &input)
-    }
-}

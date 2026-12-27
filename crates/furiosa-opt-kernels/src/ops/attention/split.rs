@@ -5,7 +5,7 @@ use crate::ops::linear::kernel::Tiling;
 use crate::ops::normalization::Spread;
 use crate::tensor::{
     live::Live,
-    mapping::{Reshape, Rows as Layout},
+    mapping::{Reshape, RowGroups as Layout},
     memory::Memory,
 };
 use furiosa_opt_std::prelude::*;

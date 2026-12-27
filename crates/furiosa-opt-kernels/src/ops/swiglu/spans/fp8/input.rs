@@ -1,5 +1,5 @@
 use super::*;
-use crate::ops::vector::RowQuantize;
+use crate::ops::vector;
 use core::marker::PhantomData;
 
 /// A gate or up panel's channel scales, fetched into the VRF of each row slice.
@@ -34,7 +34,7 @@ impl<'a, Hidden: AxisName, Rows: AxisName> Module<&'a Owned<Hidden, Rows>> for I
     fn forward(&self, context: &mut Device, rows: &'a Owned<Hidden, Rows>) -> Self::Output {
         let mut scales: DmTensor<bf16, Chip, m![Rows / (Rows / 2)], m![1 # 256], Labels<Rows>> =
             DmTensor::new();
-        context
+        let stream = context
             .main
             .begin(rows.view())
             .fetch::<m![Rows % (Rows / 2), Hidden % 16 / 8], m![Hidden % 8]>()
@@ -42,8 +42,8 @@ impl<'a, Hidden: AxisName, Rows: AxisName> Module<&'a Owned<Hidden, Rows>> for I
             .collect::<m![Rows % (Rows / 2), Hidden % 16 / 8], m![Hidden % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % (Rows / 2), Hidden % 16 / 4], m![Hidden % 4]>()
-            .vector_row_scale::<Hidden, m![Rows % (Rows / 2)]>()
+            .vector_narrow_split::<m![Rows % (Rows / 2), Hidden % 16 / 4], m![Hidden % 4]>();
+        vector::row_scale::<Hidden, m![Rows % (Rows / 2)], _, _, _, _, _, _>(stream)
             .vector_inter_slice_reduce::<m![1 # 256], m![Rows % (Rows / 2)]>(
                 InterSliceReduceOpF32::Max,
             )
@@ -242,20 +242,32 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
             &'a mut Input<Hidden, Intermediate, Rows>,
         ),
     ) {
-        context.main.begin(input.view())
+        let stream = context
+            .main
+            .begin(input.view())
             .fetch::<m![Hidden / 1024, Rows % 16, Hidden % 32 / 8], m![Hidden % 8]>()
             .fetch_cast::<f32>()
             .collect::<m![Hidden / 1024, Rows % 16, Hidden % 32 / 8], m![Hidden % 8]>()
-            .vector_init().vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Hidden / 1024, Rows % 16, Hidden % 32 / 4], m![Hidden % 4]>()
-            .vector_quantize::<
-                m![Hidden / 1024, Rows % 16, Hidden % 32 / 8],
-                m![Hidden % 8],
-                _,
-            >(scale)
-            .commit_view(output.view_mut().tile::<m![Rows % (Rows / 8) / 16], 1,
-                m![Hidden / 1024, Rows % (Rows / 8) / 16 = 1 #{!} (Rows / 128),
-                    Rows % 16, Hidden % 32]>(wave));
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Hidden / 1024, Rows % 16, Hidden % 32 / 4], m![Hidden % 4]>();
+        vector::quantize::<
+            m![Hidden / 1024, Rows % 16, Hidden % 32 / 8],
+            m![Hidden % 8],
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(stream, scale)
+        .commit_view(output.view_mut().tile::<m![Rows % (Rows / 8) / 16], 1, m![
+            Hidden / 1024,
+            Rows % (Rows / 8) / 16 = 1 #{!} (Rows / 128),
+            Rows % 16,
+            Hidden % 32
+        ]>(wave));
     }
 }
 

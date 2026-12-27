@@ -10,7 +10,7 @@ use crate::Module;
 use crate::ops::collective::AllReduce;
 use crate::ops::linear::experts::{Indices, Rows};
 use crate::ops::normalization::{Chunk, FeatureSlices};
-use crate::tensor::mapping::{BroadcastClusters as Cluster, Rows as Layout};
+use crate::tensor::mapping::{BroadcastClusters as Cluster, RowGroups as Layout};
 use crate::tensor::parallel::{Chip, Parallel, Parallelism};
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;

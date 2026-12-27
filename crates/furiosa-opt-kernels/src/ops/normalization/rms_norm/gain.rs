@@ -5,7 +5,7 @@ use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
 use super::super::{Chunk, Cluster, FeatureSlices};
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 
 /// A norm's learned per-feature scale, in a form the norm reads into each feature slice.
 pub trait Learned<

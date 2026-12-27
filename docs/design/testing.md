@@ -20,9 +20,9 @@ Listed by how much each removes.
 | --- | --- |
 | Axis-typed shapes | `geometry::Hidden<const N: usize>` in [`ops/attention/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/attention/mod.rs) |
 | Const assert | `Live::groups` in [`tensor/live.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) |
-| Phantom types | `Rows<D, Row>` in [`decoder/batch.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/decoder/batch/mod.rs) |
-| Newtypes, enums | `Keep` in [`decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/decoder/mod.rs) |
-| Checked constructors | `qwen3::Size<N>` from its `Config` in [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/attention/qwen3/mod.rs) |
+| Phantom types | `Rows<D, Row>` in [`model/decoder/batch/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/batch/mod.rs) |
+| Newtypes, enums | `Keep` in [`model/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/mod.rs) |
+| Checked constructors | `qwen3::Size<N>` from its `Config` in [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs) |
 | Typestate | Call order as one type per state |
 
 - Exhaustive `match` makes a new variant a compile error at every use.
@@ -39,7 +39,7 @@ Parse each once into a refined type with `TryFrom` or a validating `new`, and na
 ## Level 3: runtime check
 
 When no type can hold a value, check it where it enters:
-`Decoder::new` in [`decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/decoder/mod.rs) rejects a chip count that no model in the registry serves with `LoadError::Unsupported`; a level 4 test only pins that the check fires.
+`from_checkpoint` of a decoder root in [`model/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/mod.rs) rejects a chip count that no model in the registry serves with `Error::Unsupported`; a level 4 test only pins that the check fires.
 
 ## Level 4: tests
 
@@ -55,7 +55,7 @@ Test each property at the lowest surface where a caller observes it, named for t
 
 | Layer | Scaling | Scope |
 | --- | --- | --- |
-| Engine forward table | `O(M)` | Every inventory checkpoint verified once against its reference |
+| furiosa-opt-models forward table | `O(M)` | Every inventory checkpoint verified once against its reference |
 | Framework adapter smoke | Signatures on PR, `O(M)` on nightly | One representative per unique `(architecture, quantization, serve-flags)` signature by default; every inventory checkpoint with `--all-models` |
 | Framework feature contracts | `O(F)` | One witness checkpoint per feature by default, expanding to distinct kernel precision paths (BF16, FP8) under `--all-models` |
 
@@ -80,7 +80,7 @@ Every framework integration suite splits its tests into two mutually exclusive, 
 - `tests/cpu/`: host-only contracts (admission, config refusals, batching, scheduling, host sampling) that never open an RNGD device and run on zero-chip CPU runners.
 - `tests/npu/`: hardware contracts that open RNGD devices and run on accelerator runners.
 
-Public exports of the installed `furiosa_opt_engine` wheel are checked against its type stubs at build time by `mypy.stubtest` (Level 1/2), so they need no separate Python export test.
+Public exports of the installed `furiosa_opt_models` wheel are checked against its type stubs at build time by `mypy.stubtest` (Level 1/2), so they need no separate Python export test.
 Optional plugin dependencies required by feature tests (such as diffusion, Mooncake, or NIXL extras) belong in each plugin's `[project.optional-dependencies].test` so adding a feature needs no CI workflow edits.
 Shared test infrastructure lives in `integrations/test_*.py` and enforces that no integration test file falls outside those roots or duplicates basenames across `cpu/` and `npu/`.
 

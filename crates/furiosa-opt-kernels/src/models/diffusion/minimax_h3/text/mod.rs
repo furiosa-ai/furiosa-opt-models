@@ -8,10 +8,9 @@
 //! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
 
 use crate::Module;
-use crate::Named;
-use crate::models::decoder::{self, attention::Geometry, form::ShardedAffine};
+use crate::models::decoder::{self, catalog::Geometry, form::ShardedAffine};
 use crate::models::vision_language::qwen3_vl;
-use crate::modules::generic::{Layers, Rolled};
+use crate::modules::generic::{Layers, Named, Rolled};
 use crate::modules::{attention, language::Backbone, transformer};
 use crate::ops::{
     attention::gqa::causal::Causal,
@@ -21,12 +20,13 @@ use crate::ops::{
     pointwise::{activation::Silu, add::Add},
 };
 use crate::tensor::{
-    form::Weight,
+    Weight,
     mapping::Reshape,
     memory::{Hbm, Memory},
     parallel::{Parallel, Parallelism},
 };
 use furiosa_opt_std::prelude::*;
+use std::fmt;
 
 pub mod launch;
 pub mod request;
@@ -71,21 +71,18 @@ pub type Attention<P = Parallel<4>, X = Hbm> = attention::Full<
         decoder::Position<Group, bf16, Chips<P>>,
     >,
     Causal<Chips<P>, launch::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
-    Named<"o_proj", decoder::Output<Projections, Hidden, Group, P, X>>,
+    Named<"o_proj", decoder::Output<ShardedAffine<QueryWidth, Hidden>, Hidden, Group, P, X>>,
 >;
 
 /// The checkpoint's separate gate/up matrices, BF16 SiLU/product, then a summed down projection.
-pub type Mlp<P = Parallel<4>, X = Hbm> =
-    decoder::FeedForward<Projections, Hidden, Intermediate, Silu, P, X>;
-
-type Projections = decoder::Projections<
-    ShardedAffine<Hidden, QueryWidth>,
-    ShardedAffine<Hidden, KvWidth>,
-    ShardedAffine<Hidden, KvWidth>,
-    ShardedAffine<QueryWidth, Hidden>,
-    ShardedAffine<Hidden, Intermediate>,
+pub type Mlp<P = Parallel<4>, X = Hbm> = decoder::FeedForward<
     ShardedAffine<Hidden, Intermediate>,
     ShardedAffine<Intermediate, Hidden>,
+    Hidden,
+    Intermediate,
+    Silu,
+    P,
+    X,
 >;
 
 type Chips<P> = <P as Parallelism>::Chip;
@@ -97,7 +94,7 @@ type Norm<W, P, X> = RmsNorm<
     Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
 >;
 /// Bridges borrowed attention inputs to owned Q/K normalization on panel-resident heads.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct DeferredQkv<Qkv>(pub Qkv);
 
 impl<X, O, Qkv> Module<&X> for DeferredQkv<Qkv>
@@ -116,6 +113,15 @@ where
 pub struct BlockedHeadProjection<Projection, View> {
     pub projection: Projection,
     pub reshape: Reshape<View>,
+}
+
+impl<Projection: fmt::Debug, View> fmt::Debug for BlockedHeadProjection<Projection, View> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockedHeadProjection")
+            .field("projection", &self.projection)
+            .field("reshape", &self.reshape)
+            .finish()
+    }
 }
 
 impl<I, Y, O, Projection, View> Module<I> for BlockedHeadProjection<Projection, View>
@@ -156,8 +162,7 @@ type Heads<Width, Count, P, X> = decoder::Heads<
 >;
 
 /// Full-head rotation and grouped-query attention geometry.
-pub type Group =
-    decoder::Group<KvHeads, Head, Groups, QueryWidth, KvWidth, Head, decoder::attention::Chunks>;
+pub type Group = decoder::Group<KvHeads, Head, Groups, QueryWidth, KvWidth, Head, decoder::Chunks>;
 type Language = qwen3_vl::Size<"32B">;
 pub type Hidden = <Language as Geometry>::Hidden;
 pub type Intermediate = <Language as Geometry>::Intermediate;
@@ -166,7 +171,7 @@ pub type QueryWidth = <Language as Geometry>::Queries;
 pub(crate) type Head = <Language as Geometry>::Head;
 pub(crate) type KvHeads = <Language as Geometry>::KvHeads;
 
-pub type Queries = decoder::attention::qwen3::QueryHeads<Language>;
+pub type Queries = decoder::qwen3::QueryHeads<Language>;
 pub type KvWidth = crate::ops::attention::geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;
 
 axes![Vocabulary = 151936];

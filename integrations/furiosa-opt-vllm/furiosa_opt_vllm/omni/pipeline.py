@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import tempfile
-from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from shutil import copyfile
-from typing import TYPE_CHECKING, final
+from typing import final
 
 from torch import nn
 from typing_extensions import override
@@ -15,22 +15,19 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
-from furiosa_opt_engine.diffusion.minimax_h3 import COMPONENTS, REVISION
+import furiosa_opt_models as engine
 
 from .components import Component, compose, construct
-
-if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+from .inputs import COMPONENTS, REVISION
 
 
 def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     """Check the load, construct architecture skeletons, then place one complete engine pipeline.
 
     One framework worker drives all four chips. The engine streams the text encoder beside
-    resident denoiser/decoders; component views keep this same pipeline and context alive.
+    resident denoiser/decoders; component views keep this same pipeline alive, and their adapters
+    the device.
     """
-    import furiosa_opt_engine as engine
-
     assert od_config.model is not None
     if od_config.model_class_name == "MiniMaxH3Pipeline":
         normalize_and_validate_options(od_config)
@@ -38,20 +35,20 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     remote = not Path(od_config.model).is_dir()
     # Metadata suffices for registry selection and component-document checks.
     # Preserve the registry's refusal for other architectures before fetching weights.
-    context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
-    with context as checkpoint:
-        staged = engine.Diffusion.open(checkpoint)
+    checkpoint = configured(path) if remote else engine.Checkpoint.from_dir(path)
+    stored = engine.Diffusion.from_checkpoint(checkpoint)
     if od_config.model_class_name != "MiniMaxH3Pipeline":
         raise NotImplementedError(f"{od_config.model_class_name}: the engine loads no pipeline")
     if remote:
         fetch(od_config, path)
-        staged = engine.Diffusion.open(engine.Checkpoint(path))
+        stored = engine.Diffusion.from_checkpoint(engine.Checkpoint.from_dir(path))
     served = [name for name in COMPONENTS if od_config.model_loaded.get(name, True)]
     registered = construct(od_config, path, served)
-    device = engine.Device(engine.Placement.visible(range(staged.chips), range(8)))
-    pipeline = staged.to_hbm(device)
-    assert pipeline.max_num_seqs is not None
-    od_config.max_num_seqs = pipeline.max_num_seqs
+    device = engine.Device(
+        engine.Placement.visible(range(stored.spec.chips), range(engine.Placement.PE_COUNT))
+    )
+    pipeline = stored.to_device(device)
+    od_config.max_num_seqs = pipeline.spec.max_num_seqs
     available: dict[str, Component] = {
         "transformer": pipeline.experts()["default"],
         "text_encoder": pipeline.text(),
@@ -59,7 +56,7 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     }
     if (audio := pipeline.audio()) is not None:
         available["audio_vae"] = audio
-    return compose(registered, {name: available[name] for name in served})
+    return compose(registered, {name: available[name] for name in served}, device)
 
 
 def normalize_and_validate_options(od_config: OmniDiffusionConfig) -> None:
@@ -129,7 +126,7 @@ def directory(od_config: OmniDiffusionConfig) -> Path:
                 None,
                 ["*.json"],
                 od_config.revision,
-                # An index makes Checkpoint open its shards, which are not fetched yet.
+                # An index makes `Checkpoint.from_dir` open its shards, which are not fetched yet.
                 ignore_patterns=["*.safetensors.index.json"],
                 require_all=True,
             )
@@ -161,11 +158,8 @@ def fetch(od_config: OmniDiffusionConfig, path: Path) -> None:
     )
 
 
-@contextmanager
-def configured(path: Path) -> Generator[engine.Checkpoint, None, None]:
+def configured(path: Path) -> engine.Checkpoint:
     """The pipeline's JSON configuration, isolated from any cached weight files or indexes."""
-    import furiosa_opt_engine as engine
-
     with tempfile.TemporaryDirectory() as temporary:
         metadata = Path(temporary)
         for document in path.rglob("*.json"):
@@ -174,7 +168,7 @@ def configured(path: Path) -> Generator[engine.Checkpoint, None, None]:
             target = metadata / document.relative_to(path)
             target.parent.mkdir(parents=True, exist_ok=True)
             _ = copyfile(document, target)
-        yield engine.Checkpoint(metadata)
+        return engine.Checkpoint.from_dir(metadata)
 
 
 @final

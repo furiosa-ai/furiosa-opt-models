@@ -15,32 +15,24 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, cast, final
 
-import numpy as np
 from vllm import envs
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.placement import draft_device
-from furiosa_opt_engine.speculative import (
-    DraftRequest,
-    DraftSession,
-    cache_blocks_for_memory,
-    cache_memory_budget,
-    draft_blocks_for_shared_budget,
-    validate_draft_decoder,
-    validate_draft_vocabulary,
-)
+import furiosa_opt_models as engine
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.admission import Refused
+from furiosa_opt_vllm.cache import budget
 from furiosa_opt_vllm.decoder import RELEASED, Decoder
+from furiosa_opt_vllm.draft_session import DraftRequest, DraftSession, validate_draft_decoder
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from numpy.typing import NDArray
+    import numpy as np
     from vllm.config import ModelConfig
     from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
     from furiosa_opt_vllm.admission import DecoderOptions, Draft
+    from furiosa_opt_vllm.decoder import Root
 
 
 class _VocabularyTokenizer(Protocol):
@@ -61,6 +53,26 @@ def _tokenizer_vocabulary(config: ModelConfig) -> Mapping[str, int]:
         trust_remote_code=config.trust_remote_code,
     )
     return tokenizer.get_vocab()
+
+
+def draft_device(
+    target: engine.Device, requested: engine.Placement | None, parallelism: int
+) -> engine.Device:
+    """The device of a draft model on `parallelism` chips: the target's, by default or for its own
+    placement, or one opened on disjoint chips; partial overlap is refused."""
+    if requested is None:
+        return target
+    if len(requested.chips) != parallelism:
+        raise ValueError(
+            f"draft placement must provide {parallelism} chips; got {len(requested.chips)}"
+        )
+    if requested == target.placement:
+        return target
+    if set(requested.chips) & set(target.placement.chips):
+        raise ValueError(
+            f"draft placement {requested!r} overlaps target placement {target.placement!r}"
+        )
+    return engine.Device(requested)
 
 
 @dataclass(slots=True)
@@ -88,10 +100,12 @@ class Drafter:
             raise Refused("speculative_config.model", "requires the target tokenizer configuration")
         # The vocabulary decides before the draft model loads, so a refusal reads no weight.
         draft_vocabulary = draft.model.get_vocab_size()
-        try:
-            validate_draft_vocabulary(target.vocabulary, draft_vocabulary)
-        except ValueError as error:
-            raise Refused("speculative_config.model", str(error)) from None
+        if draft_vocabulary != target.vocabulary:
+            raise Refused(
+                "speculative_config.model",
+                f"draft vocabulary size {draft_vocabulary} does not match target vocabulary size "
+                f"{target.vocabulary}",
+            )
         if _tokenizer_vocabulary(target_config) != _tokenizer_vocabulary(draft.model):
             raise Refused(
                 "speculative_config.model",
@@ -104,10 +118,10 @@ class Drafter:
             loads["batch_invariant"] = True
         location = checkpoint.located(draft.model, draft.download_dir)
         mapped = location.mapped()
-        # The Storage decoder is selected from the config alone, so a draft model whose cache
-        # cannot follow the target's is refused before a device opens or a weight is read.
+        # The config alone selects the `host.Storage` model, so a draft model whose cache cannot
+        # follow the target's is refused before a device opens or a weight is read.
         try:
-            model = engine.Decoder.open(mapped, **loads)
+            model = engine.CausalLM.from_checkpoint(mapped, **loads)
             validate_draft_decoder(target.model, model, draft.max_model_len)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_config.model", str(error)) from None
@@ -120,17 +134,17 @@ class Drafter:
         except ValueError as error:
             raise Refused("additional_config.furiosa.draft_placement", str(error)) from None
         copy = mapped.read() if target_config.enable_sleep_mode else None
-        source = model if copy is None else engine.Decoder.open(copy, **loads)
         released = Decoder(model, None, loads, copy, location, device, draft_vocabulary)
+        source = model if copy is None else released.source(copy)
         drafter = cls(released, target.device, draft)
         drafter.loaded(target, source)
         return drafter
 
-    def loaded(self, target: Decoder, source: engine.Decoder[engine.Storage]) -> None:
+    def loaded(self, target: Decoder, source: Root[engine.host.Storage]) -> None:
         """Load the draft weights from `source` beside the awake `target`."""
         if target.loaded is None:
             raise RuntimeError("target weights must be awake before draft weights")
-        loaded = source.to_hbm(self.decoder.device)
+        loaded = source.to_device(self.decoder.device)
         self.decoder = replace(self.decoder, loaded=loaded)
 
     def capacity(self, blocks: int, target_bytes_per_block: int) -> int:
@@ -139,31 +153,13 @@ class Drafter:
         `blocks` is target capacity at `target_bytes_per_block`. Colocation splits that resolved
         budget; disjoint placement applies the framework's utilization headroom to the draft cache.
         """
-        cache = self.decoder.model.cache
+        cache = self.decoder.model.spec.limits.cache
         device = self.decoder.device
         if device.placement == self.target_device.placement:
-            return draft_blocks_for_shared_budget(blocks, target_bytes_per_block, cache)
-        available = cache_memory_budget(
-            device.available,
-            device.capacity,
-            self.draft.memory_utilization,
-        )
-        return min(blocks, cache_blocks_for_memory(available, cache))
-
-
-@dataclass(frozen=True, slots=True)
-class _TokenRow:
-    """A lazy row of vLLM's CPU token matrix, limited to its known-token prefix."""
-
-    tokens: NDArray[np.int32]
-    row: int
-    end: int
-
-    def __len__(self) -> int:
-        return self.end
-
-    def __getitem__(self, position: int, /) -> int:
-        return int(cast(np.int32, self.tokens[self.row, position]))
+            shared = blocks * target_bytes_per_block
+            return min(shared // (target_bytes_per_block + cache.block_bytes), cache.capacity)
+        memory = budget(device.available, device.capacity, self.draft.memory_utilization)
+        return min(blocks, cache.blocks(memory))
 
 
 @final
@@ -176,10 +172,10 @@ class Drafting:
     ) -> None:
         self.drafter = drafter
         self._requests = requests
-        self._spec = drafter.decoder.model.cache
+        self._spec = drafter.decoder.model.spec.limits.cache
         self._blocks = blocks
         # None while sleep mode released the cache.
-        self.session: DraftSession[str] | None = None
+        self.session: DraftSession | None = None
         self.restore_cache()
 
     def release_cache(self) -> None:
@@ -199,18 +195,17 @@ class Drafting:
     def propose(self, batch: InputBatch, sampled: list[list[int]], count: int) -> list[list[int]]:
         """Up to `count` greedy drafts after each request's known tokens in `batch`, in batch order;
         none for a request that sampled no token this step."""
-        requests: list[DraftRequest[str]] = []
+        requests: list[DraftRequest] = []
         indices: list[int] = []
         for index, tokens in enumerate(sampled):
             if not tokens or not count:
                 continue
             req_id = batch.req_ids[index]
-            end = int(cast(np.int32, batch.num_tokens_no_spec[index]))
+            end = int(cast("np.int32", batch.num_tokens_no_spec[index]))
             requests.append(
                 DraftRequest(
                     req_id,
-                    _TokenRow(batch.token_ids_cpu, index, end),
-                    end - 1,
+                    batch.token_ids_cpu[index, :end],
                     tuple(map(tuple, self._requests[req_id].block_ids)),
                     count,
                 )
@@ -219,12 +214,14 @@ class Drafting:
         decoder, session = self.drafter.decoder, self.session
         if decoder.loaded is None:
             raise RuntimeError(RELEASED)
+        # `Drafter.load` opens no other root.
+        assert isinstance(decoder.loaded, engine.CausalLM)
         if session is None:
             raise RuntimeError("draft KV cache must be awake before drafting")
         proposals = session.propose(decoder.loaded, requests)
         result: list[list[int]] = [[] for _ in sampled]
         for index, proposal in zip(indices, proposals, strict=True):
-            result[index] = list(proposal)
+            result[index] = proposal
         return result
 
     def retire(self, req_id: str) -> None:

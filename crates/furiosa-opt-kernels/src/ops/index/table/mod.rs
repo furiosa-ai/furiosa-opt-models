@@ -10,7 +10,9 @@ use crate::tensor::scalar::{self, Value};
 use crate::tensor::{
     axis::{Lanes, Single},
     live::Live,
-    mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices, Packets, Rows as Layout},
+    mapping::{
+        BroadcastClusters as Cluster, BroadcastSlices as Slices, Packets, RowGroups as Layout,
+    },
     parallel::Chip,
 };
 pub use derive::Derive;
@@ -764,11 +766,10 @@ pub(crate) fn writes<R: AxisName, Chips: M>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::attention::Attention;
     use crate::ops::attention::geometry::QueryGroups;
     use crate::ops::attention::gqa::{self, Paged};
     use crate::ops::attention::tests::{Blocks, Chunks, Head, KvHeads};
-    use crate::specialize::attention::Strategy;
+    use crate::ops::attention::{Attention, Strategy};
     use crate::tensor::axis::Eight;
     use crate::tensor::cache::KeyValue;
     use crate::tensor::live::tests::count;

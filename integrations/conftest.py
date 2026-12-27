@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
 import re
 import sys
 import time
+import traceback
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
@@ -101,7 +103,13 @@ class Device:
                 fcntl.flock(gate_file.fileno(), fcntl.LOCK_EX)
                 held, locks = acquire(time.monotonic() + timeout)
                 _ = lease.enter_context(locks)
-            yield cls(held)
+            try:
+                yield cls(held)
+            except BaseException as error:
+                # Drop frames holding engine devices before releasing the chip lock.
+                traceback.clear_frames(error.__traceback__)
+                _ = gc.collect()
+                raise
 
     @property
     def visible(self) -> str:
@@ -414,3 +422,16 @@ def pytest_configure(config: pytest.Config) -> None:
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     GroupOrder.assign(items)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[object]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    """Release traceback frames after formatting so failed tests do not keep NPU devices open."""
+    _ = item
+    report = yield
+    if call.excinfo is not None:
+        traceback.clear_frames(call.excinfo.tb)
+        _ = gc.collect()
+    return report

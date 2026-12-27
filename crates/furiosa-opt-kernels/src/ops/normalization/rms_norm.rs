@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 
 pub use gain::{InDm, IntraGain, Learned};
 pub use kernel::SliceReduce;
@@ -165,7 +165,7 @@ mod tests {
     use crate::tensor::axis::{Eight, Single, Sixteen};
 
     use crate::tests::DEVICE;
-    use crate::{ops::normalization::RmsNorm, tensor::form::Weight};
+    use crate::{ops::normalization::RmsNorm, tensor::Weight};
 
     type Chip = m![1];
     type Rows<Width, Count> = HbmTensor<bf16, Chip, RowMajor<Width, Count>>;

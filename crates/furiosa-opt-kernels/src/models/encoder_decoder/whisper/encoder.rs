@@ -16,42 +16,28 @@ pub struct Encoder<Embedding, Layers, Norm> {
     pub norm: Norm,
 }
 
-/// Unmasked layers read an empty env, whatever the caller's; the state holds one slot a layer.
-impl<
-    's,
-    Embedding,
-    Layer,
-    Norm,
-    LayerState,
-    Mel: AxisName,
-    Frames: AxisName,
-    Width: AxisName,
-    const DEPTH: usize,
-    Env,
-> Module<(&mut Input<Mel, Frames>, Env, &'s mut [LayerState; DEPTH])>
-    for Encoder<Embedding, [Layer; DEPTH], Norm>
+impl<Embedding, Layer, Norm, Mel: AxisName, Frames: AxisName, Width: AxisName, const DEPTH: usize>
+    Module<&mut Input<Mel, Frames>> for Encoder<Embedding, [Layer; DEPTH], Norm>
 where
     Embedding: for<'x> Module<
             (&'x Features<Mel, Frames>, &'x Ids<Half<Frames>>),
             Output = Rows<Width, Half<Frames>>,
         >,
-    Layer: Module<
-            (Rows<Width, Half<Frames>>, (), &'s mut LayerState),
-            Output = Rows<Width, Half<Frames>>,
-        >,
+    Layer: for<'x> Module<&'x Rows<Width, Half<Frames>>, Output = Rows<Width, Half<Frames>>>,
     Norm: for<'x> Module<&'x Rows<Width, Half<Frames>>, Output = Rows<Width, Half<Frames>>>,
 {
     type Output = Rows<Width, Half<Frames>>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, _, layers): (&mut Input<Mel, Frames>, Env, &'s mut [LayerState; DEPTH]),
-    ) -> Self::Output {
-        let hidden = self
+    fn forward(&self, device: &mut Device, input: &mut Input<Mel, Frames>) -> Self::Output {
+        let mut hidden = self
             .embedding
             .forward(&mut *device, (&input.features, &input.positions));
-        let hidden = self.layers.forward(&mut *device, (hidden, (), layers));
+        if DEPTH > 0 {
+            #[unroll]
+            for index in 0..DEPTH {
+                hidden = self.layers[index].forward(&mut *device, &hidden);
+            }
+        }
         self.norm.forward(device, &hidden)
     }
 }

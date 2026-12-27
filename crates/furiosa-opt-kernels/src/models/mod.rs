@@ -1,7 +1,5 @@
-//! Sized model compositions of upstream architectures; the engine's registry lists their names.
+//! Sized model compositions of upstream architectures.
 //!
-//! - Sized families own their compositions and configuration parsing. The engine loads their
-//!   weights.
 //! - Catalog membership follows the pinned upstream registries and implementations below.
 //! - An item's `Source:` names a file of its project at the revision linked below.
 //!
@@ -31,7 +29,7 @@ pub mod encoder_decoder;
 pub mod vision_language;
 
 /// One FP32 value: a norm's epsilon, an attention scale or a learned gate.
-pub type Scalar = HbmTensor<f32, m![1], m![1]>;
+pub type ScalarTensor = HbmTensor<f32, m![1], m![1]>;
 
 /// One signed token, position or segment index per row of `Count`.
 pub type Ids<Count> = HbmTensor<i32, m![1], m![Count]>;

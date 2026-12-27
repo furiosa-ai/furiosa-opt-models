@@ -134,7 +134,7 @@ nav:
   - User guide:
       - serving/index.md
       - serving/diffusion.md
-      - engine/usage.md
+      - serving/python.md
       - concepts.md
       - reference/troubleshooting.md
   - Models:
@@ -162,7 +162,7 @@ nav:
       - develop/compose.md
       - develop/add-model.md
       - develop/kernel.md
-      - engine/frameworks.md
+      - develop/frameworks.md
       - develop/testing.md
       - design/testing.md
       - design/ci.md

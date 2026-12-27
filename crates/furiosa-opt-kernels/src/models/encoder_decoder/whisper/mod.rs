@@ -10,7 +10,7 @@
 use super::CrossDecoder;
 use crate::Module;
 use crate::models::encoder::Unpositioned;
-pub use crate::models::{Ids, Scalar};
+pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::ops::attention::Attention;
 use crate::ops::attention::geometry;
@@ -120,12 +120,12 @@ where
 pub type Linear<In, Out, const BIAS: usize = 1> =
     Affine<HbmTensor<f32, m![1], m![Out, In]>, [HbmTensor<f32, m![1], m![Out]>; BIAS]>;
 
-type Attend<Heads> = Attention<PhantomData<Heads>, Scalar>;
+type Attend<Heads> = Attention<PhantomData<Heads>, ScalarTensor>;
 
 pub type Mlp<W, I, A> = feedforward::Mlp<Linear<W, I>, A, Linear<I, W>>;
 
 /// Per-row layer normalization with placed affine parameters and epsilon.
-pub type Norm<Width> = LayerNorm<HbmTensor<f32, m![1], m![Width]>, Scalar>;
+pub type Norm<Width> = LayerNorm<HbmTensor<f32, m![1], m![Width]>, ScalarTensor>;
 
 /// Normalized causal decoder with a bias-free vocabulary head.
 pub type Decoder<V, W, P, I, H, A, const N: usize> =

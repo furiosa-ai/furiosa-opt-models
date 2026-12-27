@@ -16,9 +16,8 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from torch import nn
 from typing_extensions import override
 
-from furiosa_opt_engine.diffusion.minimax_h3 import CHIPS
-
 from .config import FuriosaMiniMaxH3PipelineConfig, configure_vaes, normalize_and_validate_options
+from .inputs import CHIPS
 from .modules import (
     _AudioDecoderModule,
     _TextEncoderModule,
@@ -27,7 +26,7 @@ from .modules import (
 )
 
 if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 class _T2VAProfileStage(PipelineStage):
@@ -71,15 +70,15 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     pipeline_name = "MiniMaxH3Pipeline"
     pipeline_config_cls = FuriosaMiniMaxH3PipelineConfig
     _model_index: dict[str, Any] | None = None
-    _engine_pipeline: engine.Diffusion[engine.Hbm] | None = None
+    _engine_pipeline: engine.Diffusion[engine.device.Dram] | None = None
 
     def __init__(self, model_path: str, server_args: ServerArgs) -> None:
-        import furiosa_opt_engine as engine
+        import furiosa_opt_models as engine
 
         self._model_index = None
         self._engine_pipeline = None
         normalize_and_validate_options(server_args)
-        self._placement = engine.Placement.visible(range(CHIPS), range(8))
+        self._placement = engine.Placement.visible(range(CHIPS), range(engine.Placement.PE_COUNT))
         super().__init__(model_path, server_args)
 
     @override
@@ -114,7 +113,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     def load_modules(
         self, server_args: ServerArgs, loaded_modules: dict[str, nn.Module] | None = None
     ) -> dict[str, Any]:
-        import furiosa_opt_engine as engine
+        import furiosa_opt_models as engine
 
         self._load_config()
         metadata = self.release_metadata
@@ -130,8 +129,9 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
             or server_args.pipeline_config.audio_vae_config.arch_config.sample_rate != 32_000
         ):
             raise ValueError("Furiosa MiniMax H3 requires stereo audio at 32 kHz")
-        staged = engine.Diffusion.open(engine.Checkpoint(self.model_path))
-        owner = staged.to_hbm(engine.Device(self._placement))
+        stored = engine.Diffusion.from_checkpoint(engine.Checkpoint.from_dir(self.model_path))
+        device = engine.Device(self._placement)
+        owner = stored.to_device(device)
         self._engine_pipeline = owner
         audio = owner.audio()
         if audio is None:
@@ -140,16 +140,10 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         modules = dict(loaded_modules or {})
         modules.update(
             {
-                "text_encoder": _TextEncoderModule(owner.text()),
-                "transformer": _TransformerModule(owner.experts()["default"]),
-                "video_vae": _VideoDecoderModule(
-                    owner.video(),
-                    processor=processor,
-                ),
-                "audio_vae": _AudioDecoderModule(
-                    audio,
-                    sample_rate=32_000,
-                ),
+                "text_encoder": _TextEncoderModule(owner.text(), device),
+                "transformer": _TransformerModule(owner.experts()["default"], device),
+                "video_vae": _VideoDecoderModule(owner.video(), device, processor=processor),
+                "audio_vae": _AudioDecoderModule(audio, device, sample_rate=32_000),
             }
         )
         # The native loader still loads the small tokenizer and processor modules; the four

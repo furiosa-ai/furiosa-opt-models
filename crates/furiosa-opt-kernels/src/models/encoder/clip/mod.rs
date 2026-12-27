@@ -1,7 +1,7 @@
 //! Text encoding with caller-owned visibility, intermediate features and a pooling readout.
 use super::{NormalizedEncoder, Unpositioned};
 use crate::Module;
-pub use crate::models::{Ids, Scalar};
+pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::{attention, feedforward, language, transformer};
 use crate::ops::attention::Attention;
 use crate::ops::{
@@ -88,29 +88,14 @@ where
 pub type Body<Embedding, Layers, Norm> = transformer::Encoder<Embedding, Layers, Norm>;
 
 /// The layers' attention reads the operands' bias in its context.
-impl<
-    's,
-    'b,
-    Embedding,
-    Layer,
-    Norm,
-    LayerState,
-    Width: AxisName,
-    Count: AxisName,
-    const LAYERS: usize,
->
-    Module<(
-        &'b mut Operands<Width, Count, LAYERS>,
-        (),
-        &'s mut [LayerState; LAYERS],
-    )> for Body<Embedding, [Layer; LAYERS], Norm>
+impl<'b, Embedding, Layer, Norm, Width: AxisName, Count: AxisName, const LAYERS: usize>
+    Module<&'b mut Operands<Width, Count, LAYERS>> for Body<Embedding, [Layer; LAYERS], Norm>
 where
     Embedding: for<'x> Module<(&'x Ids<Count>, &'x Ids<Count>), Output = Rows<Width, Count>>,
-    Layer: for<'t, 'c> Module<
+    Layer: for<'c> Module<
             (
                 Rows<Width, Count>,
                 &'c attention::Context<&'static (), (), &'b Bias<Count>>,
-                &'t mut LayerState,
             ),
             Output = Rows<Width, Count>,
         >,
@@ -121,11 +106,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (operands, (), state): (
-            &'b mut Operands<Width, Count, LAYERS>,
-            (),
-            &'s mut [LayerState; LAYERS],
-        ),
+        operands: &'b mut Operands<Width, Count, LAYERS>,
     ) -> Self::Output {
         let Operands {
             tokens,
@@ -144,32 +125,8 @@ where
             (
                 ((&*tokens, &*positions), &mut *features, &mut *last),
                 &context,
-                state,
             ),
         )
-    }
-}
-
-impl<'b, Embedding, Layer, Norm, Width: AxisName, Count: AxisName, const LAYERS: usize>
-    Module<&'b mut Operands<Width, Count, LAYERS>> for Body<Embedding, [Layer; LAYERS], Norm>
-where
-    Self: for<'s> Module<
-            (
-                &'b mut Operands<Width, Count, LAYERS>,
-                (),
-                &'s mut [(); LAYERS],
-            ),
-            Output = Rows<Width, Count>,
-        >,
-{
-    type Output = Rows<Width, Count>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        operands: &'b mut Operands<Width, Count, LAYERS>,
-    ) -> Self::Output {
-        self.forward(device, (operands, (), &mut [(); LAYERS]))
     }
 }
 
@@ -182,7 +139,7 @@ pub type Embeddings<Vocabulary, Positions, Width> = language::ConditionedEmbeddi
 pub type Layer<Width, Intermediate, Heads, Activation> = transformer::PreNorm<
     attention::Full<
         attention::Positioned<attention::Projection<Linear<Width, Width>>, Unpositioned>,
-        Attention<PhantomData<Heads>, Scalar>,
+        Attention<PhantomData<Heads>, ScalarTensor>,
         Linear<Width, Width>,
     >,
     feedforward::Mlp<Linear<Width, Intermediate>, Activation, Linear<Intermediate, Width>>,
@@ -192,7 +149,7 @@ pub type Layer<Width, Intermediate, Heads, Activation> = transformer::PreNorm<
 
 pub type Linear<In, Out, const BIAS: usize = 1> = Coefficients<f32, In, Out, BIAS>;
 
-pub type Norm<Width> = LayerNorm<Vector<Width>, Scalar>;
+pub type Norm<Width> = LayerNorm<Vector<Width>, ScalarTensor>;
 
 type Vector<Width> = HbmTensor<f32, m![1], m![Width]>;
 

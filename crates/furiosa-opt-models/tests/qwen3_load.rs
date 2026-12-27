@@ -2,7 +2,7 @@
 
 mod common;
 
-use furiosa_opt_models::{Decoder, Dtype, Storage, decoder};
+use furiosa_opt_models::{CausalLM, Dtype, decoder, host};
 
 use common::Published;
 
@@ -15,12 +15,16 @@ const QWEN3_8B_FP8: Published = Published::new(
     "6124ba90c39c8e2299ddd57f4b4f0df5845480c8",
 );
 
-/// Qwen3-8B opens from its declared header-only checkpoint as its size in BF16.
+/// Qwen3-8B opens from the headers of its checkpoint, zeros for values, as its size in BF16.
 #[test]
 fn qwen3_8b_loads_strictly() {
     let checkpoint = QWEN3_8B.declared();
-    let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
-    assert_eq!((model.size(), model.precision()), ("8B", Dtype::BF16));
+    let model =
+        CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new()).unwrap();
+    assert_eq!(
+        (model.spec().size, model.spec().precision),
+        ("8B", Dtype::Bf16)
+    );
 }
 
 /// The BF16 Qwen3-8B causal line serves only a BF16 checkpoint, and the block-FP8 tree only a
@@ -28,11 +32,15 @@ fn qwen3_8b_loads_strictly() {
 #[test]
 fn one_line_serves_each_precision() {
     let (bf16, fp8) = (QWEN3_8B.checkpoint(), QWEN3_8B_FP8.checkpoint());
-    let model = Decoder::<Storage>::open(&bf16, decoder::Options::new()).unwrap();
-    assert_eq!((model.size(), model.precision()), ("8B", Dtype::BF16));
-    let quantized = Decoder::<Storage>::open(&fp8, decoder::Options::new()).unwrap();
+    let model = CausalLM::<host::Storage>::from_checkpoint(&bf16, decoder::Options::new()).unwrap();
     assert_eq!(
-        (quantized.size(), quantized.precision()),
-        ("8B", Dtype::F8_E4M3)
+        (model.spec().size, model.spec().precision),
+        ("8B", Dtype::Bf16)
+    );
+    let quantized =
+        CausalLM::<host::Storage>::from_checkpoint(&fp8, decoder::Options::new()).unwrap();
+    assert_eq!(
+        (quantized.spec().size, quantized.spec().precision),
+        ("8B", Dtype::F8E4M3)
     );
 }

@@ -8,12 +8,12 @@
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Begin;
 use crate::Module;
 use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::{Flat, Float, SwiGlu, add::Term as PairAxis};
-use crate::ops::vector::{Silu as _, Zip as _};
+use crate::ops::vector;
+use crate::schedule::Begin;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
 
@@ -249,7 +249,7 @@ pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M
     device: &mut Device,
     gate: &DmTensor<bf16, Chips, Cluster, Slice, E>,
 ) -> DmTensor<bf16, Chips, Cluster, Slice, E> {
-    device
+    let stream = device
         .main
         .begin(gate.view())
         .fetch::<Time, m![O % 8]>()
@@ -257,8 +257,8 @@ pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M
         .collect::<Time, m![O % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<Narrow, m![O % 4]>()
-        .vector_silu()
+        .vector_narrow_split::<Narrow, m![O % 4]>();
+    vector::silu(stream)
         .vector_widen_concat::<Time, m![O % 8]>()
         .vector_final()
         .cast::<bf16, m![O % 8 # 16]>()
@@ -353,18 +353,19 @@ fn swiglu_vrf<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + '
                 .view_mut()
                 .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 #{!} ({ Chunks<Elem> }), { Chunk<Elem> }]>(c);
             D::commit_view(
-                unit(device)
-                    .begin(gate_c)
-                    .fetch::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
-                    .fetch_cast::<f32>()
-                    .collect::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![{ Chunk<Elem> } / 4], m![{ Chunk<Elem> } % 4]>()
-                    .vector_silu()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
-                    .vector_widen_concat::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
-                    .vector_final(),
+                vector::silu(
+                    unit(device)
+                        .begin(gate_c)
+                        .fetch::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
+                        .fetch_cast::<f32>()
+                        .collect::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<m![{ Chunk<Elem> } / 4], m![{ Chunk<Elem> } % 4]>(),
+                )
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
+                .vector_widen_concat::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
+                .vector_final(),
                 dst,
             );
             drop(up_vrf);
@@ -395,19 +396,25 @@ fn swiglu_stream<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M 
     };
     let up = unsafe { up.view().reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
     let activated: DmTensor<D, Chips, Cluster, Slice, Elements<Elem>> = D::commit(
-        tu.begin(gate)
-            .fetch::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Elements<Elem> } / 4], m![{ Elements<Elem> } % 4]>()
-            .vector_silu()
-            .vector_widen_concat::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
-            .vector_final(),
+        vector::silu(
+            tu.begin(gate)
+                .fetch::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![{ Elements<Elem> } / 4], m![{ Elements<Elem> } % 4]>(),
+        )
+        .vector_widen_concat::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
+        .vector_final(),
     );
     let product: DmTensor<D, Chips, Cluster, Slice, Elements<Elem>> = D::commit(
-        tu.begin_interleaved::<PairAxis, _, _, _, _, _>(activated.view(), up)
+        vector::zip::<
+                PairAxis,
+                m![{ Runs<Elem> }, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8],
+                m![{ Runs<Elem> }, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 4],
+                m![{ Elements<Elem> } % 4],
+_, _, _, _, _, _,>(tu.begin_interleaved::<PairAxis, _, _, _, _, _>(activated.view(), up)
             .fetch::<
                 m![{ Runs<Elem> }, PairAxis, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8],
                 m![{ Elements<Elem> } % 8],
@@ -417,13 +424,7 @@ fn swiglu_stream<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M 
                 m![{ Runs<Elem> }, PairAxis, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8],
                 m![{ Elements<Elem> } % 8],
             >()
-            .vector_init()
-            .vector_zip::<
-                PairAxis,
-                m![{ Runs<Elem> }, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8],
-                m![{ Runs<Elem> }, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 4],
-                m![{ Elements<Elem> } % 4],
-            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_init(), FpBinaryOp::MulF(FpMulAlu::Mul0))
             .vector_final(),
     );
     // SAFETY: inverse of the local flattening above.
@@ -439,8 +440,8 @@ mod tests {
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::linear::Linear;
     use crate::ops::normalization;
+    use crate::tensor::Weight;
     use crate::tensor::axis::Rows;
-    use crate::tensor::form::Weight;
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
 

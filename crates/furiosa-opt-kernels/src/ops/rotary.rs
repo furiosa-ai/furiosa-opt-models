@@ -9,6 +9,7 @@ use crate::tensor::map::{ConstMap, ConstMapping};
 use crate::tensor::mapping::Packet;
 use core::borrow::Borrow;
 use core::f32::consts::TAU;
+use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -16,9 +17,9 @@ use crate::ops::attention::full::heads::tiles;
 use crate::ops::linear::Groups;
 
 use crate::ops::attention::{RowGroups, TileGroups};
-use crate::ops::vector::Zip;
+use crate::ops::vector;
 use crate::tensor::{axis::Lanes, parallel::Chip};
-use crate::tensor::{live::Live, mapping::Rows as Layout};
+use crate::tensor::{live::Live, mapping::RowGroups as Layout};
 
 use crate::ops::pointwise::multiply::QueryScale;
 use crate::tensor::axis;
@@ -1856,6 +1857,15 @@ pub struct Rotation<Rotated: AxisName, Chips: M = Chip, Rows: AxisName = axis::S
     pub high: CoefficientRows<Rows, Rotated, Chips>,
 }
 
+impl<Rotated: AxisName, Chips: M, Rows: AxisName> fmt::Debug for Rotation<Rotated, Chips, Rows> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rotation")
+            .field("low", &self.low)
+            .field("high", &self.high)
+            .finish()
+    }
+}
+
 impl<Head: AxisName, Rotated: AxisName, Q: M, K: M, D: MaterializableScalar, Chip: M>
     crate::Module<(
         (
@@ -2085,7 +2095,7 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chip: M> Rotary<Head, Rotated
             .cast::<bf16, m![{Symbol<Row<Rotated>>} % 8 # 16]>()
             .commit_trim::<m![{Symbol<Row<Rotated>>} % 8]>()
             .commit();
-        device.main.begin(products.view())
+        let stream = device.main.begin(products.view())
             .fetch::<
                 m![OutputHalf, Half, {Symbol<Row<Rotated>>} / 16],
                 m![{Symbol<Row<Rotated>>} % 16],
@@ -2095,17 +2105,23 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chip: M> Rotary<Head, Rotated
                 m![OutputHalf, Half, {Symbol<Row<Rotated>>} / 8],
                 m![{Symbol<Row<Rotated>>} % 8],
             >()
-            .vector_init()
-            .vector_zip::<
-                Half,
-                m![OutputHalf, {Symbol<Row<Rotated>>} / 8],
-                m![OutputHalf, {Symbol<Row<Rotated>>} / 4],
-                m![{Symbol<Row<Rotated>>} % 4],
-            >(FpBinaryOp::AddF)
-            .vector_final()
-            .cast::<Out, m![{Symbol<Row<Rotated>>} % 8 # ({Symbol<Packet<Out>>})]>()
-            .commit_trim::<m![{Symbol<Row<Rotated>>} % 8]>()
-            .commit_view(output.view_mut());
+            .vector_init();
+        vector::zip::<
+            Half,
+            m![OutputHalf, {Symbol<Row<Rotated>>} / 8],
+            m![OutputHalf, {Symbol<Row<Rotated>>} / 4],
+            m![{Symbol<Row<Rotated>>} % 4],
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(stream, FpBinaryOp::AddF)
+        .vector_final()
+        .cast::<Out, m![{Symbol<Row<Rotated>>} % 8 # ({Symbol<Packet<Out>>})]>()
+        .commit_trim::<m![{Symbol<Row<Rotated>>} % 8]>()
+        .commit_view(output.view_mut());
         let output: DmTensor<
             Out,
             Chip,

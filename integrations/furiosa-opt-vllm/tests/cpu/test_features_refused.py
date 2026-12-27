@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from transformers import AutoConfig
 from vllm.engine.arg_utils import EngineArgs
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm.admission import Refused
 
 MODEL: Final = "Qwen/Qwen3-0.6B"
@@ -40,11 +40,11 @@ def test_refuses_multimodal(tmp_path: Path) -> None:
         "unsloth/gemma-4-12b-it-NVFP4",
         revision=INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
     ).save_pretrained(tmp_path)
-    checkpoint = engine.Checkpoint(tmp_path)
+    checkpoint = engine.Checkpoint.from_dir(tmp_path)
     with pytest.raises(NotImplementedError, match="a media encoder loads alone"):
-        _ = engine.Decoder.open(checkpoint)
-    _ = engine.Vision.open(checkpoint)
-    _ = engine.Audio.open(checkpoint)
+        _ = engine.CausalLM.from_checkpoint(checkpoint)
+    _ = engine.Vision.from_checkpoint(checkpoint)
+    _ = engine.Audio.from_checkpoint(checkpoint)
 
 
 @pytest.mark.usefixtures("platform_env")

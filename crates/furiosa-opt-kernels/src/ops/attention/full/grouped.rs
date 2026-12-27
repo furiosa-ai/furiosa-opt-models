@@ -3,9 +3,10 @@
 use super::{Joint, Projection, QkvSource};
 use crate::Module;
 use crate::ops::collective::{GatherTile as Tile, Pieces, Tiled};
+use crate::ops::linear::grouped::{Grouped, Layout};
 use crate::ops::linear::{self, Linear};
-use crate::tensor::form::grouped::{Grouped, Layout};
 use crate::tensor::live::{BlockPrefix, Live, Partitioned};
+use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Shard;
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
@@ -23,7 +24,7 @@ impl<
     W: AxisName,
     S: AxisName,
     U: AxisName,
-    Storage,
+    X: Memory,
     Head,
     Rotated,
     const N: usize,
@@ -38,7 +39,7 @@ impl<
                 In,
                 Joint<W>,
                 m![{ Symbol<Shard<N>> }],
-                Grouped<In, Joint<W>, m![{ Symbol<Shard<N>> }], Storage>,
+                Grouped<In, Joint<W>, m![{ Symbol<Shard<N>> }], X>,
             >,
             Head,
             Rotated,
@@ -46,7 +47,8 @@ impl<
         >,
     >
 where
-    Storage: Borrow<HbmTensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>>,
+    X::Tensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>:
+        Borrow<HbmTensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>>,
 {
     type Output = Live<
         (
@@ -88,7 +90,7 @@ impl<
     In: AxisName,
     W: AxisName,
     S: AxisName,
-    Storage,
+    X: Memory,
     Head,
     Rotated,
     const N: usize,
@@ -102,14 +104,15 @@ impl<
             In,
             Joint<W>,
             m![{ Symbol<Shard<N>> }],
-            Grouped<In, Joint<W>, m![{ Symbol<Shard<N>> }], Storage>,
+            Grouped<In, Joint<W>, m![{ Symbol<Shard<N>> }], X>,
         >,
         Head,
         Rotated,
         SOURCE,
     >
 where
-    Storage: Borrow<HbmTensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>>,
+    X::Tensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>:
+        Borrow<HbmTensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>>,
 {
     type Output = Partitioned<
         (
@@ -148,20 +151,21 @@ impl<
     In: AxisName,
     W: AxisName,
     R: AxisName,
-    Chips: M,
-    T,
+    Chips: M + 'static,
+    X: Memory,
     Head,
     Rotated,
     const SOURCE: QkvSource,
 > Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
     for Projection<
-        Linear<In, Joint<W>, Chips, Grouped<In, Joint<W>, Chips, T>>,
+        Linear<In, Joint<W>, Chips, Grouped<In, Joint<W>, Chips, X>>,
         Head,
         Rotated,
         SOURCE,
     >
 where
-    T: Borrow<HbmTensor<bf16, Chips, Layout<In, Joint<W>>>>,
+    X::Tensor<bf16, Chips, Layout<In, Joint<W>>>:
+        Borrow<HbmTensor<bf16, Chips, Layout<In, Joint<W>>>>,
 {
     type Output = (
         HbmTensor<bf16, Chips, m![R, W]>,
@@ -193,7 +197,7 @@ impl<
     In: AxisName,
     W: AxisName,
     S: AxisName,
-    Storage,
+    X: Memory,
     Head,
     Rotated,
     const N: usize,
@@ -207,14 +211,15 @@ impl<
             In,
             Joint<W>,
             m![{ Symbol<Shard<N>> }],
-            Grouped<In, Joint<W>, m![{ Symbol<Shard<N>> }], Storage>,
+            Grouped<In, Joint<W>, m![{ Symbol<Shard<N>> }], X>,
         >,
         Head,
         Rotated,
         SOURCE,
     >
 where
-    Storage: Borrow<HbmTensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>>,
+    X::Tensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>:
+        Borrow<HbmTensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>>,
 {
     type Output = (
         HbmTensor<bf16, m![{ Symbol<Shard<N>> }], m![{ Symbol<Pieces<S, N>> }, W]>,
