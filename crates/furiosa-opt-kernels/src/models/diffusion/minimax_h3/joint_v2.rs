@@ -1990,16 +1990,20 @@ fn add_down(
     residual
 }
 
-/// `rows * gate + base`.
+/// `rows * gate + base`. The streams turn every seven packets: each turn waits for the vector
+/// engine, whose 32-line register cache holds the gate's 21 lines and a run beside them.
 fn scale_add<S: M>(
     device: &mut Device,
     rows: &Dm<TileCluster, S, m![Row, Width % 168]>,
     gate: &Vrf<TileCluster, S, m![Width % 168]>,
     base: &Dm<TileCluster, S, m![Row, Width % 168]>,
 ) -> Dm<TileCluster, S, m![Row, Width % 168]> {
-    ZipWith::<_, Dm<_, _, _>, _, Turns<m![Row, Width % 168 / 8]>>::new(main(), |pair, gate| {
-        pair.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gate, ())
-            .vector_fp_zip(FpBinaryOp::AddF)
-    })
+    ZipWith::<_, Dm<_, _, _>, _, Turns<m![Row, Width % 168 / 56], m![Width % 56 / 8]>>::new(
+        main(),
+        |pair, gate| {
+            pair.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gate, ())
+                .vector_fp_zip(FpBinaryOp::AddF)
+        },
+    )
     .forward(device, (rows.view(), base.view(), gate))
 }
