@@ -7,8 +7,7 @@ use crate::ops::transfer::check_dm_bounds;
 use crate::tensor::map::SizeOf;
 use crate::tensor::mapping::Packet;
 
-/// A mapping whose axes `A` and `B` are each to be read at one place.
-type Whole<L, A, N, B, R> = m![{ L }, { A }, { N }, { B }, { R }];
+/// One place of the axes `A` and `B` of `[L, A, N, B, R]`.
 type Place<L, A, N, B, R> = m![
     { L },
     { A } = 1 # ({ Symbol<SizeOf<A>> }),
@@ -156,9 +155,20 @@ where
     }
 }
 
-/// The part of `source` at place `a` of axis `A` and place `b` of axis `B`.
-pub fn at<'a, D: MaterializableScalar, X: M, L: M, A: M + 'static, N: M, B: M + 'static, R: M>(
-    source: HbmTensorView<'a, D, X, Whole<L, A, N, B, R>>,
+/// The part of `source`, `[L, A, N, B, R]` in any grouping of its axes, at place `a` of axis `A`
+/// and place `b` of axis `B`.
+pub fn at<
+    'a,
+    L: M,
+    A: M + 'static,
+    N: M,
+    B: M + 'static,
+    R: M,
+    D: MaterializableScalar,
+    X: M,
+    Source: M,
+>(
+    source: HbmTensorView<'a, D, X, Source>,
     (a, b): (usize, usize),
 ) -> HbmTensorView<'a, D, X, Place<L, A, N, B, R>> {
     source
@@ -169,15 +179,16 @@ pub fn at<'a, D: MaterializableScalar, X: M, L: M, A: M + 'static, N: M, B: M + 
 /// As [`at`], to write.
 pub fn at_mut<
     'a,
-    D: MaterializableScalar,
-    X: M,
     L: M,
     A: M + 'static,
     N: M,
     B: M + 'static,
     R: M,
+    D: MaterializableScalar,
+    X: M,
+    Into: M,
 >(
-    into: HbmTensorViewMut<'a, D, X, Whole<L, A, N, B, R>>,
+    into: HbmTensorViewMut<'a, D, X, Into>,
     (a, b): (usize, usize),
 ) -> HbmTensorViewMut<'a, D, X, PlaceMut<L, A, N, B, R>> {
     into.tile::<A, 1, m![{ L }, { A } = 1 #{!} ({ Symbol<SizeOf<A>> }), { N }, { B }, { R }]>(a)

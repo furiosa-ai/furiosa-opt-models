@@ -26,9 +26,15 @@ use crate::ops::{
     transfer::{AllGather, AllToAll, InnerTile, TileWindow},
     vector::Silu as _,
 };
-use crate::tensor::map::ConstMapping;
+use crate::tensor::{map::ConstMapping, mapping::name_copies};
 
 pub mod host;
+
+use mapping::*;
+pub use mapping::{
+    Chip, EmbeddedTime as EmbeddedTimeHbm, Hidden as HiddenHbm, Packed as PackedHbm, PackedCap,
+    TimeFeatures, TimeStep, TimeTable as TimeHbm, Width,
+};
 
 const EPSILON: f32 = 1e-5;
 /// `1 / sqrt(Head)`.
@@ -43,308 +49,330 @@ const AUDIO: (usize, usize) = (1, 2);
 const AUDIO_GROUPS: usize = AUDIO_ROWS / Row::SIZE;
 const MAX_TEXT_GROUPS: usize = DEFAULT_MAX_TEXT / (PARTS * Row::SIZE);
 
-axes![
-    ChipAxis = 4,
-    Source = 4,
-    LocalCap = 10240,
-    LocalGroups = 640,
-    PackedCap = 10496,
-    JoinedCap = 40960,
-    JoinedGroups = 2560,
-    KeyCap = 43520,
-    KeyGroups = 2720,
-    RowTile = 256,
-    GroupTile = 16,
-    GroupBlock = 8,
-    GroupRun = 4,
-    GroupOne = 1,
-    WindowGroups = 64,
-    Row = 16,
-    Width = 5376,
-    Time = 3072,
-    TimeStep = 2,
-    TimeFeatures = 2688,
-    ModRows = 8,
-    ModChunks = 6,
-    LocalMod = 24192,
-    FullMod = 96768,
-    Modality = 3,
-    SpanTile = 4,
-    HeadPad = 16,
-    HeadSlot = 8,
-    JointLanes = 5376,
-    QueryKey = 2,
-    Kept = 168,
-    ValueHalf = 2,
-    ValueSlot = 8,
-    ValueLanes = 1024,
-    ValuePair = 2,
-    SplitLanes = 640,
-    ClusterHeads = 7,
-    Head = 128,
-    Channel = 136,
-    Ones = 8,
-    LocalAttended = 1792,
-    PaddedAttended = 2048,
-    InterPair = 2,
-    Band = 8,
-    InterTile = 3584,
-    InterHalf = 7168,
-    QTile = 4096,
-    QTail = 1024,
-    HeadOne = 1,
-    HeadQuad = 4,
-    QSl = 8,
-    QSub = 32,
-    QRows = 16,
-    KSpans = 17,
-    KSpan = 2560,
-    KSl = 32,
-    KBlk = 80,
-];
-
-pub type Chip = m![ChipAxis];
-type Hbm<E> = HbmTensor<bf16, Chip, E>;
-type Dm<C, S, E> = DmTensor<bf16, Chip, C, S, E>;
-type DmF32<C, S, E> = DmTensor<f32, Chip, C, S, E>;
-type Vrf<C, S, E> = VrfTensor<f32, Chip, C, S, E>;
-type Trf<C, S, L, E> = TrfTensor<bf16, Chip, C, S, L, E>;
-
-type ClRep = m![2];
-type ClLocalMod = m![LocalMod % 2688 / 1344];
-type ClHeads = m![HeadPad / 8];
-/// The half of a tile's, or a block's, row groups a cluster owns.
-type ClTile = m![GroupTile / 8];
-type ClBlock = m![GroupBlock / 4];
-
-pub type CountHbm = HbmTensor<i32, Chip, m![1]>;
-/// `Groups` of 16 rows by 32 parts of the features.
-type RowsHbm<Groups> = Hbm<m![Groups, Width / 168, Row, Width % 168]>;
-pub type HiddenHbm = RowsHbm<LocalGroups>;
 /// Bytes of a chip's hidden rows.
 pub const HIDDEN_BYTES: usize = LocalCap::SIZE * Width::SIZE * size_of::<bf16>();
-/// One row tile of every chip, in the chips' order.
-type WindowRows = RowsHbm<WindowGroups>;
-/// Row tiles 0 and 1 of every chip.
-type Windows = (WindowRows, WindowRows);
-/// One row tile of every chip.
-type WindowHbm = Hbm<m![ChipAxis, GroupTile, Width / 168, Row, Width % 168]>;
-/// Four copies of the video's time features, then four of the audio's, with a one in column 2688,
-/// where the modulation weights hold their bias.
-pub type TimeHbm = Hbm<m![ModRows, Time]>;
-/// The embedded video and audio timesteps, before their activation.
-pub type EmbeddedTimeHbm = HbmTensor<f32, Chip, m![TimeStep, TimeFeatures]>;
-/// Hidden rows a row at a time, as the stages around the blocks hold them.
-pub type PackedHbm = Hbm<m![PackedCap, Width]>;
-/// One for a row that holds a token and zero for a padding row, in every lane.
-pub type KeepHbm = Hbm<m![LocalGroups, Row, Ones]>;
-pub type RotHbm = Hbm<m![JoinedGroups, Row, Head % 64]>;
-/// One per visible key and zero per padding key, for every query's softmax mass.
-pub type VisibleHbm = Hbm<m![KSpans, KSl, Ones, KBlk]>;
-type LocalModHbm = Hbm<m![ModRows, LocalMod / 2688, LocalMod % 2688]>;
-type ModHbm = Hbm<m![ModRows, FullMod]>;
-/// The modulation chunks of every row group of the leading row tiles, and of one all-video tile.
-type ModTilesHbm = Hbm<m![SpanTile, ModChunks, GroupTile, Width]>;
-/// Those tiles and the first all-video one, which stands for every later tile.
-type Modulation = (ModTilesHbm, usize);
-/// Heads 7 and 15 are padding: head `8 * c + s` is the head that cluster `c` attends in slot `s`.
-type HeadsHbm<Groups> = Hbm<m![HeadPad, Groups, Row, Head]>;
-/// Rows of a cluster's eight value slots in turned squares of eight rows by eight features.
-type ValuesHbm = Hbm<
-    m![
-        ValueHalf,
-        KeyGroups,
-        Row / 8,
-        ValueLanes / 8,
-        Row % 8,
-        ValueLanes % 8
-    ],
->;
-type SlotHbm<Rows> = Hbm<m![{ ClHeads }, HeadSlot, Rows, Head]>;
-/// Slot 7 is padding, so a row's attended features are its leading 1792.
-type JoinedHeadsHbm = Hbm<
-    m![
-        JoinedGroups,
-        HeadSlot,
-        { ClHeads },
-        Head / 32,
+
+/// The axes of the block, and its tensors by what they hold. `Copies` hold the same values in every
+/// slice of a broadcast factor, before the slices are named; a `Register` is what a pass reads.
+pub mod mapping {
+    use furiosa_opt_std::prelude::*;
+
+    use crate::ops::linear::contract::rows::RowRegister;
+
+    axes![
+        ChipAxis = 4,
+        Source = 4,
+        LocalCap = 10240,
+        LocalGroups = 640,
+        PackedCap = 10496,
+        JoinedCap = 40960,
+        JoinedGroups = 2560,
+        KeyGroups = 2720,
+        RowTile = 256,
+        GroupTile = 16,
+        GroupBlock = 8,
+        GroupRun = 4,
+        GroupOne = 1,
+        WindowGroups = 64,
+        Row = 16,
+        Width = 5376,
+        Time = 3072,
+        TimeStep = 2,
+        TimeFeatures = 2688,
+        ModRows = 8,
+        ModChunks = 6,
+        LocalMod = 24192,
+        FullMod = 96768,
+        Modality = 3,
+        SpanTile = 4,
+        HeadPad = 16,
+        HeadSlot = 8,
+        JointLanes = 5376,
+        QueryKey = 2,
+        Kept = 168,
+        ValueHalf = 2,
+        ValueLanes = 1024,
+        ValuePair = 2,
+        SplitLanes = 640,
+        ClusterHeads = 7,
+        Head = 128,
+        Channel = 136,
+        Ones = 8,
+        LocalAttended = 1792,
+        Band = 8,
+        InterHalf = 7168,
+        QueryTile = 4096,
+        QueryTail = 1024,
+        HeadOne = 1,
+        HeadQuad = 4,
+        QueryGroup = 8,
+        QueryShare = 32,
+        QueryRow = 16,
+        KeySpans = 17,
+        KeySpan = 2560,
+        KeyShare = 32,
+        KeyBlock = 80,
+    ];
+
+    pub type Chip = m![ChipAxis];
+    pub(super) type Hbm<E> = HbmTensor<bf16, Chip, E>;
+    pub(super) type Dm<C, S, E, D = bf16> = DmTensor<D, Chip, C, S, E>;
+    pub(super) type Vrf<C, S, E> = VrfTensor<f32, Chip, C, S, E>;
+    pub(super) type Trf<C, S, L, E> = TrfTensor<bf16, Chip, C, S, L, E>;
+
+    pub(super) type EachCluster = m![2];
+    pub(super) type ModCluster = m![LocalMod % 2688 / 1344];
+    pub(super) type HeadCluster = m![HeadPad / 8];
+    /// The half of a tile's, or a block's, row groups a cluster owns.
+    pub(super) type TileCluster = m![GroupTile / 8];
+    pub(super) type BlockCluster = m![GroupBlock / 4];
+
+    pub type RowCount = HbmTensor<i32, Chip, m![1]>;
+    /// `Groups` of 16 rows by 32 parts of the features.
+    pub(super) type RowGroups<Groups> = Hbm<m![Groups, Width / 168, Row, Width % 168]>;
+    pub type Hidden = RowGroups<LocalGroups>;
+    /// One row tile of every chip, in the chips' order.
+    pub(super) type WindowRows = RowGroups<WindowGroups>;
+    /// Row tiles 0 and 1 of every chip.
+    pub(super) type Windows = (WindowRows, WindowRows);
+    /// One row tile of every chip.
+    pub(super) type Window = Hbm<m![ChipAxis, GroupTile, Width / 168, Row, Width % 168]>;
+    /// Four copies of the video's time features, then four of the audio's, with a one in column
+    /// 2688, where the modulation weights hold their bias.
+    pub type TimeTable = Hbm<m![ModRows, Time]>;
+    /// The embedded video and audio timesteps, before their activation.
+    pub type EmbeddedTime = HbmTensor<f32, Chip, m![TimeStep, TimeFeatures]>;
+    /// Hidden rows a row at a time, as the stages around the blocks hold them.
+    pub type Packed = Hbm<m![PackedCap, Width]>;
+    /// One for a row that holds a token and zero for a padding row, in every lane.
+    pub type Keep = Hbm<m![LocalGroups, Row, Ones]>;
+    pub type Rotation = Hbm<m![JoinedGroups, Row, Head % 64]>;
+    /// One per visible key and zero per padding key, for every query's softmax mass.
+    pub type Visible = Hbm<m![KeySpans, KeyShare, Ones, KeyBlock]>;
+    pub(super) type LocalModulation = Hbm<m![ModRows, LocalMod]>;
+    pub(super) type FullModulation = Hbm<m![ModRows, FullMod]>;
+    /// The modulation chunks of every row group of the leading row tiles, and of one all-video tile.
+    pub(super) type ModulationTiles = Hbm<m![SpanTile, ModChunks, GroupTile, Width]>;
+    /// Those tiles and the first all-video one, which stands for every later tile.
+    pub(super) type Modulation = (ModulationTiles, usize);
+    /// Heads 7 and 15 are padding: cluster `c` attends head `8 * c + s` in its slot `s`.
+    pub(super) type Heads<Groups> = Hbm<m![HeadPad, Groups, Row, Head]>;
+    /// Rows of a cluster's eight value slots in turned squares of eight rows by eight features.
+    pub(super) type ValueHeads = Hbm<
+        m![
+            ValueHalf,
+            KeyGroups,
+            Row / 8,
+            ValueLanes / 8,
+            Row % 8,
+            ValueLanes % 8
+        ],
+    >;
+
+    /// Slot 7 is padding, so a row's attended features are its leading 1792.
+    pub(super) type JoinedHeads = Hbm<
+        m![
+            JoinedGroups,
+            HeadSlot,
+            { HeadCluster },
+            Head / 32,
+            Row,
+            Head % 32
+        ],
+    >;
+    /// One row tile of attended rows.
+    pub(super) type AttendedTile = m![GroupTile, LocalAttended / 32, Row, LocalAttended % 32];
+    pub(super) type OwnedTile = Hbm<m![Source, { AttendedTile }]>;
+    /// One row tile of this chip from every source chip.
+    pub(super) type ExchangedTile = HbmTensor<bf16, m![Source], m![ChipAxis, { AttendedTile }]>;
+    pub(super) type GatheredTile = Hbm<m![Source, { AttendedTile }]>;
+    pub(super) type Intermediate = Hbm<m![LocalGroups, InterHalf / 112, Row, InterHalf % 112]>;
+
+    pub type AdalnWeight = Hbm<
+        m![
+            LocalMod / 2688,
+            { ModCluster },
+            LocalMod % 1344 / 168,
+            Time / 96,
+            LocalMod % 168,
+            Time % 96
+        ],
+    >;
+    pub type NormWeight = Hbm<m![Width]>;
+    /// The gains of the queries' and of the keys' norm.
+    pub type HeadNormWeight = Hbm<m![QueryKey, Head]>;
+    pub type QkvWeight = Hbm<m![JointLanes / 672, Width / 168, JointLanes % 672, Width % 168]>;
+    pub type OutWeight = Hbm<
+        m![
+            Width / 672,
+            Source,
+            LocalAttended / 224,
+            Width % 672,
+            LocalAttended % 224
+        ],
+    >;
+    pub type UpWeight = Hbm<m![InterHalf / 448, Width / 168, InterHalf % 448, Width % 168]>;
+    pub type DownWeight = Hbm<m![Width / 672, InterHalf / 224, Width % 672, InterHalf % 224]>;
+
+    pub(super) type AdalnSlice = m![LocalMod % 1344 / 168, Time / 96];
+    pub(super) type TimeParts = Dm<EachCluster, m![8, Time / 96], m![ModRows, Time % 96]>;
+    pub(super) type TimeRegister =
+        Trf<ModCluster, AdalnSlice, m![ModRows], Pair<m![1], m![Time % 96]>>;
+    pub(super) type AdalnPanel = Dm<ModCluster, AdalnSlice, m![LocalMod % 168, Time % 96]>;
+    pub(super) type ModulationPart =
+        Dm<ModCluster, m![LocalMod % 1344 / 168, 32], m![ModRows, LocalMod % 168]>;
+
+    /// A row tile with its feature parts innermost, as a row's statistics reduce.
+    pub(super) type Rows = Dm<TileCluster, m![GroupTile % 8, Width / 168], m![Row, Width % 168]>;
+    /// A row tile with its row groups innermost, as a projection leaves it.
+    pub(super) type Parts = Dm<TileCluster, m![Width / 168, GroupTile % 8], m![Row, Width % 168]>;
+    pub(super) type ParamCopies = Dm<EachCluster, m![8, Width / 168], m![Width % 168]>;
+    pub(super) type RowsParam = Dm<TileCluster, m![GroupTile % 8, Width / 168], m![Width % 168]>;
+    pub(super) type RowsMean = Dm<TileCluster, m![GroupTile % 8, Width / 168], m![Row], f32>;
+    pub(super) type KeepTile = Dm<TileCluster, m![GroupTile % 8, 32], m![Row, Ones]>;
+    pub(super) type KeepRegister = Vrf<TileCluster, m![GroupTile % 8, Width / 168], m![Row, 1 # 8]>;
+    pub(super) type ParamRegister =
+        Vrf<TileCluster, m![GroupTile % 8, Width / 168], m![Width % 168]>;
+    pub(super) type PartsParam = Dm<TileCluster, m![Width / 168, GroupTile % 8], m![Width % 168]>;
+    pub(super) type PartsParamRegister =
+        Vrf<TileCluster, m![Width / 168, GroupTile % 8], m![Width % 168]>;
+
+    /// Row groups of a block, eight rows each.
+    pub(super) type BlockGroups = m![GroupBlock % 4, Row / 8];
+    pub(super) type QkvSlice = m![JointLanes / 672, Width / 168];
+    pub(super) type QkvRowsCopies =
+        Dm<BlockCluster, m![8, Width / 168], m![GroupBlock % 4, Row, Width % 168]>;
+    pub(super) type QkvRows = Dm<BlockCluster, QkvSlice, m![GroupBlock % 4, Row, Width % 168]>;
+    pub(super) type QkvRegister =
+        RowRegister<Chip, BlockCluster, QkvSlice, m![Row % 8], BlockGroups, Width, Broadcast<168>>;
+    pub(super) type QkvPanelCopies = Dm<EachCluster, QkvSlice, m![JointLanes % 672, Width % 168]>;
+    pub(super) type QkvPanel = Dm<BlockCluster, QkvSlice, m![JointLanes % 672, Width % 168]>;
+    /// A block's queries, keys and values, eight rows a slice: 32 parts of one whole head and 40
+    /// features of the split value heads.
+    pub(super) type Lanes =
+        Dm<BlockCluster, m![JointLanes / 168, { BlockGroups }], m![Row % 8, JointLanes % 168]>;
+    pub(super) type PartSlice = m![QueryKey, HeadPad, { BlockGroups }];
+    pub(super) type StripSlice = m![HeadPad, GroupTile % 8, Row / 8];
+    pub(super) type ValueTile = Dm<
+        m![ValueHalf],
+        m![GroupTile, Row / 8, ValueLanes / 128],
+        m![ValueLanes % 128 / 8, Row % 8, ValueLanes % 8],
+    >;
+    /// Whole heads of a row tile over all slices.
+    pub(super) type Strip = Dm<TileCluster, StripSlice, m![Row % 8, Head]>;
+    pub(super) type HeadGainCopies = Dm<EachCluster, m![QueryKey, 128], m![Head]>;
+    pub(super) type HeadGain = Dm<BlockCluster, PartSlice, m![Head]>;
+    /// A block's lanes in turned squares of eight rows by eight features.
+    pub(super) type TurnedLanes = Dm<BlockCluster, PartSlice, m![Kept / 8, Row % 8, Kept % 8]>;
+    /// A block's whole heads, eight rows a slice.
+    pub(super) type PartHeads = Dm<BlockCluster, PartSlice, m![Row % 8, Head]>;
+    pub(super) type HeadMean = Dm<BlockCluster, PartSlice, m![Row % 8], f32>;
+    pub(super) type HeadGainRegister = Vrf<BlockCluster, PartSlice, m![Head]>;
+    pub(super) type HalfHead = m![Row % 8, Head / 64 = 1 # 2, Head % 64];
+    pub(super) type HalfHeads = Dm<BlockCluster, PartSlice, m![Row % 8, Head % 64]>;
+    pub(super) type AngleCopies = Dm<BlockCluster, m![32, { BlockGroups }], m![Row % 8, Head % 64]>;
+    pub(super) type Angles = Dm<BlockCluster, PartSlice, m![Row % 8, Head % 64]>;
+    pub(super) type AngleRegister = Vrf<BlockCluster, PartSlice, m![Row % 8, Head % 64]>;
+
+    /// Row groups of eight in one half of every group's 16 rows.
+    pub(super) type HalfGroups = m![GroupTile % 8];
+    pub(super) type OutSlice = m![Width / 672, Source, LocalAttended / 224];
+    pub(super) type OutRowsCopies =
+        Dm<TileCluster, m![8, Source, LocalAttended / 224], OutElements>;
+    pub(super) type OutElements = m![
+        GroupTile % 8,
+        LocalAttended % 224 / 32,
         Row,
-        Head % 32
-    ],
->;
-type JoinedAttnHbm = Hbm<m![JoinedGroups, PaddedAttended / 32, Row, PaddedAttended % 32]>;
-/// One row tile of attended rows.
-type AttendedTile = m![GroupTile, LocalAttended / 32, Row, LocalAttended % 32];
-type OwnedTileHbm = Hbm<m![Source, { AttendedTile }]>;
-/// One row tile of this chip from every source chip.
-type ExchangedTileHbm = HbmTensor<bf16, m![Source], m![ChipAxis, { AttendedTile }]>;
-type AttendedTileHbm = Hbm<m![Source, { AttendedTile }]>;
-type InterHbm = Hbm<
-    m![
-        LocalGroups,
-        InterPair,
-        InterTile / 112,
-        Row,
-        InterTile % 112
-    ],
->;
-type InterHalfHbm = Hbm<m![LocalGroups, InterHalf / 112, Row, InterHalf % 112]>;
+        LocalAttended % 32
+    ];
+    pub(super) type OutRows = Dm<TileCluster, OutSlice, OutElements>;
+    pub(super) type OutRegister = RowRegister<
+        Chip,
+        TileCluster,
+        OutSlice,
+        m![Row % 8],
+        HalfGroups,
+        LocalAttended,
+        Broadcast<224>,
+    >;
+    pub(super) type OutPanelCopies =
+        Dm<EachCluster, OutSlice, m![Width % 672, LocalAttended % 224]>;
+    pub(super) type OutPanel = Dm<TileCluster, OutSlice, m![Width % 672, LocalAttended % 224]>;
 
-pub type AdalnWeightHbm = Hbm<
-    m![
-        LocalMod / 2688,
-        { ClLocalMod },
-        LocalMod % 1344 / 168,
-        Time / 96,
-        LocalMod % 168,
-        Time % 96
-    ],
->;
-pub type NormWeightHbm = Hbm<m![Width]>;
-/// The gains of the queries' and of the keys' norm.
-pub type HeadNormWeightHbm = Hbm<m![QueryKey, Head]>;
-pub type QkvWeightHbm = Hbm<m![JointLanes / 672, Width / 168, JointLanes % 672, Width % 168]>;
-pub type OutWeightHbm = Hbm<
-    m![
-        Width / 672,
-        Source,
-        LocalAttended / 224,
-        Width % 672,
-        LocalAttended % 224
-    ],
->;
-pub type MlpUpWeightHbm = Hbm<
-    m![
-        InterPair,
-        InterTile / 448,
-        Width / 168,
-        InterTile % 448,
-        Width % 168
-    ],
->;
-pub type MlpDownWeightHbm = Hbm<m![Width / 672, InterHalf / 224, Width % 672, InterHalf % 224]>;
+    pub(super) type UpSlice = m![InterHalf % 3584 / 448, Width / 168];
+    /// The clusters project the same row band into a half of the pass's features each, so a pass
+    /// loads every weight once.
+    pub(super) type UpRowsCopies = Dm<EachCluster, m![8, Width / 168], m![Band, Row, Width % 168]>;
+    pub(super) type UpRows = Dm<m![InterHalf / 3584], UpSlice, m![Band, Row, Width % 168]>;
+    pub(super) type UpRegister = RowRegister<
+        Chip,
+        m![InterHalf / 3584],
+        UpSlice,
+        m![Row % 8],
+        m![Band],
+        Width,
+        Broadcast<168>,
+    >;
+    pub(super) type UpPanel = Dm<m![InterHalf / 3584], UpSlice, m![InterHalf % 448, Width % 168]>;
+    pub(super) type InterSlice = m![InterHalf % 3584 / 112, Band];
+    pub(super) type InterRows = Dm<m![InterHalf / 3584], InterSlice, m![Row, InterHalf % 112]>;
+    pub(super) type InterHalfRows =
+        Dm<m![InterHalf / 3584], InterSlice, m![Row % 8, InterHalf % 112]>;
+    pub(super) type InterRegister =
+        Vrf<m![InterHalf / 3584], InterSlice, m![Row % 8, InterHalf % 112]>;
 
-type AdalnSlice = m![LocalMod % 1344 / 168, Time / 96];
-type TimeDm = Dm<ClRep, m![8, Time / 96], m![ModRows, Time % 96]>;
-type TimeTrf = Trf<ClLocalMod, AdalnSlice, m![ModRows], Pair<m![1], m![Time % 96]>>;
-type AdalnWeightDm = Dm<ClLocalMod, AdalnSlice, m![LocalMod % 168, Time % 96]>;
-type LocalModDm = Dm<ClLocalMod, m![LocalMod % 1344 / 168, 32], m![ModRows, LocalMod % 168]>;
+    pub(super) type DownSlice = m![Width / 672, InterHalf / 224];
+    pub(super) type DownRowsCopies = Dm<
+        TileCluster,
+        m![8, InterHalf / 224],
+        m![GroupTile % 8, InterHalf % 224 / 112, Row, InterHalf % 112],
+    >;
+    pub(super) type DownRows =
+        Dm<TileCluster, DownSlice, m![GroupTile % 8, InterHalf % 224 / 112, Row, InterHalf % 112]>;
+    pub(super) type DownRegister = RowRegister<
+        Chip,
+        TileCluster,
+        DownSlice,
+        m![Row % 8],
+        HalfGroups,
+        InterHalf,
+        Broadcast<224>,
+    >;
+    pub(super) type DownPanelCopies = Dm<EachCluster, DownSlice, m![Width % 672, InterHalf % 224]>;
+    pub(super) type DownPanel = Dm<TileCluster, DownSlice, m![Width % 672, InterHalf % 224]>;
 
-/// A row tile with its feature parts innermost, as a row's statistics reduce.
-type RowsDm = Dm<ClTile, m![GroupTile % 8, Width / 168], m![Row, Width % 168]>;
-/// A row tile with its row groups innermost, as a projection leaves it.
-type PartsDm = Dm<ClTile, m![Width / 168, GroupTile % 8], m![Row, Width % 168]>;
-type RowsGainDm = Dm<ClTile, m![GroupTile % 8, Width / 168], m![Width % 168]>;
-type RowsParamBcastDm = Dm<ClRep, m![8, Width / 168], m![Width % 168]>;
-type RowsParamDm = Dm<ClTile, m![GroupTile % 8, Width / 168], m![Width % 168]>;
-type RowsMeanDm = DmF32<ClTile, m![GroupTile % 8, Width / 168], m![Row]>;
-type RowsKeepDm = Dm<ClTile, m![GroupTile % 8, 32], m![Row, Ones]>;
-type RowsKeepVrf = Vrf<ClTile, m![GroupTile % 8, Width / 168], m![Row, 1 # 8]>;
-type RowsGateVrf = Vrf<ClTile, m![GroupTile % 8, Width / 168], m![Width % 168]>;
-type PartsParamDm = Dm<ClTile, m![Width / 168, GroupTile % 8], m![Width % 168]>;
-type PartsGateVrf = Vrf<ClTile, m![Width / 168, GroupTile % 8], m![Width % 168]>;
-
-/// Row groups of a block, eight rows each.
-type BlockGroups = m![GroupBlock % 4, Row / 8];
-type QkvSlice = m![JointLanes / 672, Width / 168];
-type QkvActDm = Dm<ClBlock, m![8, Width / 168], m![GroupBlock % 4, Row, Width % 168]>;
-type QkvAct = Dm<ClBlock, QkvSlice, m![GroupBlock % 4, Row, Width % 168]>;
-type QkvRegister =
-    RowRegister<Chip, ClBlock, QkvSlice, m![Row % 8], BlockGroups, Width, Broadcast<168>>;
-type QkvWeightBcastDm = Dm<ClRep, QkvSlice, m![JointLanes % 672, Width % 168]>;
-type QkvWeightDm = Dm<ClBlock, QkvSlice, m![JointLanes % 672, Width % 168]>;
-/// A block's queries, keys and values, eight rows a slice: 32 parts of one whole head and 40
-/// features of the split value heads.
-type LanesDm = Dm<ClBlock, m![JointLanes / 168, { BlockGroups }], m![Row % 8, JointLanes % 168]>;
-type PartSlice = m![QueryKey, HeadPad, { BlockGroups }];
-type StripSlice = m![HeadPad, GroupTile % 8, Row / 8];
-type ValueTileDm = Dm<
-    m![ValueHalf],
-    m![GroupTile, Row / 8, ValueLanes / 128],
-    m![ValueLanes % 128 / 8, Row % 8, ValueLanes % 8],
->;
-/// Whole heads of a row tile over all slices.
-type StripDm = Dm<ClTile, StripSlice, m![Row % 8, Head]>;
-type HeadNormBcastDm = Dm<ClRep, m![QueryKey, 128], m![Head]>;
-type HeadNormDm = Dm<ClBlock, PartSlice, m![Head]>;
-/// A block's lanes in turned squares of eight rows by eight features.
-type TurnedLanesDm = Dm<ClBlock, PartSlice, m![Kept / 8, Row % 8, Kept % 8]>;
-/// A block's whole heads, eight rows a slice.
-type PartHeadsDm = Dm<ClBlock, PartSlice, m![Row % 8, Head]>;
-type HeadMeanDm = DmF32<ClBlock, PartSlice, m![Row % 8]>;
-type HeadNormVrf = Vrf<ClBlock, PartSlice, m![Head]>;
-type HalfHead = m![Row % 8, Head / 64 = 1 # 2, Head % 64];
-type HalfHeadsDm = Dm<ClBlock, PartSlice, m![Row % 8, Head % 64]>;
-type AngleBcastDm = Dm<ClBlock, m![32, { BlockGroups }], m![Row % 8, Head % 64]>;
-type AngleDm = Dm<ClBlock, PartSlice, m![Row % 8, Head % 64]>;
-type AngleVrf = Vrf<ClBlock, PartSlice, m![Row % 8, Head % 64]>;
-
-/// Row groups of eight in one half of every group's 16 rows.
-type HalfGroups = m![GroupTile % 8];
-type OutSlice = m![Width / 672, Source, LocalAttended / 224];
-type OutActDm = Dm<ClTile, m![8, Source, LocalAttended / 224], OutActElem>;
-type OutActElem = m![
-    GroupTile % 8,
-    LocalAttended % 224 / 32,
-    Row,
-    LocalAttended % 32
-];
-type OutAct = Dm<ClTile, OutSlice, OutActElem>;
-type OutRegister =
-    RowRegister<Chip, ClTile, OutSlice, m![Row % 8], HalfGroups, LocalAttended, Broadcast<224>>;
-type OutWeightBcastDm = Dm<ClRep, OutSlice, m![Width % 672, LocalAttended % 224]>;
-type OutWeightDm = Dm<ClTile, OutSlice, m![Width % 672, LocalAttended % 224]>;
-
-type UpSlice = m![InterTile / 448, Width / 168];
-/// The clusters project the same row band into a half of the pass's features each, so a pass loads
-/// every weight once.
-type UpActDm = Dm<ClRep, m![8, Width / 168], m![Band, Row, Width % 168]>;
-type UpAct = Dm<m![InterPair], UpSlice, m![Band, Row, Width % 168]>;
-type UpRegister =
-    RowRegister<Chip, m![InterPair], UpSlice, m![Row % 8], m![Band], Width, Broadcast<168>>;
-type UpWeightDm = Dm<m![InterPair], UpSlice, m![InterTile % 448, Width % 168]>;
-type InterSlice = m![InterTile / 112, Band];
-type InterDm = Dm<m![InterPair], InterSlice, m![Row, InterTile % 112]>;
-type InterRowsDm = Dm<m![InterPair], InterSlice, m![Row % 8, InterTile % 112]>;
-type InterVrf = Vrf<m![InterPair], InterSlice, m![Row % 8, InterTile % 112]>;
-
-type DownSlice = m![Width / 672, InterHalf / 224];
-type DownActDm = Dm<
-    ClTile,
-    m![8, InterHalf / 224],
-    m![GroupTile % 8, InterHalf % 224 / 112, Row, InterHalf % 112],
->;
-type DownAct =
-    Dm<ClTile, DownSlice, m![GroupTile % 8, InterHalf % 224 / 112, Row, InterHalf % 112]>;
-type DownRegister =
-    RowRegister<Chip, ClTile, DownSlice, m![Row % 8], HalfGroups, InterHalf, Broadcast<224>>;
-type DownWeightBcastDm = Dm<ClRep, DownSlice, m![Width % 672, InterHalf % 224]>;
-type DownWeightDm = Dm<ClTile, DownSlice, m![Width % 672, InterHalf % 224]>;
-
-type QHeadDm = Dm<ClHeads, Pair<m![QSl], m![QSub]>, m![QRows, Head]>;
-type KeySlice = Pair<m![QSl], m![KSl]>;
-type KeyDm = Dm<ClHeads, KeySlice, m![KBlk, Head]>;
-type KTrf =
-    Trf<ClHeads, KeySlice, m![KBlk % 8], m![KBlk / 16, Head / 16, KBlk % 16 / 8, Head % 16]>;
-type SquaresDm = Dm<ClHeads, KeySlice, m![KBlk / 8, Head / 8, KBlk % 8, Head % 8]>;
-type ValuesDm = Dm<ClHeads, KeySlice, m![Channel, KBlk]>;
-type PaddedValuesDm = Dm<
-    ClHeads,
-    KeySlice,
-    Pair<Padding<Symbol<Head>, Symbol<Channel>, { PaddingKind::Bottom }>, Symbol<KBlk>>,
->;
-type VTrf = Trf<ClHeads, KeySlice, m![Channel % 8], m![KBlk / 16, Channel / 8, KBlk % 16]>;
-type ScoresDm = DmF32<ClHeads, KeySlice, m![QSub, QRows, KBlk]>;
-type WeightsDm = Dm<ClHeads, KeySlice, m![QSub, QRows, KBlk]>;
-type QuerySlice = Pair<m![QSl], m![QSub]>;
-/// A value a query row, in the slices that own the rows.
-type RowsF32Dm = DmF32<ClHeads, QuerySlice, m![QRows]>;
-type RowsF32Vrf = Vrf<ClHeads, QuerySlice, m![QRows]>;
-/// A value a query row, a copy in every key slice.
-type SpreadF32Vrf = Vrf<ClHeads, Pair<m![QSl], m![32]>, m![QSub, QRows]>;
-type SumsDm = DmF32<ClHeads, Pair<m![QSl], m![QSub]>, m![QRows, Channel]>;
-type MassVrf = Vrf<ClHeads, QuerySlice, m![QRows, 1 # 8]>;
-type MeanDm = Dm<ClHeads, Pair<m![QSl], m![QSub]>, m![QRows, Head]>;
+    pub(super) type QuerySlices = Pair<m![QueryGroup], m![QueryShare]>;
+    pub(super) type QueryRows = Dm<HeadCluster, QuerySlices, m![QueryRow, Head]>;
+    pub(super) type KeySlices = Pair<m![QueryGroup], m![KeyShare]>;
+    pub(super) type KeyRows = Dm<HeadCluster, KeySlices, m![KeyBlock, Head]>;
+    pub(super) type KeyRegister = Trf<
+        HeadCluster,
+        KeySlices,
+        m![KeyBlock % 8],
+        m![KeyBlock / 16, Head / 16, KeyBlock % 16 / 8, Head % 16],
+    >;
+    pub(super) type ValueSquares =
+        Dm<HeadCluster, KeySlices, m![KeyBlock / 8, Head / 8, KeyBlock % 8, Head % 8]>;
+    pub(super) type Values = Dm<HeadCluster, KeySlices, m![Channel, KeyBlock]>;
+    pub(super) type PaddedValues = Dm<
+        HeadCluster,
+        KeySlices,
+        Pair<Padding<Symbol<Head>, Symbol<Channel>, { PaddingKind::Bottom }>, Symbol<KeyBlock>>,
+    >;
+    pub(super) type ValueRegister =
+        Trf<HeadCluster, KeySlices, m![Channel % 8], m![KeyBlock / 16, Channel / 8, KeyBlock % 16]>;
+    pub(super) type Scores = Dm<HeadCluster, KeySlices, m![QueryShare, QueryRow, KeyBlock], f32>;
+    pub(super) type Weights = Dm<HeadCluster, KeySlices, m![QueryShare, QueryRow, KeyBlock]>;
+    /// A value a query row, in the slices that own the rows.
+    pub(super) type Peaks = Dm<HeadCluster, QuerySlices, m![QueryRow], f32>;
+    pub(super) type PeakRegister = Vrf<HeadCluster, QuerySlices, m![QueryRow]>;
+    /// A value a query row, a copy in every key slice.
+    pub(super) type PeakCopies =
+        Vrf<HeadCluster, Pair<m![QueryGroup], m![32]>, m![QueryShare, QueryRow]>;
+    pub(super) type Sums = Dm<HeadCluster, QuerySlices, m![QueryRow, Channel], f32>;
+    pub(super) type MassRegister = Vrf<HeadCluster, QuerySlices, m![QueryRow, 1 # 8]>;
+    pub(super) type Means = Dm<HeadCluster, QuerySlices, m![QueryRow, Head]>;
+}
 
 /// One four-chip joint block.
 #[device(chip = 4)]
@@ -352,39 +380,39 @@ pub fn h3_v2_prod(
     device: &mut Device,
     weights: &BlockWeights,
     request: &Request,
-    input: &HiddenHbm,
-    time: &TimeHbm,
-) -> HiddenHbm {
+    input: &Hidden,
+    time: &TimeTable,
+) -> Hidden {
     block_body(device, weights, request, input, time)
 }
 
 /// What one request fixes for all its blocks and steps.
 #[derive(DeviceSend)]
 pub struct Request {
-    pub cos: RotHbm,
-    pub sin: RotHbm,
-    pub visible: VisibleHbm,
-    pub keep: KeepHbm,
+    pub cos: Rotation,
+    pub sin: Rotation,
+    pub visible: Visible,
+    pub keep: Keep,
     /// Time features of no timestep, with the column that carries the bias.
-    pub time: TimeHbm,
+    pub time: TimeTable,
     /// Row groups of text that lead every chip's rows; the audio's follow.
-    pub text_groups: CountHbm,
-    pub local_rows: CountHbm,
-    pub joined_rows: CountHbm,
+    pub text_groups: RowCount,
+    pub local_rows: RowCount,
+    pub joined_rows: RowCount,
 }
 
 /// Device-resident weights for one 4-chip joint transformer block.
 #[derive(DeviceSend)]
 pub struct BlockWeights {
-    pub adaln: AdalnWeightHbm,
-    pub norm1: NormWeightHbm,
-    pub qkv_proj: QkvWeightHbm,
-    pub qk_norm: HeadNormWeightHbm,
-    pub out_proj: OutWeightHbm,
-    pub norm2: NormWeightHbm,
-    pub gate_proj: [MlpUpWeightHbm; 2],
-    pub up_proj: [MlpUpWeightHbm; 2],
-    pub down_proj: [MlpDownWeightHbm; 2],
+    pub adaln: AdalnWeight,
+    pub norm1: NormWeight,
+    pub qkv_proj: QkvWeight,
+    pub qk_norm: HeadNormWeight,
+    pub out_proj: OutWeight,
+    pub norm2: NormWeight,
+    pub gate_proj: [UpWeight; 2],
+    pub up_proj: [UpWeight; 2],
+    pub down_proj: [DownWeight; 2],
 }
 
 /// Regroups a step's rows for the blocks, and activates its two timesteps.
@@ -392,39 +420,39 @@ pub struct BlockWeights {
 pub fn h3_v2_enter(
     device: &mut Device,
     request: &Request,
-    input: &PackedHbm,
-    time: &EmbeddedTimeHbm,
-) -> (HiddenHbm, TimeHbm) {
+    input: &Packed,
+    time: &EmbeddedTime,
+) -> (Hidden, TimeTable) {
     let row_tiles = request
         .local_rows
         .extent::<m![LocalCap]>()
         .div_ceil(RowTile::SIZE);
     let time = activate_time(device, &request.time, time);
-    let mut hidden = HiddenHbm::new();
+    let mut hidden = Hidden::new();
     for tile in 0..row_tiles {
         // SAFETY: row tiles are contiguous.
-        let rows: RowsDm = unsafe {
+        let rows: Rows = unsafe {
             input
                 .view()
                 .reshape::<Chip, m![PackedCap / 256, GroupTile, Row, Width]>()
         }
         .tile::<m![PackedCap / 256], 1, m![PackedCap / 256 = 1 # 41, GroupTile, Row, Width]>(tile)
         .to_dm(&mut device.tdma);
-        hidden = Contramap::<HiddenHbm, Tdma>::new().forward(device, (hidden, tile, &rows));
+        hidden = Contramap::<Hidden, Tdma>::new().forward(device, (hidden, tile, &rows));
     }
     (hidden, time)
 }
 
 /// Returns the last block's rows to the layout of the stages around the blocks.
 #[device(chip = 4)]
-pub fn h3_v2_leave(device: &mut Device, request: &Request, input: &HiddenHbm) -> PackedHbm {
+pub fn h3_v2_leave(device: &mut Device, request: &Request, input: &Hidden) -> Packed {
     let row_tiles = request
         .local_rows
         .extent::<m![LocalCap]>()
         .div_ceil(RowTile::SIZE);
-    let mut packed = PackedHbm::new();
+    let mut packed = Packed::new();
     for tile in 0..row_tiles {
-        let rows = Contramap::<RowsDm, Tdma>::new().forward(device, (input, tile));
+        let rows = Contramap::<Rows, Tdma>::new().forward(device, (input, tile));
         // SAFETY: row tiles are contiguous.
         let to = unsafe {
             packed
@@ -439,14 +467,14 @@ pub fn h3_v2_leave(device: &mut Device, request: &Request, input: &HiddenHbm) ->
     packed
 }
 
-fn activate_time(device: &mut Device, bias: &TimeHbm, time: &EmbeddedTimeHbm) -> TimeHbm {
+fn activate_time(device: &mut Device, bias: &TimeTable, time: &EmbeddedTime) -> TimeTable {
     // SAFETY: the two names count the same rows and features.
     let time = unsafe {
         time.view()
             .reshape::<Chip, m![Timestep, { Symbol<super::embeddings::Time> }]>()
     };
     let active = Silu.forward(device, time);
-    let mut rows = TimeHbm::new();
+    let mut rows = TimeTable::new();
     bias.view().to_hbm_view(&mut device.tdma, rows.view_mut());
     #[unroll]
     for row in 0..ModRows::SIZE {
@@ -473,9 +501,9 @@ pub fn block_body(
     device: &mut Device,
     weights: &BlockWeights,
     request: &Request,
-    input: &HiddenHbm,
-    time: &TimeHbm,
-) -> HiddenHbm {
+    input: &Hidden,
+    time: &TimeTable,
+) -> Hidden {
     let live_joined_rows = request.joined_rows.extent::<m![JoinedCap]>();
     let row_tiles = request
         .local_rows
@@ -484,7 +512,7 @@ pub fn block_body(
     let text_groups = request.text_groups.extent::<m![LocalGroups]>();
     let mods = device.scope("modulation", |d| modulation(d, weights, time, text_groups));
     // The projection weights land under the norms, which leave the data memory almost empty.
-    let qkv = Contramap::<QkvWeightBcastDm, Tdma>::new().forward(device, &weights.qkv_proj);
+    let qkv = Contramap::<QkvPanelCopies, Tdma>::new().forward(device, &weights.qkv_proj);
     let (normed, windows) = device.scope("norm_input", |d| {
         let operands = (&weights.norm1, &request.keep, &mods);
         norm_input(d, operands, input, row_tiles)
@@ -520,23 +548,24 @@ pub fn block_body(
 fn modulation(
     device: &mut Device,
     weights: &BlockWeights,
-    time: &TimeHbm,
+    time: &TimeTable,
     text_groups: usize,
 ) -> Modulation {
-    let t_dm = Contramap::<TimeDm, Tdma>::new().forward(device, time);
-    let t_trf = Contramap::<TimeTrf, Direct<Sub>>::new().forward(device, &t_dm);
-    let mut mod_tiles = LocalModHbm::new();
+    let t_dm = Contramap::<TimeParts, Tdma>::new().forward(device, time);
+    let t_trf = Contramap::<TimeRegister, Direct<Sub>>::new().forward(device, &t_dm);
+    let mut local = LocalModulation::new();
     for tile in 0..const { LocalMod::SIZE / 2688 } {
-        let w_adaln =
-            Contramap::<AdalnWeightDm, Tdma>::new().forward(device, (&weights.adaln, tile));
-        let mods = Fold::<{ Monoid::Sum }, Dot, LocalModDm, _>::new(Direct::<Main>::new(), Dot)
+        let w_adaln = Contramap::<AdalnPanel, Tdma>::new().forward(device, (&weights.adaln, tile));
+        let mods = Fold::<{ Monoid::Sum }, Dot, ModulationPart, _>::new(Direct::<Main>::new(), Dot)
             .forward(device, (&t_trf, &w_adaln));
-        mod_tiles =
-            Contramap::<LocalModHbm, Tdma>::new().forward(device, (mod_tiles, (0, tile), &mods));
+        let to = local
+            .view_mut()
+            .tile::<m![LocalMod / 2688], 1, m![ModRows, LocalMod / 2688 = 1 #{!} 9, LocalMod % 2688]>(
+                tile,
+            );
+        mods.view().to_hbm_view(&mut device.tdma, to);
     }
-    // SAFETY: the tiled local modulation is contiguous in row-major order.
-    let mod_local: HbmTensor<bf16, Chip, m![ModRows, LocalMod]> = unsafe { mod_tiles.reshape() };
-    let mods = Contramap::<ModHbm, AllGather<Tdma>>::new().forward(device, &mod_local);
+    let mods = Contramap::<FullModulation, AllGather<Tdma>>::new().forward(device, &local);
     spread_groups(device, &mods, text_groups)
 }
 
@@ -544,9 +573,9 @@ fn modulation(
 /// leading row tiles, `Run` of them.
 fn copy_groups<Run: AxisName>(
     device: &mut Device,
-    mods: &ModHbm,
+    mods: &FullModulation,
     (step, modality): (usize, usize),
-    tiles: &mut ModTilesHbm,
+    tiles: &mut ModulationTiles,
     run: usize,
 ) {
     // SAFETY: `ModRows` is four copies a timestep, and `FullMod == Modality * ModChunks * Width`.
@@ -560,28 +589,36 @@ fn copy_groups<Run: AxisName>(
             Width
         ]>()
     };
-    // SAFETY: row groups are contiguous below every chunk.
-    let to = unsafe {
-        tiles.view_mut().reshape::<Chip, m![
-            1,
-            SpanTile,
-            ModChunks,
-            GroupTile / ({ Symbol<Run> }),
-            GroupTile % ({ Symbol<Run> }),
-            Width
-        ]>()
-    };
     let runs = const { GroupTile::SIZE / Run::SIZE };
-    at(from, (step * const { 4 / Run::SIZE }, modality))
-        .to_hbm_view(&mut device.tdma, at_mut(to, (run / runs, run % runs)));
+    let to = at_mut::<
+        m![1],
+        m![SpanTile],
+        m![ModChunks],
+        m![GroupTile / ({ Symbol<Run> })],
+        m![GroupTile % ({ Symbol<Run> }), Width],
+        _,
+        _,
+        _,
+    >(tiles.view_mut(), (run / runs, run % runs));
+    let from = at::<
+        m![1],
+        m![ModRows / ({ Symbol<Run> })],
+        m![GroupTile % ({ Symbol<Run> })],
+        m![Modality],
+        m![ModChunks, Width],
+        _,
+        _,
+        _,
+    >(from, (step * const { 4 / Run::SIZE }, modality));
+    from.to_hbm_view(&mut device.tdma, to);
 }
 
 /// The modulation of every row group of the tiles that hold text or audio, and of a video tile.
-fn spread_groups(device: &mut Device, mods: &ModHbm, text_groups: usize) -> Modulation {
+fn spread_groups(device: &mut Device, mods: &FullModulation, text_groups: usize) -> Modulation {
     const { assert!(MAX_TEXT_GROUPS + AUDIO_GROUPS <= (SpanTile::SIZE - 1) * GroupTile::SIZE) };
     let audio = text_groups.min(MAX_TEXT_GROUPS);
     let video_tile = (audio + AUDIO_GROUPS).div_ceil(GroupTile::SIZE);
-    let mut tiles = ModTilesHbm::new();
+    let mut tiles = ModulationTiles::new();
     for run in 0..(video_tile + 1) * const { GroupTile::SIZE / GroupRun::SIZE } {
         copy_groups::<GroupRun>(device, mods, VIDEO, &mut tiles, run);
     }
@@ -600,21 +637,20 @@ fn rows_param(
     (mods, video_tile): &Modulation,
     chunk: usize,
     tile: usize,
-) -> RowsParamDm {
+) -> RowsParam {
     let at = (tile.min(*video_tile), chunk);
-    Contramap::<RowsParamDm, Tdma>::new().forward(device, (mods, at))
+    Contramap::<RowsParam, Tdma>::new().forward(device, (mods, at))
 }
 
-fn rows_gain(device: &mut Device, gain: &NormWeightHbm) -> RowsGainDm {
-    let gain = Contramap::<RowsParamBcastDm, Tdma>::new().forward(device, gain);
-    // SAFETY: both clusters and all row groups hold the same copy.
-    unsafe { gain.reshape() }
+fn rows_gain(device: &mut Device, gain: &NormWeight) -> RowsParam {
+    let gain = Contramap::<ParamCopies, Tdma>::new().forward(device, gain);
+    name_copies(gain)
 }
 
 /// `1 / sqrt(square)` of each row, in registers.
 fn inverse_roots<C: M, S: M, R: ConstMapping>(
     device: &mut Device,
-    squares: &DmF32<C, S, R>,
+    squares: &Dm<C, S, R, f32>,
 ) -> Vrf<C, S, R> {
     Map::<_, Vrf<C, S, R>, _>::new(sub(), |square| {
         square
@@ -625,15 +661,15 @@ fn inverse_roots<C: M, S: M, R: ConstMapping>(
 }
 
 /// Every row over its root mean square, times the gain. A slice holds one of a row's 32 parts.
-fn rows_norm(device: &mut Device, rows: &RowsDm, gain: &RowsGainDm) -> RowsDm {
-    let squares = Fold::<{ Monoid::Mean }, _, RowsMeanDm, _, m![Width % 168]>::new(main(), |x| {
+fn rows_norm(device: &mut Device, rows: &Rows, gain: &RowsParam) -> Rows {
+    let squares = Fold::<{ Monoid::Mean }, _, RowsMean, _, m![Width % 168]>::new(main(), |x| {
         x.vector_stash()
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
     })
     .forward(device, (rows.view(), const { EPSILON / 32.0 }));
     let inverse = inverse_roots(device, &squares);
-    let gain = Contramap::<RowsGateVrf, Direct<Sub>>::new().forward(device, gain);
-    ZipWith::<_, RowsDm, _>::new(main(), |x, (inverse, gain)| {
+    let gain = Contramap::<ParamRegister, Direct<Sub>>::new().forward(device, gain);
+    ZipWith::<_, Rows, _>::new(main(), |x, (inverse, gain)| {
         x.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
     })
@@ -643,19 +679,19 @@ fn rows_norm(device: &mut Device, rows: &RowsDm, gain: &RowsGainDm) -> RowsDm {
 /// `1 + scale` and `shift` in registers.
 fn fill_params(
     device: &mut Device,
-    (scale, shift): (&RowsParamDm, &RowsParamDm),
-) -> (RowsGateVrf, RowsGateVrf) {
-    let gain = Map::<_, RowsGateVrf, _>::new(sub(), |scale| {
+    (scale, shift): (&RowsParam, &RowsParam),
+) -> (ParamRegister, ParamRegister) {
+    let gain = Map::<_, ParamRegister, _>::new(sub(), |scale| {
         scale.vector_fp_binary(FpBinaryOp::AddF, 1.0_f32)
     })
     .forward(device, scale.view());
-    let bias = Contramap::<RowsGateVrf, Direct<Sub>>::new().forward(device, shift.view());
+    let bias = Contramap::<ParamRegister, Direct<Sub>>::new().forward(device, shift.view());
     (gain, bias)
 }
 
 /// Which rows of a row tile hold a token.
-fn fill_keep(device: &mut Device, keep: &RowsKeepDm) -> RowsKeepVrf {
-    let keep: Vrf<ClTile, m![GroupTile % 8, 32], m![Row, Ones]> =
+fn fill_keep(device: &mut Device, keep: &KeepTile) -> KeepRegister {
+    let keep: Vrf<TileCluster, m![GroupTile % 8, 32], m![Row, Ones]> =
         Contramap::<Vrf<_, _, _>, Direct<Sub>>::new().forward(device, keep);
     // SAFETY: every lane and every feature part holds the same copy.
     unsafe { keep.reshape() }
@@ -665,44 +701,45 @@ fn fill_keep(device: &mut Device, keep: &RowsKeepDm) -> RowsKeepVrf {
 /// are there when the projections start.
 fn norm_input(
     device: &mut Device,
-    (gain, keep, mods): (&NormWeightHbm, &KeepHbm, &Modulation),
-    input: &HiddenHbm,
+    (gain, keep, mods): (&NormWeight, &Keep, &Modulation),
+    input: &Hidden,
     row_tiles: usize,
-) -> (HiddenHbm, Windows) {
+) -> (Hidden, Windows) {
     let gain = rows_gain(device, gain);
     let last = row_tiles - 1;
     let load = |device: &mut Device, tile: usize| {
         let shift = rows_param(device, mods, 0, tile);
         let scale = rows_param(device, mods, 1, tile);
-        let keep = Contramap::<RowsKeepDm, Tdma>::new().forward(device, (keep, tile));
-        let rows = Contramap::<RowsDm, Tdma>::new().forward(device, (input, tile));
+        let keep = Contramap::<KeepTile, Tdma>::new().forward(device, (keep, tile));
+        let rows = Contramap::<Rows, Tdma>::new().forward(device, (input, tile));
         (rows, shift, scale, keep)
     };
     let norm = |device: &mut Device,
-                (rows, shift, scale, keep): &(RowsDm, RowsParamDm, RowsParamDm, RowsKeepDm)|
-     -> RowsDm {
+                (rows, shift, scale, keep): &(Rows, RowsParam, RowsParam, KeepTile)|
+     -> Rows {
         let keep = fill_keep(device, keep);
         let rows = rows_norm(device, rows, &gain);
         let (gain, bias) = fill_params(device, (scale, shift));
-        ZipWith::<_, RowsDm, _>::new(main(), |row, (gain, bias, keep)| {
+        ZipWith::<_, Rows, _>::new(main(), |row, (gain, bias, keep)| {
             row.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gain)
                 .vector_fp_binary(FpBinaryOp::AddF, bias)
                 .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), keep)
         })
         .forward(device, (rows.view(), (&gain, &bias, &keep)))
     };
-    let store = |device: &mut Device, normed: HiddenHbm, tile: usize, rows: &RowsDm| {
-        Contramap::<HiddenHbm, Tdma>::new().forward(device, (normed, tile, rows))
+    let store = |device: &mut Device, normed: Hidden, tile: usize, rows: &Rows| {
+        Contramap::<Hidden, Tdma>::new().forward(device, (normed, tile, rows))
     };
     // The rows of an early exchange lie in a buffer of their own, which no later store touches.
-    let exchange = |device: &mut Device, rows: &RowsDm| -> WindowRows {
-        let alone = RowsHbm::<GroupTile>::new();
-        let alone = Contramap::<RowsHbm<GroupTile>, Tdma>::new().forward(device, (alone, 0, rows));
+    let exchange = |device: &mut Device, rows: &Rows| -> WindowRows {
+        let alone = RowGroups::<GroupTile>::new();
+        let alone =
+            Contramap::<RowGroups<GroupTile>, Tdma>::new().forward(device, (alone, 0, rows));
         gather_window(device, &alone, 0)
     };
     let first = load(device, 0);
     let first = norm(device, &first);
-    let normed = store(device, HiddenHbm::new(), 0, &first);
+    let normed = store(device, Hidden::new(), 0, &first);
     let second = load(device, 1.min(last));
     let second = norm(device, &second);
     let mut normed = store(device, normed, 1.min(last), &second);
@@ -727,11 +764,11 @@ fn norm_input(
 /// Row tile `tile` of every chip.
 fn gather_window<Groups: AxisName>(
     device: &mut Device,
-    normed: &RowsHbm<Groups>,
+    normed: &RowGroups<Groups>,
     tile: usize,
 ) -> WindowRows {
     let window = TileWindow::<{ GroupTile::SIZE }>(tile);
-    let window = Contramap::<WindowHbm, AllGather<Pdma>>::new().forward(device, (normed, window));
+    let window = Contramap::<Window, AllGather<Pdma>>::new().forward(device, (normed, window));
     // SAFETY: `WindowGroups == ChipAxis * GroupTile` in contiguous order.
     unsafe { window.reshape() }
 }
@@ -740,25 +777,23 @@ fn gather_window<Groups: AxisName>(
 /// up to an odd number of spans repeat row tile 0 with zero values, so no row maximum moves.
 fn project_heads(
     device: &mut Device,
-    (weight, gain): (QkvWeightBcastDm, &HeadNormWeightHbm),
-    (normed, windows): (&HiddenHbm, Windows),
-    rotation: (&RotHbm, &RotHbm),
+    (weight, gain): (QkvPanelCopies, &HeadNormWeight),
+    (normed, windows): (&Hidden, Windows),
+    rotation: (&Rotation, &Rotation),
     (row_tiles, live_joined_rows): (usize, usize),
-) -> (SlotHbm<JoinedCap>, SlotHbm<KeyCap>, ValuesHbm) {
-    // SAFETY: both clusters hold the same copy.
-    let weight: QkvWeightDm = unsafe { weight.reshape() };
-    let gain = Contramap::<HeadNormBcastDm, Tdma>::new().forward(device, gain);
-    // SAFETY: every slice of the queries, and of the keys, holds the same copy.
-    let gain: HeadNormDm = unsafe { gain.reshape() };
-    let mut heads = (HeadsHbm::new(), HeadsHbm::new(), ValuesHbm::new());
+) -> HeadStore {
+    let weight: QkvPanel = name_copies(weight);
+    let gain = Contramap::<HeadGainCopies, Tdma>::new().forward(device, gain);
+    let gain: HeadGain = name_copies(gain);
+    let mut heads = (Heads::new(), Heads::new(), ValueHeads::new());
     let operands = (&weight, &gain, rotation);
     let last = row_tiles - 1;
     let (mut even, mut odd) = windows;
     let mut carried = (
         load_block(device, &even, 0),
         load_block(device, &even, 1),
-        Zero::<LanesDm>::new().forward(device, ()),
-        Zero::<PartHeadsDm>::new().forward(device, ()),
+        Zero::<Lanes>::new().forward(device, ()),
+        Zero::<PartHeads>::new().forward(device, ()),
     );
     // A window is projected while the next one arrives: once its rows are loaded, it is refilled.
     for pair in 0..row_tiles / 2 {
@@ -788,47 +823,44 @@ fn project_heads(
     let spans = key_spans(live_joined_rows);
     let tiles = ChipAxis::SIZE * row_tiles;
     let pad_key = load_strip(device, &key, 0);
-    let pad_value = Zero::<ValueTileDm>::new().forward(device, ());
-    for pad in 0..spans * const { KSpan::SIZE / RowTile::SIZE } - tiles {
+    let pad_value = Zero::<ValueTile>::new().forward(device, ());
+    for pad in 0..spans * const { KeySpan::SIZE / RowTile::SIZE } - tiles {
         let to = InnerTile::<{ GroupTile::SIZE }>(tiles + pad);
-        key = Contramap::<HeadsHbm<KeyGroups>, Tdma>::new().forward(device, (key, to, &pad_key));
-        value = Contramap::<ValuesHbm, Tdma>::new().forward(device, (value, to, &pad_value));
+        key = Contramap::<Heads<KeyGroups>, Tdma>::new().forward(device, (key, to, &pad_key));
+        value = Contramap::<ValueHeads, Tdma>::new().forward(device, (value, to, &pad_value));
     }
-    // SAFETY: slot `s` of cluster `c` is head `8 * c + s`, and groups of 16 rows are contiguous.
-    unsafe { (query.reshape(), key.reshape(), value) }
+    (query, key, value)
 }
 
-type Heads = (HeadsHbm<JoinedGroups>, HeadsHbm<KeyGroups>, ValuesHbm);
+type HeadStore = (Heads<JoinedGroups>, Heads<KeyGroups>, ValueHeads);
 
-type QkvOperands<'a> = (&'a QkvWeightDm, &'a HeadNormDm, (&'a RotHbm, &'a RotHbm));
+type QkvOperands<'a> = (&'a QkvPanel, &'a HeadGain, (&'a Rotation, &'a Rotation));
 
-fn load_block(device: &mut Device, rows: &WindowRows, block: usize) -> QkvAct {
-    let act = Contramap::<QkvActDm, Tdma>::new().forward(device, (rows, block));
-    // SAFETY: all eight output groups hold the same copy.
-    unsafe { act.reshape() }
+fn load_block(device: &mut Device, rows: &WindowRows, block: usize) -> QkvRows {
+    let act = Contramap::<QkvRowsCopies, Tdma>::new().forward(device, (rows, block));
+    name_copies(act)
 }
 
 /// The cosines and sines of row block `block`, in the slices of every head.
 fn fill_angles(
     device: &mut Device,
-    (cos, sin): (&RotHbm, &RotHbm),
+    (cos, sin): (&Rotation, &Rotation),
     block: usize,
-) -> (AngleVrf, AngleVrf) {
-    let load = |device: &mut Device, table: &RotHbm| -> AngleDm {
-        let angle = Contramap::<AngleBcastDm, Tdma>::new().forward(device, (table, block));
-        // SAFETY: every head's slices hold the same copy.
-        unsafe { angle.reshape() }
+) -> (AngleRegister, AngleRegister) {
+    let load = |device: &mut Device, table: &Rotation| -> Angles {
+        let angle = Contramap::<AngleCopies, Tdma>::new().forward(device, (table, block));
+        name_copies(angle)
     };
     let cos = load(device, cos);
     let sin = load(device, sin);
     (
-        Contramap::<AngleVrf, Direct<Sub>>::new().forward(device, &cos),
-        Contramap::<AngleVrf, Direct<Sub>>::new().forward(device, &sin),
+        Contramap::<AngleRegister, Direct<Sub>>::new().forward(device, &cos),
+        Contramap::<AngleRegister, Direct<Sub>>::new().forward(device, &sin),
     )
 }
 
-fn project_block(device: &mut Device, register: &QkvRegister, weight: &QkvWeightDm) -> LanesDm {
-    let mut lanes = LanesDm::new();
+fn project_block(device: &mut Device, register: &QkvRegister, weight: &QkvPanel) -> Lanes {
+    let mut lanes = Lanes::new();
     ProjectRows::<168>::new().forward(device, (register, weight, lanes.view_mut()));
     lanes
 }
@@ -837,7 +869,7 @@ fn project_block(device: &mut Device, register: &QkvRegister, weight: &QkvWeight
 type ValueBlock<Lanes> = m![
     ValueHalf,
     KeyGroups / 8 = 1 #{!} 340,
-    GroupBlock,
+    KeyGroups % 8,
     Row / 8,
     { Lanes },
     Row % 8,
@@ -845,53 +877,44 @@ type ValueBlock<Lanes> = m![
 ];
 
 fn value_block(
-    value: &mut ValuesHbm,
+    value: &mut ValueHeads,
     block: usize,
 ) -> HbmTensorViewMut<'_, bf16, Chip, ValueBlock<m![ValueLanes / 8]>> {
-    // SAFETY: blocks of eight row groups are contiguous.
-    unsafe {
-        value.view_mut().reshape::<Chip, m![
-            ValueHalf,
-            KeyGroups / 8,
-            GroupBlock,
-            Row / 8,
-            ValueLanes / 8,
-            Row % 8,
-            ValueLanes % 8
-        ]>()
-    }
-    .tile::<m![KeyGroups / 8], 1, ValueBlock<m![ValueLanes / 8]>>(block)
+    value
+        .view_mut()
+        .tile::<m![KeyGroups / 8], 1, ValueBlock<m![ValueLanes / 8]>>(block)
 }
 
 /// Packs a block's heads, and stores its values in turned squares of eight rows by eight features.
 /// Padding head 7 of each cluster's queries and keys holds a whole value head.
 fn turn_block(
     device: &mut Device,
-    lanes: &LanesDm,
+    lanes: &Lanes,
     block: usize,
-    value: &mut ValuesHbm,
-) -> PartHeadsDm {
+    value: &mut ValueHeads,
+) -> PartHeads {
     // SAFETY: `JointLanes == QueryKey * HeadPad * Kept` in the same order.
     let lanes = unsafe {
         lanes
             .view()
-            .reshape::<Chip, ClBlock, PartSlice, m![Row % 8, Kept]>()
+            .reshape::<Chip, BlockCluster, PartSlice, m![Row % 8, Kept]>()
     };
     let whole = lanes
         .clone()
         .tile::<m![Kept], 128, m![Row % 8, Kept = 128 # 168]>(0);
     // SAFETY: the leading 128 features of a part are one head.
-    let whole = unsafe { whole.reshape::<Chip, ClBlock, PartSlice, m![Row % 8, Head # 168]>() };
+    let whole =
+        unsafe { whole.reshape::<Chip, BlockCluster, PartSlice, m![Row % 8, Head # 168]>() };
     // `Sub` packs the heads and turns the lanes beside a projection, so each slice's share of a
     // stored head is one run.
-    let heads = Contramap::<PartHeadsDm, Direct<Sub>>::new().forward(device, whole);
-    let lanes = Contramap::<TurnedLanesDm, Direct<Sub>>::new().forward(device, lanes);
+    let heads = Contramap::<PartHeads, Direct<Sub>>::new().forward(device, whole);
+    let lanes = Contramap::<TurnedLanes, Direct<Sub>>::new().forward(device, lanes);
     let split = lanes
         .view()
         .tile::<m![Kept / 8], 5, m![Kept / 8 = 5 # 21, Row % 8, Kept % 8]>(16);
     // SAFETY: the trailing 40 features of a cluster's 16 parts are its first five value heads.
     let split = unsafe {
-        split.reshape::<Chip, ClBlock, m![ValueHalf, SplitLanes / 40, { BlockGroups }], m![
+        split.reshape::<Chip, BlockCluster, m![ValueHalf, SplitLanes / 40, { BlockGroups }], m![
             SplitLanes % 40 / 8 # 21,
             Row % 8,
             SplitLanes % 8
@@ -899,7 +922,7 @@ fn turn_block(
     };
     let to = value_block(value, block)
         .tile::<m![ValueLanes / 8], 80, ValueBlock<m![ValueLanes / 8 = 80 #{!} 128]>>(0);
-    // SAFETY: the first five slots are `SplitLanes`.
+    // SAFETY: the first five slots are `SplitLanes`, and `GroupBlock` is `KeyGroups % 8`.
     let to = unsafe {
         to.reshape::<Chip, m![
             ValueHalf,
@@ -924,7 +947,7 @@ fn turn_block(
         .tile::<m![Kept / 8], 16, m![Kept / 8 = 16 # 21, Row % 8, Kept % 8]>(0);
     // SAFETY: the two padding parts of a cluster hold its last two value heads.
     let whole = unsafe {
-        whole.reshape::<Chip, ClBlock, m![ValueHalf, ValuePair, 1 # 8, { BlockGroups }], m![
+        whole.reshape::<Chip, BlockCluster, m![ValueHalf, ValuePair, 1 # 8, { BlockGroups }], m![
             Head / 8 # 21,
             Row % 8,
             Head % 8
@@ -932,7 +955,7 @@ fn turn_block(
     };
     let to = value_block(value, block)
         .tile::<m![ValueLanes / 8], 32, ValueBlock<m![ValueLanes / 8 = 32 #{!} 128]>>(80);
-    // SAFETY: the next two slots are the pair.
+    // SAFETY: the next two slots are the pair, and `GroupBlock` is `KeyGroups % 8`.
     let to = unsafe {
         to.reshape::<Chip, m![
             ValueHalf,
@@ -952,9 +975,9 @@ fn turn_block(
 /// Stores a block's rotated queries and keys.
 fn store_heads(
     device: &mut Device,
-    heads: &PartHeadsDm,
+    heads: &PartHeads,
     block: usize,
-    (query, key, _): &mut Heads,
+    (query, key, _): &mut HeadStore,
 ) {
     store_part(device, heads, 0, query, block);
     store_part(device, heads, 1, key, block);
@@ -962,9 +985,9 @@ fn store_heads(
 
 fn store_part<Groups: AxisName>(
     device: &mut Device,
-    heads: &PartHeadsDm,
+    heads: &PartHeads,
     part: usize,
-    into: &mut HeadsHbm<Groups>,
+    into: &mut Heads<Groups>,
     block: usize,
 ) {
     let part = heads
@@ -988,14 +1011,14 @@ fn store_part<Groups: AxisName>(
 /// What crosses from one window to the next: the rows of the next two blocks, the lanes of the last
 /// block, and the rotated heads of the one before it. The rows cross in DM: a register that enters
 /// a loop stays pinned through it, and there are two banks.
-type Carried = (QkvAct, QkvAct, LanesDm, PartHeadsDm);
+type Carried = (QkvRows, QkvRows, Lanes, PartHeads);
 
 /// A block under projection, and the one before it with what its rotation takes.
 struct Step {
     register: QkvRegister,
-    projected: LanesDm,
-    heads: PartHeadsDm,
-    angles: (AngleVrf, AngleVrf),
+    projected: Lanes,
+    heads: PartHeads,
+    angles: (AngleRegister, AngleRegister),
 }
 
 /// Projects a block from `register`. Beside it, `Sub` fills the idle register bank with the rows
@@ -1004,11 +1027,11 @@ struct Step {
 /// store under this projection, which then need not wait for their buffer.
 fn start_step(
     device: &mut Device,
-    (register, act): (&QkvRegister, &QkvAct),
-    (lanes, turned): &(LanesDm, PartHeadsDm),
+    (register, act): (&QkvRegister, &QkvRows),
+    (lanes, turned): &(Lanes, PartHeads),
     (block, turned_block): (usize, usize),
     (weight, _, rotation): QkvOperands,
-    heads: &mut Heads,
+    heads: &mut HeadStore,
 ) -> Step {
     let projected = project_block(device, register, weight);
     store_heads(device, turned, turned_block, heads);
@@ -1026,7 +1049,7 @@ fn finish_step(
     step: Step,
     (rows, block): (&WindowRows, usize),
     (_, gain, _): QkvOperands,
-) -> (QkvRegister, QkvAct, (LanesDm, PartHeadsDm)) {
+) -> (QkvRegister, QkvRows, (Lanes, PartHeads)) {
     let act = load_block(device, rows, block);
     let turned = rotate_heads(device, &step.heads, gain, &step.angles);
     (step.register, act, (step.projected, turned))
@@ -1049,7 +1072,7 @@ fn open_window(
     rows: &WindowRows,
     window: (usize, usize),
     operands: QkvOperands,
-    heads: &mut Heads,
+    heads: &mut HeadStore,
 ) -> Step {
     let mut register = Contramap::<QkvRegister, Direct<Sub>>::new().forward(device, first.view());
     let mut act = second;
@@ -1071,7 +1094,7 @@ fn close_window(
     next: &WindowRows,
     window: (usize, usize),
     operands: QkvOperands,
-    heads: &mut Heads,
+    heads: &mut HeadStore,
 ) -> Carried {
     let (register, first, done) = finish_step(device, opened, (next, 0), operands);
     let blocks = (window_block(window, 8), window_block(window, 7));
@@ -1080,42 +1103,38 @@ fn close_window(
     (first, second, lanes, turned)
 }
 
-fn load_strip<Groups: AxisName>(
-    device: &mut Device,
-    heads: &HeadsHbm<Groups>,
-    tile: usize,
-) -> StripDm {
+fn load_strip<Groups: AxisName>(device: &mut Device, heads: &Heads<Groups>, tile: usize) -> Strip {
     let strip = InnerTile::<{ GroupTile::SIZE }>(tile);
-    Contramap::<StripDm, Tdma>::new().forward(device, (heads, strip))
+    Contramap::<Strip, Tdma>::new().forward(device, (heads, strip))
 }
 
 /// Normalizes a block's heads and rotates them by their rows' angles: `low * cos - high * sin` of a
 /// head's halves, then `low * sin + high * cos`.
 fn rotate_heads(
     device: &mut Device,
-    raw: &PartHeadsDm,
-    gain: &HeadNormDm,
-    (cos, sin): &(AngleVrf, AngleVrf),
-) -> PartHeadsDm {
-    let squares = Fold::<{ Monoid::Mean }, _, HeadMeanDm, _, m![Head]>::new(main(), |x| {
+    raw: &PartHeads,
+    gain: &HeadGain,
+    (cos, sin): &(AngleRegister, AngleRegister),
+) -> PartHeads {
+    let squares = Fold::<{ Monoid::Mean }, _, HeadMean, _, m![Head]>::new(main(), |x| {
         x.vector_stash()
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
     })
     .forward(device, (raw.view(), EPSILON));
     let inverse = inverse_roots(device, &squares);
-    let gain = Contramap::<HeadNormVrf, Direct<Sub>>::new().forward(device, gain);
-    let heads = ZipWith::<_, PartHeadsDm, _>::new(main(), |x, (inverse, gain)| {
+    let gain = Contramap::<HeadGainRegister, Direct<Sub>>::new().forward(device, gain);
+    let heads = ZipWith::<_, PartHeads, _>::new(main(), |x, (inverse, gain)| {
         x.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
     })
     .forward(device, (raw.view(), (&inverse, &gain)));
-    let mut turned = PartHeadsDm::new();
-    let mut turn = |op: FpBinaryOp, by: (&AngleVrf, &AngleVrf), half: usize| {
+    let mut turned = PartHeads::new();
+    let mut turn = |op: FpBinaryOp, by: (&AngleRegister, &AngleRegister), half: usize| {
         let part = |half: usize| heads.view().tile::<m![Head / 64], 1, HalfHead>(half);
         let into = turned
             .view_mut()
             .tile::<m![Head / 64], 1, m![Row % 8, Head / 64 = 1 #{!} 2, Head % 64]>(half);
-        ZipWith::<_, HalfHeadsDm, _, Turns<m![Row % 8, Head % 64 / 8]>>::new(
+        ZipWith::<_, HalfHeads, _, Turns<m![Row % 8, Head % 64 / 8]>>::new(
             main(),
             |pair, (low, high)| {
                 pair.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), low, ())
@@ -1130,34 +1149,25 @@ fn rotate_heads(
     turned
 }
 
-/// Query rows of a head in a tile that holds `Slots` head slots.
-#[derive(Clone, Debug)]
-struct TileRows<Slots>(PhantomData<Slots>);
-
-impl<Slots: AxisName> AxisName for TileRows<Slots> {
-    const NAME: Ident = Ident::new("TileRows");
-    const SIZE: usize = QTile::SIZE / Slots::SIZE;
-}
-
-/// Row groups of those.
+/// Row groups of a head in a query tile that holds `Slots` head slots.
 #[derive(Clone, Debug)]
 struct TileGroups<Slots>(PhantomData<Slots>);
 
 impl<Slots: AxisName> AxisName for TileGroups<Slots> {
     const NAME: Ident = Ident::new("TileGroups");
-    const SIZE: usize = TileRows::<Slots>::SIZE / Row::SIZE;
+    const SIZE: usize = QueryTile::SIZE / (Slots::SIZE * Row::SIZE);
 }
 
 /// The query tiles of a cluster's head slots, `Slots` slots at a time: one with whole query tiles,
 /// or four with a query tail each. A tile attends one key span of its heads at a time, in `Copies`
 /// of it.
 struct Lane<'a, Slots, Copies> {
-    query: &'a SlotHbm<JoinedCap>,
-    key: &'a SlotHbm<KeyCap>,
-    value: &'a ValuesHbm,
-    visible: &'a VisibleHbm,
+    query: &'a Heads<JoinedGroups>,
+    key: &'a Heads<KeyGroups>,
+    value: &'a ValueHeads,
+    visible: &'a Visible,
     /// The row maximum of no rows.
-    floor: &'a RowsF32Dm,
+    floor: &'a Peaks,
     /// Query rows before the first tile's, in tiles.
     first: usize,
     layout: PhantomData<(Slots, Copies)>,
@@ -1177,8 +1187,8 @@ impl<Slots: AxisName, Copies: M> Lane<'_, Slots, Copies> {
         device: &mut Device,
         spans: usize,
         count: usize,
-        mut attended: JoinedHeadsHbm,
-    ) -> JoinedHeadsHbm {
+        mut attended: JoinedHeads,
+    ) -> JoinedHeads {
         let once = count.min(1);
         // The last tile starts itself again, and nothing reads those scores.
         let next = |tile: usize| (tile + 1).min(count - 1);
@@ -1223,18 +1233,18 @@ impl<Slots: AxisName, Copies: M> Lane<'_, Slots, Copies> {
     }
 
     /// Scores the first span of tile 0.
-    fn start(&self, device: &mut Device, queries: &QHeadDm) -> Scored {
+    fn start(&self, device: &mut Device, queries: &QueryRows) -> Scored {
         let key = self.keys(device, (0, 0));
         let key = fill_key(device, key);
         let scores = score_span(device, queries, &key);
         let next_key = self.keys(device, (0, 1));
         let next = self.values(device, (0, 0));
-        let previous = Contramap::<RowsF32Vrf, Direct<Sub>>::new().forward(device, self.floor);
-        let sums = Zero::<SumsDm>::new().forward(device, ());
+        let previous = Contramap::<PeakRegister, Direct<Sub>>::new().forward(device, self.floor);
+        let sums = Zero::<Sums>::new().forward(device, ());
         let peak = raise_peak(device, &scores, &previous);
         let key = fill_key(device, next_key);
         let values = stage_values(device, next);
-        let values = Contramap::<VTrf, Direct<Sub>>::new().forward(device, &values);
+        let values = Contramap::<ValueRegister, Direct<Sub>>::new().forward(device, &values);
         Scored {
             scores,
             values,
@@ -1251,7 +1261,7 @@ impl<Slots: AxisName, Copies: M> Lane<'_, Slots, Copies> {
         device: &mut Device,
         (tile, k): (usize, usize),
         spans: usize,
-        queries: &QHeadDm,
+        queries: &QueryRows,
         scored: &Scored,
     ) -> Scored {
         let key = (tile, (k + 3).min(spans - 1));
@@ -1265,7 +1275,7 @@ impl<Slots: AxisName, Copies: M> Lane<'_, Slots, Copies> {
         device: &mut Device,
         (tile, next): (usize, usize),
         spans: usize,
-        queries: &QHeadDm,
+        queries: &QueryRows,
         scored: &Scored,
     ) -> Scored {
         let (key, values) = ((tile, spans - 1), (tile, spans - 2));
@@ -1282,38 +1292,39 @@ impl<Slots: AxisName, Copies: M> Lane<'_, Slots, Copies> {
         device: &mut Device,
         key: (usize, usize),
         values: (usize, usize),
-        queries: &QHeadDm,
+        queries: &QueryRows,
         scored: &Scored,
     ) -> Scored {
         // A load waits for all that `Main` was given before it: here the row maximum, not a score.
         let next_key = self.keys(device, key);
         let next = self.values(device, values);
         // `Main` has time under the exponential, and the engine is free until that starts.
-        let factor = ZipWith::<_, RowsF32Dm, _>::new(main(), |peak, previous: &RowsF32Vrf| {
+        let factor = ZipWith::<_, Peaks, _>::new(main(), |peak, previous: &PeakRegister| {
             peak.vector_fp_binary(FpBinaryOp::SubF, previous)
                 .vector_fp_unary(FpUnaryOp::NegExp)
         })
         .forward(device, (scored.peak.view(), &scored.previous));
         let scores = score_span(device, queries, &scored.key);
         let weights = weigh_span(device, &scored.scores, &scored.peak);
-        let product = Fold::<{ Monoid::Sum }, Dot, SumsDm, _>::new(Direct::<Main>::new(), Dot)
+        let product = Fold::<{ Monoid::Sum }, Dot, Sums, _>::new(Direct::<Main>::new(), Dot)
             .forward(device, (&weights, &scored.values));
         let peak = if LAST { self.floor } else { &scored.peak };
-        let previous = Contramap::<RowsF32Vrf, Direct<Sub>>::new().forward(device, peak);
-        let factor = Contramap::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &factor);
+        let previous = Contramap::<PeakRegister, Direct<Sub>>::new().forward(device, peak);
+        let factor = Contramap::<PeakRegister, Direct<Sub>>::new().forward(device, &factor);
         let key = fill_key(device, next_key);
         let values = stage_values(device, next);
-        let sums = ZipWith::<_, SumsDm, _, Turns<m![QRows / 8, Channel / 8], m![QRows % 8]>>::new(
-            main(),
-            |pair, factor: &RowsF32Vrf| {
-                pair.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), factor, ())
-                    .vector_fp_zip(FpBinaryOp::AddF)
-            },
-        )
-        .forward(device, (scored.sums.view(), product.view(), &factor));
+        let sums =
+            ZipWith::<_, Sums, _, Turns<m![QueryRow / 8, Channel / 8], m![QueryRow % 8]>>::new(
+                main(),
+                |pair, factor: &PeakRegister| {
+                    pair.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), factor, ())
+                        .vector_fp_zip(FpBinaryOp::AddF)
+                },
+            )
+            .forward(device, (scored.sums.view(), product.view(), &factor));
         let peak = raise_peak(device, &scores, &previous);
         // The contraction no longer reads its bank.
-        let values = Contramap::<VTrf, Direct<Sub>>::new().forward(device, &values);
+        let values = Contramap::<ValueRegister, Direct<Sub>>::new().forward(device, &values);
         Scored {
             scores,
             values,
@@ -1329,101 +1340,99 @@ impl<Slots: AxisName, Copies: M> Lane<'_, Slots, Copies> {
         (tile % Self::GROUPS, self.first + tile / Self::GROUPS)
     }
 
-    fn queries(&self, device: &mut Device, tile: usize) -> QHeadDm {
-        // SAFETY: rows are contiguous below every head.
-        let rows = unsafe {
-            self.query.view().reshape::<Chip, m![
-                { ClHeads },
-                HeadSlot / ({ Symbol<Slots> }),
-                HeadSlot % ({ Symbol<Slots> }),
-                JoinedCap / ({ Symbol<TileRows<Slots>> }),
-                JoinedCap % ({ Symbol<TileRows<Slots>> }),
-                Head
-            ]>()
-        };
+    fn queries(&self, device: &mut Device, tile: usize) -> QueryRows {
+        let rows = at::<
+            m![{ HeadCluster }],
+            m![HeadPad % 8 / ({ Symbol<Slots> })],
+            m![HeadPad % ({ Symbol<Slots> })],
+            m![JoinedGroups / ({ Symbol<TileGroups<Slots>> })],
+            m![JoinedGroups % ({ Symbol<TileGroups<Slots>> }), Row, Head],
+            _,
+            _,
+            _,
+        >(self.query.view(), self.place(tile));
         let tile = Contramap::<
             Dm<
-                ClHeads,
-                m![
-                    HeadSlot % ({ Symbol<Slots> }),
-                    JoinedCap % ({ Symbol<TileRows<Slots>> }) / 16
-                ],
-                m![JoinedCap % 16, Head],
+                HeadCluster,
+                m![HeadPad % ({ Symbol<Slots> }), JoinedGroups % ({ Symbol<TileGroups<Slots>> })],
+                m![Row, Head],
             >,
             Tdma,
         >::new()
-        .forward(device, at(rows, self.place(tile)));
-        // SAFETY: `QSl * QSub * QRows` rows follow in order.
+        .forward(device, rows);
+        // SAFETY: `QueryGroup * QueryShare * QueryRow` rows follow in order.
         unsafe { tile.reshape() }
     }
 
     /// Key span `k` of the heads of `tile`, a copy for each query slice group.
-    fn keys(&self, device: &mut Device, (tile, k): (usize, usize)) -> KeyDm {
-        // SAFETY: rows are contiguous below every head.
-        let spans = unsafe {
-            self.key.view().reshape::<Chip, m![
-                { ClHeads },
-                HeadSlot / ({ Symbol<Slots> }),
-                HeadSlot % ({ Symbol<Slots> }),
-                KSpans,
-                KSpan,
-                Head
-            ]>()
-        };
+    fn keys(&self, device: &mut Device, (tile, k): (usize, usize)) -> KeyRows {
+        let span = at::<
+            m![{ HeadCluster }],
+            m![HeadPad % 8 / ({ Symbol<Slots> })],
+            m![HeadPad % ({ Symbol<Slots> })],
+            m![KeyGroups / 160],
+            m![KeyGroups % 160, Row, Head],
+            _,
+            _,
+            _,
+        >(self.key.view(), (self.place(tile).0, k % KeySpans::SIZE));
         let span = Contramap::<
             Dm<
-                ClHeads,
-                m![HeadSlot % ({ Symbol<Slots> }), { Copies }, KSpan / 80],
-                m![KSpan % 80, Head],
+                HeadCluster,
+                m![HeadPad % ({ Symbol<Slots> }), { Copies }, KeyGroups % 160 / 5],
+                m![KeyGroups % 5, Row, Head],
             >,
             Tdma,
         >::new()
-        .forward(device, at(spans, (self.place(tile).0, k % KSpans::SIZE)));
-        // SAFETY: the slots and their copies match `QSl`, and `KSpan == KSl * KBlk`.
+        .forward(device, span);
+        // SAFETY: slots by copies are `QueryGroup`, and a span is `KeyShare * KeyBlock` rows.
         unsafe { span.reshape() }
     }
 
     /// Value span `k` of the heads of `tile`, and its channels' place above eight copies of its
     /// visibility.
-    fn values(&self, device: &mut Device, (tile, k): (usize, usize)) -> (SquaresDm, ValuesDm) {
-        // SAFETY: rows of a cluster's slots are contiguous.
-        let spans = unsafe {
-            self.value.view().reshape::<Chip, m![
-                ValueHalf,
-                KSpans,
-                KSpan / 8,
-                ValueSlot / ({ Symbol<Slots> }),
-                ValueSlot % ({ Symbol<Slots> }),
-                Head / 8,
-                KSpan % 8,
-                Head % 8
-            ]>()
-        };
+    fn values(&self, device: &mut Device, (tile, k): (usize, usize)) -> (ValueSquares, Values) {
+        let span = at::<
+            m![ValueHalf],
+            m![KeyGroups / 160],
+            m![KeyGroups % 160, Row / 8],
+            m![ValueLanes / 128 / ({ Symbol<Slots> })],
+            m![ValueLanes / 128 % ({ Symbol<Slots> }), ValueLanes % 128 / 8, Row % 8, ValueLanes % 8],
+            _,
+            _,
+            _,
+        >(self.value.view(), (k % KeySpans::SIZE, self.place(tile).0));
         let span = Contramap::<
             Dm<
                 m![ValueHalf],
-                m![ValueSlot % ({ Symbol<Slots> }), { Copies }, KSpan / 80],
-                m![KSpan % 80 / 8, Head / 8, KSpan % 8, Head % 8],
+                m![ValueLanes / 128 % ({ Symbol<Slots> }), { Copies }, KeyGroups % 160 / 5],
+                m![
+                    KeyGroups % 5,
+                    Row / 8,
+                    ValueLanes % 128 / 8,
+                    Row % 8,
+                    ValueLanes % 8
+                ],
             >,
             Tdma,
         >::new()
-        .forward(device, at(spans, (k % KSpans::SIZE, self.place(tile).0)));
-        // SAFETY: the slots and their copies match `QSl`, and `KSpan == KSl * KBlk`.
-        let span: SquaresDm = unsafe { span.reshape() };
-        let mut staged = ValuesDm::new();
+        .forward(device, span);
+        // SAFETY: slots by copies are `QueryGroup`, and a span is `KeyShare * KeyBlock` rows.
+        let span: ValueSquares = unsafe { span.reshape() };
+        let mut staged = Values::new();
         let ones = staged
             .view_mut()
-            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, KBlk]>(Head::SIZE);
+            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, KeyBlock]>(Head::SIZE);
         // SAFETY: trailing 8 channels hold one visibility copy per query slice group.
         let ones = unsafe {
-            ones.reshape::<Chip, ClRep, m![8, KSl], Pair<
+            ones.reshape::<Chip, EachCluster, m![8, KeyShare], Pair<
                 Padding<Symbol<Ones>, Symbol<Channel>, { PaddingKind::Bottom }>,
-                Symbol<KBlk>,
+                Symbol<KeyBlock>,
             >>()
         };
         self.visible
             .view()
-            .tile::<m![KSpans], 1, m![KSpans = 1 # KSpans, KSl, Ones, KBlk]>(k)
+            .tile::<m![KeySpans], 1, m![KeySpans = 1 # KeySpans, KeyShare, Ones, KeyBlock]>(k)
             .to_dm_view(&mut device.tdma, ones);
         (span, staged)
     }
@@ -1434,33 +1443,27 @@ impl<Slots: AxisName, Copies: M> Lane<'_, Slots, Copies> {
         device: &mut Device,
         tile: usize,
         ended: &Scored,
-        mut into: JoinedHeadsHbm,
-    ) -> JoinedHeadsHbm {
+        mut into: JoinedHeads,
+    ) -> JoinedHeads {
         let means = mean_of(device, &ended.sums);
-        // SAFETY: `QRows == Row`, and the tile's slots and row groups lie over the slices in order.
-        let means: Dm<ClHeads, TileSlice<Slots>, m![Row, Head]> = unsafe { means.reshape() };
+        // SAFETY: `QueryRow == Row`, and a tile's slots and row groups lie over the slices in order.
+        let means: Dm<HeadCluster, TileSlice<Slots>, m![Row, Head]> = unsafe { means.reshape() };
         // Turned to 32 features by row, a slice's store is one run.
         let means = Contramap::<Dm<_, _, m![Head / 32, Row, Head % 32]>, Direct<Sub>>::new()
             .forward(device, means.view());
-        // SAFETY: row groups and head slots are contiguous.
-        let to = unsafe {
-            into.view_mut().reshape::<Chip, m![
-                1,
-                JoinedGroups / ({ Symbol<TileGroups<Slots>> }),
-                JoinedGroups % ({ Symbol<TileGroups<Slots>> }),
-                HeadSlot / ({ Symbol<Slots> }),
-                HeadSlot % ({ Symbol<Slots> }),
-                { ClHeads },
-                Head / 32,
-                Row,
-                Head % 32
-            ]>()
-        };
         // Slot `h` of cluster `c` leaves as attended head `2 * h + c`.
         let (group, rows) = self.place(tile);
-        means
-            .view()
-            .to_hbm_view(&mut device.tdma, at_mut(to, (rows, group)));
+        let to = at_mut::<
+            m![1],
+            m![JoinedGroups / ({ Symbol<TileGroups<Slots>> })],
+            m![JoinedGroups % ({ Symbol<TileGroups<Slots>> })],
+            m![HeadSlot / ({ Symbol<Slots> })],
+            m![HeadSlot % ({ Symbol<Slots> }), { HeadCluster }, Head / 32, Row, Head % 32],
+            _,
+            _,
+            _,
+        >(into.view_mut(), (rows, group));
+        means.view().to_hbm_view(&mut device.tdma, to);
         into
     }
 }
@@ -1469,37 +1472,37 @@ impl<Slots: AxisName, Copies: M> Lane<'_, Slots, Copies> {
 type TileSlice<Slots> =
     m![HeadSlot % ({ Symbol<Slots> }), JoinedGroups % ({ Symbol<TileGroups<Slots>> })];
 
-fn fill_key(device: &mut Device, key: KeyDm) -> KTrf {
-    Contramap::<KTrf, Direct<Sub>>::new().forward(device, &key)
+fn fill_key(device: &mut Device, key: KeyRows) -> KeyRegister {
+    Contramap::<KeyRegister, Direct<Sub>>::new().forward(device, &key)
 }
 
 /// Unscaled scores of a query tile against one key span.
-fn score_span(device: &mut Device, query: &QHeadDm, key: &KTrf) -> ScoresDm {
-    Fold::<{ Monoid::Sum }, Dot, ScoresDm, _>::new(Switch::<Main>::new(), Dot)
+fn score_span(device: &mut Device, query: &QueryRows, key: &KeyRegister) -> Scores {
+    Fold::<{ Monoid::Sum }, Dot, Scores, _>::new(Switch::<Main>::new(), Dot)
         .forward(device, (query, key))
 }
 
-fn stage_values(device: &mut Device, (span, mut staged): (SquaresDm, ValuesDm)) -> ValuesDm {
+fn stage_values(device: &mut Device, (span, mut staged): (ValueSquares, Values)) -> Values {
     let head = staged
         .view_mut()
-        .tile::<m![Channel], 128, m![Channel = 128 #{!} Channel, KBlk]>(0);
+        .tile::<m![Channel], 128, m![Channel = 128 #{!} Channel, KeyBlock]>(0);
     // SAFETY: leading 128 channels of `Channel = 136` hold the value head.
     let head = unsafe {
-        head.reshape::<Chip, ClHeads, KeySlice, Pair<
+        head.reshape::<Chip, HeadCluster, KeySlices, Pair<
             Padding<Symbol<Head>, Symbol<Channel>, { PaddingKind::Bottom }>,
-            Symbol<KBlk>,
+            Symbol<KeyBlock>,
         >>()
     };
-    Contramap::<PaddedValuesDm, Direct<Sub>>::new().forward(device, (span.view(), head));
+    Contramap::<PaddedValues, Direct<Sub>>::new().forward(device, (span.view(), head));
     staged
 }
 
 /// Weighs a span under its raised maximum `peak`.
-fn weigh_span(device: &mut Device, scores: &ScoresDm, peak: &RowsF32Dm) -> WeightsDm {
-    let spread = Contramap::<SpreadF32Vrf, Switch<Sub>>::new().forward(device, peak);
+fn weigh_span(device: &mut Device, scores: &Scores, peak: &Peaks) -> Weights {
+    let spread = Contramap::<PeakCopies, Switch<Sub>>::new().forward(device, peak);
     // SAFETY: every key slice of a query group holds the same copy.
-    let spread: Vrf<ClHeads, KeySlice, m![QSub, QRows]> = unsafe { spread.reshape() };
-    ZipWith::<_, WeightsDm, _>::new(sub(), |score, peak: &Vrf<_, _, _>| {
+    let spread: Vrf<HeadCluster, KeySlices, m![QueryShare, QueryRow]> = unsafe { spread.reshape() };
+    ZipWith::<_, Weights, _>::new(sub(), |score, peak: &Vrf<_, _, _>| {
         let by = (peak, const { -SCALE });
         score
             .vector_fp_ternary_with_mode(FpTernaryOp::FmaF, TernaryArgMode::Mode021, by)
@@ -1508,8 +1511,8 @@ fn weigh_span(device: &mut Device, scores: &ScoresDm, peak: &RowsF32Dm) -> Weigh
     .forward(device, (scores.view(), &spread))
 }
 
-fn raise_peak(device: &mut Device, scores: &ScoresDm, previous: &RowsF32Vrf) -> RowsF32Dm {
-    Fold::<{ Monoid::Max }, _, RowsF32Dm, _, Across<m![QSub], KBlk>>::new(main(), |score| {
+fn raise_peak(device: &mut Device, scores: &Scores, previous: &PeakRegister) -> Peaks {
+    Fold::<{ Monoid::Max }, _, Peaks, _, Across<m![QueryShare], KeyBlock>>::new(main(), |score| {
         score.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), SCALE)
     })
     .forward(device, (scores.view(), previous))
@@ -1517,20 +1520,20 @@ fn raise_peak(device: &mut Device, scores: &ScoresDm, previous: &RowsF32Vrf) -> 
 
 /// Key spans that hold `rows` keys: an odd number, and at least the three a tile's steps take.
 fn key_spans(rows: usize) -> usize {
-    (rows.div_ceil(KSpan::SIZE) / 2).max(1) * 2 + 1
+    (rows.div_ceil(KeySpan::SIZE) / 2).max(1) * 2 + 1
 }
 
 /// Exact online softmax over an odd number of key spans.
 fn attend(
     device: &mut Device,
-    (query, key, value): (&SlotHbm<JoinedCap>, &SlotHbm<KeyCap>, &ValuesHbm),
-    visible: &VisibleHbm,
+    (query, key, value): (&Heads<JoinedGroups>, &Heads<KeyGroups>, &ValueHeads),
+    visible: &Visible,
     live_joined_rows: usize,
-) -> JoinedAttnHbm {
-    let attended = JoinedHeadsHbm::new();
+) -> JoinedHeads {
+    let attended = JoinedHeads::new();
     let spans = key_spans(live_joined_rows);
-    let tails = live_joined_rows.div_ceil(QTail::SIZE);
-    let mut floor = RowsF32Dm::new();
+    let tails = live_joined_rows.div_ceil(QueryTail::SIZE);
+    let mut floor = Peaks::new();
     floor.view_mut().memset(NEG_LARGE, &mut device.sub);
     let slots = Lane::<HeadOne, m![8]> {
         query,
@@ -1550,49 +1553,47 @@ fn attend(
         visible,
         floor: &floor,
         // Full capacity leaves no tail, and a chain of no tiles still reads its first.
-        first: (tails / 4 * 4).min(const { JoinedCap::SIZE / QTail::SIZE - 1 }),
+        first: (tails / 4 * 4).min(const { JoinedCap::SIZE / QueryTail::SIZE - 1 }),
         layout: PhantomData,
     };
     let count = tails % 4 * Lane::<HeadQuad, m![2]>::GROUPS;
-    let attended = quads.attend(device, spans, count, attended);
-    // SAFETY: `PaddedAttended == HeadSlot * 2 * Head`, 32 features at a time in both.
-    unsafe { attended.reshape() }
+    quads.attend(device, spans, count, attended)
 }
 
 /// A scored key span, and what the next one starts from.
 struct Scored {
-    scores: ScoresDm,
-    values: VTrf,
+    scores: Scores,
+    values: ValueRegister,
     /// The row maximum before this span, in registers, and with it.
-    previous: RowsF32Vrf,
-    peak: RowsF32Dm,
+    previous: PeakRegister,
+    peak: Peaks,
     /// The value sums before this span.
-    sums: SumsDm,
+    sums: Sums,
     /// The register of the next span's keys.
-    key: KTrf,
+    key: KeyRegister,
 }
 
 /// Weighted value sums over the visible softmax mass in their trailing channels.
-fn mean_of(device: &mut Device, sums: &SumsDm) -> MeanDm {
+fn mean_of(device: &mut Device, sums: &Sums) -> Means {
     let ones = sums
         .view()
-        .tile::<m![Channel], 8, m![QRows, Channel = 8 # Channel]>(Head::SIZE);
+        .tile::<m![Channel], 8, m![QueryRow, Channel = 8 # Channel]>(Head::SIZE);
     // SAFETY: trailing 8 channels hold the replicated per-row softmax mass.
     let mass = unsafe {
-        ones.reshape::<Chip, ClHeads, Pair<m![QSl], m![QSub]>, m![QRows, [1 # 8] # Channel]>()
+        ones.reshape::<Chip, HeadCluster, QuerySlices, m![QueryRow, [1 # 8] # Channel]>()
     };
-    let mass = Contramap::<MassVrf, Direct<Sub>>::new().forward(device, mass);
+    let mass = Contramap::<MassRegister, Direct<Sub>>::new().forward(device, mass);
     let values = sums
         .view()
-        .tile::<m![Channel], 128, m![QRows, Channel = 128 # Channel]>(0);
+        .tile::<m![Channel], 128, m![QueryRow, Channel = 128 # Channel]>(0);
     // SAFETY: leading 128 channels hold the weighted value sums.
     let values = unsafe {
-        values.reshape::<Chip, ClHeads, Pair<m![QSl], m![QSub]>, Pair<
-            Symbol<QRows>,
+        values.reshape::<Chip, HeadCluster, QuerySlices, Pair<
+            Symbol<QueryRow>,
             Padding<Symbol<Head>, Symbol<Channel>, { PaddingKind::Top }>,
         >>()
     };
-    ZipWith::<_, MeanDm, _>::new(sub(), |sum, mass: &Vrf<_, _, _>| sum.vector_fp_div(mass))
+    ZipWith::<_, Means, _>::new(sub(), |sum, mass: &Vrf<_, _, _>| sum.vector_fp_div(mass))
         .forward(device, (values, &mass))
 }
 
@@ -1601,28 +1602,27 @@ fn mean_of(device: &mut Device, sums: &SumsDm) -> MeanDm {
 fn project_attended(
     device: &mut Device,
     weights: &BlockWeights,
-    attended: &JoinedAttnHbm,
-    input: &HiddenHbm,
+    attended: &JoinedHeads,
+    input: &Hidden,
     mods: &Modulation,
     row_tiles: usize,
-) -> (HiddenHbm, HiddenHbm) {
+) -> (Hidden, Hidden) {
     let gain = rows_gain(device, &weights.norm2);
-    let weight = Contramap::<OutWeightBcastDm, Tdma>::new().forward(device, &weights.out_proj);
-    // SAFETY: both clusters hold the same copy.
-    let weight: OutWeightDm = unsafe { weight.reshape() };
+    let weight = Contramap::<OutPanelCopies, Tdma>::new().forward(device, &weights.out_proj);
+    let weight: OutPanel = name_copies(weight);
 
-    let mut closed = (HiddenHbm::new(), HiddenHbm::new());
+    let mut closed = (Hidden::new(), Hidden::new());
     let last = row_tiles - 1;
     let own = |device: &mut Device, tile: usize| {
-        let mut owned = OwnedTileHbm::new();
+        let mut owned = OwnedTile::new();
         for peer in 0..Source::SIZE {
             let from = peer * row_tiles + tile.min(last);
             owned = own_rows(device, owned, peer, attended, from);
         }
         owned
     };
-    let exchange = |device: &mut Device, owned: &OwnedTileHbm| -> AttendedTileHbm {
-        let tile = Contramap::<ExchangedTileHbm, AllToAll<Pdma>>::new().forward(device, owned);
+    let exchange = |device: &mut Device, owned: &OwnedTile| -> GatheredTile {
+        let tile = Contramap::<ExchangedTile, AllToAll<Pdma>>::new().forward(device, owned);
         // SAFETY: `Source` and `ChipAxis` name the same four chips, and groups are contiguous.
         unsafe { tile.reshape() }
     };
@@ -1635,7 +1635,7 @@ fn project_attended(
     let mut register = fill_attended(device, &act, 0);
     for pair in 0..row_tiles / 2 {
         let (even, odd) = (2 * pair, 2 * pair + 1);
-        let mut out = PartsDm::new();
+        let mut out = Parts::new();
         project_half(device, &register, &weight, &mut out, 0);
         let even_window = exchange(device, &even_owned);
         let odd_owned = own(device, odd + 2);
@@ -1644,7 +1644,7 @@ fn project_attended(
         project_half(device, &second, &weight, &mut out, 1);
         let third = fill_attended(device, &odd_act, 0);
 
-        let mut odd_out = PartsDm::new();
+        let mut odd_out = Parts::new();
         project_half(device, &third, &weight, &mut odd_out, 0);
         // The transfers complete in order, so the closing tile's come before the next rows'.
         let staged = stage_attended(device, &out, even, (input, mods));
@@ -1659,7 +1659,7 @@ fn project_attended(
         closed = close_attended(device, staged, odd, &gain, closed);
     }
     for _ in 0..row_tiles % 2 {
-        let mut out = PartsDm::new();
+        let mut out = Parts::new();
         project_half(device, &register, &weight, &mut out, 0);
         let second = fill_attended(device, &act, 1);
         project_half(device, &second, &weight, &mut out, 1);
@@ -1672,63 +1672,62 @@ fn project_attended(
 /// Copies compact row tile `from` to the rows `peer` owns.
 fn own_rows(
     device: &mut Device,
-    mut owned: OwnedTileHbm,
+    mut owned: OwnedTile,
     peer: usize,
-    attended: &JoinedAttnHbm,
+    attended: &JoinedHeads,
     from: usize,
-) -> OwnedTileHbm {
-    // SAFETY: row tiles are contiguous.
-    let rows = unsafe {
-        attended.view().reshape::<Chip, m![
-            JoinedGroups / 16,
+) -> OwnedTile {
+    let rows = attended
+        .view()
+        .tile::<m![JoinedGroups / 16], 1, m![
+            JoinedGroups / 16 = 1 # 160,
             JoinedGroups % 16,
-            PaddedAttended / 32,
+            HeadSlot,
+            { HeadCluster },
+            Head / 32,
             Row,
-            PaddedAttended % 32
-        ]>()
-    }
-    .tile::<m![JoinedGroups / 16], 1, m![
-        JoinedGroups / 16 = 1 # 160,
-        JoinedGroups % 16,
-        PaddedAttended / 32,
-        Row,
-        PaddedAttended % 32
-    ]>(from)
-    .tile::<m![PaddedAttended / 32], 56, m![
-        JoinedGroups / 16 = 1 # 160,
-        JoinedGroups % 16,
-        PaddedAttended / 32 = 56 # 64,
-        Row,
-        PaddedAttended % 32
-    ]>(0);
-    // SAFETY: the copied rows keep the source row and feature names.
+            Head % 32
+        ]>(from)
+        .tile::<m![HeadSlot], 7, m![
+            JoinedGroups / 16 = 1 # 160,
+            JoinedGroups % 16,
+            HeadSlot = 7 # 8,
+            { HeadCluster },
+            Head / 32,
+            Row,
+            Head % 32
+        ]>(0);
+    // SAFETY: `LocalAttended` is the seven heads by two clusters, and row groups keep their order.
     let into = unsafe {
         owned.view_mut().reshape::<Chip, m![
             Source,
             JoinedGroups % 16,
-            PaddedAttended / 32 = 56,
+            HeadSlot = 7,
+            { HeadCluster },
+            Head / 32,
             Row,
-            PaddedAttended % 32
+            Head % 32
         ]>()
     }
     .tile::<m![Source], 1, m![
         Source = 1 #{!} 4,
         JoinedGroups % 16,
-        PaddedAttended / 32 = 56,
+        HeadSlot = 7,
+        { HeadCluster },
+        Head / 32,
         Row,
-        PaddedAttended % 32
+        Head % 32
     ]>(peer);
     rows.to_hbm_view(&mut device.tdma, into);
     owned
 }
 
-fn load_attended(device: &mut Device, attended: &AttendedTileHbm) -> OutAct {
-    let act = Contramap::<OutActDm, Tdma>::new().forward(device, attended);
-    // SAFETY: all eight output groups hold the same copy.
-    unsafe { act.reshape() }
+fn load_attended(device: &mut Device, attended: &GatheredTile) -> OutRows {
+    let act = Contramap::<OutRowsCopies, Tdma>::new().forward(device, attended);
+    name_copies(act)
 }
 
-fn fill_attended(device: &mut Device, act: &OutAct, half: usize) -> OutRegister {
+fn fill_attended(device: &mut Device, act: &OutRows, half: usize) -> OutRegister {
     let rows = act.view().tile::<m![Row / 8], 1, m![
         GroupTile % 8,
         LocalAttended % 224 / 32,
@@ -1740,54 +1739,54 @@ fn fill_attended(device: &mut Device, act: &OutAct, half: usize) -> OutRegister 
 }
 
 /// A row tile's gate, shift and scale.
-type AttendedParams = (RowsParamDm, RowsParamDm, RowsParamDm);
+type AttendedParams = (RowsParam, RowsParam, RowsParam);
 
 /// Row tile `tile` of the projection and of the block's input, in the slices of a row's
 /// statistics, with the modulation that closes it.
 fn stage_attended(
     device: &mut Device,
-    out: &PartsDm,
+    out: &Parts,
     tile: usize,
-    (input, mods): (&HiddenHbm, &Modulation),
-) -> (RowsDm, RowsDm, AttendedParams) {
+    (input, mods): (&Hidden, &Modulation),
+) -> (Rows, Rows, AttendedParams) {
     let params = (
         rows_param(device, mods, 2, tile),
         rows_param(device, mods, 3, tile),
         rows_param(device, mods, 4, tile),
     );
-    let base = Contramap::<RowsDm, Tdma>::new().forward(device, (input, tile));
-    let out = Contramap::<RowsDm, Tdma>::new().forward(device, out);
+    let base = Contramap::<Rows, Tdma>::new().forward(device, (input, tile));
+    let out = Contramap::<Rows, Tdma>::new().forward(device, out);
     (out, base, params)
 }
 
 /// Closes row tile `tile` of the residual with its projection, and norms it for the feed-forward.
 fn close_attended(
     device: &mut Device,
-    (out, base, (gate, shift, scale)): (RowsDm, RowsDm, AttendedParams),
+    (out, base, (gate, shift, scale)): (Rows, Rows, AttendedParams),
     tile: usize,
-    gain: &RowsGainDm,
-    (mut residual, mut normed): (HiddenHbm, HiddenHbm),
-) -> (HiddenHbm, HiddenHbm) {
-    let gate = Contramap::<RowsGateVrf, Direct<Sub>>::new().forward(device, &gate);
+    gain: &RowsParam,
+    (mut residual, mut normed): (Hidden, Hidden),
+) -> (Hidden, Hidden) {
+    let gate = Contramap::<ParamRegister, Direct<Sub>>::new().forward(device, &gate);
     let sum = scale_add(device, &out, &gate, &base);
-    residual = Contramap::<HiddenHbm, Tdma>::new().forward(device, (residual, tile, &sum));
+    residual = Contramap::<Hidden, Tdma>::new().forward(device, (residual, tile, &sum));
     let norm = rows_norm(device, &sum, gain);
     let (gain, bias) = fill_params(device, (&scale, &shift));
-    let norm = ZipWith::<_, RowsDm, _>::new(main(), |row, (gain, bias)| {
+    let norm = ZipWith::<_, Rows, _>::new(main(), |row, (gain, bias)| {
         row.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gain)
             .vector_fp_binary(FpBinaryOp::AddF, bias)
     })
     .forward(device, (norm.view(), (&gain, &bias)));
-    normed = Contramap::<HiddenHbm, Tdma>::new().forward(device, (normed, tile, &norm));
+    normed = Contramap::<Hidden, Tdma>::new().forward(device, (normed, tile, &norm));
     (residual, normed)
 }
 
 /// Projects a register of one half of every group's rows into that half of `into`.
 fn project_half<S: M, In: AxisName, Chunk: Count>(
     device: &mut Device,
-    register: &RowRegister<Chip, ClTile, S, m![Row % 8], HalfGroups, In, Chunk>,
-    weight: &Dm<ClTile, S, Pair<m![Width % 672], Modulo<Symbol<In>, Chunk>>>,
-    into: &mut PartsDm,
+    register: &RowRegister<Chip, TileCluster, S, m![Row % 8], HalfGroups, In, Chunk>,
+    weight: &Dm<TileCluster, S, Pair<m![Width % 672], Modulo<Symbol<In>, Chunk>>>,
+    into: &mut Parts,
     half: usize,
 ) {
     let into = into
@@ -1800,34 +1799,30 @@ fn project_half<S: M, In: AxisName, Chunk: Count>(
 fn feed_forward(
     device: &mut Device,
     weights: &BlockWeights,
-    normed: &HiddenHbm,
-    mut residual: HiddenHbm,
+    normed: &Hidden,
+    mut residual: Hidden,
     mods: &Modulation,
     row_tiles: usize,
-) -> HiddenHbm {
+) -> Hidden {
     #[unroll]
     for half in 0..2 {
         let bands = row_tiles * const { GroupTile::SIZE / Band::SIZE };
         let weights_up = (&weights.gate_proj[half], &weights.up_proj[half]);
         let inter = gate_up(device, normed, weights_up, bands);
-        // SAFETY: `InterHalf == InterPair * InterTile` in contiguous order.
-        let inter: InterHalfHbm = unsafe { inter.reshape() };
         let down_w =
-            Contramap::<DownWeightBcastDm, Tdma>::new().forward(device, &weights.down_proj[half]);
-        // SAFETY: both clusters hold the same copy.
-        let down_w: DownWeightDm = unsafe { down_w.reshape() };
+            Contramap::<DownPanelCopies, Tdma>::new().forward(device, &weights.down_proj[half]);
+        let down_w: DownPanel = name_copies(down_w);
         residual = add_down(device, &inter, &down_w, mods, residual, row_tiles);
     }
     residual
 }
 
-fn load_up(device: &mut Device, normed: &HiddenHbm, band: usize) -> UpAct {
-    let act = Contramap::<UpActDm, Tdma>::new().forward(device, (normed, band));
-    // SAFETY: both clusters and all eight output groups hold the same copy.
-    unsafe { act.reshape() }
+fn load_up(device: &mut Device, normed: &Hidden, band: usize) -> UpRows {
+    let act = Contramap::<UpRowsCopies, Tdma>::new().forward(device, (normed, band));
+    name_copies(act)
 }
 
-fn fill_up(device: &mut Device, act: &UpAct, half: usize) -> UpRegister {
+fn fill_up(device: &mut Device, act: &UpRows, half: usize) -> UpRegister {
     let rows = act.view().tile::<m![Row / 8], 1, m![
         Band,
         Row / 8 = 1 # 2,
@@ -1840,28 +1835,28 @@ fn fill_up(device: &mut Device, act: &UpAct, half: usize) -> UpRegister {
 fn project_up(
     device: &mut Device,
     register: &UpRegister,
-    weight: &UpWeightDm,
-    into: &mut InterDm,
+    weight: &UpPanel,
+    into: &mut InterRows,
     half: usize,
 ) {
     let into = into
         .view_mut()
-        .tile::<m![Row / 8], 1, m![Row / 8 = 1 #{!} 2, Row % 8, InterTile % 112]>(half);
+        .tile::<m![Row / 8], 1, m![Row / 8 = 1 #{!} 2, Row % 8, InterHalf % 112]>(half);
     ProjectRows::<112>::new().forward(device, (register, weight, into));
 }
 
 /// `silu(gate) * up`, half of the rows at a time: registers hold no more of `up`.
-fn swiglu(device: &mut Device, gate: &InterDm, up: &InterDm) -> InterDm {
-    type Half = m![Row / 8 = 1 # 2, Row % 8, InterTile % 112];
-    let mut gated = InterDm::new();
+fn swiglu(device: &mut Device, gate: &InterRows, up: &InterRows) -> InterRows {
+    type Half = m![Row / 8 = 1 # 2, Row % 8, InterHalf % 112];
+    let mut gated = InterRows::new();
     #[unroll]
     for half in 0..2 {
         let up = up.view().tile::<m![Row / 8], 1, Half>(half);
-        let up = Contramap::<InterVrf, Direct<Sub>>::new().forward(device, up);
+        let up = Contramap::<InterRegister, Direct<Sub>>::new().forward(device, up);
         let into = gated
             .view_mut()
-            .tile::<m![Row / 8], 1, m![Row / 8 = 1 #{!} 2, Row % 8, InterTile % 112]>(half);
-        ZipWith::<_, InterRowsDm, _>::new(main(), |gate, up| {
+            .tile::<m![Row / 8], 1, m![Row / 8 = 1 #{!} 2, Row % 8, InterHalf % 112]>(half);
+        ZipWith::<_, InterHalfRows, _>::new(main(), |gate, up| {
             gate.vector_silu()
                 .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), up)
         })
@@ -1877,19 +1872,19 @@ fn swiglu(device: &mut Device, gate: &InterDm, up: &InterDm) -> InterDm {
 /// projections of the one before it, and the next tile starts before `Sub` gates this one.
 fn gate_up(
     device: &mut Device,
-    normed: &HiddenHbm,
-    (gate_w, up_w): (&MlpUpWeightHbm, &MlpUpWeightHbm),
+    normed: &Hidden,
+    (gate_w, up_w): (&UpWeight, &UpWeight),
     bands: usize,
-) -> InterHbm {
-    let mut inter = InterHbm::new();
-    // The first gates need no more than the first rows and one weight, so the other loads under them.
+) -> Intermediate {
+    let mut inter = Intermediate::new();
+    // The first gates need the first rows and one weight, so the other weight loads under them.
     let mut act = load_up(device, normed, 0);
     let mut first = fill_up(device, &act, 0);
-    let gate_w = &Contramap::<UpWeightDm, Tdma>::new().forward(device, gate_w);
-    let up_w = &Contramap::<UpWeightDm, Tdma>::new().forward(device, up_w);
+    let gate_w = &Contramap::<UpPanel, Tdma>::new().forward(device, gate_w);
+    let up_w = &Contramap::<UpPanel, Tdma>::new().forward(device, up_w);
     for pair in 0..bands / 2 {
         let (even, odd) = (2 * pair, 2 * pair + 1);
-        let (mut gate, mut up) = (InterDm::new(), InterDm::new());
+        let (mut gate, mut up) = (InterRows::new(), InterRows::new());
         project_up(device, &first, gate_w, &mut gate, 0);
         let odd_act = load_up(device, normed, odd);
         project_up(device, &first, up_w, &mut up, 0);
@@ -1898,39 +1893,38 @@ fn gate_up(
         let third = fill_up(device, &odd_act, 0);
         project_up(device, &second, up_w, &mut up, 1);
 
-        let (mut odd_gate, mut odd_up) = (InterDm::new(), InterDm::new());
+        let (mut odd_gate, mut odd_up) = (InterRows::new(), InterRows::new());
         project_up(device, &third, gate_w, &mut odd_gate, 0);
         act = load_up(device, normed, odd + 1);
         let gated = swiglu(device, &gate, &up);
-        inter = Contramap::<InterHbm, Tdma>::new().forward(device, (inter, even, &gated));
+        inter = Contramap::<Intermediate, Tdma>::new().forward(device, (inter, even, &gated));
         project_up(device, &third, up_w, &mut odd_up, 0);
         let fourth = fill_up(device, &odd_act, 1);
         project_up(device, &fourth, gate_w, &mut odd_gate, 1);
         first = fill_up(device, &act, 0);
         project_up(device, &fourth, up_w, &mut odd_up, 1);
         let gated = swiglu(device, &odd_gate, &odd_up);
-        inter = Contramap::<InterHbm, Tdma>::new().forward(device, (inter, odd, &gated));
+        inter = Contramap::<Intermediate, Tdma>::new().forward(device, (inter, odd, &gated));
     }
     for _ in 0..bands % 2 {
-        let (mut gate, mut up) = (InterDm::new(), InterDm::new());
+        let (mut gate, mut up) = (InterRows::new(), InterRows::new());
         project_up(device, &first, gate_w, &mut gate, 0);
         project_up(device, &first, up_w, &mut up, 0);
         let second = fill_up(device, &act, 1);
         project_up(device, &second, gate_w, &mut gate, 1);
         project_up(device, &second, up_w, &mut up, 1);
         let gated = swiglu(device, &gate, &up);
-        inter = Contramap::<InterHbm, Tdma>::new().forward(device, (inter, bands - 1, &gated));
+        inter = Contramap::<Intermediate, Tdma>::new().forward(device, (inter, bands - 1, &gated));
     }
     inter
 }
 
-fn load_down(device: &mut Device, inter: &InterHalfHbm, tile: usize) -> DownAct {
-    let act = Contramap::<DownActDm, Tdma>::new().forward(device, (inter, tile));
-    // SAFETY: all eight output groups hold the same copy.
-    unsafe { act.reshape() }
+fn load_down(device: &mut Device, inter: &Intermediate, tile: usize) -> DownRows {
+    let act = Contramap::<DownRowsCopies, Tdma>::new().forward(device, (inter, tile));
+    name_copies(act)
 }
 
-fn fill_down(device: &mut Device, act: &DownAct, half: usize) -> DownRegister {
+fn fill_down(device: &mut Device, act: &DownRows, half: usize) -> DownRegister {
     let rows = act.view().tile::<m![Row / 8], 1, m![
         GroupTile % 8,
         InterHalf % 224 / 112,
@@ -1944,33 +1938,29 @@ fn fill_down(device: &mut Device, act: &DownAct, half: usize) -> DownRegister {
 /// Adds the gated down projection of every row tile to the residual, staged as [`gate_up`] is.
 fn add_down(
     device: &mut Device,
-    inter: &InterHalfHbm,
-    weight: &DownWeightDm,
+    inter: &Intermediate,
+    weight: &DownPanel,
     mods: &Modulation,
-    mut residual: HiddenHbm,
+    mut residual: Hidden,
     row_tiles: usize,
-) -> HiddenHbm {
-    let load =
-        |device: &mut Device, residual: &HiddenHbm, tile: usize| -> (PartsDm, PartsParamDm) {
-            let at = (tile.min(mods.1), 5);
-            let gate = Contramap::<PartsParamDm, Tdma>::new().forward(device, (&mods.0, at));
-            let base = Contramap::<PartsDm, Tdma>::new().forward(device, (residual, tile));
-            (base, gate)
-        };
-    let close = |device: &mut Device,
-                 down: &PartsDm,
-                 (base, gate): &(PartsDm, PartsParamDm),
-                 residual,
-                 tile| {
-        let gate = Contramap::<PartsGateVrf, Direct<Sub>>::new().forward(device, gate);
-        let sum = scale_add(device, down, &gate, base);
-        Contramap::<HiddenHbm, Tdma>::new().forward(device, (residual, tile, &sum))
+) -> Hidden {
+    let load = |device: &mut Device, residual: &Hidden, tile: usize| -> (Parts, PartsParam) {
+        let at = (tile.min(mods.1), 5);
+        let gate = Contramap::<PartsParam, Tdma>::new().forward(device, (&mods.0, at));
+        let base = Contramap::<Parts, Tdma>::new().forward(device, (residual, tile));
+        (base, gate)
     };
+    let close =
+        |device: &mut Device, down: &Parts, (base, gate): &(Parts, PartsParam), residual, tile| {
+            let gate = Contramap::<PartsParamRegister, Direct<Sub>>::new().forward(device, gate);
+            let sum = scale_add(device, down, &gate, base);
+            Contramap::<Hidden, Tdma>::new().forward(device, (residual, tile, &sum))
+        };
     let mut act = load_down(device, inter, 0);
     let mut first = fill_down(device, &act, 0);
     for pair in 0..row_tiles / 2 {
         let (even, odd) = (2 * pair, 2 * pair + 1);
-        let mut down = PartsDm::new();
+        let mut down = Parts::new();
         project_half(device, &first, weight, &mut down, 0);
         let odd_act = load_down(device, inter, odd);
         let second = fill_down(device, &act, 1);
@@ -1978,7 +1968,7 @@ fn add_down(
         let base = load(device, &residual, even);
         let third = fill_down(device, &odd_act, 0);
 
-        let mut odd_down = PartsDm::new();
+        let mut odd_down = Parts::new();
         project_half(device, &third, weight, &mut odd_down, 0);
         act = load_down(device, inter, odd + 1);
         let fourth = fill_down(device, &odd_act, 1);
@@ -1990,7 +1980,7 @@ fn add_down(
     }
     for _ in 0..row_tiles % 2 {
         let tile = row_tiles - 1;
-        let mut down = PartsDm::new();
+        let mut down = Parts::new();
         project_half(device, &first, weight, &mut down, 0);
         let second = fill_down(device, &act, 1);
         project_half(device, &second, weight, &mut down, 1);
@@ -2003,10 +1993,10 @@ fn add_down(
 /// `rows * gate + base`.
 fn scale_add<S: M>(
     device: &mut Device,
-    rows: &Dm<ClTile, S, m![Row, Width % 168]>,
-    gate: &Vrf<ClTile, S, m![Width % 168]>,
-    base: &Dm<ClTile, S, m![Row, Width % 168]>,
-) -> Dm<ClTile, S, m![Row, Width % 168]> {
+    rows: &Dm<TileCluster, S, m![Row, Width % 168]>,
+    gate: &Vrf<TileCluster, S, m![Width % 168]>,
+    base: &Dm<TileCluster, S, m![Row, Width % 168]>,
+) -> Dm<TileCluster, S, m![Row, Width % 168]> {
     ZipWith::<_, Dm<_, _, _>, _, Turns<m![Row, Width % 168 / 8]>>::new(main(), |pair, gate| {
         pair.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gate, ())
             .vector_fp_zip(FpBinaryOp::AddF)

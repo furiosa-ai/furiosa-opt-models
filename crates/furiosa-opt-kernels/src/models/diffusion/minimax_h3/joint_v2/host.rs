@@ -3,10 +3,11 @@
 use furiosa_opt_std::prelude::*;
 
 use super::super::packing::Plan;
-use super::{
-    BlockWeights, Chip, ChipAxis, Head, JoinedCap, KSpan, KSpans, LocalCap, ModRows, Ones, Request,
-    Row, RowTile, Time, TimeFeatures, Width,
+use super::mapping::{
+    Chip, ChipAxis, Head, JoinedCap, KeySpan, KeySpans, LocalCap, ModRows, Ones, Row, RowTile,
+    Time, TimeFeatures, Width,
 };
+use super::{BlockWeights, Request};
 
 const CHIPS: usize = ChipAxis::SIZE;
 const WIDTH: usize = Width::SIZE;
@@ -187,12 +188,12 @@ impl Request {
         let keep: Vec<bf16> = (0..CHIPS * LocalCap::SIZE)
             .flat_map(|at| [token(at / LocalCap::SIZE, at % LocalCap::SIZE); Ones::SIZE])
             .collect();
-        let visible: Vec<bf16> = (0..KSpans::SIZE * KSpan::SIZE * Ones::SIZE)
+        let visible: Vec<bf16> = (0..KeySpans::SIZE * KeySpan::SIZE * Ones::SIZE)
             .map(|at| {
-                let block = KSpan::SIZE / 32;
-                let span = at / (KSpan::SIZE * Ones::SIZE);
+                let block = KeySpan::SIZE / 32;
+                let span = at / (KeySpan::SIZE * Ones::SIZE);
                 let (slice, key) = (at / (block * Ones::SIZE) % 32, at % block);
-                let row = span * KSpan::SIZE + slice * block + key;
+                let row = span * KeySpan::SIZE + slice * block + key;
                 if row < joined {
                     token(row / local_rows, row % local_rows)
                 } else {
