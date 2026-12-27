@@ -911,7 +911,7 @@ fn project_heads(
     let turned = rotate_heads(device, &turned, &gain, (&cos, &sin), plan.ve_sub);
     store_heads(device, &turned, last, &mut query, &mut key);
 
-    let spans = 2 * (live_joined_rows.div_ceil(KSpan::SIZE) / 2) + 1;
+    let spans = key_spans(live_joined_rows);
     let tiles = ChipAxis::SIZE * row_tiles;
     let pad_key = load_strip(device, &key, 0);
     let pad_value = Zero::<ValueTileDm>::new().forward(device, ());
@@ -1677,6 +1677,11 @@ fn raise_peak(device: &mut Device, scores: &ScoresDm, previous: &RowsF32Vrf) -> 
     RaiseMax::<SCALE, RowsF32Dm, Direct<Main>>::new().forward(device, (scores, previous))
 }
 
+/// Key spans that hold `rows` keys: an odd number, and at least the three a tile's steps take.
+fn key_spans(rows: usize) -> usize {
+    (rows.div_ceil(KSpan::SIZE) / 2).max(1) * 2 + 1
+}
+
 /// Exact online softmax over an odd number of key spans.
 fn attend(
     device: &mut Device,
@@ -1685,13 +1690,15 @@ fn attend(
     live_joined_rows: usize,
 ) -> JoinedAttnHbm {
     let attended = JoinedHeadsHbm::new();
-    let spans = live_joined_rows.div_ceil(KSpan::SIZE) / 2 * 2 + 1;
+    let spans = key_spans(live_joined_rows);
     let tails = live_joined_rows.div_ceil(QTail::SIZE);
     let floor = Fill::<RowsF32Dm, NEG_LARGE>::new().forward(device, ());
     let slots = SlotTiles(heads);
     let count = tails / 4 * ClusterHeads::SIZE;
     let attended = Attend(&slots, visible, &floor).all(device, spans, count, attended);
-    let quads = QuadTiles(heads, tails / 4 * 4);
+    // Full capacity leaves no tail, and a chain of no tiles still reads its first.
+    let first = (tails / 4 * 4).min(const { JoinedCap::SIZE / QTail::SIZE - 1 });
+    let quads = QuadTiles(heads, first);
     let count = tails % 4 * QuadTiles::QUADS;
     let attended = Attend(&quads, visible, &floor).all(device, spans, count, attended);
     // SAFETY: `PaddedAttended == HeadSlot * 2 * Head`, 32 features at a time in both.
