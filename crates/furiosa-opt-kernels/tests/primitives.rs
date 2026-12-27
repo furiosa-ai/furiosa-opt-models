@@ -6,7 +6,8 @@
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::ops::method::{Direct, Main, Sub, Tdma};
 use furiosa_opt_kernels::ops::primitives::{
-    Across, Contramap, Each, FlatMap, Fold, Interleave, Map, Monoid, Prefix, Scan, ZipWith,
+    Across, Along, Contramap, Dense, Down, Each, FlatMap, Fold, Interleave, Map, Monoid, Packets,
+    Prefix, Scan, Slices, Unzip, ZipWith,
 };
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
@@ -15,13 +16,14 @@ use std::{thread::sleep, time::Duration};
 axes![Row = 64, Value = 128];
 axes![Owner = 8, Pick = 8, Holder = 8, Key = 16];
 axes![Chosen = 4, Mask = 4, Step = 16, Lane = 8];
+axes![Half = 2, Part = 64];
 
 type Chip = m![1];
 type Clusters = m![1 # 2];
-type Slices = m![1 # 256];
+type Slices256 = m![1 # 256];
 type Hbm<D, E> = HbmTensor<D, Chip, E>;
-type Dm<D, E> = DmTensor<D, Chip, Clusters, Slices, E>;
-type Vrf<D, E> = VrfTensor<D, Chip, Clusters, Slices, E>;
+type Dm<D, E> = DmTensor<D, Chip, Clusters, Slices256, E>;
+type Vrf<D, E> = VrfTensor<D, Chip, Clusters, Slices256, E>;
 type Table<D> = Hbm<D, m![Row, Value]>;
 type Whole<D> = Dm<D, m![Row, Value]>;
 
@@ -109,7 +111,7 @@ fn floats(device: &mut Device, left: &Table<bf16>, right: &Table<bf16>) -> Float
     let ordered = unsafe {
         mapped
             .view()
-            .reshape::<Chip, Clusters, Slices, m![Owner, Pick, Holder, Key]>()
+            .reshape::<Chip, Clusters, Slices256, m![Owner, Pick, Holder, Key]>()
     };
     let mut scores = Scores::new();
     ordered.to_dm_view(&mut device.tdma, scores.view_mut());
@@ -185,6 +187,117 @@ async fn maps_zips_and_folds_floats() {
     for value in 0..128 {
         let sum: f32 = (0..64).map(|row| 2.0 * at(&left, row, value)).sum();
         assert_eq!(total[value], sum, "sum of value {value} over the rows");
+    }
+}
+
+type Ordered = (
+    Table<f32>,
+    Table<f32>,
+    Hbm<f32, m![Row]>,
+    Hbm<f32, m![Value]>,
+    Hbm<f32, m![Row, Part]>,
+    Hbm<f32, m![Value]>,
+);
+
+#[device(chip = 1)]
+fn packets(device: &mut Device, table: &Table<bf16>) -> Ordered {
+    type ByRow = Packets<m![Row, Value / 8], m![Value % 8]>;
+    type ByValue = Packets<m![Value / 8, Row], m![Value % 8]>;
+    let a = Contramap::<Whole<bf16>, Tdma>::new().forward(device, table);
+    let doubled = Map::<Whole<f32>, ByValue>::on(Main, |x| x.narrow().mul(2.0).widen())
+        .forward(device, a.view());
+    let mut live = Whole::<f32>::new();
+    live.view_mut().memset(FLOOR, &mut device.sub);
+    Map::<Whole<f32>, ByRow>::on(Main, |x| x.narrow().mul(2.0).widen()).forward(
+        device,
+        (a.view(), live.view_mut(), Prefix::<m![Row]>::new(LIVE)),
+    );
+    let sums = Fold::<{ Monoid::Sum }, Dm<f32, m![Row]>, Along<Value, ByRow, m![Row], Dense>>::on(
+        Main,
+        |x| x.narrow(),
+        |sum| sum.pad(),
+    )
+    .forward(device, a.view());
+    let columns = Fold::<
+        { Monoid::Sum },
+        Dm<f32, m![Value]>,
+        Down<Row, ByValue, m![Value / 8], m![Value % 8]>,
+    >::on(Main, |x| x.narrow(), |sum| sum.widen())
+    .forward(device, a.view());
+    // SAFETY: a row's halves are consecutive values.
+    let halves = unsafe {
+        a.view()
+            .reshape::<Chip, Clusters, Slices256, m![Row, Half, Part]>()
+    };
+    let joined =
+        ZipWith::<Dm<f32, m![Row, Part]>, Unzip<Half, m![Row], m![Part / 16], 16>>::eights(
+            Main,
+            |halves| halves.narrow().zip_add().widen(),
+        )
+        .forward(device, halves);
+    // SAFETY: an owner's picks are consecutive rows.
+    let owned: DmTensor<bf16, Chip, Clusters, m![1 # 32, Owner], m![Value]> =
+        unsafe { table.view().reshape::<Chip, m![Owner, Pick, Value]>() }
+            .tile::<m![Pick], 1, m![Owner, Pick = 1 # 8, Value]>(0)
+            .to_dm(&mut device.tdma);
+    let largest = Fold::<
+        { Monoid::Max },
+        Dm<f32, m![Value]>,
+        Slices<Packets<m![Value / 8], m![Value % 8]>>,
+    >::new(Main)
+    .forward(device, owned.view());
+    (
+        doubled.to_hbm(&mut device.tdma),
+        live.to_hbm(&mut device.tdma),
+        sums.to_hbm(&mut device.tdma),
+        columns.to_hbm(&mut device.tdma),
+        joined.to_hbm(&mut device.tdma),
+        largest.to_hbm(&mut device.tdma),
+    )
+}
+
+/// Passes that name the order of their packets compute what the default order does.
+#[tokio::test(flavor = "current_thread")]
+async fn maps_zips_and_folds_in_a_named_order() {
+    let mut device = open(packets.topology());
+    let table = values(64 * 128, 7);
+    let a = store(&mut device, table.clone()).await;
+    let results = launch(packets, (&mut device, &a)).await.unwrap();
+    let doubled = load(&mut device, results.0).await;
+    let live = load(&mut device, results.1).await;
+    let sums = load(&mut device, results.2).await;
+    let columns = load(&mut device, results.3).await;
+    let joined = load(&mut device, results.4).await;
+    let largest = load(&mut device, results.5).await;
+    let at = |row: usize, value: usize| table[row * 128 + value].to_f32();
+    for row in 0..64 {
+        for value in 0..128 {
+            let (place, twice) = (row * 128 + value, 2.0 * at(row, value));
+            assert_eq!(doubled[place], twice, "map, row {row}, value {value}");
+            let kept = if row < LIVE { twice } else { FLOOR };
+            assert_eq!(live[place], kept, "live rows, row {row}, value {value}");
+        }
+        let sum: f32 = (0..128).map(|value| at(row, value)).sum();
+        assert_eq!(sums[row], sum, "sum of row {row}");
+        for part in 0..64 {
+            let want = at(row, part) + at(row, 64 + part);
+            assert_eq!(
+                joined[row * 64 + part],
+                want,
+                "halves, row {row}, part {part}"
+            );
+        }
+    }
+    for value in 0..128 {
+        let sum: f32 = (0..64).map(|row| at(row, value)).sum();
+        assert_eq!(columns[value], sum, "sum of value {value}");
+        let peak = (0..8)
+            .map(|owner| at(8 * owner, value))
+            .fold(f32::MIN, f32::max);
+        assert_eq!(
+            largest[value], peak,
+            "maximum of value {value} over the slices"
+        );
     }
 }
 
