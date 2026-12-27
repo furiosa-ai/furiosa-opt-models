@@ -36,26 +36,26 @@ pub(crate) trait Decoder: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Tensor<HbmBuffer>, Error>> + Send + 'a>>;
 }
 
-pub(crate) trait Encoder<I>: Send + Sync {
+pub(crate) trait Encoder<Input>: Send + Sync {
     fn input_width(&self) -> usize;
 
     fn output_width(&self) -> usize;
 
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn Encoder<I>>, Error>;
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn Encoder<Input>>, Error>;
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Encoder<I>>, Error>;
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Encoder<Input>>, Error>;
 
     fn replace(
         &self,
         device: Option<&mut Device>,
         delta: &Checkpoint,
-    ) -> Result<Box<dyn Encoder<I>>, Error>;
+    ) -> Result<Box<dyn Encoder<Input>>, Error>;
 
     fn overwrite(&mut self, device: Option<&mut Device>, delta: &Checkpoint) -> Result<(), Error>;
 
     fn embed<'a>(
         &'a self,
         device: &'a mut Device,
-        inputs: &'a [I],
+        inputs: &'a [Input],
     ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<HbmBuffer>>, Error>> + Send + 'a>>;
 }

@@ -135,16 +135,14 @@ impl Classifier {
 
     /// What a call returns of each kept row.
     #[getter]
-    fn output(&self, py: Python<'_>) -> Output {
-        self.model.with_config(py, |config| config.output.into())
+    fn output(&self) -> Output {
+        Output::Scores
     }
 
     /// Number of score labels.
     #[getter]
     fn num_labels(&self, py: Python<'_>) -> usize {
-        self.model
-            .with_config(py, |config| config.num_labels)
-            .expect("classifier has num_labels")
+        with_model!(self.model, py, model => model.num_labels())
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.

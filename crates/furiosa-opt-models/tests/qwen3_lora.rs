@@ -179,7 +179,7 @@ impl Peft {
                         .to_le_bytes()
                 })
                 .collect();
-            *stored = Tensor::from_bytes(stored.dtype(), stored.shape().to_vec(), data).unwrap();
+            *stored = Tensor::from_bytes(data, stored.shape().to_vec(), stored.dtype()).unwrap();
         }
         merged
     }

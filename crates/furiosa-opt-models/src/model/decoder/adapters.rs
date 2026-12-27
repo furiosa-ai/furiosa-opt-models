@@ -186,7 +186,7 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
             .into_iter()
             .flat_map(|value| (times * value).to_le_bytes())
             .collect();
-        *stored = Tensor::from_bytes(Dtype::F32, shape.to_vec(), bytes)?;
+        *stored = Tensor::from_bytes(bytes, shape.to_vec(), Dtype::F32)?;
     }
     Ok(Checkpoint::from_tensors(tensors))
 }

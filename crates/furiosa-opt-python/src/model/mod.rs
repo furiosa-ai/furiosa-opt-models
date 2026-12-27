@@ -13,6 +13,23 @@ use pyo3::prelude::*;
 use pyo3_stub_gen::derive::gen_stub_pyclass;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, TryLockError};
 
+/// Evaluates `$use` with the root in `$memory`, whichever memory holds it, bound to `$model`.
+macro_rules! with_model {
+    ($memory:expr, $py:expr, $model:ident => $use:expr) => {
+        match &$memory {
+            $crate::model::ModelMemory::Storage($model) => $use,
+            $crate::model::ModelMemory::Host(inner) => {
+                let $model = $crate::model::read_model(inner, $py);
+                $use
+            }
+            $crate::model::ModelMemory::Hbm { inner, .. } => {
+                let $model = $crate::model::read_model(inner, $py);
+                $use
+            }
+        }
+    };
+}
+
 mod checkpoint;
 mod classifier;
 mod decoder;
@@ -79,28 +96,28 @@ enum ModelMemory<T: Placed> {
     },
 }
 
+/// The model in `inner`, for a thread that holds the GIL: while another thread overwrites the
+/// model, this one waits for it without the GIL.
+fn read_model<'a, M: Send + Sync>(inner: &'a RwLock<M>, py: Python<'_>) -> RwLockReadGuard<'a, M> {
+    loop {
+        match inner.try_read() {
+            Ok(model) => return model,
+            Err(TryLockError::Poisoned(model)) => return model.into_inner(),
+            Err(TryLockError::WouldBlock) => py.detach(|| drop(inner.read())),
+        }
+    }
+}
+
 impl<T: Placed> ModelMemory<T> {
     fn memory_error(detail: &str) -> Error {
         PyTypeError::new_err(format!("{} {detail}", T::KIND)).into()
     }
 
-    /// The model in `inner`, for a thread that holds the GIL: while another thread overwrites the
-    /// model, this one waits for it without the GIL.
-    fn read<'a, M: Send + Sync>(inner: &'a RwLock<M>, py: Python<'_>) -> RwLockReadGuard<'a, M> {
-        loop {
-            match inner.try_read() {
-                Ok(model) => return model,
-                Err(TryLockError::Poisoned(model)) => return model.into_inner(),
-                Err(TryLockError::WouldBlock) => py.detach(|| drop(inner.read())),
-            }
-        }
-    }
-
     fn with_config<R>(&self, py: Python<'_>, read: impl FnOnce(&T::Config) -> R) -> R {
         match self {
             Self::Storage(model) => read(T::storage_config(model)),
-            Self::Host(inner) => read(T::host_config(&Self::read(inner, py))),
-            Self::Hbm { inner, .. } => read(T::hbm_config(&Self::read(inner, py))),
+            Self::Host(inner) => read(T::host_config(&read_model(inner, py))),
+            Self::Hbm { inner, .. } => read(T::hbm_config(&read_model(inner, py))),
         }
     }
 

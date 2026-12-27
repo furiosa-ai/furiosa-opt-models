@@ -13,6 +13,7 @@ use std::io;
 use std::ops::{Range, RangeBounds};
 use std::sync::Arc;
 
+use furiosa_opt_kernels::ops::index::copy;
 pub use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::{
@@ -329,7 +330,7 @@ impl<B> Tensor<B> {
 
 impl Tensor<StorageBytes> {
     /// Constructs a stored tensor from raw little-endian `bytes`, refusing a length mismatch.
-    pub fn from_bytes(dtype: Dtype, shape: Vec<usize>, bytes: Vec<u8>) -> Result<Self, Error> {
+    pub fn from_bytes(bytes: Vec<u8>, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
         check_size(dtype, &shape, bytes.len())?;
         let range = 0..bytes.len();
         Ok(Self::from_mapped(dtype, shape, Arc::new(bytes), range))
@@ -442,6 +443,59 @@ impl Tensor<HbmBuffer> {
             self.dtype,
         )
     }
+
+    /// One-dimensional I32 values on `device` with `runs`, each the row it starts at and its I32
+    /// values, copied over them in turn; this tensor keeps its own values.
+    pub async fn splice(
+        &self,
+        device: &mut Device,
+        runs: &[(usize, Tensor<HbmBuffer>)],
+    ) -> Result<Tensor<HbmBuffer>, Error> {
+        let counted = |values: &Self| match (values.dtype, values.shape()) {
+            (Dtype::I32, &[count]) if count > 0 => Ok(count),
+            (dtype, shape) => Err(Error::InvalidInput(format!(
+                "spliced values are non-empty one-dimensional I32, not {dtype} {shape:?}"
+            ))),
+        };
+        let rows = counted(self)?;
+        let mut spans: Vec<Range<usize>> = Vec::with_capacity(runs.len());
+        for (offset, run) in runs {
+            let count = counted(run)?;
+            let end = offset
+                .checked_add(count)
+                .filter(|&end| end <= rows)
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "{count} values spliced at {offset} pass the {rows} values"
+                    ))
+                })?;
+            spans.push(*offset..end);
+        }
+        if device.topology().chips != 1 {
+            return Err(Error::Unsupported {
+                name: "splice".into(),
+                reason: "values are spliced on one chip".into(),
+            });
+        }
+
+        let mut buffer = HbmBuffer::alloc(device, self.buffer.size()).map_err(device_error)?;
+        copy(device, [(&self.buffer, &mut buffer)])?;
+        let word = size_of::<i32>();
+        let mut targets = spans
+            .iter()
+            .map(|span| buffer.alias(span.start * word..span.end * word))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(device_error)?;
+        let mut pairs = runs.iter().map(|(_, run)| &run.buffer).zip(&mut targets);
+        spans.sort_unstable_by_key(|span| span.start);
+        if spans.windows(2).any(|pair| pair[1].start < pair[0].end) {
+            // One launch orders its copies by length, so overlapping runs take a launch each.
+            pairs.try_for_each(|pair| copy(device, [pair]))?;
+        } else {
+            copy(device, pairs)?;
+        }
+        Ok(self.with(buffer))
+    }
 }
 
 /// Refuses `size` bytes that do not hold exactly `shape` elements of `dtype`.
@@ -497,9 +551,10 @@ pub(crate) fn alias<D: Scalar, Chips: M, E: M>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Dtype, StorageBytes, Tensor};
+    use super::{Dtype, StorageBytes, Tensor, device_error};
     use crate::Error;
-    use furiosa_opt_std::prelude::{HbmBuffer, HostBuffer, Topology};
+    use crate::model::diffusion::block_on;
+    use furiosa_opt_std::prelude::{Device, HbmBuffer, HostBuffer, Topology};
     use std::io;
     use std::sync::Arc;
 
@@ -527,7 +582,7 @@ mod tests {
                 .and_then(|buffer| buffer.alias(..bytes))
                 .map_err(io::Error::other)?;
             Ok::<_, Error>([
-                Tensor::<StorageBytes>::from_bytes(dtype, shape.to_vec(), vec![0u8; bytes])
+                Tensor::<StorageBytes>::from_bytes(vec![0u8; bytes], shape.to_vec(), dtype)
                     .map(drop),
                 Tensor::<Arc<HostBuffer>>::new(
                     Arc::new(HostBuffer::from(vec![0u8; bytes])),
@@ -572,5 +627,71 @@ mod tests {
             (detached.dtype(), detached.shape()),
             (Dtype::Bf16, &[2][..])
         );
+    }
+
+    /// Spliced runs replace the values they cover, a later run over an earlier one, and leave the
+    /// source unchanged; values that are not one-dimensional I32 or pass the last are refused.
+    #[test]
+    fn splices_runs_on_the_device() -> Result<(), Error> {
+        let upload = |device: &mut Device, values: &[i32]| {
+            let bytes = values.iter().flat_map(|value| value.to_le_bytes());
+            Tensor::from_bytes(bytes.collect(), vec![values.len()], Dtype::I32)?.to_hbm(device)
+        };
+        let read = |device: &mut Device, values: &Tensor<HbmBuffer>| {
+            let host = values.to_host(device)?.into_buffer();
+            let slice = host.slice(..).map_err(device_error)?;
+            let bytes = slice.bytes().map_err(device_error)?;
+            let words = bytes.as_chunks::<4>().0.iter();
+            Ok::<_, Error>(
+                words
+                    .map(|&word| i32::from_le_bytes(word))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let hold = |device: &Device, shape: &[usize], dtype: Dtype| {
+            let bytes = shape.iter().product::<usize>() * dtype.size();
+            let buffer = HbmBuffer::alloc(device, 64)
+                .and_then(|buffer| buffer.alias(..bytes))
+                .map_err(device_error)?;
+            Tensor::<HbmBuffer>::new(buffer, shape.to_vec(), dtype)
+        };
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let source = upload(&mut device, &[10, 20, 30, 40, 50, 60])?;
+        let long = upload(&mut device, &[91, 92, 93])?;
+        let short = upload(&mut device, &[77])?;
+        for (runs, expected) in [
+            (
+                [(2, long.clone()), (0, short.clone())],
+                [77, 20, 91, 92, 93, 60],
+            ),
+            (
+                [(2, long.clone()), (3, short.clone())],
+                [10, 20, 91, 77, 93, 60],
+            ),
+        ] {
+            let spliced = block_on(source.splice(&mut device, &runs))?;
+            assert_eq!(read(&mut device, &spliced)?, expected);
+            assert_eq!(read(&mut device, &source)?, [10, 20, 30, 40, 50, 60]);
+        }
+
+        let matrix = hold(&device, &[2, 2], Dtype::I32)?;
+        let empty = hold(&device, &[0], Dtype::I32)?;
+        let floats = hold(&device, &[2], Dtype::F32)?;
+        for (target, offset, run) in [
+            (&source, 4, &long),
+            (&source, usize::MAX, &short),
+            (&source, 0, &matrix),
+            (&source, 0, &empty),
+            (&source, 0, &floats),
+            (&matrix, 0, &short),
+            (&floats, 0, &short),
+        ] {
+            let refused = block_on(target.splice(&mut device, &[(offset, run.clone())]));
+            assert!(
+                matches!(refused, Err(Error::InvalidInput(_))),
+                "{refused:?}"
+            );
+        }
+        Ok(())
     }
 }

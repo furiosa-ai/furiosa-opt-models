@@ -20,7 +20,7 @@ mod work;
 
 #[doc(hidden)]
 pub use minimax_h3::metadata::{FrameworkMetadata, NormalizedMetadata, VideoLayout};
-pub use minimax_h3::runtime::{Decoded, Input as StepInput, Output as StepOutput};
+pub use minimax_h3::serve::{Decoded, Input as StepInput, Output as StepOutput};
 pub(crate) use work::{Completion, block_on};
 
 /// Topology, concurrency, and optional noise-schedule boundary of a diffusion pipeline.
@@ -66,7 +66,7 @@ impl<M> Diffusion<M> {
     }
 
     /// Validate whether `placement` satisfies this pipeline's device topology.
-    pub fn check_placement(&self, placement: &Placement) -> Result<(), Error> {
+    fn check_placement(&self, placement: &Placement) -> Result<(), Error> {
         minimax_h3::Pipeline::check_placement(placement)
     }
 

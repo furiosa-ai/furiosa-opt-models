@@ -8,11 +8,12 @@ use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::fmt;
 
-/// Declares a root over [`Served`] whose calls return `$output`: `$rows` of the kept rows.
+/// Declares a root over [`Served`] that holds `$labels` as its label count and whose calls return
+/// `$output`: `$rows` of the kept rows.
 macro_rules! root {
-    ($(#[$doc:meta])* $name:ident, $output:expr, $rows:literal) => {
+    ($(#[$doc:meta])* $name:ident, $labels:ty, $output:expr, $rows:literal) => {
         $(#[$doc])*
-        pub struct $name<M = Hbm>(Served<M>);
+        pub struct $name<M = Hbm>(Served<M, $labels>);
 
         impl<M> fmt::Debug for $name<M> {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -117,27 +118,25 @@ macro_rules! root {
 root! {
     /// Base model root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]), whose calls
     /// return hidden values.
-    Decoder, Output::Hidden, "the hidden values"
+    Decoder, (), Output::Hidden, "the hidden values"
 }
 
 root! {
     /// Causal language model root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]),
     /// whose calls return greedy token IDs.
-    CausalLM, Output::Tokens, "the token IDs"
+    CausalLM, (), Output::Tokens, "the token IDs"
 }
 
 root! {
     /// Sequence classifier root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]), whose
     /// calls return scores.
-    Classifier, Output::Scores, "the scores"
+    Classifier, usize, Output::Scores, "the scores"
 }
 
 impl<M> Classifier<M> {
     /// Labels each kept row is scored on.
     pub fn num_labels(&self) -> usize {
-        self.config()
-            .num_labels
-            .unwrap_or_else(|| unreachable!("a score-output decoder holds its label count"))
+        self.0.labels
     }
 }
 
@@ -207,7 +206,7 @@ mod tests {
             ] {
                 match config(root) {
                     Ok(config) => {
-                        assert_eq!((config.architecture, config.output), (architecture, served));
+                        assert_eq!(config.architecture, architecture);
                         assert_eq!(output, served);
                     }
                     Err(Error::Unsupported { name, reason }) => {
@@ -229,7 +228,7 @@ mod tests {
             let mut checkpoint = Checkpoint::default().with_config(config);
             if let Some(shape) = score_shape {
                 let bytes = vec![0; shape.iter().product::<usize>() * 2];
-                let score = Tensor::from_bytes(Dtype::Bf16, shape.to_vec(), bytes).unwrap();
+                let score = Tensor::from_bytes(bytes, shape.to_vec(), Dtype::Bf16).unwrap();
                 checkpoint.tensors.insert("score.weight".into(), score);
             }
             Classifier::<Storage>::from_checkpoint(&checkpoint, Options::new())

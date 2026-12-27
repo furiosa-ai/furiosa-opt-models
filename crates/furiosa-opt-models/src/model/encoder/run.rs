@@ -19,10 +19,10 @@ use std::pin::Pin;
 /// Chips an encoder launch's tensors span.
 pub(crate) const CHIPS: usize = Chip::SIZE;
 
-type EmbedFn<E, I> = for<'a> fn(
+type EmbedFn<E, Input> = for<'a> fn(
     &'a E,
     &'a mut Device,
-    &'a [I],
+    &'a [Input],
 ) -> Pin<
     Box<dyn Future<Output = Result<Vec<Tensor<HbmBuffer>>, Error>> + Send + 'a>,
 >;
@@ -138,14 +138,14 @@ enum EncoderState<E: Transfer> {
     Hbm(HbmWeights<E>),
 }
 
-struct TypedEncoder<E: Transfer, I> {
+struct TypedEncoder<E: Transfer, Input> {
     state: EncoderState<E>,
     scope: &'static str,
     input_width: usize,
-    embed: EmbedFn<E, I>,
+    embed: EmbedFn<E, Input>,
 }
 
-impl<E: Transfer, I> TypedEncoder<E, I> {
+impl<E: Transfer, Input> TypedEncoder<E, Input> {
     fn with(&self, state: EncoderState<E>) -> Self {
         Self {
             state,
@@ -156,13 +156,13 @@ impl<E: Transfer, I> TypedEncoder<E, I> {
     }
 }
 
-impl<E, I> ErasedEncoder<I> for TypedEncoder<E, I>
+impl<E, Input> ErasedEncoder<Input> for TypedEncoder<E, Input>
 where
     E: encoder_model::Encoder + Transfer<In<Hbm> = E> + Send + Sync + 'static,
     E::In<Lazy>: Load,
     E::In<Delta>: Load,
     E::In<Staged>: Send + Sync + 'static,
-    I: 'static,
+    Input: 'static,
 {
     fn input_width(&self) -> usize {
         self.input_width
@@ -172,7 +172,7 @@ where
         <E as encoder_model::Encoder>::Text::SIZE
     }
 
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedEncoder<I>>, Error> {
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedEncoder<Input>>, Error> {
         let encoder = match (&self.state, device) {
             (EncoderState::Storage(checkpoint), None) => {
                 let storage = checkpoint::load_at::<E::In<Lazy>>(checkpoint.view(), self.scope)?;
@@ -186,7 +186,7 @@ where
         Ok(Box::new(self.with(EncoderState::Host(encoder))))
     }
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<I>>, Error> {
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<Input>>, Error> {
         let encoder = match &self.state {
             EncoderState::Storage(checkpoint) => {
                 let storage = checkpoint::load_at::<E::In<Lazy>>(checkpoint.view(), self.scope)?;
@@ -204,7 +204,7 @@ where
         &self,
         device: Option<&mut Device>,
         delta: &Checkpoint,
-    ) -> Result<Box<dyn ErasedEncoder<I>>, Error> {
+    ) -> Result<Box<dyn ErasedEncoder<Input>>, Error> {
         let state = match (&self.state, device) {
             (EncoderState::Host(encoder), None) => {
                 let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta.view(), self.scope)?;
@@ -243,7 +243,7 @@ where
     fn embed<'a>(
         &'a self,
         device: &'a mut Device,
-        inputs: &'a [I],
+        inputs: &'a [Input],
     ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<HbmBuffer>>, Error>> + Send + 'a>> {
         let EncoderState::Hbm(weights) = &self.state else {
             unreachable!("HBM memory holds device weights");
@@ -633,7 +633,7 @@ mod tests {
     fn a_refused_delta_does_not_poison_hbm_weights() -> Result<(), Error> {
         let checkpoint = |len: usize| {
             let bytes = vec![0; len * size_of::<f32>()];
-            let weight = Tensor::from_bytes(Dtype::F32, vec![len], bytes)?;
+            let weight = Tensor::from_bytes(bytes, vec![len], Dtype::F32)?;
             let tensors = [("weight".to_owned(), weight)].into();
             Ok::<_, Error>(Checkpoint::from_tensors(tensors))
         };

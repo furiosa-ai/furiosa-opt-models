@@ -423,7 +423,7 @@ pub(super) mod tests {
             })
         };
         let scope = |config: Value, names: &[&str]| {
-            let stored = Tensor::from_bytes(Dtype::Bf16, vec![1], vec![0; 2]).unwrap();
+            let stored = Tensor::from_bytes(vec![0; 2], vec![1], Dtype::Bf16).unwrap();
             let tensors = names.iter().map(|&name| (name.to_owned(), stored.clone()));
             let source: Checkpoint =
                 Checkpoint::from_tensors(tensors.collect()).with_config(config);

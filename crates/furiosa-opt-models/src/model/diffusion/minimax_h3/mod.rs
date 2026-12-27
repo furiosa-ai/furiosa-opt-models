@@ -12,10 +12,10 @@ mod memory;
 pub(crate) mod metadata;
 mod pipeline;
 mod request;
-pub(crate) mod runtime;
+pub(crate) mod serve;
 pub(crate) mod text;
 mod video;
 pub(crate) mod weights;
 
-pub(crate) use runtime::Pipeline;
+pub(crate) use serve::Pipeline;
 pub(crate) use weights::Prepared;

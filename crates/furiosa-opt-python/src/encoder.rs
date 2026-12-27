@@ -11,7 +11,7 @@
 
 use super::tensor::Tensor;
 use super::{Error, Shared};
-use furiosa_opt_models::{Dtype, encoder};
+use furiosa_opt_models::{self as models, Dtype, encoder};
 use furiosa_opt_std::prelude::HbmBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -53,7 +53,7 @@ impl Image {
 impl Image {
     /// This image as a call on the device of `context` reads it; refuses patches on another device.
     pub(super) fn on(&self, context: &Shared) -> Result<encoder::Image, Error> {
-        let patches = storage(&self.patches, context)?;
+        let patches = media(&self.patches, context)?;
         Ok(encoder::Image::new(patches, self.positions.clone())?)
     }
 }
@@ -89,11 +89,7 @@ impl Clip {
 impl Clip {
     /// This clip as a call on the device of `context` reads it; refuses frames on another device.
     pub(super) fn on(&self, context: &Shared) -> Result<encoder::Clip, Error> {
-        let (_, shape, _, _) = self.frames.get().as_hbm()?;
-        Ok(encoder::Clip::new(
-            storage(&self.frames, context)?,
-            shape[0],
-        ))
+        Ok(encoder::Clip::new(media(&self.frames, context)?)?)
     }
 }
 
@@ -115,11 +111,12 @@ fn rows(tensor: &Bound<'_, Tensor>, count: usize) -> PyResult<()> {
     }
 }
 
-/// The storage of `tensor`, refused unless it lies on the device of `context`.
-fn storage(tensor: &Py<Tensor>, context: &Shared) -> Result<HbmBuffer, Error> {
-    let (buffer, _, _, device) = tensor.get().as_hbm()?;
+/// The engine's view of `tensor`, refused unless it lies on the device of `context`.
+fn media(tensor: &Py<Tensor>, context: &Shared) -> Result<models::Tensor<HbmBuffer>, Error> {
+    let tensor = tensor.get();
+    let (_, _, _, device) = tensor.as_hbm()?;
     if !Arc::ptr_eq(device, context) {
         return Err(PyValueError::new_err("a media tensor lies on another device").into());
     }
-    Ok(buffer.alias(..)?)
+    tensor.on(context)
 }

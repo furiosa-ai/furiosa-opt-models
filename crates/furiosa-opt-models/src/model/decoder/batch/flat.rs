@@ -1,10 +1,9 @@
 //! Flat batches: the rules a call's operands keep whatever decoder runs them, checked once where a
-//! batch is built, and token IDs the device already holds spliced into an input.
+//! batch is built.
 
 use super::super::{Batch, Input, Keep, Mask, Position, Sequence};
 use crate::Error;
 use crate::tensor::{Dtype, Tensor};
-use furiosa_opt_kernels::ops::index::copy;
 use furiosa_opt_std::prelude::*;
 use std::ops::Range;
 
@@ -134,71 +133,6 @@ impl Batch {
             .iter()
             .map(|sequence| sequence.len.get())
             .sum()
-    }
-}
-
-impl Input {
-    /// This input with `runs`, one-dimensional I32 token IDs and the row each starts at, copied
-    /// over its token IDs in turn on `device`; the tensors it was built from keep their values.
-    pub fn splice(
-        self,
-        device: &mut Device,
-        runs: &[(usize, Tensor<HbmBuffer>)],
-    ) -> Result<Self, Error> {
-        if runs.is_empty() {
-            return Ok(self);
-        }
-        let ids = match &self {
-            Self::Ids(ids) | Self::Mixed { ids, .. } => ids,
-            Self::Embeddings(_) => return Err(invalid("embeddings hold no token IDs")),
-        };
-        let counted = |ids: &Tensor<HbmBuffer>| match (ids.dtype(), ids.shape()) {
-            (Dtype::I32, &[count]) if count > 0 => Ok(count),
-            _ => Err(invalid(
-                "spliced token IDs must be one-dimensional, non-empty and I32",
-            )),
-        };
-        let rows = counted(ids)?;
-        let mut spans: Vec<Range<usize>> = Vec::with_capacity(runs.len());
-        for (offset, run) in runs {
-            let end = offset
-                .checked_add(counted(run)?)
-                .filter(|&end| end <= rows)
-                .ok_or_else(|| invalid("spliced token IDs lie outside batch tokens"))?;
-            spans.push(*offset..end);
-        }
-        if device.topology().chips != 1 {
-            return Err(Error::Unsupported {
-                name: "batch".into(),
-                reason: "token IDs are spliced on one chip".into(),
-            });
-        }
-
-        let mut buffer =
-            HbmBuffer::alloc(device, ids.buffer().size()).map_err(Error::device("batch"))?;
-        copy(device, [(ids.buffer(), &mut buffer)])?;
-        let word = size_of::<i32>();
-        let mut targets = spans
-            .iter()
-            .map(|span| {
-                buffer
-                    .alias(span.start * word..span.end * word)
-                    .map_err(Error::device("batch"))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let mut pairs = runs.iter().map(|(_, run)| run.buffer()).zip(&mut targets);
-        spans.sort_unstable_by_key(|span| span.start);
-        if spans.windows(2).any(|pair| pair[1].start < pair[0].end) {
-            // One launch orders its copies by length, so overlapping runs take a launch each.
-            pairs.try_for_each(|pair| copy(device, [pair]))?;
-        } else {
-            copy(device, pairs)?;
-        }
-        let ids = Tensor::<HbmBuffer>::new(buffer, vec![rows], Dtype::I32)?;
-        Ok(match self {
-            Self::Mixed { overrides, .. } => Self::Mixed { ids, overrides },
-            Self::Ids(_) | Self::Embeddings(_) => Self::Ids(ids),
-        })
     }
 }
 
@@ -393,74 +327,5 @@ mod tests {
         let input = ids(&[7], Dtype::I32)?;
         refuses(input, Position::Sequential, vec![], "call has no requests");
         Ok(())
-    }
-
-    /// Spliced runs replace the token IDs they cover, a later run over an earlier one, and leave
-    /// the source IDs unchanged; a run that is no token IDs or passes the last row is refused.
-    #[test]
-    fn splices_token_ids_on_the_device() -> Result<(), Error> {
-        async fn upload(device: &mut Device, ids: &[i32]) -> Result<Tensor<HbmBuffer>, Error> {
-            let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-            let buffer = HostBuffer::from(bytes)
-                .to_hbm(&mut device.pdma)
-                .await
-                .map_err(Error::device("batch"))?;
-            Tensor::<HbmBuffer>::new(buffer, vec![ids.len()], Dtype::I32)
-        }
-        async fn read(device: &mut Device, ids: &Tensor<HbmBuffer>) -> Result<Vec<i32>, Error> {
-            let mut host = vec![0; ids.buffer().size()];
-            ids.buffer()
-                .to_host(&mut device.pdma)
-                .output(&mut host[..])
-                .await
-                .map_err(Error::device("batch"))?;
-            let words = host.as_chunks::<4>().0.iter();
-            Ok(words.map(|&word| i32::from_le_bytes(word)).collect())
-        }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async {
-            let mut device = device();
-            let source = upload(&mut device, &[10, 20, 30, 40, 50, 60]).await?;
-            let long = upload(&mut device, &[91, 92, 93]).await?;
-            let short = upload(&mut device, &[77]).await?;
-            for (runs, expected) in [
-                (
-                    vec![(2, long.clone()), (0, short.clone())],
-                    [77, 20, 91, 92, 93, 60],
-                ),
-                (
-                    vec![(2, long.clone()), (3, short.clone())],
-                    [10, 20, 91, 77, 93, 60],
-                ),
-            ] {
-                let spliced = Input::Ids(source.clone()).splice(&mut device, &runs)?;
-                let Input::Ids(ids) = &spliced else {
-                    panic!("spliced token IDs stay token IDs: {spliced:?}");
-                };
-                assert_eq!(read(&mut device, ids).await?, expected);
-                assert_eq!(read(&mut device, &source).await?, [10, 20, 30, 40, 50, 60]);
-            }
-
-            for (offset, run) in [
-                (4, long),
-                (0, hbm(&device, &[2, 2], Dtype::I32)?),
-                (0, hbm(&device, &[0], Dtype::I32)?),
-                (0, hbm(&device, &[2], Dtype::F32)?),
-            ] {
-                let refused = Input::Ids(source.clone()).splice(&mut device, &[(offset, run)]);
-                assert!(
-                    matches!(refused, Err(Error::InvalidInput(_))),
-                    "{refused:?}"
-                );
-            }
-            let rows = Input::Embeddings(hbm(&device, &[6, 16], Dtype::Bf16)?);
-            assert!(matches!(
-                rows.splice(&mut device, &[(0, short)]),
-                Err(Error::InvalidInput(_))
-            ));
-            Ok(())
-        })
     }
 }

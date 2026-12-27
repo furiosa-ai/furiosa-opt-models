@@ -7,7 +7,7 @@
 //! - `Batch::new` refuses operands that do not fit their sequences; `Plan::new` plans the call, and
 //!   refuses one its decoder does not serve as unsupported.
 //! - A call borrows the views its decoder keeps of the `Cache`; it reads no token ID on the host.
-//! - `Decoder`, `CausalLM` and `Classifier` each serve one `Output`: hidden values, token IDs or
+//! - `Decoder`, `CausalLM` and `Classifier` each return one output: hidden values, token IDs or
 //!   scores. In `Storage` a root validates a checkpoint's config and `Options` without a device;
 //!   `to_host` stages kernel-layout weights in host memory, and `to_hbm` loads weights into HBM,
 //!   where the root runs calls against them.
@@ -89,7 +89,7 @@ pub struct Limits {
 
 /// What a call returns of each kept row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Output {
+pub(crate) enum Output {
     /// Its greedy token ID.
     Tokens,
     /// Its hidden values.
@@ -109,9 +109,6 @@ pub struct Config {
     pub chips: usize,
     pub tiling: Tiling,
     pub limits: Limits,
-    pub output: Output,
-    /// The score head's label count, or `None` without a score head.
-    pub num_labels: Option<usize>,
 }
 
 /// Embeddings, BF16 `[count, hidden]`, that `count` appended rows from `offset` take instead of
@@ -504,48 +501,78 @@ fn explicit_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usiz
     Ok(None)
 }
 
-fn score_labels(source: View<'_>, scope: &str) -> Result<usize, Error> {
-    let config = source.config();
-    let (name, count) = match explicit_labels(source, scope)? {
-        Some(found) => found,
-        None => match config.get("num_labels") {
-            Some(value) if !value.is_null() => {
-                let count = value
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| Error::InvalidData {
-                        name: "config.json:num_labels".into(),
-                        reason: format!("{value} is no label count"),
-                    })?;
-                ("config.json:num_labels".into(), count)
-            }
-            _ => match config.get("id2label") {
+/// The label count a root holds: `usize` for one with a score head, `()` for any other.
+trait Labels: Copy {
+    /// The count that `source`, whose weights lie under `scope`, gives.
+    fn read(source: View<'_>, scope: &str) -> Result<Self, Error>;
+
+    /// The count once `delta` replaced weights: this one unless `delta` gives another.
+    fn replaced(self, delta: View<'_>, scope: &str) -> Result<Self, Error>;
+}
+
+impl Labels for () {
+    fn read(_: View<'_>, _: &str) -> Result<Self, Error> {
+        Ok(())
+    }
+
+    fn replaced(self, _: View<'_>, _: &str) -> Result<Self, Error> {
+        Ok(())
+    }
+}
+
+impl Labels for usize {
+    fn read(source: View<'_>, scope: &str) -> Result<Self, Error> {
+        let config = source.config();
+        let (name, count) = match explicit_labels(source, scope)? {
+            Some(found) => found,
+            None => match config.get("num_labels") {
                 Some(value) if !value.is_null() => {
-                    let count = value.as_object().map(serde_json::Map::len).ok_or_else(|| {
-                        Error::InvalidData {
-                            name: "config.json:id2label".into(),
-                            reason: format!("{value} is no label map"),
-                        }
-                    })?;
-                    ("config.json:id2label".into(), count)
+                    let count = value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| Error::InvalidData {
+                            name: "config.json:num_labels".into(),
+                            reason: format!("{value} is no label count"),
+                        })?;
+                    ("config.json:num_labels".into(), count)
                 }
-                _ => ("config.json:num_labels".into(), 2),
+                _ => match config.get("id2label") {
+                    Some(value) if !value.is_null() => {
+                        let count =
+                            value.as_object().map(serde_json::Map::len).ok_or_else(|| {
+                                Error::InvalidData {
+                                    name: "config.json:id2label".into(),
+                                    reason: format!("{value} is no label map"),
+                                }
+                            })?;
+                        ("config.json:id2label".into(), count)
+                    }
+                    _ => ("config.json:num_labels".into(), 2),
+                },
             },
-        },
-    };
-    checked_labels(&name, count)
+        };
+        checked_labels(&name, count)
+    }
+
+    fn replaced(self, delta: View<'_>, scope: &str) -> Result<Self, Error> {
+        match explicit_labels(delta, scope)? {
+            Some((name, count)) => checked_labels(&name, count),
+            None => Ok(self),
+        }
+    }
 }
 
 /// The implementation that serves a checkpoint, its weights in memory `M`. Each public root wraps
 /// one whose calls return that root's [`Output`].
-struct Served<M> {
+struct Served<M, L> {
     scope: &'static str,
     config: Config,
+    labels: L,
     backend: Box<dyn ErasedDecoder>,
     _memory: PhantomData<M>,
 }
 
-impl Served<Storage> {
+impl<L: Labels> Served<Storage, L> {
     /// The implementation `checkpoint`'s config and `options` select, refused unless its calls
     /// return `expected`; reads no weights and requires no device.
     fn from_checkpoint(
@@ -598,8 +625,7 @@ impl Served<Storage> {
                 scope,
                 options.quantization,
             );
-            let output = backend.output();
-            if output != expected {
+            if backend.output() != expected {
                 let served = match expected {
                     Output::Tokens => "a causal language model",
                     Output::Hidden => "hidden states",
@@ -610,10 +636,7 @@ impl Served<Storage> {
                     reason: format!("checkpoint does not serve {served}"),
                 });
             }
-            let num_labels = match output {
-                Output::Scores => Some(score_labels(source, scope)?),
-                Output::Tokens | Output::Hidden => None,
-            };
+            let labels = L::read(source, scope)?;
             let config = Config {
                 architecture,
                 size: implementation.size(),
@@ -622,84 +645,74 @@ impl Served<Storage> {
                 chips,
                 tiling: options.tiling,
                 limits: backend.limits(),
-                output,
-                num_labels,
             };
             Ok(Self {
                 scope,
                 config,
+                labels,
                 backend,
                 _memory: PhantomData,
             })
         })
     }
 
-    fn to_host(&self) -> Result<Served<Host>, Error> {
+    fn to_host(&self) -> Result<Served<Host, L>, Error> {
         Ok(self.with_backend(self.backend.to_host(None)?))
     }
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Served<Hbm>, Error> {
+    fn to_hbm(&self, device: &mut Device) -> Result<Served<Hbm, L>, Error> {
         Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 }
 
-impl<M> Served<M> {
-    fn with_backend<N>(&self, backend: Box<dyn ErasedDecoder>) -> Served<N> {
+impl<M, L: Labels> Served<M, L> {
+    fn with_backend<N>(&self, backend: Box<dyn ErasedDecoder>) -> Served<N, L> {
         Served {
             scope: self.scope,
             config: self.config.clone(),
+            labels: self.labels,
             backend,
             _memory: PhantomData,
         }
     }
-
-    fn replaced_labels(&self, delta: &Checkpoint) -> Result<Option<usize>, Error> {
-        let Some(current) = self.config.num_labels else {
-            return Ok(None);
-        };
-        let Some((name, count)) = explicit_labels(delta.view(), self.scope)? else {
-            return Ok(Some(current));
-        };
-        checked_labels(&name, count).map(Some)
-    }
 }
 
-impl Served<Host> {
-    fn to_hbm(&self, device: &mut Device) -> Result<Served<Hbm>, Error> {
+impl<L: Labels> Served<Host, L> {
+    fn to_hbm(&self, device: &mut Device) -> Result<Served<Hbm, L>, Error> {
         Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 
     fn replace(&self, delta: &Checkpoint) -> Result<Self, Error> {
-        let num_labels = self.replaced_labels(delta)?;
+        let labels = self.labels.replaced(delta.view(), self.scope)?;
         let mut next = self.with_backend(self.backend.replace(None, delta)?);
-        next.config.num_labels = num_labels;
+        next.labels = labels;
         Ok(next)
     }
 
     fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), Error> {
-        let num_labels = self.replaced_labels(delta)?;
+        let labels = self.labels.replaced(delta.view(), self.scope)?;
         self.backend.overwrite(None, delta)?;
-        self.config.num_labels = num_labels;
+        self.labels = labels;
         Ok(())
     }
 }
 
-impl Served<Hbm> {
-    fn to_host(&self, device: &mut Device) -> Result<Served<Host>, Error> {
+impl<L: Labels> Served<Hbm, L> {
+    fn to_host(&self, device: &mut Device) -> Result<Served<Host, L>, Error> {
         Ok(self.with_backend(self.backend.to_host(Some(device))?))
     }
 
     fn replace(&self, device: &mut Device, delta: &Checkpoint) -> Result<Self, Error> {
-        let num_labels = self.replaced_labels(delta)?;
+        let labels = self.labels.replaced(delta.view(), self.scope)?;
         let mut next = self.with_backend(self.backend.replace(Some(device), delta)?);
-        next.config.num_labels = num_labels;
+        next.labels = labels;
         Ok(next)
     }
 
     fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), Error> {
-        let num_labels = self.replaced_labels(delta)?;
+        let labels = self.labels.replaced(delta.view(), self.scope)?;
         self.backend.overwrite(Some(device), delta)?;
-        self.config.num_labels = num_labels;
+        self.labels = labels;
         Ok(())
     }
 }
@@ -1236,7 +1249,6 @@ mod tests {
         assert_eq!(decoder.config().kv_cache, Dtype::Bf16);
         assert_eq!(decoder.config().chips, 1);
         assert_eq!(decoder.config().tiling, Tiling::Adaptive);
-        assert_eq!(decoder.config().output, Output::Tokens);
         assert_eq!(decoder.config().limits.adapters, SLOTS);
         assert_eq!(decoder.config().limits.cache.groups[0].layers, 0..28);
 
@@ -1312,7 +1324,6 @@ mod tests {
         assert_eq!(config.chips, 1);
         assert_eq!(config.limits.adapters, SLOTS);
         assert!(config.limits.prompt_slots.is_some());
-        assert_eq!(config.num_labels, None);
 
         let fixed = CausalLM::<Storage>::from_checkpoint(
             &checkpoint,
@@ -1375,7 +1386,7 @@ mod tests {
         }
 
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let mut decoder = Served::<Hbm> {
+        let mut decoder = Served::<Hbm, usize> {
             scope: "",
             config: Config {
                 architecture: "Qwen3ForSequenceClassification",
@@ -1385,20 +1396,19 @@ mod tests {
                 chips: 1,
                 tiling: Tiling::Adaptive,
                 limits: Untouched.limits(),
-                output: Output::Scores,
-                num_labels: Some(2),
             },
+            labels: 2,
             backend: Box::new(Untouched),
             _memory: PhantomData,
         };
         let labels = COLUMNS + 1;
-        let score = Tensor::from_bytes(Dtype::Bf16, vec![labels, 1], vec![0; labels * 2]).unwrap();
+        let score = Tensor::from_bytes(vec![0; labels * 2], vec![labels, 1], Dtype::Bf16).unwrap();
         let delta = Checkpoint::from_tensors([("score.weight".to_owned(), score)].into());
         assert!(matches!(
             decoder.overwrite(&mut device, &delta),
             Err(Error::Unsupported { name, .. }) if name == "score.weight"
         ));
-        assert_eq!(decoder.config.num_labels, Some(2));
+        assert_eq!(decoder.labels, 2);
     }
 
     axes![Width = 8];
@@ -1431,7 +1441,7 @@ mod tests {
         let checkpoint = |tensors: &[(&str, usize)]| {
             let tensors = tensors.iter().map(|&(name, len)| {
                 let bytes = vec![0; len * size_of::<f32>()];
-                let stored = Tensor::from_bytes(Dtype::F32, vec![len], bytes)?;
+                let stored = Tensor::from_bytes(bytes, vec![len], Dtype::F32)?;
                 Ok((name.to_owned(), stored))
             });
             Ok::<_, Error>(Checkpoint::from_tensors(

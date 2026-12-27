@@ -20,16 +20,16 @@ use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::model::decoder::Rows;
 use crate::registry::{self, ErasedEncoder, Implementation};
-use crate::tensor::share;
-use crate::{Hbm, Host, Storage, Tensor};
+use crate::{Dtype, Hbm, Host, Storage, Tensor};
 use furiosa_opt_std::prelude::*;
 use std::fmt;
 use std::marker::PhantomData;
 
-/// Media encoder root of inputs `I`, parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
-pub struct Encoder<I, M = Hbm> {
+/// Media encoder root of `Input` media, parameterized by memory ([`Storage`], [`Host`], or
+/// [`Hbm`]).
+pub struct Encoder<Input, M = Hbm> {
     config: Config,
-    backend: Box<dyn ErasedEncoder<I>>,
+    backend: Box<dyn ErasedEncoder<Input>>,
     _memory: PhantomData<M>,
 }
 
@@ -39,7 +39,7 @@ pub type Vision<M = Hbm> = Encoder<Image, M>;
 /// Audio encoder root, which embeds each [`Clip`].
 pub type Audio<M = Hbm> = Encoder<Clip, M>;
 
-impl<I, M> fmt::Debug for Encoder<I, M> {
+impl<Input, M> fmt::Debug for Encoder<Input, M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Encoder")
@@ -49,13 +49,13 @@ impl<I, M> fmt::Debug for Encoder<I, M> {
     }
 }
 
-impl<I, M> Encoder<I, M> {
+impl<Input, M> Encoder<Input, M> {
     /// Topology and input/output widths of this encoder.
     pub fn config(&self) -> &Config {
         &self.config
     }
 
-    fn with_backend<N>(&self, backend: Box<dyn ErasedEncoder<I>>) -> Encoder<I, N> {
+    fn with_backend<N>(&self, backend: Box<dyn ErasedEncoder<Input>>) -> Encoder<Input, N> {
         Encoder {
             config: self.config,
             backend,
@@ -78,21 +78,21 @@ impl Encoder<Clip, Storage> {
     }
 }
 
-impl<I> Encoder<I, Storage> {
+impl<Input> Encoder<Input, Storage> {
     /// Stage this encoder's weights into host memory.
-    pub fn to_host(&self) -> Result<Encoder<I, Host>, Error> {
+    pub fn to_host(&self) -> Result<Encoder<Input, Host>, Error> {
         Ok(self.with_backend(self.backend.to_host(None)?))
     }
 
     /// Load this encoder's weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<I, Hbm>, Error> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<Input, Hbm>, Error> {
         Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 }
 
-impl<I> Encoder<I, Host> {
+impl<Input> Encoder<Input, Host> {
     /// Upload this encoder's host weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<I, Hbm>, Error> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<Input, Hbm>, Error> {
         Ok(self.with_backend(self.backend.to_hbm(device)?))
     }
 
@@ -107,9 +107,9 @@ impl<I> Encoder<I, Host> {
     }
 }
 
-impl<I> Encoder<I, Hbm> {
+impl<Input> Encoder<Input, Hbm> {
     /// Download this encoder's HBM weights into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Encoder<I, Host>, Error> {
+    pub fn to_host(&self, device: &mut Device) -> Result<Encoder<Input, Host>, Error> {
         Ok(self.with_backend(self.backend.to_host(Some(device))?))
     }
 
@@ -127,7 +127,7 @@ impl<I> Encoder<I, Hbm> {
     pub async fn forward(
         &self,
         device: &mut Device,
-        inputs: &[I],
+        inputs: &[Input],
     ) -> Result<Vec<Tensor<HbmBuffer>>, Error> {
         self.backend.embed(device, inputs).await
     }
@@ -135,25 +135,23 @@ impl<I> Encoder<I, Hbm> {
 
 /// An image or a video's frames as a processor gives them: merged patches in HBM, one row each,
 /// and each patch's (x, y) position in its frame.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Image {
-    patches: HbmBuffer,
+    patches: Tensor<HbmBuffer>,
     positions: Vec<[i32; 2]>,
 }
 
-impl Clone for Image {
-    fn clone(&self) -> Self {
-        Self {
-            patches: share(&self.patches),
-            positions: self.positions.clone(),
-        }
-    }
-}
-
 impl Image {
-    /// The patches stored from the start of `patches`, one for each of `positions`; refuses a
-    /// negative position, as a processor's padding patches are not an image's.
-    pub fn new(patches: HbmBuffer, positions: Vec<[i32; 2]>) -> Result<Self, Error> {
+    /// BF16 `patches`, `[count, width]`, one for each of `positions`; refuses a negative position,
+    /// as a processor's padding patches are not an image's.
+    pub fn new(patches: Tensor<HbmBuffer>, positions: Vec<[i32; 2]>) -> Result<Self, Error> {
+        let count = count(&patches)?;
+        if count != positions.len() {
+            return Err(Error::InvalidInput(format!(
+                "{count} patches do not match {} positions",
+                positions.len()
+            )));
+        }
         if positions.iter().flatten().any(|&coordinate| coordinate < 0) {
             return Err(Error::InvalidInput(
                 "a patch position is negative: pass the image's valid patches only".into(),
@@ -164,44 +162,35 @@ impl Image {
 
     /// The image's patches, of the width `Row` maps.
     fn patches<Row: M>(&self) -> Result<Rows<bf16, Row>, Error> {
-        rows(&self.patches, self.positions.len())
+        rows(&self.patches)
     }
 }
 
 /// Audio as a processor gives it: frames of samples in HBM, one row each.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Clip {
-    frames: HbmBuffer,
-    count: usize,
-}
-
-impl Clone for Clip {
-    fn clone(&self) -> Self {
-        Self {
-            frames: share(&self.frames),
-            count: self.count,
-        }
-    }
+    frames: Tensor<HbmBuffer>,
 }
 
 impl Clip {
-    /// The first `count` frames stored from the start of `frames`.
-    pub fn new(frames: HbmBuffer, count: usize) -> Self {
-        Self { frames, count }
+    /// BF16 `frames`, `[count, width]`.
+    pub fn new(frames: Tensor<HbmBuffer>) -> Result<Self, Error> {
+        count(&frames)?;
+        Ok(Self { frames })
     }
 
     /// The clip's frames, of the width `Row` maps.
     fn frames<Row: M>(&self) -> Result<Rows<bf16, Row>, Error> {
-        rows(&self.frames, self.count)
+        rows(&self.frames)
     }
 }
 
-fn open<I>(
+fn open<Input>(
     checkpoint: &Checkpoint,
     options: Options,
     modality: &'static str,
-    serve: fn(&Implementation, Checkpoint, &'static str) -> Option<Box<dyn ErasedEncoder<I>>>,
-) -> Result<Encoder<I, Storage>, Error> {
+    serve: fn(&Implementation, Checkpoint, &'static str) -> Option<Box<dyn ErasedEncoder<Input>>>,
+) -> Result<Encoder<Input, Storage>, Error> {
     let asked = options.chips.map(registry::non_zero_chips).transpose()?;
     let named = options
         .architecture
@@ -276,19 +265,25 @@ impl Options {
     }
 }
 
-/// The first `count` rows of `buffer`, refused unless the buffer holds exactly them.
-fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> Result<Rows<bf16, Row>, Error> {
-    let bytes = count
-        .checked_mul(Rows::<bf16, Row>::bytes())
-        .ok_or_else(|| Error::InvalidInput("media input size overflows usize".into()))?;
-    if buffer.size() != bytes {
-        return Err(Error::InvalidInput(format!(
-            "{} bytes do not hold {count} rows of {} BF16 values",
-            buffer.size(),
-            Row::SIZE
-        )));
+/// The rows of `tensor`, refused unless it is two-dimensional BF16.
+fn count(tensor: &Tensor<HbmBuffer>) -> Result<usize, Error> {
+    match (tensor.dtype(), tensor.shape()) {
+        (Dtype::Bf16, &[count, _]) => Ok(count),
+        (dtype, shape) => Err(Error::InvalidInput(format!(
+            "media are two-dimensional BF16 rows, not {dtype} {shape:?}"
+        ))),
     }
-    Rows::new(buffer, 0..count)
+}
+
+/// The rows of `tensor`, refused unless each is of the width `Row` maps.
+fn rows<Row: M>(tensor: &Tensor<HbmBuffer>) -> Result<Rows<bf16, Row>, Error> {
+    match tensor.shape() {
+        &[count, width] if width == Row::SIZE => Rows::new(tensor.buffer(), 0..count),
+        shape => Err(Error::InvalidInput(format!(
+            "media of shape {shape:?} are not rows of {} values",
+            Row::SIZE
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -296,7 +291,8 @@ mod tests {
     use super::{Audio, Clip, Config, Image, Options, Vision};
     use crate::Error;
     use crate::checkpoint::Checkpoint;
-    use crate::{Hbm, Host, Storage};
+    use crate::{Dtype, Hbm, Host, Storage, Tensor};
+    use furiosa_opt_std::prelude::*;
     use serde_json::json;
     use std::fmt::Debug;
 
@@ -387,5 +383,35 @@ mod tests {
             Audio::<Storage>::from_checkpoint(&missing_arch, Options::new()),
             Err(Error::InvalidData { .. })
         ));
+    }
+
+    /// Media are two-dimensional BF16 rows of the encoder's width, one patch for each position, and
+    /// no position is negative.
+    #[test]
+    fn refuses_media_that_are_not_rows() -> Result<(), Error> {
+        let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let hold = |shape: &[usize], dtype: Dtype| {
+            let bytes = shape.iter().product::<usize>() * dtype.size();
+            let buffer = HbmBuffer::alloc(&device, bytes).map_err(Error::device("encoder"))?;
+            Tensor::<HbmBuffer>::new(buffer, shape.to_vec(), dtype)
+        };
+        let rows = hold(&[2, 4], Dtype::Bf16)?;
+        let image = Image::new(rows.clone(), vec![[0, 0], [1, 0]])?;
+        assert_eq!(image.patches::<m![4]>()?.len(), 2);
+        let clip = Clip::new(rows.clone())?;
+        assert_eq!(clip.frames::<m![4]>()?.len(), 2);
+
+        let refused = |error: Option<Error>| matches!(error, Some(Error::InvalidInput(_)));
+        assert!(refused(image.patches::<m![8]>().err()));
+        assert!(refused(clip.frames::<m![8]>().err()));
+        for positions in [vec![[0, 0]], vec![[0, 0], [-1, 0]]] {
+            assert!(refused(Image::new(rows.clone(), positions).err()));
+        }
+        for (shape, dtype) in [(&[2, 4][..], Dtype::F16), (&[2], Dtype::Bf16)] {
+            let media = hold(shape, dtype)?;
+            assert!(refused(Image::new(media.clone(), vec![[0, 0]; 2]).err()));
+            assert!(refused(Clip::new(media).err()));
+        }
+        Ok(())
     }
 }

@@ -177,7 +177,7 @@ impl Published {
 pub fn zeroed(headers: Checkpoint<TensorMeta>) -> Checkpoint {
     headers.map(|TensorMeta { dtype, shape }| {
         let bytes = vec![0; dtype.size() * shape.iter().product::<usize>()];
-        Tensor::from_bytes(dtype, shape, bytes).unwrap()
+        Tensor::from_bytes(bytes, shape, dtype).unwrap()
     })
 }
 

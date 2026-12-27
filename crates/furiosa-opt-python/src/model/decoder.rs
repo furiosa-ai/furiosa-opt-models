@@ -77,6 +77,21 @@ impl<M> AnyDecoder<M> {
     pub(super) fn config(&self) -> &models::decoder::Config {
         with_root!(self, root => root.config())
     }
+
+    fn output(&self) -> Output {
+        match self {
+            Self::Hidden(_) => Output::Hidden,
+            Self::Causal(_) => Output::Tokens,
+            Self::Score(_) => Output::Scores,
+        }
+    }
+
+    fn num_labels(&self) -> Option<usize> {
+        match self {
+            Self::Score(root) => Some(root.num_labels()),
+            Self::Hidden(_) | Self::Causal(_) => None,
+        }
+    }
 }
 
 impl AnyDecoder<models::Host> {
@@ -272,13 +287,13 @@ impl Decoder {
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self, py: Python<'_>) -> Output {
-        self.model.with_config(py, |config| config.output.into())
+        with_model!(self.model, py, model => model.output())
     }
 
     /// Number of score labels when this decoder has a sequence score head, or None.
     #[getter]
     fn num_labels(&self, py: Python<'_>) -> Option<usize> {
-        self.model.with_config(py, |config| config.num_labels)
+        with_model!(self.model, py, model => model.num_labels())
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
@@ -490,8 +505,8 @@ impl CausalLM {
 
     /// What a call returns of each kept row.
     #[getter]
-    fn output(&self, py: Python<'_>) -> Output {
-        self.model.with_config(py, |config| config.output.into())
+    fn output(&self) -> Output {
+        Output::Tokens
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.

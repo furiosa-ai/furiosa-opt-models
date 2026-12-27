@@ -89,7 +89,7 @@ pub(super) fn forward_with<M: Run>(
     if !Arc::ptr_eq(&cache.context, context) {
         return Err(PyValueError::new_err("the cache lies on another device").into());
     }
-    let (input, runs) = batch.input.get().on(context)?;
+    let (mut input, runs) = batch.input.get().on(context)?;
     let position = batch.position.get().on(context)?;
     let sequences = batch
         .sequences
@@ -101,7 +101,11 @@ pub(super) fn forward_with<M: Run>(
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(async {
-            let input = input.splice(device, &runs)?;
+            if !runs.is_empty()
+                && let decoder::Input::Ids(ids) | decoder::Input::Mixed { ids, .. } = &mut input
+            {
+                *ids = ids.splice(device, &runs).await?;
+            }
             let batch = decoder::Batch::new(input, position, sequences)?;
             model.run(device, &cache.inner, &batch).await
         })
@@ -618,16 +622,6 @@ pub(super) enum Output {
     Hidden,
     /// Its scores.
     Scores,
-}
-
-impl From<decoder::Output> for Output {
-    fn from(output: decoder::Output) -> Self {
-        match output {
-            decoder::Output::Tokens => Self::Tokens,
-            decoder::Output::Hidden => Self::Hidden,
-            decoder::Output::Scores => Self::Scores,
-        }
-    }
 }
 
 /// A `Keep`, or the `range` of the rows a request keeps.

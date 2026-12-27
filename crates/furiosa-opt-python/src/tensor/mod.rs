@@ -228,7 +228,7 @@ impl Tensor {
         let buffer = PyBuffer::<u8>::get(&view)?;
         let mut bytes = vec![0u8; buffer.item_count()];
         buffer.copy_to_slice(data.py(), &mut bytes)?;
-        let tensor = models::Tensor::from_bytes(dtype.0, shape, bytes)
+        let tensor = models::Tensor::from_bytes(bytes, shape, dtype.0)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         Ok(Self::from_storage(tensor))
     }
