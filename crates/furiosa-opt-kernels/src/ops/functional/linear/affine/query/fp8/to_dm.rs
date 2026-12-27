@@ -1,5 +1,7 @@
 use super::activation::InDm;
 use super::*;
+use crate::ops::method::{Direct, Main};
+use crate::ops::primitives::Contramap;
 use core::marker::PhantomData;
 
 type Wave<Hidden> = DmTensor<
@@ -116,19 +118,23 @@ impl<'a, Hidden: AxisName, G: Group, All: AxisName>
                      in_dm: &Wave<Hidden>,
                      rows: &mut InDm<Hidden, G>,
                      wave: usize| {
-            context
-                .main
-                .begin(in_dm.view())
-                .fetch::<
-                    m![Tile % 32 / 8, Tile / 32, Hidden % 64 / 16, Tile % 8],
-                    m![Hidden % 16],
-                >()
-                .collect::<
-                    m![Tile % 32 / 8, Tile / 32, Hidden % 64 / 16, Tile % 8],
-                    m![Hidden % 16],
-                >()
-                .commit_trim::<m![Hidden % 16]>()
-                .commit_view(G::slot(rows.view_mut(), wave));
+            Contramap::<
+                DmTensor<
+                    _,
+                    _,
+                    _,
+                    _,
+                    m![
+                        Tile % 32 / 8,
+                        Tile / 32,
+                        Hidden % 64 / 16,
+                        Tile % 8,
+                        Hidden % 16
+                    ],
+                >,
+                Direct<Main>,
+            >::new()
+            .forward(context, (in_dm.view(), G::slot(rows.view_mut(), wave)));
         };
         let mut rows = DmTensor::new();
         let first = live_to_dm(context, starts.0, groups);

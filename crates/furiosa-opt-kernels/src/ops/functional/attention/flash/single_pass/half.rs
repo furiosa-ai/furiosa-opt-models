@@ -5,6 +5,8 @@
 //!   running maximum then covers fewer absent keys, which may round the weights differently.
 //! - The product of the half span is the full span's [`Product`], so the unit finishes as before.
 
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Turn, ZipWith};
 use furiosa_opt_std::prelude::*;
 
 use super::{
@@ -134,22 +136,8 @@ impl<Chips: M> Module<Key<Chips>> for LoadHalf {
 
     fn forward(&self, device: &mut Device, key: Key<Chips>) -> Self::Output {
         Score(
-            device
-                .sub
-                .begin(key.view())
-                .fetch::<m![
-                    HalfSpan % 8,
-                    HalfSpan % 32 / 16,
-                    Head / 16,
-                    HalfSpan % 16 / 8
-                ], m![Head % 16]>()
-                .collect::<m![
-                    HalfSpan % 8,
-                    HalfSpan % 32 / 16,
-                    Head / 16,
-                    HalfSpan % 16 / 8
-                ], m![Head % 16]>()
-                .to_trf(),
+            Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+                .forward(device, key.view()),
         )
     }
 }
@@ -261,32 +249,12 @@ impl<Chips: M> Module<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)>
                 top.view()
                     .reshape::<Chips, Cluster, Slices, m![Rows % 512]>()
             };
-            let operand: VrfTensor<f32, Chips, Cluster, Slices, m![Rows % 512]> = device
-                .sub
-                .begin(peak)
-                .fetch::<m![Rows % 512 / 8], m![Rows % 8]>()
-                .collect::<m![Rows % 512 / 8], m![Rows % 8]>()
-                .to_vrf();
-            device
-                .sub
-                .begin(scores.view())
-                .fetch::<m![Rows % 512, HalfSpan % 32 / 16], m![HalfSpan % 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![Rows % 512, HalfSpan % 32 / 8], m![HalfSpan % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Rows % 512, HalfSpan % 32 / 4], m![HalfSpan % 4]>()
-                .vector_fp_ternary_with_mode(
-                    FpTernaryOp::FmaF,
-                    TernaryArgMode::Mode021,
-                    (&operand, -scale),
-                )
-                .vector_fp_unary(FpUnaryOp::NegExp)
-                .vector_widen_concat::<m![Rows % 512, HalfSpan % 32 / 8], m![HalfSpan % 8]>()
-                .vector_final()
-                .cast::<bf16, m![HalfSpan % 8 # 16]>()
-                .commit_trim::<m![HalfSpan % 8]>()
-                .commit()
+            let operand: VrfTensor<f32, Chips, Cluster, Slices, m![Rows % 512]> =
+                Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, peak);
+            ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Sub, |x, (operand, scale)| {
+                x.fma_neg_scale(operand, scale).neg_exp()
+            })
+            .forward(device, (scores.view(), (&operand, scale)))
         };
         (
             Weights { values },
@@ -332,38 +300,26 @@ impl<Chips: M> Module<(&Key<Chips>, Seen<Chips>)> for VisibleHalf {
             .fetch_cast::<f32>()
             .collect::<m![HalfSpan % 32 / 8], m![HalfSpan % 8]>()
             .to_vrf();
-        let kept: Key<Chips> = device
-            .sub
-            .begin(value.view())
-            .fetch::<m![HalfSpan % 32, Head / 16], m![Head % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![HalfSpan % 32, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![HalfSpan % 32, Head / 4], m![Head % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &keep)
-            .vector_widen_concat::<m![HalfSpan % 32, Head / 8], m![Head % 8]>()
-            .vector_final()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit();
+        let kept: Key<Chips> =
+            ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Sub, |x, keep| x.mul(keep))
+                .forward(device, (value.view(), &keep));
         let mut transposed = Transposed::<Chips>::new();
-        device
-            .sub
-            .begin(kept.view())
-            .fetch::<m![Head / 16, HalfSpan % 32], m![Head % 16]>()
-            .collect::<m![Head / 16, HalfSpan % 32], m![Head % 16]>()
-            .transpose::<m![Head / 16, HalfSpan % 32 / 4, Head % 16], m![HalfSpan % 4 # 16]>()
-            .commit_trim::<m![HalfSpan % 4]>()
-            .commit_view({
-                let channels = transposed
-                    .view_mut()
-                    .tile::<m![Channel], { Head::SIZE }, m![Channel = 128 #{!} Channel, HalfSpan % 32]>(0);
-                // SAFETY: the value channels are consecutive; only the axis is renamed.
-                unsafe {
-                    channels.reshape::<Chips, Cluster, Slices, m![Head #{!} Channel, HalfSpan % 32]>()
-                }
-            });
+        let channels = {
+            let channels = transposed
+                .view_mut()
+                .tile::<m![Channel], { Head::SIZE }, m![Channel = 128 #{!} Channel, HalfSpan % 32]>(
+                    0,
+                );
+            // SAFETY: the value channels are consecutive; only the axis is renamed.
+            unsafe {
+                channels.reshape::<Chips, Cluster, Slices, m![Head #{!} Channel, HalfSpan % 32]>()
+            }
+        };
+        Contramap::<
+            DmTensor<_, _, _, _, m![Head, HalfSpan % 32]>,
+            Turn<m![1], m![Head], m![HalfSpan % 32], Sub>,
+        >::new()
+        .forward(device, (kept.view(), channels));
         let mass = transposed
             .view_mut()
             .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, HalfSpan % 32]>(Head::SIZE);
@@ -541,12 +497,7 @@ impl<
                     ones.reshape::<Chips, Cluster, QuerySlices, m![Rows % 16, [1 # 8] # Channel]>()
                 };
                 let total: VrfTensor<f32, Chips, Cluster, QuerySlices, m![Rows % 16, 1 # 8]> =
-                    device
-                        .sub
-                        .begin(mass)
-                        .fetch::<m![Rows % 16], m![1 # 8]>()
-                        .collect::<m![Rows % 16], m![1 # 8]>()
-                        .to_vrf();
+                    Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, mass);
                 let values = sum
                     .view()
                     .tile::<m![Channel], { Head::SIZE }, m![Rows % 16, Channel = 128 # Channel]>(0);
@@ -554,20 +505,8 @@ impl<
                 let values = unsafe {
                     values.reshape::<Chips, Cluster, QuerySlices, m![Rows % 16, Head # Channel]>()
                 };
-                device
-                    .main
-                    .begin(values)
-                    .fetch::<m![Rows % 16, Head / 8], m![Head % 8]>()
-                    .collect::<m![Rows % 16, Head / 8], m![Head % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![Rows % 16, Head / 4], m![Head % 4]>()
-                    .vector_fp_div(&total)
-                    .vector_widen_concat::<m![Rows % 16, Head / 8], m![Head % 8]>()
-                    .vector_final()
-                    .cast::<bf16, m![Head % 8 # 16]>()
-                    .commit_trim::<m![Head % 8]>()
-                    .commit()
+                ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Main, |x, total| x.div(total))
+                    .forward(device, (values, &total))
             };
             (finished, sum)
         };

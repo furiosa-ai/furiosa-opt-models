@@ -1,3 +1,5 @@
+use crate::ops::method::{Direct, Main};
+use crate::ops::primitives::{Contramap, Map};
 use furiosa_opt_std::prelude::*;
 
 use super::Attention;
@@ -96,15 +98,17 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         mask.view_mut().memset(0, &mut context.sub);
         #[unroll]
         for t in 0..Self::SIZE {
-            context.main.begin(diagonal.view())
-                .fetch::<m![Rows % 8, Cache / 32], m![Cache % 32]>()
-                .collect::<m![Rows % 8, Cache / 32], m![Cache % 32]>()
-                .commit_trim::<m![Cache % 32]>()
-                .commit_view(mask.view_mut()
-                    .tile::<m![{ Symbol<Self> }], 1,
-                        m![{ TileSlot<Self> }, Rows % 8, { Panels<Half> }, Cache]>(t)
-                    .tile::<Panels<Half>, 1,
-                        m![{ TileSlot<Self> }, Rows % 8, { KeptSlot<Half> }, Cache]>(t));
+            Contramap::<DmTensor<_, _, _, _, m![Rows % 8, Cache]>, Direct<Main>>::new()
+            .forward(
+                context,
+                (
+                    diagonal.view(),
+                    mask
+                        .view_mut()
+                        .tile::<m![{ Symbol<Self> }], 1, m![{ TileSlot<Self> }, Rows % 8, { Panels<Half> }, Cache]>(t)
+                        .tile::<Panels<Half>, 1, m![{ TileSlot<Self> }, Rows % 8, { KeptSlot<Half> }, Cache]>(t),
+                ),
+            );
         }
         mask
     }
@@ -584,7 +588,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             .tile::<m![{ Symbol<Self> }], 1, TileRows<Head, Self>>(0);
         let within = record.within();
         for r in 0..within.count() {
-            let j = within.begin() + r;
+            let j = within.start() + r;
             let key = Module::forward(
                 &fresh::LoadKeys::<KvHeads, Groups, Head>(PhantomData),
                 &mut *context,
@@ -796,7 +800,7 @@ where
         let mut last_value = CachePanel::<KvHeads, Head>::new();
         let partial = runs.partial();
         for _ in 0..partial.count() {
-            let p = partial.begin();
+            let p = partial.start();
             // SAFETY: one immutable run of the table's entries, read in place.
             let entries: HbmTensor<i32, Chip, m![Cache / Block]> = unsafe {
                 input
@@ -965,7 +969,7 @@ where
                 (
                     input.attention,
                     (input.table, pool),
-                    double.begin() + b,
+                    double.start() + b,
                     &queries,
                     (&mut carry, &mut running),
                 ),
@@ -989,18 +993,12 @@ where
                 Cluster<KvHeads>,
                 Slice<KvHeads, Groups>,
                 m![Rows % 8, Head],
-            > = context
-                .main
-                .begin(
-                    carry
-                        .view()
-                        .tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>>(i),
-                )
-                .fetch::<m![Rows % 8, Head / 8], m![Head % 8]>()
-                .collect::<m![Rows % 8, Head / 8], m![Head % 8]>()
-                .cast::<bf16, m![Head % 8 # 16]>()
-                .commit_trim::<m![Head % 8]>()
-                .commit();
+            > = Map::<DmTensor<bf16, _, _, _, _>>::cast(Main).forward(
+                context,
+                carry
+                    .view()
+                    .tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>>(i),
+            );
             // SAFETY: a unit tile axis leaves the tile's bytes in place.
             let tile: DmTensorView<
                 '_,
@@ -1106,14 +1104,7 @@ where
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![{ Symbol<TilePair> }, Rows % 8, Head],
-        > = context
-            .main
-            .begin(carry.view())
-            .fetch::<m![{ Symbol<TilePair> }, Rows % 8, Head / 8], m![Head % 8]>()
-            .collect::<m![{ Symbol<TilePair> }, Rows % 8, Head / 8], m![Head % 8]>()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit();
+        > = Map::<DmTensor<bf16, _, _, _, _>>::cast(Main).forward(context, carry.view());
         let row = input.start + record.first() * 128;
         attended.view().to_hbm_view(
             &mut context.tdma,
@@ -1212,7 +1203,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
             let block = Module::forward(
                 &history::Gathered::<Wide>(PhantomData),
                 &mut *context,
-                (blocks, wide.begin() + b),
+                (blocks, wide.start() + b),
             );
             Module::forward(
                 &history::FoldWide,
@@ -1233,7 +1224,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
                 (
                     input.attention,
                     blocks,
-                    half.begin() + b,
+                    half.start() + b,
                     queries,
                     (&mut *carry, &mut *running),
                 ),
@@ -1247,7 +1238,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
                 (
                     input.attention,
                     blocks,
-                    narrow.begin() + r,
+                    narrow.start() + r,
                     queries,
                     (&mut *carry, &mut *running),
                 ),
@@ -1265,7 +1256,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
             let mask = Module::forward(
                 &history::LastKeys::<KvHeads, Groups>(PhantomData),
                 &mut *context,
-                (input.lanes, input.slots, partial.begin()),
+                (input.lanes, input.slots, partial.start()),
             );
             let value = Module::forward(
                 &fresh::LoadValues::<KvHeads, Groups, Head>(PhantomData),

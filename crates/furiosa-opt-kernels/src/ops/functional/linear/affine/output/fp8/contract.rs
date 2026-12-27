@@ -1,4 +1,7 @@
 use super::*;
+use crate::Module;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 
 /// The staged weight resident in the TRF.
 pub(super) struct Stage;
@@ -7,12 +10,7 @@ impl<Hidden: AxisName, QWidth: AxisName> Module<&Weight<Hidden, QWidth>> for Sta
     type Output = Resident<Hidden, QWidth>;
 
     fn forward(&self, context: &mut Device, weight: &Weight<Hidden, QWidth>) -> Self::Output {
-        context
-            .sub
-            .begin(weight.view())
-            .fetch::<m![Hidden % 8, Hidden % 256 / 8, QWidth % 128 / 32], m![QWidth % 32]>()
-            .collect::<m![Hidden % 8, Hidden % 256 / 8, QWidth % 128 / 32], m![QWidth % 32]>()
-            .to_trf()
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(context, weight.view())
     }
 }
 

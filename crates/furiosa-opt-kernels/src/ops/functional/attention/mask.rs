@@ -5,8 +5,8 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::functional::pointwise::add::Term;
 use crate::ops::method::{Direct, Main};
+use crate::ops::primitives::{Contramap, Interleave, Map, Turn, ZipWith};
 
 const BIT0_ZERO: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
@@ -29,7 +29,19 @@ impl<const DIVISOR: usize, Dst, Exec> Causal<DIVISOR, Dst, Exec> {
     }
 }
 
-impl<'a, 'b, 'c, 'd, const DIVISOR: usize, X: M, C: M, S: M, Lead: M, Q: AxisName, K: AxisName>
+impl<
+    'a,
+    'b,
+    'c,
+    'd,
+    const DIVISOR: usize,
+    X: M,
+    C: M,
+    S: M,
+    Lead: M + 'static,
+    Q: AxisName,
+    K: AxisName,
+>
     Module<(
         &'a DmTensor<f32, X, C, S, m![{ Lead }, Q, K]>,
         &'b DmTensor<i32, X, C, S, m![{ Lead }, Q]>,
@@ -50,7 +62,7 @@ impl<'a, 'b, 'c, 'd, const DIVISOR: usize, X: M, C: M, S: M, Lead: M, Q: AxisNam
         ),
     ) -> Self::Output {
         causal_nd::<DIVISOR, _, _, _, _, _, _>(
-            &mut device.main,
+            device,
             dots.view(),
             q_pos.view(),
             k_pos.view(),
@@ -89,79 +101,46 @@ impl<'a, 'b, 'c, 'd, const DIVISOR: usize, X: M, C: M, S: M, Q: AxisName, K: Axi
             )
         };
         // SAFETY: inverse of the unit leading axis above.
-        unsafe {
-            causal_nd::<DIVISOR, X, C, S, m![1], Q, K>(&mut device.main, d, q, k, v).reshape()
-        }
+        unsafe { causal_nd::<DIVISOR, X, C, S, m![1], Q, K>(device, d, q, k, v).reshape() }
     }
 }
 
-fn broadcast_q<X: M, C: M, S: M, Lead: M, Q: AxisName, K: AxisName>(
-    main: &mut TuContext<{ Tu::Main }>,
-    src: DmTensorView<'_, i32, X, C, S, m![{ Lead }, Q]>,
-) -> DmTensor<i32, X, C, S, m![{ Lead }, Q, K]> {
-    type Lq<L, Q> = m![{ L }, Q];
-    const {
-        assert!(Lq::<Lead, Q>::SIZE > 0 && Lq::<Lead, Q>::SIZE.is_multiple_of(8));
-    }
-    main.begin(src)
-        .fetch::<m![({ Lq<Lead, Q> }) / 8, K], m![({ Lq<Lead, Q> }) % 8]>()
-        .collect::<m![({ Lq<Lead, Q> }) / 8, K], m![({ Lq<Lead, Q> }) % 8]>()
-        .transpose::<m![({ Lq<Lead, Q> }) / 8, K / 2, ({ Lq<Lead, Q> }) % 8], m![K % 2 # 8]>()
-        .commit_trim::<m![K % 2]>()
-        .commit()
-}
-
-fn broadcast_k<X: M, C: M, S: M, Lead: M, Q: AxisName, K: AxisName>(
-    main: &mut TuContext<{ Tu::Main }>,
-    src: DmTensorView<'_, i32, X, C, S, m![{ Lead }, K]>,
-) -> DmTensor<i32, X, C, S, m![{ Lead }, Q, K]> {
-    main.begin(src)
-        .fetch::<m![{ Lead }, Q, K / 8], m![K % 8]>()
-        .collect::<m![{ Lead }, Q, K / 8], m![K % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_final()
-        .commit_trim::<m![K % 8]>()
-        .commit()
-}
-
-fn mask_where<X: M, C: M, S: M, Lead: M, Q: AxisName, K: AxisName>(
-    main: &mut TuContext<{ Tu::Main }>,
-    src: DmTensorView<'_, i32, X, C, S, m![{ Lead }, Q, K]>,
+/// `fill` where a value's comparison is what `guard` asks for, and zero elsewhere.
+fn mask_where<X: M, C: M, S: M, E: M>(
+    device: &mut Device,
+    src: DmTensorView<'_, i32, X, C, S, E>,
     cmp: Cmp<i32>,
     guard: TagGuard,
     fill: i32,
-) -> DmTensor<i32, X, C, S, m![{ Lead }, Q, K]> {
-    main.begin(src)
-        .fetch::<m![{ Lead }, Q, K / 8], m![K % 8]>()
-        .collect::<m![{ Lead }, Q, K / 8], m![K % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([cmp; 4]))
-        .vector_logic(LogicBinaryOpI32::BitAnd, 0i32)
-        .vector_logic(LogicBinaryOpI32::BitOr, Branched::imm(guard, fill))
-        .vector_final()
-        .commit_trim::<m![K % 8]>()
-        .commit()
+) -> DmTensor<i32, X, C, S, E> {
+    ZipWith::<DmTensor<i32, _, _, _, _>>::tagged(Main, [cmp; 4], |x, (guard, fill)| {
+        x.and(0i32).or(Branched::imm(guard, fill))
+    })
+    .forward(device, (src, (guard, fill)))
 }
 
-fn bit_and<X: M, C: M, S: M, Lead: M, Q: AxisName, K: AxisName>(
-    main: &mut TuContext<{ Tu::Main }>,
+fn bit_and<X: M, C: M, S: M, Lead: M + 'static, Q: AxisName, K: AxisName>(
+    device: &mut Device,
     a: DmTensorView<'_, i32, X, C, S, m![{ Lead }, Q, K]>,
     b: DmTensorView<'_, i32, X, C, S, m![{ Lead }, Q, K]>,
 ) -> DmTensor<i32, X, C, S, m![{ Lead }, Q, K]> {
-    main.begin_interleaved::<Term, _, _, _, _, _>(a, b)
-        .fetch::<m![{ Lead }, Q, K / 8, Term], m![K % 8]>()
-        .collect::<m![{ Lead }, Q, K / 8, Term], m![K % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Term, m![{ Lead }, Q, K / 8]>()
-        .vector_logic_zip(LogicBinaryOpI32::BitAnd)
-        .vector_final()
-        .commit_trim::<m![K % 8]>()
-        .commit()
+    ZipWith::<DmTensor<i32, _, _, _, _>, Interleave<m![{ Lead }, Q, K / 8]>>::on(
+        Main,
+        |pair, ()| pair.zip_and(),
+    )
+    .forward(device, (a, b, ()))
 }
 
-fn causal_nd<const DIVISOR: usize, X: M, C: M, S: M, Lead: M, Q: AxisName, K: AxisName>(
-    main: &mut TuContext<{ Tu::Main }>,
+fn causal_nd<
+    const DIVISOR: usize,
+    X: M,
+    C: M,
+    S: M,
+    Lead: M + 'static,
+    Q: AxisName,
+    K: AxisName,
+>(
+    device: &mut Device,
     dots: DmTensorView<'_, f32, X, C, S, m![{ Lead }, Q, K]>,
     q_pos: DmTensorView<'_, i32, X, C, S, m![{ Lead }, Q]>,
     k_pos: DmTensorView<'_, i32, X, C, S, m![{ Lead }, K]>,
@@ -171,68 +150,52 @@ fn causal_nd<const DIVISOR: usize, X: M, C: M, S: M, Lead: M, Q: AxisName, K: Ax
         assert!(DIVISOR != 0);
         assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
     }
-    let q_bc = broadcast_q::<X, C, S, Lead, Q, K>(main, q_pos);
-    let k_bc = broadcast_k::<X, C, S, Lead, Q, K>(main, k_pos);
-    let v_bc = broadcast_k::<X, C, S, Lead, Q, K>(main, visible);
-    let diff: DmTensor<i32, X, C, S, m![{ Lead }, Q, K]> = main
-        .begin_interleaved::<Term, _, _, _, _, _>(q_bc.view(), k_bc.view())
-        .fetch::<m![{ Lead }, Q, K / 8, Term], m![K % 8]>()
-        .collect::<m![{ Lead }, Q, K / 8, Term], m![K % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Term, m![{ Lead }, Q, K / 8]>()
-        .vector_fxp_zip(FxpBinaryOp::SubFxp)
-        .vector_final()
-        .commit_trim::<m![K % 8]>()
-        .commit();
-    let q_ok = mask_where(main, q_bc.view(), Cmp::Less(0i32), BIT0_ZERO, -1i32);
-    let k_ok = mask_where(main, k_bc.view(), Cmp::Less(0i32), BIT0_ZERO, -1i32);
-    let c_ok = mask_where(main, diff.view(), Cmp::Less(0i32), BIT0_ZERO, -1i32);
-    let v_ok = mask_where(main, v_bc.view(), Cmp::Equal(0i32), BIT0_ZERO, -1i32);
-    let qk_ok = bit_and(main, q_ok.view(), k_ok.view());
-    let cv_ok = bit_and(main, c_ok.view(), v_ok.view());
-    let keep = bit_and(main, qk_ok.view(), cv_ok.view());
+    const { assert!(<m![{ Lead }, Q]>::SIZE.is_multiple_of(8)) };
+    let q_bc: DmTensor<i32, X, C, S, m![{ Lead }, Q, K]> =
+        Contramap::<_, Turn<m![1], m![{ Lead }, Q], m![K], Main>>::new().forward(device, q_pos);
+    let k_bc: DmTensor<i32, X, C, S, m![{ Lead }, Q, K]> =
+        Map::<DmTensor<i32, _, _, _, _>>::on(Main, |x| x).forward(device, k_pos);
+    let v_bc: DmTensor<i32, X, C, S, m![{ Lead }, Q, K]> =
+        Map::<DmTensor<i32, _, _, _, _>>::on(Main, |x| x).forward(device, visible);
+    let diff = ZipWith::<
+        DmTensor<i32, _, _, _, m![{ Lead }, Q, K]>,
+        Interleave<m![{ Lead }, Q, K / 8]>,
+    >::on(Main, |pair, ()| pair.zip_sub())
+    .forward(device, (q_bc.view(), k_bc.view(), ()));
+    let q_ok = mask_where(device, q_bc.view(), Cmp::Less(0i32), BIT0_ZERO, -1i32);
+    let k_ok = mask_where(device, k_bc.view(), Cmp::Less(0i32), BIT0_ZERO, -1i32);
+    let c_ok = mask_where(device, diff.view(), Cmp::Less(0i32), BIT0_ZERO, -1i32);
+    let v_ok = mask_where(device, v_bc.view(), Cmp::Equal(0i32), BIT0_ZERO, -1i32);
+    let qk_ok = bit_and(device, q_ok.view(), k_ok.view());
+    let cv_ok = bit_and(device, c_ok.view(), v_ok.view());
+    let keep = bit_and(device, qk_ok.view(), cv_ok.view());
     let neg_inf = mask_where(
-        main,
+        device,
         keep.view(),
         Cmp::Equal(0i32),
         BIT0_ONE,
         f32::NEG_INFINITY.to_bits() as i32,
     );
-    let scaled: DmTensor<f32, X, C, S, m![{ Lead }, Q, K]> = main
-        .begin(dots)
-        .fetch::<m![{ Lead }, Q, K / 8], m![K % 8]>()
-        .collect::<m![{ Lead }, Q, K / 8], m![K % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Lead }, Q, K / 4], m![K % 4]>()
-        .vector_fp_div(const { f32::from_bits(DIVISOR as u32) })
-        .vector_widen_concat::<m![{ Lead }, Q, K / 8], m![K % 8]>()
-        .vector_final()
-        .commit_trim::<m![K % 8]>()
-        .commit();
+    let scaled = ZipWith::<DmTensor<f32, _, _, _, m![{ Lead }, Q, K]>>::eights(Main, |x, ()| {
+        x.plain()
+            .narrow()
+            .div(const { f32::from_bits(DIVISOR as u32) })
+            .widen()
+    })
+    .forward(device, (dots, ()));
     // SAFETY: `i32` and `f32` share identical 4-byte layout for bitwise selection.
     let keep_f32: DmTensorView<'_, f32, X, C, S, m![{ Lead }, Q, K]> =
         unsafe { keep.view().reinterpret() };
     let neg_inf_f32: DmTensorView<'_, f32, X, C, S, m![{ Lead }, Q, K]> =
         unsafe { neg_inf.view().reinterpret() };
-    let masked: DmTensor<f32, X, C, S, m![{ Lead }, Q, K]> = main
-        .begin_interleaved::<Term, _, _, _, _, _>(scaled.view(), keep_f32)
-        .fetch::<m![{ Lead }, Q, K / 8, Term], m![K % 8]>()
-        .collect::<m![{ Lead }, Q, K / 8, Term], m![K % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Term, m![{ Lead }, Q, K / 8]>()
-        .vector_logic_zip(LogicBinaryOpF32::BitAnd)
-        .vector_final()
-        .commit_trim::<m![K % 8]>()
-        .commit();
-    main.begin_interleaved::<Term, _, _, _, _, _>(masked.view(), neg_inf_f32)
-        .fetch::<m![{ Lead }, Q, K / 8, Term], m![K % 8]>()
-        .collect::<m![{ Lead }, Q, K / 8, Term], m![K % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Term, m![{ Lead }, Q, K / 8]>()
-        .vector_logic_zip(LogicBinaryOpF32::BitOr)
-        .vector_final()
-        .cast::<bf16, m![K % 8 # 16]>()
-        .commit_trim::<m![K % 8]>()
-        .commit()
+    let masked = ZipWith::<
+        DmTensor<f32, _, _, _, m![{ Lead }, Q, K]>,
+        Interleave<m![{ Lead }, Q, K / 8]>,
+    >::eights(Main, |pair, ()| pair.zip_and())
+    .forward(device, (scaled.view(), keep_f32, ()));
+    ZipWith::<DmTensor<bf16, _, _, _, _>, Interleave<m![{ Lead }, Q, K / 8]>>::eights(
+        Main,
+        |pair, ()| pair.zip_or(),
+    )
+    .forward(device, (masked.view(), neg_inf_f32, ()))
 }

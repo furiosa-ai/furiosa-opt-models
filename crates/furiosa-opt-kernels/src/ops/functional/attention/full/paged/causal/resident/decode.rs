@@ -1,5 +1,7 @@
 //! Casts a span of cached keys and values to what the contractions read.
 
+use crate::ops::method::Main;
+use crate::ops::primitives::{Contramap, Turn, ZipWith};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
@@ -25,27 +27,19 @@ impl<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>
             &mut Key<Chips, KvHeads, Head>,
         ),
     ) -> Self::Output {
-        device
-            .main
-            .begin(tokens(landed, 0))
-            .fetch::<m![KvHeads % 2, Keys % { SLICE_KEYS }, Head / 8], m![Head % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![KvHeads % 2, Keys % { SLICE_KEYS }, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Less(f32::INFINITY),
-                Cmp::Greater(f32::NEG_INFINITY),
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_logic(
-                LogicBinaryOpF32::BitAnd,
-                Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32),
-            )
-            .vector_final()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit_view(key.view_mut());
+        ZipWith::<DmTensor<bf16, _, _, _, m![KvHeads % 2, Keys % { SLICE_KEYS }, Head]>>::eights(
+            Main,
+            |x, ()| {
+                x.compared([
+                    Cmp::Less(f32::INFINITY),
+                    Cmp::Greater(f32::NEG_INFINITY),
+                    Cmp::False,
+                    Cmp::False,
+                ])
+                .and(Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32))
+            },
+        )
+        .forward(device, (tokens(landed, 0), (), key.view_mut()));
     }
 }
 /// Turns a span's cached values channel first.
@@ -58,17 +52,8 @@ impl<Chips: M + 'static, KvHeads: AxisName, Head: AxisName> Module<&Landed<Chips
     type Output = Transposed<Chips, KvHeads, Head>;
 
     fn forward(&self, device: &mut Device, landed: &Landed<Chips, KvHeads, Head>) -> Self::Output {
-        device
-        .main
-        .begin(tokens(landed, 1))
-        .fetch::<m![KvHeads % 2, Head / 16, Keys % { SLICE_KEYS }], m![Head % 16]>()
-        .collect::<m![KvHeads % 2, Head / 16, Keys % { SLICE_KEYS }], m![Head % 16 # 32]>()
-        .transpose::<
-            m![KvHeads % 2, Head / 16, Keys % { SLICE_KEYS } / 8, Head % 16],
-            m![Keys % 8 # 32],
-        >()
-        .commit_trim::<m![Keys % 8]>()
-        .commit()
+        Contramap::<_, Turn<m![KvHeads % 2], m![Head], m![Keys % { SLICE_KEYS }], Main>>::new()
+            .forward(device, tokens(landed, 1))
     }
 }
 /// Casts a span's turned values to BF16, ahead of their ones channels.
@@ -101,27 +86,19 @@ impl<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>
                     Keys % { SLICE_KEYS }
                 ]>()
         };
-        device
-            .main
-            .begin(transposed.view())
-            .fetch::<m![KvHeads % 2, Head, Keys % { SLICE_KEYS } / 8], m![Keys % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![KvHeads % 2, Head, Keys % { SLICE_KEYS } / 8], m![Keys % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Less(f32::INFINITY),
-                Cmp::Greater(f32::NEG_INFINITY),
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_logic(
-                LogicBinaryOpF32::BitAnd,
-                Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32),
-            )
-            .vector_final()
-            .cast::<bf16, m![Keys % 8 # 16]>()
-            .commit_trim::<m![Keys % 8]>()
-            .commit_view(channels);
+        ZipWith::<DmTensor<bf16, _, _, _, m![KvHeads % 2, Head, Keys % { SLICE_KEYS }]>>::eights(
+            Main,
+            |x, ()| {
+                x.compared([
+                    Cmp::Less(f32::INFINITY),
+                    Cmp::Greater(f32::NEG_INFINITY),
+                    Cmp::False,
+                    Cmp::False,
+                ])
+                .and(Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32))
+            },
+        )
+        .forward(device, (transposed.view(), (), channels));
     }
 }
 

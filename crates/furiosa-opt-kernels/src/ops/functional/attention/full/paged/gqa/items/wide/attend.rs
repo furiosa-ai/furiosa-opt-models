@@ -1,5 +1,7 @@
 use super::*;
 use crate::Module;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Ring, ZipWith};
 
 /// Attends each wide row of `items` over its history in `pool` into `attended`, 16 columns a wave
 /// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.
@@ -120,20 +122,11 @@ where
         )| {
             let tables = &items.tables;
             for _ in 0..shape.merges.min(1) {
-                let lse: Self::WideLocal<Chips> = context
-                    .main
-                    .begin(mass.view())
-                    .fetch::<m![KvHeads % ({ Local<KvHeads> }), Groups], m![1 # 8]>()
-                    .collect::<m![KvHeads % ({ Local<KvHeads> }), Groups], m![1 # 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_trim::<m![1 # 4]>()
-                    .vector_fp_unary(FpUnaryOp::Log)
-                    .vector_fp_binary(FpBinaryOp::AddF, &top)
-                    .vector_widen_pad::<m![1 # 8]>()
-                    .vector_final()
-                    .commit_trim::<m![1 # 8]>()
-                    .commit();
+                let lse: Self::WideLocal<Chips> =
+                    ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, top| {
+                        x.plain().first().ln().add(top).pad()
+                    })
+                    .forward(context, (mass.view(), &top));
                 // SAFETY: each slice of a group holds its item's, so each column's first does.
                 let (output, lse): (
                     DmTensorView<
@@ -205,26 +198,15 @@ where
                 SwitchConfig::CustomBroadcast { ring_size: 16 },
             );
             // A column's limit, which its first slice holds, spread over its token slices.
-            let limit: Self::WideLimit<Chips> = context
-                .main
-                .begin(
-                    limits
-                        .view()
-                        .tile::<m![Waves], 1, m![Waves = 1 # Waves, 1 # 8]>(wave),
-                )
-                .fetch::<m![1], m![1 # 8]>()
-                .switch::<ColumnSlices<m![Block]>, m![1]>(SwitchConfig::CustomBroadcast {
-                    ring_size: 16,
-                })
-                .collect::<m![1], m![1 # 8]>()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
-            let limit: Self::WideVrf<i32, m![1 # 8], Chips> = context
-                .sub
-                .begin(limit.view())
-                .fetch::<m![1], m![1 # 8]>()
-                .collect::<m![1], m![1 # 8]>()
-                .to_vrf();
+            let limit: Self::WideLimit<Chips> = Contramap::<_, Ring<16, Main>>::new().forward(
+                context,
+                limits
+                    .view()
+                    .tile::<m![Waves], 1, m![Waves = 1 # Waves, 1 # 8]>(wave),
+            );
+            let limit: Self::WideVrf<i32, m![1 # 8], Chips> =
+                Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                    .forward(context, limit.view());
             self.attend::<m![Groups], m![Time / 8], _, _, _, _, _, _, _, _>(
                 context,
                 ((&heads, &limit), (keys, in_dm)),

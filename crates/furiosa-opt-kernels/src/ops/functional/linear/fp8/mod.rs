@@ -1,5 +1,7 @@
 //! E4M3 projections, named by the granularity of their scales.
 
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Fold, Monoid, Parts, ZipWith};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
@@ -9,7 +11,7 @@ use crate::{Module, ops::functional::scalar, tensor::parallel::Chip};
 use furiosa_opt_std::prelude::*;
 
 use super::kernel::Contraction;
-use super::projection::{Block, Cluster, Partials, Reduced, Slices};
+use super::projection::{Block, Cluster, Reduced, Slices};
 
 /// FP32 tensor scale in the first lane of an eight-element padded vector.
 pub type Scale<Chips = Chip> = HbmTensor<f32, Chips, m![1 # 8]>;
@@ -122,28 +124,12 @@ where
         let scale: DmTensor<f32, Chips, Cluster, Slices<I, Out>, m![1 # 8]> =
             input_scale.to_dm(&mut device.tdma);
         let scale = scalar::register(device, &scale);
-        let input: Input<I, Out, f8e4m3, Chips> = device
-            .main
-            .begin(input.view())
-            .fetch::<m![I % (I / 2) / 16], m![I % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![I % (I / 2) / 8], m![I % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![I % (I / 2) / 4], m![I % 4]>()
-            .vector_fp_div(&scale)
-            .vector_widen_concat::<m![I % (I / 2) / 8], m![I % 8]>()
-            .vector_final()
-            .cast::<f8e4m3, m![I % 8 # 32]>()
-            .commit_trim::<m![I % 8]>()
-            .commit();
+        let input: Input<I, Out, f8e4m3, Chips> =
+            ZipWith::<DmTensor<f8e4m3, _, _, _, _>>::on(Main, |x, scale| x.div(scale))
+                .forward(device, (input.view(), &scale));
         let input: TrfTensor<f8e4m3, Chips, Cluster, Slices<I, Out>, m![1], m![1, I % (I / 2)]> =
-            device
-                .sub
-                .begin(input.view())
-                .fetch::<m![I % (I / 2) / 32], m![I % 32]>()
-                .collect::<m![I % (I / 2) / 32], m![I % 32]>()
-                .to_trf();
+            Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+                .forward(device, input.view());
         let input_scale: DmTensor<f32, Chips, Cluster, Reduced<Out>, m![1 # 8]> =
             input_scale.to_dm(&mut device.tdma);
         let input_scale = scalar::register(device, &input_scale);
@@ -178,12 +164,11 @@ where
                 .commit_trim::<m![1 # 8]>()
                 .commit();
             let value: DmTensor<T, Chips, Cluster, Reduced<Out>, Elements<Out, ROWS>> =
-                Partials::<Out, Elements<Out, ROWS>>::rounded(
-                    Partials::<Out, Elements<Out, ROWS>>::reduced(&mut device.main, partial.view())
-                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &input_scale)
-                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &weight_scale),
+                Fold::<{ Monoid::Sum }, DmTensor<_, _, _, _, Elements<Out, ROWS>>, Parts>::on(
+                    Main,
+                    |x, (input, weight)| x.mul(input).mul1(weight),
                 )
-                .commit();
+                .forward(device, (partial.view(), (&input_scale, &weight_scale)));
             value.view().to_dm_view(
                 &mut device.tdma,
                 output

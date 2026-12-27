@@ -1,5 +1,7 @@
 //! Which keys a query sees, as tags the vector engine reads.
 
+use crate::ops::method::Main;
+use crate::ops::primitives::{Map, ZipWith};
 use std::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -51,17 +53,18 @@ impl<Chips: M + 'static, KvHeads: AxisName>
     ) -> Self::Output {
         type Of<KvHeads> = m![{ L } = 1 #{!} ({ L }), { Q<KvHeads> } % 4, { K<KvHeads> }];
         let width = Keys::<KvHeads>::SIZE as i32;
-        device
-            .main
-            .begin(positions.view())
-            .fetch::<m![{ Q<KvHeads> } % 4, { K<KvHeads> } / 8], m![{ K<KvHeads> } % 8]>()
-            .collect::<m![{ Q<KvHeads> } % 4, { K<KvHeads> } / 8], m![{ K<KvHeads> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxpSat, width - 1)
-            .vector_final()
-            .commit_trim::<m![{ K<KvHeads> } % 8]>()
-            .commit_view(excess.view_mut().tile::<m![{ L }], 1, Of<KvHeads>>(NONE));
+        ZipWith::<DmTensor<i32, _, _, _, m![{ Q<KvHeads> } % 4, { K<KvHeads> }]>>::on(
+            Main,
+            |x, width| x.sub_sat(width),
+        )
+        .forward(
+            device,
+            (
+                positions.view(),
+                width - 1,
+                excess.view_mut().tile::<m![{ L }], 1, Of<KvHeads>>(NONE),
+            ),
+        );
     }
 }
 /// Holds each row's position moved by `BY` as the bound of its visible keys.
@@ -113,17 +116,18 @@ impl<Chips: M + 'static, KvHeads: AxisName>
     ) -> Self::Output {
         type Of<KvHeads> = m![{ L } = 1 #{!} ({ L }), { Q<KvHeads> } % 4, { K<KvHeads> }];
 
-        device
-            .main
-            .begin(positions.view())
-            .fetch::<m![{ Q<KvHeads> } % 4, { K<KvHeads> } / 8], m![{ K<KvHeads> } % 8]>()
-            .collect::<m![{ Q<KvHeads> } % 4, { K<KvHeads> } / 8], m![{ K<KvHeads> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxpSat, rows)
-            .vector_final()
-            .commit_trim::<m![{ K<KvHeads> } % 8]>()
-            .commit_view(excess.view_mut().tile::<m![{ L }], 1, Of<KvHeads>>(plane));
+        ZipWith::<DmTensor<i32, _, _, _, m![{ Q<KvHeads> } % 4, { K<KvHeads> }]>>::on(
+            Main,
+            |x, rows| x.sub_sat(rows),
+        )
+        .forward(
+            device,
+            (
+                positions.view(),
+                rows,
+                excess.view_mut().tile::<m![{ L }], 1, Of<KvHeads>>(plane),
+            ),
+        );
     }
 }
 
@@ -153,29 +157,20 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>
         device: &mut Device,
         (excess, limit): (&Excess<Chips, KvHeads>, usize),
     ) -> Self::Output {
-        device
-        .main
-        .begin(excess.view().tile::<m![{ L }], 1, m![
-            { L } = 1 # ({ L }),
-            { Q<KvHeads> } % 4,
-            { K<KvHeads> }
-        ]>(limit))
-        .fetch::<
-            m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, { K<KvHeads> } / 8],
-            m![{ K<KvHeads> } % 8],
-        >()
-        .collect::<
-            m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, { K<KvHeads> } / 8],
-            m![{ K<KvHeads> } % 8],
-        >()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([
+        Map::<VrfTensor<i4, _, _, _, _>>::tags([
             Cmp::Greater(0i32),
             Cmp::False,
             Cmp::False,
             Cmp::False,
-        ]))
-        .vector_log(&mut device.sub)
+        ])
+        .forward(
+            device,
+            excess
+                .view()
+                .tile::<m![{ L }], 1, m![{ L } = 1 # ({ L }), { Q<KvHeads> } % 4, { K<KvHeads> }]>(
+                    limit,
+                ),
+        )
     }
 }
 /// Holds how far each key is past the last live one, given positions `BY` ahead.
@@ -230,17 +225,10 @@ impl<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>
     ) -> Self::Output {
         let mut zeros = Channelled::<Chips, KvHeads, Head>::new();
         zeros.view_mut().memset(0, &mut device.sub);
-        device
-            .main
-            .begin(zeros.view())
-            .fetch::<m![{ K<KvHeads> } % 4, Head / 8], m![Head % 8]>()
-            .collect::<m![{ K<KvHeads> } % 4, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::AddFxpSat, distance)
-            .vector_final()
-            .commit_trim::<m![Head % 8]>()
-            .commit_view(grid.view_mut());
+        ZipWith::<DmTensor<i32, _, _, _, m![{ K<KvHeads> } % 4, Head]>>::on(Main, |x, distance| {
+            x.add_sat(distance)
+        })
+        .forward(device, (zeros.view(), distance, grid.view_mut()));
     }
 }
 
@@ -258,18 +246,12 @@ impl<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>
         device: &mut Device,
         expanded: &Channelled<Chips, KvHeads, Head>,
     ) -> Self::Output {
-        device
-            .main
-            .begin(expanded.view())
-            .fetch::<m![{ K<KvHeads> } % 4, Head / 8], m![Head % 8]>()
-            .collect::<m![{ K<KvHeads> } % 4, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Greater(0i32),
-                Cmp::False,
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_log(&mut device.sub)
+        Map::<VrfTensor<i4, _, _, _, _>>::tags([
+            Cmp::Greater(0i32),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ])
+        .forward(device, expanded.view())
     }
 }

@@ -2,10 +2,13 @@
 
 use super::tiled::{Pending, Strided};
 use super::{
-    B, Bs, Chunked, Hr, InDm, Ks, Lines, Matrix, Offset, Passes, Register, Result, Rounding,
-    RowBlock, Sink, Source, Weight,
+    Bs, Chunked, InDm, Lines, Matrix, Offset, Passes, Register, Result, Rounding, RowBlock, Sink,
+    Source, Weight,
 };
+use crate::Module;
 use crate::ops::functional::collective::{Owners, Pieces, TileRows, Tiled};
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::tensor::live::{BlockPrefix, Live};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -127,10 +130,8 @@ where
             let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
             let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
             let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
-                device.sub.begin(landed.view())
-                    .fetch::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-                    .collect::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-                    .to_trf()
+                Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+                    .forward(device, landed.view())
             };
             let last = blocks - 1;
             let register = fill(device, &first);
@@ -596,10 +597,7 @@ fn trips_into<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contract, St
     Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
 {
     let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
-        device.sub.begin(landed.view())
-            .fetch::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .collect::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .to_trf()
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, landed.view())
     };
     let blocks = Blocks::SIZE;
     let mut other: Result<D, I, O, R, Chips, RE> = DmTensor::new();
@@ -661,10 +659,7 @@ fn trips_partial<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contract,
     Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
 {
     let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
-        device.sub.begin(landed.view())
-            .fetch::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .collect::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .to_trf()
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, landed.view())
     };
     let blocks = blocks.min(Blocks::SIZE);
     let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();

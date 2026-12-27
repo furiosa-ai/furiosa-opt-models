@@ -1,5 +1,8 @@
+use crate::Module;
 use crate::ops::functional::linear;
 use crate::ops::functional::normalization::{Lanes, RmsNorm, Root, Scale, Squares};
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::tensor::form::Weight;
 use crate::tensor::mapping::Rows as Layout;
 use furiosa_opt_std::prelude::*;
@@ -170,13 +173,8 @@ fn normalize<
         Root::<m![Rows], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square).to_vrf();
     let weight: DmTensor<bf16, Chip, Chips, S, m![Head % ({ Part })]> =
         norm.weight().tensor().to_dm(&mut device.tdma);
-    let weight: VrfTensor<f32, Chip, Chips, S, m![Rows, Head % ({ Part }) # 8]> = device
-        .sub
-        .begin(weight.view())
-        .fetch::<m![Rows], m![Head % ({ Part }) # 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![Rows], m![Head % ({ Part }) # 8]>()
-        .to_vrf();
+    let weight: VrfTensor<f32, Chip, Chips, S, m![Rows, Head % ({ Part }) # 8]> =
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, weight.view());
     Scale::<Norm<Head, Rows, Part>>::of(&mut device.main, input.view(), &inverse, &weight).commit()
 }
 

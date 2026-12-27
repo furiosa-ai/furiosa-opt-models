@@ -11,6 +11,7 @@ pub use collective::{
 pub use halves::{Halves, LandHalves, SendHalves, SplitHalves};
 pub use place::{LandTile, LoadTile, StageTile, StoreTile};
 pub use quantize::QuantCodes;
+pub use reorder::{Ring, Turn};
 pub use route::{AlignSlice, Route, route, switch_config};
 pub use tile::{InnerTile, LeadingAxis};
 pub use view::{Prefix, at, at_mut};
@@ -29,6 +30,7 @@ mod halves;
 mod place;
 mod quantize;
 mod register;
+mod reorder;
 pub mod route;
 mod tile;
 mod view;

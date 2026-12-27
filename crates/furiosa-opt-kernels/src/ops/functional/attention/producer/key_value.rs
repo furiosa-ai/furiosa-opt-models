@@ -1,5 +1,8 @@
 use super::*;
+use crate::Module;
 use crate::ops::functional::linear::Groups;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::tensor::mapping::Rows as Layout;
 use std::marker::PhantomData;
 
@@ -96,15 +99,8 @@ pub(super) fn project<KvHeads: AxisName, Head: AxisName, Rows: AxisName>(
         .collect::<m![Rows, Hidden % 32 / 16], m![Hidden % 16]>()
         .commit_trim::<m![Hidden % 16]>()
         .commit_view(staged.view_mut());
-    let lanes: Lanes<KvHeads, Rows> = device
-        .sub
-        .begin(staged.view())
-        .fetch::<m![{ Layout<Rows>::Lanes }, { Groups<Rows> }, Hidden % 32 / 16], m![Hidden % 16]>()
-        .collect::<
-            m![{ Layout<Rows>::Lanes }, { Groups<Rows> }, Hidden % 32 / 16],
-            m![Hidden % 16],
-        >()
-        .to_trf();
+    let lanes: Lanes<KvHeads, Rows> =
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, staged.view());
     let mut result: Projected<KvHeads, Head, Rows> = DmTensor::new();
     device
         .main

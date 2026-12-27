@@ -1,5 +1,7 @@
 //! Query-key scores of a resident span.
 
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use furiosa_opt_std::prelude::*;
 
 use super::*;
@@ -19,27 +21,13 @@ impl<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>
         device: &mut Device,
         (key, head): (&Key<Chips, KvHeads, Head>, usize),
     ) -> Self::Output {
-        device
-        .sub
-        .begin(
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(
+            device,
             key.view()
                 .tile::<m![KvHeads % 2], 1, m![KvHeads % 2 = 1 # 2, Keys % { SLICE_KEYS }, Head]>(
                     head,
                 ),
         )
-        .fetch::<m![
-            Keys % 8,
-            Keys % { SLICE_KEYS } / 16,
-            Head / 16,
-            Keys % 16 / 8
-        ], m![Head % 16]>()
-        .collect::<m![
-            Keys % 8,
-            Keys % { SLICE_KEYS } / 16,
-            Head / 16,
-            Keys % 16 / 8
-        ], m![Head % 16]>()
-        .to_trf()
     }
 }
 /// Fills the operand registers with head `.1` of a span's values and ones.
@@ -56,24 +44,11 @@ impl<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>
         device: &mut Device,
         (value, head): (&Value<Chips, KvHeads, Head>, usize),
     ) -> Self::Output {
-        device
-        .sub
-        .begin(
-            value
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, value
                 .view()
                 .tile::<m![KvHeads % 2], 1, m![KvHeads % 2 = 1 # 2, { Ch<Head> }, Keys % { SLICE_KEYS }]>(
                     head,
-                ),
-        )
-        .fetch::<
-            m![{ Ch<Head> } % 8, { Ch<Head> } / 16, Keys % { SLICE_KEYS } / 16, { Ch<Head> } % 16 / 8],
-            m![Keys % 16],
-        >()
-        .collect::<
-            m![{ Ch<Head> } % 8, { Ch<Head> } / 16, Keys % { SLICE_KEYS } / 16, { Ch<Head> } % 16 / 8],
-            m![Keys % 16],
-        >()
-        .to_trf()
+                ))
     }
 }
 /// Scaled product of every query of a block with the resident keys.

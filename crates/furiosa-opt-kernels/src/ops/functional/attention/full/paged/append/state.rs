@@ -1,5 +1,7 @@
 use super::*;
 use crate::Module;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, ZipWith};
 
 pub(crate) const PRESENT: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
@@ -96,12 +98,7 @@ impl<KvHeads: AxisName, Groups: AxisName, E: M>
         context: &mut Device,
         value: DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
     ) -> Self::Output {
-        context
-            .sub
-            .begin(value)
-            .fetch::<m![Rows % 8], m![1 # 8]>()
-            .collect::<m![Rows % 8], m![1 # 8]>()
-            .to_vrf()
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, value)
     }
 }
 
@@ -123,20 +120,14 @@ impl<KvHeads: AxisName, Groups: AxisName, E: M>
             &Scalar<KvHeads, Groups>,
         ),
     ) -> Self::Output {
-        context
-            .main
-            .begin(value)
-            .fetch::<m![Rows % 8], m![1 # 8]>()
-            .collect::<m![Rows % 8], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, top))
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit()
+        ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, top| {
+            x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
+                .first()
+                .sub(Branched::rf(PRESENT, top))
+                .exp()
+                .pad()
+        })
+        .forward(context, (value, top))
     }
 }
 
@@ -158,19 +149,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
             &Scalar<KvHeads, Groups>,
         ),
     ) -> Self::Output {
-        context
-            .main
-            .begin(value)
-            .fetch::<m![Rows % 8, Head / 8], m![Head % 8]>()
-            .collect::<m![Rows % 8, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % 8, Head / 4], m![Head % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), share)
-            .vector_widen_concat::<m![Rows % 8, Head / 8], m![Head % 8]>()
-            .vector_final()
-            .commit_trim::<m![Head % 8]>()
-            .commit()
+        ZipWith::<DmTensor<f32, _, _, _, _>>::on(Main, |x, share| x.mul(share))
+            .forward(context, (value, share))
     }
 }
 
@@ -238,36 +218,24 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, P: M, L: 
         );
         let new_mass = Module::forward(&Shift, &mut *context, (lse, &top));
         let mass = Module::forward(&Operand, &mut *context, new_mass.view());
-        let sum: Local<KvHeads, Groups> = context
-            .main
-            .begin(old_mass.view())
-            .fetch::<m![Rows % 8], m![1 # 8]>()
-            .collect::<m![Rows % 8], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Add, &mass)
-            .vector_clip(ClipBinaryOpF32::Max, 1e-30f32)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        context
-            .main
-            .begin(sum.view())
-            .fetch::<m![Rows % 8], m![1 # 8]>()
-            .collect::<m![Rows % 8], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_unary(FpUnaryOp::Log)
-            .vector_fp_binary(FpBinaryOp::AddF, &top)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit_view(
+        let sum: Local<KvHeads, Groups> =
+            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, mass| {
+                x.plain().plus(mass).max(1e-30f32)
+            })
+            .forward(context, (old_mass.view(), &mass));
+        ZipWith::<DmTensor<f32, _, _, _, m![Rows % 8, 1 # 8]>>::eights(Main, |x, top| {
+            x.plain().first().ln().add(top).pad()
+        })
+        .forward(
+            context,
+            (
+                sum.view(),
+                &top,
                 running
                     .view_mut()
                     .tile::<m![{ Symbol<T> }], 1, TileStatisticSlot<T>>(at),
-            );
+            ),
+        );
         let divisor = Module::forward(&Operand, &mut *context, sum.view());
         let share =
             |context: &mut Device, mass: &Local<KvHeads, Groups>| -> Scalar<KvHeads, Groups> {
@@ -307,27 +275,21 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, P: M, L: 
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![Rows % 8, Head],
-        > = context
-            .sub
-            .begin(new_value.view())
-            .fetch::<m![Rows % 8, Head / 8], m![Head % 8]>()
-            .collect::<m![Rows % 8, Head / 8], m![Head % 8]>()
-            .to_vrf();
-        context
-            .main
-            .begin(old_value.view())
-            .fetch::<m![Rows % 8, Head / 8], m![Head % 8]>()
-            .collect::<m![Rows % 8, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Add, &value)
-            .vector_final()
-            .commit_trim::<m![Head % 8]>()
-            .commit_view(
+        > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+            .forward(context, new_value.view());
+        ZipWith::<DmTensor<f32, _, _, _, m![Rows % 8, Head]>>::eights(Main, |x, value| {
+            x.plain().plus(value)
+        })
+        .forward(
+            context,
+            (
+                old_value.view(),
+                &value,
                 carry
                     .view_mut()
                     .tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>>(at),
-            );
+            ),
+        );
     }
 }
 
@@ -533,51 +495,21 @@ impl<
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![{ Symbol<T> }, Rows % 8, 1 # 8],
-        > = context
-            .sub
-            .begin(running.group())
-            .fetch::<m![{ Symbol<T> }, Rows % 8], m![1 # 8]>()
-            .collect::<m![{ Symbol<T> }, Rows % 8], m![1 # 8]>()
-            .to_vrf();
-        let mass: Running<KvHeads, Groups, T> = context
-            .main
-            .begin(total.view())
-            .fetch::<m![{ Symbol<T> }, Rows % 8], m![1 # 8]>()
-            .collect::<m![{ Symbol<T> }, Rows % 8], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Add, 1.0f32)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        context
-            .main
-            .begin(mass.view())
-            .fetch::<m![{ Symbol<T> }, Rows % 8], m![1 # 8]>()
-            .collect::<m![{ Symbol<T> }, Rows % 8], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_unary(FpUnaryOp::Log)
-            .vector_fp_binary(FpBinaryOp::AddF, &held)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit_view(running.group_mut());
-        let kept: Running<KvHeads, Groups, T> = context
-            .main
-            .begin(mass.view())
-            .fetch::<m![{ Symbol<T> }, Rows % 8], m![1 # 8]>()
-            .collect::<m![{ Symbol<T> }, Rows % 8], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_unary(FpUnaryOp::Log)
-            .vector_fp_unary(FpUnaryOp::NegExp)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+            .forward(context, running.group());
+        let mass: Running<KvHeads, Groups, T> =
+            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, ()| x.plain().plus(1.0f32))
+                .forward(context, (total.view(), ()));
+        ZipWith::<DmTensor<f32, _, _, _, m![{ Symbol<T> }, Rows % 8, 1 # 8]>>::eights(
+            Main,
+            |x, held| x.plain().first().ln().add(held).pad(),
+        )
+        .forward(context, (mass.view(), &held, running.group_mut()));
+        let kept: Running<KvHeads, Groups, T> =
+            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, ()| {
+                x.plain().first().ln().neg_exp().pad()
+            })
+            .forward(context, (mass.view(), ()));
         #[unroll]
         for t in 0..T::SIZE {
             let kept = Module::forward(

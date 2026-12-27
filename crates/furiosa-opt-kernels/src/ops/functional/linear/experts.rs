@@ -9,6 +9,8 @@ use crate::Module;
 use crate::ops::functional::linear::{Affine, Linear};
 use crate::ops::functional::normalization::{Chunk, FeatureSlices};
 use crate::ops::functional::scalar;
+use crate::ops::method::Main;
+use crate::ops::primitives::{Map, ZipWith};
 use crate::tensor::axis::SixtyFour;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::parallel::Chip;
@@ -47,53 +49,32 @@ impl<I: AxisName, Out: AxisName, const N: usize, C: M> Experts<I, Out, N, C> {
     ) -> (Slots<i32, R, K, C>, Slots<i32, R, K, C>) {
         use BitReq::{Ignore, Zero};
         type Each<D, R, K, C> = DmTensor<D, C, Cluster, m![1 # 256], m![R, K, 1 # 2]>;
+        /// One value a packet, so no count of rows or selections has to fill one.
+        type Packets<D, R, K, C> = DmTensor<D, C, Cluster, m![1 # 256], m![R, K, 1 # 8]>;
         let first: DmTensor<i32, C, Cluster, m![1 # 256], m![1 # 8]> =
             self.first.to_dm(&mut device.tdma);
         let first = scalar::register(device, &first);
         let indices: Each<i32, R, K, C> = indices.to_dm(&mut device.tdma);
-        let local: Each<i32, R, K, C> = device
-            .main
-            .begin(indices.view())
-            .fetch::<m![R, K], m![1 # 2]>()
-            .collect::<m![R, K], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxp, &first)
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit();
-        let index: Each<i32, R, K, C> = device
-            .main
-            .begin(local.view())
-            .fetch::<m![R, K], m![1 # 2]>()
-            .collect::<m![R, K], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpI32::Max, 0)
-            .vector_clip(ClipBinaryOpI32::Min, N as i32 - 1)
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit();
-        let mask: Each<i32, R, K, C> = device
-            .main
-            .begin(local.view())
-            .fetch::<m![R, K], m![1 # 2]>()
-            .collect::<m![R, K], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
+        let local = ZipWith::<Packets<i32, R, K, C>>::on(Main, |x, first| x.sub(first))
+            .forward(device, (indices.view(), &first));
+        let index = Map::<Packets<i32, R, K, C>>::on(Main, |x| x.max(0).min(N as i32 - 1))
+            .forward(device, local.view());
+        let mask = Map::<Packets<i32, R, K, C>>::tagged(
+            Main,
+            [
                 Cmp::Less(0),
                 Cmp::Greater(N as i32 - 1),
                 Cmp::False,
                 Cmp::False,
-            ]))
-            .vector_logic(LogicBinaryOpI32::BitAnd, 0)
-            .vector_logic(
-                LogicBinaryOpI32::BitOr,
-                Branched::imm(TagGuard::matches([Zero, Zero, Ignore, Ignore]), -1),
-            )
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit();
+            ],
+            |x| {
+                x.and(0).or(Branched::imm(
+                    TagGuard::matches([Zero, Zero, Ignore, Ignore]),
+                    -1,
+                ))
+            },
+        )
+        .forward(device, local.view());
         (
             index.to_hbm(&mut device.tdma),
             mask.to_hbm(&mut device.tdma),
@@ -141,18 +122,12 @@ impl<I: AxisName, Out: AxisName, const N: usize, C: M> Experts<I, Out, N, C> {
                     .tile::<m![R], 1, m![R = 1 # R, K, 1 # 2]>(r)
                     .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, 1 # 2]>(k)
                     .to_hbm_view(&mut device.tdma, keep.view_mut());
-                let keep: DmTensor<i32, C, Cluster, m![256], m![1 # 2]> =
-                    keep.to_dm(&mut device.tdma);
+                let keep: DmTensor<i32, C, Cluster, m![256], m![1 # 8]> =
+                    keep.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
                 // SAFETY: every slice holds the mask; only the slice label changes.
-                let keep: DmTensor<i32, C, Cluster, FeatureSlices<Out>, m![1 # 2]> =
+                let keep: DmTensor<i32, C, Cluster, FeatureSlices<Out>, m![1 # 8]> =
                     unsafe { keep.reshape() };
-                // A collect from one word fills every lane of the packet with it.
-                let keep: VrfTensor<i32, C, Cluster, FeatureSlices<Out>, m![1 # 8]> = device
-                    .sub
-                    .begin(keep.view())
-                    .fetch::<m![1], m![1 # 2]>()
-                    .collect::<m![1], m![1 # 8]>()
-                    .to_vrf();
+                let keep = scalar::register(device, &keep);
                 let first: DmTensor<f32, C, Cluster, FeatureSlices<Out>, m![Out % ({ Cs<Out> })]> =
                     first.to_dm(&mut device.tdma);
                 // The mask keeps the sum or clears it between two sign flips, so a cleared row is
@@ -163,24 +138,17 @@ impl<I: AxisName, Out: AxisName, const N: usize, C: M> Experts<I, Out, N, C> {
                     Cluster,
                     FeatureSlices<Out>,
                     m![Out % ({ Cs<Out> })],
-                > = device
-                    .main
-                    .begin(first.view())
-                    .fetch::<m![Out % ({ Cs<Out> }) / 8], m![Out % 8]>()
-                    .collect::<m![Out % ({ Cs<Out> }) / 8], m![Out % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_reinterpret::<i32>()
-                    .vector_logic(LogicBinaryOpI32::BitXor, i32::MIN)
-                    .vector_logic(LogicBinaryOpI32::BitAnd, &keep)
-                    .vector_reinterpret::<f32>()
-                    .vector_narrow_split::<m![Out % ({ Cs<Out> }) / 4], m![Out % 4]>()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), -1_f32)
-                    .vector_widen_concat::<m![Out % ({ Cs<Out> }) / 8], m![Out % 8]>()
-                    .vector_final()
-                    .cast::<bf16, m![Out % 8 # 16]>()
-                    .commit_trim::<m![Out % 8]>()
-                    .commit();
+                > = ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, keep| {
+                    x.plain()
+                        .bits()
+                        .xor(i32::MIN)
+                        .and(keep)
+                        .floats()
+                        .narrow()
+                        .mul(-1_f32)
+                        .widen()
+                })
+                .forward(device, (first.view(), &keep));
                 rounded.view().to_hbm_view(
                     &mut device.tdma,
                     output

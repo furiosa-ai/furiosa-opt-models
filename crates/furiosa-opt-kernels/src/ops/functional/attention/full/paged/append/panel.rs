@@ -1,5 +1,7 @@
 use super::*;
 use crate::Module;
+use crate::ops::method::Main;
+use crate::ops::primitives::{Map, ZipWith};
 use furiosa_opt_std::prelude;
 
 /// Softmax over one row of `K` F32 scores: the probabilities and the row's log-sum-exp.
@@ -43,20 +45,14 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName>
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![Rows % 8, { Symbol<K> }],
-        > = context
-            .main
-            .begin(scores.clone())
-            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
-            .vector_narrow_split::<m![Rows % 8, { Symbol<K> } / 4], m![{ Symbol<K> } % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(state::PRESENT, &maximum))
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_widen_concat::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_final()
-            .commit_trim::<m![{ Symbol<K> } % 8]>()
-            .commit();
+        > = ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, maximum| {
+            x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
+                .narrow()
+                .sub(Branched::rf(state::PRESENT, maximum))
+                .exp()
+                .widen()
+        })
+        .forward(context, (scores.clone(), &maximum));
         let total: Local<KvHeads, Groups> = context
             .main
             .begin(exponent.view())
@@ -77,20 +73,13 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName>
             ((total.view(), &maximum), lse.view_mut()),
         );
         let divisor = Module::forward(&state::Operand, &mut *context, total.view());
-        context
-            .main
-            .begin(exponent.view())
-            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % 8, { Symbol<K> } / 4], m![{ Symbol<K> } % 4]>()
-            .vector_fp_div(&divisor)
-            .vector_widen_concat::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_final()
-            .cast::<bf16, m![{ Symbol<K> } % 8 # 16]>()
-            .commit_trim::<m![{ Symbol<K> } % 8]>()
-            .commit_view(probabilities.view_mut());
+        ZipWith::<DmTensor<bf16, _, _, _, m![Rows % 8, { Symbol<K> }]>>::on(Main, |x, divisor| {
+            x.div(divisor)
+        })
+        .forward(
+            context,
+            (exponent.view(), &divisor, probabilities.view_mut()),
+        );
         (probabilities, lse)
     }
 }
@@ -169,44 +158,34 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName>
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![Rows % 8, { Symbol<K> }],
-        > = context
-            .main
-            .begin(mask.tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Rows % 8, { Symbol<K> }]>(t))
-            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .fetch_cast::<i32>()
-            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Equal(0i32),
-                Cmp::False,
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_log(&mut context.sub);
-        context
-            .main
-            .begin(
+        > = Map::<VrfTensor<i4, _, _, _, _>>::tags([
+            Cmp::Equal(0i32),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ])
+        .forward(
+            context,
+            mask.tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Rows % 8, { Symbol<K> }]>(t),
+        );
+        ZipWith::<DmTensor<f32, _, _, _, m![Rows % 8, { Symbol<K> }]>>::eights(
+            Main,
+            |x, visible| {
+                x.tagged(visible)
+                    .and(Branched::imm(state::PRESENT, 0.0f32))
+                    .plus(Branched::imm(state::PRESENT, f32::NEG_INFINITY))
+            },
+        )
+        .forward(
+            context,
+            (
                 scores.tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Rows % 8, { Symbol<K> }]>(t),
-            )
-            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_init()
-            .vector_tagged(&visible)
-            .vector_logic(
-                LogicBinaryOpF32::BitAnd,
-                Branched::imm(state::PRESENT, 0.0f32),
-            )
-            .vector_clip(
-                ClipBinaryOpF32::Add,
-                Branched::imm(state::PRESENT, f32::NEG_INFINITY),
-            )
-            .vector_final()
-            .commit_trim::<m![{ Symbol<K> } % 8]>()
-            .commit_view(
+                &visible,
                 output
                     .view_mut()
                     .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Rows % 8, { Symbol<K> }]>(t),
-            );
+            ),
+        );
     }
 }
 
@@ -412,20 +391,13 @@ impl<
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![Rows % 8, { Symbol<K> }],
-        > = context
-            .main
-            .begin(Self::prefix(mask, t))
-            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .fetch_cast::<i32>()
-            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Equal(0i32),
-                Cmp::False,
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_log(&mut context.sub);
+        > = Map::<VrfTensor<i4, _, _, _, _>>::tags([
+            Cmp::Equal(0i32),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ])
+        .forward(context, Self::prefix(mask, t));
         // Both passes mask the scores as they read them: a masked key's zero less infinity is −∞.
         let top: Scalar<KvHeads, Groups> = context
             .main
@@ -447,35 +419,31 @@ impl<
             .vector_widen_pad::<m![1 # 8]>()
             .vector_final()
             .to_vrf(&mut context.sub);
-        context
-            .main
-            .begin(Self::prefix(scores, t))
-            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_init()
-            .vector_tagged(&visible)
-            .vector_logic(
-                LogicBinaryOpF32::BitAnd,
-                Branched::imm(state::PRESENT, 0.0f32),
-            )
-            .vector_narrow_split::<m![Rows % 8, { Symbol<K> } / 4], m![{ Symbol<K> } % 4]>()
-            .vector_fp_binary(
-                FpBinaryOp::SubF,
-                Branched::imm(state::PRESENT, f32::INFINITY).rf(ADMITTED, &top),
-            )
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_widen_concat::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_final()
-            .cast::<bf16, m![{ Symbol<K> } % 8 # 16]>()
-            .commit_trim::<m![{ Symbol<K> } % 8]>()
-            .commit_view(unsafe {
-                exponent.view_mut()
-                .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Rows % 8, { Symbol<W> }]>(t)
-                .tile::<m![{ Symbol<W> }], KEYS,
-                    m![{ TileSlot<T> }, Rows % 8, { Symbol<W> } = { KEYS } #{!} ({ Symbol<W> })]>(0)
-                .reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
-                    m![{ TileSlot<T> }, Rows % 8, { Symbol<K> } #{!} ({ Symbol<W> })]>()
-            });
+        ZipWith::<DmTensor<bf16, _, _, _, m![Rows % 8, { Symbol<K> }]>>::eights(
+            Main,
+            |x,
+            (visible, top)| x
+                .tagged(visible)
+                .and(Branched::imm(state::PRESENT, 0.0f32))
+                .narrow()
+                .sub(Branched::imm(state::PRESENT, f32::INFINITY).rf(ADMITTED, top))
+                .exp()
+                .widen(),
+        )
+        .forward(
+            context,
+            (
+                Self::prefix(scores, t),
+                (&visible, &top),
+                unsafe {
+                    exponent
+                        .view_mut()
+                        .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Rows % 8, { Symbol<W> }]>(t)
+                        .tile::<m![{ Symbol<W> }], KEYS, m![{ TileSlot<T> }, Rows % 8, { Symbol<W> } = { KEYS } #{!} ({ Symbol<W> })]>(0)
+                        .reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![{ TileSlot<T> }, Rows % 8, { Symbol<K> } #{!} ({ Symbol<W> })]>()
+                },
+            ),
+        );
         Module::forward(
             &Total::<K>(PhantomData),
             &mut *context,
@@ -623,21 +591,21 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName, O: M>
         ),
     ) {
         type Row<T, K> = m![{ TileOf<T> }, Rows % 8, { Symbol<K> }];
-        context
-            .main
-            .begin(scores.tile::<m![{ Symbol<T> }], 1, Row<T, K>>(t))
-            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
-            .vector_narrow_split::<m![Rows % 8, { Symbol<K> } / 4], m![{ Symbol<K> } % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(state::PRESENT, top))
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_widen_concat::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_final()
-            .cast::<bf16, m![{ Symbol<K> } % 8 # 16]>()
-            .commit_trim::<m![{ Symbol<K> } % 8]>()
-            .commit_view(exponent);
+        ZipWith::<DmTensor<bf16, _, _, _, m![Rows % 8, { Symbol<K> }]>>::eights(Main, |x, top| {
+            x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
+                .narrow()
+                .sub(Branched::rf(state::PRESENT, top))
+                .exp()
+                .widen()
+        })
+        .forward(
+            context,
+            (
+                scores.tile::<m![{ Symbol<T> }], 1, Row<T, K>>(t),
+                top,
+                exponent,
+            ),
+        );
     }
 }
 
@@ -666,20 +634,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Q: M, L: M>
             DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, L>,
         ),
     ) {
-        context
-            .main
-            .begin(total)
-            .fetch::<m![Rows % 8], m![1 # 8]>()
-            .collect::<m![Rows % 8], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_unary(FpUnaryOp::Log)
-            .vector_fp_binary(FpBinaryOp::AddF, top)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit_view(lse);
+        ZipWith::<DmTensor<f32, _, _, _, m![Rows % 8, 1 # 8]>>::eights(Main, |x, top| {
+            x.plain().first().ln().add(top).pad()
+        })
+        .forward(context, (total, top, lse));
     }
 }
 

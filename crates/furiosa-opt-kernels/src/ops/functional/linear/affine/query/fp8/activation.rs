@@ -1,5 +1,8 @@
 use super::*;
+use crate::Module;
 use crate::ops::functional::vector::Quantization;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::{Contramap, Prefix};
 use core::marker::PhantomData;
 
 pub(super) type InDm<Hidden, G> =
@@ -43,13 +46,8 @@ impl<'a, Hidden: AxisName, G: Group> Module<(&'a InDm<Hidden, G>, usize)> for Qu
                 .view()
                 .reshape::<Chip, m![2], m![4, Hidden / 64], m![G, Tile]>()
         };
-        let scale: VrfTensor<f32, Chip, m![2], m![4, Hidden / 64], m![G, Tile]> = context
-            .sub
-            .begin(broadcast)
-            .fetch::<m![G, Tile / 8], m![Tile % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![G, Tile / 8], m![Tile % 8]>()
-            .to_vrf();
+        let scale: VrfTensor<f32, Chip, m![2], m![4, Hidden / 64], m![G, Tile]> =
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, broadcast);
         let mut quantized = Input::<Hidden, G>::new();
         let coded = Rows::<Hidden, G>::rows(&mut context.main, input.view(), &scale);
         if const { G::SIZE == 1 } {
@@ -105,15 +103,11 @@ impl<'a, Hidden: AxisName, G: Group, Heads: AxisName> Module<(&'a Input<Hidden, 
                 .view()
                 .reshape::<Chip, Cluster<Heads>, Slice<Hidden, Heads>, m![G, Tile, Hidden % 64]>()
         };
-        let fetched = context
-            .sub
-            .begin(input)
-            .fetch::<m![Tile % 8, G, Tile / 8, Hidden % 64 / 32], m![Hidden % 32]>()
-            .collect::<m![Tile % 8, G, Tile / 8, Hidden % 64 / 32], m![Hidden % 32]>();
+        let fill = Contramap::<Self::Output, Direct<Sub>>::new();
         if const { G::SIZE == 1 } {
-            fetched.to_trf_prefix::<m![G, Tile / 8], _, _>(groups)
+            fill.forward(context, (input, Prefix::<m![G, Tile / 8]>::new(groups)))
         } else {
-            fetched.to_trf()
+            fill.forward(context, input)
         }
     }
 }

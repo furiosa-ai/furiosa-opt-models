@@ -1,5 +1,7 @@
 //! Query-key scores and their peaks.
 
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use furiosa_opt_std::prelude::*;
 
 use super::*;
@@ -19,22 +21,14 @@ impl<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName, H
         device: &mut Device,
         (queries, block): (&Queried<Chips, QAxis, KvHeads, Groups, Head>, usize),
     ) -> Self::Output {
-        device
-        .sub
-        .begin(
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(
+            device,
             queries
                 .view()
-                .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockRows<QAxis, KvHeads, Groups, Head>>(block),
+                .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockRows<QAxis, KvHeads, Groups, Head>>(
+                    block,
+                ),
         )
-        .fetch::<
-            m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, Head / 16],
-            m![Head % 16],
-        >()
-        .collect::<
-            m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, Head / 16],
-            m![Head % 16],
-        >()
-        .to_trf()
     }
 }
 

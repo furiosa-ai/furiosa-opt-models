@@ -2,7 +2,10 @@
 //! token-scale maxima and the projection's partial sums cross clusters.
 
 use super::*;
+use crate::Module;
 use crate::ops::functional::vector;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::tensor::form::fp8::Channel;
 
 pub type Stored<Hidden, QWidth> = super::Stored<Hidden, QWidth, Channel, bf16>;
@@ -70,12 +73,7 @@ pub(crate) fn quantize<Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>(
         Cluster<QWidth>,
         RowWise<Hidden, QWidth, Capacity>,
         m![Capacity % (Capacity / 4)],
-    > = device
-        .sub
-        .begin(broadcast)
-        .fetch::<m![Capacity % (Capacity / 4) / 8], m![Capacity % 8]>()
-        .collect::<m![Capacity % (Capacity / 4) / 8], m![Capacity % 8]>()
-        .to_vrf();
+    > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, broadcast);
     let mut codes = Source::<Hidden, QWidth, Capacity>::new();
     quantize::Quarter::<Hidden, QWidth, Capacity>::rows(&mut device.main, input.view(), &factor)
         .commit_prefix::<m![Capacity % (Capacity / 4)], _, _>(

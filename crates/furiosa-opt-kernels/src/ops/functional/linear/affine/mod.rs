@@ -4,6 +4,8 @@ use crate::Module;
 use crate::ops::functional::index::gather;
 use crate::ops::functional::normalization;
 use crate::ops::functional::normalization::{Cluster, FeatureSlices};
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, ZipWith};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -156,12 +158,8 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
                     Cluster,
                     FeatureSlices<In>,
                     m![In % ({ Chunk<In> })],
-                > = device
-                    .sub
-                    .begin(weight.view())
-                    .fetch::<m![In % ({ Chunk<In> }) / 8], m![In % 8]>()
-                    .collect::<m![In % ({ Chunk<In> }) / 8], m![In % 8]>()
-                    .to_vrf();
+                > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                    .forward(device, weight.view());
                 let sums: Sums<Rows> = device
                     .main
                     .begin(input.view())
@@ -193,25 +191,14 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
                     let bias = unsafe { self.bias[index].view().reshape::<m![1], m![1 # 4]>() };
                     let bias: DmTensor<f32, m![1], Cluster, m![256], m![1 # 8]> =
                         bias.to_dm(&mut device.tdma);
-                    let bias: VrfTensor<f32, m![1], Cluster, m![256], m![1 # 8]> = device
-                        .sub
-                        .begin(bias.view())
-                        .fetch::<m![1], m![1 # 8]>()
-                        .collect::<m![1], m![1 # 8]>()
-                        .to_vrf();
-                    let biased: Sums<Rows> = device
-                        .main
-                        .begin(sums.view())
-                        .fetch::<m![Rows], m![1 # 8]>()
-                        .collect::<m![Rows], m![1 # 8]>()
-                        .vector_init()
-                        .vector_intra_slice_tag(TagMode::Zero)
-                        .vector_narrow_trim::<m![1 # 4]>()
-                        .vector_fp_binary(FpBinaryOp::AddF, &bias)
-                        .vector_widen_pad::<m![1 # 8]>()
-                        .vector_final()
-                        .commit_trim::<m![1 # 8]>()
-                        .commit();
+                    let bias: VrfTensor<f32, m![1], Cluster, m![256], m![1 # 8]> =
+                        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                            .forward(device, bias.view());
+                    let biased: Sums<Rows> =
+                        ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, bias| {
+                            x.plain().first().add(bias).pad()
+                        })
+                        .forward(device, (sums.view(), &bias));
                     store(device, biased, column);
                 } else {
                     store(device, sums, column);

@@ -612,7 +612,7 @@ impl Run {
         self.count
     }
 
-    pub(crate) fn begin(&self) -> usize {
+    pub(crate) fn start(&self) -> usize {
         self.begin.unpack(self.word)
     }
 }
@@ -771,7 +771,7 @@ mod tests {
                 for r in 0..count {
                     let record = Record(word(chunk, 1 + begins + slot + r));
                     let within = record.within();
-                    let fields = [record.first(), record.preceding(), within.begin()];
+                    let fields = [record.first(), record.preceding(), within.start()];
                     let [first, preceding, begin] = fields;
                     let cut = (0..TilePair::SIZE).map(|t| record.cut(t) << t).sum();
                     records.push((
@@ -797,7 +797,7 @@ mod tests {
                 runs.narrow(),
                 runs.partial(),
             ];
-            chunks.push((records, runs.map(|run| [run.begin(), run.count()])));
+            chunks.push((records, runs.map(|run| [run.start(), run.count()])));
         }
         chunks
     }

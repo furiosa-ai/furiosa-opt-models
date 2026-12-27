@@ -1,4 +1,7 @@
 use super::*;
+use crate::Module;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Map, ZipWith};
 
 /// Keys and values as the pool stores them, and the schedule that fits their fetch rate.
 pub trait ItemKvScalar: MaterializableScalar + FetchCast<f32> {
@@ -160,33 +163,16 @@ impl ItemKvScalar for bf16 {
         S,
         m![1, KvHeads % ({ Local<KvHeads> }), Head / 32, T, Head % 32],
     > {
-        context
-            .main
-            .begin(vals)
-            .fetch::<
-                m![T, KvHeads % ({ Local<KvHeads> }), Head / 32, Head % 32 / 8],
-                m![Head % 8],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![T, KvHeads % ({ Local<KvHeads> }), Head / 32, Head % 32 / 8],
-                m![Head % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
+        ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, ()| {
+            x.compared([
                 Cmp::Less(f32::INFINITY),
                 Cmp::Greater(f32::NEG_INFINITY),
                 Cmp::False,
                 Cmp::False,
-            ]))
-            .vector_logic(
-                LogicBinaryOpF32::BitAnd,
-                Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32),
-            )
-            .vector_final()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit()
+            ])
+            .and(Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32))
+        })
+        .forward(context, (vals, ()))
     }
 
     fn score_slot_keys<
@@ -475,38 +461,20 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         let operand = |context: &mut Device,
                        local: &Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>|
          -> Self::ItemVrf<S, f32, m![{ R }, 1 # 8], Chips> {
-            context
-                .sub
-                .begin(local.view())
-                .fetch::<R, m![1 # 8]>()
-                .collect::<R, m![1 # 8]>()
-                .to_vrf()
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, local.view())
         };
         // The slots each row sees, as tags: those whose key position is below its limit.
-        let distance: Self::ItemDm<S, i32, Keys, Chips> = context
-            .main
-            .begin(keys.view())
-            .fetch::<U, m![T % 8]>()
-            .collect::<U, m![T % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxp, limit)
-            .vector_final()
-            .commit_trim::<m![T % 8]>()
-            .commit();
-        let present: Self::ItemVrf<S, i4, m![{ R }, T], Chips> = context
-            .main
-            .begin(distance.view())
-            .fetch::<m![{ R }, T / 8], m![T % 8]>()
-            .collect::<m![{ R }, T / 8], m![T % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
+        let distance: Self::ItemDm<S, i32, Keys, Chips> =
+            ZipWith::<DmTensor<i32, _, _, _, _>>::on(Main, |x, limit| x.sub(limit))
+                .forward(context, (keys.view(), limit));
+        let present: Self::ItemVrf<S, i4, m![{ R }, T], Chips> =
+            Map::<VrfTensor<i4, _, _, _, _>>::tags([
                 Cmp::Less(0),
                 Cmp::False,
                 Cmp::False,
                 Cmp::False,
-            ]))
-            .vector_log(&mut context.sub);
+            ])
+            .forward(context, distance.view());
         let lanes: TrfTensor<
             bf16,
             Chips,
@@ -514,12 +482,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             S,
             L,
             m![KvHeads % ({ Local<KvHeads> }), Head],
-        > = context
-            .sub
-            .begin(heads.view())
-            .fetch::<m![{ L }, KvHeads % ({ Local<KvHeads> }), Head / 16], m![Head % 16]>()
-            .collect::<m![{ L }, KvHeads % ({ Local<KvHeads> }), Head / 16], m![Head % 16]>()
-            .to_trf();
+        > = Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+            .forward(context, heads.view());
         // Every row's scores over each slice's first `units` eight-slot units, from one key
         // stream; later slots keep any bits.
         let mut raw = <Self::ItemDm<S, f32, m![T / 8, { R }, T % 8], Chips>>::new();
@@ -569,25 +533,16 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         let top = operand(context, &top);
         // Unnormalized probabilities, so each row's largest is exactly one in bf16; a masked
         // key's zero less infinity is negative infinity, whose probability is zero.
-        let probabilities: Self::ItemDm<S, bf16, m![{ R }, T], Chips> = context
-            .main
-            .begin(raw.view())
-            .fetch::<m![{ R }, T / 8], m![T % 8]>()
-            .collect::<m![{ R }, T / 8], m![T % 8]>()
-            .vector_init()
-            .vector_tagged(&present)
-            .vector_logic(LogicBinaryOpF32::BitAnd, Branched::imm(CLEARED, 0.0f32))
-            .vector_narrow_split::<m![{ R }, T / 4], m![T % 4]>()
-            .vector_fp_binary(
-                FpBinaryOp::SubF,
-                Branched::imm(CLEARED, f32::INFINITY).rf(ADMITTED, &top),
-            )
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_widen_concat::<m![{ R }, T / 8], m![T % 8]>()
-            .vector_final()
-            .cast::<bf16, m![T % 8 # 16]>()
-            .commit_trim::<m![T % 8]>()
-            .commit();
+        let probabilities: Self::ItemDm<S, bf16, m![{ R }, T], Chips> =
+            ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, (present, top)| {
+                x.tagged(present)
+                    .and(Branched::imm(CLEARED, 0.0f32))
+                    .narrow()
+                    .sub(Branched::imm(CLEARED, f32::INFINITY).rf(ADMITTED, top))
+                    .exp()
+                    .widen()
+            })
+            .forward(context, (raw.view(), (&present, &top)));
         // Each row's mass over its group, the rounded probabilities summed so the weights
         // divide to one; an empty row's mass is the epsilon, so its output is zero.
         let local: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> = context
@@ -614,12 +569,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             S,
             L,
             m![KvHeads % ({ Local<KvHeads> }), T],
-        > = context
-            .sub
-            .begin(probabilities.view())
-            .fetch::<m![{ L }, KvHeads % ({ Local<KvHeads> }), T / 16], m![T % 16]>()
-            .collect::<m![{ L }, KvHeads % ({ Local<KvHeads> }), T / 16], m![T % 16]>()
-            .to_trf();
+        > = Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+            .forward(context, probabilities.view());
         // Each row's attention in f32 on every slice of its group: the scored units' values
         // weighted by every lane, reduced over the group and divided by the mass in one pass.
         let output: Self::ItemDm<S, f32, m![{ R }, Head], Chips> = context
@@ -660,20 +611,16 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             .vector_final()
             .commit_trim::<m![Head % 8]>()
             .commit();
-        context
-            .main
-            .begin(output.view())
-            .fetch::<m![{ R }, Head / 8], m![Head % 8]>()
-            .collect::<m![{ R }, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_final()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit_view(
-                rounded
-                    .view_mut()
-                    .tile::<m![Waves % 2], 1, m![1 #{!} 2, { R }, Head]>(wave % 2),
+        ZipWith::<DmTensor<bf16, _, _, _, m![{ R }, Head]>>::eights(Main, |x, ()| x.plain())
+            .forward(
+                context,
+                (
+                    output.view(),
+                    (),
+                    rounded
+                        .view_mut()
+                        .tile::<m![Waves % 2], 1, m![1 #{!} 2, { R }, Head]>(wave % 2),
+                ),
             );
         (output, mass, top)
     }

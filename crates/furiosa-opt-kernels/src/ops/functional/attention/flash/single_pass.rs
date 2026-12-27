@@ -14,6 +14,8 @@
 //! - A call names its live keys, a prefix of the spans' keys; a last span whose live keys fit its
 //!   first half takes that half alone, 32 keys a slice.
 
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Turn, ZipWith};
 use furiosa_opt_std::prelude::*;
 
 use super::{Duo, Head, KeyCount, Queries, Rows, Scattered, Span, TailRows, Term, Tokens, Visible};
@@ -628,12 +630,7 @@ impl<
                     ones.reshape::<Chips, Cluster, QuerySlices, m![Rows % 16, [1 # 8] # Channel]>()
                 };
                 let total: VrfTensor<f32, Chips, Cluster, QuerySlices, m![Rows % 16, 1 # 8]> =
-                    device
-                        .sub
-                        .begin(mass)
-                        .fetch::<m![Rows % 16], m![1 # 8]>()
-                        .collect::<m![Rows % 16], m![1 # 8]>()
-                        .to_vrf();
+                    Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, mass);
                 let values = sum
                     .view()
                     .tile::<m![Channel], { Head::SIZE }, m![Rows % 16, Channel = 128 # Channel]>(0);
@@ -641,20 +638,8 @@ impl<
                 let values = unsafe {
                     values.reshape::<Chips, Cluster, QuerySlices, m![Rows % 16, Head # Channel]>()
                 };
-                device
-                    .main
-                    .begin(values)
-                    .fetch::<m![Rows % 16, Head / 8], m![Head % 8]>()
-                    .collect::<m![Rows % 16, Head / 8], m![Head % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![Rows % 16, Head / 4], m![Head % 4]>()
-                    .vector_fp_div(&total)
-                    .vector_widen_concat::<m![Rows % 16, Head / 8], m![Head % 8]>()
-                    .vector_final()
-                    .cast::<bf16, m![Head % 8 # 16]>()
-                    .commit_trim::<m![Head % 8]>()
-                    .commit()
+                ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Main, |x, total| x.div(total))
+                    .forward(device, (values, &total))
             };
             (finished, sum)
         };
@@ -923,26 +908,10 @@ impl<Chips: M> Module<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)>
         let values = {
             let scores = scores;
             let operand = Operand.forward(device, &top);
-            device
-                .sub
-                .begin(scores.view())
-                .fetch::<m![Rows % 512, Span % 64 / 16], m![Span % 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![Rows % 512, Span % 64 / 8], m![Span % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Rows % 512, Span % 64 / 4], m![Span % 4]>()
-                .vector_fp_ternary_with_mode(
-                    FpTernaryOp::FmaF,
-                    TernaryArgMode::Mode021,
-                    (&operand, -scale),
-                )
-                .vector_fp_unary(FpUnaryOp::NegExp)
-                .vector_widen_concat::<m![Rows % 512, Span % 64 / 8], m![Span % 8]>()
-                .vector_final()
-                .cast::<bf16, m![Span % 8 # 16]>()
-                .commit_trim::<m![Span % 8]>()
-                .commit()
+            ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Sub, |x, (operand, scale)| {
+                x.fma_neg_scale(operand, scale).neg_exp()
+            })
+            .forward(device, (scores.view(), (&operand, scale)))
         };
         (
             Weights { values },
@@ -1006,12 +975,7 @@ impl<Chips: M> Module<&Peak<Chips>> for Operand {
     type Output = Top<Chips>;
 
     fn forward(&self, device: &mut Device, peak: &Peak<Chips>) -> Self::Output {
-        device
-            .sub
-            .begin(peak.view())
-            .fetch::<m![Rows % 512 / 8], m![Rows % 8]>()
-            .collect::<m![Rows % 512 / 8], m![Rows % 8]>()
-            .to_vrf()
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, peak.view())
     }
 }
 
@@ -1043,14 +1007,13 @@ impl<Chips: M> Module<(&Key<Chips>, &mut Transposed<Chips>)> for Transpose {
         device: &mut Device,
         (value, transposed): (&Key<Chips>, &mut Transposed<Chips>),
     ) {
-        device
-            .sub
-            .begin(value.view())
-            .fetch::<m![Head / 16, Span % 64], m![Head % 16]>()
-            .collect::<m![Head / 16, Span % 64], m![Head % 16]>()
-            .transpose::<m![Head / 16, Span % 64 / 4, Head % 16], m![Span % 4 # 16]>()
-            .commit_trim::<m![Span % 4]>()
-            .commit_view({
+        Contramap::<
+            DmTensor<_, _, _, _, m![Head, Span % 64]>,
+            Turn<m![1], m![Head], m![Span % 64], Sub>,
+        >::new()
+        .forward(
+            device,
+            (value.view(), {
                 let channels = transposed
                     .view_mut()
                     .tile::<m![Channel], { Head::SIZE }, m![Channel = 128 #{!} Channel, Span % 64]>(
@@ -1060,7 +1023,8 @@ impl<Chips: M> Module<(&Key<Chips>, &mut Transposed<Chips>)> for Transpose {
                 unsafe {
                     channels.reshape::<Chips, Cluster, Slices, m![Head #{!} Channel, Span % 64]>()
                 }
-            });
+            }),
+        );
     }
 }
 
@@ -1089,21 +1053,9 @@ impl<Chips: M, Spans: AxisName> Module<(&Key<Chips>, &Visible<Spans, Chips>, usi
             .fetch_cast::<f32>()
             .collect::<m![Span % 64 / 8], m![Span % 8]>()
             .to_vrf();
-        let kept: Key<Chips> = device
-            .sub
-            .begin(value.view())
-            .fetch::<m![Span % 64, Head / 16], m![Head % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Span % 64, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Span % 64, Head / 4], m![Head % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &keep)
-            .vector_widen_concat::<m![Span % 64, Head / 8], m![Head % 8]>()
-            .vector_final()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit();
+        let kept: Key<Chips> =
+            ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Sub, |x, keep| x.mul(keep))
+                .forward(device, (value.view(), &keep));
         (kept, seen)
     }
 }

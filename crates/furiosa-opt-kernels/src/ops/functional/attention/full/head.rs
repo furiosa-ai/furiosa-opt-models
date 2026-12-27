@@ -4,6 +4,8 @@ use crate::Module;
 use crate::modules::generic::Either;
 use crate::ops::functional::normalization::span::kernel;
 use crate::ops::functional::normalization::{self, Root, Scaled};
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::specialize::normalization::whole;
 use crate::tensor::form::Weight;
 use crate::tensor::live::Live;
@@ -97,13 +99,8 @@ impl<Head: AxisName, L: M, K: M, C: M, P: M, const EPSILON: usize>
         let rows: DmTensor<bf16, Chip, C, P, m![{ T<L, K> }, Head]> = unsafe { rows.reshape() };
         // SAFETY: the retained parameter replicates the same head gain on all clusters and slices.
         let weight = unsafe { self.weight.view().reshape::<Chip, C, P, m![Head]>() };
-        let gain: VrfTensor<f32, Chip, C, P, m![Head]> = device
-            .sub
-            .begin(weight)
-            .fetch::<m![Head / 8], m![Head % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Head / 8], m![Head % 8]>()
-            .to_vrf();
+        let gain: VrfTensor<f32, Chip, C, P, m![Head]> =
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, weight);
         let variance: DmTensor<f32, Chip, C, P, m![{ T<L, K> }, 1 # 8]> = device
             .main
             .begin(rows.view())

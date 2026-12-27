@@ -10,6 +10,8 @@
 //! - A slice restores each weight tile once and contracts it with every live batch; the parts'
 //!   FP32 sums add before the output scale, once, as for one row.
 
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use core::marker::PhantomData;
 
 use crate::ops::functional::linear::decode::Coded;
@@ -249,14 +251,12 @@ where
                     rows: &DmTensor<bf16, Chip, Clusters<O>, Owners<I, O>, m![R, { Part<I> }]>,
                     batch: usize|
          -> Operand<I, O, R> {
-            device
-                .sub
-                .begin(rows.view().tile::<Index<R>, 1, m![
+            Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(
+                device,
+                rows.view().tile::<Index<R>, 1, m![
                     { Index<R> } = 1 # ({ Index<R> }), { Lanes<R> }, { Part<I> }
-                ]>(batch))
-                .fetch::<m![{ Lanes<R> }, { Part<I> } / 16], m![I % 16]>()
-                .collect::<m![{ Lanes<R> }, { Part<I> } / 16], m![I % 16]>()
-                .to_trf()
+                ]>(batch),
+            )
         };
         // Each slice's FP32 sums of one weight tile and one batch of lanes over its input part,
         // into the cells of `sums` the tile and batch own.

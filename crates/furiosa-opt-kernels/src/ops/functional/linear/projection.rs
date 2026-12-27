@@ -3,6 +3,8 @@
 use super::kernel::{Contraction, Tiling};
 use super::{Affine, Matrix};
 use crate::ops::functional::normalization::Spread;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::tensor::form::BlockScaled;
 use crate::tensor::live::Live;
 use crate::{Module, tensor::parallel::Chip};
@@ -27,57 +29,6 @@ pub(super) type Block<W> = Symbol<Rows<W>>;
 pub(super) type Slices<I, O> = m![O / ({ Block<O> }), 1 # 2, I / (I / 2)];
 pub(super) type Reduced<O> = m![O / ({ Block<O> }), 1 # 2, 1 # 2];
 type Elements<O> = m![O % ({ Block<O> }) = 4];
-
-/// One-row sums at stage `Stage` of their epilogue, after the reduction over the parts: `Rows`
-/// outputs of a slice, four lanes each.
-pub(super) type Summed<'l, Stage, X, O, Rows> = VectorTensor<
-    'l,
-    { Tu::Main },
-    Stage,
-    f32,
-    X,
-    Cluster,
-    Reduced<O>,
-    Rows,
-    m![1 # 4],
-    Fresh,
-    { stage::VeOrder::InterFirst },
-    stage::Standalone,
-    { stage::Way::Way4 },
->;
-
-/// A one-row projection's FP32 sums of `Rows` outputs a slice, added over the slices that hold
-/// the row's parts, scaled by their caller and rounded once.
-pub(super) struct Partials<O, Rows>(PhantomData<(O, Rows)>);
-
-impl<O: AxisName, Rows: M> Partials<O, Rows> {
-    /// Each slice's `partial` sums added over the row's parts, in four lanes for the scales.
-    pub(super) fn reduced<'l, X: M, S: M, E: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
-        partial: DmTensorView<'l, f32, X, Cluster, S, E>,
-    ) -> Summed<'l, stage::Narrow, X, O, Rows> {
-        main.begin(partial)
-            .fetch::<Rows, m![1 # 8]>()
-            .collect::<Rows, m![1 # 8]>()
-            .vector_init()
-            .vector_inter_slice_reduce::<Reduced<O>, Rows>(InterSliceReduceOpF32::Add)
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-    }
-
-    /// The `scaled` sums rounded once to `T`, a slice's outputs in one packet, as the stream a
-    /// caller commits.
-    pub(super) fn rounded<'l, T: MaterializableScalar, X: M>(
-        scaled: Summed<'l, stage::Fp, X, O, Rows>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, T, X, Cluster, Reduced<O>, m![1], Rows>
-    where
-        f32: CastEngineCast<T>,
-    {
-        Rounded::rounded::<T, _, _, _, _, m![1], m![1], Rows, _>(
-            scaled.vector_widen_pad::<m![1 # 8]>().vector_final(),
-        )
-    }
-}
 
 /// The tiling of a one-row projection: each slice keeps half a row's inputs for four output rows
 /// of its block; tile `at` is the four rows from row `at` of every block.
@@ -130,23 +81,16 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>
             input.to_dm(&mut device.tdma);
         let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> =
             unsafe { input.reshape() };
-        let input: TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> = device
-            .sub
-            .begin(input.view())
-            .fetch::<m![I % (I / 2) / 16], m![I % 16]>()
-            .collect::<m![I % (I / 2) / 16], m![I % 16]>()
-            .to_trf();
+        let input: TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> =
+            Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+                .forward(device, input.view());
         let mut output: DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
             DmTensor::new();
         for block in 0..(O::SIZE / 256) {
             let index = 4 * block;
             let tile = self.weight.tile::<OneRow<I, O>>(device, index);
-            Rounded::finish::<_, _, _, _, _, m![1], Elements<O>, _, _, _>(
-                Contraction::<I, O>::sums(device, &tile, &input)
-                    .vector_init()
-                    .vector_inter_slice_reduce::<Reduced<O>, m![{ Elements<O> }, 1]>(
-                        InterSliceReduceOpF32::Add,
-                    ),
+            Rounded::join::<_, _, Reduced<O>, _, _, m![1], Elements<O>, _, _>(
+                Contraction::<I, O>::sums(device, &tile, &input),
                 output
                     .view_mut()
                     .tile::<m![O % ({ Block<O> })], 4, m![{ Elements<O> } #{!} ({ Block<O> })]>(

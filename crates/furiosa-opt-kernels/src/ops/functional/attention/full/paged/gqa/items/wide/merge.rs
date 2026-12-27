@@ -9,48 +9,11 @@
 use super::*;
 use crate::Module;
 use crate::ops::functional::attention::softmax::merge::merge;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Map, ZipWith};
 
 /// A value a flit on slices `Slices`, `T` steps of them.
 type Values<Slices, T, Chips = Chip> = DmTensor<i32, Chips, m![1 # 2], Slices, m![{ T }, 1 # 8]>;
-/// A main-engine stream of [`Values`] at stage `S`.
-type Flits<'l, Slices, T, Chips = Chip, S = stage::Tag, Stash = Fresh> = VectorTensor<
-    'l,
-    { Tu::Main },
-    S,
-    i32,
-    Chips,
-    m![1 # 2],
-    Slices,
-    T,
-    m![1 # 8],
-    Stash,
-    { stage::VeOrder::IntraFirst },
->;
-
-/// Applies stages to every value of an input, from the tag stage on, and commits them.
-struct Map;
-
-impl<Slices: M, T: M, Chips: M, S: stage::Stage, Stash: StashState, F>
-    Module<(&Values<Slices, T, Chips>, F)> for Map
-where
-    F: for<'l> FnOnce(Flits<'l, Slices, T, Chips>) -> Flits<'l, Slices, T, Chips, S, Stash>,
-{
-    type Output = Values<Slices, T, Chips>;
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        (input, stages): (&Values<Slices, T, Chips>, F),
-    ) -> Values<Slices, T, Chips> {
-        let stream = context.main.begin(input.view()).fetch::<T, m![1 # 8]>();
-        let stream = stream.collect::<T, m![1 # 8]>().vector_init();
-        stages(stream.vector_intra_slice_tag(TagMode::Zero))
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit()
-    }
-}
-
 /// One value a job, or a job's input, every job on every slice.
 type Jobs<T, Chips = Chip> = Values<m![1 # 256], T, Chips>;
 
@@ -104,82 +67,34 @@ impl<
         let jobs = &items.jobs;
         let (firsts, counts, indices) = (rows(&jobs.firsts), rows(&jobs.counts), rows(&jobs.rows));
         // A job's inputs: its row's items when it has two or more; else it writes the spare row.
-        let merging = Module::forward(
-            &Map,
-            &mut *context,
-            (&counts, |stream| {
-                let stream = stream.vector_fxp(FxpBinaryOp::AddFxp, -1);
-                stream
-                    .vector_clip(ClipBinaryOpI32::Max, 0)
-                    .vector_clip(ClipBinaryOpI32::Min, 1)
-            }),
-        );
+        let merging = Map::<Jobs<m![Eight], Chips>>::on(Main, |x| x.add(-1).max(0).min(1))
+            .forward(context, counts.view());
         let operand = |context: &mut Device,
                        input: &Jobs<m![Eight], Chips>|
          -> VrfTensor<i32, Chips, m![1 # 2], m![1 # 256], m![Eight, 1 # 8]> {
-            context
-                .sub
-                .begin(input.view())
-                .fetch::<m![Eight], m![1 # 8]>()
-                .collect::<m![Eight], m![1 # 8]>()
-                .to_vrf()
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, input.view())
         };
         let merging = operand(context, &merging);
-        let inputs = Module::forward(
-            &Map,
-            &mut *context,
-            (&counts, |stream| {
-                stream.vector_fxp(FxpBinaryOp::MulInt, &merging)
-            }),
-        );
+        let inputs = ZipWith::<Jobs<m![Eight], Chips>>::on(Main, |x, merging| x.mul(merging))
+            .forward(context, (counts.view(), &merging));
         let width = const { (<m![KvHeads, Groups, Head]>::SIZE * size_of::<bf16>()) as i32 };
         let spare = const { ((Rows::SIZE - 1) * <m![KvHeads, Groups, Head]>::SIZE * 2) as i32 };
-        let targets = Module::forward(
-            &Map,
-            &mut *context,
-            (&indices, |stream| {
-                stream
-                    .vector_fxp(FxpBinaryOp::MulInt, width)
-                    .vector_fxp(FxpBinaryOp::AddFxp, -spare)
-            }),
-        );
-        let targets = Module::forward(
-            &Map,
-            &mut *context,
-            (&targets, |stream| {
-                stream
-                    .vector_fxp(FxpBinaryOp::MulInt, &merging)
-                    .vector_fxp(FxpBinaryOp::AddFxp, spare)
-            }),
-        );
+        let targets = Map::<Jobs<m![Eight], Chips>>::on(Main, |x| x.mul(width).add(-spare))
+            .forward(context, indices.view());
+        let targets =
+            ZipWith::<Jobs<m![Eight], Chips>>::on(Main, |x, merging| x.mul(merging).add(spare))
+                .forward(context, (targets.view(), &merging));
         let (firsts, limits) = (operand(context, &firsts), operand(context, &inputs));
         // Input `q` of job `j`: its row's item `first + q`, live while `q` is below its inputs.
         let ordinals: Jobs<m![Eight, Input], Chips> = jobs.inputs.to_dm(&mut context.tdma);
-        let slots = Module::forward(
-            &Map,
-            &mut *context,
-            (&ordinals, |stream| {
-                stream.vector_fxp(FxpBinaryOp::AddFxp, &firsts)
-            }),
-        );
-        let live = Module::forward(
-            &Map,
-            &mut *context,
-            (&ordinals, |stream| {
-                stream
-                    .vector_fxp(FxpBinaryOp::SubFxp, &limits)
-                    .vector_fxp(FxpBinaryOp::ArithRightShift, 31)
-            }),
-        );
+        let slots = ZipWith::<Jobs<m![Eight, Input], Chips>>::on(Main, |x, firsts| x.add(firsts))
+            .forward(context, (ordinals.view(), &firsts));
+        let live = ZipWith::<Jobs<m![Eight, Input], Chips>>::on(Main, |x, limits| x.lt(limits))
+            .forward(context, (ordinals.view(), &limits));
         // Each job input's slot as a byte offset, `size` bytes a slot.
         let bytes = |context: &mut Device, size: i32| -> HbmTensor<i32, Chips, m![Eight, Input]> {
-            let bytes = Module::forward(
-                &Map,
-                &mut *context,
-                (&slots, |stream| {
-                    stream.vector_fxp(FxpBinaryOp::MulInt, size)
-                }),
-            );
+            let bytes = Map::<Jobs<m![Eight, Input], Chips>>::on(Main, move |x| x.mul(size))
+                .forward(context, slots.view());
             bytes.to_hbm(&mut context.tdma)
         };
         let pieces = bytes(context, Plan::partial_stride::<KvHeads, Groups, Head>());
@@ -221,39 +136,24 @@ impl<
             Self::ItemCluster,
             m![Eight, Input / 2],
             m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups, 1 # 8],
-        > = context
-            .main
-            .begin(live.view())
-            .fetch::<m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups], m![1 # 8]>()
-            .collect::<m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Equal(0),
-                Cmp::False,
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_log(&mut context.sub);
+        > = Map::<VrfTensor<i4, _, _, _, _>>::tags([
+            Cmp::Equal(0),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ])
+        .forward(context, live.view());
         // A slot past a job's inputs is unspecified: its term is negative infinity.
         let terms: Self::MergeDm<
             Input,
             m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups, 1 # 8],
             Chips,
-        > = context
-            .main
-            .begin(terms.view())
-            .fetch::<m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups], m![1 # 8]>()
-            .collect::<m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups], m![1 # 8]>()
-            .vector_init()
-            .vector_tagged(&tags)
-            .vector_logic(LogicBinaryOpF32::BitAnd, Branched::imm(ADMITTED, 0.0f32))
-            .vector_clip(
-                ClipBinaryOpF32::Add,
-                Branched::imm(ADMITTED, f32::NEG_INFINITY),
-            )
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        > = ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, tags| {
+            x.tagged(tags)
+                .and(Branched::imm(ADMITTED, 0.0f32))
+                .plus(Branched::imm(ADMITTED, f32::NEG_INFINITY))
+        })
+        .forward(context, (terms.view(), &tags));
         // Each of a job's 32 slices adds its part of the epsilon, so it is added once.
         let merged: DmTensor<
             bf16,

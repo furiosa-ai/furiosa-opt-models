@@ -1,5 +1,7 @@
 //! Moves queries and cached keys and values into the slices that multiply them.
 
+use crate::ops::method::Main;
+use crate::ops::primitives::{Map, ZipWith};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
@@ -115,15 +117,8 @@ impl<
             &mut Key<Chips, KvHeads, Head>,
         ),
     ) -> Self::Output {
-        device
-            .main
-            .begin(tokens(key, 0))
-            .fetch::<m![{ K<KvHeads> } % 4, Head / 8], m![Head % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ K<KvHeads> } % 4, Head / 8], m![Head % 8]>()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit_view(keys.view_mut());
+        Map::<DmTensor<bf16, _, _, _, m![{ K<KvHeads> } % 4, Head]>>::cast(Main)
+            .forward(device, (tokens(key, 0), keys.view_mut()));
     }
 }
 /// Casts a span's cached values to BF16, ahead of their ones channels.
@@ -151,15 +146,8 @@ impl<
             &mut Values<Chips, KvHeads, Head>,
         ),
     ) -> Self::Output {
-        device
-            .main
-            .begin(tokens(value, 1))
-            .fetch::<m![{ K<KvHeads> } % 4, Head / 8], m![Head % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ K<KvHeads> } % 4, Head / 8], m![Head % 8]>()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit_view(channels(values));
+        Map::<DmTensor<bf16, _, _, _, m![{ K<KvHeads> } % 4, Head]>>::cast(Main)
+            .forward(device, (tokens(value, 1), channels(values)));
     }
 }
 
@@ -190,19 +178,11 @@ impl<
             &Dead<Chips, KvHeads, Head>,
         ),
     ) -> Self::Output {
-        device
-            .main
-            .begin(tokens(value, 1))
-            .fetch::<m![{ K<KvHeads> } % 4, Head / 8], m![Head % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ K<KvHeads> } % 4, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_tagged(dead)
-            .vector_logic(LogicBinaryOpF32::BitAnd, Branched::imm(HIDDEN, 0.0f32))
-            .vector_final()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit_view(channels(values));
+        ZipWith::<DmTensor<bf16, _, _, _, m![{ K<KvHeads> } % 4, Head]>>::eights(
+            Main,
+            |x, dead| x.tagged(dead).and(Branched::imm(HIDDEN, 0.0f32)),
+        )
+        .forward(device, (tokens(value, 1), dead, channels(values)));
     }
 }
 

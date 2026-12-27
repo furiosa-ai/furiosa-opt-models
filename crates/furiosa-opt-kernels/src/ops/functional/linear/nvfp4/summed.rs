@@ -12,6 +12,8 @@ use super::Vector;
 use crate::Module;
 use crate::ops::functional::normalization::Spread;
 use crate::ops::functional::scalar;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::specialize::{
     SLICES,
     contraction::{self, SUMMED},
@@ -152,12 +154,8 @@ fn project<I: AxisName, O: AxisName>(
     > = input.to_dm(&mut device.tdma);
     // SAFETY: the copies of a block's part of the row sit where its slices are.
     let input: DmTensor<bf16, Chip, Cluster<O>, Slices<I, O>, Part<I>> = unsafe { input.reshape() };
-    let input: TrfTensor<bf16, Chip, Cluster<O>, Slices<I, O>, m![1], m![1, { Part<I> }]> = device
-        .sub
-        .begin(input.view())
-        .fetch::<m![{ Part<I> } / 16], m![I % 16]>()
-        .collect::<m![{ Part<I> } / 16], m![I % 16]>()
-        .to_trf();
+    let input: TrfTensor<bf16, Chip, Cluster<O>, Slices<I, O>, m![1], m![1, { Part<I> }]> =
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, input.view());
     let global: DmTensor<f32, Chip, Cluster<O>, Slices<I, O>, m![1 # 8]> =
         global.to_dm(&mut device.tdma);
     let global = scalar::register(device, &global);

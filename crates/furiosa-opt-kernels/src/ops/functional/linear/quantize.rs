@@ -1,6 +1,9 @@
 //! Quantize: rounds values into NVFP4, E2M1 codes with one E4M3 scale per 16 consecutive
 //! values, bit for bit as the reference quantizer does.
 
+use crate::Module;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, ZipWith};
 use furiosa_opt_std::prelude::BitReq::{Ignore, One};
 use furiosa_opt_std::prelude::*;
 
@@ -77,68 +80,47 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
             .vector_final()
             .commit_trim::<m![{ Blocks } % 8]>()
             .commit();
-        let reciprocal: VrfTensor<f32, X, C, S, Units> = device
-            .sub
-            .begin(reciprocal.view())
-            .fetch::<Octets, m![{ Blocks } % 8]>()
-            .collect::<Octets, m![{ Blocks } % 8]>()
-            .to_vrf();
-        let scaled: DmTensor<f32, X, C, S, Grouped> = device
-            .main
-            .begin(input())
-            .fetch::<Units, m![Group]>()
-            .fetch_cast::<f32>()
-            .collect::<Eighths, m![Group % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Fourths, m![Group % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &reciprocal)
-            .vector_widen_concat::<Eighths, m![Group % 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, -f4e2m1::LARGEST)
-            .vector_clip(ClipBinaryOpF32::Min, f4e2m1::LARGEST)
-            .vector_final()
-            .commit_trim::<m![Group % 8]>()
-            .commit();
+        let reciprocal: VrfTensor<f32, X, C, S, Units> =
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                .forward(device, reciprocal.view());
+        let scaled: DmTensor<f32, X, C, S, Grouped> =
+            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, reciprocal| {
+                x.plain()
+                    .narrow()
+                    .mul(reciprocal)
+                    .widen()
+                    .max(-f4e2m1::LARGEST)
+                    .min(f4e2m1::LARGEST)
+            })
+            .forward(device, (input(), &reciprocal));
         // Adding 1.5 * 2^(22 + k) rounds to the E2M1 spacing 2^(k - 1) of the value's binade,
         // to nearest even; subtracting it again is exact.
         let below = TagGuard::matches([One, One, Ignore, Ignore]);
         let within = TagGuard::matches([Ignore, Ignore, One, One]);
-        let rounded: DmTensor<f32, X, C, S, Grouped> = device
-            .main
-            .begin(scaled.view())
-            .fetch::<Eighths, m![Group % 8]>()
-            .collect::<Eighths, m![Group % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Less(2.0f32),
-                Cmp::Greater(-2.0f32),
-                Cmp::Less(4.0f32),
-                Cmp::Greater(-4.0f32),
-            ]))
-            .vector_narrow_split::<Fourths, m![Group % 4]>()
-            .vector_fp_binary(
-                FpBinaryOp::AddF,
-                Branched::imm(below, ROUND[0])
-                    .imm(within, ROUND[1])
-                    .imm(TagGuard::all(), ROUND[2]),
-            )
-            .vector_widen_concat::<Eighths, m![Group % 8]>()
-            .vector_clip(
-                ClipBinaryOpF32::Add,
-                Branched::imm(below, -ROUND[0])
-                    .imm(within, -ROUND[1])
-                    .imm(TagGuard::all(), -ROUND[2]),
-            )
-            .vector_final()
-            .commit_trim::<m![Group % 8]>()
-            .commit();
-        let scale: VrfTensor<f32, X, C, S, Units> = device
-            .sub
-            .begin(scale.view())
-            .fetch::<Octets, m![{ Blocks } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<Octets, m![{ Blocks } % 8]>()
-            .to_vrf();
+        let rounded: DmTensor<f32, X, C, S, Grouped> =
+            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, (below, within)| {
+                x.compared([
+                    Cmp::Less(2.0f32),
+                    Cmp::Greater(-2.0f32),
+                    Cmp::Less(4.0f32),
+                    Cmp::Greater(-4.0f32),
+                ])
+                .narrow()
+                .add(
+                    Branched::imm(below, ROUND[0])
+                        .imm(within, ROUND[1])
+                        .imm(TagGuard::all(), ROUND[2]),
+                )
+                .widen()
+                .plus(
+                    Branched::imm(below, -ROUND[0])
+                        .imm(within, -ROUND[1])
+                        .imm(TagGuard::all(), -ROUND[2]),
+                )
+            })
+            .forward(device, (scaled.view(), (below, within)));
+        let scale: VrfTensor<f32, X, C, S, Units> =
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, scale.view());
         (rounded, scale)
     }
 

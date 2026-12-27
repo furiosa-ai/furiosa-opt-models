@@ -80,6 +80,7 @@ impl Monoid {
 ///   hold the result. Both fold onto a seed;
 /// - [`Across`]: an axis whose rows go to a slice each;
 /// - [`Each`]: an axis taken a value at a time, a pass each;
+/// - [`Parts`](super::Parts): the slices that hold the parts of a value;
 /// - [`Dot`]: the inner axis of a contraction, which its operands name;
 /// - [`Along`](super::Along), [`Down`](super::Down) and [`Slices`](super::Slices): an axis read in
 ///   packets that the fold names.

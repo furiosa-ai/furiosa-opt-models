@@ -3,6 +3,8 @@
 
 use super::super::projection::{Block, Cluster, Reduced, Slices};
 use super::Vector;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::specialize::VRF;
 use crate::tensor::form::BlockScaled;
 use crate::tensor::form::fp8::{self, Blocks, GROUP, Group, Scales};
@@ -206,22 +208,15 @@ where
             Halves::<I>::scales(&mut device.main, input.view())
                 .commit_trim::<m![1 # 8]>()
                 .commit();
-        let activation: Register<I, O, Chips> = device
-            .sub
-            .begin(scales.view())
-            .fetch::<Half<I>, m![1 # 8]>()
-            .collect::<Half<I>, m![1 # 8]>()
-            .to_vrf();
+        let activation: Register<I, O, Chips> =
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                .forward(device, scales.view());
         let quantized: Grouped<I, O, f8e4m3, Chips> =
             Halves::<I>::quantized(&mut device.main, input.view(), &activation).commit();
         let quantized: Input<I, O, f8e4m3, Chips> = unsafe { quantized.reshape() };
         let quantized: TrfTensor<f8e4m3, Chips, Cluster, Slices<I, O>, m![1], m![I % (I / 2)]> =
-            device
-                .sub
-                .begin(quantized.view())
-                .fetch::<m![I % (I / 2) / 32], m![I % 32]>()
-                .collect::<m![I % (I / 2) / 32], m![I % 32]>()
-                .to_trf();
+            Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+                .forward(device, quantized.view());
         let weight_scale = unsafe {
             self.scales().view().reshape::<Chips, m![
                 O / ({ Block<O> }), { Tiles<O> }, I / (I / 2), { Padded<I> }
@@ -248,14 +243,13 @@ where
                 4,
                 m![O / ({ Block<O> }), { Elements<O> } # ({ Block<O> }), I],
             >(4 * tile).to_dm(&mut device.tdma);
-            let scale: Register<I, O, Chips> = device
-                .sub
-                .begin(weight_scale.view().tile::<Tiles<O>, 1, m![
-                    { Tiles<O> } = 1 # ({ Tiles<O> }), { Padded<I> }
-                ]>(tile))
-                .fetch::<Half<I>, m![1 # 8]>()
-                .collect::<Half<I>, m![1 # 8]>()
-                .to_vrf();
+            let scale: Register<I, O, Chips> =
+                Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(
+                    device,
+                    weight_scale.view().tile::<Tiles<O>, 1, m![
+                        { Tiles<O> } = 1 # ({ Tiles<O> }), { Padded<I> }
+                    ]>(tile),
+                );
             // The two scale products sit in one vector chain with the block sum; the halves add up
             // after the loop, as a chain that also reduces across slices does not lower.
             Tile::<I, O>::of(

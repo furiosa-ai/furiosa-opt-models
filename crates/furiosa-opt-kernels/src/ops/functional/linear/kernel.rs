@@ -1,3 +1,5 @@
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::tensor::mapping;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -397,20 +399,13 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M, B: AxisName> Module<(usi
 
     fn forward(&self, device: &mut Device, (at, _): (usize, PhantomData<B>)) -> Self::Output {
         match self {
-            Self::Replicated(input) => device
-                .sub
-                .begin(input.view().tile::<m![Rows / B], 1, m![
-                    Rows / B = 1 # (Rows / B), Rows % B, { Chunked<In, Out> }
-                ]>(at))
-                .fetch::<
-                    m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }, { Chunked<In, Out> } / 16],
-                    m![In % 16],
-                >()
-                .collect::<
-                    m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }, { Chunked<In, Out> } / 16],
-                    m![In % 16],
-                >()
-                .to_trf(),
+            Self::Replicated(input) => Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+            .forward(
+                device,
+                input
+                    .view()
+                    .tile::<m![Rows / B], 1, m![Rows / B = 1 # (Rows / B), Rows % B, { Chunked<In, Out> }]>(at),
+            ),
 
             Self::Transposed(input) => device
                 .sub

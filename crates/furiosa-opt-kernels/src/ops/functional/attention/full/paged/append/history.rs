@@ -2,6 +2,8 @@ use super::*;
 use crate::Module;
 use crate::ops::functional::index::gather::Gather;
 use crate::ops::functional::index::gather::{Prefix, Read};
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Map, Turn, ZipWith};
 use std::marker::PhantomData;
 
 pub(super) type DmSlices<KvHeads> = m![KvHeads % 4, Cache / Block # 64];
@@ -386,12 +388,8 @@ impl<KvHeads: AxisName, Groups: AxisName, P: Panel, T: AxisName>
             Slice<KvHeads, Groups>,
             m![1],
             m![{ Keys<P> } % 32],
-        > = context
-            .sub
-            .begin(ones.view())
-            .fetch::<m![{ Keys<P> } % 32 / 16], m![{ Keys<P> } % 16]>()
-            .collect::<m![{ Keys<P> } % 32 / 16], m![{ Keys<P> } % 16]>()
-            .to_trf();
+        > = Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+            .forward(context, ones.view());
         let mut total = state::Running::<KvHeads, Groups, T>::new();
         context.main.begin(probabilities.view())
             .fetch::<m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32], m![{ Keys<P> } % 32]>()
@@ -572,14 +570,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
             Runs<KvHeads>,
             m![Head / 16, Head % 16, Cache % 16],
         >::new();
-        context
-            .main
-            .begin(values.view())
-            .fetch::<m![Head / 16, Cache % 16], m![Head % 16]>()
-            .collect::<m![Head / 16, Cache % 16], m![Head % 16]>()
-            .transpose::<m![Head / 16, Cache % 16 / 4, Head % 16], m![Cache % 4 # 16]>()
-            .commit_trim::<m![Cache % 4]>()
-            .commit_view(transposed.view_mut());
+        Contramap::<
+            DmTensor<_, _, _, _, m![Head, Cache % 16]>,
+            Turn<m![1], m![Head], m![Cache % 16], Main>,
+        >::new()
+        .forward(context, (values.view(), transposed.view_mut()));
         let fill_dims = |context: &mut Device,
                          values: DmTensorView<
             '_,
@@ -912,42 +907,23 @@ impl<KvHeads: AxisName, Groups: AxisName, W: AxisName>
         let length: DmTensor<i32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Cache]> =
             length.to_dm(&mut context.tdma);
         let length: VrfTensor<i32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Cache]> =
-            context
-                .sub
-                .begin(length.view())
-                .fetch::<m![Cache / 8], m![Cache % 8]>()
-                .collect::<m![Cache / 8], m![Cache % 8]>()
-                .to_vrf();
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                .forward(context, length.view());
         let slots: DmTensor<i32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Cache]> = slots
             .view()
             .tile::<m![{ Symbol<Chunks<W>> }], 1,
                 m![{ Symbol<Chunks<W>> } = 1 # ({ Symbol<Chunks<W>> }), Cache]>(at)
             .to_dm(&mut context.tdma);
         let distance: DmTensor<i32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Cache]> =
-            context
-                .main
-                .begin(slots.view())
-                .fetch::<m![Cache / 8], m![Cache % 8]>()
-                .collect::<m![Cache / 8], m![Cache % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_fxp(FxpBinaryOp::SubFxpSat, &length)
-                .vector_final()
-                .commit_trim::<m![Cache % 8]>()
-                .commit();
-        context
-            .main
-            .begin(distance.view())
-            .fetch::<m![Cache / 8], m![Cache % 8]>()
-            .collect::<m![Cache / 8], m![Cache % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Less(0i32),
-                Cmp::False,
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_log(&mut context.sub)
+            ZipWith::<DmTensor<i32, _, _, _, _>>::on(Main, |x, length| x.sub_sat(length))
+                .forward(context, (slots.view(), &length));
+        Map::<VrfTensor<i4, _, _, _, _>>::tags([
+            Cmp::Less(0i32),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ])
+        .forward(context, distance.view())
     }
 }
 
@@ -966,32 +942,23 @@ impl<KvHeads: AxisName, Groups: AxisName>
     ) -> Self::Output {
         let mut output = Scores::<KvHeads, Groups>::new();
         for row in 0..8 {
-            context
-                .main
-                .begin(
+            ZipWith::<DmTensor<f32, _, _, _, m![Cache]>>::eights(Main, |x, mask| {
+                x.tagged(mask)
+                    .and(Branched::imm(state::PRESENT, 0.0f32))
+                    .plus(Branched::imm(state::PRESENT, f32::NEG_INFINITY))
+            })
+            .forward(
+                context,
+                (
                     scores
                         .view()
                         .tile::<m![Rows % 8], 1, m![Rows % 8 = 1 # 8, Cache]>(row),
-                )
-                .fetch::<m![Cache / 8], m![Cache % 8]>()
-                .collect::<m![Cache / 8], m![Cache % 8]>()
-                .vector_init()
-                .vector_tagged(mask)
-                .vector_logic(
-                    LogicBinaryOpF32::BitAnd,
-                    Branched::imm(state::PRESENT, 0.0f32),
-                )
-                .vector_clip(
-                    ClipBinaryOpF32::Add,
-                    Branched::imm(state::PRESENT, f32::NEG_INFINITY),
-                )
-                .vector_final()
-                .commit_trim::<m![Cache % 8]>()
-                .commit_view(
+                    mask,
                     output
                         .view_mut()
                         .tile::<m![Rows % 8], 1, m![Rows % 8 = 1 #{!} 8, Cache]>(row),
-                );
+                ),
+            );
         }
         output
     }
@@ -1024,29 +991,17 @@ impl<KvHeads: AxisName, Head: AxisName, W: AxisName>
         let length: DmTensor<i32, Chip, Cluster<KvHeads>, DmSlices<KvHeads>, m![Cache % Block]> =
             length.to_dm(&mut context.tdma);
         let length: VrfTensor<i32, Chip, Cluster<KvHeads>, DmSlices<KvHeads>, m![Cache % Block]> =
-            context
-                .sub
-                .begin(length.view())
-                .fetch::<m![Cache % Block / 8], m![Cache % 8]>()
-                .collect::<m![Cache % Block / 8], m![Cache % 8]>()
-                .to_vrf();
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                .forward(context, length.view());
         let slots: DmTensor<i32, Chip, Cluster<KvHeads>, DmSlices<KvHeads>, m![Cache % Block]> =
             slots
                 .view()
                 .tile::<m![{ Symbol<Chunks<W>> }], 1,
                     m![{ Symbol<Chunks<W>> } = 1 # ({ Symbol<Chunks<W>> }), Cache]>(at)
                 .to_dm(&mut context.tdma);
-        let distance: Distance<KvHeads> = context
-            .main
-            .begin(slots.view())
-            .fetch::<m![Cache % Block / 8], m![Cache % 8]>()
-            .collect::<m![Cache % Block / 8], m![Cache % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxpSat, &length)
-            .vector_final()
-            .commit_trim::<m![Cache % 8]>()
-            .commit();
+        let distance: Distance<KvHeads> =
+            ZipWith::<DmTensor<i32, _, _, _, _>>::on(Main, |x, length| x.sub_sat(length))
+                .forward(context, (slots.view(), &length));
         let ended = Module::forward(&End::<Head>(PhantomData), &mut *context, &distance);
         (
             Module::forward(&Zero, &mut *context, (key, &ended)),
@@ -1068,12 +1023,8 @@ impl<KvHeads: AxisName, Head: AxisName> Module<&Distance<KvHeads>> for End<Head>
             Cluster<KvHeads>,
             DmSlices<KvHeads>,
             m![Cache % Block, 1 # 8],
-        > = context
-            .sub
-            .begin(distance.view())
-            .fetch::<m![Cache % Block], m![1 # 8]>()
-            .collect::<m![Cache % Block], m![1 # 8]>()
-            .to_vrf();
+        > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+            .forward(context, distance.view());
         let mut zeros: DmTensor<
             i32,
             Chip,
@@ -1088,30 +1039,15 @@ impl<KvHeads: AxisName, Head: AxisName> Module<&Distance<KvHeads>> for End<Head>
             Cluster<KvHeads>,
             DmSlices<KvHeads>,
             m![Cache % Block, Head],
-        > = context
-            .main
-            .begin(zeros.view())
-            .fetch::<m![Cache % Block, Head / 8], m![Head % 8]>()
-            .collect::<m![Cache % Block, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::AddFxpSat, &distance)
-            .vector_final()
-            .commit_trim::<m![Head % 8]>()
-            .commit();
-        context
-            .main
-            .begin(expanded.view())
-            .fetch::<m![Cache % Block, Head / 8], m![Head % 8]>()
-            .collect::<m![Cache % Block, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Less(0i32),
-                Cmp::False,
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_log(&mut context.sub)
+        > = ZipWith::<DmTensor<i32, _, _, _, _>>::on(Main, |x, distance| x.add_sat(distance))
+            .forward(context, (zeros.view(), &distance));
+        Map::<VrfTensor<i4, _, _, _, _>>::tags([
+            Cmp::Less(0i32),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ])
+        .forward(context, expanded.view())
     }
 }
 
@@ -1128,22 +1064,11 @@ impl<KvHeads: AxisName, Head: AxisName> Module<(&Tokens<KvHeads, Head>, &Ended<K
         context: &mut Device,
         (tokens, ended): (&Tokens<KvHeads, Head>, &Ended<KvHeads, Head>),
     ) -> Self::Output {
-        let zeroed: Tokens<KvHeads, Head> = context
-            .main
-            .begin(tokens.view())
-            .fetch::<m![Cache % Block, Head / 16], m![Head % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Cache % Block, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_tagged(ended)
-            .vector_logic(
-                LogicBinaryOpF32::BitAnd,
-                Branched::imm(state::PRESENT, 0.0f32),
-            )
-            .vector_final()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit();
+        let zeroed: Tokens<KvHeads, Head> =
+            ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, ended| {
+                x.tagged(ended).and(Branched::imm(state::PRESENT, 0.0f32))
+            })
+            .forward(context, (tokens.view(), ended));
         let mut output = HbmTensor::new();
         zeroed
             .view()

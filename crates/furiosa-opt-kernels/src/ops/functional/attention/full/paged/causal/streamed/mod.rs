@@ -31,7 +31,7 @@ pub use state::{
 };
 pub use weigh::{Exponents, RegisterWeights, Weigh};
 
-axes![Limits = 3, Summand = 2];
+axes![Limits = 3];
 
 pub const NONE: usize = 0;
 pub const DIAGONAL: usize = 1;
