@@ -244,9 +244,8 @@ class Replay:
                 slow = total.upper + Duration(hi) * (groups - sample)
                 total = Interval(min(fast, slow), max(fast, slow))
                 break
-            if sample >= MAX_REPLAY_EVENTS // size:
-                raise PlanError(f"{loop.id}: boundary did not stabilize within replay budget")
-            sample = min(groups, 2 * sample, MAX_REPLAY_EVENTS // size)
+            # Past the folding budget, replay the finite launch once instead of sampling again.
+            sample = groups if 2 * sample * size > MAX_REPLAY_EVENTS else min(groups, 2 * sample)
         total *= self.outer // groups
         busy = dict.fromkeys(Engine, 0.0)
         for span in spans:
