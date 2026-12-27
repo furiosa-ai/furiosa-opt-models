@@ -556,7 +556,7 @@ class Transfer:
 class Vocoder:
     r"""
     A stateless speech decoder executable selected from a checkpoint's config: `load` for HBM
-    `Weights`, and `decode` turning codec frames into 24 kHz FP32 waveform samples.
+    `Weights`, and `decode`/`decode_batch` turning codec frames into 24 kHz FP32 waveform samples.
     """
     @property
     def architecture(self) -> builtins.str: ...
@@ -605,10 +605,23 @@ class Vocoder:
         self,
         weights: Weights,
         codes: collections.abc.Sequence[collections.abc.Sequence[int]],
+        *,
+        context: builtins.int = 0,
     ) -> numpy.typing.NDArray[numpy.float32]:
         r"""
         The samples of `codes`, one row of `groups` codebook entries a frame, as FP32 at `rate`:
         `samples` a frame, returned on the host once the device decoded them.
+        """
+    def decode_batch(
+        self,
+        weights: Weights,
+        items: collections.abc.Sequence[
+            tuple[collections.abc.Sequence[collections.abc.Sequence[int]], int]
+        ],
+    ) -> list[numpy.typing.NDArray[numpy.float32]]:
+        r"""
+        Decodes a batch of `(codes, context)` clips, packing eligible <=64-frame pairs into shared
+        `PreTransformer2x64` + upsample passes to halve front-end overhead per clip.
         """
 
 @typing.final

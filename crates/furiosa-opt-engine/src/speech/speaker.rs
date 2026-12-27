@@ -8,11 +8,15 @@
 //!   launch's rows; a vector over time reaches every row by doubling copies.
 
 use super::qwen3_tts::{Signal, add, convolve_windows, project, recast};
-use crate::{AsyncModule, Function, forward};
+use crate::{AsyncModule, Function, forward, forward_pe4};
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::{Biased, Convolution};
+use furiosa_opt_models::models::decoder::attention::qwen3_tts::pe4::speaker::{
+    LongPe4, MidPe4, ShortPe4, SpanPe4, SpeakerEncoderPe4, SpeakerInputsPe4, SpeakerLaunchPe4,
+    TinyPe4,
+};
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::speaker::{
     Aggregate, Attention, Block, Channels, DILATIONS, Embedding, FRAMES, LEAD, Long, Mel, PARTS,
-    Part, PartOut, Row, Short, Span, SpeakerEncoder, Squeezed, TAPS, Tiny,
+    Part, PartOut, Row, Short, Span, SpeakerEncoder, Squeezed, TAPS, Tiny, WIDTH,
 };
 use furiosa_opt_models::ops::index::copy;
 use furiosa_opt_models::ops::linear::{Affine, Unrounded};
@@ -60,6 +64,146 @@ pub async fn embed(
     Ok(encode(device, encoder, mels).await?.embedding)
 }
 
+/// Single-launch 4-PE half-chip speaker embedding of `mels` (`[frames, 128]` FP32) -> `[1, 2048]`
+/// BF16 directly in HBM.
+pub async fn embed_pe4(
+    device: &mut Device,
+    encoder: &SpeakerEncoderPe4,
+    mels: &[f32],
+) -> io::Result<HbmBuffer> {
+    let live = validate_mels(mels)?;
+    if live <= <TinyPe4 as SpanPe4>::Frames::SIZE {
+        embed_pe4_spanned::<TinyPe4>(device, encoder, mels, live).await
+    } else if live <= <MidPe4 as SpanPe4>::Frames::SIZE {
+        embed_pe4_spanned::<MidPe4>(device, encoder, mels, live).await
+    } else if live <= <ShortPe4 as SpanPe4>::Frames::SIZE {
+        embed_pe4_spanned::<ShortPe4>(device, encoder, mels, live).await
+    } else {
+        embed_pe4_spanned::<LongPe4>(device, encoder, mels, live).await
+    }
+}
+
+fn validate_mels(mels: &[f32]) -> io::Result<usize> {
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_string());
+    if !mels.len().is_multiple_of(Mel::SIZE) {
+        return Err(invalid("a mel frame holds 128 bins"));
+    }
+    let live = mels.len() / Mel::SIZE;
+    if !(FEWEST..=FRAMES).contains(&live) {
+        return Err(invalid(
+            "a reference clip holds 5 to 2048 mel frames, up to 21.8 s",
+        ));
+    }
+    Ok(live)
+}
+
+#[inline]
+fn reflect_idx(i: isize, live: usize) -> usize {
+    if i < 0 {
+        (-i) as usize
+    } else if i >= live as isize {
+        (2 * (live as isize - 1) - i) as usize
+    } else {
+        i as usize
+    }
+}
+
+async fn embed_pe4_spanned<S: SpanPe4>(
+    device: &mut Device,
+    encoder: &SpeakerEncoderPe4,
+    mels: &[f32],
+    live: usize,
+) -> io::Result<HbmBuffer>
+where
+    for<'a> SpeakerLaunchPe4<'a, S>: furiosa_opt_models::Module<
+            SpeakerInputsPe4<'a, S>,
+            (),
+            &'a mut (),
+            Output = HbmTensor<bf16, Chip, m![Embedding]>,
+        >,
+{
+    let (frames, bins) = (S::Frames::SIZE, Mel::SIZE);
+    let mel_row = bins * size_of::<bf16>();
+    let mels_bytes = (frames + 4) * mel_row;
+    let mask_bytes = frames * 32;
+    let (off_mean, off_live, off_score) = (
+        mels_bytes,
+        mels_bytes + mask_bytes,
+        mels_bytes + 2 * mask_bytes,
+    );
+    let (off_rsrc, off_rdst) = (off_score + mask_bytes, off_score + mask_bytes + 256);
+    let mut payload = vec![0u8; off_rdst + 256];
+
+    for dst_row in 0..live + 4 {
+        let src_row = reflect_idx(dst_row as isize - 2, live);
+        let src = &mels[src_row * bins..(src_row + 1) * bins];
+        let out = &mut payload[dst_row * mel_row..(dst_row + 1) * mel_row];
+        for (dst_c, &val) in out.chunks_exact_mut(2).zip(src) {
+            dst_c.copy_from_slice(&bf16::from_f32(val).to_bits().to_le_bytes());
+        }
+    }
+    let fill_mask = |buf: &mut [u8], base: usize, range: core::ops::Range<usize>, v: f32| {
+        let b = v.to_le_bytes();
+        for t in range {
+            for lane in 0..8 {
+                buf[base + t * 32 + lane * 4..][..4].copy_from_slice(&b);
+            }
+        }
+    };
+    fill_mask(&mut payload, off_mean, 0..live, 1.0 / live as f32);
+    fill_mask(&mut payload, off_live, 0..live, 1.0);
+    fill_mask(&mut payload, off_score, live..frames, -1e30);
+
+    let (lead, part_row) = (S::Tile::SIZE / 64, (WIDTH * size_of::<bf16>()) as i32);
+    let src_rows = [
+        lead + 4,
+        lead + 3,
+        lead + 2,
+        lead + 1,
+        lead + live - 2,
+        lead + live - 3,
+        lead + live - 4,
+        lead + live - 5,
+    ];
+    let dst_rows = [
+        lead - 4,
+        lead - 3,
+        lead - 2,
+        lead - 1,
+        lead + live,
+        lead + live + 1,
+        lead + live + 2,
+        lead + live + 3,
+    ];
+    for i in 0..8 {
+        payload[off_rsrc + i * 4..][..4]
+            .copy_from_slice(&(src_rows[i] as i32 * part_row).to_le_bytes());
+        payload[off_rdst + i * 4..][..4]
+            .copy_from_slice(&(dst_rows[i] as i32 * part_row).to_le_bytes());
+    }
+
+    let up = upload(device, &payload).await?;
+    let inputs = SpeakerInputsPe4::<S> {
+        mels_body: &alias(&up, 4 * mel_row..(frames + 4) * mel_row)?,
+        mels_halo: &alias(&up, 0..frames * mel_row)?,
+        mean_mask: &alias(&up, off_mean..off_mean + mask_bytes)?,
+        live_mask: &alias(&up, off_live..off_live + mask_bytes)?,
+        score_mask: &alias(&up, off_score..off_score + mask_bytes)?,
+        reflect_src: &alias(&up, off_rsrc..off_rsrc + 32)?,
+        reflect_dst: &alias(&up, off_rdst..off_rdst + 32)?,
+    };
+    Ok(Function::new(
+        SpeakerLaunchPe4::<S> {
+            encoder,
+            marker: PhantomData,
+        },
+        forward_pe4,
+    )
+    .forward(device, (), &mut (), inputs)
+    .await?
+    .into_buffer())
+}
+
 /// The encoder's stages of a clip's `mels`, 128 bins a frame in frame order, run in BF16 as
 /// Transformers runs the encoder, its statistics in FP32.
 pub async fn encode(
@@ -67,17 +211,7 @@ pub async fn encode(
     encoder: &SpeakerEncoder,
     mels: &[f32],
 ) -> io::Result<Encoded> {
-    let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_string());
-    let bins = Mel::SIZE;
-    if !mels.len().is_multiple_of(bins) {
-        return Err(invalid("a mel frame holds 128 bins"));
-    }
-    let live = mels.len() / bins;
-    if !(FEWEST..=FRAMES).contains(&live) {
-        return Err(invalid(
-            "a reference clip holds 5 to 2048 mel frames, up to 21.8 s",
-        ));
-    }
+    let live = validate_mels(mels)?;
     if live <= <Tiny as Span>::Frames::SIZE {
         spanned::<Tiny>(device, encoder, mels, live).await
     } else if live <= <Short as Span>::Frames::SIZE {
@@ -464,25 +598,36 @@ where
         .await
 }
 
-async fn relu<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
-    device: &mut Device,
-    x: &Signal<R, W>,
-) -> io::Result<Signal<R, W>> {
-    Function::new(&Relu, forward)
-        .forward(device, (), &mut (), x)
-        .await
+macro_rules! fwd_op {
+    ($name:ident, $op:expr, $t:ty) => {
+        async fn $name<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
+            device: &mut Device,
+            x: &HbmTensor<$t, Chip, m![R, W]>,
+        ) -> io::Result<HbmTensor<$t, Chip, m![R, W]>> {
+            Function::new($op, forward)
+                .forward(device, (), &mut (), x)
+                .await
+        }
+    };
+    ($name:ident, $op:expr, $a:ty, $b:ty) => {
+        async fn $name<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
+            device: &mut Device,
+            a: &HbmTensor<$a, Chip, m![R, W]>,
+            b: &HbmTensor<$b, Chip, m![R, W]>,
+        ) -> io::Result<HbmTensor<$a, Chip, m![R, W]>> {
+            Function::new($op, forward)
+                .forward(device, (), &mut (), (a, b))
+                .await
+        }
+    };
 }
 
-async fn relu_wide<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
-    device: &mut Device,
-    x: &Wide<R, W>,
-) -> io::Result<Wide<R, W>> {
-    Function::new(&Relu, forward)
-        .forward(device, (), &mut (), x)
-        .await
-}
+fwd_op!(relu, &Relu, bf16);
+fwd_op!(relu_wide, &Relu, f32);
+fwd_op!(multiply, &Multiply, f32, f32);
+fwd_op!(divide, &Divide, f32, f32);
+fwd_op!(add_wide, &Add, f32, f32);
 
-/// `x` widened exactly to FP32.
 async fn widen<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
     device: &mut Device,
     x: &Signal<R, W>,
@@ -492,7 +637,6 @@ async fn widen<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
         .await
 }
 
-/// `x` rounded once to BF16.
 async fn narrow<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
     device: &mut Device,
     x: &Wide<R, W>,
@@ -502,44 +646,11 @@ async fn narrow<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
         .await
 }
 
-async fn multiply<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
-    device: &mut Device,
-    a: &Wide<R, W>,
-    b: &Wide<R, W>,
-) -> io::Result<Wide<R, W>> {
-    Function::new(&Multiply, forward)
-        .forward(device, (), &mut (), (a, b))
-        .await
-}
-
-async fn divide<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
-    device: &mut Device,
-    a: &Wide<R, W>,
-    b: &Wide<R, W>,
-) -> io::Result<Wide<R, W>> {
-    Function::new(&Divide, forward)
-        .forward(device, (), &mut (), (a, b))
-        .await
-}
-
-async fn add_wide<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
-    device: &mut Device,
-    a: &Wide<R, W>,
-    b: &Wide<R, W>,
-) -> io::Result<Wide<R, W>> {
-    Function::new(&Add, forward)
-        .forward(device, (), &mut (), (a, b))
-        .await
-}
-
 async fn upload(device: &mut Device, bytes: &[u8]) -> io::Result<HbmBuffer> {
     (HostBufferSlice::from(bytes).to_hbm(&mut device.pdma).await).map_err(io::Error::other)
 }
 
 async fn upload_floats(device: &mut Device, values: &[f32]) -> io::Result<HbmBuffer> {
-    let bytes: Vec<u8> = values
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect();
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     upload(device, &bytes).await
 }

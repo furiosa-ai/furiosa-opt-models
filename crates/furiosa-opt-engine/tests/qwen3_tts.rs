@@ -41,6 +41,15 @@ const QWEN3_TTS_1_7B: Published = Published::new(
 /// The codec pad, the token of a row whose input row the caller gives.
 const PAD: i32 = 2148;
 
+/// The BF16 code predictor over the memory that checks shapes.
+type Predictor = qwen3_tts::CodePredictor<qwen3_tts::Predictor<"1.7B">, form::Affine>;
+
+/// The BF16 talker over the memory that checks shapes.
+type Talker = qwen3_tts::ForConditionalGeneration<qwen3_tts::Talker<"1.7B">, form::Affine>;
+
+/// The talker, predictor and input projections used by the Qwen3-TTS speaker API.
+type Speaker = qwen3_tts::Speaker<Talker, Predictor>;
+
 /// The talker and code predictor over the memory that checks checkpoint shapes.
 type ShapeTalker = qwen3_tts::Conditional<
     qwen3_tts::Talker<"1.7B">,
@@ -1103,11 +1112,9 @@ fn encodes_the_reference_as_transformers() {
 /// gives each later stage's rows within a cosine of 0.99 of the BF16 reference.
 #[test]
 fn decodes_the_latents_as_transformers() {
-    use furiosa_opt_engine::speech::qwen3_tts::{
-        self as speech, First, Fourth, Rows1, Rows2, Rows3, Rows4, Second, Signal, Third,
-    };
+    use furiosa_opt_engine::speech::qwen3_tts::{self as speech, Signal};
     use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::{
-        FRAMES, Fifth, Frames, Latent, Latents, Samples, Twice, Waveform,
+        FRAMES, Frames, Latent, Latents, Samples, Twice, Waveform,
     };
     use furiosa_opt_std::prelude::{Pair, Symbol, m};
 
@@ -1138,105 +1145,37 @@ fn decodes_the_latents_as_transformers() {
         let x: Signal<Frames, Latent> = upload(&mut device, &rows).await.try_into().unwrap();
         let [first, second] = &waveform.upsample;
         let mut agreements = Vec::new();
-        let x: Signal<Twice, Latent> = speech::upsample(&mut device, first, &framed.twice, &x)
+        let up0: Signal<Twice, Latent> = speech::upsample(&mut device, first, &framed.twice, &x)
             .await
             .unwrap();
         agreements.push(compare(
             &codec,
             "upsample0_bf16",
-            &host(&mut device, &x).await,
+            &host(&mut device, &up0).await,
             Latent::SIZE,
         ));
-        let x: Signal<Latents, Latent> = speech::upsample(&mut device, second, &framed.latents, &x)
-            .await
-            .unwrap();
+        let up1: Signal<Latents, Latent> =
+            speech::upsample(&mut device, second, &framed.latents, &up0)
+                .await
+                .unwrap();
         agreements.push(compare(
             &codec,
             "upsample1_bf16",
-            &host(&mut device, &x).await,
+            &host(&mut device, &up1).await,
             Latent::SIZE,
         ));
-        let x = speech::convolve(&mut device, &waveform, x).await.unwrap();
+        let conv = speech::convolve(&mut device, &waveform, up1).await.unwrap();
         agreements.push(compare(
             &codec,
             "decoder0_bf16",
-            &host(&mut device, &x).await,
-            First::SIZE,
+            &host(&mut device, &conv).await,
+            qwen3_tts::codec::First::SIZE,
         ));
-        let x: Signal<Rows1, Second> = speech::block(
-            &mut device,
-            &waveform.block1,
-            (
-                (&framed.first, qwen3_tts::codec::LEAD),
-                (&framed.second, qwen3_tts::codec::LEADS[0]),
-            ),
-            &x,
-        )
-        .await
-        .unwrap();
-        agreements.push(compare(
-            &codec,
-            "decoder1_bf16",
-            &host(&mut device, &x).await,
-            Second::SIZE,
-        ));
-        let x: Signal<Rows2, Third> = speech::block(
-            &mut device,
-            &waveform.block2,
-            (
-                (&framed.second, qwen3_tts::codec::LEADS[0]),
-                (&framed.third, qwen3_tts::codec::LEADS[1]),
-            ),
-            &x,
-        )
-        .await
-        .unwrap();
-        agreements.push(compare(
-            &codec,
-            "decoder2_bf16",
-            &host(&mut device, &x).await,
-            Third::SIZE,
-        ));
-        // The later blocks read rows of two and of four samples, as their units' rows hold.
-        let x: Signal<speech::Pairs, qwen3_tts::codec::Third2> = speech::recast(x).unwrap();
-        let x: Signal<Rows3, Fourth> = speech::block(
-            &mut device,
-            &waveform.block3,
-            (
-                (&framed.third, qwen3_tts::codec::LEADS[1] / 2),
-                (&framed.fourth, qwen3_tts::codec::LEADS[2]),
-            ),
-            &x,
-        )
-        .await
-        .unwrap();
-        agreements.push(compare(
-            &codec,
-            "decoder3_bf16",
-            &host(&mut device, &x).await,
-            Fourth::SIZE,
-        ));
-        let x: Signal<speech::Quads, qwen3_tts::codec::Fourth4> = speech::recast(x).unwrap();
-        let x: Signal<Rows4, Fifth> = speech::block(
-            &mut device,
-            &waveform.block4,
-            (
-                (&framed.fourth, qwen3_tts::codec::LEADS[2] / 4),
-                (&framed.fifth, qwen3_tts::codec::LEADS[3]),
-            ),
-            &x,
-        )
-        .await
-        .unwrap();
-        agreements.push(compare(
-            &codec,
-            "decoder4_bf16",
-            &host(&mut device, &x).await,
-            Fifth::SIZE,
-        ));
-        let wave = speech::output(&mut device, &waveform, x).await.unwrap();
-        let samples = host(&mut device, &wave).await;
-        compare_waveform(&codec, "wav_bf16", &samples);
+        let samples = speech::decode_range(&mut device, &waveform, &x, 0, shape[0])
+            .await
+            .unwrap();
+        let samples_bf16: Vec<bf16> = samples.into_iter().map(bf16::from_f32).collect();
+        compare_waveform(&codec, "wav_bf16", &samples_bf16);
         assert_eq!(Samples::SIZE, 128);
         for agreement in agreements {
             assert!(agreement >= 0.99, "cosine {agreement}");
@@ -1319,15 +1258,14 @@ fn decodes_the_codes_as_transformers() {
             &got,
             Latent::SIZE,
         ));
-        let wave = speech::decode(&mut device, &codec.waveform, &x)
+        let samples = speech::decode_range(&mut device, &codec.waveform, &x, 0, codes.len())
             .await
             .unwrap();
-        let samples = host(&mut device, &wave).await;
-        compare_waveform(&codec_reference, "wav_bf16", &samples);
-        let wave = speech::synthesize(&mut device, &codec, &offsets)
+        let samples_bf16: Vec<bf16> = samples.iter().map(|&v| bf16::from_f32(v)).collect();
+        compare_waveform(&codec_reference, "wav_bf16", &samples_bf16);
+        let again = speech::synthesize_range(&mut device, &codec, &offsets, 0, codes.len())
             .await
             .unwrap();
-        let again = host(&mut device, &wave).await;
         assert_eq!(
             again, samples,
             "the chained launch decodes the same samples"

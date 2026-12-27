@@ -30,6 +30,33 @@ pub trait Model: Send + Sync {
         device: &'a mut Device,
         codes: &'a [i32],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<f32>>> + Send + 'a>>;
+
+    fn decode_context<'a>(
+        &'a self,
+        device: &'a mut Device,
+        codes: &'a [i32],
+        context: usize,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<f32>>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut wave = self.decode(device, codes).await?;
+            let drop = context.saturating_mul(Self::SAMPLES).min(wave.len());
+            Ok(wave.split_off(drop))
+        })
+    }
+
+    fn decode_batch<'a>(
+        &'a self,
+        device: &'a mut Device,
+        items: &'a [(&'a [i32], usize)],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Vec<f32>>>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(items.len());
+            for &(codes, context) in items {
+                out.push(self.decode_context(device, codes, context).await?);
+            }
+            Ok(out)
+        })
+    }
 }
 
 /// Choices for building a stateless [`Vocoder`].
@@ -81,6 +108,21 @@ pub(crate) trait Served: Send + Sync {
         weights: &'a Weights,
         codes: &'a [i32],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<f32>>> + Send + 'a>>;
+
+    fn decode_context<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        codes: &'a [i32],
+        context: usize,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<f32>>> + Send + 'a>>;
+
+    fn decode_batch<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        items: &'a [(&'a [i32], usize)],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Vec<f32>>>> + Send + 'a>>;
 }
 
 pub(crate) struct Stateless<V>(PhantomData<fn() -> V>);
@@ -126,6 +168,30 @@ impl<V: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<V> 
         codes: &'a [i32],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<f32>>> + Send + 'a>> {
         Box::pin(async move { weights.of::<V>()?.decode(device, codes).await })
+    }
+
+    fn decode_context<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        codes: &'a [i32],
+        context: usize,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<f32>>> + Send + 'a>> {
+        Box::pin(async move {
+            weights
+                .of::<V>()?
+                .decode_context(device, codes, context)
+                .await
+        })
+    }
+
+    fn decode_batch<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        items: &'a [(&'a [i32], usize)],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Vec<f32>>>> + Send + 'a>> {
+        Box::pin(async move { weights.of::<V>()?.decode_batch(device, items).await })
     }
 }
 
@@ -214,5 +280,26 @@ impl Vocoder {
         codes: &'a [i32],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<f32>>> + Send + 'a>> {
         self.served.decode(device, weights, codes)
+    }
+
+    /// Decode `codes` past the leading `context` context frames using caller-owned `weights`.
+    pub fn decode_context<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        codes: &'a [i32],
+        context: usize,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<f32>>> + Send + 'a>> {
+        self.served.decode_context(device, weights, codes, context)
+    }
+
+    /// Decode a batch of `(codes, context)` clips using caller-owned `weights`.
+    pub fn decode_batch<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        items: &'a [(&'a [i32], usize)],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Vec<f32>>>> + Send + 'a>> {
+        self.served.decode_batch(device, weights, items)
     }
 }

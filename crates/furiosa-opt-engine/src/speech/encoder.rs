@@ -8,12 +8,22 @@
 //!   layer, the scores and the residuals.
 
 use super::qwen3_tts::{Signal, add, combine, linear, masked, norm_blocks, window};
+use crate::function::forward_pe4;
 use crate::{AsyncModule, Function, forward};
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::Biased;
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{
     Attending, CHANNELS, Code, Down1, Down2, Down3, Down4, Encoder, Entries, FRAMES, FramePair,
     GROUPS, Heads, Hidden, HiddenOut, Input, LEAD, Layer, Long, SAMPLES,
     SAMPLES_A_FRAME as ENCODER_SAMPLES_A_FRAME, STRIDES, Short, Span, Stage, Wide1,
+};
+use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{EncTap2, EncTap3};
+use furiosa_opt_models::models::decoder::attention::qwen3_tts::pe4::mimi::{
+    Blk32, Blk64, Blk128, C32, C64, C128, C256, C512, C1024, D256, D640, D1536, D4096,
+    DownsamplePe4, DownsampleRvqPe4, Groups16, LEAD_LAST, LEAD_S1, LEAD_S1_DOWN, LEAD_S2,
+    LEAD_S2_DOWN, LEAD_S3, LEAD_S3_DOWN, LEAD_S4, LEAD_S4_DOWN, MAX_SAMPLES_PE4, MidPe4, MimiPe4,
+    MimiPe4Span, MimiTransformerPe4, MiniPe4, Part16, Part32, Part64, Part80, Part96, Part128,
+    Raw16, ShortPe4, SlidingConvPe4, StageUnitExpandPe4, Tile16, Tile64, Tile256, Tile1024,
+    Tile1280, Tile3072, Tile6144,
 };
 use furiosa_opt_models::modules::language::{DenseGreedy, Greedy};
 use furiosa_opt_models::ops::index::copy;
@@ -684,3 +694,377 @@ async fn upload(device: &mut Device, bytes: &[u8]) -> io::Result<HbmBuffer> {
 }
 
 const _: () = assert!(FRAMES * 960 == SAMPLES && Long::SAMPLES == SAMPLES);
+
+async fn read_bf16_latents(
+    device: &mut Device,
+    buf: &HbmBuffer,
+    live: usize,
+) -> io::Result<(usize, Vec<f32>)> {
+    let mut bytes = vec![0u8; live * HiddenOut::SIZE * size_of::<bf16>()];
+    buf.alias(..bytes.len())
+        .map_err(io::Error::other)?
+        .to_host(&mut device.pdma)
+        .output(&mut bytes[..])
+        .await
+        .map_err(io::Error::other)?;
+    let values = bytes
+        .chunks_exact(2)
+        .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+        .collect();
+    Ok((live, values))
+}
+
+/// The downsampled 12.5 Hz BF16 latents of `samples` on 8-PE (`[live, 512]` FP32 on host).
+pub async fn latents(
+    device: &mut Device,
+    encoder: &Encoder,
+    samples: &[f32],
+) -> io::Result<(usize, Vec<f32>)> {
+    let encoded = stages(device, encoder, samples).await?;
+    read_bf16_latents(device, &encoded.latents, encoded.live).await
+}
+
+fn check_pe4_samples(samples: &[f32]) -> io::Result<()> {
+    if samples.is_empty() || samples.len() > MAX_SAMPLES_PE4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "4-PE Mimi encoder holds 1 to 245760 samples, 10.24 s",
+        ));
+    }
+    Ok(())
+}
+
+/// Full on-device 4-PE Mimi speech encoding + 16-codebook RVQ (`ceil(samples / 1920)` frames).
+pub async fn encode_pe4(
+    device: &mut Device,
+    encoder: &MimiPe4,
+    samples: &[f32],
+) -> io::Result<Vec<[i32; GROUPS]>> {
+    check_pe4_samples(samples)?;
+    if samples.len() <= MiniPe4::SAMPLES {
+        spanned_encode_pe4::<MiniPe4>(device, encoder, samples).await
+    } else if samples.len() <= MidPe4::SAMPLES {
+        spanned_encode_pe4::<MidPe4>(device, encoder, samples).await
+    } else {
+        spanned_encode_pe4::<ShortPe4>(device, encoder, samples).await
+    }
+}
+
+/// 4-PE Mimi 12.5 Hz BF16 latents (`[live, 512]` FP32 on host).
+pub async fn latents_pe4(
+    device: &mut Device,
+    encoder: &MimiPe4,
+    samples: &[f32],
+) -> io::Result<(usize, Vec<f32>)> {
+    check_pe4_samples(samples)?;
+    let (live, buf) = if samples.len() <= MiniPe4::SAMPLES {
+        spanned_latents_pe4::<MiniPe4>(device, encoder, samples).await?
+    } else if samples.len() <= MidPe4::SAMPLES {
+        spanned_latents_pe4::<MidPe4>(device, encoder, samples).await?
+    } else {
+        spanned_latents_pe4::<ShortPe4>(device, encoder, samples).await?
+    };
+    read_bf16_latents(device, &buf, live).await
+}
+
+async fn upload_raw_pe4<S: MimiPe4Span>(
+    device: &mut Device,
+    samples: &[f32],
+) -> io::Result<HbmBuffer> {
+    let mut bytes = vec![0u8; (1 + S::RawRows::SIZE) * Raw16::SIZE * 2];
+    for (dst_c, &sample) in bytes[Raw16::SIZE * 2..].chunks_exact_mut(2).zip(samples) {
+        dst_c.copy_from_slice(&bf16::from_f32(sample).to_bits().to_le_bytes());
+    }
+    upload(device, &bytes).await
+}
+
+async fn run_seanet_and_transformer_pe4<S: MimiPe4Span>(
+    device: &mut Device,
+    encoder: &MimiPe4,
+    samples: &[f32],
+) -> io::Result<(usize, Signal<S::Frames, Hidden>)> {
+    let live = samples.len().div_ceil(SAMPLES_A_FRAME);
+    let raw = upload_raw_pe4::<S>(device, samples).await?;
+    let (f, w) = (&encoder.framed, &encoder.seanet);
+
+    macro_rules! slide_into {
+        (
+            $rows:ty, $in:ty, $out:ty, $tap:ty, $part:ty, $blk:ty, $tile:ty,
+            $taps:literal, $h:literal, $rw:literal, $post_elu:literal,
+            $conv:expr, $src:expr, $body_off:expr, $halo_off:expr, $dst_buf:expr, $dst_off:expr
+        ) => {{
+            let body: Signal<$rows, $in> = window($src, $body_off)?;
+            let halo: Signal<$rows, $in> = window($src, $halo_off)?;
+            let mut dst: Signal<$rows, $out> = window($dst_buf, $dst_off)?;
+            Function::new(
+                SlidingConvPe4::<
+                    $in,
+                    $out,
+                    $tap,
+                    $part,
+                    $blk,
+                    $tile,
+                    $taps,
+                    $h,
+                    $rw,
+                    false,
+                    $post_elu,
+                    true,
+                > {
+                    conv: $conv,
+                    tile: PhantomData,
+                },
+                forward_pe4,
+            )
+            .forward_into(device, (), &mut (), (&body, &halo), &mut dst)?;
+        }};
+    }
+
+    macro_rules! stage_pe4 {
+        (
+            $r_in:ty, $r_out:ty, $c:ty, $h:ty, $up:ty, $ub:ty, $ut:ty, $ep:ty, $eb:ty, $rw_u:literal,
+            $d_in:ty, $d_out:ty, $dp:ty, $dt:ty, $rw_d:literal, $post_elu:literal,
+            $stage:expr, $src:expr, $lead_src:expr, $halo_src:expr, $mid:expr, $lead_mid:expr, $dst:expr, $lead_dst:expr
+        ) => {{
+            let body: Signal<$r_in, $c> = window($src, $lead_src)?;
+            let halo: Signal<$r_in, $c> = window($src, $halo_src)?;
+            let mut mid: Signal<$r_in, $c> = window($mid, $lead_mid)?;
+            Function::new(
+                StageUnitExpandPe4::<$c, $h, $up, $ub, $ut, $ep, $eb, $ut, $rw_u> {
+                    unit: &$stage.unit,
+                    expand: &$stage.expand,
+                    tiles: PhantomData,
+                },
+                forward_pe4,
+            )
+            .forward_into(device, (), &mut (), (&body, &halo), &mut mid)?;
+            slide_into!(
+                $r_out,
+                $d_in,
+                $d_out,
+                EncTap2,
+                $dp,
+                Blk128,
+                $dt,
+                2,
+                1,
+                $rw_d,
+                $post_elu,
+                &$stage.down,
+                $mid,
+                1,
+                0,
+                $dst,
+                $lead_dst
+            );
+        }};
+    }
+
+    slide_into!(
+        S::RawRows,
+        Raw16,
+        Wide1,
+        EncTap2,
+        Part16,
+        Blk128,
+        Tile1280,
+        2,
+        1,
+        40,
+        false,
+        &w.first,
+        &raw,
+        1,
+        0,
+        &f.s1,
+        1
+    );
+    stage_pe4!(
+        S::T0,
+        S::T1,
+        C64,
+        C32,
+        Part64,
+        Blk32,
+        Tile6144,
+        Part32,
+        Blk64,
+        24,
+        D256,
+        C128,
+        Part128,
+        Tile3072,
+        24,
+        false,
+        w.stage1,
+        &f.s1,
+        LEAD_S1,
+        LEAD_S1 - 2,
+        &f.s1_down,
+        LEAD_S1_DOWN,
+        &f.s2,
+        LEAD_S2
+    );
+    stage_pe4!(
+        S::T1,
+        S::T2,
+        C128,
+        C64,
+        Part128,
+        Blk64,
+        Tile3072,
+        Part64,
+        Blk128,
+        12,
+        D640,
+        C256,
+        Part80,
+        Tile1024,
+        64,
+        false,
+        w.stage2,
+        &f.s2,
+        LEAD_S2,
+        0,
+        &f.s2_down,
+        LEAD_S2_DOWN,
+        &f.s3,
+        LEAD_S3
+    );
+    stage_pe4!(
+        S::T2,
+        S::T3,
+        C256,
+        C128,
+        Part64,
+        Blk128,
+        Tile1024,
+        Part128,
+        Blk128,
+        16,
+        D1536,
+        C512,
+        Part96,
+        Tile256,
+        64,
+        false,
+        w.stage3,
+        &f.s3,
+        LEAD_S3,
+        0,
+        &f.s3_down,
+        LEAD_S3_DOWN,
+        &f.s4,
+        LEAD_S4
+    );
+    stage_pe4!(
+        S::T3,
+        S::Frames,
+        C512,
+        C256,
+        Part64,
+        Blk128,
+        Tile256,
+        Part128,
+        Blk128,
+        16,
+        D4096,
+        C1024,
+        Part128,
+        Tile16,
+        16,
+        true,
+        w.stage4,
+        &f.s4,
+        LEAD_S4,
+        0,
+        &f.s4_down,
+        LEAD_S4_DOWN,
+        &f.last,
+        LEAD_LAST
+    );
+
+    let last_body: Signal<S::Frames, C1024> = window(&f.last, LEAD_LAST)?;
+    let last_halo: Signal<S::Frames, C1024> = window(&f.last, 0)?;
+    let seanet = Function::new(
+        SlidingConvPe4::<
+            C1024,
+            Hidden,
+            EncTap3,
+            Part64,
+            Blk128,
+            Tile64,
+            3,
+            2,
+            16,
+            false,
+            false,
+            true,
+        > {
+            conv: &w.last,
+            tile: PhantomData,
+        },
+        forward_pe4,
+    )
+    .forward(device, (), &mut (), (&last_body, &last_halo))
+    .await?;
+
+    let transformed = Function::new(
+        MimiTransformerPe4::<S::Frames> {
+            weights: &encoder.transformer,
+            frames: PhantomData,
+        },
+        forward_pe4,
+    )
+    .forward(device, (), &mut (), &seanet)
+    .await?;
+    Ok((live, transformed))
+}
+
+async fn spanned_latents_pe4<S: MimiPe4Span>(
+    device: &mut Device,
+    encoder: &MimiPe4,
+    samples: &[f32],
+) -> io::Result<(usize, HbmBuffer)> {
+    let (live, transformed) = run_seanet_and_transformer_pe4::<S>(device, encoder, samples).await?;
+    let latents = Function::new(
+        DownsamplePe4::<S> {
+            downsample: &encoder.downsample,
+            span: PhantomData,
+        },
+        forward_pe4,
+    )
+    .forward(device, (), &mut (), &transformed)
+    .await?;
+    Ok((live, latents.into_buffer()))
+}
+
+async fn spanned_encode_pe4<S: MimiPe4Span>(
+    device: &mut Device,
+    encoder: &MimiPe4,
+    samples: &[f32],
+) -> io::Result<Vec<[i32; GROUPS]>> {
+    let (live, transformed) = run_seanet_and_transformer_pe4::<S>(device, encoder, samples).await?;
+    let codes_hbm = Function::new(
+        DownsampleRvqPe4::<S> {
+            downsample: &encoder.downsample,
+            rvq: &encoder.rvq,
+            span: PhantomData,
+        },
+        forward_pe4,
+    )
+    .forward(device, (), &mut (), &transformed)
+    .await?;
+    let host = codes_hbm
+        .to_host::<m![Groups16, { Symbol<S::Coded> }]>(&mut device.pdma)
+        .await
+        .map_err(io::Error::other)?
+        .into_vec();
+    let mut out = vec![[0i32; GROUPS]; live];
+    for (g, group_row) in host.chunks_exact(S::Coded::SIZE).enumerate() {
+        for (f, &code) in group_row[..live].iter().enumerate() {
+            out[f][g] = code;
+        }
+    }
+    Ok(out)
+}
