@@ -69,6 +69,14 @@ class Layout(StrictModel):
     def levels(self) -> tuple[mp.Mapping, ...]:
         return self.chip, self.cluster, self.slice, self.lane, self.element
 
+    def local_size(self, sizes: dict[str, int], axes: set[str]) -> int:
+        size = 1
+        for level in (self.lane, self.element):
+            factors = mp.to_factors(level, sizes)
+            assert factors is not None
+            size *= math.prod(f.extent for f in factors if f.axis in axes)
+        return size
+
 
 def require_decision(value: None) -> None:
     raise PlanError(f"expected a concrete decision, received {value}")
