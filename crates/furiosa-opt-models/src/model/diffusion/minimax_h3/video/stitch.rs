@@ -3,7 +3,7 @@
 use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
 use crate::Error;
 use furiosa_opt_std::prelude::{AxisName, M};
-use std::{io, ops::Range};
+use std::ops::Range;
 use video::TOKENS;
 use video::tiling::{
     CLIPS, DECODED_VALUES, FADE_FRAMES, GROUPS, GroupIndex, KEPT_FRAMES, OUTPUT_SHAPE, PIXEL_LEFTS,
@@ -47,7 +47,9 @@ impl Stitch {
     /// Allocate stitching buffers that retain the checked number of tail frames.
     pub(super) fn with_frames(frames: FrameCount) -> Result<Self, Error> {
         let mut tiles = Vec::new();
-        tiles.try_reserve_exact(TILES).map_err(allocation)?;
+        tiles
+            .try_reserve_exact(TILES)
+            .map_err(|error| Error::OutOfMemory(error.to_string()))?;
         for _ in 0..TILES {
             tiles.push(Pixels::tile()?);
         }
@@ -273,12 +275,10 @@ impl Video {
     }
 }
 
-fn zeroed_floats(length: usize) -> io::Result<Vec<f32>> {
-    bytemuck::allocation::try_zeroed_vec(length).map_err(|()| io::ErrorKind::OutOfMemory.into())
-}
-
-fn allocation(error: std::collections::TryReserveError) -> io::Error {
-    io::Error::new(io::ErrorKind::OutOfMemory, error)
+fn zeroed_floats(length: usize) -> Result<Vec<f32>, Error> {
+    bytemuck::allocation::try_zeroed_vec(length).map_err(|()| {
+        Error::OutOfMemory(format!("the host cannot hold {length} FP32 video values"))
+    })
 }
 
 #[cfg(test)]

@@ -2,7 +2,6 @@
 //! window and enough transient space for either encoding or another pipeline stage.
 
 use crate::Error;
-use std::io;
 
 /// A pipeline's encoder memory grant and other stages' maximum transient storage. Persistent
 /// weights and compiled-entry allocations are already placed before free memory is measured.
@@ -38,7 +37,7 @@ impl Fit {
         let peak = encoding.max(limits.beside);
         let memory = available.min(limits.bytes);
         let spare = memory.checked_sub(fixed).and_then(|n| n.checked_sub(peak)).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::OutOfMemory,
+            Error::OutOfMemory(
                 format!("{memory} bytes/chip do not hold {fixed} fixed encoder bytes beside {SLOTS} streamed layers of {layer} bytes and the request ({request} bytes), or other pipeline requests ({} bytes)", limits.beside))
         })?;
         let resident = layers.min(spare / layer);
@@ -97,6 +96,6 @@ mod tests {
             6,
         )
         .unwrap_err();
-        assert!(matches!(error, Error::Io(error) if error.kind() == io::ErrorKind::OutOfMemory));
+        assert!(matches!(error, Error::OutOfMemory(_)));
     }
 }

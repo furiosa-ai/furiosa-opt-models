@@ -1,6 +1,8 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for kernel trees.
+//! Stage-1 [`Load`](crate::checkpoint::Load) and Stage-2 [`Transfer`](crate::checkpoint::Transfer)
+//! implementations for kernel trees.
 //!
-//! - Every implementation is plain Rust with zero macros.
+//! - `parameters!` declares a tree whose children load themselves; `leaves!` pairs with a custom
+//!   `Load`.
 //! - [`Target`] adapts single-layer checkpoint parsers across `Lazy`, `Delta`,
 //!   `Layered<N, Lazy>`, and `Layered<N, Delta>` while preserving per-leaf layout transposition
 //!   through [`lay_out`].
@@ -15,7 +17,7 @@ use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 
-use super::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer, lay_out};
+use super::{Children, Loader, lay_out};
 use crate::Error;
 use crate::tensor::Source;
 
@@ -433,31 +435,8 @@ impl<const BITS: usize, E: M + 'static> Target<HostReader<f32, E>> for F32<BITS>
     }
 }
 
-impl<const BITS: usize> Load for F32<BITS> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl<const BITS: usize> Transfer for F32<BITS> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self::In<From>,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self::In<Target>,
-        _: &'a Self::In<Patch>,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+parameters! {
+    [const BITS: usize] F32<BITS> => Self,
 }
 
 impl<D1, C1, S1, D2, C2, S2> Target<(RawReader<D1>, RawReader<D2>)>

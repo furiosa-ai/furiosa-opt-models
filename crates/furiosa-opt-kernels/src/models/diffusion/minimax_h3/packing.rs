@@ -38,15 +38,18 @@ impl Plan {
         self.text_tokens
     }
 
-    pub fn text_rows_per_part(&self) -> usize {
+    /// Text rows of one part, with their strip padding.
+    pub fn text_rows(&self) -> usize {
         self.work.text
     }
 
-    pub fn packed_rows_per_part(&self) -> usize {
+    /// Text and media rows of one part, before block padding.
+    pub fn packed_rows(&self) -> usize {
         self.work.packed
     }
 
-    pub fn work_rows_per_part(&self) -> usize {
+    /// Computed rows of one part, in whole projection blocks.
+    pub fn work_rows(&self) -> usize {
         self.work.computed
     }
 
@@ -539,9 +542,9 @@ pub(super) mod tests {
         );
         assert_eq!(
             (
-                plan.text_rows_per_part(),
-                plan.packed_rows_per_part(),
-                plan.work_rows_per_part(),
+                plan.text_rows(),
+                plan.packed_rows(),
+                plan.work_rows(),
                 plan.query_rows(),
                 plan.key_count()
             ),
@@ -612,9 +615,9 @@ pub(super) mod tests {
             let plan = capacity.plan(tokens).unwrap();
             assert_eq!(
                 (
-                    plan.text_rows_per_part(),
-                    plan.packed_rows_per_part(),
-                    plan.work_rows_per_part(),
+                    plan.text_rows(),
+                    plan.packed_rows(),
+                    plan.work_rows(),
                     plan.query_rows(),
                     plan.key_count()
                 ),
@@ -622,7 +625,7 @@ pub(super) mod tests {
             );
         }
         let extents: BTreeSet<_> = (1..=2048)
-            .map(|tokens| capacity.plan(tokens).unwrap().work_rows_per_part())
+            .map(|tokens| capacity.plan(tokens).unwrap().work_rows())
             .collect();
         assert_eq!(extents, BTreeSet::from([9472, 9728, 9984]));
     }
@@ -634,7 +637,7 @@ pub(super) mod tests {
             let plan = capacity.plan(text).unwrap();
             let (mut source, mut queries) = (BTreeSet::new(), BTreeSet::new());
             for part in 0..4 {
-                for row in 0..plan.work_rows_per_part() {
+                for row in 0..plan.work_rows() {
                     if let Some(token) = plan.token(part, row) {
                         assert!(source.insert(token.upstream_row()));
                         assert!(queries.insert(token.query_row()));
@@ -676,13 +679,13 @@ pub(super) mod tests {
                 assert_eq!(first..first + rows, part.span(modality).rows());
                 first += rows;
             }
-            assert_eq!(spans.packed_rows(), plan.packed_rows_per_part());
-            assert_eq!(spans.work_rows(), plan.work_rows_per_part());
+            assert_eq!(spans.packed_rows(), plan.packed_rows());
+            assert_eq!(spans.work_rows(), plan.work_rows());
             assert_eq!(
                 spans.guards().start()..spans.work_rows(),
-                plan.packed_rows_per_part()..plan.work_rows_per_part()
+                plan.packed_rows()..plan.work_rows()
             );
-            assert_eq!(spans.allocation_tail(), plan.work_rows_per_part()..10496);
+            assert_eq!(spans.allocation_tail(), plan.work_rows()..10496);
             for error in [
                 plan.span_plan::<axis::Rows<9984>>().unwrap_err(),
                 plan.span_plan::<axis::Rows<11520>>().unwrap_err(),
@@ -707,7 +710,7 @@ pub(super) mod tests {
             let prefix = plan.block_prefix::<axis::Rows<10496>>().unwrap();
             let spans = plan.span_plan::<axis::Rows<10496>>().unwrap();
             assert_eq!(prefix.rows(), spans.work_rows());
-            assert_eq!(prefix.blocks() * ROW_BLOCK, plan.work_rows_per_part());
+            assert_eq!(prefix.blocks() * ROW_BLOCK, plan.work_rows());
             assert_eq!(prefix.interval().start(), 0);
         }
         let plan = Capacity::default().plan(129).unwrap();
@@ -759,7 +762,7 @@ pub(super) mod tests {
     #[test]
     fn capacity_is_configurable_and_allocation_geometry_is_checked() {
         let capacity = Capacity::new(513).unwrap();
-        assert_eq!(capacity.plan(513).unwrap().text_rows_per_part(), 144);
+        assert_eq!(capacity.plan(513).unwrap().text_rows(), 144);
         assert!(capacity.plan(514).is_err());
         let larger = Capacity::with_gather_rows(513, 11520).unwrap();
         assert_eq!(

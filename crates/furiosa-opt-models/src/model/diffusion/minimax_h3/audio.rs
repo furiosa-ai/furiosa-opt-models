@@ -14,7 +14,7 @@ use furiosa_opt_kernels::ops::convolution::{
     input::Latent as Channels,
 };
 use furiosa_opt_std::prelude::*;
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 /// Contiguous FP32 architecture latents, before time-major packing and allocation padding.
 pub(super) const INPUT_SHAPE: [usize; 3] = [Stereo::SIZE, Channels::SIZE, audio::Latent::SAMPLES];
@@ -112,10 +112,9 @@ impl Output {
     }
 
     pub(super) async fn to_host(self, device: &SharedDevice) -> Result<Vec<f32>, Error> {
-        let [waveform]: [HbmBuffer; 1] =
-            self.0.finish().await?.try_into().map_err(|_| {
-                io::Error::other("H3 audio decoder returned an invalid output count")
-            })?;
+        let [waveform]: [HbmBuffer; 1] = self.0.finish().await?.try_into().map_err(|_| {
+            Error::Internal("H3 audio decoder returned an invalid output count".into())
+        })?;
         let waveform =
             audio::Output::<Chips>::try_from(waveform).map_err(Error::device("audio decoder"))?;
         let samples = device.with_device(|device| {

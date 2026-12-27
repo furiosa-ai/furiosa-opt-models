@@ -13,8 +13,9 @@
 //! - Every load, transfer and call fails with [`Error`], so one `?` chains them.
 //!   [`Error::InvalidInput`] refuses a shape, index, range or option the caller passed, and
 //!   [`Error::Unsupported`] refuses a well-formed request that nothing implements.
-//!   [`Error::Device`] is a failure of the device, and [`Error::Io`] one of a file, of another
-//!   operating system call or of host memory.
+//!   [`Error::Device`] is a failure of the device, [`Error::OutOfMemory`] host memory or an
+//!   allocation budget that does not suffice, [`Error::Internal`] a broken invariant of the engine,
+//!   and [`Error::Io`] a failed file or other operating system call.
 //! - [`Vision`] and [`Audio`] turn images, video frames, and audio clips into rows of their
 //!   language model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the

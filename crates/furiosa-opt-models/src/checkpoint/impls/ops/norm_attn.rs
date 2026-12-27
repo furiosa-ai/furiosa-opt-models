@@ -1,5 +1,5 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for normalization,
-//! embedding, rotary, and attention ops.
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
+//! normalization, embedding, rotary, and attention ops.
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
@@ -24,45 +24,14 @@ use rayon::prelude::*;
 
 use super::super::{HostReader, Target, load_host, load_host_const, ready_vec};
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::tensor::{Dtype, dtype};
 
-// RmsNorm
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Load> Load
-    for RmsNorm<Width, EPSILON, Chips, Parameter>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.field("weight", "weight", Parameter::load).map(Self::new))
-    }
-}
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Transfer> Transfer
-    for RmsNorm<Width, EPSILON, Chips, Parameter>
-{
-    type In<X: Memory> = RmsNorm<Width, EPSILON, Chips, Parameter::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("weight", |p| {
-            Parameter::map::<From, To, O>(&from.weight, op, p)
-        })
-        .map(RmsNorm::new)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Parameter::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })
-    }
+parameters! {
+    [Parameter; Width: AxisName, const EPSILON: usize, Chips: M]
+    RmsNorm<Width, EPSILON, Chips, Parameter>;
+    In<X> = RmsNorm<Width, EPSILON, Chips, Parameter::In<X>>;
+    RmsNorm::new { weight: Parameter }
 }
 
 // UnitRmsNorm
@@ -87,38 +56,10 @@ where
     }
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Transfer> Transfer
-    for UnitRmsNorm<Width, EPSILON, Chips, T>
-{
-    type In<X: Memory> = UnitRmsNorm<Width, EPSILON, Chips, T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("0", |p| {
-            RmsNorm::<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>::map::<From, To, O>(
-                &from.0, op, p,
-            )
-        })
-        .map(UnitRmsNorm)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            RmsNorm::<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>::patch::<
-                Target,
-                Patch,
-                O,
-            >(&mut target.0, &patch.0, op, p)
-        })
-    }
+leaves! {
+    [T; Width: AxisName, const EPSILON: usize, Chips: M] UnitRmsNorm<Width, EPSILON, Chips, T>;
+    In<X> = UnitRmsNorm<Width, EPSILON, Chips, T::In<X>>;
+    { 0: RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>> }
 }
 
 // LayerNorm
@@ -145,164 +86,30 @@ where
     }
 }
 
-impl<W: Transfer, Epsilon: Transfer, const EPSILON: usize> Transfer
-    for LayerNorm<W, Epsilon, EPSILON>
-{
-    type In<X: Memory> = LayerNorm<W::In<X>, Epsilon::In<X>, EPSILON>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| W::map::<From, To, O>(&from.weight, op, p))?;
-        let bias = path.push("bias", |p| W::map::<From, To, O>(&from.bias, op, p))?;
-        let epsilon = path.push("epsilon", |p| {
-            Epsilon::map::<From, To, O>(&from.epsilon, op, p)
-        })?;
-        Ok(LayerNorm::new(weight, bias, epsilon))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            W::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            W::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })?;
-        path.push("epsilon", |p| {
-            Epsilon::patch::<Target, Patch, O>(&mut target.epsilon, &patch.epsilon, op, p)
-        })
+leaves! {
+    [W, Epsilon; const EPSILON: usize] LayerNorm<W, Epsilon, EPSILON>;
+    In<X> = LayerNorm<W::In<X>, Epsilon::In<X>, EPSILON>;
+    LayerNorm::new {
+        weight: W,
+        bias: W,
+        epsilon: Epsilon,
     }
 }
 
-// AdaptiveRms
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Load> Load
-    for AdaptiveRms<Width, EPSILON, Chips, T>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("weight", "weight", Weight::<m![Width], Chips, T>::load)
-                .map(|weight| Self { weight })
-        })
-    }
+parameters! {
+    [T; Width: AxisName, const EPSILON: usize, Chips: M] AdaptiveRms<Width, EPSILON, Chips, T>;
+    In<X> = AdaptiveRms<Width, EPSILON, Chips, T::In<X>>;
+    { weight: Weight<m![Width], Chips, T> }
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Transfer> Transfer
-    for AdaptiveRms<Width, EPSILON, Chips, T>
-{
-    type In<X: Memory> = AdaptiveRms<Width, EPSILON, Chips, T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            Weight::<m![Width], Chips, T>::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        Ok(AdaptiveRms { weight })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Weight::<m![Width], Chips, T>::patch::<Target, Patch, O>(
-                &mut target.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })
-    }
+parameters! {
+    [T; Width: AxisName, const EPSILON: usize, Chips: M] FinalNorm<Width, EPSILON, Chips, T>;
+    In<X> = FinalNorm<Width, EPSILON, Chips, T::In<X>>;
+    { weight: Weight<m![Width], Chips, T> }
 }
 
-// FinalNorm
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Load> Load
-    for FinalNorm<Width, EPSILON, Chips, T>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("weight", "weight", Weight::<m![Width], Chips, T>::load)
-                .map(|weight| Self { weight })
-        })
-    }
-}
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Transfer> Transfer
-    for FinalNorm<Width, EPSILON, Chips, T>
-{
-    type In<X: Memory> = FinalNorm<Width, EPSILON, Chips, T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            Weight::<m![Width], Chips, T>::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        Ok(FinalNorm { weight })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Weight::<m![Width], Chips, T>::patch::<Target, Patch, O>(
-                &mut target.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })
-    }
-}
-
-// PerRow
-
-impl<Norm: Load> Load for PerRow<Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.field("0", "", Norm::load).map(Self))
-    }
-}
-
-impl<Norm: Transfer> Transfer for PerRow<Norm> {
-    type In<X: Memory> = PerRow<Norm::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("0", |p| Norm::map::<From, To, O>(&from.0, op, p))
-            .map(PerRow)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            Norm::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
+parameters! {
+    PerRow<Norm> { 0: Norm = "" }
 }
 
 // Embedding
@@ -376,287 +183,50 @@ where
     }
 }
 
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter: Transfer> Transfer
-    for Embedding<Vocabulary, Hidden, Chips, Parameter>
-{
-    type In<X: Memory> = Embedding<Vocabulary, Hidden, Chips, Parameter::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("weight", |p| {
-            Parameter::map::<From, To, O>(&from.weight, op, p)
-        })
-        .map(Embedding::new)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Parameter::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })
-    }
+leaves! {
+    [Parameter; Vocabulary: AxisName, Hidden: AxisName, Chips: M]
+    Embedding<Vocabulary, Hidden, Chips, Parameter>;
+    In<X> = Embedding<Vocabulary, Hidden, Chips, Parameter::In<X>>;
+    Embedding::new { weight: Parameter }
 }
 
-// Factorized
-
-impl<Table: Load> Load for Factorized<Table> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("table", "", Table::load)
-                .map(|table| Self { table })
-        })
-    }
+parameters! {
+    Factorized<Table> { table: Table = "" }
 }
 
-impl<Table: Transfer> Transfer for Factorized<Table> {
-    type In<X: Memory> = Factorized<Table::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let table = path.push("table", |p| Table::map::<From, To, O>(&from.table, op, p))?;
-        Ok(Factorized { table })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("table", |p| {
-            Table::patch::<Target, Patch, O>(&mut target.table, &patch.table, op, p)
-        })
-    }
-}
-
-// Rotary
-
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Load
-    for Rotary<Head, Rotated, D, Chips>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self::new()))
-    }
-}
-
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Transfer
-    for Rotary<Head, Rotated, D, Chips>
-{
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self::new())
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+parameters! {
+    [Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M]
+    Rotary<Head, Rotated, D, Chips> => Self::new(),
 }
 
 // SplitHalf (Transfer only; decoder.rs owns config-derived TableIn Load)
 
-impl<Head: AxisName, Frequency: Transfer> Transfer for SplitHalf<Head, Frequency> {
-    type In<X: Memory> = SplitHalf<Head, Frequency::In<X>>;
+leaves! {
+    [Frequency; Head: AxisName] SplitHalf<Head, Frequency>;
+    In<X> = SplitHalf<Head, Frequency::In<X>>;
+    { frequency: Frequency; head: PhantomData }
+}
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let frequency = path.push("frequency", |p| {
-            Frequency::map::<From, To, O>(&from.frequency, op, p)
-        })?;
-        Ok(SplitHalf {
-            frequency,
-            head: PhantomData,
-        })
-    }
+parameters! {
+    Component<T> { phase: T, sign: T }
+}
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("frequency", |p| {
-            Frequency::patch::<Target, Patch, O>(&mut target.frequency, &patch.frequency, op, p)
-        })
+parameters! {
+    [T; Rotated: AxisName, Chips: M] Coefficients<Rotated, Chips, T>;
+    In<X> = Coefficients<Rotated, Chips, T::In<X>>;
+    {
+        low: Component<T>,
+        high: Component<T>,
+        amplitude: T;
+        shape: PhantomData,
     }
 }
 
-// Component
-
-impl<T: Load> Load for Component<T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let phase = children.ask(l.field("phase", "phase", T::load))?;
-            let sign = children.ask(l.field("sign", "sign", T::load))?;
-            children
-                .node(phase.zip(sign))
-                .map(|(phase, sign)| Self { phase, sign })
-        })
-    }
-}
-
-impl<T: Transfer> Transfer for Component<T> {
-    type In<X: Memory> = Component<T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let phase = path.push("phase", |p| T::map::<From, To, O>(&from.phase, op, p))?;
-        let sign = path.push("sign", |p| T::map::<From, To, O>(&from.sign, op, p))?;
-        Ok(Component { phase, sign })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("phase", |p| {
-            T::patch::<Target, Patch, O>(&mut target.phase, &patch.phase, op, p)
-        })?;
-        path.push("sign", |p| {
-            T::patch::<Target, Patch, O>(&mut target.sign, &patch.sign, op, p)
-        })
-    }
-}
-
-// Coefficients
-
-impl<Rotated: AxisName, Chips: M, T: Load> Load for Coefficients<Rotated, Chips, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let low = children.ask(l.field("low", "low", Component::<T>::load))?;
-            let high = children.ask(l.field("high", "high", Component::<T>::load))?;
-            let amplitude = children.ask(l.field("amplitude", "amplitude", T::load))?;
-            let node = match (low, high, amplitude) {
-                (Some(low), Some(high), Some(amplitude)) => Some(Self {
-                    low,
-                    high,
-                    amplitude,
-                    shape: PhantomData,
-                }),
-                _ => None,
-            };
-            children.node(node)
-        })
-    }
-}
-
-impl<Rotated: AxisName, Chips: M, T: Transfer> Transfer for Coefficients<Rotated, Chips, T> {
-    type In<X: Memory> = Coefficients<Rotated, Chips, T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let low = path.push("low", |p| {
-            Component::<T>::map::<From, To, O>(&from.low, op, p)
-        })?;
-        let high = path.push("high", |p| {
-            Component::<T>::map::<From, To, O>(&from.high, op, p)
-        })?;
-        let amplitude = path.push("amplitude", |p| {
-            T::map::<From, To, O>(&from.amplitude, op, p)
-        })?;
-        Ok(Coefficients {
-            low,
-            high,
-            amplitude,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("low", |p| {
-            Component::<T>::patch::<Target, Patch, O>(&mut target.low, &patch.low, op, p)
-        })?;
-        path.push("high", |p| {
-            Component::<T>::patch::<Target, Patch, O>(&mut target.high, &patch.high, op, p)
-        })?;
-        path.push("amplitude", |p| {
-            T::patch::<Target, Patch, O>(&mut target.amplitude, &patch.amplitude, op, p)
-        })
-    }
-}
-
-// Attention
-
-impl<Heads: Load, Scale: Load, const STRATEGY: Strategy, const FLASH: Flash> Load
-    for Attention<Heads, Scale, STRATEGY, FLASH>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let heads = children.ask(l.field("heads", "heads", Heads::load))?;
-            let scale = children.ask(l.field("scale", "scale", Scale::load))?;
-            children
-                .node(heads.zip(scale))
-                .map(|(heads, scale)| Self { heads, scale })
-        })
-    }
-}
-
-impl<Heads: Transfer, Scale: Transfer, const STRATEGY: Strategy, const FLASH: Flash> Transfer
-    for Attention<Heads, Scale, STRATEGY, FLASH>
-{
-    type In<X: Memory> = Attention<Heads::In<X>, Scale::In<X>, STRATEGY, FLASH>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let heads = path.push("heads", |p| Heads::map::<From, To, O>(&from.heads, op, p))?;
-        let scale = path.push("scale", |p| Scale::map::<From, To, O>(&from.scale, op, p))?;
-        Ok(Attention { heads, scale })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("heads", |p| {
-            Heads::patch::<Target, Patch, O>(&mut target.heads, &patch.heads, op, p)
-        })?;
-        path.push("scale", |p| {
-            Scale::patch::<Target, Patch, O>(&mut target.scale, &patch.scale, op, p)
-        })
-    }
+parameters! {
+    [Heads, Scale; const STRATEGY: Strategy, const FLASH: Flash]
+    Attention<Heads, Scale, STRATEGY, FLASH>;
+    In<X> = Attention<Heads::In<X>, Scale::In<X>, STRATEGY, FLASH>;
+    { heads: Heads, scale: Scale }
 }
 
 // full::HeadNorm and replicated BF16 gain target
@@ -782,48 +352,11 @@ where
     }
 }
 
-impl<
-    Head: AxisName,
-    Chips: M,
-    Parameter: Transfer,
-    Epsilon: Transfer,
-    const EPSILON: usize,
-    Rotated,
-> Transfer for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-{
-    type In<X: Memory> = HeadNorm<Head, Chips, Parameter::In<X>, Epsilon::In<X>, EPSILON, Rotated>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            Parameter::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        let epsilon = path.push("epsilon", |p| {
-            Epsilon::map::<From, To, O>(&from.epsilon, op, p)
-        })?;
-        Ok(HeadNorm {
-            weight,
-            epsilon,
-            head: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Parameter::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("epsilon", |p| {
-            Epsilon::patch::<Target, Patch, O>(&mut target.epsilon, &patch.epsilon, op, p)
-        })
-    }
+leaves! {
+    [Parameter, Epsilon; Head: AxisName, Chips: M, const EPSILON: usize, Rotated]
+    HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>;
+    In<X> = HeadNorm<Head, Chips, Parameter::In<X>, Epsilon::In<X>, EPSILON, Rotated>;
+    { weight: Parameter, epsilon: Epsilon; head: PhantomData }
 }
 
 // full::Projection
@@ -933,165 +466,27 @@ where
     }
 }
 
-impl<L: Transfer, Head, Rotated, const SOURCE: QkvSource> Transfer
-    for Projection<L, Head, Rotated, SOURCE>
-{
-    type In<X: Memory> = Projection<L::In<X>, Head, Rotated, SOURCE>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("0", |p| L::map::<From, To, O>(&from.0, op, p))
-            .map(Projection::new)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            L::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
+leaves! {
+    [L; Head, Rotated, const SOURCE: QkvSource] Projection<L, Head, Rotated, SOURCE>;
+    In<X> = Projection<L::In<X>, Head, Rotated, SOURCE>;
+    Projection::new { 0: L }
 }
 
-// full::UnitDivision
-
-impl<Head: AxisName, const EPSILON: usize> Load for UnitDivision<Head, EPSILON> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self(PhantomData)))
-    }
+parameters! {
+    [Head: AxisName, const EPSILON: usize] UnitDivision<Head, EPSILON> => Self(PhantomData),
 }
 
-impl<Head: AxisName, const EPSILON: usize> Transfer for UnitDivision<Head, EPSILON> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self(PhantomData))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+parameters! {
+    FullJoined<P> { 0: P = "" }
 }
 
-// full::Joined
-
-impl<P: Load> Load for FullJoined<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.field("0", "", P::load).map(Self))
-    }
-}
-
-impl<P: Transfer> Transfer for FullJoined<P> {
-    type In<X: Memory> = FullJoined<P::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("0", |p| P::map::<From, To, O>(&from.0, op, p))
-            .map(FullJoined)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            P::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
-}
-
-// gqa::causal::Causal
-
-impl<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-> Load for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self::default()))
-    }
-}
-
-impl<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-> Transfer for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self::default())
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// attention::Split and attention::Packed
-
-impl<Width, KvHeads, Groups, Head> Load for Split<Width, KvHeads, Groups, Head> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self::new()))
-    }
-}
-
-impl<Width, KvHeads, Groups, Head> Transfer for Split<Width, KvHeads, Groups, Head> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self::new())
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+parameters! {
+    [
+        Placement: M, Query: AxisName, LocalKv: AxisName, Groups: AxisName, Head: AxisName,
+        const SCALE: usize,
+    ]
+    Causal<Placement, Query, LocalKv, Groups, Head, SCALE> => Self::default(),
+    [Width, KvHeads, Groups, Head] Split<Width, KvHeads, Groups, Head> => Self::new(),
 }
 
 fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
@@ -1197,26 +592,8 @@ where
     }
 }
 
-impl<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar> Transfer
-    for Packed<KvHeads, S, Hbm, D>
-{
-    type In<X: Memory> = Packed<KvHeads, S, X, D>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        op.leaf::<D, m![1], S>(&from.0, path)
-            .map(|tensor| Packed(tensor, PhantomData))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        op.leaf::<D, m![1], S>(&mut target.0, &patch.0, path)
-    }
+leaves! {
+    [; KvHeads: AxisName, S: M + 'static, D: MaterializableScalar] Packed<KvHeads, S, Hbm, D>;
+    In<X> = Packed<KvHeads, S, X, D>;
+    { 0 as "": HbmTensor<D, m![1], S>; 1: PhantomData }
 }

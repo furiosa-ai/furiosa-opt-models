@@ -70,7 +70,7 @@ impl Checkpoint {
             });
             mapped.collect()
         })
-        .map_err(Error::Io)
+        .map_err(Error::from)
     }
 
     /// [`Checkpoint::open`] with `config_json`, when given, parsed as the JSON Python's `json`
@@ -151,7 +151,7 @@ impl Checkpoint {
             });
             declared.collect()
         })
-        .map_err(Error::Io)
+        .map_err(Error::from)
     }
 
     /// The same tensors and config, read as a framework quantizes a BF16 checkpoint online: each

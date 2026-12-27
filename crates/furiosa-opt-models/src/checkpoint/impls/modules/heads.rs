@@ -115,36 +115,10 @@ where
     }
 }
 
-impl<H: AxisName, V: AxisName, Head: Transfer, Select: Transfer> Transfer
-    for Greedy<H, V, Head, Select>
-{
-    type In<X: Memory> = Greedy<H, V, Head::In<X>, Select::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let head = path.push("head", |p| Head::map::<From, To, O>(&from.head, op, p))?;
-        let argmax = path.push("argmax", |p| {
-            Select::map::<From, To, O>(&from.argmax, op, p)
-        })?;
-        Ok(Greedy::new(head, argmax))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("head", |p| {
-            Head::patch::<Target, Patch, O>(&mut target.head, &patch.head, op, p)
-        })?;
-        path.push("argmax", |p| {
-            Select::patch::<Target, Patch, O>(&mut target.argmax, &patch.argmax, op, p)
-        })
-    }
+leaves! {
+    [Head, Select; H: AxisName, V: AxisName] Greedy<H, V, Head, Select>;
+    In<X> = Greedy<H, V, Head::In<X>, Select::In<X>>;
+    Greedy::new { head: Head, argmax: Select }
 }
 
 // Classifier
@@ -633,25 +607,8 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
     }
 }
 
-impl<T: Transfer> Transfer for GateUp<T> {
-    type In<X: Memory> = GateUp<T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        T::map::<From, To, O>(&from.0, op, path).map(GateUp)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        T::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
-    }
+leaves! {
+    GateUp<T> { 0 as "": T }
 }
 
 // MoE TopK, Normalize, and Reduce
@@ -676,80 +633,13 @@ where
     }
 }
 
-impl<Experts, Selected, C, Ranks: Transfer> Transfer for TopK<Experts, Selected, C, Ranks> {
-    type In<X: Memory> = TopK<Experts, Selected, C, Ranks::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("ranks", |p| Ranks::map::<From, To, O>(&from.ranks, op, p))
-            .map(TopK::new)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("ranks", |p| {
-            Ranks::patch::<Target, Patch, O>(&mut target.ranks, &patch.ranks, op, p)
-        })
-    }
+leaves! {
+    [Ranks; Experts, Selected, C] TopK<Experts, Selected, C, Ranks>;
+    In<X> = TopK<Experts, Selected, C, Ranks::In<X>>;
+    TopK::new { ranks: Ranks }
 }
 
-impl Load for Normalize {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Normalize {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl<P> Load for Reduce<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self::default()))
-    }
-}
-
-impl<P> Transfer for Reduce<P> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self::default())
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+parameters! {
+    Normalize => Self,
+    [P] Reduce<P> => Self::default(),
 }

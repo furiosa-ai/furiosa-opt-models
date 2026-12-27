@@ -20,7 +20,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{embeddings::Chips, vide
 use furiosa_opt_kernels::ops::attention::{flash::Span, single};
 use furiosa_opt_std::prelude::*;
 use half::f16;
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 /// Checked framework video options owning one fixed-profile latent payload.
 pub(super) struct Input {
@@ -163,10 +163,9 @@ impl Decoder {
         host: &mut HostBuffer,
         stitch: &mut Stitch,
     ) -> Result<(), Error> {
-        let [pixels]: [HbmBuffer; 1] =
-            flight.finish().await?.try_into().map_err(|_| {
-                io::Error::other("H3 video decoder returned an invalid output count")
-            })?;
+        let [pixels]: [HbmBuffer; 1] = flight.finish().await?.try_into().map_err(|_| {
+            Error::Internal("H3 video decoder returned an invalid output count".into())
+        })?;
         let source = video::Pixels::<Chips>::try_from(pixels)
             .map_err(Error::device("video decoder"))?
             .into_buffer();
@@ -184,7 +183,7 @@ impl Decoder {
             Ok(())
         })?;
         let values = bytemuck::try_cast_slice::<u8, f32>(host)
-            .map_err(|error| io::Error::other(format!("pinned H3 video pixels: {error:?}")))?;
+            .map_err(|error| Error::Internal(format!("pinned H3 video pixels: {error:?}")))?;
         stitch.accept(group, values)
     }
 

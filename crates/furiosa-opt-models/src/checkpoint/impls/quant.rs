@@ -1,5 +1,5 @@
-//! [`Load`] and [`Transfer`] implementations for [`Weight`], [`BlockScaled`],
-//! `fp8`, `nvfp4`, [`Grouped`], [`Bf16Rounded`], and [`Sharded`].
+//! [`Load`] and [`Transfer`](crate::checkpoint::Transfer) implementations for [`Weight`],
+//! [`BlockScaled`], `fp8`, `nvfp4`, [`Grouped`], [`Bf16Rounded`], and [`Sharded`].
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -27,160 +27,47 @@ use crate::checkpoint::quantization::{
     fp8_block_layout, fp8_channels, fp8_channels_bf16, fp8_folded, fp8_grid, nvfp4_codes,
     nvfp4_factor, nvfp4_scales,
 };
-use crate::checkpoint::{Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::tensor::Source;
 
 const GROUPED_OUTPUT_BLOCK: usize = 32;
 const FP8_SCALE_SPELLINGS: [&str; 2] = ["weight_scale", "weight_scale_inv"];
 
-// Weight
-
-impl<S: M, Chips: M, T: Load> Load for Weight<S, Chips, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.field("tensor", "", T::load).map(Self::new))
-    }
-}
-
-impl<S: M, Chips: M, T: Transfer> Transfer for Weight<S, Chips, T> {
-    type In<X: Memory> = Weight<S, Chips, T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("tensor", |p| T::map::<From, To, O>(&from.tensor, op, p))
-            .map(Weight::new)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("tensor", |p| {
-            T::patch::<Target, Patch, O>(&mut target.tensor, &patch.tensor, op, p)
-        })
-    }
+parameters! {
+    [T; S: M, Chips: M] Weight<S, Chips, T>;
+    In<X> = Weight<S, Chips, T::In<X>>;
+    Weight::new { tensor: T = "" }
 }
 
 // BlockScaled
 
-impl<
-    In: AxisName,
-    Out: AxisName,
-    E: MaterializableScalar,
-    S: MaterializableScalar,
-    B: M + 'static,
-    C: Transfer,
-    Chips: M + 'static,
-    W: M + 'static,
-> Transfer for BlockScaled<In, Out, E, S, B, C, Chips, Hbm, W>
-{
-    type In<X: Memory> = BlockScaled<In, Out, E, S, B, C::In<X>, Chips, X, W>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            <HbmTensor<E, Chips, W> as Transfer>::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        let weight_scale = path.push("weight_scale", |p| {
-            <HbmTensor<S, Chips, B> as Transfer>::map::<From, To, O>(&from.weight_scale, op, p)
-        })?;
-        let contract = path.push("contract", |p| C::map::<From, To, O>(&from.contract, op, p))?;
-        Ok(BlockScaled::new(weight, weight_scale, contract))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            <HbmTensor<E, Chips, W> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })?;
-        path.push("weight_scale", |p| {
-            <HbmTensor<S, Chips, B> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.weight_scale,
-                &patch.weight_scale,
-                op,
-                p,
-            )
-        })?;
-        path.push("contract", |p| {
-            C::patch::<Target, Patch, O>(&mut target.contract, &patch.contract, op, p)
-        })
+leaves! {
+    [
+        C;
+        In: AxisName, Out: AxisName, E: MaterializableScalar, S: MaterializableScalar,
+        B: M + 'static, Chips: M + 'static, W: M + 'static,
+    ]
+    BlockScaled<In, Out, E, S, B, C, Chips, Hbm, W>;
+    In<X> = BlockScaled<In, Out, E, S, B, C::In<X>, Chips, X, W>;
+    BlockScaled::new {
+        weight: HbmTensor<E, Chips, W>,
+        weight_scale: HbmTensor<S, Chips, B>,
+        contract: C,
     }
 }
 
-impl<
-    In: AxisName,
-    Out: AxisName,
-    E: MaterializableScalar,
-    S: MaterializableScalar,
-    B: M + 'static,
-    C: Transfer,
-    Chips: M + 'static,
-    W: M + 'static,
-    const N: usize,
-> Transfer for BlockScaled<In, Out, E, S, B, C, Chips, Layered<N, Hbm>, W>
-{
-    type In<X: Memory> = BlockScaled<In, Out, E, S, B, C::In<X>, Chips, Layered<N, X>, W>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            <StackedTensor<E, Chips, W, N> as Transfer>::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        let weight_scale = path.push("weight_scale", |p| {
-            <StackedTensor<S, Chips, B, N> as Transfer>::map::<From, To, O>(
-                &from.weight_scale,
-                op,
-                p,
-            )
-        })?;
-        let contract = path.push("contract", |p| C::map::<From, To, O>(&from.contract, op, p))?;
-        Ok(BlockScaled::new(weight, weight_scale, contract))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            <StackedTensor<E, Chips, W, N> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })?;
-        path.push("weight_scale", |p| {
-            <StackedTensor<S, Chips, B, N> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.weight_scale,
-                &patch.weight_scale,
-                op,
-                p,
-            )
-        })?;
-        path.push("contract", |p| {
-            C::patch::<Target, Patch, O>(&mut target.contract, &patch.contract, op, p)
-        })
+leaves! {
+    [
+        C;
+        In: AxisName, Out: AxisName, E: MaterializableScalar, S: MaterializableScalar,
+        B: M + 'static, Chips: M + 'static, W: M + 'static, const N: usize,
+    ]
+    BlockScaled<In, Out, E, S, B, C, Chips, Layered<N, Hbm>, W>;
+    In<X> = BlockScaled<In, Out, E, S, B, C::In<X>, Chips, Layered<N, X>, W>;
+    BlockScaled::new {
+        weight: StackedTensor<E, Chips, W, N>,
+        weight_scale: StackedTensor<S, Chips, B, N>,
+        contract: C,
     }
 }
 
@@ -424,90 +311,15 @@ where
     }
 }
 
-// fp8
-
-impl Load for fp8::Block {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
+parameters! {
+    fp8::Block => Self,
+    fp8::Cancelled => Self,
 }
 
-impl Transfer for fp8::Block {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Load for fp8::Cancelled {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for fp8::Cancelled {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl<In, Out, W: Transfer, S: Transfer, Format> Transfer
-    for fp8::ChannelScaled<In, Out, W, S, Format>
-{
-    type In<X: Memory> = fp8::ChannelScaled<In, Out, W::In<X>, S::In<X>, Format>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let codes = path.push("0", |p| W::map::<From, To, O>(&from.0, op, p))?;
-        let scales = path.push("1", |p| S::map::<From, To, O>(&from.1, op, p))?;
-        Ok(fp8::ChannelScaled::new(codes, scales))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            W::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })?;
-        path.push("1", |p| {
-            S::patch::<Target, Patch, O>(&mut target.1, &patch.1, op, p)
-        })
-    }
+leaves! {
+    [W, S; In, Out, Format] fp8::ChannelScaled<In, Out, W, S, Format>;
+    In<X> = fp8::ChannelScaled<In, Out, W::In<X>, S::In<X>, Format>;
+    fp8::ChannelScaled::new { 0: W, 1: S }
 }
 
 fn exact_folded_reader<In: M + 'static, Out: M + 'static>(
@@ -794,116 +606,22 @@ impl Load for W4A16 {
     }
 }
 
-impl Transfer for W4A16 {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+leaves! {
+    W4A16 => Self,
 }
 
-impl Transfer for W4A4<Hbm> {
-    type In<X: Memory> = W4A4<X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let global = path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.global, op, p)
-        })?;
-        let restore = path.push("restore", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.restore, op, p)
-        })?;
-        Ok(W4A4 { global, restore })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("global", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })?;
-        path.push("restore", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.restore,
-                &patch.restore,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [] W4A4<Hbm>;
+    In<X> = W4A4<X>;
+    { global: HbmTensor<f32, Chip, m![1 # 8]>, restore: HbmTensor<f32, Chip, m![1 # 8]> }
 }
 
-impl<const N: usize> Transfer for W4A4<Layered<N, Hbm>> {
-    type In<X: Memory> = W4A4<Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let global = path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, O>(
-                &from.global,
-                op,
-                p,
-            )
-        })?;
-        let restore = path.push("restore", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, O>(
-                &from.restore,
-                op,
-                p,
-            )
-        })?;
-        Ok(W4A4 { global, restore })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("global", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.global,
-                &patch.global,
-                op,
-                p,
-            )
-        })?;
-        path.push("restore", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.restore,
-                &patch.restore,
-                op,
-                p,
-            )
-        })
+leaves! {
+    [; const N: usize] W4A4<Layered<N, Hbm>>;
+    In<X> = W4A4<Layered<N, X>>;
+    {
+        global: StackedTensor<f32, Chip, m![1 # 8], N>,
+        restore: StackedTensor<f32, Chip, m![1 # 8], N>,
     }
 }
 
@@ -987,78 +705,16 @@ where
     }
 }
 
-impl<A: Transfer, Mode> Transfer for GlobalScale<A, Mode, Hbm> {
-    type In<X: Memory> = GlobalScale<A::In<X>, Mode, X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
-        let scale = path.push("scale", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, O>(&from.scale, op, p)
-        })?;
-        Ok(GlobalScale::new(input, scale))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("input", |p| {
-            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
-        })?;
-        path.push("scale", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.scale,
-                &patch.scale,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [A; Mode] GlobalScale<A, Mode, Hbm>;
+    In<X> = GlobalScale<A::In<X>, Mode, X>;
+    GlobalScale::new { input: A, scale: HbmTensor<f32, Chip, m![1 # 8]> }
 }
 
-impl<A: Transfer, Mode, const N: usize> Transfer for GlobalScale<A, Mode, Layered<N, Hbm>> {
-    type In<X: Memory> = GlobalScale<A::In<X>, Mode, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let input = path.push("input", |p| A::map::<From, To, O>(&from.input, op, p))?;
-        let scale = path.push("scale", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, O>(
-                &from.scale,
-                op,
-                p,
-            )
-        })?;
-        Ok(GlobalScale::new(input, scale))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("input", |p| {
-            A::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
-        })?;
-        path.push("scale", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.scale,
-                &patch.scale,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [A; Mode, const N: usize] GlobalScale<A, Mode, Layered<N, Hbm>>;
+    In<X> = GlobalScale<A::In<X>, Mode, Layered<N, X>>;
+    GlobalScale::new { input: A, scale: StackedTensor<f32, Chip, m![1 # 8], N> }
 }
 
 // grouped
@@ -1250,82 +906,17 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static> Transfer for Grouped<In, Out, Chips, Hbm> {
-    type In<X: Memory> = Grouped<In, Out, Chips, X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            <HbmTensor<bf16, Chips, grouped::Layout<In, Out>> as Transfer>::map::<From, To, O>(
-                &from.weight,
-                op,
-                p,
-            )
-        })?;
-        Ok(Grouped {
-            weight,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            <HbmTensor<bf16, Chips, grouped::Layout<In, Out>> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [; In: AxisName, Out: AxisName, Chips: M + 'static] Grouped<In, Out, Chips, Hbm>;
+    In<X> = Grouped<In, Out, Chips, X>;
+    { weight: HbmTensor<bf16, Chips, grouped::Layout<In, Out>>; shape: PhantomData }
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize> Transfer
-    for Grouped<In, Out, Chips, Layered<N, Hbm>>
-{
-    type In<X: Memory> = Grouped<In, Out, Chips, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight =
-            path.push("weight", |p| {
-                <StackedTensor<bf16, Chips, grouped::Layout<In, Out>, N> as Transfer>::map::<
-                    From,
-                    To,
-                    O,
-                >(&from.weight, op, p)
-            })?;
-        Ok(Grouped {
-            weight,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            <StackedTensor<bf16, Chips, grouped::Layout<In, Out>, N> as Transfer>::patch::<
-                Target,
-                Patch,
-                O,
-            >(&mut target.weight, &patch.weight, op, p)
-        })
-    }
+leaves! {
+    [; In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize]
+    Grouped<In, Out, Chips, Layered<N, Hbm>>;
+    In<X> = Grouped<In, Out, Chips, Layered<N, X>>;
+    { weight: StackedTensor<bf16, Chips, grouped::Layout<In, Out>, N>; shape: PhantomData }
 }
 
 // rounded
@@ -1368,68 +959,17 @@ where
     }
 }
 
-impl<C: M + 'static, S: M + 'static, E: M + 'static> Transfer for Bf16Rounded<C, S, Hbm, E> {
-    type In<X: Memory> = Bf16Rounded<C, S, X, E>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let tensor = path.push("0", |p| {
-            <HbmTensor<f32, C, E> as Transfer>::map::<From, To, O>(&from.0, op, p)
-        })?;
-        Ok(Bf16Rounded::new(tensor))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            <HbmTensor<f32, C, E> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.0,
-                &patch.0,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [; C: M + 'static, S: M + 'static, E: M + 'static] Bf16Rounded<C, S, Hbm, E>;
+    In<X> = Bf16Rounded<C, S, X, E>;
+    Bf16Rounded::new { 0: HbmTensor<f32, C, E> }
 }
 
-impl<C: M + 'static, S: M + 'static, E: M + 'static, const N: usize> Transfer
-    for Bf16Rounded<C, S, Layered<N, Hbm>, E>
-{
-    type In<X: Memory> = Bf16Rounded<C, S, Layered<N, X>, E>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let tensor = path.push("0", |p| {
-            <StackedTensor<f32, C, E, N> as Transfer>::map::<From, To, O>(&from.0, op, p)
-        })?;
-        Ok(Bf16Rounded::new(tensor))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            <StackedTensor<f32, C, E, N> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.0,
-                &patch.0,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [; C: M + 'static, S: M + 'static, E: M + 'static, const N: usize]
+    Bf16Rounded<C, S, Layered<N, Hbm>, E>;
+    In<X> = Bf16Rounded<C, S, Layered<N, X>, E>;
+    Bf16Rounded::new { 0: StackedTensor<f32, C, E, N> }
 }
 
 // sharded
@@ -1495,80 +1035,18 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static> Transfer
-    for Sharded<In, Out, WI, WO, C, Hbm>
-{
-    type In<X: Memory> = Sharded<In, Out, WI, WO, C, X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let tensor = path.push("tensor", |p| {
-            <HbmTensor<bf16, C, m![Out, In]> as Transfer>::map::<From, To, O>(&from.tensor, op, p)
-        })?;
-        Ok(Sharded {
-            tensor,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("tensor", |p| {
-            <HbmTensor<bf16, C, m![Out, In]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.tensor,
-                &patch.tensor,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [; In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static]
+    Sharded<In, Out, WI, WO, C, Hbm>;
+    In<X> = Sharded<In, Out, WI, WO, C, X>;
+    { tensor: HbmTensor<bf16, C, m![Out, In]>; shape: PhantomData }
 }
 
-impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, const N: usize>
-    Transfer for Sharded<In, Out, WI, WO, C, Layered<N, Hbm>>
-{
-    type In<X: Memory> = Sharded<In, Out, WI, WO, C, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let tensor = path.push("tensor", |p| {
-            <StackedTensor<bf16, C, m![Out, In], N> as Transfer>::map::<From, To, O>(
-                &from.tensor,
-                op,
-                p,
-            )
-        })?;
-        Ok(Sharded {
-            tensor,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("tensor", |p| {
-            <StackedTensor<bf16, C, m![Out, In], N> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.tensor,
-                &patch.tensor,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [; In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, const N: usize]
+    Sharded<In, Out, WI, WO, C, Layered<N, Hbm>>;
+    In<X> = Sharded<In, Out, WI, WO, C, Layered<N, X>>;
+    { tensor: StackedTensor<bf16, C, m![Out, In], N>; shape: PhantomData }
 }
 
 #[cfg(test)]

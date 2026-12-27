@@ -1,5 +1,5 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for convolution,
-//! reduction, index, pointwise, mapping, and collective ops.
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
+//! convolution, reduction, index, pointwise, mapping, and collective ops.
 
 use std::f64::consts::PI;
 use std::marker::PhantomData;
@@ -40,7 +40,7 @@ use crate::Error;
 use crate::checkpoint::impls::{
     HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, ready_vec,
 };
-use crate::checkpoint::{Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 
 fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
     Arc::new(move || Ok(values.clone()))
@@ -272,38 +272,10 @@ impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Convoluti
     }
 }
 
-impl<W: Transfer, B: Transfer, const STRIDE: usize, const DILATION: usize, P> Transfer
-    for Convolution<W, B, STRIDE, DILATION, P>
-{
-    type In<X: Memory> = Convolution<W::In<X>, B::In<X>, STRIDE, DILATION, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| W::map::<From, To, O>(&from.weight, op, p))?;
-        let bias = path.push("bias", |p| B::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(Convolution {
-            weight,
-            bias,
-            pads: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            W::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            B::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+leaves! {
+    [W, B; const STRIDE: usize, const DILATION: usize, P] Convolution<W, B, STRIDE, DILATION, P>;
+    In<X> = Convolution<W::In<X>, B::In<X>, STRIDE, DILATION, P>;
+    { weight: W, bias: B; pads: PhantomData }
 }
 
 // ConvolutionTranspose
@@ -325,38 +297,10 @@ where
     }
 }
 
-impl<W: Transfer, B: Transfer, const STRIDE: usize, P> Transfer
-    for ConvolutionTranspose<W, B, STRIDE, P>
-{
-    type In<X: Memory> = ConvolutionTranspose<W::In<X>, B::In<X>, STRIDE, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| W::map::<From, To, O>(&from.weight, op, p))?;
-        let bias = path.push("bias", |p| B::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(ConvolutionTranspose {
-            weight,
-            bias,
-            pads: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            W::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            B::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+leaves! {
+    [W, B; const STRIDE: usize, P] ConvolutionTranspose<W, B, STRIDE, P>;
+    In<X> = ConvolutionTranspose<W::In<X>, B::In<X>, STRIDE, P>;
+    { weight: W, bias: B; pads: PhantomData }
 }
 
 // Snake
@@ -382,40 +326,14 @@ where
     }
 }
 
-impl<C: AxisName, X: M, I: Transfer, F: Transfer> Transfer for Snake<C, X, I, F> {
-    type In<T: Memory> = Snake<C, X, I::In<T>, F::In<T>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let periods = path.push("periods", |p| I::map::<From, To, O>(&from.periods, op, p))?;
-        let offset = path.push("offset", |p| I::map::<From, To, O>(&from.offset, op, p))?;
-        let weight = path.push("weight", |p| F::map::<From, To, O>(&from.weight, op, p))?;
-        Ok(Snake {
-            periods,
-            offset,
-            weight,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("periods", |p| {
-            I::patch::<Target, Patch, O>(&mut target.periods, &patch.periods, op, p)
-        })?;
-        path.push("offset", |p| {
-            I::patch::<Target, Patch, O>(&mut target.offset, &patch.offset, op, p)
-        })?;
-        path.push("weight", |p| {
-            F::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })
+leaves! {
+    [I, F; C: AxisName, X: M] Snake<C, X, I, F>;
+    In<T> = Snake<C, X, I::In<T>, F::In<T>>;
+    {
+        periods: I,
+        offset: I,
+        weight: F;
+        shape: PhantomData,
     }
 }
 
@@ -433,118 +351,16 @@ impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<
     }
 }
 
-impl<C: AxisName, X: M, T: Transfer> Transfer for Waveform<C, X, T> {
-    type In<R: Memory> = Waveform<C, X, T::In<R>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let band = path.push("band", |p| T::map::<From, To, O>(&from.band, op, p))?;
-        Ok(Waveform {
-            band,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("band", |p| {
-            T::patch::<Target, Patch, O>(&mut target.band, &patch.band, op, p)
-        })
-    }
+leaves! {
+    [T; C: AxisName, X: M] Waveform<C, X, T>;
+    In<R> = Waveform<C, X, T::In<R>>;
+    { band: T; shape: PhantomData }
 }
 
-// Lift
-
-impl Load for Lift {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Lift {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// convolution::residual::Sum
-
-impl Load for ResidualSum {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for ResidualSum {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// convolution::residual::Mean
-
-impl<P> Load for ResidualMean<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self(PhantomData)))
-    }
-}
-
-impl<P> Transfer for ResidualMean<P> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self(PhantomData))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+parameters! {
+    Lift => Self,
+    ResidualSum => Self,
+    [P] ResidualMean<P> => Self(PhantomData),
 }
 
 // Argmax
@@ -568,62 +384,14 @@ impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, 
     }
 }
 
-impl<V: AxisName, Chips: M, Indices: Transfer> Transfer for Argmax<V, Chips, Indices> {
-    type In<X: Memory> = Argmax<V, Chips, Indices::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let indices = path.push("indices", |p| {
-            Indices::map::<From, To, O>(&from.indices, op, p)
-        })?;
-        Ok(Argmax {
-            indices,
-            vocabulary: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("indices", |p| {
-            Indices::patch::<Target, Patch, O>(&mut target.indices, &patch.indices, op, p)
-        })
-    }
+leaves! {
+    [Indices; V: AxisName, Chips: M] Argmax<V, Chips, Indices>;
+    In<X> = Argmax<V, Chips, Indices::In<X>>;
+    { indices: Indices; vocabulary: PhantomData }
 }
 
-// Scatter
-
-impl Load for Scatter {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Scatter {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+parameters! {
+    Scatter => Self,
 }
 
 // Registers
@@ -650,68 +418,15 @@ impl<
     }
 }
 
-impl<
-    W: AxisName,
-    const AT: usize,
-    const N: usize,
-    Chips: M,
-    T: Transfer,
-    const SHAPE: RegisterShape,
-> Transfer for Registers<W, AT, N, Chips, T, SHAPE>
-{
-    type In<X: Memory> = Registers<W, AT, N, Chips, T::In<X>, SHAPE>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let rows = path.push("rows", |p| T::map::<From, To, O>(&from.rows, op, p))?;
-        Ok(Registers {
-            rows,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("rows", |p| {
-            T::patch::<Target, Patch, O>(&mut target.rows, &patch.rows, op, p)
-        })
-    }
+leaves! {
+    [T; W: AxisName, const AT: usize, const N: usize, Chips: M, const SHAPE: RegisterShape]
+    Registers<W, AT, N, Chips, T, SHAPE>;
+    In<X> = Registers<W, AT, N, Chips, T::In<X>, SHAPE>;
+    { rows: T; shape: PhantomData }
 }
 
-// Gather
-
-impl Load for Gather {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Gather {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+parameters! {
+    Gather => Self,
 }
 
 // Derive
@@ -755,714 +470,45 @@ where
     }
 }
 
-impl<Rows: AxisName, Chips: M + 'static> Transfer for Derive<Rows, Chips, Hbm> {
-    type In<X: Memory> = Derive<Rows, Chips, X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let iota = path.push("iota", |p| op.leaf(&from.iota, p))?;
-        let grid = path.push("grid", |p| op.leaf(&from.grid, p))?;
-        let pairs = path.push("pairs", |p| op.leaf(&from.pairs, p))?;
-        Ok(Derive { iota, grid, pairs })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("iota", |p| op.leaf(&mut target.iota, &patch.iota, p))?;
-        path.push("grid", |p| op.leaf(&mut target.grid, &patch.grid, p))?;
-        path.push("pairs", |p| op.leaf(&mut target.pairs, &patch.pairs, p))
+leaves! {
+    [; Rows: AxisName, Chips: M + 'static] Derive<Rows, Chips, Hbm>;
+    In<X> = Derive<Rows, Chips, X>;
+    {
+        iota: HbmTensor<i32, Chips, m![Rows, 1 # 8]>,
+        grid: HbmTensor<i32, Chips, Grid<Rows>>,
+        pairs: HbmTensor<i32, Chips, Pairs<Rows>>,
     }
 }
 
-// pointwise::add::Add
-
-impl Load for Add {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
+parameters! {
+    Add => Self,
+    Relu => Self,
+    QuickGelu => Self,
+    Gelu => Self,
+    NewGelu => Self,
+    Silu => Self,
+    Sigmoid => Self,
+    Tanh => Self,
+    Multiply => Self,
+    QueryScale => Self,
+    GatedAdd => Self,
+    SwiGlu => Self,
+    [D] Convert<D> => Self(PhantomData),
+    Denormalize => Self,
+    Softplus => Self,
+    [Lower, Upper] Clamp<Lower, Upper> => Self(PhantomData),
+    Subtract => Self,
+    Abs => Self,
+    [Output] Reshape<Output> => Self::new(),
+    [Left, Right] Split<Left, Right> => Self::new(),
+    [P, Strategy] AllGather<P, Strategy> => Self::default(),
+    [P] AllReduce<P> => Self::default(),
 }
 
-impl Transfer for Add {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+parameters! {
+    Scale<Factor> { 0: Factor = "" }
 }
 
-// pointwise::activation
-
-impl Load for Relu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Relu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Load for QuickGelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for QuickGelu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Load for Gelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Gelu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Load for NewGelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for NewGelu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Load for Silu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Silu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Load for Sigmoid {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Sigmoid {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Load for Tanh {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Tanh {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// pointwise::multiply
-
-impl<Factor: Load> Load for Scale<Factor> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.field("0", "", Factor::load).map(Self))
-    }
-}
-
-impl<Factor: Transfer> Transfer for Scale<Factor> {
-    type In<X: Memory> = Scale<Factor::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("0", |p| Factor::map::<From, To, O>(&from.0, op, p))
-            .map(Scale)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            Factor::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
-}
-
-impl Load for Multiply {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Multiply {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Load for QueryScale {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for QueryScale {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// pointwise::gated::Add
-
-impl Load for GatedAdd {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for GatedAdd {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// pointwise::SwiGlu
-
-impl Load for SwiGlu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for SwiGlu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// pointwise::cast::Convert
-
-impl<D> Load for Convert<D> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self(PhantomData)))
-    }
-}
-
-impl<D> Transfer for Convert<D> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self(PhantomData))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// pointwise::rescale::Denormalize
-
-impl Load for Denormalize {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Denormalize {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// pointwise::softplus::Softplus
-
-impl Load for Softplus {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Softplus {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// pointwise::clamp::Clamp
-
-impl<Lower, Upper> Load for Clamp<Lower, Upper> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self(PhantomData)))
-    }
-}
-
-impl<Lower, Upper> Transfer for Clamp<Lower, Upper> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self(PhantomData))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// pointwise::subtract::Subtract
-
-impl Load for Subtract {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Subtract {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// pointwise::abs::Abs
-
-impl Load for Abs {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Transfer for Abs {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// pointwise::sum::Sum
-
-impl<F: Load> Load for PointwiseSum<F> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.field("0", "", F::load).map(Self))
-    }
-}
-
-impl<F: Transfer> Transfer for PointwiseSum<F> {
-    type In<X: Memory> = PointwiseSum<F::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("0", |p| F::map::<From, To, O>(&from.0, op, p))
-            .map(PointwiseSum)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            F::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
-}
-
-// tensor::mapping::Reshape
-
-impl<Output> Load for Reshape<Output> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self::new()))
-    }
-}
-
-impl<Output> Transfer for Reshape<Output> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self::new())
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// tensor::mapping::Split
-
-impl<Left, Right> Load for Split<Left, Right> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self::new()))
-    }
-}
-
-impl<Left, Right> Transfer for Split<Left, Right> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self::new())
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// ops::collective::AllGather
-
-impl<P, Strategy> Load for AllGather<P, Strategy> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self::default()))
-    }
-}
-
-impl<P, Strategy> Transfer for AllGather<P, Strategy> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self::default())
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-// ops::collective::AllReduce
-
-impl<P> Load for AllReduce<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(Self::default()))
-    }
-}
-
-impl<P> Transfer for AllReduce<P> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self::default())
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+parameters! {
+    PointwiseSum<F> { 0: F = "" }
 }

@@ -1,5 +1,5 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for decoder root
-//! structs and config-derived rotary/paging tables.
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
+//! decoder root structs and config-derived rotary/paging tables.
 
 use std::f32::consts::FRAC_PI_2;
 use std::marker::PhantomData;
@@ -28,7 +28,7 @@ use crate::Error;
 use crate::checkpoint::config;
 use crate::checkpoint::config::scaling::Spectrum;
 use crate::checkpoint::quantization::nvfp4_scales;
-use crate::checkpoint::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
+use crate::checkpoint::{Children, Load, Loader};
 use crate::tensor::{Delta, Lazy, Source};
 
 // ForCausalLM
@@ -61,339 +61,50 @@ impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Hea
     }
 }
 
-impl<G: Geometry, Inner: Transfer, Head: Transfer, P> Transfer for ForCausalLM<G, Inner, Head, P> {
-    type In<X: Memory> = ForCausalLM<G, Inner::In<X>, Head::In<X>, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let model = path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))?;
-        let lm_head = path.push("lm_head", |p| {
-            Head::map::<From, To, O>(&from.lm_head, op, p)
-        })?;
-        Ok(ForCausalLM::new(model, lm_head))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("model", |p| {
-            Inner::patch::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
-        })?;
-        path.push("lm_head", |p| {
-            Head::patch::<Target, Patch, O>(&mut target.lm_head, &patch.lm_head, op, p)
-        })
-    }
+leaves! {
+    [Inner, Head; G: Geometry, P] ForCausalLM<G, Inner, Head, P>;
+    In<X> = ForCausalLM<G, Inner::In<X>, Head::In<X>, P>;
+    ForCausalLM::new { model: Inner, lm_head: Head }
 }
 
-// Model
-
-impl<G: Geometry, Body: Load, Rotary: Load, P> Load for Model<G, Body, Rotary, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let body = children.ask(l.field("body", "", Body::load))?;
-            let rotary_emb = children.ask(l.field("rotary_emb", "rotary_emb", Rotary::load))?;
-            children
-                .node(body.zip(rotary_emb))
-                .map(|(body, rotary_emb)| Self::new(body, rotary_emb))
-        })
-    }
+parameters! {
+    [Body, Rotary; G: Geometry, P] Model<G, Body, Rotary, P>;
+    In<X> = Model<G, Body::In<X>, Rotary::In<X>, P>;
+    Model::new { body: Body = "", rotary_emb: Rotary }
 }
 
-impl<G: Geometry, Body: Transfer, Rotary: Transfer, P> Transfer for Model<G, Body, Rotary, P> {
-    type In<X: Memory> = Model<G, Body::In<X>, Rotary::In<X>, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let body = path.push("body", |p| Body::map::<From, To, O>(&from.body, op, p))?;
-        let rotary_emb = path.push("rotary_emb", |p| {
-            Rotary::map::<From, To, O>(&from.rotary_emb, op, p)
-        })?;
-        Ok(Model::new(body, rotary_emb))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("body", |p| {
-            Body::patch::<Target, Patch, O>(&mut target.body, &patch.body, op, p)
-        })?;
-        path.push("rotary_emb", |p| {
-            Rotary::patch::<Target, Patch, O>(&mut target.rotary_emb, &patch.rotary_emb, op, p)
-        })
-    }
+parameters! {
+    [Inner, Score; G: Geometry, P] ForSequenceClassification<G, Inner, Score, P>;
+    In<X> = ForSequenceClassification<G, Inner::In<X>, Score::In<X>, P>;
+    ForSequenceClassification::new { model: Inner, score: Score }
 }
 
-// ForSequenceClassification
-
-impl<G: Geometry, Inner: Load, Score: Load, P> Load
-    for ForSequenceClassification<G, Inner, Score, P>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let model = children.ask(l.field("model", "model", Inner::load))?;
-            let score = children.ask(l.field("score", "score", Score::load))?;
-            children
-                .node(model.zip(score))
-                .map(|(model, score)| Self::new(model, score))
-        })
-    }
+parameters! {
+    [Projection; P] GatheredLogits<Projection, P>;
+    In<X> = GatheredLogits<Projection::In<X>, P>;
+    GatheredLogits::new { projection: Projection = "" }
 }
 
-impl<G: Geometry, Inner: Transfer, Score: Transfer, P> Transfer
-    for ForSequenceClassification<G, Inner, Score, P>
-{
-    type In<X: Memory> = ForSequenceClassification<G, Inner::In<X>, Score::In<X>, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let model = path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))?;
-        let score = path.push("score", |p| Score::map::<From, To, O>(&from.score, op, p))?;
-        Ok(ForSequenceClassification::new(model, score))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("model", |p| {
-            Inner::patch::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
-        })?;
-        path.push("score", |p| {
-            Score::patch::<Target, Patch, O>(&mut target.score, &patch.score, op, p)
-        })
-    }
+parameters! {
+    [Projection; View] ProjectedHeads<Projection, View>;
+    In<X> = ProjectedHeads<Projection::In<X>, View>;
+    ProjectedHeads::new { projection: Projection = "" }
 }
 
-// GatheredLogits
-
-impl<Projection: Load, P> Load for GatheredLogits<Projection, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.field("projection", "", Projection::load).map(Self::new))
-    }
+parameters! {
+    HeadNorm<Heads, Norm> { heads: Heads = "", norm: Norm = "" }
 }
 
-impl<Projection: Transfer, P> Transfer for GatheredLogits<Projection, P> {
-    type In<X: Memory> = GatheredLogits<Projection::In<X>, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let projection = path.push("projection", |p| {
-            Projection::map::<From, To, O>(&from.projection, op, p)
-        })?;
-        Ok(GatheredLogits::new(projection))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("projection", |p| {
-            Projection::patch::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
-        })
-    }
+parameters! {
+    Scaled<Op> { 0: Op = "" }
 }
 
-// ProjectedHeads
-
-impl<Projection: Load, View> Load for ProjectedHeads<Projection, View> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.field("projection", "", Projection::load).map(Self::new))
-    }
+parameters! {
+    qwen3::fp8::ForCausalLM<Inner> { model: Inner = "" }
 }
 
-impl<Projection: Transfer, View> Transfer for ProjectedHeads<Projection, View> {
-    type In<X: Memory> = ProjectedHeads<Projection::In<X>, View>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let projection = path.push("projection", |p| {
-            Projection::map::<From, To, O>(&from.projection, op, p)
-        })?;
-        Ok(ProjectedHeads::new(projection))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("projection", |p| {
-            Projection::patch::<Target, Patch, O>(&mut target.projection, &patch.projection, op, p)
-        })
-    }
-}
-
-// HeadNorm
-
-impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let heads = children.ask(l.field("heads", "", Heads::load))?;
-            let norm = children.ask(l.field("norm", "", Norm::load))?;
-            children
-                .node(heads.zip(norm))
-                .map(|(heads, norm)| Self { heads, norm })
-        })
-    }
-}
-
-impl<Heads: Transfer, Norm: Transfer> Transfer for HeadNorm<Heads, Norm> {
-    type In<X: Memory> = HeadNorm<Heads::In<X>, Norm::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let heads = path.push("heads", |p| Heads::map::<From, To, O>(&from.heads, op, p))?;
-        let norm = path.push("norm", |p| Norm::map::<From, To, O>(&from.norm, op, p))?;
-        Ok(HeadNorm { heads, norm })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("heads", |p| {
-            Heads::patch::<Target, Patch, O>(&mut target.heads, &patch.heads, op, p)
-        })?;
-        path.push("norm", |p| {
-            Norm::patch::<Target, Patch, O>(&mut target.norm, &patch.norm, op, p)
-        })
-    }
-}
-
-// Scaled
-
-impl<Op: Load> Load for Scaled<Op> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.field("0", "", Op::load).map(Self))
-    }
-}
-
-impl<Op: Transfer> Transfer for Scaled<Op> {
-    type In<X: Memory> = Scaled<Op::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("0", |p| Op::map::<From, To, O>(&from.0, op, p))
-            .map(Scaled)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            Op::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
-}
-
-// qwen3::fp8::ForCausalLM
-
-impl<Inner: Load> Load for qwen3::fp8::ForCausalLM<Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("model", "", Inner::load)
-                .map(|model| Self { model })
-        })
-    }
-}
-
-impl<Inner: Transfer> Transfer for qwen3::fp8::ForCausalLM<Inner> {
-    type In<X: Memory> = qwen3::fp8::ForCausalLM<Inner::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))
-            .map(|model| qwen3::fp8::ForCausalLM { model })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("model", |p| {
-            Inner::patch::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
-        })
-    }
-}
-
-// llama::fp8::ForCausalLM
-
-impl<Inner: Load> Load for llama::fp8::ForCausalLM<Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("model", "", Inner::load)
-                .map(|model| Self { model })
-        })
-    }
-}
-
-impl<Inner: Transfer> Transfer for llama::fp8::ForCausalLM<Inner> {
-    type In<X: Memory> = llama::fp8::ForCausalLM<Inner::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))
-            .map(|model| llama::fp8::ForCausalLM { model })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("model", |p| {
-            Inner::patch::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
-        })
-    }
+parameters! {
+    llama::fp8::ForCausalLM<Inner> { model: Inner = "" }
 }
 
 // llama::nvfp4::Calibration & ForCausalLM
@@ -429,25 +140,8 @@ impl Load for llama::nvfp4::Calibration {
     }
 }
 
-impl Transfer for llama::nvfp4::Calibration {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(Self)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+leaves! {
+    llama::nvfp4::Calibration => Self,
 }
 
 impl<Mode: llama::nvfp4::Mode, X: Memory> Load for llama::nvfp4::ForCausalLM<Mode, X>
@@ -471,50 +165,10 @@ where
     }
 }
 
-impl<Mode: llama::nvfp4::Mode> Transfer for llama::nvfp4::ForCausalLM<Mode, Hbm> {
-    type In<X: Memory> = llama::nvfp4::ForCausalLM<Mode, X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let model = path.push("model", |p| {
-            <Nvfp4Inner<Hbm> as Transfer>::map::<From, To, O>(&from.model, op, p)
-        })?;
-        let calibration = path.push("calibration", |p| {
-            llama::nvfp4::Calibration::map::<From, To, O>(&from.calibration, op, p)
-        })?;
-        Ok(llama::nvfp4::ForCausalLM {
-            model,
-            calibration,
-            mode: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("model", |p| {
-            <Nvfp4Inner<Hbm> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.model,
-                &patch.model,
-                op,
-                p,
-            )
-        })?;
-        path.push("calibration", |p| {
-            llama::nvfp4::Calibration::patch::<Target, Patch, O>(
-                &mut target.calibration,
-                &patch.calibration,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [; Mode: llama::nvfp4::Mode] llama::nvfp4::ForCausalLM<Mode, Hbm>;
+    In<X> = llama::nvfp4::ForCausalLM<Mode, X>;
+    { model: Nvfp4Inner<Hbm>, calibration: llama::nvfp4::Calibration; mode: PhantomData }
 }
 
 // Config-derived SplitHalf rotary table
@@ -774,213 +428,22 @@ impl<
     }
 }
 
-impl<
-    Heads: AxisName,
-    Head: AxisName,
-    Rows: AxisName,
-    Windows: AxisName,
-    D,
-    Chips: M + 'static,
-    Rotated: AxisName,
-> Transfer for key_value::Paging<Heads, Head, Rows, Windows, D, Hbm, Chips, Rotated>
-{
-    type In<X: Memory> = key_value::Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let coefficients = path.push("coefficients", |p| {
-            let low = p.push("low", |p| {
-                let phase = p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::map::<From, To, O>(
-                        &from.coefficients.low.phase,
-                        op,
-                        p,
-                    )
-                })?;
-                let sign = p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::map::<From, To, O>(
-                        &from.coefficients.low.sign,
-                        op,
-                        p,
-                    )
-                })?;
-                Ok::<_, Error>(Component { phase, sign })
-            })?;
-            let high = p.push("high", |p| {
-                let phase = p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::map::<From, To, O>(
-                        &from.coefficients.high.phase,
-                        op,
-                        p,
-                    )
-                })?;
-                let sign = p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::map::<From, To, O>(
-                        &from.coefficients.high.sign,
-                        op,
-                        p,
-                    )
-                })?;
-                Ok::<_, Error>(Component { phase, sign })
-            })?;
-            let amplitude = p.push("amplitude", |p| {
-                <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::map::<From, To, O>(
-                    &from.coefficients.amplitude,
-                    op,
-                    p,
-                )
-            })?;
-            Ok::<_, Error>(Coefficients {
-                low,
-                high,
-                amplitude,
-                shape: PhantomData,
-            })
-        })?;
-        let frequencies = path.push("frequencies", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Rotated]> as Transfer>::map::<From, To, O>(
-                &from.frequencies,
-                op,
-                p,
-            )
-        })?;
-        let window = path.push("window", |p| {
-            <HbmTensor<i32, Chips, m![1]> as Transfer>::map::<From, To, O>(&from.window, op, p)
-        })?;
-        let starts = path.push("starts", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Transfer>::map::<From, To, O>(
-                &from.starts,
-                op,
-                p,
-            )
-        })?;
-        let rows = path.push("rows", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Transfer>::map::<From, To, O>(
-                &from.rows, op, p,
-            )
-        })?;
-        let zeros = path.push("zeros", |p| {
-            <HbmTensor<i32, Chips, m![Rows]> as Transfer>::map::<From, To, O>(&from.zeros, op, p)
-        })?;
-        let slots = path.push("slots", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Cache]> as Transfer>::map::<From, To, O>(
-                &from.slots,
-                op,
-                p,
-            )
-        })?;
-        Ok(key_value::Paging {
-            frequencies,
-            coefficients,
-            window,
-            starts,
-            rows,
-            zeros,
-            slots,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("coefficients", |p| {
-            p.push("low", |p| {
-                p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::patch::<Target, Patch, O>(
-                        &mut target.coefficients.low.phase,
-                        &patch.coefficients.low.phase,
-                        op,
-                        p,
-                    )
-                })?;
-                p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::patch::<Target, Patch, O>(
-                        &mut target.coefficients.low.sign,
-                        &patch.coefficients.low.sign,
-                        op,
-                        p,
-                    )
-                })
-            })?;
-            p.push("high", |p| {
-                p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::patch::<Target, Patch, O>(
-                        &mut target.coefficients.high.phase,
-                        &patch.coefficients.high.phase,
-                        op,
-                        p,
-                    )
-                })?;
-                p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::patch::<Target, Patch, O>(
-                        &mut target.coefficients.high.sign,
-                        &patch.coefficients.high.sign,
-                        op,
-                        p,
-                    )
-                })
-            })?;
-            p.push("amplitude", |p| {
-                <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::patch::<Target, Patch, O>(
-                    &mut target.coefficients.amplitude,
-                    &patch.coefficients.amplitude,
-                    op,
-                    p,
-                )
-            })
-        })?;
-        path.push("frequencies", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Rotated]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.frequencies,
-                &patch.frequencies,
-                op,
-                p,
-            )
-        })?;
-        path.push("window", |p| {
-            <HbmTensor<i32, Chips, m![1]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.window,
-                &patch.window,
-                op,
-                p,
-            )
-        })?;
-        path.push("starts", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Transfer>::patch::<
-                Target,
-                Patch,
-                O,
-            >(&mut target.starts, &patch.starts, op, p)
-        })?;
-        path.push("rows", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Transfer>::patch::<
-                Target,
-                Patch,
-                O,
-            >(&mut target.rows, &patch.rows, op, p)
-        })?;
-        path.push("zeros", |p| {
-            <HbmTensor<i32, Chips, m![Rows]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.zeros,
-                &patch.zeros,
-                op,
-                p,
-            )
-        })?;
-        path.push("slots", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Cache]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.slots,
-                &patch.slots,
-                op,
-                p,
-            )
-        })
+leaves! {
+    [
+        ;
+        Heads: AxisName, Head: AxisName, Rows: AxisName, Windows: AxisName, D, Chips: M + 'static,
+        Rotated: AxisName,
+    ]
+    key_value::Paging<Heads, Head, Rows, Windows, D, Hbm, Chips, Rotated>;
+    In<X> = key_value::Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated>;
+    {
+        coefficients: Coefficients<Rotated, Chips, HbmTensor<f32, Chips, m![Rotated]>>,
+        frequencies: HbmTensor<f32, Chips, m![Rows, Rotated]>,
+        window: HbmTensor<i32, Chips, m![1]>,
+        starts: HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]>,
+        rows: HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]>,
+        zeros: HbmTensor<i32, Chips, m![Rows]>,
+        slots: HbmTensor<f32, Chips, m![Rows, Cache]>;
+        shape: PhantomData,
     }
 }

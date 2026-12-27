@@ -11,7 +11,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TE
 use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
 use furiosa_opt_kernels::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 use budget::Fit;
 pub(crate) use budget::Limits;
@@ -79,10 +79,10 @@ impl Encoder {
         let request_bytes = device.with_device(request::workspace_bytes)?;
         let fixed = start
             .checked_sub(embedded)
-            .ok_or_else(|| io::Error::other("encoder fixed allocation accounting changed"))?;
+            .ok_or_else(|| Error::Internal("encoder fixed allocation accounting changed".into()))?;
         let layer = embedded
             .checked_sub(layered)
-            .ok_or_else(|| io::Error::other("encoder layer allocation accounting changed"))?;
+            .ok_or_else(|| Error::Internal("encoder layer allocation accounting changed".into()))?;
         let fit = Fit::measured(
             limits,
             start,

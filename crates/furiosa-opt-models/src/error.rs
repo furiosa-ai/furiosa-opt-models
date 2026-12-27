@@ -1,5 +1,5 @@
-//! The one error of the crate: a checkpoint that does not parse, a leaf that does not transfer,
-//! an input that is not valid, or a file or call that fails.
+//! The one error of the crate: a bad checkpoint or input, an unserved request, a device failure,
+//! exhausted memory, a broken engine invariant, or a failed operating system call.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -30,12 +30,16 @@ pub enum Error {
     },
     /// The caller passed an invalid shape, index, range, or option.
     InvalidInput(String),
-    /// The operating system failed a file or another call, or memory ran out before any device
-    /// work. The kind `Other` is an inconsistency the engine found in its own work.
+    /// Host memory ran out, or a request exceeds its allocation budget.
+    OutOfMemory(String),
+    /// The engine broke an invariant of its own, such as an output count or its accounting.
+    Internal(String),
+    /// The operating system failed a file or another call.
     Io(io::Error),
 }
 
-/// Unwraps a device failure that an `io::Error` carries.
+/// Unwraps a device failure that an `io::Error` carries, and keeps as `Io` only what the operating
+/// system reports: exhausted memory is `OutOfMemory`, and the kind `Other` is `Internal`.
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         match error.downcast() {
@@ -43,12 +47,17 @@ impl From<io::Error> for Error {
                 path: "kernel".into(),
                 source,
             },
-            Err(error) => Self::Io(error),
+            Err(error) => match error.kind() {
+                io::ErrorKind::OutOfMemory => Self::OutOfMemory(error.to_string()),
+                io::ErrorKind::Other => Self::Internal(error.to_string()),
+                _ => Self::Io(error),
+            },
         }
     }
 }
 
-/// Keeps each cause's class: invalid input, an unserved request, or a device failure.
+/// Keeps each cause's class: invalid input, an unserved request, exhausted memory, or a device
+/// failure.
 impl From<furiosa_opt_kernels::Error> for Error {
     fn from(error: furiosa_opt_kernels::Error) -> Self {
         match error {
@@ -62,9 +71,9 @@ impl From<furiosa_opt_kernels::Error> for Error {
                 source,
             },
             furiosa_opt_kernels::Error::OutOfMemory(source) => {
-                Self::Io(io::Error::new(io::ErrorKind::OutOfMemory, source))
+                Self::OutOfMemory(source.to_string())
             }
-            error => Self::Io(io::Error::other(error)),
+            error => Self::Internal(error.to_string()),
         }
     }
 }
@@ -104,7 +113,9 @@ impl fmt::Display for Error {
                 write!(formatter, "{name}: unsupported, {reason}")
             }
             Self::Device { path, source } => write!(formatter, "{path}: {source}"),
-            Self::InvalidInput(reason) => formatter.write_str(reason),
+            Self::InvalidInput(reason) | Self::OutOfMemory(reason) | Self::Internal(reason) => {
+                formatter.write_str(reason)
+            }
             Self::Io(source) => fmt::Display::fmt(source, formatter),
         }
     }
@@ -119,7 +130,9 @@ impl std::error::Error for Error {
             | Self::Unexpected(_)
             | Self::InvalidData { .. }
             | Self::Unsupported { .. }
-            | Self::InvalidInput(_) => None,
+            | Self::InvalidInput(_)
+            | Self::OutOfMemory(_)
+            | Self::Internal(_) => None,
         }
     }
 }
@@ -129,10 +142,10 @@ mod tests {
     use super::Error;
     use std::io;
 
-    /// `?` on an `io::Error` reports the device failure it carries as one, and keeps an
-    /// operating system failure.
+    /// `?` on an `io::Error` reports a carried device failure, exhausted memory and an engine
+    /// inconsistency as their own variants, and keeps an operating system failure.
     #[test]
-    fn unwraps_a_carried_device_failure() {
+    fn classifies_io_errors_by_cause() {
         let carried = io::Error::other(furiosa_opt_std::Error::Poisoned);
         assert!(matches!(
             Error::from(carried),
@@ -141,6 +154,10 @@ mod tests {
                 ..
             }
         ));
+        let exhausted = Error::from(io::Error::from(io::ErrorKind::OutOfMemory));
+        assert!(matches!(exhausted, Error::OutOfMemory(_)));
+        let broken = Error::from(io::Error::other("count"));
+        assert!(matches!(broken, Error::Internal(reason) if reason == "count"));
         let missing = Error::from(io::Error::from(io::ErrorKind::NotFound));
         assert!(matches!(missing, Error::Io(error) if error.kind() == io::ErrorKind::NotFound));
     }

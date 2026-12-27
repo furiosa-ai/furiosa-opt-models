@@ -1,5 +1,5 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for linear, split,
-//! modulation, tiled NVFP4, and SwiGLU ops.
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
+//! linear, split, modulation, tiled NVFP4, and SwiGLU ops.
 
 use std::marker::PhantomData;
 
@@ -30,175 +30,29 @@ use super::super::{
 };
 use crate::Error;
 use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_scales};
-use crate::checkpoint::{Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::tensor::{Dtype, Source};
 
-// Affine
-
-impl<Matrix: Load, Offset: Load> Load for Affine<Matrix, Offset> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "weight", Matrix::load))?;
-            let bias = children.ask(l.field("bias", "bias", Offset::load))?;
-            let (weight, bias) = children.node(weight.zip(bias))?;
-            Ok(Self { weight, bias })
-        })
-    }
+parameters! {
+    Affine<Matrix, Offset> { weight: Matrix, bias: Offset }
 }
 
-impl<Matrix: Transfer, Offset: Transfer> Transfer for Affine<Matrix, Offset> {
-    type In<X: Memory> = Affine<Matrix::In<X>, Offset::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            Matrix::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| Offset::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(Affine { weight, bias })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            Offset::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+parameters! {
+    [T; In: AxisName, Out: AxisName, Chips: M] Linear<In, Out, Chips, T>;
+    In<X> = Linear<In, Out, Chips, T::In<X>>;
+    { affine: Affine<T, ()> = ""; shape: PhantomData }
 }
 
-// Linear
-
-impl<In: AxisName, Out: AxisName, Chips: M, T: Load> Load for Linear<In, Out, Chips, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("affine", "", Affine::<T, ()>::load)
-                .map(|affine| Self {
-                    affine,
-                    shape: PhantomData,
-                })
-        })
-    }
+parameters! {
+    [W, B; In: AxisName, Out: AxisName, H: AxisName, Chips: M] PerHead<In, Out, H, Chips, W, B>;
+    In<X> = PerHead<In, Out, H, Chips, W::In<X>, B::In<X>>;
+    { 0: Affine<W, B> = ""; 1: PhantomData }
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M, T: Transfer> Transfer for Linear<In, Out, Chips, T> {
-    type In<X: Memory> = Linear<In, Out, Chips, T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let affine = path.push("affine", |p| {
-            Affine::<T, ()>::map::<From, To, O>(&from.affine, op, p)
-        })?;
-        Ok(Linear {
-            affine,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("affine", |p| {
-            Affine::<T, ()>::patch::<Target, Patch, O>(&mut target.affine, &patch.affine, op, p)
-        })
-    }
-}
-
-// PerHead
-
-impl<In: AxisName, Out: AxisName, H: AxisName, Chips: M, W: Load, B: Load> Load
-    for PerHead<In, Out, H, Chips, W, B>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("0", "", Affine::<W, B>::load)
-                .map(|affine| Self(affine, PhantomData))
-        })
-    }
-}
-
-impl<In: AxisName, Out: AxisName, H: AxisName, Chips: M, W: Transfer, B: Transfer> Transfer
-    for PerHead<In, Out, H, Chips, W, B>
-{
-    type In<X: Memory> = PerHead<In, Out, H, Chips, W::In<X>, B::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let affine = path.push("0", |p| Affine::<W, B>::map::<From, To, O>(&from.0, op, p))?;
-        Ok(PerHead(affine, PhantomData))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            Affine::<W, B>::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
-}
-
-// Blocked
-
-impl<L: Load, Block> Load for Blocked<L, Block> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("operation", "", L::load).map(|operation| Self {
-                operation,
-                block: PhantomData,
-            })
-        })
-    }
-}
-
-impl<L: Transfer, Block> Transfer for Blocked<L, Block> {
-    type In<X: Memory> = Blocked<L::In<X>, Block>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let operation = path.push("operation", |p| {
-            L::map::<From, To, O>(&from.operation, op, p)
-        })?;
-        Ok(Blocked {
-            operation,
-            block: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("operation", |p| {
-            L::patch::<Target, Patch, O>(&mut target.operation, &patch.operation, op, p)
-        })
-    }
+parameters! {
+    [L; Block] Blocked<L, Block>;
+    In<X> = Blocked<L::In<X>, Block>;
+    { operation: L = ""; block: PhantomData }
 }
 
 // split
@@ -247,60 +101,10 @@ fn embedding_pair<In: AxisName, Out: AxisName>(
     Ok((ready_vec(coefficients), ready_vec(bias)))
 }
 
-// split::Biased
-
-impl<In: AxisName, Out: AxisName, X: M, Matrix: Load, Offset: Load> Load
-    for Biased<In, Out, X, Matrix, Offset>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "", Matrix::load))?;
-            let bias = children.ask(l.field("bias", "bias", Offset::load))?;
-            let (weight, bias) = children.node(weight.zip(bias))?;
-            Ok(Self {
-                weight,
-                bias,
-                shape: PhantomData,
-            })
-        })
-    }
-}
-
-impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Transfer
-    for Biased<In, Out, X, Matrix, Offset>
-{
-    type In<T: Memory> = Biased<In, Out, X, Matrix::In<T>, Offset::In<T>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            Matrix::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| Offset::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(Biased {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            Offset::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+parameters! {
+    [Matrix, Offset; In: AxisName, Out: AxisName, X: M] Biased<In, Out, X, Matrix, Offset>;
+    In<T> = Biased<In, Out, X, Matrix::In<T>, Offset::In<T>>;
+    { weight: Matrix = "", bias: Offset; shape: PhantomData }
 }
 
 // split::Precise
@@ -330,40 +134,10 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Transfer
-    for Precise<In, Out, X, Matrix, Offset>
-{
-    type In<T: Memory> = Precise<In, Out, X, Matrix::In<T>, Offset::In<T>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            Matrix::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| Offset::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(Precise {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            Offset::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+leaves! {
+    [Matrix, Offset; In: AxisName, Out: AxisName, X: M] Precise<In, Out, X, Matrix, Offset>;
+    In<T> = Precise<In, Out, X, Matrix::In<T>, Offset::In<T>>;
+    { weight: Matrix, bias: Offset; shape: PhantomData }
 }
 
 // split::Embedding
@@ -386,40 +160,10 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Transfer
-    for Embedding<In, Out, X, Matrix, Offset>
-{
-    type In<T: Memory> = Embedding<In, Out, X, Matrix::In<T>, Offset::In<T>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            Matrix::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| Offset::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(Embedding {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            Offset::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+leaves! {
+    [Matrix, Offset; In: AxisName, Out: AxisName, X: M] Embedding<In, Out, X, Matrix, Offset>;
+    In<T> = Embedding<In, Out, X, Matrix::In<T>, Offset::In<T>>;
+    { weight: Matrix, bias: Offset; shape: PhantomData }
 }
 
 // split::ResidentEmbedding
@@ -442,40 +186,11 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, X: M, Matrix: Transfer, Offset: Transfer> Transfer
-    for ResidentEmbedding<In, Out, X, Matrix, Offset>
-{
-    type In<T: Memory> = ResidentEmbedding<In, Out, X, Matrix::In<T>, Offset::In<T>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            Matrix::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| Offset::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(ResidentEmbedding {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Matrix::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            Offset::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+leaves! {
+    [Matrix, Offset; In: AxisName, Out: AxisName, X: M]
+    ResidentEmbedding<In, Out, X, Matrix, Offset>;
+    In<T> = ResidentEmbedding<In, Out, X, Matrix::In<T>, Offset::In<T>>;
+    { weight: Matrix, bias: Offset; shape: PhantomData }
 }
 
 // split::TimeEmbedding
@@ -511,58 +226,15 @@ where
     }
 }
 
-impl<
-    Hidden: AxisName,
-    Out: AxisName,
-    X: M,
-    First: Transfer,
-    Second: Transfer,
-    Frequencies: Transfer,
-> Transfer for TimeEmbedding<Hidden, Out, X, First, Second, Frequencies>
-{
-    type In<T: Memory> =
-        TimeEmbedding<Hidden, Out, X, First::In<T>, Second::In<T>, Frequencies::In<T>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let frequencies = path.push("frequencies", |p| {
-            Frequencies::map::<From, To, O>(&from.frequencies, op, p)
-        })?;
-        let first = path.push("first", |p| First::map::<From, To, O>(&from.first, op, p))?;
-        let second = path.push("second", |p| {
-            Second::map::<From, To, O>(&from.second, op, p)
-        })?;
-        Ok(TimeEmbedding {
-            frequencies,
-            first,
-            second,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("frequencies", |p| {
-            Frequencies::patch::<Target, Patch, O>(
-                &mut target.frequencies,
-                &patch.frequencies,
-                op,
-                p,
-            )
-        })?;
-        path.push("first", |p| {
-            First::patch::<Target, Patch, O>(&mut target.first, &patch.first, op, p)
-        })?;
-        path.push("second", |p| {
-            Second::patch::<Target, Patch, O>(&mut target.second, &patch.second, op, p)
-        })
+leaves! {
+    [First, Second, Frequencies; Hidden: AxisName, Out: AxisName, X: M]
+    TimeEmbedding<Hidden, Out, X, First, Second, Frequencies>;
+    In<T> = TimeEmbedding<Hidden, Out, X, First::In<T>, Second::In<T>, Frequencies::In<T>>;
+    {
+        frequencies: Frequencies,
+        first: First,
+        second: Second;
+        shape: PhantomData,
     }
 }
 
@@ -665,38 +337,11 @@ where
     }
 }
 
-impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T: Transfer, B: Transfer> Transfer
-    for HeadModulation<In, W, TIMESTEP, Chips, T, B>
-{
-    type In<X: Memory> = HeadModulation<In, W, TIMESTEP, Chips, T::In<X>, B::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| T::map::<From, To, O>(&from.weight, op, p))?;
-        let bias = path.push("bias", |p| B::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(HeadModulation {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            T::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            B::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+leaves! {
+    [T, B; In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M]
+    HeadModulation<In, W, TIMESTEP, Chips, T, B>;
+    In<X> = HeadModulation<In, W, TIMESTEP, Chips, T::In<X>, B::In<X>>;
+    { weight: T, bias: B; shape: PhantomData }
 }
 
 // modulation::Projection
@@ -726,38 +371,11 @@ where
     }
 }
 
-impl<In: AxisName, W: AxisName, Chips: M, L: AxisName, T: Transfer, B: Transfer> Transfer
-    for modulation::Projection<In, W, Chips, L, T, B>
-{
-    type In<X: Memory> = modulation::Projection<In, W, Chips, L, T::In<X>, B::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| T::map::<From, To, O>(&from.weight, op, p))?;
-        let bias = path.push("bias", |p| B::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(modulation::Projection {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            T::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            B::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+leaves! {
+    [T, B; In: AxisName, W: AxisName, Chips: M, L: AxisName]
+    modulation::Projection<In, W, Chips, L, T, B>;
+    In<X> = modulation::Projection<In, W, Chips, L, T::In<X>, B::In<X>>;
+    { weight: T, bias: B; shape: PhantomData }
 }
 
 fn tiled_blocks_reader<I: AxisName, O: AxisName>(
@@ -802,70 +420,16 @@ where
     }
 }
 
-impl Transfer for Scales<Hbm> {
-    type In<X: Memory> = Scales<X>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let output = path.push("output", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::map::<From, To, Op>(&from.output, op, p)
-        })?;
-        Ok(Scales { output })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("output", |p| {
-            <HbmTensor<f32, Chip, m![1 # 8]> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.output,
-                &patch.output,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [] Scales<Hbm>;
+    In<X> = Scales<X>;
+    { output: HbmTensor<f32, Chip, m![1 # 8]> }
 }
 
-impl<const N: usize> Transfer for Scales<Layered<N, Hbm>> {
-    type In<X: Memory> = Scales<Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let output = path.push("output", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::map::<From, To, Op>(
-                &from.output,
-                op,
-                p,
-            )
-        })?;
-        Ok(Scales { output })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("output", |p| {
-            <StackedTensor<f32, Chip, m![1 # 8], N> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.output,
-                &patch.output,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [; const N: usize] Scales<Layered<N, Hbm>>;
+    In<X> = Scales<Layered<N, X>>;
+    { output: StackedTensor<f32, Chip, m![1 # 8], N> }
 }
 
 // nvfp4::tiled::Weights
@@ -912,72 +476,16 @@ where
     }
 }
 
-impl<H: AxisName, O: AxisName> Transfer for QkvProjection<H, O, Hbm> {
-    type In<X: Memory> = QkvProjection<H, O, X>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weights = path.push("weights", |p| {
-            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Hbm> as Transfer>::map::<
-                From,
-                To,
-                Op,
-            >(&from.weights, op, p)
-        })?;
-        Ok(QkvProjection { weights })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weights", |p| {
-            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Hbm> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.weights, &patch.weights, op, p)
-        })
-    }
+leaves! {
+    [; H: AxisName, O: AxisName] QkvProjection<H, O, Hbm>;
+    In<X> = QkvProjection<H, O, X>;
+    { weights: Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Hbm> }
 }
 
-impl<H: AxisName, O: AxisName, const N: usize> Transfer for QkvProjection<H, O, Layered<N, Hbm>> {
-    type In<X: Memory> = QkvProjection<H, O, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weights = path.push("weights", |p| {
-            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Layered<N, Hbm>> as Transfer>::map::<
-                From,
-                To,
-                Op,
-            >(&from.weights, op, p)
-        })?;
-        Ok(QkvProjection { weights })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weights", |p| {
-            <Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Layered<N, Hbm>> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.weights, &patch.weights, op, p)
-        })
-    }
+leaves! {
+    [; H: AxisName, O: AxisName, const N: usize] QkvProjection<H, O, Layered<N, Hbm>>;
+    In<X> = QkvProjection<H, O, Layered<N, X>>;
+    { weights: Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Layered<N, Hbm>> }
 }
 
 // nvfp4::tiled::Panels
@@ -998,72 +506,16 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName> Transfer for Panels<I, O, Hbm> {
-    type In<X: Memory> = Panels<I, O, X>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weights = path.push("weights", |p| {
-            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Hbm> as Transfer>::map::<
-                From,
-                To,
-                Op,
-            >(&from.weights, op, p)
-        })?;
-        Ok(Panels { weights })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weights", |p| {
-            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Hbm> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.weights, &patch.weights, op, p)
-        })
-    }
+leaves! {
+    [; I: AxisName, O: AxisName] Panels<I, O, Hbm>;
+    In<X> = Panels<I, O, X>;
+    { weights: Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Hbm> }
 }
 
-impl<I: AxisName, O: AxisName, const N: usize> Transfer for Panels<I, O, Layered<N, Hbm>> {
-    type In<X: Memory> = Panels<I, O, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weights = path.push("weights", |p| {
-            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::map::<
-                From,
-                To,
-                Op,
-            >(&from.weights, op, p)
-        })?;
-        Ok(Panels { weights })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weights", |p| {
-            <Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.weights, &patch.weights, op, p)
-        })
-    }
+leaves! {
+    [; I: AxisName, O: AxisName, const N: usize] Panels<I, O, Layered<N, Hbm>>;
+    In<X> = Panels<I, O, Layered<N, X>>;
+    { weights: Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Layered<N, Hbm>> }
 }
 
 // nvfp4::tiled::Output
@@ -1084,72 +536,16 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName> Transfer for Output<I, O, Hbm> {
-    type In<X: Memory> = Output<I, O, X>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weights = path.push("weights", |p| {
-            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Hbm> as Transfer>::map::<
-                From,
-                To,
-                Op,
-            >(&from.weights, op, p)
-        })?;
-        Ok(Output { weights })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weights", |p| {
-            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Hbm> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.weights, &patch.weights, op, p)
-        })
-    }
+leaves! {
+    [; I: AxisName, O: AxisName] Output<I, O, Hbm>;
+    In<X> = Output<I, O, X>;
+    { weights: Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Hbm> }
 }
 
-impl<I: AxisName, O: AxisName, const N: usize> Transfer for Output<I, O, Layered<N, Hbm>> {
-    type In<X: Memory> = Output<I, O, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weights = path.push("weights", |p| {
-            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::map::<
-                From,
-                To,
-                Op,
-            >(&from.weights, op, p)
-        })?;
-        Ok(Output { weights })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weights", |p| {
-            <Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.weights, &patch.weights, op, p)
-        })
-    }
+leaves! {
+    [; I: AxisName, O: AxisName, const N: usize] Output<I, O, Layered<N, Hbm>>;
+    In<X> = Output<I, O, Layered<N, X>>;
+    { weights: Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Layered<N, Hbm>> }
 }
 
 // nvfp4::tiled::mlp::Down
@@ -1170,73 +566,19 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName> Transfer for mlp::Down<I, O, Hbm> {
-    type In<X: Memory> = mlp::Down<I, O, X>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weights = path.push("weights", |p| {
-            <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Hbm> as Transfer>::map::<
-                From,
-                To,
-                Op,
-            >(&from.weights, op, p)
-        })?;
-        Ok(mlp::Down { weights })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weights", |p| {
-            <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Hbm> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.weights, &patch.weights, op, p)
-        })
-    }
+leaves! {
+    [; I: AxisName, O: AxisName] mlp::Down<I, O, Hbm>;
+    In<X> = mlp::Down<I, O, X>;
+    { weights: Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Hbm> }
 }
 
-impl<I: AxisName, O: AxisName, const N: usize> Transfer for mlp::Down<I, O, Layered<N, Hbm>> {
-    type In<X: Memory> = mlp::Down<I, O, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weights = path.push("weights", |p| {
-            <Weights<
-                    I,
-                    O,
-                    mlp::down::Stored<I, O>,
-                    mlp::down::StoredScales<I, O>,
-                    Layered<N, Hbm>,
-                > as Transfer>::map::<From, To, Op>(&from.weights, op, p)
-        })?;
-        Ok(mlp::Down { weights })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weights", |p| {
-            <Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Layered<N, Hbm>> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.weights, &patch.weights, op, p)
-        })
+leaves! {
+    [; I: AxisName, O: AxisName, const N: usize] mlp::Down<I, O, Layered<N, Hbm>>;
+    In<X> = mlp::Down<I, O, Layered<N, X>>;
+    {
+        weights: Weights<
+            I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Layered<N, Hbm>,
+        >,
     }
 }
 
@@ -1264,121 +606,23 @@ where
     }
 }
 
-impl<H: AxisName, I: AxisName> Transfer for mlp::Mlp<H, I, Hbm> {
-    type In<X: Memory> = mlp::Mlp<H, I, X>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let gate_proj = path.push("gate_proj", |p| {
-            <Panels<H, I, Hbm> as Transfer>::map::<From, To, Op>(&from.gate_proj, op, p)
-        })?;
-        let up_proj = path.push("up_proj", |p| {
-            <Panels<H, I, Hbm> as Transfer>::map::<From, To, Op>(&from.up_proj, op, p)
-        })?;
-        let down_proj = path.push("down_proj", |p| {
-            <mlp::Down<I, H, Hbm> as Transfer>::map::<From, To, Op>(&from.down_proj, op, p)
-        })?;
-        Ok(mlp::Mlp {
-            gate_proj,
-            up_proj,
-            down_proj,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("gate_proj", |p| {
-            <Panels<H, I, Hbm> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.gate_proj,
-                &patch.gate_proj,
-                op,
-                p,
-            )
-        })?;
-        path.push("up_proj", |p| {
-            <Panels<H, I, Hbm> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.up_proj,
-                &patch.up_proj,
-                op,
-                p,
-            )
-        })?;
-        path.push("down_proj", |p| {
-            <mlp::Down<I, H, Hbm> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.down_proj,
-                &patch.down_proj,
-                op,
-                p,
-            )
-        })
+leaves! {
+    [; H: AxisName, I: AxisName] mlp::Mlp<H, I, Hbm>;
+    In<X> = mlp::Mlp<H, I, X>;
+    {
+        gate_proj: Panels<H, I, Hbm>,
+        up_proj: Panels<H, I, Hbm>,
+        down_proj: mlp::Down<I, H, Hbm>,
     }
 }
 
-impl<H: AxisName, I: AxisName, const N: usize> Transfer for mlp::Mlp<H, I, Layered<N, Hbm>> {
-    type In<X: Memory> = mlp::Mlp<H, I, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let gate_proj = path.push("gate_proj", |p| {
-            <Panels<H, I, Layered<N, Hbm>> as Transfer>::map::<From, To, Op>(&from.gate_proj, op, p)
-        })?;
-        let up_proj = path.push("up_proj", |p| {
-            <Panels<H, I, Layered<N, Hbm>> as Transfer>::map::<From, To, Op>(&from.up_proj, op, p)
-        })?;
-        let down_proj = path.push("down_proj", |p| {
-            <mlp::Down<I, H, Layered<N, Hbm>> as Transfer>::map::<From, To, Op>(
-                &from.down_proj,
-                op,
-                p,
-            )
-        })?;
-        Ok(mlp::Mlp {
-            gate_proj,
-            up_proj,
-            down_proj,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("gate_proj", |p| {
-            <Panels<H, I, Layered<N, Hbm>> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.gate_proj,
-                &patch.gate_proj,
-                op,
-                p,
-            )
-        })?;
-        path.push("up_proj", |p| {
-            <Panels<H, I, Layered<N, Hbm>> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.up_proj,
-                &patch.up_proj,
-                op,
-                p,
-            )
-        })?;
-        path.push("down_proj", |p| {
-            <mlp::Down<I, H, Layered<N, Hbm>> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.down_proj,
-                &patch.down_proj,
-                op,
-                p,
-            )
-        })
+leaves! {
+    [; H: AxisName, I: AxisName, const N: usize] mlp::Mlp<H, I, Layered<N, Hbm>>;
+    In<X> = mlp::Mlp<H, I, Layered<N, X>>;
+    {
+        gate_proj: Panels<H, I, Layered<N, Hbm>>,
+        up_proj: Panels<H, I, Layered<N, Hbm>>,
+        down_proj: mlp::Down<I, H, Layered<N, Hbm>>,
     }
 }
 
@@ -1637,35 +881,10 @@ where
     }
 }
 
-impl<H: AxisName, I: AxisName, F: Transfer, D: Transfer> Transfer for swiglu::Mlp<H, I, F, D>
-where
-    swiglu::Down<I>: AxisName,
-{
-    type In<X: Memory> = swiglu::Mlp<H, I, F::In<X>, D::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let gate_up = path.push("gate_up", |p| F::map::<From, To, O>(&from.gate_up, op, p))?;
-        let down = path.push("down", |p| D::map::<From, To, O>(&from.down, op, p))?;
-        Ok(swiglu::Mlp::new(gate_up, down))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("gate_up", |p| {
-            F::patch::<Target, Patch, O>(&mut target.gate_up, &patch.gate_up, op, p)
-        })?;
-        path.push("down", |p| {
-            D::patch::<Target, Patch, O>(&mut target.down, &patch.down, op, p)
-        })
-    }
+leaves! {
+    [F, D; H: AxisName, I: AxisName] swiglu::Mlp<H, I, F, D> where [swiglu::Down<I>: AxisName];
+    In<X> = swiglu::Mlp<H, I, F::In<X>, D::In<X>>;
+    swiglu::Mlp::new { gate_up: F, down: D }
 }
 
 // swiglu::spans::fp8
@@ -1729,185 +948,33 @@ where
     }
 }
 
-impl<H: AxisName, I: AxisName> Transfer for spans::fp8::GateUpWeights<H, I, Hbm> {
-    type In<X: Memory> = spans::fp8::GateUpWeights<H, I, X>;
+leaves! {
+    [; H: AxisName, I: AxisName] spans::fp8::GateUpWeights<H, I, Hbm>;
+    In<X> = spans::fp8::GateUpWeights<H, I, X>;
+    { 0: HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>, 1: HbmTensor<f32, Chip, m![Term, I]> }
+}
 
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let codes = path.push("0", |p| {
-            <HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>> as Transfer>::map::<From, To, Op>(
-                &from.0, op, p,
-            )
-        })?;
-        let scales = path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![Term, I]> as Transfer>::map::<From, To, Op>(&from.1, op, p)
-        })?;
-        Ok(spans::fp8::GateUpWeights(codes, scales))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            <HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.0, &patch.0, op, p)
-        })?;
-        path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![Term, I]> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.1,
-                &patch.1,
-                op,
-                p,
-            )
-        })
+leaves! {
+    [; H: AxisName, I: AxisName, const N: usize] spans::fp8::GateUpWeights<H, I, Layered<N, Hbm>>;
+    In<X> = spans::fp8::GateUpWeights<H, I, Layered<N, X>>;
+    {
+        0: StackedTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>, N>,
+        1: StackedTensor<f32, Chip, m![Term, I], N>,
     }
 }
 
-impl<H: AxisName, I: AxisName, const N: usize> Transfer
-    for spans::fp8::GateUpWeights<H, I, Layered<N, Hbm>>
-{
-    type In<X: Memory> = spans::fp8::GateUpWeights<H, I, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let codes = path.push("0", |p| {
-            <StackedTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>, N> as Transfer>::map::<
-                From,
-                To,
-                Op,
-            >(&from.0, op, p)
-        })?;
-        let scales = path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![Term, I], N> as Transfer>::map::<From, To, Op>(
-                &from.1, op, p,
-            )
-        })?;
-        Ok(spans::fp8::GateUpWeights(codes, scales))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            <StackedTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>, N> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.0, &patch.0, op, p)
-        })?;
-        path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![Term, I], N> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.1,
-                &patch.1,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [; H: AxisName, I: AxisName] spans::fp8::DownWeights<H, I, Hbm>;
+    In<X> = spans::fp8::DownWeights<H, I, X>;
+    { 0: HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>>, 1: HbmTensor<f32, Chip, m![H]> }
 }
 
-impl<H: AxisName, I: AxisName> Transfer for spans::fp8::DownWeights<H, I, Hbm> {
-    type In<X: Memory> = spans::fp8::DownWeights<H, I, X>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let codes = path.push("0", |p| {
-            <HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>> as Transfer>::map::<From, To, Op>(
-                &from.0, op, p,
-            )
-        })?;
-        let scales = path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![H]> as Transfer>::map::<From, To, Op>(&from.1, op, p)
-        })?;
-        Ok(spans::fp8::DownWeights(codes, scales))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            <HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.0, &patch.0, op, p)
-        })?;
-        path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![H]> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.1,
-                &patch.1,
-                op,
-                p,
-            )
-        })
-    }
-}
-
-impl<H: AxisName, I: AxisName, const N: usize> Transfer
-    for spans::fp8::DownWeights<H, I, Layered<N, Hbm>>
-{
-    type In<X: Memory> = spans::fp8::DownWeights<H, I, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, Op: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let codes = path.push("0", |p| {
-            <StackedTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>, N> as Transfer>::map::<
-                From,
-                To,
-                Op,
-            >(&from.0, op, p)
-        })?;
-        let scales = path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![H], N> as Transfer>::map::<From, To, Op>(&from.1, op, p)
-        })?;
-        Ok(spans::fp8::DownWeights(codes, scales))
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, Op: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut Op,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            <StackedTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>, N> as Transfer>::patch::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.0, &patch.0, op, p)
-        })?;
-        path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![H], N> as Transfer>::patch::<Target, Patch, Op>(
-                &mut target.1,
-                &patch.1,
-                op,
-                p,
-            )
-        })
+leaves! {
+    [; H: AxisName, I: AxisName, const N: usize] spans::fp8::DownWeights<H, I, Layered<N, Hbm>>;
+    In<X> = spans::fp8::DownWeights<H, I, Layered<N, X>>;
+    {
+        0: StackedTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>, N>,
+        1: StackedTensor<f32, Chip, m![H], N>,
     }
 }
 

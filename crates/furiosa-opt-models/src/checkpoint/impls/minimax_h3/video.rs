@@ -1,5 +1,5 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for MiniMax H3 video
-//! decoder structs.
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
+//! MiniMax H3 video decoder structs.
 
 use furiosa_opt_kernels::tensor::memory::{Hbm, Layered, Memory, StackedTensor};
 use std::marker::PhantomData;
@@ -29,213 +29,35 @@ use super::super::quant::round_f32;
 use super::super::{HostReader, Target, load_pair, load_triple, ready_bytes, ready_vec};
 use crate::Error;
 use crate::checkpoint::decode::convert;
-use crate::checkpoint::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
+use crate::checkpoint::{Children, Load, Loader};
 use crate::tensor::Dtype;
 
 const CHANNELS: usize = 24;
 
-// VideoDecoder
-
-impl<Embedding: Load, Layers: Load, Norm: Load, Head: Load> Load
-    for VideoDecoder<Embedding, Layers, Norm, Head>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let embedding = children.ask(l.field("embedding", "", Embedding::load))?;
-            let layers =
-                children.ask(l.field("layers", "decoder.transformer_blocks", Layers::load))?;
-            let norm = children.ask(l.field("norm", "decoder.norm_out", Norm::load))?;
-            let head = children.ask(l.field("head", "decoder.proj_out", Head::load))?;
-            let node = match (embedding, layers, norm, head) {
-                (Some(embedding), Some(layers), Some(norm), Some(head)) => Some(Self {
-                    embedding,
-                    layers,
-                    norm,
-                    head,
-                }),
-                _ => None,
-            };
-            children.node(node)
-        })
+parameters! {
+    VideoDecoder<Embedding, Layers, Norm, Head> {
+        embedding: Embedding = "",
+        layers: Layers = "decoder.transformer_blocks",
+        norm: Norm = "decoder.norm_out",
+        head: Head = "decoder.proj_out",
     }
 }
 
-impl<Embedding: Transfer, Layers: Transfer, Norm: Transfer, Head: Transfer> Transfer
-    for VideoDecoder<Embedding, Layers, Norm, Head>
-{
-    type In<X: Memory> = VideoDecoder<Embedding::In<X>, Layers::In<X>, Norm::In<X>, Head::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let embedding = path.push("embedding", |p| {
-            Embedding::map::<From, To, O>(&from.embedding, op, p)
-        })?;
-        let layers = path.push("layers", |p| {
-            Layers::map::<From, To, O>(&from.layers, op, p)
-        })?;
-        let norm = path.push("norm", |p| Norm::map::<From, To, O>(&from.norm, op, p))?;
-        let head = path.push("head", |p| Head::map::<From, To, O>(&from.head, op, p))?;
-        Ok(VideoDecoder {
-            embedding,
-            layers,
-            norm,
-            head,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("embedding", |p| {
-            Embedding::patch::<Target, Patch, O>(&mut target.embedding, &patch.embedding, op, p)
-        })?;
-        path.push("layers", |p| {
-            Layers::patch::<Target, Patch, O>(&mut target.layers, &patch.layers, op, p)
-        })?;
-        path.push("norm", |p| {
-            Norm::patch::<Target, Patch, O>(&mut target.norm, &patch.norm, op, p)
-        })?;
-        path.push("head", |p| {
-            Head::patch::<Target, Patch, O>(&mut target.head, &patch.head, op, p)
-        })
+parameters! {
+    VideoEmbedding<Input, Registers> {
+        input: Input = "",
+        registers: Registers = "decoder.register_tokens",
     }
 }
 
-// VideoEmbedding
-
-impl<Input: Load, Registers: Load> Load for VideoEmbedding<Input, Registers> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let input = children.ask(l.field("input", "", Input::load))?;
-            let registers =
-                children.ask(l.field("registers", "decoder.register_tokens", Registers::load))?;
-            let (input, registers) = children.node(input.zip(registers))?;
-            Ok(Self { input, registers })
-        })
-    }
-}
-
-impl<Input: Transfer, Registers: Transfer> Transfer for VideoEmbedding<Input, Registers> {
-    type In<X: Memory> = VideoEmbedding<Input::In<X>, Registers::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let input = path.push("input", |p| Input::map::<From, To, O>(&from.input, op, p))?;
-        let registers = path.push("registers", |p| {
-            Registers::map::<From, To, O>(&from.registers, op, p)
-        })?;
-        Ok(VideoEmbedding { input, registers })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("input", |p| {
-            Input::patch::<Target, Patch, O>(&mut target.input, &patch.input, op, p)
-        })?;
-        path.push("registers", |p| {
-            Registers::patch::<Target, Patch, O>(&mut target.registers, &patch.registers, op, p)
-        })
-    }
-}
-
-// VideoLayer
-
-impl<Attention: Load, FeedForward: Load, Norm: Load, Scale: Load> Load
-    for VideoLayer<Attention, FeedForward, Norm, Scale>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let norm1 = children.ask(l.field("norm1", "norm1", Norm::load))?;
-            let attn = children.ask(l.field("attn", "attn", Attention::load))?;
-            let scale1 = children.ask(l.field("scale1", "scale1", Scale::load))?;
-            let norm2 = children.ask(l.field("norm2", "norm2", Norm::load))?;
-            let ff = children.ask(l.field("ff", "ff", FeedForward::load))?;
-            let scale2 = children.ask(l.field("scale2", "scale2", Scale::load))?;
-            let node = match (norm1, attn, scale1, norm2, ff, scale2) {
-                (Some(norm1), Some(attn), Some(scale1), Some(norm2), Some(ff), Some(scale2)) => {
-                    Some(Self {
-                        norm1,
-                        attn,
-                        scale1,
-                        norm2,
-                        ff,
-                        scale2,
-                    })
-                }
-                _ => None,
-            };
-            children.node(node)
-        })
-    }
-}
-
-impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Scale: Transfer> Transfer
-    for VideoLayer<Attention, FeedForward, Norm, Scale>
-{
-    type In<X: Memory> =
-        VideoLayer<Attention::In<X>, FeedForward::In<X>, Norm::In<X>, Scale::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let norm1 = path.push("norm1", |p| Norm::map::<From, To, O>(&from.norm1, op, p))?;
-        let attn = path.push("attn", |p| Attention::map::<From, To, O>(&from.attn, op, p))?;
-        let scale1 = path.push("scale1", |p| Scale::map::<From, To, O>(&from.scale1, op, p))?;
-        let norm2 = path.push("norm2", |p| Norm::map::<From, To, O>(&from.norm2, op, p))?;
-        let ff = path.push("ff", |p| FeedForward::map::<From, To, O>(&from.ff, op, p))?;
-        let scale2 = path.push("scale2", |p| Scale::map::<From, To, O>(&from.scale2, op, p))?;
-        Ok(VideoLayer {
-            norm1,
-            attn,
-            scale1,
-            norm2,
-            ff,
-            scale2,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("norm1", |p| {
-            Norm::patch::<Target, Patch, O>(&mut target.norm1, &patch.norm1, op, p)
-        })?;
-        path.push("attn", |p| {
-            Attention::patch::<Target, Patch, O>(&mut target.attn, &patch.attn, op, p)
-        })?;
-        path.push("scale1", |p| {
-            Scale::patch::<Target, Patch, O>(&mut target.scale1, &patch.scale1, op, p)
-        })?;
-        path.push("norm2", |p| {
-            Norm::patch::<Target, Patch, O>(&mut target.norm2, &patch.norm2, op, p)
-        })?;
-        path.push("ff", |p| {
-            FeedForward::patch::<Target, Patch, O>(&mut target.ff, &patch.ff, op, p)
-        })?;
-        path.push("scale2", |p| {
-            Scale::patch::<Target, Patch, O>(&mut target.scale2, &patch.scale2, op, p)
-        })
+parameters! {
+    VideoLayer<Attention, FeedForward, Norm, Scale> {
+        norm1: Norm,
+        attn: Attention,
+        scale1: Scale,
+        norm2: Norm,
+        ff: FeedForward,
+        scale2: Scale,
     }
 }
 
@@ -260,36 +82,10 @@ where
     }
 }
 
-impl<C: M, T: Transfer, B: Transfer> Transfer for Folded<C, T, B> {
-    type In<X: Memory> = Folded<C, T::In<X>, B::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| T::map::<From, To, O>(&from.weight, op, p))?;
-        let bias = path.push("bias", |p| B::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(Folded {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            T::patch::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            B::patch::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+leaves! {
+    [T, B; C: M] Folded<C, T, B>;
+    In<X> = Folded<C, T::In<X>, B::In<X>>;
+    { weight: T, bias: B; shape: PhantomData }
 }
 
 struct Fold {
@@ -405,101 +201,24 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, C: M + 'static> Transfer for Dense<In, Out, C, Hbm> {
-    type In<X: Memory> = Dense<In, Out, C, X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            <HbmTensor<bf16, C, m![Out, In]> as Transfer>::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            Bf16Rounded::<C, m![Out], Hbm>::map::<From, To, O>(&from.bias, op, p)
-        })?;
-        Ok(Dense {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            <HbmTensor<bf16, C, m![Out, In]> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })?;
-        path.push("bias", |p| {
-            Bf16Rounded::<C, m![Out], Hbm>::patch::<Target, Patch, O>(
-                &mut target.bias,
-                &patch.bias,
-                op,
-                p,
-            )
-        })
+leaves! {
+    [; In: AxisName, Out: AxisName, C: M + 'static] Dense<In, Out, C, Hbm>;
+    In<X> = Dense<In, Out, C, X>;
+    {
+        weight: HbmTensor<bf16, C, m![Out, In]>,
+        bias: Bf16Rounded<C, m![Out], Hbm>;
+        shape: PhantomData,
     }
 }
 
-impl<In: AxisName, Out: AxisName, C: M + 'static, const N: usize> Transfer
-    for Dense<In, Out, C, Layered<N, Hbm>>
-{
-    type In<X: Memory> = Dense<In, Out, C, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            <StackedTensor<bf16, C, m![Out, In], N> as Transfer>::map::<From, To, O>(
-                &from.weight,
-                op,
-                p,
-            )
-        })?;
-        let bias = path.push("bias", |p| {
-            Bf16Rounded::<C, m![Out], Layered<N, Hbm>>::map::<From, To, O>(&from.bias, op, p)
-        })?;
-        Ok(Dense {
-            weight,
-            bias,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            <StackedTensor<bf16, C, m![Out, In], N> as Transfer>::patch::<Target, Patch, O>(
-                &mut target.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })?;
-        path.push("bias", |p| {
-            Bf16Rounded::<C, m![Out], Layered<N, Hbm>>::patch::<Target, Patch, O>(
-                &mut target.bias,
-                &patch.bias,
-                op,
-                p,
-            )
-        })
+leaves! {
+    [; In: AxisName, Out: AxisName, C: M + 'static, const N: usize]
+    Dense<In, Out, C, Layered<N, Hbm>>;
+    In<X> = Dense<In, Out, C, Layered<N, X>>;
+    {
+        weight: StackedTensor<bf16, C, m![Out, In], N>,
+        bias: Bf16Rounded<C, m![Out], Layered<N, Hbm>>;
+        shape: PhantomData,
     }
 }
 
@@ -514,63 +233,17 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, C: M + 'static> Transfer for Readout<In, Out, C, Hbm> {
-    type In<X: Memory> = Readout<In, Out, C, X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("0", |p| {
-            Dense::<In, Out, C, Hbm>::map::<From, To, O>(&from.0, op, p)
-        })
-        .map(Readout)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            Dense::<In, Out, C, Hbm>::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
+leaves! {
+    [; In: AxisName, Out: AxisName, C: M + 'static] Readout<In, Out, C, Hbm>;
+    In<X> = Readout<In, Out, C, X>;
+    { 0: Dense<In, Out, C, Hbm> }
 }
 
-impl<In: AxisName, Out: AxisName, C: M + 'static, const N: usize> Transfer
-    for Readout<In, Out, C, Layered<N, Hbm>>
-{
-    type In<X: Memory> = Readout<In, Out, C, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push("0", |p| {
-            Dense::<In, Out, C, Layered<N, Hbm>>::map::<From, To, O>(&from.0, op, p)
-        })
-        .map(Readout)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            Dense::<In, Out, C, Layered<N, Hbm>>::patch::<Target, Patch, O>(
-                &mut target.0,
-                &patch.0,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [; In: AxisName, Out: AxisName, C: M + 'static, const N: usize]
+    Readout<In, Out, C, Layered<N, Hbm>>;
+    In<X> = Readout<In, Out, C, Layered<N, X>>;
+    { 0: Dense<In, Out, C, Layered<N, Hbm>> }
 }
 
 // video::parameters::Scale
@@ -587,70 +260,16 @@ where
     }
 }
 
-impl<C: M + 'static> Transfer for Scale<C, Hbm> {
-    type In<X: Memory> = Scale<C, X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            Bf16Rounded::<C, m![Hidden], Hbm, Gate>::map::<From, To, O>(&from.weight, op, p)
-        })?;
-        Ok(Scale { weight })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Bf16Rounded::<C, m![Hidden], Hbm, Gate>::patch::<Target, Patch, O>(
-                &mut target.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [; C: M + 'static] Scale<C, Hbm>;
+    In<X> = Scale<C, X>;
+    { weight: Bf16Rounded<C, m![Hidden], Hbm, Gate> }
 }
 
-impl<C: M + 'static, const N: usize> Transfer for Scale<C, Layered<N, Hbm>> {
-    type In<X: Memory> = Scale<C, Layered<N, X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let weight = path.push("weight", |p| {
-            Bf16Rounded::<C, m![Hidden], Layered<N, Hbm>, Gate>::map::<From, To, O>(
-                &from.weight,
-                op,
-                p,
-            )
-        })?;
-        Ok(Scale { weight })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("weight", |p| {
-            Bf16Rounded::<C, m![Hidden], Layered<N, Hbm>, Gate>::patch::<Target, Patch, O>(
-                &mut target.weight,
-                &patch.weight,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [; C: M + 'static, const N: usize] Scale<C, Layered<N, Hbm>>;
+    In<X> = Scale<C, Layered<N, X>>;
+    { weight: Bf16Rounded<C, m![Hidden], Layered<N, Hbm>, Gate> }
 }
 
 // video::parameters::FinalNorm
@@ -674,48 +293,10 @@ where
     }
 }
 
-impl<C: M, T: Transfer, E: Transfer> Transfer for FinalNorm<C, T, E> {
-    type In<X: Memory> = FinalNorm<C, T::In<X>, E::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let norm = path.push("norm", |p| {
-            let weight = p.push("weight", |p| {
-                T::map::<From, To, O>(&from.norm.weight, op, p)
-            })?;
-            let bias = p.push("bias", |p| T::map::<From, To, O>(&from.norm.bias, op, p))?;
-            let epsilon = p.push("epsilon", |p| {
-                E::map::<From, To, O>(&from.norm.epsilon, op, p)
-            })?;
-            Ok::<_, Error>(LayerNorm::new(weight, bias, epsilon))
-        })?;
-        Ok(FinalNorm {
-            norm,
-            shape: PhantomData,
-        })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("norm", |p| {
-            p.push("weight", |p| {
-                T::patch::<Target, Patch, O>(&mut target.norm.weight, &patch.norm.weight, op, p)
-            })?;
-            p.push("bias", |p| {
-                T::patch::<Target, Patch, O>(&mut target.norm.bias, &patch.norm.bias, op, p)
-            })?;
-            p.push("epsilon", |p| {
-                E::patch::<Target, Patch, O>(&mut target.norm.epsilon, &patch.norm.epsilon, op, p)
-            })
-        })
-    }
+leaves! {
+    [T, E; C: M] FinalNorm<C, T, E>;
+    In<X> = FinalNorm<C, T::In<X>, E::In<X>>;
+    { norm: LayerNorm<T, E, EPSILON>; shape: PhantomData }
 }
 
 // video::qkv::Fused
@@ -751,113 +332,12 @@ where
     }
 }
 
-impl<C: M, T: Transfer, B: Transfer> Transfer for Fused<C, T, B> {
-    type In<X: Memory> = Fused<C, T::In<X>, B::In<X>>;
+type Part<C, T, B> = PerHead<Hidden, AttentionWidth, HeadWidth, C, T, B>;
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let map_part =
-            |name: &str,
-             part: &'a PerHead<Hidden, AttentionWidth, HeadWidth, C, T::In<From>, B::In<From>>,
-             op: &mut O,
-             path: &mut Path|
-             -> Result<
-                PerHead<Hidden, AttentionWidth, HeadWidth, C, T::In<To>, B::In<To>>,
-                Error,
-            > {
-                path.push(name, |p| {
-                    p.push("0", |p| {
-                        let weight =
-                            p.push("weight", |p| T::map::<From, To, O>(&part.0.weight, op, p))?;
-                        let bias =
-                            p.push("bias", |p| B::map::<From, To, O>(&part.0.bias, op, p))?;
-                        Ok(PerHead(Affine::new(weight, bias), PhantomData))
-                    })
-                })
-            };
-        let projection = path.push("projection", |p| {
-            let query = map_part("query", &from.projection.query, op, p)?;
-            let key = map_part("key", &from.projection.key, op, p)?;
-            let value = map_part("value", &from.projection.value, op, p)?;
-            Ok::<_, Error>(attention::Projection { query, key, value })
-        })?;
-        Ok(Fused { projection })
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        let overwrite_part = |name: &str,
-                              target_part: &mut PerHead<
-            Hidden,
-            AttentionWidth,
-            HeadWidth,
-            C,
-            T::In<Target>,
-            B::In<Target>,
-        >,
-                              patch_part: &'a PerHead<
-            Hidden,
-            AttentionWidth,
-            HeadWidth,
-            C,
-            T::In<Patch>,
-            B::In<Patch>,
-        >,
-                              op: &mut O,
-                              path: &mut Path|
-         -> Result<(), Error> {
-            path.push(name, |p| {
-                p.push("0", |p| {
-                    p.push("weight", |p| {
-                        T::patch::<Target, Patch, O>(
-                            &mut target_part.0.weight,
-                            &patch_part.0.weight,
-                            op,
-                            p,
-                        )
-                    })?;
-                    p.push("bias", |p| {
-                        B::patch::<Target, Patch, O>(
-                            &mut target_part.0.bias,
-                            &patch_part.0.bias,
-                            op,
-                            p,
-                        )
-                    })
-                })
-            })
-        };
-        path.push("projection", |p| {
-            overwrite_part(
-                "query",
-                &mut target.projection.query,
-                &patch.projection.query,
-                op,
-                p,
-            )?;
-            overwrite_part(
-                "key",
-                &mut target.projection.key,
-                &patch.projection.key,
-                op,
-                p,
-            )?;
-            overwrite_part(
-                "value",
-                &mut target.projection.value,
-                &patch.projection.value,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [T, B; C: M] Fused<C, T, B>;
+    In<X> = Fused<C, T::In<X>, B::In<X>>;
+    { projection: attention::Projection<Part<C, T, B>> }
 }
 
 fn qkv_weights(

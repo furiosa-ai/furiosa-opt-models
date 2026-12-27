@@ -17,7 +17,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_std::prelude::*;
 use std::{
-    fmt, io,
+    fmt,
     sync::{Arc, PoisonError},
     thread::{self, ThreadId},
 };
@@ -231,10 +231,9 @@ impl Decision {
         if *self.owner.lock().unwrap_or_else(PoisonError::into_inner)
             == Some(thread::current().id())
         {
-            return Err(io::Error::other(
-                "H3 component calls cannot reenter the same pipeline from its TeaCache decision callback",
-            )
-            .into());
+            return Err(Error::Internal(
+                "H3 component calls cannot reenter the same pipeline from its TeaCache decision callback".into(),
+            ));
         }
         Ok(())
     }
@@ -406,9 +405,9 @@ impl Output {
             Pending::Uncached(flight) => (*flight).finish().await?,
             Pending::Cached(flight) => (*flight).finish().await?,
         };
-        let [video, audio]: [HbmBuffer; 2] = rows
-            .try_into()
-            .map_err(|_| io::Error::other("H3 heads returned an invalid media output count"))?;
+        let [video, audio]: [HbmBuffer; 2] = rows.try_into().map_err(|_| {
+            Error::Internal("H3 heads returned an invalid media output count".into())
+        })?;
         let video =
             denoiser::Video::<VideoRows>::try_from(video).map_err(Error::device("pipeline"))?;
         let audio =
@@ -722,7 +721,7 @@ impl Staging {
         width: usize,
     ) -> Result<(), Error> {
         let target = bytemuck::try_cast_slice_mut::<u8, f32>(&mut self.rows)
-            .map_err(|error| io::Error::other(format!("pinned FP32 staging: {error:?}")))?;
+            .map_err(|error| Error::Internal(format!("pinned FP32 staging: {error:?}")))?;
         layout.split_into::<R>(source, modality, width, target)
     }
 
@@ -777,7 +776,7 @@ impl Staging {
             .as_ref()
             .expect("successful completed download");
         bytemuck::try_cast_slice::<u8, f32>(host)
-            .map_err(|error| io::Error::other(format!("pinned FP32 velocities: {error:?}")).into())
+            .map_err(|error| Error::Internal(format!("pinned FP32 velocities: {error:?}")))
     }
 }
 

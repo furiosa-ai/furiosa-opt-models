@@ -1,7 +1,5 @@
-//! Sized model compositions of upstream architectures; the engine's registry lists their names.
+//! Sized model compositions of upstream architectures.
 //!
-//! - Sized families own their compositions and configuration parsing. The engine loads their
-//!   weights.
 //! - Catalog membership follows the pinned upstream registries and implementations below.
 //! - An item's `Source:` names a file of its project at the revision linked below.
 //!

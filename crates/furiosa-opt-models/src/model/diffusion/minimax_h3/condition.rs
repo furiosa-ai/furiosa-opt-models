@@ -21,7 +21,7 @@ use furiosa_opt_kernels::ops::{
 };
 use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_std::prelude::*;
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 type Projection = embeddings::Text<Encoded, Width, Chips>;
 type Layer = transformer::RefinerLayer;
@@ -46,9 +46,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     /// Validates text capacity and primes conditioning entries for already uploaded denoiser weights.
     pub(super) fn new(model: Arc<Denoiser<Hbm>>, device: SharedDevice) -> Result<Self, Error> {
         let capacity = Capacity::new(N)?;
-        if N > DEFAULT_MAX_TEXT
-            || !N.is_multiple_of(64)
-            || T::SIZE < capacity.plan(N)?.text_rows_per_part()
+        if N > DEFAULT_MAX_TEXT || !N.is_multiple_of(64) || T::SIZE < capacity.plan(N)?.text_rows()
         {
             return Err(invalid(
                 "compiled text conditioning shapes do not hold the configured capacity",
@@ -227,10 +225,9 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
 }
 
 async fn completed<T>(flight: Flight<T>) -> Result<HbmBuffer, Error> {
-    let [output]: [HbmBuffer; 1] =
-        flight.finish().await?.try_into().map_err(|_| {
-            io::Error::other("H3 conditioning stage returned an invalid output count")
-        })?;
+    let [output]: [HbmBuffer; 1] = flight.finish().await?.try_into().map_err(|_| {
+        Error::Internal("H3 conditioning stage returned an invalid output count".into())
+    })?;
     Ok(output)
 }
 

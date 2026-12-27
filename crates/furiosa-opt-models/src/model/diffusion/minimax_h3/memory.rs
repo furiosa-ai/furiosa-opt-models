@@ -2,7 +2,6 @@
 
 use crate::Error;
 use furiosa_opt_std::prelude::Device;
-use std::io;
 
 /// Per-chip storage beside the resident weight tree and already primed entries/contexts.
 #[derive(Clone, Copy, Debug)]
@@ -35,12 +34,11 @@ pub(super) fn measure<T>(
     let after = device.memory().usage().available;
     drop(held);
     if device.memory().usage().available != before {
-        return Err(io::Error::other(
-            "H3 workspace sizing did not restore its allocation baseline",
-        )
-        .into());
+        return Err(Error::Internal(
+            "H3 workspace sizing did not restore its allocation baseline".into(),
+        ));
     }
-    Ok(before
+    before
         .checked_sub(after)
-        .ok_or_else(|| io::Error::other("H3 workspace allocation accounting changed"))?)
+        .ok_or_else(|| Error::Internal("H3 workspace allocation accounting changed".into()))
 }

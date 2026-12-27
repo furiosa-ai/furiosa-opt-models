@@ -174,6 +174,9 @@ impl From<Error> for PyErr {
                     models::Error::Unsupported { .. } => {
                         return PyNotImplementedError::new_err(message);
                     }
+                    models::Error::OutOfMemory(_) | models::Error::Internal(_) => {
+                        return PyRuntimeError::new_err(message);
+                    }
                     // Raised by its kind, as a bare `io::Error` is.
                     models::Error::Io(error) => error.into(),
                     // Raised by its source, as a bare runtime error is.
@@ -236,7 +239,7 @@ mod tests {
                 reason: "b".into(),
             };
             let other = |source: Runtime| io::Error::new(ErrorKind::Other, source);
-            let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 20] = [
+            let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 22] = [
                 (
                     models::Error::missing(["a".to_owned()]).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
@@ -255,6 +258,16 @@ mod tests {
                 (
                     models::Error::InvalidInput("c".into()).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
+                    "c",
+                ),
+                (
+                    models::Error::OutOfMemory("c".into()).into(),
+                    |py, error| error.is_instance_of::<PyRuntimeError>(py),
+                    "c",
+                ),
+                (
+                    models::Error::Internal("c".into()).into(),
+                    |py, error| error.is_instance_of::<PyRuntimeError>(py),
                     "c",
                 ),
                 (

@@ -71,8 +71,8 @@ A framework calls a model through the `Decoder` (or `Vision` / `Audio`) of `furi
 
 ## Add it to the registry
 
-In [the registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs), add an `Implementation::of::<Model>(size, matcher)` entry for each concrete type, one per size, to the row of each upstream architecture name the model serves.
-The matcher, in the registry's `matchers` module, checks that the type serves a checkpoint and returns the prefix its tensors are read under.
+In [the registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs), add an `Implementation::of::<Model>(size, matcher)` entry in the matching kind module (`registry/decoder.rs`, `registry/encoder.rs`, or `registry/diffusion.rs`) for each concrete type, one per size, and bind it to the row of each upstream architecture name in `registry/mod.rs`.
+The matcher in that kind module checks that the type serves a checkpoint and returns the prefix its tensors are read under.
 A type is listed once the registry has its size, matcher, and `decoder::Model` impl; a name without one stays refused, `&[]`.
 [The model registry](compose.md#the-model-registry) states how a load chooses among them.
 
@@ -91,7 +91,7 @@ Add a row to `models` in `docs/models/inventory.json`, copying a similar model's
 }
 ```
 
-- `architecture` names the checkpoint's Hugging Face architecture key in `registry.rs`.
+- `architecture` names the checkpoint's Hugging Face architecture key in `registry/mod.rs`.
 - `doc` names the model's page.
 - `serve` adds server flags to the task's defaults.
 - `quantization` lists a quantized checkpoint's `weights` and `activations` precisions, each naming the layers it applies to when they differ; a row without it runs BF16.

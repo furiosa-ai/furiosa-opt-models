@@ -89,7 +89,7 @@ impl Positions {
             high[HALF..].fill(bf16::ONE);
         }
         for part in 0..packing::PARTS {
-            for local_row in 0..plan.packed_rows_per_part() {
+            for local_row in 0..plan.packed_rows() {
                 let Some(token) = plan.token(part, local_row) else {
                     continue;
                 };

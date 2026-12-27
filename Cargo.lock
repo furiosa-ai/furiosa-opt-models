@@ -557,7 +557,6 @@ dependencies = [
  "bytemuck",
  "furiosa-opt-kernels",
  "furiosa-opt-std",
- "futures-executor",
  "half",
  "memmap2",
  "ndarray",

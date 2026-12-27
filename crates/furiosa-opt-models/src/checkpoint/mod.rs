@@ -24,6 +24,9 @@ pub(crate) use quantization::{precision, read_quantized};
 use crate::Error;
 use crate::tensor::{Delta, Lazy, Staged};
 
+#[macro_use]
+mod macros;
+
 #[doc(hidden)]
 pub mod config;
 pub(crate) mod decode;
