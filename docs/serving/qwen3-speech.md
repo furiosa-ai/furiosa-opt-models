@@ -38,6 +38,24 @@ vllm serve Qwen/Qwen3-ASR-1.7B-hf --trust-remote-code
 ```
 
 Then send the same multipart request to `http://127.0.0.1:8000/v1/audio/transcriptions`.
+By default, single-chip `vllm serve Qwen/Qwen3-ASR-1.7B-hf` runs on the 8-PE fused `FastAsr`
+engine (`max_model_len <= 1024`, `max_num_seqs <= 64`, prefix caching off, zero-GIL
+`RustMelExtractor` mel frontend). Set `FURIOSA_FAST_ASR=0` or pass `--max-model-len` above
+`1024` (or incompatible options such as LoRA, sleep mode, or tensor parallelism) to fall back to
+the paged generic decoder.
+
+For two-chip RNGD deployments, start one `vllm serve` worker per chip using the profiles under
+`integrations/furiosa-opt-vllm/furiosa_opt_vllm/omni/deploy/` (`qwen3_asr_streaming.yaml` with
+`--max-num-seqs 16 --max-num-batched-tokens 384`, or `qwen3_asr_throughput.yaml` with
+`--max-num-seqs 64 --max-num-batched-tokens 704`) and front them with the least-in-flight async
+router:
+
+```bash
+python -m furiosa_opt_vllm.omni.asr_router \
+  --host 127.0.0.1 --port 8103 \
+  --workers http://127.0.0.1:8201,http://127.0.0.1:8202
+```
+
 The engine-level contract and pinned reference capture are documented in
 `crates/furiosa-opt-engine/tests/reference/qwen3_asr/README.md`.
 
