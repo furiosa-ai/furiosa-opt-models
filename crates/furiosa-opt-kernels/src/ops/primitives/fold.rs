@@ -1,22 +1,24 @@
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::stage::VeOrder::{InterFirst, IntraFirst};
+use furiosa_opt_std::prelude::stage::{Narrow, Tag, Way::Way4};
 use furiosa_opt_std::prelude::*;
 
-use super::Float;
-use super::{Fetched, Lanes};
+use super::contract::Contract;
+use super::{Fetched, Float, Lanes, Words, lanes, words};
 use crate::Module;
-use crate::ops::method::ContractMethod;
-use crate::ops::primitives::contract::Contract;
+use crate::ops::method::{ContractMethod, TensorUnit};
 use crate::tensor::map::{ConstMapping, SizeOf};
 
-/// How a [`Fold`] combines values.
+/// How a [`Fold`] combines values: an associative operator and its identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, core::marker::ConstParamTy)]
 pub enum Monoid {
     Max,
     Sum,
     /// A sum, over the number of values.
     Mean,
+    /// Of I32 masks. The engine has no reduction for it, so it folds under [`Each`].
+    BitOr,
 }
 
 impl Monoid {
@@ -24,6 +26,7 @@ impl Monoid {
         match self {
             Self::Max => IntraSliceReduceOpF32::Max,
             Self::Sum | Self::Mean => IntraSliceReduceOpF32::Add,
+            Self::BitOr => panic!("masks are I32"),
         }
     }
 
@@ -31,6 +34,7 @@ impl Monoid {
         match self {
             Self::Max => InterSliceReduceOpF32::Max,
             Self::Sum | Self::Mean => InterSliceReduceOpF32::Add,
+            Self::BitOr => panic!("masks are I32"),
         }
     }
 
@@ -38,37 +42,87 @@ impl Monoid {
         match self {
             Self::Max => ClipBinaryOpF32::Max,
             Self::Sum | Self::Mean => ClipBinaryOpF32::Add,
+            Self::BitOr => panic!("masks are I32"),
+        }
+    }
+
+    const fn words(self) -> (IntraSliceReduceOpI32, ClipBinaryOpI32) {
+        match self {
+            Self::Max => (IntraSliceReduceOpI32::Max, ClipBinaryOpI32::Max),
+            Self::Sum => (IntraSliceReduceOpI32::AddSat, ClipBinaryOpI32::AddFxpSat),
+            Self::Mean => panic!("an I32 mean is not exact"),
+            Self::BitOr => panic!("masks fold under `Each`"),
         }
     }
 }
 
-/// `f` of every value of an axis, combined under `BY` onto a seed, in one command that ends in `Dst`.
+/// A function of every value of an axis, combined under `BY`, in one pass of `Unit` that ends in
+/// `Dst`.
 ///
-/// `Over` is what the fold removes: an axis a slice holds whole, a chunk of one, whose slices then
-/// combine theirs and all hold the result, or [`Across`]. A [`Dot`]'s operands say it themselves.
-pub struct Fold<const BY: Monoid, F, Dst, Unit, Over = Dot>(
+/// `Over` is what the fold removes:
+///
+/// - an axis that a slice holds whole, or a chunk of one, whose slices then combine theirs and all
+///   hold the result. Both fold onto a seed;
+/// - [`Across`]: an axis whose rows go to a slice each;
+/// - [`Each`]: an axis taken a value at a time, a pass each;
+/// - [`Dot`]: the inner axis of a contraction, which its operands name.
+///
+/// `Fold::<{ Monoid::Mean }, Dst, m![Width]>::on(Main, |x| x.square())`
+pub struct Fold<const BY: Monoid, Dst, Over = Dot, Unit = (), F = ()>(
     Unit,
     F,
     PhantomData<fn() -> (Dst, Over)>,
 );
 
-/// Axis `A`, held over several slices, whose rows `Q` go to a slice each.
-pub struct Across<Q, A>(PhantomData<(Q, A)>);
+/// Axis `Over`, held over several slices, whose rows `Owner` go to a slice each.
+pub struct Across<Owner, Over>(PhantomData<(Owner, Over)>);
 
-/// The products of a contraction.
+/// Axis `Over`, one value of it a pass. Gathered from the other chips, such an axis makes a fold a
+/// reduction between chips.
+pub struct Each<Over>(PhantomData<Over>);
+
+/// The products of a contraction, of BF16, FP8 or NVFP4 operands.
 pub struct Dot;
 
-/// A stream that a fold over `O` maps: `R` rows of it.
-type Rows<'l, const T: Tu, P, X, C, S, R, O, H = Fresh, const V: stage::VeOrder = { IntraFirst }> =
-    Lanes<'l, T, P, X, C, S, m![{ R }, { O } / 4], m![{ O } % 4], H, stage::Standalone, V>;
+/// A stream that a fold over `Over` maps: `Row` rows of it.
+type Rows<
+    'l,
+    const T: Tu,
+    Stage,
+    Chip,
+    Cluster,
+    Slice,
+    Row,
+    Over,
+    Stashed = Fresh,
+    const ORDER: stage::VeOrder = { IntraFirst },
+> = Lanes<
+    'l,
+    T,
+    Stage,
+    Chip,
+    Cluster,
+    Slice,
+    m![{ Row }, { Over } / 4],
+    m![{ Over } % 4],
+    f32,
+    Stashed,
+    stage::Standalone,
+    ORDER,
+    { Way4 },
+>;
+type WordRows<'l, const T: Tu, Stage, Chip, Cluster, Slice, Row, Over, Stashed = Fresh> =
+    Words<'l, T, Stage, Chip, Cluster, Slice, m![{ Row }, { Over } / 8], m![{ Over } % 8], Stashed>;
 
-impl<Dst, Method: ContractMethod> Fold<{ Monoid::Sum }, Dot, Dst, Method> {
-    pub const fn new(method: Method, products: Dot) -> Self {
-        Self(method, products, PhantomData)
+impl<Dst> Fold<{ Monoid::Sum }, Dst> {
+    pub const fn dot<Method: ContractMethod>(
+        method: Method,
+    ) -> Fold<{ Monoid::Sum }, Dst, Dot, Method> {
+        Fold(method, (), PhantomData)
     }
 }
 
-impl<Args, Dst, Method: ContractMethod> Module<Args> for Fold<{ Monoid::Sum }, Dot, Dst, Method>
+impl<Args, Dst, Method: ContractMethod> Module<Args> for Fold<{ Monoid::Sum }, Dst, Dot, Method>
 where
     Contract<Dst, Method>: Module<Args>,
 {
@@ -79,97 +133,140 @@ where
     }
 }
 
-impl<const BY: Monoid, X: M, C: M, S: M, R: M, O: M, Unit, F>
-    Fold<BY, F, DmTensor<f32, X, C, S, R>, Unit, O>
+impl<const BY: Monoid, Chip: M, Cluster: M, Slice: M, Row: M, Over: M>
+    Fold<BY, DmTensor<f32, Chip, Cluster, Slice, Row>, Over>
 {
-    pub const fn new<const T: Tu, P, H>(unit: Unit, f: F) -> Self
+    pub const fn on<const T: Tu, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> Fold<BY, DmTensor<f32, Chip, Cluster, Slice, Row>, Over, Unit, F>
     where
-        Unit: Fn(&mut Device) -> &mut TuContext<T>,
+        Unit: TensorUnit<Context = TuContext<T>>,
         F: for<'l> Fn(
-            Rows<'l, T, stage::Narrow, X, C, S, R, O>,
-        ) -> Rows<'l, T, P, X, C, S, R, O, H>,
-        P: stage::Stage,
-        H: StashState,
+            Rows<'l, T, Narrow, Chip, Cluster, Slice, Row, Over>,
+        ) -> Rows<'l, T, Stage, Chip, Cluster, Slice, Row, Over, Stashed>,
+        Stage: stage::Stage,
+        Stashed: StashState,
     {
-        Self(unit, f, PhantomData)
+        Fold(unit, f, PhantomData)
     }
 }
 
-impl<'a, const BY: Monoid, const T: Tu, D, X, C, S, R, A, Unit, F, P, H>
-    Module<(DmTensorView<'a, D, X, C, S, m![{ R }, A]>, f32)>
-    for Fold<BY, F, DmTensor<f32, X, C, S, R>, Unit, Symbol<A>>
+impl<
+    'a,
+    const BY: Monoid,
+    const T: Tu,
+    In,
+    Chip,
+    Cluster,
+    Slice,
+    Row,
+    Over,
+    Unit,
+    F,
+    Stage,
+    Stashed,
+>
+    Module<(
+        DmTensorView<'a, In, Chip, Cluster, Slice, m![{ Row }, Over]>,
+        f32,
+    )> for Fold<BY, DmTensor<f32, Chip, Cluster, Slice, Row>, Symbol<Over>, Unit, F>
 where
-    D: Float,
-    X: M,
-    C: M,
-    S: M,
-    R: M,
-    A: AxisName + 'static,
-    Unit: Fn(&mut Device) -> &mut TuContext<T>,
+    In: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Row: M,
+    Over: AxisName + 'static,
+    Unit: TensorUnit<Context = TuContext<T>>,
     F: for<'l> Fn(
-        Rows<'l, T, stage::Narrow, X, C, S, R, Symbol<A>>,
-    ) -> Rows<'l, T, P, X, C, S, R, Symbol<A>, H>,
-    P: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
-    H: StashState,
+        Rows<'l, T, Narrow, Chip, Cluster, Slice, Row, Symbol<Over>>,
+    ) -> Rows<'l, T, Stage, Chip, Cluster, Slice, Row, Symbol<Over>, Stashed>,
+    Stage: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
+    Stashed: StashState,
 {
-    type Output = DmTensor<f32, X, C, S, R>;
+    type Output = DmTensor<f32, Chip, Cluster, Slice, Row>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, seed): (DmTensorView<'a, D, X, C, S, m![{ R }, A]>, f32),
+        (input, seed): (
+            DmTensorView<'a, In, Chip, Cluster, Slice, m![{ Row }, Over]>,
+            f32,
+        ),
     ) -> Self::Output {
-        within::<BY, T, D, X, C, S, R, A, Symbol<A>, _, _, _>(
-            (self.0)(device),
+        within::<BY, T, In, Chip, Cluster, Slice, Row, Over, Symbol<Over>, _, _, _>(
+            Unit::context(device),
             input,
             &self.1,
             seed,
         )
         .vector_final()
-        .transpose::<m![{ R } / 2], m![{ R } % 2 # 8]>()
-        .commit_trim::<m![{ R } % 2]>()
+        .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
+        .commit_trim::<m![{ Row } % 2]>()
         .commit()
     }
 }
 
 /// Every slice folds its chunk onto the seed.
-impl<'a, const BY: Monoid, const T: Tu, D, X, C, S, R, A, N, Unit, F, P, H>
-    Module<(DmTensorView<'a, D, X, C, S, m![{ R }, A % ({ N })]>, f32)>
-    for Fold<BY, F, DmTensor<f32, X, C, S, R>, Unit, m![A % ({ N })]>
+impl<
+    'a,
+    const BY: Monoid,
+    const T: Tu,
+    In,
+    Chip,
+    Cluster,
+    Slice,
+    Row,
+    Over,
+    Chunk,
+    Unit,
+    F,
+    Stage,
+    Stashed,
+>
+    Module<(
+        DmTensorView<'a, In, Chip, Cluster, Slice, m![{ Row }, Over % ({ Chunk })]>,
+        f32,
+    )> for Fold<BY, DmTensor<f32, Chip, Cluster, Slice, Row>, m![Over % ({ Chunk })], Unit, F>
 where
-    D: Float,
-    X: M,
-    C: M,
-    S: SliceReduce<A, N>,
-    R: M,
-    A: AxisName + 'static,
-    N: Count + 'static,
-    Unit: Fn(&mut Device) -> &mut TuContext<T>,
+    In: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: SliceReduce<Over, Chunk>,
+    Row: M,
+    Over: AxisName + 'static,
+    Chunk: Count + 'static,
+    Unit: TensorUnit<Context = TuContext<T>>,
     F: for<'l> Fn(
-        Rows<'l, T, stage::Narrow, X, C, S, R, m![A % ({ N })]>,
-    ) -> Rows<'l, T, P, X, C, S, R, m![A % ({ N })], H>,
-    P: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
-    H: StashState,
+        Rows<'l, T, Narrow, Chip, Cluster, Slice, Row, m![Over % ({ Chunk })]>,
+    )
+        -> Rows<'l, T, Stage, Chip, Cluster, Slice, Row, m![Over % ({ Chunk })], Stashed>,
+    Stage: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
+    Stashed: StashState,
 {
-    type Output = DmTensor<f32, X, C, S, R>;
+    type Output = DmTensor<f32, Chip, Cluster, Slice, Row>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, seed): (DmTensorView<'a, D, X, C, S, m![{ R }, A % ({ N })]>, f32),
+        (input, seed): (
+            DmTensorView<'a, In, Chip, Cluster, Slice, m![{ Row }, Over % ({ Chunk })]>,
+            f32,
+        ),
     ) -> Self::Output {
-        const { S::NO_COPIES };
-        let folded: DmTensor<f32, X, C, S::Reduced, R> =
-            within::<BY, T, D, X, C, S, R, A, m![A % ({ N })], _, _, _>(
-                (self.0)(device),
+        const { Slice::NO_COPIES };
+        let folded: DmTensor<f32, Chip, Cluster, Slice::Reduced, Row> =
+            within::<BY, T, In, Chip, Cluster, Slice, Row, Over, m![Over % ({ Chunk })], _, _, _>(
+                Unit::context(device),
                 input,
                 &self.1,
                 seed,
             )
-            .vector_inter_slice_reduce::<S::Reduced, R>(const { BY.across() })
+            .vector_inter_slice_reduce::<Slice::Reduced, Row>(const { BY.across() })
             .vector_final()
-            .transpose::<m![{ R } / 2], m![{ R } % 2 # 8]>()
-            .commit_trim::<m![{ R } % 2]>()
+            .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
+            .commit_trim::<m![{ Row } % 2]>()
             .commit();
         // SAFETY: every slice of a group holds the group's result.
         unsafe { folded.reshape() }
@@ -178,35 +275,81 @@ where
 
 /// The slices combine first, a packet to the next owner of the rows each: one whose packets all came
 /// in a row would hold the others up in its float stage.
-impl<'a, 'b, const BY: Monoid, const T: Tu, X, C, L, K, Q, R, A, Y, Unit, F, P, H>
+impl<
+    'a,
+    'b,
+    const BY: Monoid,
+    const T: Tu,
+    Chip,
+    Cluster,
+    Group,
+    Key,
+    Owner,
+    Row,
+    Over,
+    Seed,
+    Unit,
+    F,
+    Stage,
+    Stashed,
+>
     Module<(
-        DmTensorView<'a, f32, X, C, Pair<L, K>, m![{ Q }, { R }, A]>,
-        &'b VrfTensor<f32, X, C, Pair<L, Q>, Y>,
-    )> for Fold<BY, F, DmTensor<f32, X, C, Pair<L, Q>, R>, Unit, Across<Q, A>>
+        DmTensorView<'a, f32, Chip, Cluster, Pair<Group, Key>, m![{ Owner }, { Row }, Over]>,
+        &'b VrfTensor<f32, Chip, Cluster, Pair<Group, Owner>, Seed>,
+    )>
+    for Fold<
+        BY,
+        DmTensor<f32, Chip, Cluster, Pair<Group, Owner>, Row>,
+        Across<Owner, Over>,
+        Unit,
+        F,
+    >
 where
-    X: M,
-    C: M,
-    L: M,
-    K: M,
-    Q: M,
-    R: M,
-    A: AxisName,
-    Y: M,
-    Unit: Fn(&mut Device) -> &mut TuContext<T>,
+    Chip: M,
+    Cluster: M,
+    Group: M,
+    Key: M,
+    Owner: M,
+    Row: M,
+    Over: AxisName,
+    Seed: M,
+    Unit: TensorUnit<Context = TuContext<T>>,
     F: for<'l> Fn(
-        Rows<'l, T, stage::Narrow, X, C, Pair<L, Q>, R, Symbol<A>, Fresh, { InterFirst }>,
-    ) -> Rows<'l, T, P, X, C, Pair<L, Q>, R, Symbol<A>, H, { InterFirst }>,
-    P: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
-    H: StashState,
+        Rows<
+            'l,
+            T,
+            Narrow,
+            Chip,
+            Cluster,
+            Pair<Group, Owner>,
+            Row,
+            Symbol<Over>,
+            Fresh,
+            { InterFirst },
+        >,
+    ) -> Rows<
+        'l,
+        T,
+        Stage,
+        Chip,
+        Cluster,
+        Pair<Group, Owner>,
+        Row,
+        Symbol<Over>,
+        Stashed,
+        { InterFirst },
+    >,
+    Stage: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
+    Stashed: StashState,
 {
-    type Output = DmTensor<f32, X, C, Pair<L, Q>, R>;
+    type Output = DmTensor<f32, Chip, Cluster, Pair<Group, Owner>, Row>;
 
     fn forward(
         &self,
         device: &mut Device,
         (input, seed): (
-            DmTensorView<'a, f32, X, C, Pair<L, K>, m![{ Q }, { R }, A]>,
-            &'b VrfTensor<f32, X, C, Pair<L, Q>, Y>,
+            DmTensorView<'a, f32, Chip, Cluster, Pair<Group, Key>, m![{ Owner }, { Row }, Over]>,
+            &'b VrfTensor<f32, Chip, Cluster, Pair<Group, Owner>, Seed>,
         ),
     ) -> Self::Output {
         const {
@@ -215,71 +358,412 @@ where
                 "a mean folds within its slices"
             )
         };
-        let stream = (self.0)(device)
+        let stream = Unit::context(device)
             .begin(input)
-            .fetch::<m![{ R }, A / 8, { Q }], m![A % 8]>()
-            .collect::<m![{ R }, A / 8, { Q }], m![A % 8]>()
+            .fetch::<m![{ Row }, Over / 8, { Owner }], m![Over % 8]>()
+            .collect::<m![{ Row }, Over / 8, { Owner }], m![Over % 8]>()
             .vector_init()
-            .vector_inter_slice_reduce::<Pair<L, Q>, m![{ R }, A / 8]>(const { BY.across() })
+            .vector_inter_slice_reduce::<Pair<Group, Owner>, m![{ Row }, Over / 8]>(
+                const { BY.across() },
+            )
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ R }, A / 4], m![A % 4]>();
-        (self.1)(stream)
-            .vector_intra_slice_reduce::<A, R, m![1 # 4]>(const { BY.within() })
+            .vector_narrow_split::<m![{ Row }, Over / 4], m![Over % 4]>();
+        (self.1)(Lanes(stream))
+            .0
+            .vector_intra_slice_reduce::<Over, Row, m![1 # 4]>(const { BY.within() })
             .vector_widen_pad::<m![1 # 8]>()
             .vector_clip(const { BY.seed() }, seed)
             .vector_final()
-            .transpose::<m![{ R } / 2], m![{ R } % 2 # 8]>()
-            .commit_trim::<m![{ R } % 2]>()
+            .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
+            .commit_trim::<m![{ Row } % 2]>()
             .commit()
     }
 }
 
-impl<const BY: Monoid, X: M, C: M, L: M, Q: M, R: M, A: AxisName, Unit, F>
-    Fold<BY, F, DmTensor<f32, X, C, Pair<L, Q>, R>, Unit, Across<Q, A>>
+impl<const BY: Monoid, Chip: M, Cluster: M, Group: M, Owner: M, Row: M, Over: AxisName>
+    Fold<BY, DmTensor<f32, Chip, Cluster, Pair<Group, Owner>, Row>, Across<Owner, Over>>
 {
-    pub const fn new<const T: Tu, P, H>(unit: Unit, f: F) -> Self
+    pub const fn on<const T: Tu, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> Fold<BY, DmTensor<f32, Chip, Cluster, Pair<Group, Owner>, Row>, Across<Owner, Over>, Unit, F>
     where
-        Unit: Fn(&mut Device) -> &mut TuContext<T>,
+        Unit: TensorUnit<Context = TuContext<T>>,
         F: for<'l> Fn(
-            Rows<'l, T, stage::Narrow, X, C, Pair<L, Q>, R, Symbol<A>, Fresh, { InterFirst }>,
-        ) -> Rows<'l, T, P, X, C, Pair<L, Q>, R, Symbol<A>, H, { InterFirst }>,
-        P: stage::Stage,
-        H: StashState,
+            Rows<
+                'l,
+                T,
+                Narrow,
+                Chip,
+                Cluster,
+                Pair<Group, Owner>,
+                Row,
+                Symbol<Over>,
+                Fresh,
+                { InterFirst },
+            >,
+        ) -> Rows<
+            'l,
+            T,
+            Stage,
+            Chip,
+            Cluster,
+            Pair<Group, Owner>,
+            Row,
+            Symbol<Over>,
+            Stashed,
+            { InterFirst },
+        >,
+        Stage: stage::Stage,
+        Stashed: StashState,
     {
-        Self(unit, f, PhantomData)
+        Fold(unit, f, PhantomData)
     }
 }
 
-/// Each of the `R` rows of `input`, `f` of its values `O` of `A` combined onto `seed`.
-fn within<'l, const BY: Monoid, const T: Tu, D, X, C, S, R, A, O, F, P, H>(
+impl<const BY: Monoid, Chip: M, Cluster: M, Slice: M, Elem: ConstMapping, Over: AxisName>
+    Fold<BY, DmTensor<f32, Chip, Cluster, Slice, Elem>, Each<Over>>
+{
+    pub const fn on<const T: Tu, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> Fold<BY, DmTensor<f32, Chip, Cluster, Slice, Elem>, Each<Over>, Unit, F>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: for<'l> Fn(
+            Lanes<'l, T, Narrow, Chip, Cluster, Slice, m![{ Elem } / 4], m![{ Elem } % 4]>,
+        ) -> Lanes<
+            'l,
+            T,
+            Stage,
+            Chip,
+            Cluster,
+            Slice,
+            m![{ Elem } / 4],
+            m![{ Elem } % 4],
+            f32,
+            Stashed,
+        >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Fold(unit, f, PhantomData)
+    }
+}
+
+/// Every place of `Over` loads from HBM under the pass of the one before it.
+impl<
+    'a,
+    const BY: Monoid,
+    const T: Tu,
+    In,
+    Chip,
+    Cluster,
+    Slice,
+    Elem,
+    Over,
+    Rest,
+    Unit,
+    F,
+    Stage,
+    Stashed,
+> Module<HbmTensorView<'a, In, Chip, m![Over, { Rest }]>>
+    for Fold<BY, DmTensor<f32, Chip, Cluster, Slice, Elem>, Each<Over>, Unit, F>
+where
+    In: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Elem: ConstMapping,
+    Over: AxisName,
+    Rest: M,
+    Unit: TensorUnit<Context = TuContext<T>>,
+    F: for<'l> Fn(
+        Lanes<'l, T, Narrow, Chip, Cluster, Slice, m![{ Elem } / 4], m![{ Elem } % 4]>,
+    ) -> Lanes<
+        'l,
+        T,
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        m![{ Elem } / 4],
+        m![{ Elem } % 4],
+        f32,
+        Stashed,
+    >,
+    Stage: stage::Stage + stage::CanTransitionTo<stage::Widen>,
+    Stashed: StashState,
+{
+    type Output = DmTensor<f32, Chip, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: HbmTensorView<'a, In, Chip, m![Over, { Rest }]>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(BY, Monoid::Max | Monoid::Sum),
+                "a fold a value at a time keeps no count"
+            )
+        };
+        let load = |device: &mut Device, at: usize| -> DmTensor<In, Chip, Cluster, Slice, Elem> {
+            input
+                .clone()
+                .tile::<m![Over], 1, m![Over = 1 # Over, { Rest }]>(at)
+                .to_dm(&mut device.tdma)
+        };
+        let first = load(device, 0);
+        let mut folded: Self::Output = f32::commit(
+            (self.1)(lanes::<_, _, _, _, _, _, Elem>(
+                Unit::context(device),
+                first.view(),
+            ))
+            .0
+            .vector_widen_concat::<m![{ Elem } / 8], m![{ Elem } % 8]>()
+            .vector_final(),
+        );
+        #[unroll]
+        for at in 1..Over::SIZE {
+            let next = load(device, at);
+            let held = registers(device, &folded);
+            folded = f32::commit(
+                (self.1)(lanes::<_, _, _, _, _, _, Elem>(
+                    Unit::context(device),
+                    next.view(),
+                ))
+                .0
+                .vector_widen_concat::<m![{ Elem } / 8], m![{ Elem } % 8]>()
+                .vector_clip(const { BY.seed() }, &held)
+                .vector_final(),
+            );
+        }
+        folded
+    }
+}
+
+impl<Chip: M, Cluster: M, Slice: M, Elem: M, Over: AxisName>
+    Fold<{ Monoid::BitOr }, DmTensor<i32, Chip, Cluster, Slice, Elem>, Each<Over>>
+{
+    pub const fn on<const T: Tu, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> Fold<{ Monoid::BitOr }, DmTensor<i32, Chip, Cluster, Slice, Elem>, Each<Over>, Unit, F>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: for<'l> Fn(
+            Words<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8]>,
+        ) -> Words<
+            'l,
+            T,
+            Stage,
+            Chip,
+            Cluster,
+            Slice,
+            m![{ Elem } / 8],
+            m![{ Elem } % 8],
+            Stashed,
+        >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Fold(unit, f, PhantomData)
+    }
+}
+
+impl<'a, const T: Tu, Chip, Cluster, Slice, Elem, Over, Unit, F, Stage, Stashed>
+    Module<DmTensorView<'a, i32, Chip, Cluster, Slice, m![Over, { Elem }]>>
+    for Fold<{ Monoid::BitOr }, DmTensor<i32, Chip, Cluster, Slice, Elem>, Each<Over>, Unit, F>
+where
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Elem: M,
+    Over: AxisName,
+    Unit: TensorUnit<Context = TuContext<T>>,
+    F: for<'l> Fn(
+        Words<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8]>,
+    ) -> Words<
+        'l,
+        T,
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        m![{ Elem } / 8],
+        m![{ Elem } % 8],
+        Stashed,
+    >,
+    Stage: stage::Stage + stage::CanTransitionTo<stage::Logic>,
+    Stashed: StashState,
+{
+    type Output = DmTensor<i32, Chip, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: DmTensorView<'a, i32, Chip, Cluster, Slice, m![Over, { Elem }]>,
+    ) -> Self::Output {
+        let place = |at: usize| {
+            input
+                .clone()
+                .tile::<m![Over], 1, m![Over = 1 # Over, { Elem }]>(at)
+        };
+        let mut folded: Self::Output = (self.1)(words::<_, _, _, _, _, Elem>(
+            Unit::context(device),
+            place(0),
+            None,
+        ))
+        .0
+        .vector_final()
+        .commit_trim::<m![{ Elem } % 8]>()
+        .commit();
+        #[unroll]
+        for at in 1..Over::SIZE {
+            let held = registers(device, &folded);
+            folded = (self.1)(words::<_, _, _, _, _, Elem>(
+                Unit::context(device),
+                place(at),
+                None,
+            ))
+            .or(&held)
+            .0
+            .vector_final()
+            .commit_trim::<m![{ Elem } % 8]>()
+            .commit();
+        }
+        folded
+    }
+}
+
+impl<const BY: Monoid, Chip: M, Cluster: M, Slice: M, Row: M, Over: M>
+    Fold<BY, DmTensor<i32, Chip, Cluster, Slice, Row>, Over>
+{
+    pub const fn on<const T: Tu, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> Fold<BY, DmTensor<i32, Chip, Cluster, Slice, Row>, Over, Unit, F>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: for<'l> Fn(
+            WordRows<'l, T, Tag, Chip, Cluster, Slice, Row, Over>,
+        ) -> WordRows<'l, T, Stage, Chip, Cluster, Slice, Row, Over, Stashed>,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Fold(unit, f, PhantomData)
+    }
+}
+
+/// A sum saturates.
+impl<'a, const BY: Monoid, const T: Tu, Chip, Cluster, Slice, Row, Over, Unit, F, Stage, Stashed>
+    Module<(
+        DmTensorView<'a, i32, Chip, Cluster, Slice, m![{ Row }, Over]>,
+        i32,
+    )> for Fold<BY, DmTensor<i32, Chip, Cluster, Slice, Row>, Symbol<Over>, Unit, F>
+where
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Row: M,
+    Over: AxisName + 'static,
+    Unit: TensorUnit<Context = TuContext<T>>,
+    F: for<'l> Fn(
+        WordRows<'l, T, Tag, Chip, Cluster, Slice, Row, Symbol<Over>>,
+    ) -> WordRows<'l, T, Stage, Chip, Cluster, Slice, Row, Symbol<Over>, Stashed>,
+    Stage: stage::Stage + stage::CanTransitionTo<Narrow>,
+    Stashed: StashState,
+{
+    type Output = DmTensor<i32, Chip, Cluster, Slice, Row>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, seed): (
+            DmTensorView<'a, i32, Chip, Cluster, Slice, m![{ Row }, Over]>,
+            i32,
+        ),
+    ) -> Self::Output {
+        let stream = Unit::context(device)
+            .begin(input)
+            .fetch::<m![{ Row }, Over / 8], m![Over % 8]>()
+            .collect::<m![{ Row }, Over / 8], m![Over % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero);
+        (self.1)(Lanes(stream))
+            .0
+            .vector_narrow_split::<m![{ Row }, Over / 4], m![Over % 4]>()
+            .vector_intra_slice_reduce::<Over, Row, m![1 # 4]>(const { BY.words().0 })
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(const { BY.words().1 }, seed)
+            .vector_final()
+            .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
+            .commit_trim::<m![{ Row } % 2]>()
+            .commit()
+    }
+}
+
+fn registers<D: MaterializableScalar + VeScalar, Chip: M, Cluster: M, Slice: M, Elem: M>(
+    device: &mut Device,
+    folded: &DmTensor<D, Chip, Cluster, Slice, Elem>,
+) -> VrfTensor<D, Chip, Cluster, Slice, Elem> {
+    device
+        .sub
+        .begin(folded.view())
+        .fetch::<m![{ Elem } / 8], m![{ Elem } % 8]>()
+        .collect::<m![{ Elem } / 8], m![{ Elem } % 8]>()
+        .to_vrf()
+}
+
+/// Each of the `Row` rows of `input`, `f` of its values `Part` of `Over` combined onto `seed`.
+fn within<
+    'l,
+    const BY: Monoid,
+    const T: Tu,
+    In,
+    Chip,
+    Cluster,
+    Slice,
+    Row,
+    Over,
+    Part,
+    F,
+    Stage,
+    Stashed,
+>(
     unit: &'l mut TuContext<T>,
-    input: DmTensorView<'l, D, X, C, S, m![{ R }, { O }]>,
+    input: DmTensorView<'l, In, Chip, Cluster, Slice, m![{ Row }, { Part }]>,
     f: &F,
     seed: f32,
-) -> VectorClipTensor<'l, T, f32, X, C, S, R, m![1 # 8], H, { IntraFirst }>
+) -> VectorClipTensor<'l, T, f32, Chip, Cluster, Slice, Row, m![1 # 8], Stashed, { IntraFirst }>
 where
-    D: Float,
-    X: M,
-    C: M,
-    S: M,
-    R: M,
-    A: AxisName,
-    O: ConstMapping,
-    F: Fn(Rows<'l, T, stage::Narrow, X, C, S, R, O>) -> Rows<'l, T, P, X, C, S, R, O, H>,
-    P: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
-    H: StashState,
+    In: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Row: M,
+    Over: AxisName,
+    Part: ConstMapping,
+    F: Fn(
+        Rows<'l, T, Narrow, Chip, Cluster, Slice, Row, Part>,
+    ) -> Rows<'l, T, Stage, Chip, Cluster, Slice, Row, Part, Stashed>,
+    Stage: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
+    Stashed: StashState,
 {
-    let rows = f(unit
-        .begin(input)
-        .fetch::<m![{ R }, { O } / ({ Symbol<Fetched<D, O>> })], m![{ O } % ({ Symbol<Fetched<D, O>> })]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ R }, { O } / 8], m![{ O } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ R }, { O } / 4], m![{ O } % 4]>())
-    .vector_intra_slice_reduce::<A, R, m![1 # 4]>(const { BY.within() });
+    let rows = f(Lanes(
+        unit.begin(input)
+            .fetch::<m![{ Row }, { Part } / ({ Symbol<Fetched<In, Part>> })], m![{ Part } % ({ Symbol<Fetched<In, Part>> })]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Row }, { Part } / 8], m![{ Part } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Row }, { Part } / 4], m![{ Part } % 4]>(),
+    ))
+    .0
+    .vector_intra_slice_reduce::<Over, Row, m![1 # 4]>(const { BY.within() });
     let rows = if const { matches!(BY, Monoid::Mean) } {
-        rows.vector_fp_div(const { A::SIZE as f32 })
+        rows.vector_fp_div(const { Over::SIZE as f32 })
             .vector_widen_pad::<m![1 # 8]>()
     } else {
         rows.vector_widen_pad::<m![1 # 8]>()

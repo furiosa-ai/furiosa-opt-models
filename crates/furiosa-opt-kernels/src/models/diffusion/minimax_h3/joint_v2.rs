@@ -1,4 +1,4 @@
-//! Four-chip joint block with exact online-softmax attention, over the primitives of
+//! Four-chip joint block with exact online-softmax attention, over the
 //! [`primitives`](crate::ops::primitives).
 //!
 //! - Hidden rows lie in HBM as groups of 16 rows by parts of 168 features, so a slice's run of a
@@ -21,14 +21,12 @@ use crate::ops::{
     functional::{
         index::packed::Timestep,
         pointwise::{Zero, activation::Silu},
-        vector::Silu as _,
     },
     method::{Direct, Main, Pdma, Sub, Switch, Tdma},
     primitives::{
-        Across, Contramap, Dot, Fold, Map, Monoid, Turns, ZipWith, at, at_mut,
+        Across, Contramap, Fold, Interleave, Map, Monoid, ZipWith, at, at_mut,
         contract::rows::{ProjectRows, RowRegister},
         contramap::{AllGather, AllToAll, InnerTile, TileWindow},
-        main, sub,
     },
 };
 use crate::tensor::{map::ConstMapping, mapping::name_copies};
@@ -274,6 +272,7 @@ pub mod mapping {
     pub(super) type HeadMean = Dm<BlockCluster, PartSlice, m![Row % 8], f32>;
     pub(super) type HeadGainRegister = Vrf<BlockCluster, PartSlice, m![Head]>;
     pub(super) type HalfHead = m![Row % 8, Head / 64 = 1 # 2, Head % 64];
+    pub(super) type HalfHeadMut = m![Row % 8, Head / 64 = 1 #{!} 2, Head % 64];
     pub(super) type HalfHeads = Dm<BlockCluster, PartSlice, m![Row % 8, Head % 64]>;
     pub(super) type AngleCopies = Dm<BlockCluster, m![32, { BlockGroups }], m![Row % 8, Head % 64]>;
     pub(super) type Angles = Dm<BlockCluster, PartSlice, m![Row % 8, Head % 64]>;
@@ -561,7 +560,7 @@ fn modulation(
     let mut local = LocalModulation::new();
     for tile in 0..const { LocalMod::SIZE / 2688 } {
         let w_adaln = Contramap::<AdalnPanel, Tdma>::new().forward(device, (&weights.adaln, tile));
-        let mods = Fold::<{ Monoid::Sum }, Dot, ModulationPart, _>::new(Direct::<Main>::new(), Dot)
+        let mods = Fold::<{ Monoid::Sum }, ModulationPart>::dot(Direct::<Main>::new())
             .forward(device, (&t_trf, &w_adaln));
         let to = local
             .view_mut()
@@ -657,28 +656,17 @@ fn inverse_roots<C: M, S: M, R: ConstMapping>(
     device: &mut Device,
     squares: &Dm<C, S, R, f32>,
 ) -> Vrf<C, S, R> {
-    Map::<_, Vrf<C, S, R>, _>::new(sub(), |square| {
-        square
-            .vector_fp_unary(FpUnaryOp::Sqrt)
-            .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0_f32)
-    })
-    .forward(device, squares.view())
+    Map::<Vrf<C, S, R>>::on(Sub, |square| square.rsqrt()).forward(device, squares.view())
 }
 
 /// Every row over its root mean square, times the gain. A slice holds one of a row's 32 parts.
 fn rows_norm(device: &mut Device, rows: &Rows, gain: &RowsParam) -> Rows {
-    let squares = Fold::<{ Monoid::Mean }, _, RowsMean, _, m![Width % 168]>::new(main(), |x| {
-        x.vector_stash()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-    })
-    .forward(device, (rows.view(), const { EPSILON / 32.0 }));
+    let squares = Fold::<{ Monoid::Mean }, RowsMean, m![Width % 168]>::on(Main, |x| x.square())
+        .forward(device, (rows.view(), const { EPSILON / 32.0 }));
     let inverse = inverse_roots(device, &squares);
     let gain = Contramap::<ParamRegister, Direct<Sub>>::new().forward(device, gain);
-    ZipWith::<_, Rows, _>::new(main(), |x, (inverse, gain)| {
-        x.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
-    })
-    .forward(device, (rows.view(), (&inverse, &gain)))
+    ZipWith::<Rows>::on(Main, |x, (inverse, gain)| x.mul(inverse).mul1(gain))
+        .forward(device, (rows.view(), (&inverse, &gain)))
 }
 
 /// `1 + scale` and `shift` in registers.
@@ -686,10 +674,7 @@ fn fill_params(
     device: &mut Device,
     (scale, shift): (&RowsParam, &RowsParam),
 ) -> (ParamRegister, ParamRegister) {
-    let gain = Map::<_, ParamRegister, _>::new(sub(), |scale| {
-        scale.vector_fp_binary(FpBinaryOp::AddF, 1.0_f32)
-    })
-    .forward(device, scale.view());
+    let gain = Map::<ParamRegister>::on(Sub, |scale| scale.add(1.0)).forward(device, scale.view());
     let bias = Contramap::<ParamRegister, Direct<Sub>>::new().forward(device, shift.view());
     (gain, bias)
 }
@@ -725,10 +710,8 @@ fn norm_input(
         let keep = fill_keep(device, keep);
         let rows = rows_norm(device, rows, &gain);
         let (gain, bias) = fill_params(device, (scale, shift));
-        ZipWith::<_, Rows, _>::new(main(), |row, (gain, bias, keep)| {
-            row.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gain)
-                .vector_fp_binary(FpBinaryOp::AddF, bias)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), keep)
+        ZipWith::<Rows>::on(Main, |row, (gain, bias, keep)| {
+            row.mul(gain).add(bias).mul1(keep)
         })
         .forward(device, (rows.view(), (&gain, &bias, &keep)))
     };
@@ -1121,36 +1104,25 @@ fn rotate_heads(
     gain: &HeadGain,
     (cos, sin): &(AngleRegister, AngleRegister),
 ) -> PartHeads {
-    let squares = Fold::<{ Monoid::Mean }, _, HeadMean, _, m![Head]>::new(main(), |x| {
-        x.vector_stash()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-    })
-    .forward(device, (raw.view(), EPSILON));
+    let squares = Fold::<{ Monoid::Mean }, HeadMean, m![Head]>::on(Main, |x| x.square())
+        .forward(device, (raw.view(), EPSILON));
     let inverse = inverse_roots(device, &squares);
     let gain = Contramap::<HeadGainRegister, Direct<Sub>>::new().forward(device, gain);
-    let heads = ZipWith::<_, PartHeads, _>::new(main(), |x, (inverse, gain)| {
-        x.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
-    })
-    .forward(device, (raw.view(), (&inverse, &gain)));
+    let heads = ZipWith::<PartHeads>::on(Main, |x, (inverse, gain)| x.mul(inverse).mul1(gain))
+        .forward(device, (raw.view(), (&inverse, &gain)));
     let mut turned = PartHeads::new();
-    let mut turn = |op: FpBinaryOp, by: (&AngleRegister, &AngleRegister), half: usize| {
-        let part = |half: usize| heads.view().tile::<m![Head / 64], 1, HalfHead>(half);
-        let into = turned
-            .view_mut()
-            .tile::<m![Head / 64], 1, m![Row % 8, Head / 64 = 1 #{!} 2, Head % 64]>(half);
-        ZipWith::<_, HalfHeads, _, Turns<m![Row % 8, Head % 64 / 8]>>::new(
-            main(),
-            |pair, (low, high)| {
-                pair.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), low, ())
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), high)
-                    .vector_fp_zip(op)
-            },
-        )
-        .forward(device, (part(0), part(1), by, into));
-    };
-    turn(FpBinaryOp::SubF, (cos, sin), 0);
-    turn(FpBinaryOp::AddF, (sin, cos), 1);
+    type Turn = ZipWith<HalfHeads, Interleave<m![Row % 8, Head % 64 / 8]>>;
+    let half = |half: usize| heads.view().tile::<m![Head / 64], 1, HalfHead>(half);
+    let low = turned.view_mut().tile::<m![Head / 64], 1, HalfHeadMut>(0);
+    Turn::on(Main, |pair, (cos, sin)| {
+        pair.mul(cos, ()).mul1((), sin).zip_sub()
+    })
+    .forward(device, (half(0), half(1), (cos, sin), low));
+    let high = turned.view_mut().tile::<m![Head / 64], 1, HalfHeadMut>(1);
+    Turn::on(Main, |pair, (sin, cos)| {
+        pair.mul(sin, ()).mul1((), cos).zip_add()
+    })
+    .forward(device, (half(0), half(1), (sin, cos), high));
     turned
 }
 
@@ -1304,14 +1276,13 @@ impl<Slots: AxisName, Copies: M> Lane<'_, Slots, Copies> {
         let next_key = self.keys(device, key);
         let next = self.values(device, values);
         // `Main` has time under the exponential, and the engine is free until that starts.
-        let factor = ZipWith::<_, Peaks, _>::new(main(), |peak, previous: &PeakRegister| {
-            peak.vector_fp_binary(FpBinaryOp::SubF, previous)
-                .vector_fp_unary(FpUnaryOp::NegExp)
+        let factor = ZipWith::<Peaks>::on(Main, |peak, previous: &PeakRegister| {
+            peak.sub(previous).neg_exp()
         })
         .forward(device, (scored.peak.view(), &scored.previous));
         let scores = score_span(device, queries, &scored.key);
         let weights = weigh_span(device, &scored.scores, &scored.peak);
-        let product = Fold::<{ Monoid::Sum }, Dot, Sums, _>::new(Direct::<Main>::new(), Dot)
+        let product = Fold::<{ Monoid::Sum }, Sums>::dot(Direct::<Main>::new())
             .forward(device, (&weights, &scored.values));
         let peak = if LAST { self.floor } else { &scored.peak };
         let previous = Contramap::<PeakRegister, Direct<Sub>>::new().forward(device, peak);
@@ -1319,12 +1290,9 @@ impl<Slots: AxisName, Copies: M> Lane<'_, Slots, Copies> {
         let key = fill_key(device, next_key);
         let values = stage_values(device, next);
         let sums =
-            ZipWith::<_, Sums, _, Turns<m![QueryRow / 8, Channel / 8], m![QueryRow % 8]>>::new(
-                main(),
-                |pair, factor: &PeakRegister| {
-                    pair.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), factor, ())
-                        .vector_fp_zip(FpBinaryOp::AddF)
-                },
+            ZipWith::<Sums, Interleave<m![QueryRow / 8, Channel / 8], m![QueryRow % 8]>>::on(
+                Main,
+                |pair, factor: &PeakRegister| pair.mul(factor, ()).zip_add(),
             )
             .forward(device, (scored.sums.view(), product.view(), &factor));
         let peak = raise_peak(device, &scores, &previous);
@@ -1483,8 +1451,7 @@ fn fill_key(device: &mut Device, key: KeyRows) -> KeyRegister {
 
 /// Unscaled scores of a query tile against one key span.
 fn score_span(device: &mut Device, query: &QueryRows, key: &KeyRegister) -> Scores {
-    Fold::<{ Monoid::Sum }, Dot, Scores, _>::new(Switch::<Main>::new(), Dot)
-        .forward(device, (query, key))
+    Fold::<{ Monoid::Sum }, Scores>::dot(Switch::<Main>::new()).forward(device, (query, key))
 }
 
 fn stage_values(device: &mut Device, (span, mut staged): (ValueSquares, Values)) -> Values {
@@ -1507,18 +1474,15 @@ fn weigh_span(device: &mut Device, scores: &Scores, peak: &Peaks) -> Weights {
     let spread = Contramap::<PeakCopies, Switch<Sub>>::new().forward(device, peak);
     // SAFETY: every key slice of a query group holds the same copy.
     let spread: Vrf<HeadCluster, KeySlices, m![QueryShare, QueryRow]> = unsafe { spread.reshape() };
-    ZipWith::<_, Weights, _>::new(sub(), |score, peak: &Vrf<_, _, _>| {
-        let by = (peak, const { -SCALE });
-        score
-            .vector_fp_ternary_with_mode(FpTernaryOp::FmaF, TernaryArgMode::Mode021, by)
-            .vector_fp_unary(FpUnaryOp::NegExp)
+    ZipWith::<Weights>::on(Sub, |score, peak: &Vrf<_, _, _>| {
+        score.fma_neg_scale(peak, SCALE).neg_exp()
     })
     .forward(device, (scores.view(), &spread))
 }
 
 fn raise_peak(device: &mut Device, scores: &Scores, previous: &PeakRegister) -> Peaks {
-    Fold::<{ Monoid::Max }, _, Peaks, _, Across<m![QueryShare], KeyBlock>>::new(main(), |score| {
-        score.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), SCALE)
+    Fold::<{ Monoid::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::on(Main, |score| {
+        score.mul(SCALE)
     })
     .forward(device, (scores.view(), previous))
 }
@@ -1598,7 +1562,7 @@ fn mean_of(device: &mut Device, sums: &Sums) -> Means {
             Padding<Symbol<Head>, Symbol<Channel>, { PaddingKind::Top }>,
         >>()
     };
-    ZipWith::<_, Means, _>::new(sub(), |sum, mass: &Vrf<_, _, _>| sum.vector_fp_div(mass))
+    ZipWith::<Means>::on(Sub, |sum, mass: &Vrf<_, _, _>| sum.div(mass))
         .forward(device, (values, &mass))
 }
 
@@ -1777,11 +1741,8 @@ fn close_attended(
     residual = Contramap::<Hidden, Tdma>::new().forward(device, (residual, tile, &sum));
     let norm = rows_norm(device, &sum, gain);
     let (gain, bias) = fill_params(device, (&scale, &shift));
-    let norm = ZipWith::<_, Rows, _>::new(main(), |row, (gain, bias)| {
-        row.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gain)
-            .vector_fp_binary(FpBinaryOp::AddF, bias)
-    })
-    .forward(device, (norm.view(), (&gain, &bias)));
+    let norm = ZipWith::<Rows>::on(Main, |row, (gain, bias)| row.mul(gain).add(bias))
+        .forward(device, (norm.view(), (&gain, &bias)));
     normed = Contramap::<Hidden, Tdma>::new().forward(device, (normed, tile, &norm));
     (residual, normed)
 }
@@ -1861,11 +1822,7 @@ fn swiglu(device: &mut Device, gate: &InterRows, up: &InterRows) -> InterRows {
         let into = gated
             .view_mut()
             .tile::<m![Row / 8], 1, m![Row / 8 = 1 #{!} 2, Row % 8, InterHalf % 112]>(half);
-        ZipWith::<_, InterHalfRows, _>::new(main(), |gate, up| {
-            gate.vector_silu()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), up)
-        })
-        .forward(
+        ZipWith::<InterHalfRows>::on(Main, |gate, up| gate.silu().mul1(up)).forward(
             device,
             (gate.view().tile::<m![Row / 8], 1, Half>(half), &up, into),
         );
@@ -2003,12 +1960,8 @@ fn scale_add<S: M>(
     gate: &Vrf<TileCluster, S, m![Width % 168]>,
     base: &Dm<TileCluster, S, m![Row, Width % 168]>,
 ) -> Dm<TileCluster, S, m![Row, Width % 168]> {
-    ZipWith::<_, Dm<_, _, _>, _, Turns<m![Row, Width % 168 / 56], m![Width % 56 / 8]>>::new(
-        main(),
-        |pair, gate| {
-            pair.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gate, ())
-                .vector_fp_zip(FpBinaryOp::AddF)
-        },
-    )
-    .forward(device, (rows.view(), base.view(), gate))
+    type Sum<S> = Dm<TileCluster, S, m![Row, Width % 168]>;
+    type Runs = Interleave<m![Row, Width % 168 / 56], m![Width % 56 / 8]>;
+    ZipWith::<Sum<S>, Runs>::on(Main, |pair, gate| pair.mul(gate, ()).zip_add())
+        .forward(device, (rows.view(), base.view(), gate))
 }

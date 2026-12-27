@@ -3,14 +3,18 @@
 use core::fmt;
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::DeviceSend;
+use furiosa_opt_std::prelude::{Device, DeviceSend, Tu, TuContext};
 
 pub(super) mod sealed {
     pub trait Sealed {}
 }
 
 /// Tensor Unit context (`Main` or `Sub`).
-pub trait TensorUnit: sealed::Sealed + Copy + Default + 'static {}
+pub trait TensorUnit: sealed::Sealed + Copy + Default + 'static {
+    type Context;
+
+    fn context(device: &mut Device) -> &mut Self::Context;
+}
 
 /// Legal execution method for `Transfer` operations.
 pub trait TransferMethod: sealed::Sealed + Copy + Default + 'static {}
@@ -28,8 +32,22 @@ pub struct Sub;
 
 impl sealed::Sealed for Main {}
 impl sealed::Sealed for Sub {}
-impl TensorUnit for Main {}
-impl TensorUnit for Sub {}
+
+impl TensorUnit for Main {
+    type Context = TuContext<{ Tu::Main }>;
+
+    fn context(device: &mut Device) -> &mut Self::Context {
+        &mut device.main
+    }
+}
+
+impl TensorUnit for Sub {
+    type Context = TuContext<{ Tu::Sub }>;
+
+    fn context(device: &mut Device) -> &mut Self::Context {
+        &mut device.sub
+    }
+}
 
 /// Direct slice-local register transfer or contraction without intra-cluster switch routing.
 ///

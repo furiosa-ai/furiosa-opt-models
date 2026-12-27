@@ -1,0 +1,450 @@
+//! What each of the six primitives computes, value by value, through the public API.
+
+#![feature(register_tool, proc_macro_hygiene)]
+#![register_tool(furiosa_opt)]
+
+use furiosa_opt_kernels::Module;
+use furiosa_opt_kernels::ops::method::{Direct, Main, Sub, Tdma};
+use furiosa_opt_kernels::ops::primitives::{
+    Across, Contramap, Each, FlatMap, Fold, Interleave, Map, Monoid, Prefix, Scan, ZipWith,
+};
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::launch;
+use std::{thread::sleep, time::Duration};
+
+axes![Row = 64, Value = 128];
+axes![Owner = 8, Pick = 8, Holder = 8, Key = 16];
+axes![Chosen = 4, Mask = 4, Step = 16, Lane = 8];
+
+type Chip = m![1];
+type Clusters = m![1 # 2];
+type Slices = m![1 # 256];
+type Hbm<D, E> = HbmTensor<D, Chip, E>;
+type Dm<D, E> = DmTensor<D, Chip, Clusters, Slices, E>;
+type Vrf<D, E> = VrfTensor<D, Chip, Clusters, Slices, E>;
+type Table<D> = Hbm<D, m![Row, Value]>;
+type Whole<D> = Dm<D, m![Row, Value]>;
+
+const FLOOR: f32 = 1.5;
+const CHOSEN: [usize; Chosen::SIZE] = [63, 0, 17, 5];
+/// Rows of the chosen, or of a tile, that a runtime count keeps.
+const LIVE: usize = 3;
+const NEGATIVE: TagGuard =
+    TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+
+/// Values from -1 to 1, on a grid that FP32 products of two hold exactly.
+fn values(count: usize, seed: usize) -> Vec<bf16> {
+    (0..count)
+        .map(|at| bf16::from_f32(((at * 37 + seed * 101) % 129) as f32 / 64.0 - 1.0))
+        .collect()
+}
+
+/// Integers of either sign.
+fn integers(count: usize, seed: usize) -> Vec<i32> {
+    (0..count)
+        .map(|at| ((at * 7919 + seed * 104_729) % 2_003) as i32 - 1_000)
+        .collect()
+}
+
+/// A device of `topology`, once other processes leave enough chips free.
+fn open(topology: Topology) -> Device {
+    loop {
+        match Device::new(topology) {
+            Err(Error::Device(DeviceError::Reserved(_))) => sleep(Duration::from_millis(50)),
+            device => return device.unwrap(),
+        }
+    }
+}
+
+async fn store<D: MaterializableScalar, E: M + 'static>(
+    device: &mut Device,
+    values: Vec<D>,
+) -> Hbm<D, E> {
+    HostTensor::<D, E>::from_vec(values)
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap()
+}
+
+async fn load<D: MaterializableScalar, E: M + 'static>(
+    device: &mut Device,
+    tensor: Hbm<D, E>,
+) -> Vec<D> {
+    tensor
+        .to_host::<E>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec()
+}
+
+type Floats = (
+    Table<f32>,
+    Table<f32>,
+    Table<f32>,
+    Hbm<f32, m![Row]>,
+    Hbm<f32, m![Row]>,
+    Hbm<f32, m![Value]>,
+);
+
+#[device(chip = 1)]
+fn floats(device: &mut Device, left: &Table<bf16>, right: &Table<bf16>) -> Floats {
+    type Peaks = DmTensor<f32, Chip, Clusters, m![1 # 32, Owner], m![Pick]>;
+    type Scores = DmTensor<f32, Chip, Clusters, m![1 # 32, Holder], m![Owner, Pick, Key]>;
+    let a = Contramap::<Whole<bf16>, Tdma>::new().forward(device, left);
+    let b = Contramap::<Whole<bf16>, Tdma>::new().forward(device, right);
+    let mapped = Map::<Whole<f32>>::on(Sub, |x| x.mul(3.0).add(1.0)).forward(device, a.view());
+    let first = b.view().tile::<m![Row], 1, m![Row = 1 # 64, Value]>(0);
+    let held = Contramap::<Vrf<f32, m![Value]>, Direct<Sub>>::new().forward(device, first);
+    let scaled = ZipWith::<Whole<f32>>::on(Main, |x, held| x.fma_neg_scale(held, 0.5))
+        .forward(device, (a.view(), &held));
+    let summed = ZipWith::<Whole<f32>, Interleave<m![Row, Value / 32], m![Value % 32 / 8]>>::on(
+        Main,
+        |pair, held| pair.mul(held, ()).zip_add(),
+    )
+    .forward(device, (a.view(), b.view(), &held));
+    let means = Fold::<{ Monoid::Mean }, Dm<f32, m![Row]>, m![Value]>::on(Main, |x| x.square())
+        .forward(device, (a.view(), 0.5));
+
+    // SAFETY: owners, picks, holders and keys name the rows and values in another order.
+    let ordered = unsafe {
+        mapped
+            .view()
+            .reshape::<Chip, Clusters, Slices, m![Owner, Pick, Holder, Key]>()
+    };
+    let mut scores = Scores::new();
+    ordered.to_dm_view(&mut device.tdma, scores.view_mut());
+    let mut floor = Peaks::new();
+    floor.view_mut().memset(FLOOR, &mut device.sub);
+    let floor =
+        Contramap::<VrfTensor<f32, Chip, Clusters, m![1 # 32, Owner], m![Pick]>, Direct<Sub>>::new(
+        )
+        .forward(device, floor.view());
+    let peaks = Fold::<{ Monoid::Max }, Peaks, Across<m![Owner], Key>>::on(Main, |x| x.mul(0.5))
+        .forward(device, (scores.view(), &floor));
+    let total = Fold::<{ Monoid::Sum }, Dm<f32, m![Value]>, Each<Row>>::on(Main, |x| x.mul(2.0))
+        .forward(device, left.view());
+    (
+        mapped.to_hbm(&mut device.tdma),
+        scaled.to_hbm(&mut device.tdma),
+        summed.to_hbm(&mut device.tdma),
+        means.to_hbm(&mut device.tdma),
+        // SAFETY: an owner's picks are consecutive rows.
+        unsafe { peaks.to_hbm::<m![Owner, Pick]>(&mut device.tdma).reshape() },
+        total.to_hbm(&mut device.tdma),
+    )
+}
+
+/// Maps, zips and folds of FP32 streams.
+#[tokio::test(flavor = "current_thread")]
+async fn maps_zips_and_folds_floats() {
+    let mut device = open(floats.topology());
+    let (left, right) = (values(64 * 128, 7), values(64 * 128, 11));
+    let a = store(&mut device, left.clone()).await;
+    let b = store(&mut device, right.clone()).await;
+    let results = launch(floats, (&mut device, &a, &b)).await.unwrap();
+    let mapped = load(&mut device, results.0).await;
+    let scaled = load(&mut device, results.1).await;
+    let summed = load(&mut device, results.2).await;
+    let means = load(&mut device, results.3).await;
+    let peaks = load(&mut device, results.4).await;
+    let total = load(&mut device, results.5).await;
+    let at = |table: &[bf16], row: usize, value: usize| table[row * 128 + value].to_f32();
+    for row in 0..64 {
+        let (mut squares, mut peak) = (0.0, FLOOR);
+        for value in 0..128 {
+            let (a, b, held) = (
+                at(&left, row, value),
+                at(&right, row, value),
+                at(&right, 0, value),
+            );
+            let place = row * 128 + value;
+            assert_eq!(
+                mapped[place],
+                a * 3.0 + 1.0,
+                "map, row {row}, value {value}"
+            );
+            assert_eq!(
+                scaled[place],
+                held - a * 0.5,
+                "held, row {row}, value {value}"
+            );
+            assert_eq!(
+                summed[place],
+                a * held + b,
+                "streams, row {row}, value {value}"
+            );
+            squares += a * a;
+            peak = (0.5 * mapped[place]).max(peak);
+        }
+        assert!(
+            (means[row] - (squares / 128.0 + 0.5)).abs() < 1e-5,
+            "mean of row {row}"
+        );
+        assert_eq!(peaks[row], peak, "maximum of row {row}");
+    }
+    for value in 0..128 {
+        let sum: f32 = (0..64).map(|row| 2.0 * at(&left, row, value)).sum();
+        assert_eq!(total[value], sum, "sum of value {value} over the rows");
+    }
+}
+
+type Words = (
+    Table<i32>,
+    Table<i32>,
+    Table<i32>,
+    Table<i32>,
+    Hbm<i32, m![Row]>,
+    Hbm<i32, m![Row]>,
+    Hbm<i32, m![Value]>,
+    Hbm<i32, m![Step, Lane]>,
+);
+
+#[device(chip = 1)]
+fn words(
+    device: &mut Device,
+    left: &Table<i32>,
+    right: &Table<i32>,
+    masks: &Hbm<i32, m![Mask, Value]>,
+    (counts, places): (&Hbm<i32, m![Step, Lane]>, &Hbm<i32, m![Step, Lane]>),
+) -> Words {
+    let a = Contramap::<Whole<i32>, Tdma>::new().forward(device, left);
+    let b = Contramap::<Whole<i32>, Tdma>::new().forward(device, right);
+    let first = b.view().tile::<m![Row], 1, m![Row = 1 # 64, Value]>(0);
+    let held = Contramap::<Vrf<i32, m![Value]>, Direct<Sub>>::new().forward(device, first);
+    let below = [Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False];
+    let packed = Map::<Whole<i32>>::tagged(Main, below, |x| {
+        x.select(NEGATIVE, 6).or(0x100).xor(1).shl(2).add(3)
+    })
+    .forward(device, a.view());
+    let less =
+        ZipWith::<Whole<i32>>::on(Main, |x, held| x.lt(held)).forward(device, (a.view(), &held));
+    let equal =
+        ZipWith::<Whole<i32>>::on(Main, |x, held| x.and(3).eq(held)).forward(device, (a.view(), 2));
+    let joined =
+        ZipWith::<Whole<i32>, Interleave<m![Row, Value / 8]>>::on(Main, |pair, ()| pair.zip_or())
+            .forward(device, (a.view(), b.view(), ()));
+    let sums = Fold::<{ Monoid::Sum }, Dm<i32, m![Row]>, m![Value]>::on(Main, |x| x.mul(2))
+        .forward(device, (a.view(), 5));
+    let peaks = Fold::<{ Monoid::Max }, Dm<i32, m![Row]>, m![Value]>::on(Main, |x| x.shr(1))
+        .forward(device, (packed.view(), 0));
+    let masks: Dm<i32, m![Mask, Value]> = masks.to_dm(&mut device.tdma);
+    let union =
+        Fold::<{ Monoid::BitOr }, Dm<i32, m![Value]>, Each<Mask>>::on(Main, |x| x.and(0xffff))
+            .forward(device, masks.view());
+    let counts: Dm<i32, m![Step, Lane]> = counts.to_dm(&mut device.tdma);
+    let places: Dm<i32, m![Step, Lane]> = places.to_dm(&mut device.tdma);
+    let running =
+        Scan::<Dm<i32, m![Step, Lane]>>::cumsum().forward(device, (counts.view(), places.view()));
+    (
+        packed.to_hbm(&mut device.tdma),
+        less.to_hbm(&mut device.tdma),
+        equal.to_hbm(&mut device.tdma),
+        joined.to_hbm(&mut device.tdma),
+        sums.to_hbm(&mut device.tdma),
+        peaks.to_hbm(&mut device.tdma),
+        union.to_hbm(&mut device.tdma),
+        running.to_hbm(&mut device.tdma),
+    )
+}
+
+/// The same primitives over I32 streams: bits, comparisons, saturating sums and running sums.
+#[tokio::test(flavor = "current_thread")]
+async fn maps_zips_folds_and_scans_words() {
+    let mut device = open(words.topology());
+    let (left, right) = (integers(64 * 128, 3), integers(64 * 128, 5));
+    let bits: Vec<i32> = (0..4 * 128)
+        .map(|at| 1 << ((at * 5 + at / 128) % 20))
+        .collect();
+    let counts = integers(16 * 8, 9);
+    let places = (0..16 * 8).map(|at| at / 8).collect();
+    let a = store(&mut device, left.clone()).await;
+    let b = store(&mut device, right.clone()).await;
+    let masks = store(&mut device, bits.clone()).await;
+    let steps = (
+        &store(&mut device, counts.clone()).await,
+        &store(&mut device, places).await,
+    );
+    let results = launch(words, (&mut device, &a, &b, &masks, steps))
+        .await
+        .unwrap();
+    let packed = load(&mut device, results.0).await;
+    let less = load(&mut device, results.1).await;
+    let equal = load(&mut device, results.2).await;
+    let joined = load(&mut device, results.3).await;
+    let sums = load(&mut device, results.4).await;
+    let peaks = load(&mut device, results.5).await;
+    let union = load(&mut device, results.6).await;
+    let running = load(&mut device, results.7).await;
+    for (place, &a) in left.iter().enumerate() {
+        let kept = if a < 0 { 6 } else { a };
+        assert_eq!(
+            packed[place],
+            (((kept | 0x100) ^ 1) << 2) + 3,
+            "map at {place}"
+        );
+        assert_eq!(
+            less[place],
+            i32::from(a < right[place % 128]),
+            "less at {place}"
+        );
+        assert_eq!(equal[place], i32::from(a & 3 == 2), "equal at {place}");
+        assert_eq!(joined[place], a | right[place], "streams at {place}");
+    }
+    for row in 0..64 {
+        let part = row * 128..(row + 1) * 128;
+        let sum: i32 = left[part.clone()].iter().map(|a| 2 * a).sum();
+        assert_eq!(sums[row], sum + 5, "sum of row {row}");
+        let peak = packed[part].iter().map(|x| x >> 1).max().unwrap();
+        assert_eq!(peaks[row], peak, "maximum of row {row}");
+    }
+    for value in 0..128 {
+        let mask = (0..4).fold(0, |mask, row| mask | bits[row * 128 + value] & 0xffff);
+        assert_eq!(union[value], mask, "union at {value}");
+    }
+    for lane in 0..8 {
+        let mut sum = 0;
+        for step in 0..16 {
+            sum += counts[step * 8 + lane];
+            assert_eq!(
+                running[step * 8 + lane],
+                sum,
+                "running sum of lane {lane} at {step}"
+            );
+        }
+    }
+}
+
+type Rows = Hbm<bf16, m![Chosen, Value]>;
+type Moved = (
+    Rows,
+    Rows,
+    Table<bf16>,
+    Table<bf16>,
+    (Table<bf16>, Table<bf16>),
+);
+
+#[device(chip = 1)]
+fn moves(
+    device: &mut Device,
+    table: &Table<bf16>,
+    into: Table<bf16>,
+    offsets: &Hbm<i32, m![Chosen]>,
+    live: &Hbm<i32, m![1]>,
+) -> Moved {
+    type Tile = DmTensor<bf16, Chip, Clusters, m![Chosen # 256], m![Value]>;
+    let live = live.extent::<m![Chosen]>();
+    let chosen = FlatMap::<Tile>::new().forward(device, (table, offsets));
+    let few = FlatMap::<Tile>::new().forward(device, (table, offsets, Prefix::new(live)));
+    let into = FlatMap::<Table<bf16>>::new().forward(device, (into, offsets, chosen.view()));
+
+    let whole = Contramap::<Whole<bf16>, Tdma>::new().forward(device, table);
+    let mut stored = Contramap::<Table<bf16>, Tdma>::new().forward(device, &into);
+    Contramap::<Table<bf16>, Tdma>::new().forward(
+        device,
+        (
+            whole.view(),
+            Prefix::<m![Row]>::new(live),
+            stored.view_mut(),
+        ),
+    );
+    let [first, second] =
+        Contramap::<[Table<bf16>; 2], Tdma>::new().forward(device, [table, &into]);
+    (
+        chosen.to_hbm(&mut device.tdma),
+        few.to_hbm(&mut device.tdma),
+        into,
+        stored,
+        (first, second),
+    )
+}
+
+/// Rows gathered and scattered by index, the first rows of a runtime count, and a batch.
+#[tokio::test(flavor = "current_thread")]
+async fn moves_the_rows_that_indices_and_counts_name() {
+    let mut device = open(moves.topology());
+    let (table, before) = (values(64 * 128, 7), values(64 * 128, 13));
+    let from = store(&mut device, table.clone()).await;
+    let into = store(&mut device, before.clone()).await;
+    let offsets = CHOSEN.map(|row| (row * 128 * size_of::<bf16>()) as i32);
+    let offsets = store(&mut device, offsets.to_vec()).await;
+    let live = store(&mut device, vec![LIVE as i32]).await;
+    let results = launch(moves, (&mut device, &from, into, &offsets, &live))
+        .await
+        .unwrap();
+    let chosen = load(&mut device, results.0).await;
+    let few = load(&mut device, results.1).await;
+    let scattered = load(&mut device, results.2).await;
+    let stored = load(&mut device, results.3).await;
+    let (first, second) = results.4;
+    let copies = [
+        load(&mut device, first).await,
+        load(&mut device, second).await,
+    ];
+    let row = |table: &[bf16], row: usize| table[row * 128..(row + 1) * 128].to_vec();
+    for (place, &from) in CHOSEN.iter().enumerate() {
+        assert_eq!(row(&chosen, place), row(&table, from), "chosen {place}");
+        if place < LIVE {
+            assert_eq!(row(&few, place), row(&table, from), "live chosen {place}");
+        }
+    }
+    for at in 0..64 {
+        let expected = if CHOSEN.contains(&at) {
+            &table
+        } else {
+            &before
+        };
+        assert_eq!(row(&scattered, at), row(expected, at), "scattered row {at}");
+        let expected = if at < LIVE { &table } else { &scattered };
+        assert_eq!(row(&stored, at), row(expected, at), "stored row {at}");
+    }
+    assert_eq!(copies, [table, scattered], "a batch");
+}
+
+#[device(chip = 1)]
+fn chain(
+    device: &mut Device,
+    table: &Table<bf16>,
+    live: &Hbm<i32, m![1]>,
+) -> (Hbm<f32, m![Value]>, Table<f32>) {
+    let count = live.extent::<m![Row]>();
+    let load = Contramap::<Dm<f32, m![Value]>, Tdma>::new();
+    let mut start = Dm::<f32, m![Value]>::new();
+    start.view_mut().memset(1.0, &mut device.sub);
+    let step = |device: &mut Device, state: Dm<f32, m![Value]>, at: usize| {
+        let row: Dm<bf16, m![Value]> = table
+            .view()
+            .tile::<m![Row], 1, m![Row = 1 # 64, Value]>(at)
+            .to_dm(&mut device.tdma);
+        let held = Contramap::<Vrf<f32, m![Value]>, Direct<Sub>>::new().forward(device, &state);
+        let next = ZipWith::<Dm<f32, m![Value]>>::on(Main, |x, held| x.mul(0.5).add(held))
+            .forward(device, (row.view(), &held));
+        let kept = Contramap::<Hbm<f32, m![Value]>, Tdma>::new().forward(device, &next);
+        (load.forward(device, &kept), next)
+    };
+    let (state, states) = Scan::<Table<f32>>::steps(step).forward(device, (start, count));
+    (state.to_hbm(&mut device.tdma), states)
+}
+
+/// A state through a runtime number of steps, and what each step emits.
+#[tokio::test(flavor = "current_thread")]
+async fn scans_a_runtime_number_of_steps() {
+    let mut device = open(chain.topology());
+    let table = values(64 * 128, 7);
+    let from = store(&mut device, table.clone()).await;
+    let live = store(&mut device, vec![LIVE as i32]).await;
+    let (state, states) = launch(chain, (&mut device, &from, &live)).await.unwrap();
+    let state = load(&mut device, state).await;
+    let states = load(&mut device, states).await;
+    for value in 0..128 {
+        let mut sum = 1.0;
+        for step in 0..LIVE {
+            sum += 0.5 * table[step * 128 + value].to_f32();
+            assert_eq!(
+                states[step * 128 + value],
+                sum,
+                "step {step}, value {value}"
+            );
+        }
+        assert_eq!(state[value], sum, "last state, value {value}");
+    }
+}

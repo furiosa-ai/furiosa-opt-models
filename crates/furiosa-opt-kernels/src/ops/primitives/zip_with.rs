@@ -1,25 +1,30 @@
 use core::marker::PhantomData;
 
+use furiosa_opt_std::prelude::stage::{Narrow, Tag, Way::Way8, Widen, Zipped};
 use furiosa_opt_std::prelude::*;
 
-use super::Float;
-use super::{Lanes, lanes};
+use super::{Float, Lanes, Pairs, Tags, Words, lanes, words};
 use crate::Module;
+use crate::ops::method::TensorUnit;
 use crate::tensor::map::ConstMapping;
 
-/// `f` of the values of two tensors at the same place, in one command that ends in `Dst`. The second
-/// tensor, or several, lies in registers; under `Order = Turns<..>` it streams from data memory.
-pub struct ZipWith<F, Dst, Unit, Order = ()>(Unit, F, PhantomData<fn() -> (Dst, Order)>);
+/// A function of the values of two tensors at the same place, in one pass of `Unit` that ends in
+/// `Dst`. The second tensor, or several, lies in registers; under `Order = Interleave<..>` two
+/// tensors stream from data memory.
+///
+/// `ZipWith::<Dst>::on(Main, |x, held| x.mul(held))`
+pub struct ZipWith<Dst, Order = (), Unit = (), F = ()>(Unit, F, PhantomData<fn() -> (Dst, Order)>);
 
-/// How two streams take turns: `Inner` packets of the one, then as many of the other, `Outer` times.
-pub struct Turns<Outer, Inner = m![1]>(PhantomData<(Outer, Inner)>);
+/// How two streams share a pass: `Inner` packets of the one, then as many of the other, `Outer`
+/// times. Each change of stream costs the engine a wait, so longer runs are faster while a run of
+/// the registers they read fits its 32-line cache.
+///
+/// `ZipWith::<Dst, Interleave<Outer, Inner>>::on(Main, |pair, held| pair.mul(held, ()).zip_add())`
+pub struct Interleave<Outer, Inner = m![1]>(PhantomData<(Outer, Inner)>);
 
-/// The two streams of a [`Turns`] pass, a packet of each at a time.
-type Pairs<'l, const T: Tu, P, X, C, S, Time, Packet> =
-    VectorTensorPair<'l, T, f32, P, X, C, S, Time, Packet, { stage::Way::Way4 }>;
-type Time4<O, I, E> = m![{ O }, { I }, { E } % 8 / 4];
+type Time4<Outer, Inner, Elem> = m![{ Outer }, { Inner }, { Elem } % 8 / 4];
 
-/// The two terms of an add whose stream reads them interleaved.
+/// The two tensors of a pass that reads them in turn.
 #[derive(Debug, Clone)]
 pub(crate) struct Term;
 
@@ -28,80 +33,135 @@ impl AxisName for Term {
     const SIZE: usize = 2;
 }
 
-impl<D: Scalar, X: M, C: M, S: M, E: ConstMapping, Unit, F>
-    ZipWith<F, DmTensor<D, X, C, S, E>, Unit>
+impl<Out: Float, Chip: M, Cluster: M, Slice: M, Elem: ConstMapping>
+    ZipWith<DmTensor<Out, Chip, Cluster, Slice, Elem>>
 {
-    pub const fn new<const T: Tu, Held, P, H>(unit: Unit, f: F) -> Self
+    pub const fn on<const T: Tu, Held, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> ZipWith<DmTensor<Out, Chip, Cluster, Slice, Elem>, (), Unit, F>
     where
-        Unit: Fn(&mut Device) -> &mut TuContext<T>,
+        Unit: TensorUnit<Context = TuContext<T>>,
         F: for<'l> Fn(
-            Lanes<'l, T, stage::Narrow, X, C, S, m![{ E } / 4], m![{ E } % 4]>,
+            Lanes<'l, T, Narrow, Chip, Cluster, Slice, m![{ Elem } / 4], m![{ Elem } % 4]>,
             Held,
-        ) -> Lanes<'l, T, P, X, C, S, m![{ E } / 4], m![{ E } % 4], H>,
-        P: stage::Stage,
-        H: StashState,
+        ) -> Lanes<
+            'l,
+            T,
+            Stage,
+            Chip,
+            Cluster,
+            Slice,
+            m![{ Elem } / 4],
+            m![{ Elem } % 4],
+            f32,
+            Stashed,
+        >,
+        Stage: stage::Stage,
+        Stashed: StashState,
     {
-        Self(unit, f, PhantomData)
+        ZipWith(unit, f, PhantomData)
     }
 }
 
-impl<'a, const T: Tu, A, D, X, C, S, Source, E, Held, Unit, F, P, H>
-    Module<(DmTensorView<'a, A, X, C, S, Source>, Held)>
-    for ZipWith<F, DmTensor<D, X, C, S, E>, Unit>
+impl<'a, const T: Tu, In, Out, Chip, Cluster, Slice, Source, Elem, Held, Unit, F, Stage, Stashed>
+    Module<(DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Held)>
+    for ZipWith<DmTensor<Out, Chip, Cluster, Slice, Elem>, (), Unit, F>
 where
-    A: Float,
-    D: Float,
-    X: M,
-    C: M,
-    S: M,
+    In: Float,
+    Out: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
     Source: M,
-    E: ConstMapping,
-    Unit: Fn(&mut Device) -> &mut TuContext<T>,
+    Elem: ConstMapping,
+    Unit: TensorUnit<Context = TuContext<T>>,
     F: for<'l> Fn(
-        Lanes<'l, T, stage::Narrow, X, C, S, m![{ E } / 4], m![{ E } % 4]>,
+        Lanes<'l, T, Narrow, Chip, Cluster, Slice, m![{ Elem } / 4], m![{ Elem } % 4]>,
         Held,
-    ) -> Lanes<'l, T, P, X, C, S, m![{ E } / 4], m![{ E } % 4], H>,
-    P: stage::Stage + stage::CanTransitionTo<stage::Widen>,
-    H: StashState,
+    ) -> Lanes<
+        'l,
+        T,
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        m![{ Elem } / 4],
+        m![{ Elem } % 4],
+        f32,
+        Stashed,
+    >,
+    Stage: stage::Stage + stage::CanTransitionTo<Widen>,
+    Stashed: StashState,
 {
-    type Output = DmTensor<D, X, C, S, E>;
+    type Output = DmTensor<Out, Chip, Cluster, Slice, Elem>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, held): (DmTensorView<'a, A, X, C, S, Source>, Held),
+        (input, held): (DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Held),
     ) -> Self::Output {
-        D::commit(
-            (self.1)(lanes::<_, _, _, _, _, _, E>((self.0)(device), input), held)
-                .vector_widen_concat::<m![{ E } / 8], m![{ E } % 8]>()
+        let input = lanes::<_, _, _, _, _, _, Elem>(Unit::context(device), input);
+        Out::commit(
+            (self.1)(input, held)
+                .0
+                .vector_widen_concat::<m![{ Elem } / 8], m![{ Elem } % 8]>()
                 .vector_final(),
         )
     }
 }
 
 /// Into a part of a tensor, whose elements `Place` are those of `Dst`.
-impl<'a, 'b, const T: Tu, A, D, X, C, S, Source, E, Held, Place, Unit, F, P, H>
+impl<
+    'a,
+    'b,
+    const T: Tu,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    Source,
+    Elem,
+    Held,
+    Place,
+    Unit,
+    F,
+    Stage,
+    Stashed,
+>
     Module<(
-        DmTensorView<'a, A, X, C, S, Source>,
+        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
         Held,
-        DmTensorViewMut<'b, D, X, C, S, Place>,
-    )> for ZipWith<F, DmTensor<D, X, C, S, E>, Unit>
+        DmTensorViewMut<'b, Out, Chip, Cluster, Slice, Place>,
+    )> for ZipWith<DmTensor<Out, Chip, Cluster, Slice, Elem>, (), Unit, F>
 where
-    A: Float,
-    D: Float,
-    X: M,
-    C: M,
-    S: M,
+    In: Float,
+    Out: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
     Source: M,
-    E: ConstMapping,
+    Elem: ConstMapping,
     Place: M,
-    Unit: Fn(&mut Device) -> &mut TuContext<T>,
+    Unit: TensorUnit<Context = TuContext<T>>,
     F: for<'l> Fn(
-        Lanes<'l, T, stage::Narrow, X, C, S, m![{ E } / 4], m![{ E } % 4]>,
+        Lanes<'l, T, Narrow, Chip, Cluster, Slice, m![{ Elem } / 4], m![{ Elem } % 4]>,
         Held,
-    ) -> Lanes<'l, T, P, X, C, S, m![{ E } / 4], m![{ E } % 4], H>,
-    P: stage::Stage + stage::CanTransitionTo<stage::Widen>,
-    H: StashState,
+    ) -> Lanes<
+        'l,
+        T,
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        m![{ Elem } / 4],
+        m![{ Elem } % 4],
+        f32,
+        Stashed,
+    >,
+    Stage: stage::Stage + stage::CanTransitionTo<Widen>,
+    Stashed: StashState,
 {
     type Output = ();
 
@@ -109,181 +169,439 @@ where
         &self,
         device: &mut Device,
         (input, held, place): (
-            DmTensorView<'a, A, X, C, S, Source>,
+            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
             Held,
-            DmTensorViewMut<'b, D, X, C, S, Place>,
+            DmTensorViewMut<'b, Out, Chip, Cluster, Slice, Place>,
         ),
     ) {
-        let stream = (self.1)(lanes::<_, _, _, _, _, _, E>((self.0)(device), input), held)
-            .vector_widen_concat::<m![{ E } / 8], m![{ E } % 8]>()
+        let input = lanes::<_, _, _, _, _, _, Elem>(Unit::context(device), input);
+        let stream = (self.1)(input, held)
+            .0
+            .vector_widen_concat::<m![{ Elem } / 8], m![{ Elem } % 8]>()
             .vector_final();
-        D::commit_view(stream, place);
+        Out::commit_view(stream, place);
     }
 }
 
-impl<D: Scalar, X: M, C: M, S: M, E: ConstMapping, Outer: M, Inner: M, Unit, F>
-    ZipWith<F, DmTensor<D, X, C, S, E>, Unit, Turns<Outer, Inner>>
-{
-    pub const fn new<const T: Tu, Held, P>(unit: Unit, f: F) -> Self
+impl<Chip: M, Cluster: M, Slice: M, Elem: M> ZipWith<DmTensor<i32, Chip, Cluster, Slice, Elem>> {
+    pub const fn on<const T: Tu, Held, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> ZipWith<DmTensor<i32, Chip, Cluster, Slice, Elem>, (), Unit, (Tags, F)>
     where
-        Unit: Fn(&mut Device) -> &mut TuContext<T>,
+        Unit: TensorUnit<Context = TuContext<T>>,
         F: for<'l> Fn(
-            Pairs<'l, T, stage::Narrow, X, C, S, Time4<Outer, Inner, E>, m![{ E } % 4]>,
+            Words<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8]>,
             Held,
-        ) -> Lanes<
+        ) -> Words<
             'l,
             T,
-            P,
-            X,
-            C,
-            S,
-            Time4<Outer, Inner, E>,
-            m![{ E } % 4],
-            Fresh,
-            stage::Zipped,
+            Stage,
+            Chip,
+            Cluster,
+            Slice,
+            m![{ Elem } / 8],
+            m![{ Elem } % 8],
+            Stashed,
         >,
-        P: stage::Stage,
+        Stage: stage::Stage,
+        Stashed: StashState,
     {
-        Self(unit, f, PhantomData)
+        ZipWith(unit, (None, f), PhantomData)
+    }
+
+    /// As [`on`](Self::on), each value of the stream tagged by the four `comparisons` it passes, for
+    /// [`select`](Words::select) and guarded operands.
+    pub const fn tagged<const T: Tu, Held, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        comparisons: [Cmp<i32>; 4],
+        f: F,
+    ) -> ZipWith<DmTensor<i32, Chip, Cluster, Slice, Elem>, (), Unit, (Tags, F)>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: for<'l> Fn(
+            Words<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8]>,
+            Held,
+        ) -> Words<
+            'l,
+            T,
+            Stage,
+            Chip,
+            Cluster,
+            Slice,
+            m![{ Elem } / 8],
+            m![{ Elem } % 8],
+            Stashed,
+        >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        ZipWith(unit, (Some(comparisons), f), PhantomData)
     }
 }
 
-impl<'a, 'b, const T: Tu, A, D, X, C, S, Source, E, Outer, Inner, Held, Unit, F, P>
-    Module<(
-        DmTensorView<'a, A, X, C, S, Source>,
-        DmTensorView<'b, A, X, C, S, Source>,
-        Held,
-    )> for ZipWith<F, DmTensor<D, X, C, S, E>, Unit, Turns<Outer, Inner>>
+impl<'a, const T: Tu, Chip, Cluster, Slice, Source, Elem, Held, Unit, F, Stage, Stashed>
+    Module<(DmTensorView<'a, i32, Chip, Cluster, Slice, Source>, Held)>
+    for ZipWith<DmTensor<i32, Chip, Cluster, Slice, Elem>, (), Unit, (Tags, F)>
 where
-    A: Float,
-    D: Float,
-    X: M,
-    C: M,
-    S: M,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
     Source: M,
-    E: ConstMapping,
-    Outer: M,
-    Inner: M,
-    Unit: Fn(&mut Device) -> &mut TuContext<T>,
+    Elem: M,
+    Unit: TensorUnit<Context = TuContext<T>>,
     F: for<'l> Fn(
-        Pairs<'l, T, stage::Narrow, X, C, S, Time4<Outer, Inner, E>, m![{ E } % 4]>,
+        Words<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8]>,
         Held,
-    ) -> Lanes<
+    ) -> Words<
         'l,
         T,
-        P,
-        X,
-        C,
-        S,
-        Time4<Outer, Inner, E>,
-        m![{ E } % 4],
-        Fresh,
-        stage::Zipped,
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        m![{ Elem } / 8],
+        m![{ Elem } % 8],
+        Stashed,
     >,
-    P: stage::Stage + stage::CanTransitionTo<stage::Widen>,
+    Stage: stage::Stage,
+    Stashed: StashState,
 {
-    type Output = DmTensor<D, X, C, S, E>;
+    type Output = DmTensor<i32, Chip, Cluster, Slice, Elem>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (left, right, held): (
-            DmTensorView<'a, A, X, C, S, Source>,
-            DmTensorView<'b, A, X, C, S, Source>,
+        (input, held): (DmTensorView<'a, i32, Chip, Cluster, Slice, Source>, Held),
+    ) -> Self::Output {
+        let (tags, f) = &self.1;
+        let input = words::<_, _, _, _, _, Elem>(Unit::context(device), input, *tags);
+        f(input, held)
+            .0
+            .vector_final()
+            .commit_trim::<m![{ Elem } % 8]>()
+            .commit()
+    }
+}
+
+impl<Out: Float, Chip: M, Cluster: M, Slice: M, Elem: ConstMapping, Outer: M, Inner: M>
+    ZipWith<DmTensor<Out, Chip, Cluster, Slice, Elem>, Interleave<Outer, Inner>>
+{
+    pub const fn on<const T: Tu, Held, Unit, F, Stage>(
+        unit: Unit,
+        f: F,
+    ) -> ZipWith<DmTensor<Out, Chip, Cluster, Slice, Elem>, Interleave<Outer, Inner>, Unit, F>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: for<'l> Fn(
+            Pairs<'l, T, Narrow, Chip, Cluster, Slice, Time4<Outer, Inner, Elem>, m![{ Elem } % 4]>,
+            Held,
+        ) -> Lanes<
+            'l,
+            T,
+            Stage,
+            Chip,
+            Cluster,
+            Slice,
+            Time4<Outer, Inner, Elem>,
+            m![{ Elem } % 4],
+            f32,
+            Fresh,
+            Zipped,
+        >,
+        Stage: stage::Stage,
+    {
+        ZipWith(unit, f, PhantomData)
+    }
+}
+
+impl<
+    'a,
+    'b,
+    const T: Tu,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    Source,
+    Elem,
+    Outer,
+    Inner,
+    Held,
+    Unit,
+    F,
+    Stage,
+>
+    Module<(
+        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+        DmTensorView<'b, In, Chip, Cluster, Slice, Source>,
+        Held,
+    )> for ZipWith<DmTensor<Out, Chip, Cluster, Slice, Elem>, Interleave<Outer, Inner>, Unit, F>
+where
+    In: Float,
+    Out: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Elem: ConstMapping,
+    Outer: M,
+    Inner: M,
+    Unit: TensorUnit<Context = TuContext<T>>,
+    F: for<'l> Fn(
+        Pairs<'l, T, Narrow, Chip, Cluster, Slice, Time4<Outer, Inner, Elem>, m![{ Elem } % 4]>,
+        Held,
+    ) -> Lanes<
+        'l,
+        T,
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        Time4<Outer, Inner, Elem>,
+        m![{ Elem } % 4],
+        f32,
+        Fresh,
+        Zipped,
+    >,
+    Stage: stage::Stage + stage::CanTransitionTo<Widen>,
+{
+    type Output = DmTensor<Out, Chip, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (first, second, held): (
+            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+            DmTensorView<'b, In, Chip, Cluster, Slice, Source>,
             Held,
         ),
     ) -> Self::Output {
-        D::commit(
-            (self.1)(
-                pairs::<_, _, _, _, _, _, Outer, Inner, E>((self.0)(device), left, right),
-                held,
-            )
-            .vector_widen_concat::<m![{ Outer }, { Inner }], m![{ E } % 8]>()
-            .vector_final(),
+        let pair =
+            pairs::<_, _, _, _, _, _, Outer, Inner, Elem>(Unit::context(device), first, second);
+        Out::commit(
+            (self.1)(pair, held)
+                .0
+                .vector_widen_concat::<m![{ Outer }, { Inner }], m![{ Elem } % 8]>()
+                .vector_final(),
         )
     }
 }
 
 /// Into a part of a tensor, whose elements `Place` are those of `Dst`.
-impl<'a, 'b, 'c, const T: Tu, A, D, X, C, S, Source, E, Outer, Inner, Held, Place, Unit, F, P>
+impl<
+    'a,
+    'b,
+    'c,
+    const T: Tu,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    Source,
+    Elem,
+    Outer,
+    Inner,
+    Held,
+    Place,
+    Unit,
+    F,
+    Stage,
+>
     Module<(
-        DmTensorView<'a, A, X, C, S, Source>,
-        DmTensorView<'b, A, X, C, S, Source>,
+        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+        DmTensorView<'b, In, Chip, Cluster, Slice, Source>,
         Held,
-        DmTensorViewMut<'c, D, X, C, S, Place>,
-    )> for ZipWith<F, DmTensor<D, X, C, S, E>, Unit, Turns<Outer, Inner>>
+        DmTensorViewMut<'c, Out, Chip, Cluster, Slice, Place>,
+    )> for ZipWith<DmTensor<Out, Chip, Cluster, Slice, Elem>, Interleave<Outer, Inner>, Unit, F>
 where
-    A: Float,
-    D: Float,
-    X: M,
-    C: M,
-    S: M,
+    In: Float,
+    Out: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
     Source: M,
-    E: ConstMapping,
+    Elem: ConstMapping,
     Outer: M,
     Inner: M,
     Place: M,
-    Unit: Fn(&mut Device) -> &mut TuContext<T>,
+    Unit: TensorUnit<Context = TuContext<T>>,
     F: for<'l> Fn(
-        Pairs<'l, T, stage::Narrow, X, C, S, Time4<Outer, Inner, E>, m![{ E } % 4]>,
+        Pairs<'l, T, Narrow, Chip, Cluster, Slice, Time4<Outer, Inner, Elem>, m![{ Elem } % 4]>,
         Held,
     ) -> Lanes<
         'l,
         T,
-        P,
-        X,
-        C,
-        S,
-        Time4<Outer, Inner, E>,
-        m![{ E } % 4],
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        Time4<Outer, Inner, Elem>,
+        m![{ Elem } % 4],
+        f32,
         Fresh,
-        stage::Zipped,
+        Zipped,
     >,
-    P: stage::Stage + stage::CanTransitionTo<stage::Widen>,
+    Stage: stage::Stage + stage::CanTransitionTo<Widen>,
 {
     type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        (left, right, held, place): (
-            DmTensorView<'a, A, X, C, S, Source>,
-            DmTensorView<'b, A, X, C, S, Source>,
+        (first, second, held, place): (
+            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+            DmTensorView<'b, In, Chip, Cluster, Slice, Source>,
             Held,
-            DmTensorViewMut<'c, D, X, C, S, Place>,
+            DmTensorViewMut<'c, Out, Chip, Cluster, Slice, Place>,
         ),
     ) {
-        let stream = (self.1)(
-            pairs::<_, _, _, _, _, _, Outer, Inner, E>((self.0)(device), left, right),
-            held,
-        )
-        .vector_widen_concat::<m![{ Outer }, { Inner }], m![{ E } % 8]>()
-        .vector_final();
-        D::commit_view(stream, place);
+        let pair =
+            pairs::<_, _, _, _, _, _, Outer, Inner, Elem>(Unit::context(device), first, second);
+        let stream = (self.1)(pair, held)
+            .0
+            .vector_widen_concat::<m![{ Outer }, { Inner }], m![{ Elem } % 8]>()
+            .vector_final();
+        Out::commit_view(stream, place);
+    }
+}
+
+impl<Chip: M, Cluster: M, Slice: M, Elem: M, Outer: M, Inner: M>
+    ZipWith<DmTensor<i32, Chip, Cluster, Slice, Elem>, Interleave<Outer, Inner>>
+{
+    pub const fn on<const T: Tu, Held, Unit, F, Stage>(
+        unit: Unit,
+        f: F,
+    ) -> ZipWith<DmTensor<i32, Chip, Cluster, Slice, Elem>, Interleave<Outer, Inner>, Unit, F>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: for<'l> Fn(
+            Pairs<
+                'l,
+                T,
+                Tag,
+                Chip,
+                Cluster,
+                Slice,
+                m![{ Outer }, { Inner }],
+                m![{ Elem } % 8],
+                i32,
+                { Way8 },
+            >,
+            Held,
+        ) -> Words<
+            'l,
+            T,
+            Stage,
+            Chip,
+            Cluster,
+            Slice,
+            m![{ Outer }, { Inner }],
+            m![{ Elem } % 8],
+            Fresh,
+            Zipped,
+        >,
+        Stage: stage::Stage,
+    {
+        ZipWith(unit, f, PhantomData)
+    }
+}
+
+impl<'a, 'b, const T: Tu, Chip, Cluster, Slice, Source, Elem, Outer, Inner, Held, Unit, F, Stage>
+    Module<(
+        DmTensorView<'a, i32, Chip, Cluster, Slice, Source>,
+        DmTensorView<'b, i32, Chip, Cluster, Slice, Source>,
+        Held,
+    )> for ZipWith<DmTensor<i32, Chip, Cluster, Slice, Elem>, Interleave<Outer, Inner>, Unit, F>
+where
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Elem: M,
+    Outer: M,
+    Inner: M,
+    Unit: TensorUnit<Context = TuContext<T>>,
+    F: for<'l> Fn(
+        Pairs<
+            'l,
+            T,
+            Tag,
+            Chip,
+            Cluster,
+            Slice,
+            m![{ Outer }, { Inner }],
+            m![{ Elem } % 8],
+            i32,
+            { Way8 },
+        >,
+        Held,
+    ) -> Words<
+        'l,
+        T,
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        m![{ Outer }, { Inner }],
+        m![{ Elem } % 8],
+        Fresh,
+        Zipped,
+    >,
+    Stage: stage::Stage,
+{
+    type Output = DmTensor<i32, Chip, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (first, second, held): (
+            DmTensorView<'a, i32, Chip, Cluster, Slice, Source>,
+            DmTensorView<'b, i32, Chip, Cluster, Slice, Source>,
+            Held,
+        ),
+    ) -> Self::Output {
+        let pair = Pairs(
+            Unit::context(device)
+                .begin_interleaved::<Term, _, _, _, _, _>(first, second)
+                .fetch::<m![{ Outer }, Term, { Inner }], m![{ Elem } % 8]>()
+                .collect::<m![{ Outer }, Term, { Inner }], m![{ Elem } % 8]>()
+                .vector_init()
+                .vector_intra_slice_unzip::<Term, m![{ Outer }, { Inner }]>(),
+        );
+        (self.1)(pair, held)
+            .0
+            .vector_final()
+            .commit_trim::<m![{ Elem } % 8]>()
+            .commit()
     }
 }
 
 fn pairs<
     'l,
     const T: Tu,
-    A: Float,
-    X: M,
-    C: M,
-    S: M,
+    In: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
     Source: M,
     Outer: M,
     Inner: M,
-    E: ConstMapping,
+    Elem: ConstMapping,
 >(
     unit: &'l mut TuContext<T>,
-    left: DmTensorView<'l, A, X, C, S, Source>,
-    right: DmTensorView<'l, A, X, C, S, Source>,
-) -> Pairs<'l, T, stage::Narrow, X, C, S, Time4<Outer, Inner, E>, m![{ E } % 4]> {
-    unit.begin_interleaved::<Term, _, _, _, _, _>(left, right)
-        .fetch::<m![{ Outer }, Term, { Inner }], m![{ E } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ Outer }, Term, { Inner }], m![{ E } % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Term, m![{ Outer }, { Inner }]>()
-        .vector_narrow_split::<Time4<Outer, Inner, E>, m![{ E } % 4]>()
+    first: DmTensorView<'l, In, Chip, Cluster, Slice, Source>,
+    second: DmTensorView<'l, In, Chip, Cluster, Slice, Source>,
+) -> Pairs<'l, T, Narrow, Chip, Cluster, Slice, Time4<Outer, Inner, Elem>, m![{ Elem } % 4]> {
+    Pairs(
+        unit.begin_interleaved::<Term, _, _, _, _, _>(first, second)
+            .fetch::<m![{ Outer }, Term, { Inner }], m![{ Elem } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Outer }, Term, { Inner }], m![{ Elem } % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<Term, m![{ Outer }, { Inner }]>()
+            .vector_narrow_split::<Time4<Outer, Inner, Elem>, m![{ Elem } % 4]>(),
+    )
 }

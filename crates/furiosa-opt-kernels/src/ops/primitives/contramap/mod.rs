@@ -13,7 +13,7 @@ pub use place::{LandTile, LoadTile, StageTile, StoreTile};
 pub use quantize::QuantCodes;
 pub use route::{AlignSlice, Route, route, switch_config};
 pub use tile::{InnerTile, LeadingAxis};
-pub use view::{at, at_mut};
+pub use view::{Prefix, at, at_mut};
 
 use crate::Module;
 use crate::ops::method::{Tdma, TransferMethod};
@@ -44,6 +44,19 @@ pub struct Contramap<Dst, Method: TransferMethod>(PhantomData<fn() -> (Dst, Meth
 impl<Dst, Method: TransferMethod> Contramap<Dst, Method> {
     pub const fn new() -> Self {
         Self(PhantomData)
+    }
+}
+
+/// A batch: `N` transfers issued one after the other.
+impl<Source, Dst, Method, const N: usize> Module<[Source; N]> for Contramap<[Dst; N], Method>
+where
+    Method: TransferMethod,
+    Contramap<Dst, Method>: Module<Source, Output = Dst>,
+{
+    type Output = [Dst; N];
+
+    fn forward(&self, device: &mut Device, sources: [Source; N]) -> Self::Output {
+        sources.map(|source| Contramap::<Dst, Method>::new().forward(device, source))
     }
 }
 

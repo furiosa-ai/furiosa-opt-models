@@ -1,8 +1,11 @@
 use furiosa_opt_std::prelude::*;
 
+use core::marker::PhantomData;
+
 use super::{Contramap, check_dm_bounds};
 use crate::Module;
 use crate::ops::method::{Direct, Sub, Tdma};
+
 use crate::tensor::map::SizeOf;
 use crate::tensor::mapping::Packet;
 
@@ -22,6 +25,16 @@ type PlaceMut<L, A, N, B, R> = m![
     { R }
 ];
 
+/// The first `.0` positions of `Row`, a number known at run time.
+#[derive(Clone, Copy, Debug)]
+pub struct Prefix<Row>(pub usize, PhantomData<fn() -> Row>);
+
+impl<Row> Prefix<Row> {
+    pub const fn new(count: usize) -> Self {
+        Self(count, PhantomData)
+    }
+}
+
 /// Loads the part of an HBM tensor that a view selects.
 impl<'a, D: MaterializableScalar, X: M, Source: M, C: M, S: M, E: M>
     Module<HbmTensorView<'a, D, X, Source>> for Contramap<DmTensor<D, X, C, S, E>, Tdma>
@@ -35,6 +48,53 @@ impl<'a, D: MaterializableScalar, X: M, Source: M, C: M, S: M, E: M>
     ) -> Self::Output {
         check_dm_bounds::<C, S>();
         source.to_dm(&mut device.tdma)
+    }
+}
+
+/// Loads the first rows into a tensor whose other rows keep their values.
+impl<'a, D: MaterializableScalar, X: M, Source: M, C: M, S: M, E: M, Row: M>
+    Module<(
+        HbmTensorView<'a, D, X, Source>,
+        Prefix<Row>,
+        DmTensorViewMut<'a, D, X, C, S, E>,
+    )> for Contramap<DmTensor<D, X, C, S, E>, Tdma>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (source, count, into): (
+            HbmTensorView<'a, D, X, Source>,
+            Prefix<Row>,
+            DmTensorViewMut<'a, D, X, C, S, E>,
+        ),
+    ) {
+        check_dm_bounds::<C, S>();
+        source.to_dm_prefix::<Row, _, _, _, _>(&mut device.tdma, into, count.0);
+    }
+}
+
+/// Stores the first rows into a tensor whose other rows keep their values.
+impl<'a, D: MaterializableScalar, X: M, C: M, S: M, Source: M, E: M, Row: M>
+    Module<(
+        DmTensorView<'a, D, X, C, S, Source>,
+        Prefix<Row>,
+        HbmTensorViewMut<'a, D, X, E>,
+    )> for Contramap<HbmTensor<D, X, E>, Tdma>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (source, count, into): (
+            DmTensorView<'a, D, X, C, S, Source>,
+            Prefix<Row>,
+            HbmTensorViewMut<'a, D, X, E>,
+        ),
+    ) {
+        source.to_hbm_prefix::<Row, _, _, _>(&mut device.tdma, into, count.0);
     }
 }
 
@@ -199,8 +259,8 @@ mod tests {
     use super::Contramap;
     use crate::Module;
     use crate::ops::{
+        functional::normalization::tests::random,
         method::{Direct, Sub},
-        normalization::tests::random,
     };
     use crate::tests::DEVICE;
     use furiosa_opt_std::{prelude::*, runtime::launch};
