@@ -11,9 +11,9 @@ use furiosa_opt_std::prelude::*;
 use crate::Begin;
 use crate::Module;
 use crate::ops::functional::normalization::span::Owned;
-use crate::ops::functional::pointwise::{Flat, Float, SwiGlu, add::Term as PairAxis};
-use crate::ops::functional::vector::{Silu as _, Zip as _};
-use crate::ops::method::{Direct, Main, Sub, Target};
+use crate::ops::functional::pointwise::{Flat, Float, SwiGlu};
+use crate::ops::method::{Direct, Main, Sub, Target, TensorUnit};
+use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, ZipWith};
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
 
@@ -201,15 +201,17 @@ impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
             &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        swiglu_vrf::<{ Tu::Main }, D, _, _, _, _>(device, |device| &mut device.main, gate, up)
+        Target::<SwiGlu, Self::Output>::default().forward(device, (gate, up))
     }
 }
 
-impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
+impl<'a, 'b, const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Unit>
     Module<(
         &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
         &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
-    )> for Target<SwiGlu, DmTensor<D, Chips, Cluster, Slice, Elem>, Direct<Main>>
+    )> for Target<SwiGlu, DmTensor<D, Chips, Cluster, Slice, Elem>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
 
@@ -221,49 +223,18 @@ impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
             &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        swiglu_vrf::<{ Tu::Main }, D, _, _, _, _>(device, |device| &mut device.main, gate, up)
+        swiglu_vrf::<T, Unit, D, _, _, _, _>(device, gate, up)
     }
 }
 
-impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
-    Module<(
-        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-        &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
-    )> for Target<SwiGlu, DmTensor<D, Chips, Cluster, Slice, Elem>, Direct<Sub>>
-{
-    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (gate, up): (
-            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-            &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
-        ),
-    ) -> Self::Output {
-        swiglu_vrf::<{ Tu::Sub }, D, _, _, _, _>(device, |device| &mut device.sub, gate, up)
-    }
-}
-
-pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M, Narrow: M>(
+pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M>(
     device: &mut Device,
     gate: &DmTensor<bf16, Chips, Cluster, Slice, E>,
 ) -> DmTensor<bf16, Chips, Cluster, Slice, E> {
-    device
-        .main
-        .begin(gate.view())
-        .fetch::<Time, m![O % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<Time, m![O % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<Narrow, m![O % 4]>()
-        .vector_silu()
-        .vector_widen_concat::<Time, m![O % 8]>()
-        .vector_final()
-        .cast::<bf16, m![O % 8 # 16]>()
-        .commit_trim::<m![O % 8]>()
-        .commit()
+    Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::on(Main, |x| {
+        x.narrow().silu().widen()
+    })
+    .forward(device, gate.view())
 }
 
 pub(crate) fn product_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M, Narrow: M>(
@@ -274,37 +245,26 @@ pub(crate) fn product_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time
     ),
     output: &mut DmTensor<bf16, Chips, Cluster, Slice, E>,
 ) {
-    let active = silu_dm::<O, Chips, Cluster, Slice, E, Time, Narrow>(device, gate);
-    let up = device
-        .sub
-        .begin(up.view())
-        .fetch::<Time, m![O % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<Time, m![O % 8]>()
-        .to_vrf::<E>();
-    device
-        .main
-        .begin(active.view())
-        .fetch::<Time, m![O % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<Time, m![O % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<Narrow, m![O % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &up)
-        .vector_widen_concat::<Time, m![O % 8]>()
-        .vector_final()
-        .cast::<bf16, m![O % 8 # 16]>()
-        .commit_trim::<m![O % 8]>()
-        .commit_view(output.view_mut());
+    let active = silu_dm::<O, Chips, Cluster, Slice, E, Time>(device, gate);
+    let up = Contramap::<
+        VrfTensor<f32, Chips, Cluster, Slice, E>,
+        Ordered<Packets<Time, m![O % 8]>, Sub>,
+    >::new()
+    .forward(&mut *device, up.view());
+    Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::on(Main, |x| {
+        x.narrow().mul(&up).widen()
+    })
+    .forward(device, (active.view(), output.view_mut()));
 }
 
-fn swiglu_vrf<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
+fn swiglu_vrf<const T: Tu, Unit, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
     device: &mut Device,
-    unit: impl Fn(&mut Device) -> &mut TuContext<T>,
     gate: &DmTensor<D, Chips, Cluster, Slice, Elem>,
     up: &DmTensor<D, Chips, Cluster, Slice, Elem>,
-) -> DmTensor<D, Chips, Cluster, Slice, Elem> {
+) -> DmTensor<D, Chips, Cluster, Slice, Elem>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
+{
     const {
         assert!(
             Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
@@ -342,44 +302,39 @@ fn swiglu_vrf<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + '
                 .clone()
                 .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }]>(c)
                 .unpad::<m![{ Chunk<Elem> }]>();
-            let up_vrf: VrfTensor<f32, Chips, Cluster, Slice, m![{ Chunk<Elem> }]> = device
-                .sub
-                .begin(up_c)
-                .fetch::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
-                .to_vrf();
-            let dst = out
-                .view_mut()
-                .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 #{!} ({ Chunks<Elem> }), { Chunk<Elem> }]>(c);
-            D::commit_view(
-                unit(device)
-                    .begin(gate_c)
-                    .fetch::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
-                    .fetch_cast::<f32>()
-                    .collect::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![{ Chunk<Elem> } / 4], m![{ Chunk<Elem> } % 4]>()
-                    .vector_silu()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
-                    .vector_widen_concat::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
-                    .vector_final(),
-                dst,
+            type Eights<E> = Packets<m![{ Chunk<E> } / 8], m![{ Chunk<E> } % 8]>;
+            let up = Contramap::<
+                VrfTensor<f32, Chips, Cluster, Slice, m![{ Chunk<Elem> }]>,
+                Ordered<Eights<Elem>, Sub>,
+            >::new()
+            .forward(&mut *device, up_c);
+            type Place<E> = m![{ Chunks<E> } = 1 #{!} ({ Chunks<E> }), { Chunk<E> }];
+            Map::<DmTensor<D, Chips, Cluster, Slice, Place<Elem>>, Eights<Elem>>::on(
+                Unit::default(),
+                |x| x.narrow().silu().mul1(&up).widen(),
+            )
+            .forward(
+                &mut *device,
+                (
+                    gate_c,
+                    out.view_mut().tile::<Chunks<Elem>, 1, Place<Elem>>(c),
+                ),
             );
-            drop(up_vrf);
         }
         // SAFETY: inverse of the local flattening above.
         return unsafe { out.reshape() };
     }
-    swiglu_stream(unit(device), gate, up)
+    swiglu_stream::<T, Unit, D, _, _, _, _>(device, gate, up)
 }
 
-fn swiglu_stream<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
-    tu: &mut TuContext<T>,
+fn swiglu_stream<const T: Tu, Unit, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
+    device: &mut Device,
     gate: &DmTensor<D, Chips, Cluster, Slice, Elem>,
     up: &DmTensor<D, Chips, Cluster, Slice, Elem>,
-) -> DmTensor<D, Chips, Cluster, Slice, Elem> {
+) -> DmTensor<D, Chips, Cluster, Slice, Elem>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
+{
     const {
         assert!(
             Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
@@ -394,38 +349,17 @@ fn swiglu_stream<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M 
             .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
     };
     let up = unsafe { up.view().reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
-    let activated: DmTensor<D, Chips, Cluster, Slice, Elements<Elem>> = D::commit(
-        tu.begin(gate)
-            .fetch::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Elements<Elem> } / 4], m![{ Elements<Elem> } % 4]>()
-            .vector_silu()
-            .vector_widen_concat::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
-            .vector_final(),
-    );
-    let product: DmTensor<D, Chips, Cluster, Slice, Elements<Elem>> = D::commit(
-        tu.begin_interleaved::<PairAxis, _, _, _, _, _>(activated.view(), up)
-            .fetch::<
-                m![{ Runs<Elem> }, PairAxis, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8],
-                m![{ Elements<Elem> } % 8],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Runs<Elem> }, PairAxis, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8],
-                m![{ Elements<Elem> } % 8],
-            >()
-            .vector_init()
-            .vector_zip::<
-                PairAxis,
-                m![{ Runs<Elem> }, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8],
-                m![{ Runs<Elem> }, { Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 4],
-                m![{ Elements<Elem> } % 4],
-            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
-            .vector_final(),
-    );
+    type Values<D, Chips, Cluster, Slice, E> = DmTensor<D, Chips, Cluster, Slice, Elements<E>>;
+    let activated = Map::<
+        Values<D, Chips, Cluster, Slice, Elem>,
+        Packets<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>,
+    >::on(Unit::default(), |x| x.narrow().silu().widen())
+    .forward(&mut *device, gate);
+    let product = ZipWith::<
+        Values<D, Chips, Cluster, Slice, Elem>,
+        Interleave<Runs<Elem>, m![{ Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8]>,
+    >::on(Unit::default(), |pair, ()| pair.zip_mul())
+    .forward(device, (activated.view(), up, ()));
     // SAFETY: inverse of the local flattening above.
     unsafe { product.reshape() }
 }

@@ -1,6 +1,7 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
+use crate::ops::primitives::{Contramap, Ordered, Packets};
 use core::marker::PhantomData;
 
 pub(crate) type Normalized<Hidden, Rows, Chip> =
@@ -31,20 +32,19 @@ impl<
         context: &mut Device,
         input: DmTensorView<'i, bf16, Chip, Cluster, Slice, Element>,
     ) -> Self::Output {
-        context
-            .main
-            .begin(input)
-            .fetch::<m![Rows % (Rows / 4), Rows % (Rows / 2) / (Rows / 4)], m![Hidden % 16]>()
-            .switch::<Partition, m![Rows % (Rows / 4), Hidden % 32 / 16]>(
-                SwitchConfig::InterTranspose {
-                    slice1: 2,
-                    slice0: 1,
-                    time0: 1,
-                },
-            )
-            .collect::<m![Rows % (Rows / 4), Hidden % 32 / 16], m![Hidden % 16]>()
-            .commit_trim::<m![Hidden % 16]>()
-            .commit()
+        type Order<Rows, Hidden> = Packets<
+            m![Rows % (Rows / 4), Hidden % 32 / 16],
+            m![Hidden % 16],
+            m![Hidden % 16],
+            m![Rows % (Rows / 4), Rows % (Rows / 2) / (Rows / 4)],
+        >;
+        let route = SwitchConfig::InterTranspose {
+            slice1: 2,
+            slice0: 1,
+            time0: 1,
+        };
+        Contramap::<Self::Output, Ordered<Order<Rows, Hidden>>>::new()
+            .forward(context, (input, route))
     }
 }
 

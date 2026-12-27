@@ -84,12 +84,9 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/rotary/turn.rs",
     "src/ops/functional/rotary.rs",
     "src/ops/functional/routing.rs",
-    "src/ops/functional/swiglu/mod.rs",
-    "src/ops/functional/swiglu/rows.rs",
     "src/ops/functional/swiglu/spans/fp8/channel_down.rs",
     "src/ops/functional/swiglu/spans/fp8/contract.rs",
     "src/ops/functional/swiglu/spans/fp8/down.rs",
-    "src/ops/functional/swiglu/spans/product.rs",
     "src/ops/functional/vector/mod.rs",
 ];
 
@@ -131,7 +128,6 @@ const PASSES: &[&str] = &[
     "src/ops/functional/swiglu/spans/fp8/channel.rs",
     "src/ops/functional/swiglu/spans/fp8/input.rs",
     "src/ops/functional/swiglu/spans/fp8/spread.rs",
-    "src/ops/functional/swiglu/spans/gate.rs",
 ];
 
 /// Every Rust file of the crate's `folder`, by its path from the crate.

@@ -1,7 +1,8 @@
 use super::*;
 use crate::Module;
 use crate::ops::functional::pointwise::SwiGlu;
-use crate::ops::functional::vector::{Silu as _, Zip};
+use crate::ops::method::Main;
+use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, Prefix, ZipWith};
 use crate::tensor::live::Live;
 
 /// Products in the order the down projection's staging reads them: each slice's three panels of
@@ -50,25 +51,18 @@ impl<Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
         let (gate, up) = projected.into_value();
         let product = Multiply.forward(&mut *context, ((&gate, &up), rows));
         let mut output = Halves::<Intermediate, Rows>::new();
-        context
-            .main
-            .begin(product.view())
-            .fetch::<m![
+        type Order<Intermediate, Rows> = Packets<
+            m![
                 { Out<Intermediate> } / 64,
                 Rows % (Rows / 8) / 16,
                 Rows % 16 / 8,
                 Rows % 8,
                 Intermediate % 64 / 16
-            ], m![Intermediate % 16]>()
-            .collect::<m![
-                { Out<Intermediate> } / 64,
-                Rows % (Rows / 8) / 16,
-                Rows % 16 / 8,
-                Rows % 8,
-                Intermediate % 64 / 16
-            ], m![Intermediate % 16]>()
-            .commit_trim::<m![Intermediate % 16]>()
-            .commit_view(output.view_mut());
+            ],
+            m![Intermediate % 16],
+        >;
+        Contramap::<Halves<Intermediate, Rows>, Ordered<Order<Intermediate, Rows>>>::new()
+            .forward(context, (product.view(), output.view_mut()));
         output
     }
 }
@@ -126,42 +120,24 @@ fn multiply<Intermediate: AxisName, Row: M, S: M, Destination: M, E: M>(
         S,
         m![{Row}, {Out<Intermediate>}],
     > = DmTensor::new();
-    context
-        .main
-        .begin(gate)
-        .fetch::<m![{Row}, { Out<Intermediate> } / 8], m![Intermediate % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{Row}, { Out<Intermediate> } / 8], m![Intermediate % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{Row}, { Out<Intermediate> } / 4], m![Intermediate % 4]>()
-        .vector_silu()
-        .vector_widen_concat::<m![{Row}, { Out<Intermediate> } / 8], m![Intermediate % 8]>()
-        .vector_final()
-        .cast::<bf16, m![Intermediate % 8 # 16]>()
-        .commit_trim::<m![Intermediate % 8]>()
-        .commit_prefix::<m![{ Row }], _, _>(activated.view_mut(), groups);
-    context.main
-            .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up)
-            .fetch::<
-                m![{Row}, Term, { Out<Intermediate> } / 8],
-                m![Intermediate % 8],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{Row}, Term, { Out<Intermediate> } / 8],
-                m![Intermediate % 8],
-            >()
-            .vector_init()
-            .vector_zip::<
-                Term,
-                m![{Row}, { Out<Intermediate> } / 8],
-                m![{Row}, { Out<Intermediate> } / 4],
-                m![Intermediate % 4],
-            >(FpBinaryOp::MulF(FpMulAlu::Fma))
-            .vector_final().cast::<bf16, m![Intermediate % 8 # 16]>()
-            .commit_trim::<m![Intermediate % 8]>()
-            .commit_prefix::<m![{Row}], _, _>(output, groups);
+    type Order<Intermediate, Row> =
+        Packets<m![{ Row }, { Out<Intermediate> } / 8], m![Intermediate % 8]>;
+    Map::<
+        DmTensor<bf16, Chip, Cluster<Intermediate>, S, m![{ Row }, { Out<Intermediate> }]>,
+        Order<Intermediate, Row>,
+    >::on(Main, |x| x.narrow().silu().widen())
+    .forward(
+        &mut *context,
+        (gate, activated.view_mut(), Prefix::<Row>::new(groups)),
+    );
+    ZipWith::<
+        DmTensor<bf16, Chip, Cluster<Intermediate>, S, m![{ Row }, { Out<Intermediate> }]>,
+        Interleave<Row, m![{ Out<Intermediate> } / 8]>,
+    >::eights(Main, |pair, ()| pair.narrow().zip_mul().widen())
+    .forward(
+        context,
+        (activated.view(), up, (), output, Prefix::<Row>::new(groups)),
+    );
 }
 
 /// Short native FP8 spans keep only their live eight-row owners and the first eight local rows.
