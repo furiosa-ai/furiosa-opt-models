@@ -52,7 +52,9 @@ class Launch(NamedTuple):
 
 
 class Joint:
-    def __init__(self, tasks: list[Task], capacity: Sizes, depth: int = 3):
+    def __init__(
+        self, tasks: list[Task], capacity: Sizes, depth: int = 3, *, launch: Launch | None = None
+    ):
         self.tasks = tasks
         self.capacity = capacity
         self.depth = depth
@@ -113,11 +115,13 @@ class Joint:
             sum(p * a.service[k] for a, p in alternatives)
             for k in range(len(alternatives[0][0].service))
         ]
-        self.span = self.launch()
+        self.cost = self.launch(launch) if launch else None
+        if self.cost is not None:
+            model.minimize(self.cost)
         self.bound = 1 << 61
         self.constrain()
 
-    def launch(self) -> cp.IntVar:
+    def launch(self, launch: Launch) -> cp.LinearExpr:
         model = self.master.model
         boundary = sum(max(a.before + a.after for a, _ in row) for row in self.rows.values())
         horizon = (self.depth + 2) * self.upper * TICK + boundary
@@ -137,30 +141,26 @@ class Joint:
                 ends[t.name] = end
         for finish in ends.values():
             model.add(span >= before + finish)
-        return span
+        drain = ((launch.trips - 1) * self.ii * TICK + span) * launch.outer
+        pipeline = (launch.trips * launch.outer - 1) * self.ii * TICK + span
+        if launch.outer == 1 or launch.boundary == "Pipeline":
+            return pipeline
+        if launch.boundary == "Drain":
+            return drain
+        cost = model.new_int_var(0, (launch.trips * self.upper * TICK + horizon) * launch.outer, "")
+        model.add_min_equality(cost, [drain, pipeline])
+        return cost
 
     def exclude(self, choice: MasterChoice) -> bool:
         return self.master.add_nogood(choice)
 
-    def solve(self, ceiling: int = 1 << 60, launch: Launch | None = None) -> Solution | None:
+    def solve(self, ceiling: int = 1 << 60) -> Solution | None:
         model = self.master.model
-        cost: cp.LinearExpr = self.ii
-        if launch:
-            drain = ((launch.trips - 1) * self.ii * TICK + self.span) * launch.outer
-            pipeline = (launch.trips * launch.outer - 1) * self.ii * TICK + self.span
-            if launch.outer == 1 or launch.boundary == "Pipeline":
-                cost = pipeline
-            elif launch.boundary == "Drain":
-                cost = drain
-            else:
-                cost = model.new_int_var(0, 1 << 60, "launch")
-                model.add_min_equality(cost, [drain, pipeline])
-        model.minimize(cost)
         if ceiling < self.bound:
             for load in self.loads:
                 model.add(load < ceiling)
-            if launch:
-                model.add(cost < ceiling)
+            if self.cost is not None:
+                model.add(self.cost < ceiling)
             self.bound = ceiling
         solver = configure_solver(len(self.jobs), 10)
         status = solver.solve(model)
@@ -169,10 +169,11 @@ class Joint:
         if status != cp.OPTIMAL:
             raise Unresolved(f"joint lower bound: {solver.status_name(status)} {model.validate()}")
         choice = self.master.extract_choice(solver)
-        lower = solver.value(cost) if launch else 0
-        if launch:
+        lower = 0
+        if self.cost is not None:
+            lower = solver.value(self.cost)
             fixed = model.clone()
-            fixed.add(cost == lower)
+            fixed.add(self.cost == lower)
             fixed.clear_objective()
             for lit in self.master.decision_lits(choice):
                 fixed.add(lit == 1)

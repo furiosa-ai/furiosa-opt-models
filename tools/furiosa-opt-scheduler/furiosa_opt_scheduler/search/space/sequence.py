@@ -119,10 +119,10 @@ class Frontier:
                 producers.update(dict.fromkeys(op.outputs, op.id))
             elif op.kind == Kind.VIEW and tail:
                 producers.update(dict.fromkeys(op.outputs, tail[0]))
-        joint = Joint(tasks, capacity)
         launch = Launch(base.trips, demand.outer, demand.boundary) if edges else None
+        joint = Joint(tasks, capacity, launch=launch)
         self.counts["models"] += 1
-        while result := joint.solve(ceiling() if ceiling else 1 << 60, launch):
+        while result := joint.solve(ceiling() if ceiling else 1 << 60):
             rows = tuple(g[i] for g, i in zip(groups, result.choice, strict=True))
             pipe = replace(base, rows=rows)
             if edges and (cycle := cycle_of(pipe)):

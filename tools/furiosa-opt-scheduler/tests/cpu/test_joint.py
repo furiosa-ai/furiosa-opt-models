@@ -15,10 +15,10 @@ def test_finite_launch() -> None:
         Task("b", [Alternative(2000, 2, {})], {"a": 0}),
         Task("c", [Alternative(2000, 4, {"x": 0}), Alternative(2500, 4, {"x": 1})], {}),
     ]
-    result = Joint(tasks, ()).solve(launch=Launch(2))
+    result = Joint(tasks, (), launch=Launch(2)).solve()
     assert result and result.choice == (1, 0, 1)
     assert result.clock.ii == 2500 and result.lower_ps == 5000
-    assert Joint(tasks, ()).solve(ceiling=5000, launch=Launch(2)) is None
+    assert Joint(tasks, (), launch=Launch(2)).solve(ceiling=5000) is None
 
 
 def test_group_cost() -> None:
@@ -29,8 +29,19 @@ def test_group_cost() -> None:
         Task("store", [Alternative(0, 0, {}, after=100)], {}, tail=("body",)),
     ]
     for boundary, expected in [("Drain", 3000), ("Pipeline", 2500), (None, 2500)]:
-        result = Joint(tasks, ()).solve(launch=Launch(2, 2, boundary))
+        result = Joint(tasks, (), launch=Launch(2, 2, boundary)).solve()
         assert result and result.lower_ps == expected
+
+
+def test_tied_launches() -> None:
+    """Excluding equal-cost assignments preserves every remaining binding."""
+    choices = [Alternative(500, 1, {"x": i}) for i in range(12)]
+    joint = Joint([Task("body", choices, {})], (), launch=Launch(2, 2))
+    seen: set[int] = set()
+    while result := joint.solve():
+        seen.add(result.choice[0])
+        assert joint.exclude(result.choice)
+    assert seen == set(range(len(choices)))
 
 
 def test_joint_period() -> None:
