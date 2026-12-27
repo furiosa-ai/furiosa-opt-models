@@ -12,7 +12,11 @@ use crate::tensor::map::ConstMapping;
 /// destination maps an I32 tensor, and any other an FP32 stream of its input.
 ///
 /// `Map::<Dst>::on(Sub, |x| x.rsqrt())`
-pub struct Map<Dst, Unit = (), F = ()>(Unit, F, PhantomData<fn() -> Dst>);
+pub struct Map<Dst, Unit = (), F = ()>(
+    pub(super) Unit,
+    pub(super) F,
+    pub(super) PhantomData<fn() -> Dst>,
+);
 
 impl<Out: Float, Chip: M, Cluster: M, Slice: M, Elem: ConstMapping>
     Map<DmTensor<Out, Chip, Cluster, Slice, Elem>>

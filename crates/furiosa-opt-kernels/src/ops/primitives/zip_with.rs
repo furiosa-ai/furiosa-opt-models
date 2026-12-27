@@ -13,7 +13,11 @@ use crate::tensor::map::ConstMapping;
 /// tensors stream from data memory.
 ///
 /// `ZipWith::<Dst>::on(Main, |x, held| x.mul(held))`
-pub struct ZipWith<Dst, Order = (), Unit = (), F = ()>(Unit, F, PhantomData<fn() -> (Dst, Order)>);
+pub struct ZipWith<Dst, Order = (), Unit = (), F = ()>(
+    pub(super) Unit,
+    pub(super) F,
+    pub(super) PhantomData<fn() -> (Dst, Order)>,
+);
 
 /// How two streams share a pass: `Inner` packets of the one, then as many of the other, `Outer`
 /// times. Each change of stream costs the engine a wait, so longer runs are faster while a run of

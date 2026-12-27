@@ -30,7 +30,7 @@ impl Monoid {
         }
     }
 
-    const fn across(self) -> InterSliceReduceOpF32 {
+    pub(super) const fn across(self) -> InterSliceReduceOpF32 {
         match self {
             Self::Max => InterSliceReduceOpF32::Max,
             Self::Sum | Self::Mean => InterSliceReduceOpF32::Add,
@@ -65,13 +65,14 @@ impl Monoid {
 ///   hold the result. Both fold onto a seed;
 /// - [`Across`]: an axis whose rows go to a slice each;
 /// - [`Each`]: an axis taken a value at a time, a pass each;
+/// - [`Parts`](super::Parts): the slices that hold the parts of a value;
 /// - [`Dot`]: the inner axis of a contraction, which its operands name.
 ///
 /// `Fold::<{ Monoid::Mean }, Dst, m![Width]>::on(Main, |x| x.square())`
 pub struct Fold<const BY: Monoid, Dst, Over = Dot, Unit = (), F = ()>(
-    Unit,
-    F,
-    PhantomData<fn() -> (Dst, Over)>,
+    pub(super) Unit,
+    pub(super) F,
+    pub(super) PhantomData<fn() -> (Dst, Over)>,
 );
 
 /// Axis `Over`, held over several slices, whose rows `Owner` go to a slice each.
