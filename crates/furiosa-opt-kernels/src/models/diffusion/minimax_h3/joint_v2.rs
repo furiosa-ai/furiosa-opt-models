@@ -238,7 +238,6 @@ type RowsGainDm = Dm<ClTile, m![GroupTile % 8, Width / 168], m![Width % 168]>;
 type RowsParamBcastDm = Dm<ClRep, m![8, Width / 168], m![Width % 168]>;
 type RowsParamDm = Dm<ClTile, m![GroupTile % 8, Width / 168], m![Width % 168]>;
 type RowsMeanDm = DmF32<ClTile, m![GroupTile % 8, Width / 168], m![Row]>;
-type RowsRootVrf = Vrf<ClTile, m![GroupTile % 8, Width / 168], m![Row]>;
 type RowsKeepDm = Dm<ClTile, m![GroupTile % 8, 32], m![Row, Ones]>;
 type RowsKeepVrf = Vrf<ClTile, m![GroupTile % 8, Width / 168], m![Row, 1 # 8]>;
 type RowsGateVrf = Vrf<ClTile, m![GroupTile % 8, Width / 168], m![Width % 168]>;
@@ -625,17 +624,8 @@ fn inverse_roots<C: M, S: M, R: ConstMapping>(
     .forward(device, squares.view())
 }
 
-/// Registers of a modulated norm: each row's inverse root mean square, then what every feature is
-/// multiplied by and what is added to it.
-type Modulated = (RowsRootVrf, RowsGateVrf, RowsGateVrf);
-
-/// What takes `rows` to `norm(rows) * (1 + scale) + shift`. A slice holds one of a row's 32 parts.
-fn fill_modulated(
-    device: &mut Device,
-    rows: &RowsDm,
-    gain: &RowsGainDm,
-    (scale, shift): (&RowsParamDm, &RowsParamDm),
-) -> Modulated {
+/// Every row over its root mean square, times the gain. A slice holds one of a row's 32 parts.
+fn rows_norm(device: &mut Device, rows: &RowsDm, gain: &RowsGainDm) -> RowsDm {
     let squares = Fold::<{ Monoid::Mean }, _, RowsMeanDm, _, m![Width % 168]>::new(main(), |x| {
         x.vector_stash()
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
@@ -643,14 +633,24 @@ fn fill_modulated(
     .forward(device, (rows.view(), const { EPSILON / 32.0 }));
     let inverse = inverse_roots(device, &squares);
     let gain = Contramap::<RowsGateVrf, Direct<Sub>>::new().forward(device, gain);
+    ZipWith::<_, RowsDm, _>::new(main(), |x, (inverse, gain)| {
+        x.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
+    })
+    .forward(device, (rows.view(), (&inverse, &gain)))
+}
+
+/// `1 + scale` and `shift` in registers.
+fn fill_params(
+    device: &mut Device,
+    (scale, shift): (&RowsParamDm, &RowsParamDm),
+) -> (RowsGateVrf, RowsGateVrf) {
     let gain = Map::<_, RowsGateVrf, _>::new(sub(), |scale| {
-        scale
-            .vector_fp_binary(FpBinaryOp::AddF, 1.0_f32)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &gain)
+        scale.vector_fp_binary(FpBinaryOp::AddF, 1.0_f32)
     })
     .forward(device, scale.view());
     let bias = Contramap::<RowsGateVrf, Direct<Sub>>::new().forward(device, shift.view());
-    (inverse, gain, bias)
+    (gain, bias)
 }
 
 /// Which rows of a row tile hold a token.
@@ -682,18 +682,14 @@ fn norm_input(
                 (rows, shift, scale, keep): &(RowsDm, RowsParamDm, RowsParamDm, RowsKeepDm)|
      -> RowsDm {
         let keep = fill_keep(device, keep);
-        let (inverse, gain, bias) = fill_modulated(device, rows, &gain, (scale, shift));
-        // The third product takes a second command: the vector engine multiplies twice before a sum.
-        let scaled = ZipWith::<_, RowsDm, _>::new(main(), |x, (inverse, gain)| {
-            x.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
+        let rows = rows_norm(device, rows, &gain);
+        let (gain, bias) = fill_params(device, (scale, shift));
+        ZipWith::<_, RowsDm, _>::new(main(), |row, (gain, bias, keep)| {
+            row.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gain)
+                .vector_fp_binary(FpBinaryOp::AddF, bias)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), keep)
         })
-        .forward(device, (rows.view(), (&inverse, &gain)));
-        ZipWith::<_, RowsDm, _>::new(main(), |x, (bias, keep)| {
-            x.vector_fp_binary(FpBinaryOp::AddF, bias)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), keep)
-        })
-        .forward(device, (scaled.view(), (&bias, &keep)))
+        .forward(device, (rows.view(), (&gain, &bias, &keep)))
     };
     let store = |device: &mut Device, normed: HiddenHbm, tile: usize, rows: &RowsDm| {
         Contramap::<HiddenHbm, Tdma>::new().forward(device, (normed, tile, rows))
@@ -1775,13 +1771,13 @@ fn close_attended(
     let gate = Contramap::<RowsGateVrf, Direct<Sub>>::new().forward(device, &gate);
     let sum = scale_add(device, &out, &gate, &base);
     residual = Contramap::<HiddenHbm, Tdma>::new().forward(device, (residual, tile, &sum));
-    let (inverse, gain, bias) = fill_modulated(device, &sum, gain, (&scale, &shift));
-    let norm = ZipWith::<_, RowsDm, _>::new(main(), |x, (inverse, gain, bias)| {
-        x.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
+    let norm = rows_norm(device, &sum, gain);
+    let (gain, bias) = fill_params(device, (&scale, &shift));
+    let norm = ZipWith::<_, RowsDm, _>::new(main(), |row, (gain, bias)| {
+        row.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gain)
             .vector_fp_binary(FpBinaryOp::AddF, bias)
     })
-    .forward(device, (sum.view(), (&inverse, &gain, &bias)));
+    .forward(device, (norm.view(), (&gain, &bias)));
     normed = Contramap::<HiddenHbm, Tdma>::new().forward(device, (normed, tile, &norm));
     (residual, normed)
 }
