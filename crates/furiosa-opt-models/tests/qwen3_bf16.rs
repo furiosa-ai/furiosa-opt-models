@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Hbm, Storage, Tensor};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Hbm, HbmBuffer, Storage, Tensor};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
 
 /// "Instruct: Given a web search query, retrieve relevant passages that answer the query
@@ -155,7 +155,7 @@ fn snapshot((repo, revision): (&str, &str), include: &[&str]) -> PathBuf {
 
 /// The checkpoint of hub `repo` at `revision`, weights included.
 fn checkpoint(hub: (&str, &str)) -> Checkpoint {
-    Checkpoint::open(snapshot(hub, &["*.json", "*.safetensors"]), None).unwrap()
+    Checkpoint::from_dir(snapshot(hub, &["*.json", "*.safetensors"])).unwrap()
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -201,14 +201,14 @@ async fn batch(device: &mut Device, entries: &[(&[u32], (usize, &[i32]), Keep)])
         .await
         .unwrap();
     Batch {
-        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![ids.len()], Dtype::I32).unwrap()),
+        input: Input::Ids(Tensor::<HbmBuffer>::new(buffer, vec![ids.len()], Dtype::I32).unwrap()),
         position: Position::Sequential,
         sequences,
     }
 }
 
 /// The I32 token of a one-row output, read back once its call completed.
-async fn token(device: &mut Device, tokens: Tensor<Hbm>) -> i32 {
+async fn token(device: &mut Device, tokens: Tensor<HbmBuffer>) -> i32 {
     let mut host = [0; 4];
     tokens
         .buffer()
@@ -220,7 +220,7 @@ async fn token(device: &mut Device, tokens: Tensor<Hbm>) -> i32 {
 }
 
 /// The values of a call's kept BF16 rows, read back once the call completed, a vector a row.
-async fn hidden(device: &mut Device, rows: Tensor<Hbm>) -> Vec<Vec<f32>> {
+async fn hidden(device: &mut Device, rows: Tensor<HbmBuffer>) -> Vec<Vec<f32>> {
     assert_eq!(rows.dtype(), Dtype::Bf16);
     let width = rows.shape()[1];
     let mut host = vec![0; rows.buffer().size()];
@@ -459,7 +459,7 @@ fn qwen3_model_returns_the_body_rows() {
     assert_eq!(base.config().num_labels, None);
     let staged = stored.to_host().unwrap().to_hbm(&mut device).unwrap();
     runtime().block_on(async {
-        let read = async |device: &mut Device, rows: Tensor<Hbm>| {
+        let read = async |device: &mut Device, rows: Tensor<HbmBuffer>| {
             let mut host = vec![0; rows.buffer().size()];
             rows.buffer()
                 .to_host(&mut device.pdma)
@@ -533,16 +533,13 @@ macro_rules! scores {
         #[test]
         fn $test() {
             let directory = snapshot(($scorer.repo, $scorer.revision), &["*.json", "*.safetensors"]);
-            let mut config: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(directory.join("config.json")).unwrap())
-                    .unwrap();
+            let mut checkpoint = Checkpoint::from_dir(directory).unwrap();
             if $scorer.reranker {
                 let overrides: serde_json::Value = serde_json::from_str(RERANKER).unwrap();
                 for (key, value) in overrides.as_object().unwrap() {
-                    config[key] = value.clone();
+                    checkpoint.config[key] = value.clone();
                 }
             }
-            let checkpoint = Checkpoint::open(directory, Some(config)).unwrap();
             let mut device = device();
             let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
                 .unwrap()
@@ -737,7 +734,7 @@ fn refusals_read_no_weight() {
     )
     .unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
-    let checkpoint = Checkpoint::open(directory.path(), None).unwrap();
+    let checkpoint = Checkpoint::from_dir(directory.path()).unwrap();
 
     let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     let selected_config = selected.config();
@@ -764,7 +761,7 @@ fn refusals_read_no_weight() {
     let edited = |edit: fn(&mut serde_json::Value)| {
         let mut edited: serde_json::Value = serde_json::from_slice(&config).unwrap();
         edit(&mut edited);
-        let checkpoint = Checkpoint::open(directory.path(), Some(edited)).unwrap();
+        let checkpoint = Checkpoint::default().with_config(edited);
         Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).map(drop)
     };
     // Every implementation of the name refuses the checkpoint, the BF16 sizes, the block-FP8

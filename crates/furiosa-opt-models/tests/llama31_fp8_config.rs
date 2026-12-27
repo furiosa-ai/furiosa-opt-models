@@ -27,7 +27,7 @@ fn source(mutate: impl FnOnce(&mut Value)) -> Checkpoint {
         }
     });
     mutate(&mut config);
-    Checkpoint::open(tempfile::tempdir().unwrap().path(), Some(config)).unwrap()
+    Checkpoint::default().with_config(config)
 }
 
 #[test]

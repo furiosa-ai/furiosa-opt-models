@@ -8,7 +8,7 @@ use super::{
     audio, cache, denoiser, flight::Flight, layout::Layout, pipeline, text, video, weights,
 };
 use crate::Error;
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::View;
 use crate::model::diffusion::{SharedDevice, block_on};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::{Chips, Condition, Latent, Patch, Width},
@@ -71,7 +71,7 @@ impl Pipeline {
     pub(crate) const CHIPS: usize = Chips::SIZE;
 
     /// Checks that this pipeline serves `source` and returns the prefix its tensors are read under.
-    pub(crate) fn match_checkpoint(source: &Checkpoint) -> Result<&'static str, Error> {
+    pub(crate) fn match_checkpoint(source: View<'_>) -> Result<&'static str, Error> {
         if source.config()["_class_name"].as_str() != Some("MiniMaxH3Pipeline") {
             return Err(Error::InvalidData {
                 name: "config.json:_class_name".into(),

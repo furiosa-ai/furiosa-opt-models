@@ -2,12 +2,9 @@
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Hbm, Storage, Tensor};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, HbmBuffer, Storage, Tensor};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
-use std::{
-    path::PathBuf,
-    process::{Command, Stdio},
-};
+use std::process::{Command, Stdio};
 
 const REPO: &str = "nvidia/Llama-3.1-8B-Instruct-NVFP4";
 const REVISION: &str = "bdb54e24298451af785c0ac63c1b485e9b7400a2";
@@ -40,13 +37,12 @@ fn checkpoint() -> Checkpoint {
         .output()
         .expect("hf downloads the pinned checkpoint");
     assert!(output.status.success());
-    let path: PathBuf = String::from_utf8(output.stdout).unwrap().trim().into();
-    let mut config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
-    config["quantization_config"]["quant_algo"] = "W4A16_NVFP4".into();
-    config["quantization_config"]["config_groups"]["group_0"]["input_activations"] =
-        serde_json::Value::Null;
-    Checkpoint::open(path, Some(config)).unwrap()
+    let path = String::from_utf8(output.stdout).unwrap();
+    let mut checkpoint = Checkpoint::from_dir(path.trim()).unwrap();
+    let declared = &mut checkpoint.config["quantization_config"];
+    declared["quant_algo"] = "W4A16_NVFP4".into();
+    declared["config_groups"]["group_0"]["input_activations"] = serde_json::Value::Null;
+    checkpoint
 }
 fn sequence(len: usize, cached: usize, blocks: &[u32], keep: Keep) -> Sequence {
     Sequence {
@@ -68,12 +64,12 @@ async fn batch(device: &mut Device, ids: &[i32], sequences: Vec<Sequence>) -> Ba
         .await
         .unwrap();
     Batch {
-        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![ids.len()], Dtype::I32).unwrap()),
+        input: Input::Ids(Tensor::<HbmBuffer>::new(buffer, vec![ids.len()], Dtype::I32).unwrap()),
         position: Position::Sequential,
         sequences,
     }
 }
-async fn tokens(device: &mut Device, buffer: Tensor<Hbm>) -> Vec<i32> {
+async fn tokens(device: &mut Device, buffer: Tensor<HbmBuffer>) -> Vec<i32> {
     let mut bytes = vec![0; buffer.buffer().size()];
     buffer
         .buffer()

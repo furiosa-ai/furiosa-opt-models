@@ -8,12 +8,7 @@ use serde_json::json;
 /// Decoder and encoder entry points refuse an H3 checkpoint as unsupported.
 #[test]
 fn refuses_h3_checkpoint() {
-    let empty = tempfile::tempdir().unwrap();
-    let source = Checkpoint::open(
-        empty.path(),
-        Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
-    )
-    .unwrap();
+    let source = Checkpoint::default().with_config(json!({"_class_name": "MiniMaxH3Pipeline"}));
     assert!(matches!(
         Decoder::<Storage>::open(&source, decoder::Options::new()),
         Err(Error::Unsupported { name, .. }) if name == "pipeline"
@@ -31,12 +26,7 @@ fn refuses_h3_checkpoint() {
 /// Checking H3 requires its component documents before loading any weights.
 #[test]
 fn requires_component_documents() {
-    let empty = tempfile::tempdir().unwrap();
-    let source = Checkpoint::open(
-        empty.path(),
-        Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
-    )
-    .unwrap();
+    let source = Checkpoint::default().with_config(json!({"_class_name": "MiniMaxH3Pipeline"}));
     match Diffusion::<Storage>::open(&source) {
         Err(Error::Missing(names)) => assert_eq!(names, ["model_index.json"]),
         Err(other) => panic!("expected missing component index, got {other:?}"),
@@ -175,7 +165,7 @@ fn checks_valid_documents() {
         }),
     );
 
-    let source = Checkpoint::open(root.path(), None).unwrap();
+    let source = Checkpoint::from_dir(root.path()).unwrap();
     let diffusion = Diffusion::<Storage>::open(&source).unwrap();
     assert_eq!(diffusion.config().chips, 4);
 }

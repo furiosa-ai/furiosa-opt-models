@@ -4,7 +4,7 @@ mod common;
 
 use furiosa_opt_models::{Decoder, Dtype, Storage, decoder};
 
-use common::Published;
+use common::{Published, zeroed};
 
 const QWEN3_8B: Published =
     Published::new("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218");
@@ -15,10 +15,10 @@ const QWEN3_8B_FP8: Published = Published::new(
     "6124ba90c39c8e2299ddd57f4b4f0df5845480c8",
 );
 
-/// Qwen3-8B opens from its declared header-only checkpoint as its size in BF16.
+/// Qwen3-8B opens from the headers of its checkpoint, zeros for values, as its size in BF16.
 #[test]
 fn qwen3_8b_loads_strictly() {
-    let checkpoint = QWEN3_8B.declared();
+    let checkpoint = zeroed(QWEN3_8B.declared());
     let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     assert_eq!(
         (model.config().size, model.config().precision),

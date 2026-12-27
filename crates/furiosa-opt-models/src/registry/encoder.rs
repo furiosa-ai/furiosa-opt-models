@@ -2,8 +2,8 @@
 
 use super::{Entry, ErasedEncoder, Implementation, Matcher, PREFIX};
 use crate::Error;
-use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::{kinds, refusal_load};
+use crate::checkpoint::{Checkpoint, View};
 use crate::model::encoder::{self, Clip, Image};
 use furiosa_opt_kernels::models::vision_language::gemma4_unified;
 use furiosa_opt_kernels::tensor::memory::Hbm;
@@ -38,7 +38,7 @@ impl Implementation {
     pub(crate) fn choose_encoder(
         name: &str,
         implementations: &'static [Self],
-        source: &Checkpoint,
+        source: View<'_>,
     ) -> Result<(&'static Self, &'static str), Error> {
         let encoders: Vec<&'static Self> = implementations
             .iter()
@@ -76,7 +76,7 @@ impl Implementation {
     }
 }
 
-fn gemma4_encoder(source: &Checkpoint) -> Result<&'static str, Error> {
+fn gemma4_encoder(source: View<'_>) -> Result<&'static str, Error> {
     if source.quantization().is_some() {
         return Err(Error::Unsupported {
             name: "quantization".into(),
@@ -99,9 +99,8 @@ mod tests {
     /// and a load that quantizes it.
     #[test]
     fn reads_a_config_of_its_widths() {
-        let empty = tempfile::tempdir().unwrap();
-        let config = |hidden: usize| {
-            let config = json!({
+        let config = |hidden: usize| -> Checkpoint {
+            Checkpoint::default().with_config(json!({
                 "model_type": "gemma4_unified",
                 "text_config": {"hidden_size": hidden},
                 "vision_config": {
@@ -109,17 +108,17 @@ mod tests {
                     "pooling_kernel_size": 3, "rms_norm_eps": 1e-6,
                 },
                 "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
-            });
-            Checkpoint::open(empty.path(), Some(config)).unwrap()
+            }))
         };
-        assert_eq!(gemma4_encoder(&config(3840)).unwrap(), "model");
-        let other = gemma4_encoder(&config(2560));
+        assert_eq!(gemma4_encoder(config(3840).view()).unwrap(), "model");
+        let other = gemma4_encoder(config(2560).view());
         assert!(
             matches!(&other, Err(Error::Unsupported { name, .. }) if name == "config.json"),
             "{other:?}"
         );
-        let quantized =
-            gemma4_encoder(&config(3840).quantized(Quantization::Fp8PerTensor).unwrap());
+        let served = config(3840);
+        let quantized = served.view().quantized(Quantization::Fp8PerTensor);
+        let quantized = gemma4_encoder(quantized.unwrap());
         assert!(
             matches!(&quantized, Err(Error::Unsupported { name, .. }) if name == "quantization"),
             "{quantized:?}"

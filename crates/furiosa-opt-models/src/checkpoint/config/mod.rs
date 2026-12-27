@@ -46,7 +46,7 @@ pub trait Family: Sized {
 
     /// Admit a checkpoint whose configuration parses as this family.
     fn admits(source: &Checkpoint) -> Result<(), Error> {
-        Self::parse(source.config()).map(drop).map_err(refusal_load)
+        Self::parse(&source.config).map(drop).map_err(refusal_load)
     }
 }
 

@@ -7,14 +7,15 @@ use std::mem;
 
 use furiosa_opt_std::prelude::{M, MaterializableScalar};
 
-use super::Checkpoint;
+use super::view::StoredEntry;
+use super::{Checkpoint, View};
 use crate::Error;
 use crate::tensor::{Dtype, Source, TensorView};
 
-/// One host-only traversal of a [`Checkpoint`]: where it is, what it read, which keys are tied,
-/// and whether absent leaves resolve to `None` (delta mode).
+/// One host-only traversal of a checkpoint's [`View`]: where it is, what it read, which keys are
+/// tied, and whether absent leaves resolve to `None` (delta mode).
 pub(crate) struct Loader<'a> {
-    source: &'a Checkpoint,
+    source: View<'a>,
     cursor: Cursor,
     ties: Ties,
     read: Vec<String>,
@@ -54,7 +55,7 @@ struct Strict {
 }
 
 impl Strict {
-    fn unexpected(self, source: &Checkpoint, read: &[String]) -> Vec<String> {
+    fn unexpected(self, source: View<'_>, read: &[String]) -> Vec<String> {
         let read: BTreeSet<&str> = read[self.start..].iter().map(String::as_str).collect();
         source
             .names()
@@ -70,7 +71,7 @@ impl Strict {
 
 impl<'a> Loader<'a> {
     /// A full strict loader at the root of `source`.
-    pub(crate) fn new(source: &'a Checkpoint) -> Self {
+    pub(crate) fn new(source: View<'a>) -> Self {
         Self {
             source,
             cursor: Cursor::default(),
@@ -83,14 +84,14 @@ impl<'a> Loader<'a> {
 
     /// A partial-delta loader at the root of `source`, where absent leaves resolve to `None`
     /// while unread keys remain strictly rejected.
-    pub(crate) fn delta(source: &'a Checkpoint) -> Self {
+    pub(crate) fn delta(source: View<'a>) -> Self {
         Self {
             optional: true,
             ..Self::new(source)
         }
     }
 
-    pub(crate) fn source(&self) -> &'a Checkpoint {
+    pub(crate) fn source(&self) -> View<'a> {
         self.source
     }
 
@@ -310,7 +311,15 @@ impl<'a> Loader<'a> {
     /// The tensor at the current name and that name; recorded as read, `Missing` under it.
     pub(crate) fn tensor(&mut self) -> Result<(String, TensorView<'a>), Error> {
         let source = self.source;
-        self.find(|name| source.get(name))
+        let (name, entry) = self.find(|name| source.entry(name))?;
+        let view = entry.view(&name)?;
+        Ok((name, view))
+    }
+
+    /// A handle to `name`, whose header this loader found, for a leaf that reads its values later.
+    pub(crate) fn stored(&self, name: &str) -> Box<dyn StoredEntry> {
+        let entry = self.source.entry(name);
+        entry.expect("header found this tensor").share()
     }
 
     /// The dtype and shape of the tensor at the current name, read without its values.
@@ -384,16 +393,16 @@ impl<'a> Loader<'a> {
             .expect("a tied field reads below its target");
         let copy = Self::join(&[own.clone(), rest.trim_start_matches('.').into()]);
         self.read(&name);
-        let Some(stored) = self.source.stored(&copy) else {
+        let source = self.source;
+        let Some(stored) = source.entry(&copy) else {
             return Ok(());
         };
         self.read(&copy);
-        let source = self.source;
-        let (target_name, target_tensor) = self.find(|n| source.stored(n))?;
-        let matches = stored.dtype() == target_tensor.dtype()
-            && stored.shape() == target_tensor.shape()
-            && match (stored.bytes(), target_tensor.bytes()) {
-                (Some(a), Some(b)) => a == b,
+        let (target_name, target) = self.find(|n| source.entry(n))?;
+        let matches = stored.meta() == target.meta()
+            && match (stored.view(&copy), target.view(&target_name)) {
+                (Ok(a), Ok(b)) => a.data() == b.data(),
+                // Headers hold no values to compare.
                 _ => true,
             };
         match matches {
@@ -490,39 +499,51 @@ impl<'a> Loader<'a> {
 #[cfg(test)]
 mod tests {
     use super::Loader;
+    use crate::Error;
     use crate::checkpoint::{Checkpoint, Load};
-    use crate::tensor::Source;
+    use crate::tensor::{Source, TensorMeta};
+    use furiosa_opt_kernels::ops::attention::full::head::Replicated;
+    use furiosa_opt_std::prelude::*;
     use serde_json::json;
+
+    axes![Head = 4];
+    type Leaf = Source<bf16, m![1], Replicated<Head>>;
+
+    /// The headers of a folder whose one file holds the header of `weight` and no values.
+    fn headers(dtype: &str, shape: &[usize], bytes: usize) -> Checkpoint<TensorMeta> {
+        let folder = tempfile::tempdir().unwrap();
+        let header = serde_json::to_vec(&json!({
+            "weight": {"dtype": dtype, "shape": shape, "data_offsets": [0, bytes]},
+        }))
+        .unwrap();
+        let length = u64::try_from(header.len()).unwrap().to_le_bytes();
+        std::fs::write(
+            folder.path().join("model.safetensors"),
+            [&length[..], &header].concat(),
+        )
+        .unwrap();
+        Checkpoint::headers(folder.path()).unwrap()
+    }
+
+    fn load(checkpoint: &Checkpoint<TensorMeta>) -> Result<Leaf, Error> {
+        Loader::new(checkpoint.view()).strict(|l| l.field("weight", "weight", Leaf::load))
+    }
 
     /// Stage-1 header parsing refuses a non-float dtype or a wrong shape without reading values.
     #[test]
-    fn rejects_invalid_declared_headers() {
-        use crate::Error;
-        use furiosa_opt_kernels::ops::attention::full::head::Replicated;
-        use furiosa_opt_std::prelude::*;
-
-        axes![Head = 4];
-        type Leaf = Source<bf16, m![1], Replicated<Head>>;
+    fn rejects_invalid_headers() {
         for (dtype, shape, bytes) in [("U8", vec![4], 4), ("BF16", vec![2, 2], 8)] {
-            let folder = tempfile::tempdir().unwrap();
-            std::fs::write(folder.path().join("config.json"), b"{}").unwrap();
-            let header = serde_json::to_vec(&json!({
-                "weight": {"dtype": dtype, "shape": shape, "data_offsets": [0, bytes]},
-            }))
-            .unwrap();
-            let length = u64::try_from(header.len()).unwrap().to_le_bytes();
-            std::fs::write(
-                folder.path().join("model.safetensors"),
-                [&length[..], &header].concat(),
-            )
-            .unwrap();
-            let checkpoint = Checkpoint::declared(folder.path()).unwrap();
-            let result = Loader::new(&checkpoint)
-                .strict(|loader| loader.field("weight", "weight", Leaf::load));
             assert!(matches!(
-                result,
+                load(&headers(dtype, &shape, bytes)),
                 Err(Error::InvalidData { name, .. }) if name == "weight"
             ));
         }
+    }
+
+    /// A header parses as its leaf, whose values are refused when read.
+    #[test]
+    fn refuses_values_of_a_header() {
+        let leaf = load(&headers("BF16", &[4], 8)).unwrap();
+        assert!(matches!(leaf.read(), Err(Error::InvalidInput(_))));
     }
 }

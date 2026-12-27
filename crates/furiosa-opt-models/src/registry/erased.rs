@@ -2,8 +2,7 @@
 
 use std::pin::Pin;
 
-use furiosa_opt_kernels::tensor::memory::Hbm;
-use furiosa_opt_std::prelude::Device;
+use furiosa_opt_std::prelude::{Device, HbmBuffer};
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
@@ -36,7 +35,7 @@ pub(crate) trait Decoder: Send + Sync {
         device: &'a mut Device,
         cache: &'a Cache,
         batch: &'a Batch,
-    ) -> Pin<Box<dyn Future<Output = Result<Tensor<Hbm>, Error>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Tensor<HbmBuffer>, Error>> + Send + 'a>>;
 }
 
 pub(crate) trait Encoder<I>: Send + Sync {
@@ -60,5 +59,5 @@ pub(crate) trait Encoder<I>: Send + Sync {
         &'a self,
         device: &'a mut Device,
         inputs: &'a [I],
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<Hbm>>, Error>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<HbmBuffer>>, Error>> + Send + 'a>>;
 }

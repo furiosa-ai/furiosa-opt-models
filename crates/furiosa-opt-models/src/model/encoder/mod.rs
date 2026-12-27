@@ -128,7 +128,7 @@ impl<I> Encoder<I, Hbm> {
         &self,
         device: &mut Device,
         inputs: &[I],
-    ) -> Result<Vec<Tensor<Hbm>>, Error> {
+    ) -> Result<Vec<Tensor<HbmBuffer>>, Error> {
         self.backend.embed(device, inputs).await
     }
 }
@@ -208,9 +208,10 @@ fn open<I>(
         .as_deref()
         .map(registry::listed_architecture)
         .transpose()?;
-    let (architecture, implementations) = registry::resolve_architecture(checkpoint, named)?;
+    let source = checkpoint.view();
+    let (architecture, implementations) = registry::resolve_architecture(source, named)?;
     let (implementation, scope) =
-        Implementation::choose_encoder(architecture, implementations, checkpoint)?;
+        Implementation::choose_encoder(architecture, implementations, source)?;
     let chips = implementation.chips();
     if asked.is_some_and(|asked| asked.get() != chips) {
         return Err(Error::Unsupported {
@@ -314,24 +315,19 @@ mod tests {
         assert_handle_traits::<Image>();
         assert_handle_traits::<Clip>();
 
-        let empty = tempfile::tempdir().unwrap();
-        let checkpoint = Checkpoint::open(
-            empty.path(),
-            Some(json!({
-                "model_type": "gemma4_unified",
-                "text_config": {"hidden_size": 3840},
-                "vision_config": {
-                    "mm_embed_dim": 3840,
-                    "mm_posemb_size": 1120,
-                    "patch_size": 16,
-                    "pooling_kernel_size": 3,
-                    "rms_norm_eps": 1e-6,
-                },
-                "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
-                "architectures": ["Gemma4UnifiedForConditionalGeneration"],
-            })),
-        )
-        .unwrap();
+        let checkpoint = Checkpoint::default().with_config(json!({
+            "model_type": "gemma4_unified",
+            "text_config": {"hidden_size": 3840},
+            "vision_config": {
+                "mm_embed_dim": 3840,
+                "mm_posemb_size": 1120,
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "rms_norm_eps": 1e-6,
+            },
+            "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
+            "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+        }));
 
         let vision_config = Config {
             chips: 1,
@@ -366,7 +362,7 @@ mod tests {
         ));
         let two_chips = Options::new().chips(2);
         let qwen = Options::new().architecture("Qwen3ForCausalLM");
-        let missing_arch = Checkpoint::open(empty.path(), Some(json!({}))).unwrap();
+        let missing_arch = Checkpoint::default().with_config(json!({}));
         assert!(matches!(
             Vision::<Storage>::open(&checkpoint, two_chips.clone()),
             Err(Error::Unsupported { name, .. }) if name == "chips"

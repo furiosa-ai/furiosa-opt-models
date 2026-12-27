@@ -13,7 +13,7 @@ use furiosa_opt_std::prelude::{
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
-use super::{Checkpoint, Loader};
+use super::{Checkpoint, Loader, View};
 use crate::Error;
 use crate::tensor::{Dtype, Source, TensorView, dtype};
 
@@ -24,6 +24,48 @@ struct Run {
     dst: usize,
     src: usize,
     len: usize,
+}
+
+impl View<'_> {
+    /// Prepares an owned host tensor laid out as `E` from the tensor or config at `loader`'s
+    /// current position, without touching a device.
+    pub(crate) fn host<D: MaterializableScalar, S: M, E: M>(
+        &self,
+        loader: &mut Loader<'_>,
+    ) -> Result<HostTensor<D, E>, Error> {
+        if let Some(key) = loader.config_key().map(str::to_owned) {
+            let (name, value) = loader.config_number(&key)?;
+            return Checkpoint::config_host::<D, S, E>(value, &name);
+        }
+        let (name, view) = loader.tensor()?;
+        Checkpoint::value::<D, S, E>(&view, &name)
+    }
+
+    /// Validates the header at `loader`'s current position without copying bytes and returns a
+    /// lazy [`Source`] that packs into `m![{ C }, { S }]` when materialized in Stage 2.
+    pub(crate) fn source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
+        &self,
+        loader: &mut Loader<'_>,
+    ) -> Result<Source<D, C, S>, Error> {
+        if let Some(key) = loader.config_key().map(str::to_owned) {
+            let (name, value) = loader.config_number(&key)?;
+            let shape: Vec<usize> = Checkpoint::stored_axes(&S::to_value())
+                .iter()
+                .map(|axis| axis.size)
+                .collect();
+            Checkpoint::admit::<D, S, m![{ C }, { S }]>(Dtype::F32, &shape, &name)?;
+            return Ok(Source::new(move || {
+                Checkpoint::config_host::<D, S, m![{ C }, { S }]>(value, &name)
+            }));
+        }
+        let (name, (dtype, shape)) = loader.header()?;
+        Checkpoint::admit::<D, S, m![{ C }, { S }]>(dtype, shape, &name)?;
+        let stored = loader.stored(&name);
+        Ok(Source::new(move || {
+            let view = stored.view(&name)?;
+            Checkpoint::value::<D, S, m![{ C }, { S }]>(&view, &name)
+        }))
+    }
 }
 
 impl Checkpoint {
@@ -55,58 +97,6 @@ impl Checkpoint {
                 reason: format!("stored as {dtype}, the leaf holds BF16"),
             }),
         }
-    }
-
-    /// Prepares an owned host tensor laid out as `E` from the tensor or config at `loader`'s
-    /// current position, without touching a device.
-    pub(crate) fn host<D: MaterializableScalar, S: M, E: M>(
-        &self,
-        loader: &mut Loader<'_>,
-    ) -> Result<HostTensor<D, E>, Error> {
-        if let Some(key) = loader.config_key().map(str::to_owned) {
-            let (name, value) = loader.config_number(&key)?;
-            return Self::config_host::<D, S, E>(value, &name);
-        }
-        let (name, view) = loader.tensor()?;
-        Self::value::<D, S, E>(&view, &name)
-    }
-
-    /// Validates the header at `loader`'s current position without copying bytes and returns a
-    /// lazy [`Source`] that packs into `m![{ C }, { S }]` when materialized in Stage 2.
-    pub(crate) fn source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &self,
-        loader: &mut Loader<'_>,
-    ) -> Result<Source<D, C, S>, Error> {
-        if let Some(key) = loader.config_key().map(str::to_owned) {
-            let (name, value) = loader.config_number(&key)?;
-            let shape: Vec<usize> = Self::stored_axes(&S::to_value())
-                .iter()
-                .map(|axis| axis.size)
-                .collect();
-            Self::admit::<D, S, m![{ C }, { S }]>(Dtype::F32, &shape, &name)?;
-            return Ok(Source::new(move || {
-                Self::config_host::<D, S, m![{ C }, { S }]>(value, &name)
-            }));
-        }
-        let (name, (dtype, shape)) = loader.header()?;
-        Self::admit::<D, S, m![{ C }, { S }]>(dtype, shape, &name)?;
-        let stored = self.tensor(&name).expect("header found this tensor");
-        Ok(Source::new(move || {
-            let view = stored.view(&name);
-            Self::value::<D, S, m![{ C }, { S }]>(&view, &name)
-        }))
-    }
-
-    /// Validates the leaf at `loader`'s position against `E` without reading tensor values.
-    pub(crate) fn check<D: MaterializableScalar, S: M, E: M>(
-        &self,
-        loader: &mut Loader<'_>,
-    ) -> Result<(), Error> {
-        if loader.config_key().is_some() {
-            return self.host::<D, S, E>(loader).map(drop);
-        }
-        let (name, (dtype, shape)) = loader.header()?;
-        Self::admit::<D, S, E>(dtype, shape, &name).map(drop)
     }
 
     fn config_host<D: MaterializableScalar, S: M, E: M>(

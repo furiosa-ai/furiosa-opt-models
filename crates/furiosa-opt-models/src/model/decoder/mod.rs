@@ -31,7 +31,7 @@ use adapters::Binding;
 pub(crate) use batch::{Plan, Rows};
 
 use crate::Error;
-use crate::checkpoint::{self, Checkpoint, Load, Transfer};
+use crate::checkpoint::{self, Checkpoint, Load, Transfer, View};
 use crate::model::{HbmWeights, forward};
 use crate::registry::{self, ErasedDecoder, Implementation};
 use crate::tensor::{Delta, Dtype, Host, Lazy, Staged, Storage, Tensor, alias, dtype};
@@ -118,19 +118,19 @@ pub struct Config {
 #[derive(Clone, Debug)]
 pub struct Override {
     pub offset: usize,
-    pub rows: Tensor<Hbm>,
+    pub rows: Tensor<HbmBuffer>,
 }
 
 /// Flat batch input: token IDs, token IDs with multimodal overrides, or raw embeddings.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Input {
-    Ids(Tensor<Hbm>),
+    Ids(Tensor<HbmBuffer>),
     Mixed {
-        ids: Tensor<Hbm>,
+        ids: Tensor<HbmBuffer>,
         overrides: Vec<Override>,
     },
-    Embeds(Tensor<Hbm>),
+    Embeds(Tensor<HbmBuffer>),
 }
 
 /// Flat position specification across a batch's appended tokens.
@@ -139,7 +139,7 @@ pub enum Input {
 pub enum Position {
     #[default]
     Sequential,
-    Explicit(Tensor<Hbm>),
+    Explicit(Tensor<HbmBuffer>),
 }
 
 /// Attention visibility mask for a sequence's appended rows.
@@ -150,7 +150,7 @@ pub enum Mask {
     Causal,
     Full,
     Spans(Vec<Range<usize>>),
-    Custom(Tensor<Hbm>),
+    Custom(Tensor<HbmBuffer>),
 }
 
 /// Cached sequence history: previously written token count and per-group cache slots.
@@ -179,7 +179,7 @@ pub struct Batch {
 }
 
 /// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
-impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor<Hbm> {
+impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor<HbmBuffer> {
     type Error = Error;
 
     fn try_from(rows: Rows<T, Row>) -> Result<Self, Error> {
@@ -187,7 +187,7 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor<Hbm> {
             1 => vec![rows.len()],
             width => vec![rows.len(), width],
         };
-        Tensor::<Hbm>::new(rows.into_buffer(), shape, dtype::<T>()?)
+        Tensor::<HbmBuffer>::new(rows.into_buffer(), shape, dtype::<T>()?)
     }
 }
 
@@ -347,7 +347,7 @@ where
         device: &'a mut Device,
         cache: &'a Cache,
         batch: &'a Batch,
-    ) -> Pin<Box<dyn Future<Output = Result<Tensor<Hbm>, Error>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Tensor<HbmBuffer>, Error>> + Send + 'a>> {
         let DecoderState::Hbm(weights) = &self.state else {
             unreachable!("HBM memory holds loaded weights");
         };
@@ -363,7 +363,7 @@ where
                 CacheBlocks::<KvHeads, Head>::from_buffers(layers).map_err(Error::from)
             })?;
             let rows = decoder.call(device, &mut blocks, plan, tiling).await?;
-            Tensor::<Hbm>::try_from(rows)
+            Tensor::<HbmBuffer>::try_from(rows)
         })
     }
 }
@@ -455,8 +455,8 @@ fn checked_labels(name: &str, count: usize) -> Result<usize, Error> {
     Ok(count)
 }
 
-fn explicit_labels(checkpoint: &Checkpoint, scope: &str) -> Result<Option<(String, usize)>, Error> {
-    let config = checkpoint.config();
+fn explicit_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usize)>, Error> {
+    let config = source.config();
     let invalid = |name: &str, reason: String| Error::InvalidData {
         name: name.into(),
         reason,
@@ -493,11 +493,11 @@ fn explicit_labels(checkpoint: &Checkpoint, scope: &str) -> Result<Option<(Strin
         "" => "score.weight".to_owned(),
         prefix => format!("{prefix}.score.weight"),
     };
-    if let Some(weight) = checkpoint.tensor(&weight_name) {
-        let &[rows, _] = weight.shape() else {
+    if let Some((_, shape)) = source.header(&weight_name) {
+        let &[rows, _] = shape else {
             return Err(invalid(
                 &weight_name,
-                format!("shape {:?}, expected 2D score weight", weight.shape()),
+                format!("shape {shape:?}, expected 2D score weight"),
             ));
         };
         return Ok(Some((weight_name, rows)));
@@ -505,9 +505,9 @@ fn explicit_labels(checkpoint: &Checkpoint, scope: &str) -> Result<Option<(Strin
     Ok(None)
 }
 
-fn score_labels(checkpoint: &Checkpoint, scope: &str) -> Result<usize, Error> {
-    let config = checkpoint.config();
-    let (name, count) = match explicit_labels(checkpoint, scope)? {
+fn score_labels(source: View<'_>, scope: &str) -> Result<usize, Error> {
+    let config = source.config();
+    let (name, count) = match explicit_labels(source, scope)? {
         Some(found) => found,
         None => match config.get("num_labels") {
             Some(value) if !value.is_null() => {
@@ -654,7 +654,7 @@ impl<M> Decoder<M> {
         let Some(current) = self.config.num_labels else {
             return Ok(None);
         };
-        let Some((name, count)) = explicit_labels(delta, self.scope)? else {
+        let Some((name, count)) = explicit_labels(delta.view(), self.scope)? else {
             return Ok(Some(current));
         };
         checked_labels(&name, count).map(Some)
@@ -729,7 +729,7 @@ impl Decoder<Hbm> {
         device: &mut Device,
         cache: &Cache,
         batch: &Batch,
-    ) -> Result<Tensor<Hbm>, Error> {
+    ) -> Result<Tensor<HbmBuffer>, Error> {
         self.backend.forward(device, cache, batch).await
     }
 }
@@ -1221,7 +1221,7 @@ mod tests {
             let ids = HbmBuffer::alloc(&device, total * size_of::<i32>())
                 .map_err(Error::device("decoder"))?;
             let batch = Batch {
-                input: Input::Ids(Tensor::<Hbm>::new(ids, vec![total], Dtype::I32)?),
+                input: Input::Ids(Tensor::<HbmBuffer>::new(ids, vec![total], Dtype::I32)?),
                 position: Position::Sequential,
                 sequences,
             };
@@ -1244,28 +1244,23 @@ mod tests {
     /// from config alone without opening a device.
     #[test]
     fn constructs_stateless_decoder_without_a_device() {
-        let empty = tempfile::tempdir().unwrap();
-        let checkpoint = Checkpoint::open(
-            empty.path(),
-            Some(serde_json::json!({
-                "architectures": ["Qwen3ForCausalLM"],
-                "hidden_size": 1024,
-                "intermediate_size": 3072,
-                "num_hidden_layers": 28,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 8,
-                "head_dim": 128,
-                "vocab_size": 151936,
-                "rms_norm_eps": 1e-6,
-                "max_position_embeddings": 40960,
-                "rope_scaling": null,
-                "rope_theta": 1000000,
-                "tie_word_embeddings": true,
-                "use_sliding_window": false,
-                "attention_bias": false,
-            })),
-        )
-        .unwrap();
+        let checkpoint = Checkpoint::default().with_config(serde_json::json!({
+            "architectures": ["Qwen3ForCausalLM"],
+            "hidden_size": 1024,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "vocab_size": 151936,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 40960,
+            "rope_scaling": null,
+            "rope_theta": 1000000,
+            "tie_word_embeddings": true,
+            "use_sliding_window": false,
+            "attention_bias": false,
+        }));
 
         let decoder = Decoder::<Storage>::open(&checkpoint, Options::new()).unwrap();
         assert_eq!(decoder.config().architecture, "Qwen3ForCausalLM");
@@ -1278,11 +1273,8 @@ mod tests {
         assert!(decoder.adapters().is_some());
         assert_eq!(decoder.config().limits.cache.groups[0].layers, 0..28);
 
-        let peft = Checkpoint::open(
-            empty.path(),
-            Some(serde_json::json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8})),
-        )
-        .unwrap();
+        let peft = Checkpoint::default()
+            .with_config(serde_json::json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8}));
         assert!(decoder.open_adapter(&peft).is_ok());
 
         let quantized = Decoder::<Storage>::open(
@@ -1330,28 +1322,23 @@ mod tests {
     /// `Decoder::config` reports the compiled topology and the adapters each tiling serves.
     #[test]
     fn reports_decoder_config() {
-        let empty = tempfile::tempdir().unwrap();
-        let checkpoint = Checkpoint::open(
-            empty.path(),
-            Some(serde_json::json!({
-                "architectures": ["Qwen3ForCausalLM"],
-                "hidden_size": 1024,
-                "intermediate_size": 3072,
-                "num_hidden_layers": 28,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 8,
-                "head_dim": 128,
-                "vocab_size": 151936,
-                "rms_norm_eps": 1e-6,
-                "max_position_embeddings": 40960,
-                "rope_scaling": null,
-                "rope_theta": 1000000,
-                "tie_word_embeddings": true,
-                "use_sliding_window": false,
-                "attention_bias": false,
-            })),
-        )
-        .unwrap();
+        let checkpoint = Checkpoint::default().with_config(serde_json::json!({
+            "architectures": ["Qwen3ForCausalLM"],
+            "hidden_size": 1024,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "vocab_size": 151936,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 40960,
+            "rope_scaling": null,
+            "rope_theta": 1000000,
+            "tie_word_embeddings": true,
+            "use_sliding_window": false,
+            "attention_bias": false,
+        }));
 
         let decoder = Decoder::<Storage>::open(&checkpoint, Options::new()).unwrap();
         let config = decoder.config();
@@ -1418,7 +1405,8 @@ mod tests {
                 _: &'a mut Device,
                 _: &'a Cache,
                 _: &'a Batch,
-            ) -> Pin<Box<dyn Future<Output = Result<Tensor<Hbm>, Error>> + Send + 'a>> {
+            ) -> Pin<Box<dyn Future<Output = Result<Tensor<HbmBuffer>, Error>> + Send + 'a>>
+            {
                 unreachable!("no call is launched")
             }
         }
@@ -1441,15 +1429,8 @@ mod tests {
             _memory: PhantomData,
         };
         let labels = COLUMNS + 1;
-        let mut delta = Checkpoint::default();
-        delta
-            .insert(
-                "score.weight",
-                Dtype::Bf16,
-                &[labels, 1],
-                vec![0; labels * 2],
-            )
-            .unwrap();
+        let score = Tensor::from_bytes(Dtype::Bf16, vec![labels, 1], vec![0; labels * 2]).unwrap();
+        let delta = Checkpoint::from_tensors([("score.weight".to_owned(), score)].into());
         assert!(matches!(
             decoder.overwrite(&mut device, &delta),
             Err(Error::Unsupported { name, .. }) if name == "score.weight"
@@ -1485,12 +1466,14 @@ mod tests {
     #[test]
     fn a_refused_delta_does_not_poison_hbm_weights() -> Result<(), Error> {
         let checkpoint = |tensors: &[(&str, usize)]| {
-            let mut checkpoint = Checkpoint::default();
-            for &(name, len) in tensors {
+            let tensors = tensors.iter().map(|&(name, len)| {
                 let bytes = vec![0; len * size_of::<f32>()];
-                checkpoint.insert(name, Dtype::F32, &[len], bytes)?;
-            }
-            Ok::<_, Error>(checkpoint)
+                let stored = Tensor::from_bytes(Dtype::F32, vec![len], bytes)?;
+                Ok((name.to_owned(), stored))
+            });
+            Ok::<_, Error>(Checkpoint::from_tensors(
+                tensors.collect::<Result<_, Error>>()?,
+            ))
         };
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let valid = checkpoint(&[("weight", Width::SIZE)])?;
@@ -1518,15 +1501,16 @@ mod tests {
     #[test]
     fn clones_flat_batch() -> Result<(), Error> {
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let make = |bytes: usize, shape: Vec<usize>, dtype: Dtype| -> Result<Tensor<Hbm>, Error> {
-            Tensor::<Hbm>::new(
-                HbmBuffer::alloc(&device, bytes).map_err(Error::device("decoder"))?,
-                shape,
-                dtype,
-            )
-        };
+        let make =
+            |bytes: usize, shape: Vec<usize>, dtype: Dtype| -> Result<Tensor<HbmBuffer>, Error> {
+                Tensor::<HbmBuffer>::new(
+                    HbmBuffer::alloc(&device, bytes).map_err(Error::device("decoder"))?,
+                    shape,
+                    dtype,
+                )
+            };
 
-        let host_tensor = Tensor::<Host>::new(
+        let host_tensor = Tensor::<Arc<HostBuffer>>::new(
             Arc::new(HostBuffer::from(vec![0u8; 16])),
             vec![4],
             Dtype::I32,
@@ -1638,7 +1622,7 @@ mod tests {
             adapters: SLOTS,
         };
         let cache = Cache::new(&device, &limits.cache, 4)?;
-        let host_ids = Tensor::<Host>::new(
+        let host_ids = Tensor::<Arc<HostBuffer>>::new(
             Arc::new(HostBuffer::from(vec![0u8; 24])),
             vec![6],
             Dtype::I32,
@@ -1715,8 +1699,8 @@ mod tests {
                    bytes: usize,
                    shape: Vec<usize>,
                    dtype: Dtype|
-         -> Result<Tensor<Hbm>, Error> {
-            Tensor::<Hbm>::new(
+         -> Result<Tensor<HbmBuffer>, Error> {
+            Tensor::<HbmBuffer>::new(
                 HbmBuffer::alloc(device, bytes).map_err(Error::device("decoder"))?,
                 shape,
                 dtype,
@@ -1881,13 +1865,16 @@ mod tests {
             fn i32_bytes(values: &[i32]) -> Vec<u8> {
                 values.iter().flat_map(|v| v.to_le_bytes()).collect()
             }
-            async fn upload_i32(device: &mut Device, values: &[i32]) -> Result<Tensor<Hbm>, Error> {
+            async fn upload_i32(
+                device: &mut Device,
+                values: &[i32],
+            ) -> Result<Tensor<HbmBuffer>, Error> {
                 let host = HostBuffer::from(i32_bytes(values));
                 let buffer = host
                     .to_hbm(&mut device.pdma)
                     .await
                     .map_err(Error::device("decoder"))?;
-                Tensor::<Hbm>::new(buffer, vec![values.len()], Dtype::I32)
+                Tensor::<HbmBuffer>::new(buffer, vec![values.len()], Dtype::I32)
             }
             async fn read_i32(device: &mut Device, buffer: &HbmBuffer) -> Result<Vec<i32>, Error> {
                 let mut host = vec![0u8; buffer.size()];
@@ -1917,7 +1904,7 @@ mod tests {
             let base_ids = upload_i32(&mut device, &[10, 20, 30, 40, 50, 60]).await?;
             let patch = upload_i32(&mut device, &[91, 92, 93]).await?;
             let embed_buf = HbmBuffer::alloc(&device, 64).map_err(Error::device("decoder"))?;
-            let embed = Tensor::<Hbm>::new(embed_buf, vec![2, 16], Dtype::Bf16)?;
+            let embed = Tensor::<HbmBuffer>::new(embed_buf, vec![2, 16], Dtype::Bf16)?;
 
             let mixed_hbm = Batch {
                 input: Input::Mixed {
@@ -1965,7 +1952,7 @@ mod tests {
                 Err(Error::Unsupported { .. })
             ));
 
-            let host_ids = Tensor::<Host>::new(
+            let host_ids = Tensor::<Arc<HostBuffer>>::new(
                 Arc::new(HostBuffer::from(i32_bytes(&[1, 2, 3, 4]))),
                 vec![4],
                 Dtype::I32,
@@ -2002,7 +1989,7 @@ mod tests {
             let bad_cases = [
                 Override {
                     offset: 0,
-                    rows: Tensor::<Hbm>::new(
+                    rows: Tensor::<HbmBuffer>::new(
                         HbmBuffer::alloc(&device, 16).map_err(Error::device("decoder"))?,
                         vec![2, 2],
                         Dtype::I32,
@@ -2010,7 +1997,7 @@ mod tests {
                 },
                 Override {
                     offset: 0,
-                    rows: Tensor::<Hbm>::new(
+                    rows: Tensor::<HbmBuffer>::new(
                         HbmBuffer::alloc(&device, 4)
                             .and_then(|buffer| buffer.alias(..0))
                             .map_err(Error::device("decoder"))?,
@@ -2024,7 +2011,7 @@ mod tests {
                 },
                 Override {
                     offset: 0,
-                    rows: Tensor::<Hbm>::new(
+                    rows: Tensor::<HbmBuffer>::new(
                         HbmBuffer::alloc(&device, 8).map_err(Error::device("decoder"))?,
                         vec![2],
                         Dtype::F32,
@@ -2032,7 +2019,7 @@ mod tests {
                 },
                 Override {
                     offset: 0,
-                    rows: Tensor::<Hbm>::new(
+                    rows: Tensor::<HbmBuffer>::new(
                         HbmBuffer::alloc(&device, 4).map_err(Error::device("decoder"))?,
                         vec![2],
                         Dtype::Bf16,

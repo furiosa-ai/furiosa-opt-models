@@ -8,7 +8,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 /// The tensors of a checkpoint directory, mapped or read into host memory, and the config of its
 /// model.
@@ -33,17 +35,21 @@ impl Checkpoint {
         #[gen_stub(override_type(type_repr = "dict[str, typing.Any] | None", imports = ("typing",)))]
         config: Option<&Bound<'_, PyAny>>,
     ) -> Result<Self, Error> {
-        // Python's `json` spells an infinite float as a bare `Infinity`, as the reader expects.
-        let config: Option<String> = match config {
-            Some(config) => py
-                .import("json")?
-                .call_method1("dumps", (config,))?
-                .extract()?,
-            None => None,
+        let Some(config) = config else {
+            let mapped = py.detach(|| models::Checkpoint::from_dir(&path))?;
+            // A directory without a config opens with a null one, and here that is a missing file.
+            if mapped.config.is_null() {
+                std::fs::metadata(path.join("config.json"))?;
+            }
+            return Ok(Self(mapped));
         };
-        let config = config.as_deref().map(str::as_bytes);
-        let opened = py.detach(|| models::Checkpoint::open_with_json(path, config));
-        Ok(Self(opened?))
+        let json: String = py
+            .import("json")?
+            .call_method1("dumps", (config,))?
+            .extract()?;
+        let config = parse_config(&json)?;
+        let mapped = py.detach(|| models::Checkpoint::from_dir(path))?;
+        Ok(Self(mapped.with_config(config)))
     }
 
     /// Build an in-memory checkpoint from named `Tensor[Storage]` entries, with no config.
@@ -70,13 +76,13 @@ impl Checkpoint {
 
     /// This checkpoint with every tensor copied into host memory, where neither the page cache's
     /// eviction nor a later change to its files reaches them.
-    fn read(&self, py: Python<'_>) -> Result<Self, Error> {
-        Ok(Self(py.detach(|| self.0.read())?))
+    fn read(&self, py: Python<'_>) -> Self {
+        Self(py.detach(|| self.0.clone().map(|tensor| tensor.detach())))
     }
 
     /// Tensor names in the checkpoint, in order.
     fn keys(&self) -> Vec<String> {
-        self.0.names().map(str::to_owned).collect()
+        self.0.tensors.keys().cloned().collect()
     }
 
     /// Stored tensor named `name`.
@@ -85,11 +91,34 @@ impl Checkpoint {
     ///     KeyError: `name` is not present in the checkpoint.
     #[gen_stub(override_return_type(type_repr = "Tensor[Storage]"))]
     fn __getitem__(&self, name: &str) -> PyResult<Tensor> {
-        self.0
-            .tensor(name)
+        let stored = self.0.tensors.get(name).cloned();
+        stored
             .map(Tensor::from_storage)
             .ok_or_else(|| PyKeyError::new_err(name.to_owned()))
     }
+}
+
+/// `json`, as Python's `json.dumps` writes it, parsed as a config. Python spells an infinite float
+/// as a bare `Infinity`, which JSON lacks; `1e9999` overflows to the same float.
+fn parse_config<C: FromStr<Err: Display>>(json: &str) -> Result<C, Error> {
+    let mut quoted = false;
+    let normalized: String = json
+        .split_inclusive('"')
+        .map(|part| {
+            let body = part.trim_end_matches('"');
+            let escapes = body.len() - body.trim_end_matches('\\').len();
+            let text = match quoted {
+                true => part.to_owned(),
+                false => part.replace("Infinity", "1e9999"),
+            };
+            quoted = !quoted || escapes % 2 == 1;
+            text
+        })
+        .collect();
+    normalized.parse::<C>().map_err(|error| {
+        let (name, reason) = ("config".into(), error.to_string());
+        models::Error::InvalidData { name, reason }.into()
+    })
 }
 
 #[cfg(test)]
@@ -141,8 +170,17 @@ with tempfile.TemporaryDirectory() as tmp:
     (pathlib.Path(tmp) / 'model.safetensors').write_bytes(
         struct.pack('<Q', len(header)) + header + struct.pack('<2f', 1.0, 2.0)
     )
+    try:
+        Checkpoint(tmp)
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError('a directory without a config must raise FileNotFoundError')
+    # A bare infinity is a number, and one inside a string stays, past an escaped quote too.
+    Checkpoint(tmp, {'a': 'x\" Infinity', 'b': float('inf'), 'c': [-float('inf')]})
     (pathlib.Path(tmp) / 'config.json').write_text('{}')
     source = Checkpoint(tmp)
+    assert source.read()['w'].to_host().numpy().tobytes() == struct.pack('<2f', 1.0, 2.0)
     rebuilt = Checkpoint.from_tensors({'a': source['w']})
     assert rebuilt.keys() == ['a']
     assert rebuilt['a'].shape == [2] and rebuilt['a'].dtype == 'float32'

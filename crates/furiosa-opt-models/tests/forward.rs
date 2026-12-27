@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Hbm, Storage, Tensor};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, HbmBuffer, Storage, Tensor};
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
 use tracing::Instrument;
 
@@ -48,7 +48,7 @@ forward! {
 /// One call of each case the workloads reach on the decoder that the checkpoint of hub `repo` at
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
-    let checkpoint = Checkpoint::open(snapshot((repo, revision)), None).unwrap();
+    let checkpoint = Checkpoint::from_dir(snapshot((repo, revision))).unwrap();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
     let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
         .unwrap()
@@ -102,7 +102,9 @@ fn measure((repo, revision): (&str, &str)) {
             let total = count * tokens;
             let buffer = ids.alias(0..total * size_of::<i32>()).unwrap();
             let batch = Batch {
-                input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![total], Dtype::I32).unwrap()),
+                input: Input::Ids(
+                    Tensor::<HbmBuffer>::new(buffer, vec![total], Dtype::I32).unwrap(),
+                ),
                 position: Position::Sequential,
                 sequences: (0..count)
                     .map(|row| Sequence {

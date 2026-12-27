@@ -16,7 +16,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use serde_json::Value;
 
-use super::{Checkpoint, Children, Loader};
+use super::{Checkpoint, Children, Loader, View};
 use crate::Error;
 use crate::tensor::{Dtype, TensorView};
 
@@ -142,20 +142,20 @@ pub(crate) fn fp8_block_layout<In: AxisName, Out: AxisName>(grid: &[f32]) -> Vec
         .collect()
 }
 
-impl Checkpoint {
+impl View<'_> {
     /// Reads the finite `[Out, In]` float weight at `loader`'s current position.
     pub(crate) fn unquantized<In: AxisName, Out: AxisName>(
         &self,
         loader: &mut Loader<'_>,
     ) -> Result<Finite, Error> {
         let (name, view) = loader.tensor()?;
-        if Self::floats(&view).is_none() {
+        if Checkpoint::floats(&view).is_none() {
             return Err(Error::InvalidData {
                 name,
                 reason: format!("stored as {}, a load quantizes BF16", view.dtype()),
             });
         }
-        let values = Self::value::<f32, m![Out, In], m![Out, In]>(&view, &name)?.into_vec();
+        let values = Checkpoint::value::<f32, m![Out, In], m![Out, In]>(&view, &name)?.into_vec();
         Self::finite(values, In::SIZE, &name)
     }
 
@@ -167,14 +167,16 @@ impl Checkpoint {
         })
     }
 
-    /// Quantizes `weight` into E4M3 codes and row scales as this checkpoint's quantization says,
+    /// Quantizes `weight` into E4M3 codes and row scales as this load's quantization says,
     /// folding fused sibling projections when tensor-scaled.
     pub(crate) fn channel_scaled<In: AxisName, Out: AxisName, C: M>(
         &self,
         loader: &mut Loader<'_>,
         weight: Finite,
     ) -> Result<Quantized<In, Out, C>, Error> {
-        let quantization = self.quantization.expect("a load quantizes this checkpoint");
+        let quantization = self
+            .quantization()
+            .expect("a load quantizes this checkpoint");
         let fused = match quantization {
             Quantization::Fp8PerTensor => self.fused(loader)?,
             Quantization::Fp8PerChannel => 0.0,
@@ -189,8 +191,8 @@ impl Checkpoint {
             .collect();
         let scales = TensorView::new(Dtype::F32, vec![Out::SIZE], &scales);
         Ok((
-            Self::value::<_, m![Out, In], _>(&codes.expect("a code an element"), &name)?,
-            Self::value::<_, m![Out, 1 # 8], _>(&scales.expect("a scale a row"), &name)?,
+            Checkpoint::value::<_, m![Out, In], _>(&codes.expect("a code an element"), &name)?,
+            Checkpoint::value::<_, m![Out, 1 # 8], _>(&scales.expect("a scale a row"), &name)?,
         ))
     }
 
@@ -206,13 +208,13 @@ impl Checkpoint {
             let name = format!("{}.weight", loader.sibling(part));
             loader.read(&name);
             let view = self
-                .get(&name)
+                .get(&name)?
                 .ok_or_else(|| Error::Missing(vec![name.clone()]))?;
             let invalid = || Error::InvalidData {
                 name: name.clone(),
                 reason: format!("stored as {}, a load quantizes BF16", view.dtype()),
             };
-            let values = Self::floats(&view).ok_or_else(invalid)?;
+            let values = Checkpoint::floats(&view).ok_or_else(invalid)?;
             let inputs = view.shape().last().copied().unwrap_or(1).max(1);
             Ok(largest.max(Self::finite(values, inputs, &name)?.largest()))
         })
@@ -246,7 +248,7 @@ pub(crate) fn fp8_channels<In: M, Out: M>(
     loader.read(&scale_name);
     let scale = loader
         .source()
-        .get(&scale_name)
+        .get(&scale_name)?
         .ok_or_else(|| Error::Missing(vec![scale_name.clone()]))?;
     if scale.shape() != [Out::SIZE, 1] || !matches!(scale.dtype(), Dtype::Bf16 | Dtype::F32) {
         return Err(Error::InvalidData {
@@ -295,7 +297,7 @@ pub(crate) fn fp8_grid<In: M, Out: M>(
     names: [String; 2],
 ) -> Result<Vec<f32>, Error> {
     let source = loader.source();
-    let mut stored = names.iter().filter(|name| source.get(name).is_some());
+    let mut stored = names.iter().filter(|name| source.contains(name));
     let (name, second) = (stored.next(), stored.next());
     let Some(name) = name else {
         loader.read(&names[0]);
@@ -309,7 +311,7 @@ pub(crate) fn fp8_grid<In: M, Out: M>(
     if second.is_some() {
         return Err(invalid("scale has two spellings"));
     }
-    let view = source.get(name).expect("found above");
+    let view = source.get(name)?.expect("found above");
     let shape = [Out::SIZE.div_ceil(GROUP), In::SIZE.div_ceil(GROUP)];
     if view.shape() != shape {
         return Err(invalid(&format!(
@@ -430,24 +432,25 @@ pub(crate) fn nvfp4_factor<C: M + 'static>(
 pub(crate) fn read_quantized<R>(
     checkpoint: &Checkpoint,
     quantization: Option<Quantization>,
-    visit: impl FnOnce(&Checkpoint) -> Result<R, Error>,
+    visit: impl FnOnce(View<'_>) -> Result<R, Error>,
 ) -> Result<R, Error> {
+    let source = checkpoint.view();
     match quantization {
-        Some(quantization) => visit(&checkpoint.quantized(quantization)?),
-        None => visit(checkpoint),
+        Some(quantization) => visit(source.quantized(quantization)?),
+        None => visit(source),
     }
 }
 
-/// Projection weight dtype for `checkpoint`: BF16 for encoders and unquantized checkpoints, U8 for
+/// Projection weight dtype for `source`: BF16 for encoders and unquantized checkpoints, U8 for
 /// packed NVFP4 codes (W4A4 or W4A16), and F8_E4M3 for all other quantized checkpoints. A decoder
 /// checkpoint that declares its quantization only where the engine does not read it is refused
 /// rather than taken for BF16; the encoder reads no weight the language model's quantization covers.
-pub(crate) fn precision(checkpoint: &Checkpoint, is_encoder: bool) -> Result<Dtype, Error> {
+pub(crate) fn precision(source: View<'_>, is_encoder: bool) -> Result<Dtype, Error> {
     if is_encoder {
         return Ok(Dtype::Bf16);
     }
-    let declaration = checkpoint.declaration()?;
-    if declaration.is_none() && checkpoint.quantization().is_none() {
+    let declaration = source.declaration()?;
+    if declaration.is_none() && source.quantization().is_none() {
         return Ok(Dtype::Bf16);
     }
     let algo = declaration

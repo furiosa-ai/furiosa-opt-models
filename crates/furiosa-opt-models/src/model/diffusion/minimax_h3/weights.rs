@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::Inputs;
-use crate::checkpoint::{Checkpoint, Children, Load, Loader, clone_host, to_host};
+use crate::checkpoint::{Children, Load, Loader, View, clone_host, to_host};
 use crate::tensor::{Lazy, Staged};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
@@ -33,7 +33,7 @@ impl Clone for Prepared {
 
 impl Prepared {
     /// Reuses checked documents from the open boundary; no second sidecar read.
-    pub(crate) fn from_inputs(source: &Checkpoint, inputs: Inputs) -> Result<Self, Error> {
+    pub(crate) fn from_inputs(source: View<'_>, inputs: Inputs) -> Result<Self, Error> {
         Loader::new(source).strict(|loader| {
             // Check text capacity first so invalid capacities fail before reading larger trees.
             let text = super::text::Weights::load(loader, &inputs, DEFAULT_MAX_TEXT)?;

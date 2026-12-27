@@ -2,7 +2,7 @@
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Hbm, Storage, Tensor};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, HbmBuffer, Storage, Tensor};
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
 use std::process::{Command, Stdio};
 
@@ -38,7 +38,7 @@ fn checkpoint() -> Checkpoint {
         .output()
         .expect("hf downloads the pinned checkpoint");
     assert!(output.status.success());
-    Checkpoint::open(String::from_utf8(output.stdout).unwrap().trim(), None).unwrap()
+    Checkpoint::from_dir(String::from_utf8(output.stdout).unwrap().trim()).unwrap()
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
                         .unwrap();
                     let batch = Batch {
                         input: Input::Ids(
-                            Tensor::<Hbm>::new(buffer, vec![ids.len()], Dtype::I32).unwrap(),
+                            Tensor::<HbmBuffer>::new(buffer, vec![ids.len()], Dtype::I32).unwrap(),
                         ),
                         position: Position::Sequential,
                         sequences: vec![Sequence {

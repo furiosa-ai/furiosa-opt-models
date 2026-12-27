@@ -8,7 +8,7 @@ use std::time::Instant;
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Hbm, Storage, Tensor};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, HbmBuffer, Storage, Tensor};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
 
 /// The hub repository and revision of Llama-3-8B this test reads.
@@ -66,7 +66,7 @@ fn snapshot((repository, revision): (&str, &str), include: &[&str]) -> PathBuf {
 
 /// A hub checkpoint, weights included.
 fn checkpoint(hub: (&str, &str)) -> Checkpoint {
-    Checkpoint::open(snapshot(hub, &["*.json", "*.safetensors"]), None).unwrap()
+    Checkpoint::from_dir(snapshot(hub, &["*.json", "*.safetensors"])).unwrap()
 }
 
 /// One sequence a call: the token at `position` appended after the `position` cached ones.
@@ -76,7 +76,7 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
         .await
         .unwrap();
     Batch {
-        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![1], Dtype::I32).unwrap()),
+        input: Input::Ids(Tensor::<HbmBuffer>::new(buffer, vec![1], Dtype::I32).unwrap()),
         position: Position::Sequential,
         sequences: vec![Sequence {
             len: 1,
@@ -92,7 +92,7 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
 }
 
 /// The I32 token of a one-row output, read back once its call completed.
-async fn token(device: &mut Device, tokens: Tensor<Hbm>) -> i32 {
+async fn token(device: &mut Device, tokens: Tensor<HbmBuffer>) -> i32 {
     let mut host = [0; 4];
     tokens
         .buffer()
@@ -169,7 +169,7 @@ fn the_config_selects_the_8b_implementation() {
     let directory = tempfile::tempdir().unwrap();
     let config = std::fs::read(snapshot(LLAMA, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
-    let checkpoint = Checkpoint::open(directory.path(), None).unwrap();
+    let checkpoint = Checkpoint::from_dir(directory.path()).unwrap();
     let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     let config = selected.config();
     assert_eq!(
@@ -184,7 +184,7 @@ fn the_config_selects_the_mistral_implementation() {
     let directory = tempfile::tempdir().unwrap();
     let config = std::fs::read(snapshot(MISTRAL, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
-    let checkpoint = Checkpoint::open(directory.path(), None).unwrap();
+    let checkpoint = Checkpoint::from_dir(directory.path()).unwrap();
     let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     let config = selected.config();
     assert_eq!(

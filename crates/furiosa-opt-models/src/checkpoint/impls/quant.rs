@@ -892,9 +892,9 @@ where
                 Checkpoint::admit::<bf16, m![Out, In], grouped::Layout<In, Out>>(
                     dtype, shape, &name,
                 )?;
-                let stored = l.source().tensor(&name).expect("header found this tensor");
+                let stored = l.stored(&name);
                 Ok(Arc::new(move || {
-                    let view = stored.view(&name);
+                    let view = stored.view(&name)?;
                     Checkpoint::value::<bf16, m![Out, In], grouped::Layout<In, Out>>(&view, &name)
                 }))
             })?;
@@ -947,9 +947,9 @@ where
                     });
                 }
                 Checkpoint::admit::<f32, m![A], m![{ C }, { E }]>(dtype, shape, &name)?;
-                let stored = l.source().tensor(&name).expect("header found this tensor");
+                let stored = l.stored(&name);
                 Ok(Arc::new(move || {
-                    let view = stored.view(&name);
+                    let view = stored.view(&name)?;
                     let host = Checkpoint::value::<f32, m![A], m![{ C }, { E }]>(&view, &name)?;
                     Ok(round_host(host))
                 }))
@@ -1007,9 +1007,9 @@ where
                         dtype, shape, &name,
                     )?;
                 }
-                let stored = l.source().tensor(&name).expect("header found this tensor");
+                let stored = l.stored(&name);
                 Ok(Arc::new(move || {
-                    let view = stored.view(&name);
+                    let view = stored.view(&name)?;
                     let bytes = if const { WI::SIZE == In::SIZE } {
                         type ByOutput<WO, Out, WI> =
                             m![WO / ({ Symbol<Out> }), WO % ({ Symbol<Out> }), WI];

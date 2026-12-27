@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Adapter, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Hbm, Storage, Tensor};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Hbm, HbmBuffer, Storage, Tensor};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
 use safetensors::tensor::TensorView;
 use serde_json::{Value, json};
@@ -146,44 +146,38 @@ impl Peft {
         std::fs::write(file, safetensors::serialize(views, &None).unwrap()).unwrap();
         let config = directory.join("adapter_config.json");
         std::fs::write(config, self.config.to_string()).unwrap();
-        Checkpoint::open(directory, Some(self.config.clone())).unwrap()
+        let saved = Checkpoint::from_dir(directory).unwrap();
+        saved.with_config(self.config.clone())
     }
 
     /// `base` with this adapter merged into its weights: `W + scale * B A` of each adapted module
     /// in FP32, rounded once to BF16, every other tensor as `base` holds it.
-    fn merged(&self, base: &Checkpoint, directory: &Path) -> Checkpoint {
-        std::fs::write(directory.join("config.json"), base.config().to_string()).unwrap();
-        let mut merged = Checkpoint::open(directory, None).unwrap();
-        for name in base.names() {
-            let stored = base.tensor(name).unwrap();
-            let values = stored.bytes().unwrap();
+    fn merged(&self, base: &Checkpoint) -> Checkpoint {
+        let mut merged = base.clone();
+        for (name, stored) in &mut merged.tensors {
             let module = name.strip_suffix(".weight");
             let update = (self.factors.iter()).find(|(path, _)| Some(path.as_str()) == module);
-            let data = match update {
-                None => values.to_vec(),
-                Some((_, [a, b])) => {
-                    let &[_, inputs] = stored.shape() else {
-                        panic!("{name} is a matrix")
-                    };
-                    let rank = a.len() / inputs;
-                    let weight = values.as_chunks::<2>().0.iter();
-                    (weight.enumerate())
-                        .flat_map(|(at, &bytes)| {
-                            let (row, column) = (at / inputs, at % inputs);
-                            let update: f32 = (0..rank)
-                                .map(|r| b[row * rank + r] * a[r * inputs + column])
-                                .sum();
-                            let value = bf16::from_bits(u16::from_le_bytes(bytes)).to_f32();
-                            bf16::from_f32(value + self.scale * update)
-                                .to_bits()
-                                .to_le_bytes()
-                        })
-                        .collect()
-                }
+            let Some((_, [a, b])) = update else {
+                continue;
             };
-            merged
-                .insert(name, stored.dtype(), stored.shape(), data)
-                .unwrap();
+            let &[_, inputs] = stored.shape() else {
+                panic!("{name} is a matrix")
+            };
+            let rank = a.len() / inputs;
+            let weight = stored.bytes().as_chunks::<2>().0.iter();
+            let data = (weight.enumerate())
+                .flat_map(|(at, &bytes)| {
+                    let (row, column) = (at / inputs, at % inputs);
+                    let update: f32 = (0..rank)
+                        .map(|r| b[row * rank + r] * a[r * inputs + column])
+                        .sum();
+                    let value = bf16::from_bits(u16::from_le_bytes(bytes)).to_f32();
+                    bf16::from_f32(value + self.scale * update)
+                        .to_bits()
+                        .to_le_bytes()
+                })
+                .collect();
+            *stored = Tensor::from_bytes(stored.dtype(), stored.shape().to_vec(), data).unwrap();
         }
         merged
     }
@@ -230,14 +224,14 @@ async fn batch(device: &mut Device, entries: &[(usize, Option<&Adapter>)]) -> Ba
         .await
         .unwrap();
     Batch {
-        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![ids.len()], Dtype::I32).unwrap()),
+        input: Input::Ids(Tensor::<HbmBuffer>::new(buffer, vec![ids.len()], Dtype::I32).unwrap()),
         position: Position::Sequential,
         sequences,
     }
 }
 
 /// The BF16 values of a call's hidden rows, read once the call completed.
-async fn hidden(device: &mut Device, rows: Tensor<Hbm>) -> Vec<f32> {
+async fn hidden(device: &mut Device, rows: Tensor<HbmBuffer>) -> Vec<f32> {
     let mut host = vec![0; rows.buffer().size()];
     (rows.into_buffer().to_host(&mut device.pdma))
         .output(&mut host[..])
@@ -265,14 +259,14 @@ fn distance(left: &[f32], right: &[f32]) -> f32 {
 #[test]
 fn adapted_rows_match_merged_weights() {
     let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
-    let checkpoint = Checkpoint::open(directory, None).unwrap();
+    let checkpoint = Checkpoint::from_dir(directory).unwrap();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
     let every = MODULES.map(|(path, ..)| path.split_once('.').unwrap().1);
     let pefts = [
         Peft::new(11, 16, 32.0, false, &every),
         Peft::new(23, 8, 16.0, true, &["q_proj", "v_proj", "up_proj"]),
     ];
-    let directories = [(); 4].map(|()| tempfile::tempdir().unwrap());
+    let directories = [(); 2].map(|()| tempfile::tempdir().unwrap());
     let model = base(&checkpoint, &mut device);
     let adapters: Vec<Adapter> = (pefts.iter().zip(&directories))
         .map(|(peft, directory)| {
@@ -284,8 +278,8 @@ fn adapted_rows_match_merged_weights() {
                 .unwrap()
         })
         .collect();
-    let merged: Vec<Decoder<Hbm>> = (pefts.iter().zip(&directories[2..]))
-        .map(|(peft, directory)| base(&peft.merged(&checkpoint, directory.path()), &mut device))
+    let merged: Vec<Decoder<Hbm>> = (pefts.iter())
+        .map(|peft| base(&peft.merged(&checkpoint), &mut device))
         .collect();
     runtime().block_on(async {
         let cache = Cache::new(&mut device, &model.config().limits.cache, 4).unwrap();
@@ -335,7 +329,7 @@ fn adapted_rows_match_merged_weights() {
 #[test]
 fn loads_for_adapters_only_lines_that_take_them() {
     let config = |model: &str, revision: &str| {
-        Checkpoint::open(snapshot(model, revision, &["config.json"]), None).unwrap()
+        Checkpoint::from_dir(snapshot(model, revision, &["config.json"])).unwrap()
     };
     let small = Decoder::<Storage>::open(
         &config("Qwen/Qwen3-0.6B", REVISION),

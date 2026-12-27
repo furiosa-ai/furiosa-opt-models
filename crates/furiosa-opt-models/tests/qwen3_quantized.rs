@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Quantization, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Hbm, Storage, Tensor};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, HbmBuffer, Storage, Tensor};
 use furiosa_opt_std::prelude::*;
 
 /// The hub revision of Qwen/Qwen3-0.6B these tests read.
@@ -45,7 +45,7 @@ fn snapshot(include: &[&str]) -> PathBuf {
 }
 
 fn checkpoint() -> Checkpoint {
-    Checkpoint::open(snapshot(&["*.json", "*.safetensors"]), None).unwrap()
+    Checkpoint::from_dir(snapshot(&["*.json", "*.safetensors"])).unwrap()
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -66,7 +66,7 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
         .await
         .unwrap();
     Batch {
-        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![1], Dtype::I32).unwrap()),
+        input: Input::Ids(Tensor::<HbmBuffer>::new(buffer, vec![1], Dtype::I32).unwrap()),
         position: Position::Sequential,
         sequences: vec![Sequence {
             len: 1,
@@ -82,7 +82,7 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
 }
 
 /// The I32 token of a one-row output, read back once its call completed.
-async fn token(device: &mut Device, tokens: Tensor<Hbm>) -> i32 {
+async fn token(device: &mut Device, tokens: Tensor<HbmBuffer>) -> i32 {
     let mut host = [0; 4];
     tokens
         .buffer()
@@ -124,18 +124,17 @@ fn continues_the_prompt_quantized_at_load() {
     }
 }
 
-/// A quantization selects the FP8 line of the checkpoint's size, which serves only the checkpoint
-/// read quantized, and no BF16 line of a base model or classifier, from the config alone, an absent
+/// A quantization selects the FP8 line of the checkpoint's size, which serves only a load that
+/// quantizes, and no BF16 line of a base model or classifier, from the config alone, an absent
 /// or null `quantization_config` alike; a declared one is refused with and without a quantization.
 #[test]
 fn selects_the_line_of_the_quantization_from_the_config() {
-    let directory = tempfile::tempdir().unwrap();
     let config = std::fs::read(snapshot(&["config.json"]).join("config.json")).unwrap();
     let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
     let declaring = |declared: serde_json::Value| {
         let mut config = config.clone();
         config["quantization_config"] = declared;
-        Checkpoint::open(directory.path(), Some(config)).unwrap()
+        Checkpoint::default().with_config(config)
     };
     let online = |quantization| decoder::Options::new().quantization(quantization);
     let precision = |options: decoder::Options, checkpoint: &Checkpoint| {
@@ -150,7 +149,7 @@ fn selects_the_line_of_the_quantization_from_the_config() {
             other => panic!("{:?} is not `InvalidData`", other.map(drop)),
         };
     for stored in [
-        Checkpoint::open(directory.path(), Some(config.clone())).unwrap(),
+        Checkpoint::default().with_config(config.clone()),
         declaring(serde_json::Value::Null),
     ] {
         assert_eq!(
@@ -158,11 +157,6 @@ fn selects_the_line_of_the_quantization_from_the_config() {
             ("0.6B", Dtype::Bf16)
         );
         for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-            let quantized = stored.quantized(quantization).unwrap();
-            assert_eq!(
-                precision(decoder::Options::new(), &quantized),
-                ("0.6B", Dtype::F8E4M3)
-            );
             assert_eq!(
                 precision(online(quantization), &stored),
                 ("0.6B", Dtype::F8E4M3)

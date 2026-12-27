@@ -18,7 +18,7 @@ use furiosa_opt_std::prelude::*;
 use super::super::{HostReader, Target, load_host, load_host_const, ready_vec};
 use crate::Error;
 use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer, lay_out,
+    Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer, View, lay_out,
 };
 use crate::tensor::{Delta, Lazy, Source, TensorView};
 
@@ -57,12 +57,9 @@ fn vocab_table<V: AxisName, H: AxisName>(
             ),
         });
     }
-    let stored = loader
-        .source()
-        .tensor(&name)
-        .expect("header found this tensor");
+    let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name);
+        let view = stored.view(&name)?;
         let total = V::SIZE * H::SIZE * size_of::<bf16>();
         let table = match Checkpoint::bf16(&view, &name)? {
             Cow::Owned(mut table) => {
@@ -134,7 +131,7 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
     };
     loader.read(&name);
     let view = source
-        .get(&name)
+        .get(&name)?
         .ok_or_else(|| Error::Missing(vec![name.clone()]))?;
     let invalid = |name: &str, reason: String| Error::InvalidData {
         name: name.into(),
@@ -200,11 +197,11 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
 }
 
 fn classifier_bias(
-    source: &Checkpoint,
+    source: View<'_>,
     name: &str,
     expected: Option<usize>,
 ) -> Result<Option<Vec<Vec<f32>>>, Error> {
-    let Some(view) = source.get(name) else {
+    let Some(view) = source.get(name)? else {
         return Ok(None);
     };
     let invalid = |reason: String| Error::InvalidData {

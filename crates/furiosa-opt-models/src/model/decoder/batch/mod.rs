@@ -463,7 +463,7 @@ mod tests {
     use super::super::cache::Window;
     use super::super::{History, Override, Pool, Sequence, Spec};
     use super::*;
-    use crate::{Hbm, Tensor};
+    use crate::Tensor;
 
     /// One paged group of one layer whose blocks hold `block` tokens, and no adapter.
     fn limits(block: usize) -> Limits {
@@ -492,7 +492,7 @@ mod tests {
     }
 
     /// `count` token IDs on the device; a plan reads none of them.
-    fn ids(device: &Device, count: usize) -> Result<Tensor<Hbm>, Error> {
+    fn ids(device: &Device, count: usize) -> Result<Tensor<HbmBuffer>, Error> {
         let bytes = count.max(1) * size_of::<i32>();
         let buffer = HbmBuffer::alloc(device, bytes).map_err(Error::device("batch"))?;
         let buffer = if count == 0 {
@@ -500,7 +500,7 @@ mod tests {
         } else {
             buffer
         };
-        Tensor::<Hbm>::new(buffer, vec![count], Dtype::I32)
+        Tensor::<HbmBuffer>::new(buffer, vec![count], Dtype::I32)
     }
 
     /// One sequence appending `count` tokens after `cached` positions in `blocks`, keeping the last.
@@ -778,8 +778,8 @@ mod tests {
                    bytes: usize,
                    shape: Vec<usize>,
                    dtype: Dtype|
-         -> Result<Tensor<Hbm>, Error> {
-            Tensor::<Hbm>::new(
+         -> Result<Tensor<HbmBuffer>, Error> {
+            Tensor::<HbmBuffer>::new(
                 HbmBuffer::alloc(device, bytes).map_err(Error::device("batch"))?,
                 shape,
                 dtype,

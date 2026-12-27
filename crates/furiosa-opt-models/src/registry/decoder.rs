@@ -7,7 +7,7 @@ use crate::checkpoint::config::{
     decoder::{Required, admits},
     kinds, refusal_load,
 };
-use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer};
+use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
@@ -152,7 +152,7 @@ impl Implementation {
     pub(crate) fn choose_decoder(
         name: &str,
         implementations: &'static [Self],
-        source: &Checkpoint,
+        source: View<'_>,
     ) -> Result<(&'static Self, &'static str), Error> {
         let decoders: Vec<&'static Self> = implementations
             .iter()
@@ -201,13 +201,13 @@ impl Implementation {
 }
 
 /// Matches a decoder with a head, stored from the checkpoint's root.
-fn root<G: Family, P: Required>(source: &Checkpoint) -> Result<&'static str, Error> {
+fn root<G: Family, P: Required>(source: View<'_>) -> Result<&'static str, Error> {
     check::<G>(source.config())?;
     admits::<P>(source).map(|()| "")
 }
 
 /// Matches a base model, stored from the checkpoint's root or under `PREFIX`, never both.
-fn base<G: Family, P: Required>(source: &Checkpoint) -> Result<&'static str, Error> {
+fn base<G: Family, P: Required>(source: View<'_>) -> Result<&'static str, Error> {
     check::<G>(source.config())?;
     admits::<P>(source)?;
     match (
@@ -223,15 +223,15 @@ fn base<G: Family, P: Required>(source: &Checkpoint) -> Result<&'static str, Err
     }
 }
 
-fn qwen3_fp8(source: &Checkpoint) -> Result<&'static str, Error> {
+fn qwen3_fp8(source: View<'_>) -> Result<&'static str, Error> {
     check::<kinds::decoder::qwen3::fp8::Config>(source.config()).map(|()| "")
 }
 
-fn llama_fp8(source: &Checkpoint) -> Result<&'static str, Error> {
+fn llama_fp8(source: View<'_>) -> Result<&'static str, Error> {
     root::<llama::fp8::Size, form::TokenScaled>(source)
 }
 
-fn llama_nvfp4(source: &Checkpoint) -> Result<&'static str, Error> {
+fn llama_nvfp4(source: View<'_>) -> Result<&'static str, Error> {
     root::<llama::nvfp4::Size, form::Nvfp4BlockScaled<W4A16>>(source)
 }
 
@@ -242,9 +242,9 @@ fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::{Implementation, base, llama_nvfp4};
-    use crate::Error;
-    use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer};
+    use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer, View};
     use crate::model::decoder::{Output, Plan, Root, Rows};
+    use crate::{Dtype, Error, Tensor};
     use furiosa_opt_kernels::models::decoder::{Head, KvHeads, Tiling, form, qwen3};
     use furiosa_opt_kernels::tensor::cache::Blocks;
     use furiosa_opt_kernels::tensor::memory::Memory;
@@ -260,7 +260,7 @@ pub(super) mod tests {
         if LARGE { "large" } else { "small" }
     }
 
-    fn match_fixture<const LARGE: bool>(source: &Checkpoint) -> Result<&'static str, Error> {
+    fn match_fixture<const LARGE: bool>(source: View<'_>) -> Result<&'static str, Error> {
         let expected = fixture_size::<LARGE>();
         match source.config()["size"].as_str() {
             Some(size) if size == expected || size == "every" => Ok(""),
@@ -333,13 +333,12 @@ pub(super) mod tests {
     /// own, and one that several serve is refused.
     #[test]
     fn chooses_the_one_implementation_that_serves_the_config() {
-        let empty = tempfile::tempdir().unwrap();
-        let source = |size: &str| {
-            let config = Some(serde_json::json!({ "size": size }));
-            Checkpoint::open(empty.path(), config).unwrap()
+        let source = |size: &str| -> Checkpoint {
+            Checkpoint::default().with_config(json!({ "size": size }))
         };
         let large = source("large");
-        let (chosen, scope) = Implementation::choose_decoder("Causal", SIZES, &large).unwrap();
+        let (chosen, scope) =
+            Implementation::choose_decoder("Causal", SIZES, large.view()).unwrap();
         assert_eq!((chosen.size(), scope), ("large", ""));
         assert_eq!(
             chosen
@@ -348,8 +347,8 @@ pub(super) mod tests {
             Output::Hidden
         );
         let refusal = |implementations, size| {
-            let chosen = Implementation::choose_decoder("Causal", implementations, &source(size));
-            match chosen {
+            let source = source(size);
+            match Implementation::choose_decoder("Causal", implementations, source.view()) {
                 Err(Error::InvalidData { name, reason }) => (name, reason),
                 other => panic!("{size}: {:?}", other.map(|(entry, _)| entry.size())),
             }
@@ -423,16 +422,12 @@ pub(super) mod tests {
                 "vocab_size": 151936
             })
         };
-        let directory = tempfile::tempdir().unwrap();
         let scope = |config: Value, names: &[&str]| {
-            let mut source = Checkpoint::open(directory.path(), Some(config)).unwrap();
-            for name in names {
-                let bytes = vec![0; 2];
-                source
-                    .insert(name, crate::Dtype::Bf16, &[1], bytes)
-                    .unwrap();
-            }
-            base::<qwen3::Size<"0.6B">, form::Affine>(&source)
+            let stored = Tensor::from_bytes(Dtype::Bf16, vec![1], vec![0; 2]).unwrap();
+            let tensors = names.iter().map(|&name| (name.to_owned(), stored.clone()));
+            let source: Checkpoint =
+                Checkpoint::from_tensors(tensors.collect()).with_config(config);
+            base::<qwen3::Size<"0.6B">, form::Affine>(source.view())
         };
         let root = "embed_tokens.weight";
         let nested = "model.embed_tokens.weight";
@@ -496,7 +491,7 @@ pub(super) mod tests {
         }"#,
         )
         .unwrap();
-        let source = Checkpoint::open(tempfile::tempdir().unwrap().path(), Some(config)).unwrap();
-        assert_eq!(llama_nvfp4(&source).unwrap(), "");
+        let source: Checkpoint = Checkpoint::default().with_config(config);
+        assert_eq!(llama_nvfp4(source.view()).unwrap(), "");
     }
 }

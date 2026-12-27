@@ -142,12 +142,9 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
             ),
         });
     }
-    let stored = loader
-        .source()
-        .tensor(&name)
-        .expect("header found this tensor");
+    let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name);
+        let view = stored.view(&name)?;
         let total = Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>();
         let table = match Checkpoint::bf16(&view, &name)? {
             Cow::Owned(mut table) => {
@@ -303,12 +300,9 @@ fn head_gain<Head: AxisName, Rotated: AxisName, Chips: M>(
             "stored as {dtype}, the leaf holds FP32 values"
         )));
     }
-    let stored = loader
-        .source()
-        .tensor(&name)
-        .expect("header found this tensor");
+    let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name);
+        let view = stored.view(&name)?;
         let values = Checkpoint::floats(&view).expect("float dtype admitted above");
         let mut ordered = vec![0.0_f32; Head::SIZE];
         for (dim, value) in values.into_iter().enumerate() {
@@ -398,12 +392,9 @@ fn joint_qkv<
         }
     };
     Checkpoint::admit_bf16(dtype, &name)?;
-    let stored = loader
-        .source()
-        .tensor(&name)
-        .expect("header found this tensor");
+    let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name);
+        let view = stored.view(&name)?;
         let data = Checkpoint::bf16(&view, &name)?;
         let src: &[u8] = &data;
         let (heads, row) = (W::SIZE / Head::SIZE, In::SIZE * size_of::<bf16>());
@@ -551,11 +542,14 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
         }
     }
     let stored = parts.map(|(part, ..)| {
-        let tensor = loader.source().tensor(&part).expect("header found tensor");
-        (part, tensor)
+        let entry = loader.stored(&part);
+        (part, entry)
     });
     Ok(Arc::new(move || {
-        let views = stored.each_ref().map(|(part, tensor)| tensor.view(part));
+        let views = stored
+            .iter()
+            .map(|(part, entry)| entry.view(part))
+            .collect::<Result<Vec<_>, _>>()?;
         let data = views
             .iter()
             .zip(&stored)

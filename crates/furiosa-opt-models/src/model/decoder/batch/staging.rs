@@ -236,7 +236,6 @@ mod tests {
         Spec,
     };
     use super::*;
-    use crate::Hbm;
     use crate::tensor::{Dtype, Tensor};
     use furiosa_opt_kernels::tensor::parallel::Chip;
 
@@ -287,7 +286,11 @@ mod tests {
                 .await)
                 .map_err(Error::device("batch"))?;
             let batch = Batch {
-                input: Input::Ids(Tensor::<Hbm>::new(tokens, vec![ids.len()], Dtype::I32)?),
+                input: Input::Ids(Tensor::<HbmBuffer>::new(
+                    tokens,
+                    vec![ids.len()],
+                    Dtype::I32,
+                )?),
                 position: Position::Sequential,
                 sequences: vec![
                     Sequence {

@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use furiosa_opt_models::config::Family;
-use furiosa_opt_models::{Checkpoint, Decoder, Error, Storage, decoder};
+use furiosa_opt_models::{Checkpoint, Decoder, Error, Storage, Tensor, TensorMeta, decoder};
 use serde_json::Value;
 
 /// The weights of a model folder stored whole, and the index of weights stored in shards, as
@@ -52,20 +52,20 @@ impl Published {
 
     /// The folder's config.
     pub fn config(&self) -> serde_json::Value {
-        self.checkpoint().config().clone()
+        self.checkpoint().config
     }
 
     /// The folder's checkpoint of its config alone, holding no tensor: what a choice of model reads.
     pub fn checkpoint(&self) -> Checkpoint {
         let path = self.cached("config.json", || self.get("config.json", None));
-        let config = std::fs::read(path).unwrap();
-        let empty = tempfile::tempdir().unwrap();
-        Checkpoint::open_with_json(empty.path(), Some(&config)).unwrap()
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::copy(path, folder.path().join("config.json")).unwrap();
+        Checkpoint::from_dir(folder.path()).unwrap()
     }
 
     /// The folder's checkpoint without values: its config, and the name, dtype and shape of every
     /// tensor of the files its index names, else of its `model.safetensors`, read from the headers.
-    pub fn declared(&self) -> Checkpoint {
+    pub fn declared(&self) -> Checkpoint<TensorMeta> {
         self.cached("config.json", || self.get("config.json", None));
         let cached = |file| self.directory().join(file).exists();
         if !cached(INDEX) && !cached(WEIGHTS) {
@@ -87,7 +87,7 @@ impl Published {
                 }
             }
         }
-        Checkpoint::declared(self.directory()).unwrap()
+        Checkpoint::headers(self.directory()).unwrap()
     }
 
     /// The hub's cache.
@@ -173,10 +173,21 @@ impl Published {
     }
 }
 
-/// The size of the implementation a load of `checkpoint` chooses under `architecture`.
-pub fn size(architecture: &str, checkpoint: &Checkpoint) -> Result<&'static str, Error> {
+/// `headers` with zeros for values: a choice of model reads none, so their pages stay untouched.
+pub fn zeroed(headers: Checkpoint<TensorMeta>) -> Checkpoint {
+    headers.map(|TensorMeta { dtype, shape }| {
+        let bytes = vec![0; dtype.size() * shape.iter().product::<usize>()];
+        Tensor::from_bytes(dtype, shape, bytes).unwrap()
+    })
+}
+
+/// The size of the implementation a load of a checkpoint of `headers` chooses under `architecture`.
+pub fn size(architecture: &str, headers: &Checkpoint<TensorMeta>) -> Result<&'static str, Error> {
     let options = decoder::Options::new().architecture(architecture);
-    Ok(Decoder::<Storage>::open(checkpoint, options)?.config().size)
+    let checkpoint = zeroed(headers.clone());
+    Ok(Decoder::<Storage>::open(&checkpoint, options)?
+        .config()
+        .size)
 }
 
 /// `S` parses `config`, the parsed size dropped.

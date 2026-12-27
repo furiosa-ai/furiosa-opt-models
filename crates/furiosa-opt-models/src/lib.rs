@@ -38,8 +38,9 @@ pub use checkpoint::config;
 
 pub use checkpoint::Checkpoint;
 pub use error::Error;
+pub use furiosa_opt_std::prelude::{HbmBuffer, HostBuffer};
 pub use model::decoder::{CausalLM, Classifier, Decoder};
 pub use model::diffusion::Diffusion;
 pub use model::encoder::{Audio, Vision};
 pub use model::{decoder, diffusion, encoder};
-pub use tensor::{Dtype, Hbm, Host, Storage, Tensor};
+pub use tensor::{Dtype, Hbm, Host, Storage, StorageBytes, Tensor, TensorMeta};

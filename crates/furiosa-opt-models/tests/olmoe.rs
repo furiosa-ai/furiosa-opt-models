@@ -10,7 +10,7 @@ use std::io;
 
 use furiosa_opt_kernels::models::decoder::olmoe::Size;
 use furiosa_opt_models::config::Family;
-use furiosa_opt_models::{Dtype, Error};
+use furiosa_opt_models::{Dtype, Error, TensorMeta};
 use serde_json::json;
 
 use common::{Published, size};
@@ -40,7 +40,7 @@ fn olmoe_1b_7b_loads_strictly() {
 fn missing_tensor_is_missing() {
     let mut checkpoint = OLMOE_1B_7B.declared();
     let name = "model.layers.3.mlp.experts.5.up_proj.weight";
-    assert!(checkpoint.remove(name));
+    assert!(checkpoint.tensors.remove(name).is_some());
     match size("OlmoeForCausalLM", &checkpoint) {
         Err(Error::Missing(names)) => assert_eq!(names, [name]),
         other => panic!("{other:?}"),
@@ -54,9 +54,11 @@ fn missing_tensor_is_missing() {
 fn extra_tensor_is_unexpected() {
     let mut checkpoint = OLMOE_1B_7B.declared();
     let name = "model.layers.3.mlp.experts.5.extra.weight";
-    checkpoint
-        .insert(name, Dtype::F32, &[1], vec![0; 4])
-        .unwrap();
+    let extra = TensorMeta {
+        dtype: Dtype::F32,
+        shape: vec![1],
+    };
+    checkpoint.tensors.insert(name.into(), extra);
     match size("OlmoeForCausalLM", &checkpoint) {
         Err(Error::Unexpected(names)) => assert_eq!(names, [name]),
         other => panic!("{other:?}"),

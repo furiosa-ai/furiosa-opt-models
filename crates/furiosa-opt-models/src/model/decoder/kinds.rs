@@ -6,7 +6,7 @@ use super::{Adapter, AdapterLoader, Batch, Cache, Config, Decoder, Options, Outp
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::{Hbm, Host, Storage, Tensor};
-use furiosa_opt_std::prelude::Device;
+use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::fmt;
 
 /// Causal language model root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
@@ -125,7 +125,7 @@ impl CausalLM<Hbm> {
         device: &mut Device,
         cache: &Cache,
         batch: &Batch,
-    ) -> Result<Tensor<Hbm>, Error> {
+    ) -> Result<Tensor<HbmBuffer>, Error> {
         self.decoder.forward(device, cache, batch).await
     }
 }
@@ -245,7 +245,7 @@ impl Classifier<Hbm> {
         device: &mut Device,
         cache: &Cache,
         batch: &Batch,
-    ) -> Result<Tensor<Hbm>, Error> {
+    ) -> Result<Tensor<HbmBuffer>, Error> {
         self.decoder.forward(device, cache, batch).await
     }
 }
@@ -256,7 +256,7 @@ mod tests {
     use crate::Error;
     use crate::checkpoint::Checkpoint;
     use crate::model::decoder::{Decoder, Options};
-    use crate::{Hbm, Host, Storage};
+    use crate::{Dtype, Hbm, Host, Storage, Tensor};
     use serde_json::{Value, json};
     use std::fmt::Debug;
 
@@ -293,24 +293,19 @@ mod tests {
         assert_handle_traits::<CausalLM<Host>>();
         assert_handle_traits::<CausalLM<Hbm>>();
 
-        let empty = tempfile::tempdir().unwrap();
-        let causal =
-            Checkpoint::open(empty.path(), Some(qwen3_config("Qwen3ForCausalLM"))).unwrap();
+        let causal = Checkpoint::default().with_config(qwen3_config("Qwen3ForCausalLM"));
         let model = CausalLM::<Storage>::open(&causal, Options::new()).unwrap();
         let expected = Decoder::<Storage>::open(&causal, Options::new()).unwrap();
         assert_eq!(model.config(), expected.config());
         assert_eq!(model.config().chips, 1);
-        let peft = Checkpoint::open(
-            empty.path(),
-            Some(json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8})),
-        )
-        .unwrap();
+        let peft = Checkpoint::default()
+            .with_config(json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8}));
         assert!(model.open_adapter(&peft).is_ok());
         assert!(model.adapters().unwrap().load(&peft).is_ok());
         assert_eq!(model.model().config().architecture, "Qwen3ForCausalLM");
 
         for architecture in ["Qwen3Model", "Qwen3ForSequenceClassification"] {
-            let other = Checkpoint::open(empty.path(), Some(qwen3_config(architecture))).unwrap();
+            let other = Checkpoint::default().with_config(qwen3_config(architecture));
             assert!(matches!(
                 CausalLM::<Storage>::open(&other, Options::new()),
                 Err(Error::Unsupported { name, reason })
@@ -327,12 +322,8 @@ mod tests {
         assert_handle_traits::<Classifier<Host>>();
         assert_handle_traits::<Classifier<Hbm>>();
 
-        let empty = tempfile::tempdir().unwrap();
-        let scorer = Checkpoint::open(
-            empty.path(),
-            Some(qwen3_config("Qwen3ForSequenceClassification")),
-        )
-        .unwrap();
+        let scorer =
+            Checkpoint::default().with_config(qwen3_config("Qwen3ForSequenceClassification"));
         let model = Classifier::<Storage>::open(&scorer, Options::new()).unwrap();
         let expected = Decoder::<Storage>::open(&scorer, Options::new()).unwrap();
         assert_eq!(model.config(), expected.config());
@@ -343,7 +334,7 @@ mod tests {
         );
 
         for architecture in ["Qwen3ForCausalLM", "Qwen3Model"] {
-            let other = Checkpoint::open(empty.path(), Some(qwen3_config(architecture))).unwrap();
+            let other = Checkpoint::default().with_config(qwen3_config(architecture));
             assert!(matches!(
                 Classifier::<Storage>::open(&other, Options::new()),
                 Err(Error::Unsupported { name, reason })
@@ -356,19 +347,12 @@ mod tests {
     /// `score.weight` tensor shape, `num_labels`, or `id2label`, refusing out-of-range counts.
     #[test]
     fn resolves_classifier_labels() {
-        let empty = tempfile::tempdir().unwrap();
         let open = |config: Value, score_shape: Option<&[usize]>| {
-            let mut checkpoint = Checkpoint::open(empty.path(), Some(config)).unwrap();
+            let mut checkpoint = Checkpoint::default().with_config(config);
             if let Some(shape) = score_shape {
-                let elems: usize = shape.iter().product();
-                checkpoint
-                    .insert(
-                        "score.weight",
-                        crate::Dtype::Bf16,
-                        shape,
-                        vec![0; elems * 2],
-                    )
-                    .unwrap();
+                let bytes = vec![0; shape.iter().product::<usize>() * 2];
+                let score = Tensor::from_bytes(Dtype::Bf16, shape.to_vec(), bytes).unwrap();
+                checkpoint.tensors.insert("score.weight".into(), score);
             }
             Classifier::<Storage>::open(&checkpoint, Options::new())
         };

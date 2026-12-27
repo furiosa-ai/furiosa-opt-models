@@ -7,8 +7,8 @@
 //! - A cache serves the decoders whose spec it was allocated for. A decoder's first call builds
 //!   its views of the layers; every later call borrows them, one call at a time.
 
+use crate::Error;
 use crate::tensor::Tensor;
-use crate::{Error, Hbm};
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
 use std::fmt;
@@ -46,7 +46,7 @@ pub enum Slot {
     },
     Cross {
         blocks: Vec<u32>,
-        write: Option<Tensor<Hbm>>,
+        write: Option<Tensor<HbmBuffer>>,
     },
 }
 
@@ -432,7 +432,7 @@ mod tests {
             chips: 1,
             pes: 8,
         });
-        let rows = Tensor::<Hbm>::new(
+        let rows = Tensor::<HbmBuffer>::new(
             HbmBuffer::alloc(&device, 64).map_err(device_error)?,
             vec![2, 16],
             Dtype::Bf16,

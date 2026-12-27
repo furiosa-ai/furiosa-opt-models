@@ -286,7 +286,7 @@ fn forward_encoder<M, I>(
     inner: &RwLock<M>,
     context: &Shared,
     inputs: Vec<I>,
-    run: impl FnOnce(&M, &mut Context, &[I]) -> Load<Vec<models::Tensor<models::Hbm>>> + Send,
+    run: impl FnOnce(&M, &mut Context, &[I]) -> Load<Vec<models::Tensor<models::HbmBuffer>>> + Send,
 ) -> Result<Vec<Tensor>, Error>
 where
     M: Send + Sync,

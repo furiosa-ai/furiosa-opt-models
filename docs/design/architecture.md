@@ -113,7 +113,7 @@ Batch planning and root wiring belong here too.
 
 - **Roots** own their serving config directly. Component views share backing storage zero-copy with their parent.
   Each root exposes an inherent `forward` that takes self-contained call inputs and launches a compiled `#[device]` entry.
-- **Batch:** a decoder call takes a flat `Batch` of `Tensor<Hbm>` inputs with per-sequence history and LoRA adapter bindings (`Adapter<M>`).
+- **Batch:** a decoder call takes a flat `Batch` of `Tensor<HbmBuffer>` inputs with per-sequence history and LoRA adapter bindings (`Adapter<M>`).
   Batch rules are checked on the host, and only compact request metadata is uploaded, so one launch derives per-layer attention context on device.
 - **Async execution:** buffer dependencies order later launches without host stalls. In-place `out=` and batched transfers return `Submitted` for non-blocking polling.
 - **Cache:** `Cache` exposes semantic pools, groups, and layer buffers for offload and RDMA. Physical lane packing stays private.
@@ -173,7 +173,7 @@ One model load and call, traced across the three layers. Every term used here is
    The root fixes the chip count and cache spec while HBM is still empty.
 3. **Allocate cache.** `Cache` reserves contiguous KV blocks in HBM, sized from step 2, before any weight arrives.
 4. **Stream weights.** Each leaf moves from `Storage` to `Hbm` through its kernel layout, one leaf at a time, with no host copy kept.
-5. **Forward.** A call passes a `Batch` of `Tensor<Hbm>` inputs and launches the `#[device]` entry of the tree ([section 3](#3-device-kernels)).
+5. **Forward.** A call passes a `Batch` of `Tensor<HbmBuffer>` inputs and launches the `#[device]` entry of the tree ([section 3](#3-device-kernels)).
    The call returns once the device accepts it, and buffer dependencies order later launches without host stalls.
 
 ## Enabling a model family

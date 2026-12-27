@@ -16,7 +16,7 @@
 
 use super::{Context, Error, Shared};
 use buffer::Running;
-use furiosa_opt_models::Dtype;
+use furiosa_opt_models::{self as models, Dtype, StorageBytes};
 use furiosa_opt_std::prelude;
 use half::bf16;
 use numpy::IntoPyArray;
@@ -38,7 +38,7 @@ pub(super) use buffer::{HbmBuffer, HostBuffer, Submitted};
 pub(super) use device::{Device, Placement};
 
 enum TensorMemory {
-    Storage(furiosa_opt_models::Tensor<furiosa_opt_models::Storage>),
+    Storage(models::Tensor<StorageBytes>),
     Host {
         buffer: Arc<Mutex<prelude::HostBuffer>>,
         shape: Vec<usize>,
@@ -228,10 +228,8 @@ impl Tensor {
         let buffer = PyBuffer::<u8>::get(&view)?;
         let mut bytes = vec![0u8; buffer.item_count()];
         buffer.copy_to_slice(data.py(), &mut bytes)?;
-        let tensor = furiosa_opt_models::Tensor::<furiosa_opt_models::Storage>::from_bytes(
-            dtype.0, shape, bytes,
-        )
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let tensor = models::Tensor::from_bytes(dtype.0, shape, bytes)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         Ok(Self::from_storage(tensor))
     }
 
@@ -440,15 +438,11 @@ impl Tensor {
 }
 
 impl Tensor {
-    pub(super) fn from_storage(
-        tensor: furiosa_opt_models::Tensor<furiosa_opt_models::Storage>,
-    ) -> Self {
+    pub(super) fn from_storage(tensor: models::Tensor<StorageBytes>) -> Self {
         Self(TensorMemory::Storage(tensor))
     }
 
-    pub(super) fn as_storage(
-        &self,
-    ) -> PyResult<&furiosa_opt_models::Tensor<furiosa_opt_models::Storage>> {
+    pub(super) fn as_storage(&self) -> PyResult<&models::Tensor<StorageBytes>> {
         match &self.0 {
             TensorMemory::Storage(tensor) => Ok(tensor),
             _ => Err(PyTypeError::new_err("expected a Storage Tensor")),
@@ -500,15 +494,12 @@ impl Tensor {
         }
     }
 
-    pub(super) fn on(
-        &self,
-        context: &Shared,
-    ) -> Result<furiosa_opt_models::Tensor<furiosa_opt_models::Hbm>, Error> {
+    pub(super) fn on(&self, context: &Shared) -> Result<models::Tensor<prelude::HbmBuffer>, Error> {
         let (buffer, shape, dtype, device) = self.as_hbm()?;
         if !Arc::ptr_eq(device, context) {
             return Err(PyValueError::new_err("a batch tensor lies on another device").into());
         }
-        Ok(furiosa_opt_models::Tensor::<furiosa_opt_models::Hbm>::new(
+        Ok(models::Tensor::<prelude::HbmBuffer>::new(
             buffer.alias(..)?,
             shape.to_vec(),
             dtype,
@@ -516,7 +507,7 @@ impl Tensor {
     }
 
     pub(super) fn from_engine(
-        tensor: furiosa_opt_models::Tensor<furiosa_opt_models::Hbm>,
+        tensor: models::Tensor<prelude::HbmBuffer>,
         context: &Shared,
     ) -> Self {
         let shape = tensor.shape().to_vec();
@@ -529,10 +520,7 @@ impl Tensor {
         })
     }
 
-    fn storage_to_host(
-        inner: &furiosa_opt_models::Tensor<furiosa_opt_models::Storage>,
-        py: Python<'_>,
-    ) -> PyResult<Self> {
+    fn storage_to_host(inner: &models::Tensor<StorageBytes>, py: Python<'_>) -> PyResult<Self> {
         let shape = inner.shape().to_vec();
         let dtype = inner.dtype();
         let host = py.detach(|| inner.to_host()).map_err(Error::from)?;

@@ -2,7 +2,7 @@
 //! supported H3 execution geometry.
 
 use crate::Error;
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::View;
 use crate::checkpoint::config::{self as schema, Constant, Family, Literal, Size};
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
@@ -683,7 +683,7 @@ impl Inputs {
     /// Read the original index and audio metadata once, leaving the checkpoint's tensor/config
     /// ownership and strict loading rules intact. This method runs only on the host, outside
     /// kernels.
-    pub(crate) fn read(source: &Checkpoint) -> Result<Self, Error> {
+    pub(crate) fn read(source: View<'_>) -> Result<Self, Error> {
         let index = source.document(Path::new("model_index.json"))?;
         let prepared = prepare(source.config(), &index)?;
         let path = prepared.layout.audio_vae.weights.join("metadata.json");
@@ -896,6 +896,7 @@ fn invalid_load(name: &str, reason: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkpoint::Checkpoint;
     use serde_json::json;
 
     /// Synthetic configuration values only: no weights, outputs or captured latent statistics.
@@ -1468,23 +1469,22 @@ mod tests {
             &json!({"deliberately": "wrong location"}),
         );
         write(root.path(), "audio_vae/weights/metadata.json", &metadata);
-        let checkpoint = Checkpoint::open(root.path(), None).unwrap();
-        let expected = Inputs::from_documents(checkpoint.config(), &index, &metadata).unwrap();
-        let inputs = Inputs::read(&checkpoint).unwrap();
+        let checkpoint = Checkpoint::from_dir(root.path()).unwrap();
+        let expected = Inputs::from_documents(&checkpoint.config, &index, &metadata).unwrap();
+        let inputs = Inputs::read(checkpoint.view()).unwrap();
         assert_eq!(inputs, expected);
-        std::fs::remove_file(root.path().join("audio_vae/weights/metadata.json")).unwrap();
         assert_eq!(inputs.audio().statistics().std(), &[1.; 32]);
-        let error = Inputs::read(&checkpoint).unwrap_err();
+        let mut lacking = checkpoint.clone();
+        let sidecar = Path::new("audio_vae/weights/metadata.json");
+        assert!(lacking.assets.remove(sidecar).is_some());
+        let error = Inputs::read(lacking.view()).unwrap_err();
         assert!(matches!(error, Error::Missing(_)));
         assert_eq!(error_name(error), "audio_vae/weights/metadata.json");
-        // An override still belongs to Checkpoint; declarations are checked against disk's index.
-        let mut override_config = checkpoint.config().clone();
-        override_config["_minimax_h3"]["sigma_shift_scales"]["audio"] = json!(3.);
-        write(root.path(), "audio_vae/weights/metadata.json", &metadata);
-        let checkpoint = Checkpoint::open(root.path(), Some(override_config)).unwrap();
-        assert_eq!(
-            Inputs::read(&checkpoint).unwrap().config().shifts().audio(),
-            3.
-        );
+        // An override replaces the config alone; declarations are checked against disk's index.
+        let mut config = checkpoint.config.clone();
+        config["_minimax_h3"]["sigma_shift_scales"]["audio"] = json!(3.);
+        let checkpoint = checkpoint.with_config(config);
+        let inputs = Inputs::read(checkpoint.view()).unwrap();
+        assert_eq!(inputs.config().shifts().audio(), 3.);
     }
 }

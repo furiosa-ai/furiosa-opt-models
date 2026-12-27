@@ -1,8 +1,9 @@
 //! Stage-1 checkpoint parsing and Stage-2 leaf-level memory transfers.
 //!
 //! - Public surface: [`Checkpoint`], and the load-time [`Quantization`].
-//! - Stage 1 (`Load::load(&mut Loader<'_>)`) is host-only, 0-byte copy, and device-free, parsing a
-//!   [`Checkpoint`] into `Model<Lazy>` (strict full load) or `Model<Delta>` (partial update).
+//! - Stage 1 (`Load::load(&mut Loader<'_>)`) is host-only, 0-byte copy, and device-free, parsing the
+//!   [`View`] of a checkpoint into `Model<Lazy>` (strict full load) or `Model<Delta>` (partial
+//!   update).
 //! - Stage 2 (`Transfer` via `LeafOp`, `PatchOp`) streams leaves between `Lazy`, `Staged`, `Hbm`,
 //!   and `&Hbm`, keeping peak host RAM to a single leaf during `Lazy -> Hbm`.
 
@@ -20,6 +21,7 @@ pub(crate) use leaf::{
 };
 pub(crate) use loader::Loader;
 pub(crate) use quantization::{precision, read_quantized};
+pub(crate) use view::View;
 
 use crate::Error;
 use crate::tensor::{Delta, Lazy, Staged};
@@ -36,8 +38,9 @@ mod loader;
 pub(crate) mod quantization;
 mod store;
 mod tuple;
+mod view;
 
-/// Stage-1 single-direction, device-free parser from a [`Checkpoint`] via [`Loader`].
+/// Stage-1 single-direction, device-free parser from a checkpoint via [`Loader`].
 pub(crate) trait Load: Sized {
     /// True for scalar leaves (`Source`, `Option<Source>`) so `[T; N]` inside a rolled layer stack
     /// inserts its layer index at the stack's segment rather than appending it at the tail.
@@ -154,23 +157,18 @@ pub(crate) trait Transfer {
     ) -> Result<(), Error>;
 }
 
-/// Stage 1: parses `checkpoint` strictly into `T` with zero byte copies and no device.
-pub(crate) fn load<T: Load>(checkpoint: &Checkpoint) -> Result<T, Error> {
-    checkpoint.load()
+/// Stage 1: parses `source` strictly into `T` with zero byte copies and no device.
+pub(crate) fn load<T: Load>(source: View<'_>) -> Result<T, Error> {
+    Loader::new(source).strict(T::load)
 }
 
-/// Stage 1: parses `checkpoint` strictly under prefix `scope` into `T`.
-pub(crate) fn load_at<T: Load>(checkpoint: &Checkpoint, scope: &str) -> Result<T, Error> {
-    Loader::new(checkpoint).field("", scope, |l| l.strict(T::load))
-}
-
-/// Stage 1: parses a partial `delta` checkpoint into `T` (e.g. `Model<Delta>`).
-pub(crate) fn load_delta<T: Load>(delta: &Checkpoint) -> Result<T, Error> {
-    delta.load_delta()
+/// Stage 1: parses `source` strictly under prefix `scope` into `T`.
+pub(crate) fn load_at<T: Load>(source: View<'_>, scope: &str) -> Result<T, Error> {
+    Loader::new(source).field("", scope, |l| l.strict(T::load))
 }
 
 /// Stage 1: parses a partial `delta` checkpoint under prefix `scope` into `T`.
-pub(crate) fn load_delta_at<T: Load>(delta: &Checkpoint, scope: &str) -> Result<T, Error> {
+pub(crate) fn load_delta_at<T: Load>(delta: View<'_>, scope: &str) -> Result<T, Error> {
     Loader::delta(delta).field("", scope, |l| l.strict(T::load))
 }
 

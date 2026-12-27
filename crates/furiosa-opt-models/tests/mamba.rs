@@ -11,7 +11,7 @@ use std::io;
 
 use furiosa_opt_kernels::models::decoder::mamba::Size;
 use furiosa_opt_models::config::Family;
-use furiosa_opt_models::{Dtype, Error};
+use furiosa_opt_models::{Dtype, Error, TensorMeta};
 use serde_json::json;
 
 use common::{Published, parse, refuses_by_difference, size};
@@ -66,7 +66,7 @@ fn mamba_2_8b_loads_strictly() {
 fn missing_tensor_is_missing() {
     let mut checkpoint = MAMBA_130M.declared();
     let name = "backbone.layers.3.mixer.x_proj.weight";
-    assert!(checkpoint.remove(name));
+    assert!(checkpoint.tensors.remove(name).is_some());
     match size("MambaForCausalLM", &checkpoint) {
         Err(Error::Missing(names)) => assert_eq!(names, [name]),
         other => panic!("{other:?}"),
@@ -80,9 +80,11 @@ fn missing_tensor_is_missing() {
 fn extra_tensor_is_unexpected() {
     let mut checkpoint = MAMBA_130M.declared();
     let name = "backbone.layers.3.mixer.extra.weight";
-    checkpoint
-        .insert(name, Dtype::F32, &[1], vec![0; 4])
-        .unwrap();
+    let extra = TensorMeta {
+        dtype: Dtype::F32,
+        shape: vec![1],
+    };
+    checkpoint.tensors.insert(name.into(), extra);
     match size("MambaForCausalLM", &checkpoint) {
         Err(Error::Unexpected(names)) => assert_eq!(names, [name]),
         other => panic!("{other:?}"),

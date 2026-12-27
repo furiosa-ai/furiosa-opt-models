@@ -3,13 +3,13 @@
 //! - [`Lazy`] weight trees keep validated [`Source`] leaf recipes holding no weight bytes.
 //! - [`Staged`] weight trees keep shared, kernel-laid-out host tensors (`Arc<HostTensor<..>>`).
 //! - [`Delta`] weight trees keep optional [`Source`] leaves of a partial update checkpoint.
-//! - [`Tensor`] carries a runtime [`Dtype`] and shape in [`Storage`], [`Host`], or [`Hbm`].
+//! - [`Tensor`] gives a runtime [`Dtype`] and shape to the buffer it owns: [`StorageBytes`], a
+//!   shared [`HostBuffer`], or an [`HbmBuffer`].
 //! - A read of a stored tensor goes through a [`TensorView`] of its dtype, shape and bytes.
 
 use std::any::TypeId;
 use std::fmt;
 use std::io;
-use std::marker::PhantomData;
 use std::ops::{Range, RangeBounds};
 use std::sync::Arc;
 
@@ -187,11 +187,11 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> fmt::Debug for Sou
     }
 }
 
-/// Checkpoint storage: a model, adapter or tensor whose values still lie in its checkpoint.
+/// Checkpoint storage: a model or adapter whose values still lie in its checkpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Storage;
 
-/// Host memory: a model, adapter or tensor whose values are staged for upload.
+/// Host memory: a model or adapter whose values are staged for upload.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Host;
 
@@ -220,66 +220,80 @@ impl Memory for Delta {
     type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = Option<Source<D, C, S>>;
 }
 
-enum TensorBacking {
-    Storage(Option<(Arc<dyn AsRef<[u8]> + Send + Sync>, Range<usize>)>),
-    Host(Arc<HostBuffer>),
-    Hbm(HbmBuffer),
+/// The bytes of a stored tensor: a range of a mapped checkpoint file, or of host memory.
+#[derive(Clone)]
+pub struct StorageBytes {
+    bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    range: Range<usize>,
 }
 
-impl fmt::Debug for TensorBacking {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Storage(bytes) => formatter
-                .debug_tuple("Storage")
-                .field(&bytes.as_ref().map(|(_, range)| range.len()))
-                .finish(),
-            Self::Host(buffer) => formatter.debug_tuple("Host").field(&buffer.len()).finish(),
-            Self::Hbm(buffer) => formatter.debug_tuple("Hbm").field(buffer).finish(),
+impl StorageBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        &(*self.bytes).as_ref()[self.range.clone()]
+    }
+
+    pub fn len(&self) -> usize {
+        self.range.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.range.is_empty()
+    }
+
+    /// A copy in host memory, which no later change to the mapped file reaches.
+    pub fn detach(&self) -> Self {
+        let bytes = self.as_slice().to_vec();
+        Self {
+            range: 0..bytes.len(),
+            bytes: Arc::new(bytes),
         }
     }
 }
 
-impl Clone for TensorBacking {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Storage(bytes) => Self::Storage(bytes.clone()),
-            Self::Host(buffer) => Self::Host(Arc::clone(buffer)),
-            Self::Hbm(buffer) => Self::Hbm(share(buffer)),
-        }
-    }
-}
-
-/// A runtime-typed tensor in memory `M`: its backing buffer, logical shape, and element dtype.
-pub struct Tensor<M = Hbm> {
-    backing: TensorBacking,
-    shape: Vec<usize>,
-    dtype: Dtype,
-    _memory: PhantomData<fn() -> M>,
-}
-
-impl<M> fmt::Debug for Tensor<M> {
+impl fmt::Debug for StorageBytes {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Tensor")
-            .field("backing", &self.backing)
-            .field("shape", &self.shape)
-            .field("dtype", &self.dtype)
-            .finish()
+            .debug_struct("StorageBytes")
+            .field("len", &self.len())
+            .finish_non_exhaustive()
     }
 }
 
-impl<M> Clone for Tensor<M> {
+/// The element type and shape of a tensor, without its values.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TensorMeta {
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+}
+
+/// A runtime-typed tensor: the buffer `B` that holds its values, its shape, and its dtype.
+#[derive(Debug)]
+pub struct Tensor<B = HbmBuffer> {
+    buffer: B,
+    shape: Vec<usize>,
+    dtype: Dtype,
+}
+
+impl Clone for Tensor<StorageBytes> {
     fn clone(&self) -> Self {
-        Self {
-            backing: self.backing.clone(),
-            shape: self.shape.clone(),
-            dtype: self.dtype,
-            _memory: PhantomData,
-        }
+        self.with(self.buffer.clone())
     }
 }
 
-impl<M> Tensor<M> {
+impl Clone for Tensor<Arc<HostBuffer>> {
+    fn clone(&self) -> Self {
+        self.with(Arc::clone(&self.buffer))
+    }
+}
+
+/// Another owner of the same device storage.
+impl Clone for Tensor<HbmBuffer> {
+    fn clone(&self) -> Self {
+        self.with(share(&self.buffer))
+    }
+}
+
+impl<B> Tensor<B> {
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
@@ -287,9 +301,33 @@ impl<M> Tensor<M> {
     pub fn dtype(&self) -> Dtype {
         self.dtype
     }
+
+    pub fn meta(&self) -> TensorMeta {
+        TensorMeta {
+            dtype: self.dtype,
+            shape: self.shape.clone(),
+        }
+    }
+
+    pub fn buffer(&self) -> &B {
+        &self.buffer
+    }
+
+    pub fn into_buffer(self) -> B {
+        self.buffer
+    }
+
+    /// `buffer`, which holds the same number of bytes, under this tensor's shape and dtype.
+    fn with(&self, buffer: B) -> Self {
+        Self {
+            buffer,
+            shape: self.shape.clone(),
+            dtype: self.dtype,
+        }
+    }
 }
 
-impl Tensor<Storage> {
+impl Tensor<StorageBytes> {
     /// Constructs a stored tensor from raw little-endian `bytes`, refusing a length mismatch.
     pub fn from_bytes(dtype: Dtype, shape: Vec<usize>, bytes: Vec<u8>) -> Result<Self, Error> {
         check_size(dtype, &shape, bytes.len())?;
@@ -297,28 +335,24 @@ impl Tensor<Storage> {
         Ok(Self::from_mapped(dtype, shape, Arc::new(bytes), range))
     }
 
-    /// Little-endian bytes, or `None` for a header-only declared tensor.
-    pub fn bytes(&self) -> Option<&[u8]> {
-        match &self.backing {
-            TensorBacking::Storage(bytes) => bytes
-                .as_ref()
-                .map(|(bytes, range)| &(**bytes).as_ref()[range.clone()]),
-            _ => unreachable!("Tensor<Storage> holds Storage backing"),
-        }
+    /// The tensor's little-endian bytes.
+    pub fn bytes(&self) -> &[u8] {
+        self.buffer.as_slice()
     }
 
-    /// Copies bytes into a page-locked [`HostBuffer`], refusing a header-only declared tensor.
-    pub fn to_host(&self) -> Result<Tensor<Host>, Error> {
-        let bytes = self
-            .bytes()
-            .ok_or_else(|| Error::InvalidInput("tensor is declared without values".into()))?;
-        let mut host = HostBuffer::zero(bytes.len());
-        host.copy_from_slice(bytes);
-        Tensor::<Host>::new(Arc::new(host), self.shape.clone(), self.dtype)
+    /// This tensor with its bytes copied into host memory, apart from its checkpoint file.
+    pub fn detach(&self) -> Self {
+        self.with(self.buffer.detach())
+    }
+
+    /// Copies bytes into a page-locked [`HostBuffer`].
+    pub fn to_host(&self) -> Result<Tensor<Arc<HostBuffer>>, Error> {
+        let host = HostBuffer::from(self.bytes());
+        Tensor::<Arc<HostBuffer>>::new(Arc::new(host), self.shape.clone(), self.dtype)
     }
 
     /// Stages bytes into host memory and uploads them into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Tensor<Hbm>, Error> {
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Tensor<HbmBuffer>, Error> {
         self.to_host()?.to_hbm(device)
     }
 
@@ -329,62 +363,35 @@ impl Tensor<Storage> {
         range: Range<usize>,
     ) -> Self {
         Self {
-            backing: TensorBacking::Storage(Some((bytes, range))),
+            buffer: StorageBytes { bytes, range },
             shape,
             dtype,
-            _memory: PhantomData,
         }
     }
 
-    pub(crate) fn declared(dtype: Dtype, shape: Vec<usize>) -> Self {
-        Self {
-            backing: TensorBacking::Storage(None),
-            shape,
-            dtype,
-            _memory: PhantomData,
+    pub(crate) fn view(&self) -> TensorView<'_> {
+        TensorView {
+            dtype: self.dtype,
+            shape: self.shape.clone(),
+            data: self.bytes(),
         }
-    }
-
-    /// The tensor stored as `name`, with its values; a header-only tensor has none to read.
-    pub(crate) fn view(&self, name: &str) -> TensorView<'_> {
-        let Some(bytes) = self.bytes() else {
-            panic!(
-                "{name} is declared without values: its checkpoint holds names, dtypes and shapes"
-            );
-        };
-        TensorView::new(self.dtype, self.shape.clone(), bytes).expect("checked when stored")
     }
 }
 
-impl Tensor<Host> {
+impl Tensor<Arc<HostBuffer>> {
     /// The tensor `buffer` holds, refused unless its bytes are exactly `shape` of `dtype`.
     pub fn new(buffer: Arc<HostBuffer>, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
         check_size(dtype, &shape, buffer.len())?;
         Ok(Self {
-            backing: TensorBacking::Host(buffer),
+            buffer,
             shape,
             dtype,
-            _memory: PhantomData,
         })
     }
 
-    pub fn buffer(&self) -> &Arc<HostBuffer> {
-        match &self.backing {
-            TensorBacking::Host(buffer) => buffer,
-            _ => unreachable!("Tensor<Host> holds Host backing"),
-        }
-    }
-
-    pub fn into_buffer(self) -> Arc<HostBuffer> {
-        match self.backing {
-            TensorBacking::Host(buffer) => buffer,
-            _ => unreachable!("Tensor<Host> holds Host backing"),
-        }
-    }
-
     /// Uploads this host tensor into HBM of `device`, replicating across chips when needed.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Tensor<Hbm>, Error> {
-        let buffer = self.buffer();
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Tensor<HbmBuffer>, Error> {
+        let buffer = &self.buffer;
         let copies;
         let source: &HostBuffer = match usize::from(device.topology().chips) {
             1 => buffer,
@@ -399,40 +406,25 @@ impl Tensor<Host> {
             source.to_hbm(&mut device.pdma).await
         }))
         .map_err(device_error)?;
-        Tensor::<Hbm>::new(buffer, self.shape.clone(), self.dtype)
+        Tensor::<HbmBuffer>::new(buffer, self.shape.clone(), self.dtype)
     }
 }
 
-impl Tensor<Hbm> {
+impl Tensor<HbmBuffer> {
     /// The tensor `buffer` holds on each chip, refused unless a chip's bytes are exactly `shape` of
     /// `dtype`.
     pub fn new(buffer: HbmBuffer, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
         check_size(dtype, &shape, buffer.size())?;
         Ok(Self {
-            backing: TensorBacking::Hbm(buffer),
+            buffer,
             shape,
             dtype,
-            _memory: PhantomData,
         })
     }
 
-    pub fn buffer(&self) -> &HbmBuffer {
-        match &self.backing {
-            TensorBacking::Hbm(buffer) => buffer,
-            _ => unreachable!("Tensor<Hbm> holds Hbm backing"),
-        }
-    }
-
-    pub fn into_buffer(self) -> HbmBuffer {
-        match self.backing {
-            TensorBacking::Hbm(buffer) => buffer,
-            _ => unreachable!("Tensor<Hbm> holds Hbm backing"),
-        }
-    }
-
     /// Downloads this HBM tensor's first-chip elements into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Tensor<Host>, Error> {
-        let source = self.buffer();
+    pub fn to_host(&self, device: &mut Device) -> Result<Tensor<Arc<HostBuffer>>, Error> {
+        let source = &self.buffer;
         let mut host = vec![0u8; source.size()];
         if !host.is_empty() {
             block_on(task::unconstrained(async {
@@ -444,7 +436,7 @@ impl Tensor<Hbm> {
             }))
             .map_err(device_error)?;
         }
-        Tensor::<Host>::new(
+        Tensor::<Arc<HostBuffer>>::new(
             Arc::new(HostBuffer::from(host)),
             self.shape.clone(),
             self.dtype,
@@ -505,7 +497,7 @@ pub(crate) fn alias<D: Scalar, Chips: M, E: M>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Dtype, Hbm, Host, Storage, Tensor};
+    use super::{Dtype, StorageBytes, Tensor};
     use crate::Error;
     use furiosa_opt_std::prelude::{HbmBuffer, HostBuffer, Topology};
     use std::io;
@@ -535,14 +527,15 @@ mod tests {
                 .and_then(|buffer| buffer.alias(..bytes))
                 .map_err(io::Error::other)?;
             Ok::<_, Error>([
-                Tensor::<Storage>::from_bytes(dtype, shape.to_vec(), vec![0u8; bytes]).map(drop),
-                Tensor::<Host>::new(
+                Tensor::<StorageBytes>::from_bytes(dtype, shape.to_vec(), vec![0u8; bytes])
+                    .map(drop),
+                Tensor::<Arc<HostBuffer>>::new(
                     Arc::new(HostBuffer::from(vec![0u8; bytes])),
                     shape.to_vec(),
                     dtype,
                 )
                 .map(drop),
-                Tensor::<Hbm>::new(hbm, shape.to_vec(), dtype).map(drop),
+                Tensor::<HbmBuffer>::new(hbm, shape.to_vec(), dtype).map(drop),
             ])
         };
         for (bytes, shape, dtype) in [
@@ -566,12 +559,18 @@ mod tests {
         Ok(())
     }
 
-    /// A tensor declared without values has none to stage.
+    /// A detached tensor holds the same bytes, dtype and shape, and no longer its source.
     #[test]
-    fn refuses_to_stage_a_declared_tensor() {
-        assert!(matches!(
-            Tensor::<Storage>::declared(Dtype::Bf16, vec![2]).to_host(),
-            Err(Error::InvalidInput(_))
-        ));
+    fn detaches_from_its_source() {
+        let source = Arc::new(vec![0u8, 1, 2, 3, 4, 5]);
+        let mapped = Tensor::from_mapped(Dtype::Bf16, vec![2], source.clone(), 1..5);
+        let detached = mapped.detach();
+        drop(mapped);
+        assert_eq!(Arc::strong_count(&source), 1);
+        assert_eq!(detached.bytes(), [1, 2, 3, 4]);
+        assert_eq!(
+            (detached.dtype(), detached.shape()),
+            (Dtype::Bf16, &[2][..])
+        );
     }
 }

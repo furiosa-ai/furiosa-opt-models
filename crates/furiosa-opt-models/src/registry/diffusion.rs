@@ -2,7 +2,7 @@
 
 use super::{Entry, Implementation, Matcher};
 use crate::Error;
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::View;
 use crate::model::diffusion::minimax_h3;
 
 pub(super) const MINIMAX_H3: &[Implementation] = &[Implementation::diffusion(
@@ -18,7 +18,7 @@ impl Implementation {
         size: &'static str,
         match_checkpoint: Matcher,
         chips: usize,
-        check: fn(&Checkpoint) -> Result<(), Error>,
+        check: fn(View<'_>) -> Result<(), Error>,
     ) -> Self {
         Self {
             size,
@@ -31,7 +31,7 @@ impl Implementation {
     pub(crate) fn choose_diffusion(
         name: &str,
         implementations: &'static [Self],
-        source: &Checkpoint,
+        source: View<'_>,
     ) -> Result<&'static Self, Error> {
         let pipelines: Vec<&'static Self> = implementations
             .iter()
@@ -47,7 +47,7 @@ impl Implementation {
     }
 
     /// Validate a pipeline's component documents before any weight is read.
-    pub(crate) fn check(&self, source: &Checkpoint) -> Result<(), Error> {
+    pub(crate) fn check(&self, source: View<'_>) -> Result<(), Error> {
         match self.entry {
             Entry::Diffusion { check, .. } => check(source),
             Entry::Decoder { .. } | Entry::Encoder { .. } => Ok(()),

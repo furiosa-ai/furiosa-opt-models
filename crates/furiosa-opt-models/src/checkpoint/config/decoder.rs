@@ -6,7 +6,7 @@ use super::{
     Disabled, Literal, PerLayer, Positive, Quantization, Scheme, flattened, parse, refuse,
 };
 use crate::Error;
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::View;
 use furiosa_opt_kernels::models::decoder::{Projections, form};
 use furiosa_opt_kernels::ops::rotary::PairFrequencies;
 use furiosa_opt_kernels::tensor::quant::nvfp4::{W4A4, W4A16};
@@ -275,7 +275,7 @@ impl Requirement {
     /// Refuses `source` unless it holds the weights these projections read: BF16 ones if it
     /// declares no quantization, quantized ones only if a load quantizes them, else the ones it
     /// declares.
-    pub(crate) fn admits(self, source: &Checkpoint) -> Result<(), Error> {
+    pub(crate) fn admits(self, source: View<'_>) -> Result<(), Error> {
         const DECLARED: &str = "config.json:quantization_config";
         let declared = (source.declaration()?)
             .map(parse::<Quantization>)
@@ -386,7 +386,7 @@ impl<
 }
 
 /// Admits `source` when its quantization declaration matches projection form `P`.
-pub(crate) fn admits<P: Required>(source: &Checkpoint) -> Result<(), Error> {
+pub(crate) fn admits<P: Required>(source: View<'_>) -> Result<(), Error> {
     P::REQUIREMENT.admits(source)
 }
 
@@ -411,7 +411,12 @@ pub(crate) fn bind_spectrum<Head: AxisName, R: AxisName>(
 mod tests {
     use super::super::parse;
     use super::*;
+    use crate::checkpoint::Checkpoint;
     use serde_json::json;
+
+    fn configured(config: serde_json::Value) -> Checkpoint {
+        Checkpoint::default().with_config(config)
+    }
 
     /// Each layer type's geometry is its own per-layer fields over the document's, with the full
     /// layers' `global_*` spelling read as theirs; per-layer fields without layer types are refused.
@@ -581,28 +586,28 @@ mod tests {
     #[test]
     fn admits_absent_and_null_declarations_alike() {
         use crate::checkpoint::Quantization;
-        let directory = tempfile::tempdir().unwrap();
         let source = |declared: Option<serde_json::Value>| {
             let mut config = json!({});
             if let Some(declared) = declared {
                 config["quantization_config"] = declared;
             }
-            Checkpoint::open(directory.path(), Some(config)).unwrap()
+            configured(config)
         };
         let refused = |result: Result<(), Error>| match result {
             Err(Error::Unsupported { name, .. }) => name,
             other => panic!("{other:?} is not `Unsupported`"),
         };
         for stored in [source(None), source(Some(serde_json::Value::Null))] {
+            let stored = stored.view();
             let quantized = stored.quantized(Quantization::Fp8PerChannel).unwrap();
-            assert!(Requirement::Unquantized.admits(&stored).is_ok());
-            assert!(Requirement::Undeclared.admits(&quantized).is_ok());
+            assert!(Requirement::Unquantized.admits(stored).is_ok());
+            assert!(Requirement::Undeclared.admits(quantized).is_ok());
             assert_eq!(
-                refused(Requirement::Unquantized.admits(&quantized)),
+                refused(Requirement::Unquantized.admits(quantized)),
                 "quantization"
             );
             assert_eq!(
-                refused(Requirement::Undeclared.admits(&stored)),
+                refused(Requirement::Undeclared.admits(stored)),
                 "quantization"
             );
         }
@@ -610,17 +615,18 @@ mod tests {
             "quant_method": "fp8", "activation_scheme": "dynamic",
             "weight_block_size": [128, 128], "ignored_layers": ["lm_head"],
         })));
+        let blocks = blocks.view();
         let declared = "config.json:quantization_config";
         for requirement in [Requirement::Unquantized, Requirement::Undeclared] {
-            assert_eq!(refused(requirement.admits(&blocks)), declared);
+            assert_eq!(refused(requirement.admits(blocks)), declared);
         }
         let block = Requirement::Declared(Scheme::Block);
-        assert!(block.admits(&blocks).is_ok());
+        assert!(block.admits(blocks).is_ok());
         match blocks.quantized(Quantization::Fp8PerChannel).err() {
             Some(Error::InvalidData { name, .. }) => assert_eq!(name, declared),
             other => panic!("{other:?} is not `InvalidData`"),
         }
-        match Requirement::Unquantized.admits(&source(Some(json!(5)))) {
+        match Requirement::Unquantized.admits(source(Some(json!(5))).view()) {
             Err(Error::InvalidData { name, .. }) => assert_eq!(name, declared),
             other => panic!("{other:?} is not `InvalidData`"),
         }
@@ -629,7 +635,6 @@ mod tests {
     /// NVFP4 projections admit only the inputs they read: W4A4 ones quantized, W4A16 ones in BF16.
     #[test]
     fn admits_nvfp4_inputs_only_as_declared() {
-        let directory = tempfile::tempdir().unwrap();
         let values = json!({"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16});
         let source = |algorithm: &str, inputs: serde_json::Value| {
             let config = json!({"quantization_config": {
@@ -638,15 +643,15 @@ mod tests {
                     "targets": ["Linear"], "weights": values, "input_activations": inputs,
                 }},
             }});
-            Checkpoint::open(directory.path(), Some(config)).unwrap()
+            configured(config)
         };
         let w4a4 = source("NVFP4", values.clone());
         let w4a16 = source("W4A16_NVFP4", serde_json::Value::Null);
         let quantized = <form::Nvfp4BlockScaled as Required>::REQUIREMENT;
         let bf16 = <form::Nvfp4BlockScaled<W4A16> as Required>::REQUIREMENT;
-        assert!(quantized.admits(&w4a4).is_ok());
-        assert!(bf16.admits(&w4a16).is_ok());
-        for (requirement, source) in [(quantized, &w4a16), (bf16, &w4a4)] {
+        assert!(quantized.admits(w4a4.view()).is_ok());
+        assert!(bf16.admits(w4a16.view()).is_ok());
+        for (requirement, source) in [(quantized, w4a16.view()), (bf16, w4a4.view())] {
             match requirement.admits(source) {
                 Err(Error::Unsupported { name, .. }) => {
                     assert_eq!(name, "config.json:quantization_config");
@@ -659,9 +664,8 @@ mod tests {
     /// An NVFP4 line refuses a checkpoint that declares no quantization, naming its scheme alone.
     #[test]
     fn refuses_undeclared_nvfp4() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = Checkpoint::open(directory.path(), Some(serde_json::json!({}))).unwrap();
-        match Requirement::Declared(Scheme::Nvfp4).admits(&source) {
+        let source = configured(json!({}));
+        match Requirement::Declared(Scheme::Nvfp4).admits(source.view()) {
             Err(Error::Unsupported { name, reason }) => assert_eq!(
                 (name.as_str(), reason.as_str()),
                 (

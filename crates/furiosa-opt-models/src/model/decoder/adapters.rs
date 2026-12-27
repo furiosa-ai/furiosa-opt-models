@@ -13,7 +13,7 @@
 use crate::Error;
 use crate::Hbm;
 use crate::checkpoint::{self, Checkpoint, Load, Transfer};
-use crate::tensor::{Dtype, Host, Lazy, Staged, Storage, alias};
+use crate::tensor::{Dtype, Host, Lazy, Staged, Storage, Tensor, alias};
 use furiosa_opt_kernels::models::decoder::RANK;
 use furiosa_opt_std::prelude::*;
 use serde_json::Value;
@@ -135,7 +135,7 @@ impl TryFrom<&Value> for LoraConfig {
 }
 
 fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
-    let LoraConfig { rank, scale } = LoraConfig::try_from(checkpoint.config())?;
+    let LoraConfig { rank, scale } = LoraConfig::try_from(&checkpoint.config)?;
     let factor = |name: &str| {
         FACTORS.iter().enumerate().find_map(|(at, factor)| {
             let module = name.strip_suffix(factor)?.strip_suffix('.')?;
@@ -143,7 +143,7 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
         })
     };
     let mut pairs: BTreeMap<String, [bool; 2]> = BTreeMap::new();
-    for (module, at) in checkpoint.names().filter_map(factor) {
+    for (module, at) in checkpoint.tensors.keys().filter_map(|name| factor(name)) {
         pairs.entry(module).or_default()[at] = true;
     }
     let missing: Vec<String> = pairs
@@ -159,41 +159,36 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
     if !missing.is_empty() {
         return Err(Error::missing(missing));
     }
-    let mut out = Checkpoint::default();
-    for name in checkpoint.names() {
-        let view = checkpoint.get(name).expect("a name the checkpoint lists");
-        let (dtype, data) = match factor(name) {
-            None => (view.dtype(), view.data().to_vec()),
-            Some((_, at)) => {
-                let invalid = |reason: String| Error::InvalidData {
-                    name: name.into(),
-                    reason,
-                };
-                let shape = view.shape();
-                if shape.len() != 2 {
-                    return Err(invalid(format!("shape {shape:?}, not a matrix")));
-                }
-                if shape[at] != rank {
-                    let reason = format!(
-                        "shape {shape:?}, of rank {}, not the configured {rank}",
-                        shape[at]
-                    );
-                    return Err(invalid(reason));
-                }
-                let dtype = view.dtype();
-                let values = Checkpoint::floats(&view)
-                    .ok_or_else(|| invalid(format!("stored as {dtype}, not a float")))?;
-                let times = if at == 1 { scale } else { 1.0 };
-                let bytes = values
-                    .into_iter()
-                    .flat_map(|value| (times * value).to_le_bytes());
-                (Dtype::F32, bytes.collect())
-            }
+    let mut tensors = checkpoint.tensors.clone();
+    for (name, stored) in &mut tensors {
+        let Some((_, at)) = factor(name) else {
+            continue;
         };
-        out.insert(name, dtype, view.shape(), data)
-            .expect("each name once, its bytes filling its shape");
+        let invalid = |reason: String| Error::InvalidData {
+            name: name.clone(),
+            reason,
+        };
+        let shape = stored.shape();
+        if shape.len() != 2 {
+            return Err(invalid(format!("shape {shape:?}, not a matrix")));
+        }
+        if shape[at] != rank {
+            let reason = format!(
+                "shape {shape:?}, of rank {}, not the configured {rank}",
+                shape[at]
+            );
+            return Err(invalid(reason));
+        }
+        let values = Checkpoint::floats(&stored.view())
+            .ok_or_else(|| invalid(format!("stored as {}, not a float", stored.dtype())))?;
+        let times = if at == 1 { scale } else { 1.0 };
+        let bytes = values
+            .into_iter()
+            .flat_map(|value| (times * value).to_le_bytes())
+            .collect();
+        *stored = Tensor::from_bytes(Dtype::F32, shape.to_vec(), bytes)?;
     }
-    Ok(out)
+    Ok(Checkpoint::from_tensors(tensors))
 }
 
 fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, Error>
@@ -202,7 +197,7 @@ where
     T::In<Lazy>: Load,
 {
     let source = scaled(checkpoint)?;
-    let staged = checkpoint::load::<T::In<Lazy>>(&source)?;
+    let staged = checkpoint::load::<T::In<Lazy>>(source.view())?;
     checkpoint::to_hbm::<T>(&staged, device)
 }
 
@@ -250,7 +245,7 @@ where
             unreachable!("storage memory holds a checkpoint");
         };
         let source = scaled(checkpoint)?;
-        let staged = checkpoint::load::<T::In<Lazy>>(&source)?;
+        let staged = checkpoint::load::<T::In<Lazy>>(source.view())?;
         let tree = checkpoint::to_host::<T>(&staged)?;
         Ok(Arc::new(Self(AdapterState::Host(tree))))
     }
@@ -373,7 +368,7 @@ impl Adapter<Storage> {
         T::In<Lazy>: Load,
         T::In<Staged>: Send + Sync + 'static,
     {
-        let _ = LoraConfig::try_from(checkpoint.config())?;
+        let _ = LoraConfig::try_from(&checkpoint.config)?;
         Ok(Self {
             backing: Arc::new(TypedAdapter::<T>(AdapterState::Storage(checkpoint.clone()))),
             _memory: PhantomData,
@@ -537,25 +532,14 @@ mod tests {
         assert_send_sync::<Adapter<Host>>();
         assert_send_sync::<Adapter<Hbm>>();
 
-        let empty = tempfile::tempdir().unwrap();
-        let valid = Checkpoint::open(
-            empty.path(),
-            Some(serde_json::json!({
+        let lora = |rank: usize| {
+            Checkpoint::default().with_config(serde_json::json!({
                 "peft_type": "LORA",
-                "r": 4,
+                "r": rank,
                 "lora_alpha": 8,
-            })),
-        )
-        .unwrap();
-        let invalid = Checkpoint::open(
-            empty.path(),
-            Some(serde_json::json!({
-                "peft_type": "LORA",
-                "r": 64,
-                "lora_alpha": 8,
-            })),
-        )
-        .unwrap();
+            }))
+        };
+        let (valid, invalid) = (lora(4), lora(64));
         assert!(matches!(
             Adapter::<Storage>::open_typed::<MockTree>(&invalid),
             Err(Error::Unsupported { name, .. }) if name == "adapter_config.json:r"
