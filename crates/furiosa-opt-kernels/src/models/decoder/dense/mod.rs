@@ -10,15 +10,6 @@
     reason = "device code is compiled for one size and one weight form at a time"
 )]
 
-#[path = "schedule.rs"]
-pub mod schedule;
-#[path = "../serve.rs"]
-pub mod serve;
-
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 pub use super::{
     ForCausalLM, Size,
     weights::{Base, Stack},
@@ -31,8 +22,14 @@ use crate::ops::{
     primitives::method::{Direct, Main},
 };
 use crate::tensor::parallel::Chip;
-
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 pub use serve::*;
+
+#[path = "schedule.rs"]
+pub mod schedule;
+#[path = "../serve.rs"]
+pub mod serve;
 
 pub type ClQ = m![KvHeads / 4];
 pub type ClO = m![Hidden / HiddenHalf];

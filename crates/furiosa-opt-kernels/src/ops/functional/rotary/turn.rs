@@ -1,12 +1,10 @@
 //! Rotary embedding of projected heads in the slices that projected them, eight rows a slice.
 
-use std::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::Module;
 use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Ordered, Packets, Unzip, ZipWith};
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 axes![One = 1, Half = 2, Turned = 2];
 
@@ -21,6 +19,7 @@ impl<R: AxisName, T: AxisName> AxisName for Tiles<R, T> {
 
 /// Coefficients of `F` tiles: a slice holds those of the rows it projects.
 pub type Turns<Chips, C, S, F, T, Head> = DmTensor<bf16, Chips, C, S, m![{ F }, T % 8, Head]>;
+
 /// The coefficients of a launch's first tile.
 pub type FirstTurns<Chips, C, S, T, Head> = Turns<Chips, C, S, Symbol<One>, T, Head>;
 
@@ -149,33 +148,6 @@ impl<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName>
     }
 }
 
-fn operand<Chips: M, C: M, S: M, F: AxisName, T: AxisName, Head: AxisName>(
-    device: &mut Device,
-    turns: &Turns<Chips, C, S, Symbol<F>, T, Head>,
-    (tile, part): (usize, usize),
-) -> VrfTensor<f32, Chips, C, S, m![T % 4, Turned, Head % 64]> {
-    // SAFETY: a row's coefficients are two halves of consecutive channels.
-    let turns = unsafe {
-        turns
-            .view()
-            .reshape::<Chips, C, S, m![F, T % 8, Turned, Head % 64]>()
-    }
-    .tile::<m![F], 1, m![F = 1 # F, T % 8, Turned, Head % 64]>(tile)
-    .tile::<m![T % 8 / 4], 1, m![F = 1 # F, T % 8 / 4 = 1 # 2, T % 4, Turned, Head % 64]>(part);
-    type Order<T, Head> = Packets<
-        m![T % 4, Turned, Head % 64 / 8],
-        m![Head % 8],
-        m![Head % 8],
-        m![T % 4, Turned, Head % 64 / 16],
-        m![Head % 16],
-    >;
-    Contramap::<
-        VrfTensor<f32, Chips, C, S, m![T % 4, Turned, Head % 64]>,
-        Ordered<Order<T, Head>, Sub>,
-    >::new()
-    .forward(device, turns)
-}
-
 type Fused<Chips, C, B, P, T, Thirds, Head> =
     DmTensor<bf16, Chips, C, m![{ B }, { P }], m![T % 8, { Thirds }, Head]>;
 
@@ -265,4 +237,31 @@ impl<
             .tile::<Thirds, 1, m![T % 8, { Thirds } = 1 # 3, Head]>(2)
             .to_hbm_view(&mut device.tdma, to);
     }
+}
+
+fn operand<Chips: M, C: M, S: M, F: AxisName, T: AxisName, Head: AxisName>(
+    device: &mut Device,
+    turns: &Turns<Chips, C, S, Symbol<F>, T, Head>,
+    (tile, part): (usize, usize),
+) -> VrfTensor<f32, Chips, C, S, m![T % 4, Turned, Head % 64]> {
+    // SAFETY: a row's coefficients are two halves of consecutive channels.
+    let turns = unsafe {
+        turns
+            .view()
+            .reshape::<Chips, C, S, m![F, T % 8, Turned, Head % 64]>()
+    }
+    .tile::<m![F], 1, m![F = 1 # F, T % 8, Turned, Head % 64]>(tile)
+    .tile::<m![T % 8 / 4], 1, m![F = 1 # F, T % 8 / 4 = 1 # 2, T % 4, Turned, Head % 64]>(part);
+    type Order<T, Head> = Packets<
+        m![T % 4, Turned, Head % 64 / 8],
+        m![Head % 8],
+        m![Head % 8],
+        m![T % 4, Turned, Head % 64 / 16],
+        m![Head % 16],
+    >;
+    Contramap::<
+        VrfTensor<f32, Chips, C, S, m![T % 4, Turned, Head % 64]>,
+        Ordered<Order<T, Head>, Sub>,
+    >::new()
+    .forward(device, turns)
 }

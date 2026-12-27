@@ -2,12 +2,15 @@ use super::*;
 use crate::Module;
 
 pub(crate) type ValueSlice<KvHeads, Head> = m![KvHeads % 4, Head / 16, Cache / 16];
+
 /// One panel's values staged one 16 × 16 tile per slice.
 pub(crate) type Staged<KvHeads, Head> =
     DmTensor<bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, m![Cache % 16, Head % 16]>;
+
 /// Where a panel's keys wait in data memory before their switch into the register file.
 pub(crate) type KeyStage<KvHeads> = m![KvHeads % 4, Cache / 8 % 8, Cache / 64, Cache / 2 % 4];
 type ValueStage<KvHeads> = m![KvHeads % 4, Cache % 16 / 2, Cache / 16];
+
 pub(crate) type Keys<KvHeads, Groups, Head> = TrfTensor<
     bf16,
     Chip,
@@ -22,6 +25,7 @@ pub(crate) type Keys<KvHeads, Groups, Head> = TrfTensor<
         Head % 16
     ],
 >;
+
 pub(crate) type Values<KvHeads, Groups, Head> = TrfTensor<
     bf16,
     Chip,
@@ -291,35 +295,6 @@ impl<KvHeads: AxisName, Head: AxisName, V: M, O: M>
     }
 }
 
-/// One panel's values in HBM with every row past `last` zero: row `last` of the causal tile marks
-/// the keys past it.
-pub(crate) fn cut<KvHeads: AxisName, Head: AxisName, V: M>(
-    context: &mut Device,
-    values: HbmTensorView<'_, bf16, Chip, V>,
-    (causal, last): (&Causal, usize),
-) -> HbmTensor<bf16, Chip, m![Cache, KvHeads, Head]> {
-    let tokens: history::Tokens<KvHeads, Head> = values.to_dm(&mut context.tdma);
-    // SAFETY: the two row axes have the same contiguous 128-element order.
-    let past: DmTensor<i8, Chip, Cluster<KvHeads>, history::DmSlices<KvHeads>, m![Cache % Block]> =
-        unsafe { causal.view().reshape::<Chip, m![Rows, Cache]>() }
-            .tile::<m![Rows], 1, m![Rows = 1 # Rows, Cache]>(last)
-            .to_dm(&mut context.tdma);
-    let distance: history::Distance<KvHeads> = context
-        .main
-        .begin(past.view())
-        .fetch::<m![Cache % Block / 8], m![Cache % 8]>()
-        .fetch_cast::<i32>()
-        .collect::<m![Cache % Block / 8], m![Cache % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_fxp(FxpBinaryOp::SubFxpSat, 1i32)
-        .vector_final()
-        .commit_trim::<m![Cache % 8]>()
-        .commit();
-    let ended = Module::forward(&history::End::<Head>(PhantomData), &mut *context, &distance);
-    Module::forward(&history::Zero, context, (&tokens, &ended))
-}
-
 /// Restages one panel's values from HBM into `output` with every row past `last` zero.
 pub(crate) struct Cut;
 
@@ -447,4 +422,33 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
             values.view(),
         )
     }
+}
+
+/// One panel's values in HBM with every row past `last` zero: row `last` of the causal tile marks
+/// the keys past it.
+pub(crate) fn cut<KvHeads: AxisName, Head: AxisName, V: M>(
+    context: &mut Device,
+    values: HbmTensorView<'_, bf16, Chip, V>,
+    (causal, last): (&Causal, usize),
+) -> HbmTensor<bf16, Chip, m![Cache, KvHeads, Head]> {
+    let tokens: history::Tokens<KvHeads, Head> = values.to_dm(&mut context.tdma);
+    // SAFETY: the two row axes have the same contiguous 128-element order.
+    let past: DmTensor<i8, Chip, Cluster<KvHeads>, history::DmSlices<KvHeads>, m![Cache % Block]> =
+        unsafe { causal.view().reshape::<Chip, m![Rows, Cache]>() }
+            .tile::<m![Rows], 1, m![Rows = 1 # Rows, Cache]>(last)
+            .to_dm(&mut context.tdma);
+    let distance: history::Distance<KvHeads> = context
+        .main
+        .begin(past.view())
+        .fetch::<m![Cache % Block / 8], m![Cache % 8]>()
+        .fetch_cast::<i32>()
+        .collect::<m![Cache % Block / 8], m![Cache % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::SubFxpSat, 1i32)
+        .vector_final()
+        .commit_trim::<m![Cache % 8]>()
+        .commit();
+    let ended = Module::forward(&history::End::<Head>(PhantomData), &mut *context, &distance);
+    Module::forward(&history::Zero, context, (&tokens, &ended))
 }

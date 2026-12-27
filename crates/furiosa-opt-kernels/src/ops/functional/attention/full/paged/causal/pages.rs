@@ -1,15 +1,13 @@
 //! What a causal prompt chunk reads besides the cache: its counts, block offsets and positions.
 
-use std::io;
-use std::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::{HbmBuffer, HostBufferSlice};
-
 use crate::Module;
 use crate::tensor::cache::Block;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::{HbmBuffer, HostBufferSlice};
+use std::io;
+use std::marker::PhantomData;
 
 /// The positions of `W` windows of 512 keys.
 #[derive(Clone, Debug)]
@@ -22,6 +20,7 @@ impl<W: AxisName> AxisName for Reach<W> {
 
 /// Byte offset of each cache block a chunk reads, in key order.
 pub type BlockTable<W, Chips> = HbmTensor<i32, Chips, m![{ Symbol<Reach<W>> } / Block]>;
+
 /// The positions `0..W * 512` in order.
 pub type PositionTable<W, Chips> = HbmTensor<i32, Chips, m![{ Symbol<Reach<W>> }]>;
 
@@ -48,22 +47,6 @@ impl<W: AxisName> CausalChunkMasks<W> {
             windows: PhantomData,
         })
     }
-}
-
-/// Copies `words` to the front of a `len`-word buffer on every chip.
-async fn upload(device: &mut Device, words: &[i32], len: usize) -> io::Result<HbmBuffer> {
-    let mut words = words.to_vec();
-    words.resize(len, 0);
-    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    let chips = usize::from(device.topology().chips);
-    HostBufferSlice::from(&bytes.repeat(chips)[..])
-        .to_hbm(&mut device.pdma)
-        .await
-        .map_err(io::Error::other)
-}
-
-fn tensor<Chips: M, E: M>(buffer: HbmBuffer) -> io::Result<HbmTensor<i32, Chips, E>> {
-    HbmTensor::try_from(buffer).map_err(io::Error::other)
 }
 
 impl<W: AxisName, Chips: M + 'static> CausalChunkPages<W, Chips> {
@@ -126,6 +109,22 @@ impl<W: AxisName, Chips: M + 'static, X: AxisName, C: M, S: M, E: M>
             window::<W, Chips, X, 2048>(table, at).to_dm(&mut device.tdma)
         }
     }
+}
+
+/// Copies `words` to the front of a `len`-word buffer on every chip.
+async fn upload(device: &mut Device, words: &[i32], len: usize) -> io::Result<HbmBuffer> {
+    let mut words = words.to_vec();
+    words.resize(len, 0);
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let chips = usize::from(device.topology().chips);
+    HostBufferSlice::from(&bytes.repeat(chips)[..])
+        .to_hbm(&mut device.pdma)
+        .await
+        .map_err(io::Error::other)
+}
+
+fn tensor<Chips: M, E: M>(buffer: HbmBuffer) -> io::Result<HbmTensor<i32, Chips, E>> {
+    HbmTensor::try_from(buffer).map_err(io::Error::other)
 }
 
 fn window<W: AxisName, Chips: M + 'static, X: AxisName, const N: usize>(

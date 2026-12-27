@@ -6,10 +6,7 @@
 //!   before attention and the other rows once attention no longer reads them; a family's schedule
 //!   calls the phases in that order.
 
-pub mod blocks;
-
 use super::{Attention, Context, History, Paged, Positioned};
-
 use crate::Module;
 use crate::ops::functional::attention::full::paged;
 use crate::ops::functional::index::scatter;
@@ -18,6 +15,8 @@ use crate::tensor::live::{Live, Spill};
 use crate::tensor::parallel::Chip;
 use core::ops::Deref;
 use furiosa_opt_std::prelude::*;
+
+pub mod blocks;
 
 /// Writes this call's keys and values to the cache and returns the history attention reads.
 #[derive(DeviceSend)]

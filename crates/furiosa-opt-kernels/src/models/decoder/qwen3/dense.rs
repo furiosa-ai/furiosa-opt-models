@@ -13,8 +13,6 @@
     reason = "device code is compiled for one size and one weight form at a time"
 )]
 
-use furiosa_opt_std::prelude::*;
-
 use super::EPSILON;
 use crate::models::decoder::{
     self,
@@ -27,39 +25,21 @@ use crate::ops::functional::{
 };
 use crate::tensor::parallel::Chip;
 use crate::{Module, modules::generic::Named};
+use furiosa_opt_std::prelude::*;
 
 /// A head norm's gain beside the rows it scales.
 type HeadGain<S> = DmTensor<bf16, Chip, m![KvHeads / 4], S, m![Head]>;
 
-#[inline]
-fn gain<S: M, const NAME: &'static str>(
-    device: &mut Device,
-    norm: &Named<NAME, Stored<Head, EPSILON>>,
-) -> HeadGain<S> {
-    let gain: Scale<Head> = norm.0.weight.tensor.to_dm(&mut device.tdma);
-    // SAFETY: every slice holds the same gain, whatever its coordinates are called.
-    unsafe { gain.reshape() }
-}
-
-#[inline]
-fn normalize_head<T, G>(device: &mut Device, rows: T, gain: &G) -> T
-where
-    RmsNorm<Head, EPSILON, Chip, ()>: for<'a> Module<(&'a T, &'a G), Output = T>,
-{
-    RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&rows, gain))
-}
-
 /// Qwen3-0.6B.
 #[path = "."]
 pub mod b0_6 {
+    use super::{Affine, HeadGain, decoder, gain, normalize_head};
+    use furiosa_opt_std::prelude::*;
+
     #[path = "../dense/mod.rs"]
     pub mod stack;
     #[path = "../dense/affine.rs"]
     pub mod weights;
-
-    use furiosa_opt_std::prelude::*;
-
-    use super::{Affine, HeadGain, decoder, gain, normalize_head};
 
     pub type Size = super::super::Size<"0.6B">;
     pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
@@ -90,14 +70,13 @@ pub mod b0_6 {
 /// Qwen3-1.7B.
 #[path = "."]
 pub mod b1_7 {
+    use super::{Affine, HeadGain, decoder, gain, normalize_head};
+    use furiosa_opt_std::prelude::*;
+
     #[path = "../dense/mod.rs"]
     pub mod stack;
     #[path = "../dense/affine.rs"]
     pub mod weights;
-
-    use furiosa_opt_std::prelude::*;
-
-    use super::{Affine, HeadGain, decoder, gain, normalize_head};
 
     pub type Size = super::super::Size<"1.7B">;
     pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
@@ -128,14 +107,13 @@ pub mod b1_7 {
 /// Qwen3-4B.
 #[path = "."]
 pub mod b4 {
+    use super::{Affine, HeadGain, decoder, gain, normalize_head};
+    use furiosa_opt_std::prelude::*;
+
     #[path = "../dense/mod.rs"]
     pub mod stack;
     #[path = "../dense/affine.rs"]
     pub mod weights;
-
-    use furiosa_opt_std::prelude::*;
-
-    use super::{Affine, HeadGain, decoder, gain, normalize_head};
 
     pub type Size = super::super::Size<"4B">;
     pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
@@ -166,14 +144,13 @@ pub mod b4 {
 /// Qwen3-8B.
 #[path = "."]
 pub mod b8 {
+    use super::{Affine, HeadGain, decoder, gain, normalize_head};
+    use furiosa_opt_std::prelude::*;
+
     #[path = "../dense/mod.rs"]
     pub mod stack;
     #[path = "../dense/affine.rs"]
     pub mod weights;
-
-    use furiosa_opt_std::prelude::*;
-
-    use super::{Affine, HeadGain, decoder, gain, normalize_head};
 
     pub type Size = super::super::Size<"8B">;
     pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
@@ -199,4 +176,22 @@ pub mod b8 {
     type KeysPad = m![2];
     type OutputPad = m![1];
     type GatePad = m![1];
+}
+
+#[inline]
+fn gain<S: M, const NAME: &'static str>(
+    device: &mut Device,
+    norm: &Named<NAME, Stored<Head, EPSILON>>,
+) -> HeadGain<S> {
+    let gain: Scale<Head> = norm.0.weight.tensor.to_dm(&mut device.tdma);
+    // SAFETY: every slice holds the same gain, whatever its coordinates are called.
+    unsafe { gain.reshape() }
+}
+
+#[inline]
+fn normalize_head<T, G>(device: &mut Device, rows: T, gain: &G) -> T
+where
+    RmsNorm<Head, EPSILON, Chip, ()>: for<'a> Module<(&'a T, &'a G), Output = T>,
+{
+    RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&rows, gain))
 }

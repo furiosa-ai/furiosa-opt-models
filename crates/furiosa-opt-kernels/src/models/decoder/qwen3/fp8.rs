@@ -9,14 +9,6 @@
     reason = "device code is compiled for one size and one weight form at a time"
 )]
 
-#[path = "../channel_fp8/mod.rs"]
-mod channel;
-// Beside the tree, not inside: a kernel is found by its path, which a private module would hide.
-#[path = "../serve.rs"]
-pub mod serve;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::models::decoder::{catalog::Head, form::BlockScaled};
 use crate::modules::attention::NormalizedQkv;
 use crate::ops::{
@@ -28,8 +20,14 @@ use crate::tensor::{
     parallel::Chip,
 };
 use crate::{Module, modules::generic::Named};
-
 pub use channel::*;
+use furiosa_opt_std::prelude::*;
+
+#[path = "../channel_fp8/mod.rs"]
+mod channel;
+// Beside the tree, not inside: a kernel is found by its path, which a private module would hide.
+#[path = "../serve.rs"]
+pub mod serve;
 
 pub type Size = super::Size<"8B">;
 type Form = BlockScaled;

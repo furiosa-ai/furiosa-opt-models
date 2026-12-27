@@ -16,11 +16,6 @@ mod spread;
 /// FP32 bits of the epsilon an [`RmsNorm`] adds when its type names none.
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
-/// The epsilon of `EPSILON`'s FP32 bits, split over the `slices` whose mean squares then add up.
-pub(super) const fn share<const EPSILON: usize>(slices: usize) -> f32 {
-    f32::from_bits(EPSILON as u32) / slices as f32
-}
-
 /// BF16 rows times learned weights, divided by sqrt(mean(x²) + epsilon).
 /// EPSILON stores the FP32 bit pattern in a usize const parameter.
 #[derive(DeviceSend)]
@@ -145,6 +140,11 @@ impl<D: Scalar, Source: Scalar, Width: AxisName, Count: AxisName, Chips: M + 'st
     ) -> Self::Output {
         todo!("NPU RMS normalization with FP32 statistics and source-dtype output")
     }
+}
+
+/// The epsilon of `EPSILON`'s FP32 bits, split over the `slices` whose mean squares then add up.
+pub(super) const fn share<const EPSILON: usize>(slices: usize) -> f32 {
+    f32::from_bits(EPSILON as u32) / slices as f32
 }
 
 #[cfg(test)]

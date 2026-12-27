@@ -620,45 +620,6 @@ where
     }
 }
 
-/// A period of `G` tiles of a tile's rows through a layer's projections and head norms, their
-/// forms landed and the projections running with `adapters`, stored at row `start` of `stored`, its
-/// rotation's `coefficients` and its rows landed: the queries projected, normalized, rotated and
-/// stored while the keys and values project, then the keys normalized, rotated and stored with the
-/// values.
-fn period<Z, G, P, V, K, Q, QN, KN, QH, KH, T: States>(
-    device: &mut Device,
-    positions: &Rotary<Head>,
-    ((query, key, value), (query_norm, key_norm)): ((&Q, &K, &V), (&QN, &KN)),
-    tile: Live<(), Capacity<Z>>,
-    (coefficients, rows): (Coefficients<G, Z>, P),
-    start: usize,
-    (stored, adapters): (&mut Stored<Z>, &mut T),
-) where
-    Z: Geometry<KvHeads = KvHeads, Head = Head> + Decode + 'static,
-    G: Group,
-    V: for<'r, 'x> Module<(&'r P, Live<(), Capacity<Z>>, &'x mut T::Value), Output = Pairs<G>>,
-    K: for<'r, 'x> Module<(&'r P, Live<(), Capacity<Z>>, &'x mut T::Key), Output = KH>,
-    Q: for<'r, 'x> Module<(&'r P, Live<(), Capacity<Z>>, &'x mut T::Query), Output = QH>,
-    QN: Module<(QH, Live<(), Capacity<Z>>), Output = Queries<G, Z>>,
-    KN: Module<(KH, Live<(), Capacity<Z>>), Output = Pairs<G>>,
-{
-    let Stored {
-        queries, retained, ..
-    } = stored;
-    let projected = query.forward(&mut *device, (&rows, tile, adapters.query()));
-    let normalized = query_norm.forward(&mut *device, (projected, tile));
-    let rotation = Module::forward(&group::Stage, &mut *device, &coefficients);
-    let rotated = positions.forward(&mut *device, (&normalized, &rotation));
-    let projected = key.forward(&mut *device, (&rows, tile, adapters.key()));
-    queries.spill(&mut *device, &rotated, start);
-    let values = value.forward(&mut *device, (&rows, tile, adapters.value()));
-    let normalized = key_norm.forward(&mut *device, (projected, tile));
-    let heads = (&coefficients, PhantomData::<KvHeads>);
-    let rotation = Module::forward(&group::Stage, &mut *device, heads);
-    let rotated = positions.forward(&mut *device, (&normalized, &rotation));
-    retained.spill(&mut *device, (&rotated, &values), start);
-}
-
 /// A tile of the embedded rows through the first layer up to its attention's store, its
 /// projections running with `adapters`, the tile's rows stored as the first layer's input; a
 /// launch's last tile lands the layer's output projection `ahead`.
@@ -1052,6 +1013,45 @@ where
         let (head, selected) = Decoder(&self.model).forward(&mut *device, (input, body));
         self.score.read(device, &head, selected, scores);
     }
+}
+
+/// A period of `G` tiles of a tile's rows through a layer's projections and head norms, their
+/// forms landed and the projections running with `adapters`, stored at row `start` of `stored`, its
+/// rotation's `coefficients` and its rows landed: the queries projected, normalized, rotated and
+/// stored while the keys and values project, then the keys normalized, rotated and stored with the
+/// values.
+fn period<Z, G, P, V, K, Q, QN, KN, QH, KH, T: States>(
+    device: &mut Device,
+    positions: &Rotary<Head>,
+    ((query, key, value), (query_norm, key_norm)): ((&Q, &K, &V), (&QN, &KN)),
+    tile: Live<(), Capacity<Z>>,
+    (coefficients, rows): (Coefficients<G, Z>, P),
+    start: usize,
+    (stored, adapters): (&mut Stored<Z>, &mut T),
+) where
+    Z: Geometry<KvHeads = KvHeads, Head = Head> + Decode + 'static,
+    G: Group,
+    V: for<'r, 'x> Module<(&'r P, Live<(), Capacity<Z>>, &'x mut T::Value), Output = Pairs<G>>,
+    K: for<'r, 'x> Module<(&'r P, Live<(), Capacity<Z>>, &'x mut T::Key), Output = KH>,
+    Q: for<'r, 'x> Module<(&'r P, Live<(), Capacity<Z>>, &'x mut T::Query), Output = QH>,
+    QN: Module<(QH, Live<(), Capacity<Z>>), Output = Queries<G, Z>>,
+    KN: Module<(KH, Live<(), Capacity<Z>>), Output = Pairs<G>>,
+{
+    let Stored {
+        queries, retained, ..
+    } = stored;
+    let projected = query.forward(&mut *device, (&rows, tile, adapters.query()));
+    let normalized = query_norm.forward(&mut *device, (projected, tile));
+    let rotation = Module::forward(&group::Stage, &mut *device, &coefficients);
+    let rotated = positions.forward(&mut *device, (&normalized, &rotation));
+    let projected = key.forward(&mut *device, (&rows, tile, adapters.key()));
+    queries.spill(&mut *device, &rotated, start);
+    let values = value.forward(&mut *device, (&rows, tile, adapters.value()));
+    let normalized = key_norm.forward(&mut *device, (projected, tile));
+    let heads = (&coefficients, PhantomData::<KvHeads>);
+    let rotation = Module::forward(&group::Stage, &mut *device, heads);
+    let rotated = positions.forward(&mut *device, (&normalized, &rotation));
+    retained.spill(&mut *device, (&rotated, &values), start);
 }
 
 #[cfg(test)]

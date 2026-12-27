@@ -125,194 +125,6 @@ pub(crate) type Scaled<'l, const T: Tu, Stage, Chip, Cluster, Slice, Narrow, Hal
     { stage::Way::Way4 },
 >;
 
-/// `op` of the two operands `stream` interleaves along `A`, in FP32. `Time` is the stream's time
-/// without `A`, `Narrow` and `Half` its four-element split; the result is in `Time` again.
-pub(crate) fn zip<
-    'l,
-    A: AxisName,
-    Time: M,
-    Narrow: M,
-    Half: M,
-    const T: Tu,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Packet: M,
->(
-    stream: VectorInitTensor<'l, T, f32, Chip, Cluster, Slice, Source, Packet>,
-    op: FpBinaryOp,
-) -> VectorTensor<
-    'l,
-    T,
-    stage::Widen,
-    f32,
-    Chip,
-    Cluster,
-    Slice,
-    Time,
-    Packet,
-    Fresh,
-    { IntraFirst },
-    stage::Zipped,
-> {
-    stream
-        .vector_intra_slice_unzip::<A, Time>()
-        .vector_narrow_split::<Narrow, Half>()
-        .vector_fp_zip(op)
-        .vector_widen_concat::<Time, Packet>()
-}
-
-/// Each row's E4M3 scale over `Reduce` into `Rows`, in FP32: its largest magnitude over E4M3's
-/// largest value, at least [`SMALLEST`].
-pub(crate) fn row_scale<
-    'l,
-    Reduce: AxisName,
-    Rows: M,
-    const T: Tu,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
->(
-    stream: VectorNarrowTensor<
-        'l,
-        T,
-        f32,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        Fresh,
-        { IntraFirst },
-    >,
-) -> VectorClipTensor<'l, T, f32, Chip, Cluster, Slice, Rows, m![1 # 8], Fresh, { IntraFirst }> {
-    stream
-        .vector_fp_binary_with_mode(
-            FpBinaryOp::MulF(FpMulAlu::Mul0),
-            BinaryArgMode::Mode00,
-            0.0f32,
-        )
-        .vector_fp_unary(FpUnaryOp::Sqrt)
-        .vector_intra_slice_reduce::<Reduce, Rows, m![1 # 4]>(IntraSliceReduceOpF32::Max)
-        .vector_fp_div(<f8e4m3 as Finite>::LARGEST)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_clip(ClipBinaryOpF32::Max, SMALLEST)
-}
-
-/// The values of `stream` divided by their rows' `scale`, cast to E4M3 in `Time` packets of
-/// `Packet`.
-pub(crate) fn quantize<
-    'l,
-    Time: M,
-    Packet: M,
-    Scale: M,
-    const T: Tu,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Narrow: M,
-    Half: M,
->(
-    stream: VectorNarrowTensor<
-        'l,
-        T,
-        f32,
-        Chip,
-        Cluster,
-        Slice,
-        Narrow,
-        Half,
-        Fresh,
-        { IntraFirst },
-    >,
-    scale: &VrfTensor<f32, Chip, Cluster, Slice, Scale>,
-) -> CommitTrimTensor<'l, T, f8e4m3, Chip, Cluster, Slice, Time, Packet> {
-    stream
-        .vector_fp_div(scale)
-        .vector_widen_concat::<Time, Packet>()
-        .vector_final()
-        .cast::<f8e4m3, m![{ Packet } # 32]>()
-        .commit_trim::<Packet>()
-}
-
-/// BF16 values of `stream`'s FP32 codes: each times its `scale`, then through `tensor`, rounded
-/// once. `tensor` is the identity, or a tensor scale's division before the values round.
-pub(crate) fn restore<
-    'l,
-    Time: M,
-    Packet: M,
-    Scale: M,
-    Stage,
-    const T: Tu,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Narrow: M,
-    Half: M,
->(
-    stream: VectorNarrowTensor<
-        'l,
-        T,
-        f32,
-        Chip,
-        Cluster,
-        Slice,
-        Narrow,
-        Half,
-        Fresh,
-        { IntraFirst },
-    >,
-    scale: &VrfTensor<f32, Chip, Cluster, Slice, Scale>,
-    tensor: impl FnOnce(
-        Scaled<'l, T, stage::Fp, Chip, Cluster, Slice, Narrow, Half>,
-    ) -> Scaled<'l, T, Stage, Chip, Cluster, Slice, Narrow, Half>,
-) -> CommitTrimTensor<'l, T, bf16, Chip, Cluster, Slice, Time, Packet>
-where
-    Stage: stage::Stage + stage::CanTransitionTo<stage::Widen>,
-{
-    tensor(stream.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale))
-        .vector_widen_concat::<Time, Packet>()
-        .vector_final()
-        .cast::<bf16, m![{ Packet } # 16]>()
-        .commit_trim::<Packet>()
-}
-
-/// Agree token scales when the two clusters own disjoint input features of the same rows.
-/// The input already contains a maximum over each cluster's complete input half. Only scale
-/// metadata crosses clusters; activations retain their contraction ownership.
-pub(crate) fn cluster_max<X: M, C: M, S: M, R: M>(
-    device: &mut Device,
-    local: &DmTensor<f32, X, C, S, R>,
-    rows: usize,
-) -> DmTensor<f32, X, C, S, R> {
-    const {
-        assert!(C::SIZE == 2 && R::SIZE.is_multiple_of(8));
-    }
-    let remote: DmTensor<f32, X, C, S, R> = local.view().cluster_swap().to_dm(&mut device.tdma);
-    let other: VrfTensor<f32, X, C, S, R> = device
-        .sub
-        .begin(remote.view())
-        .fetch::<m![{ R } / 8], m![{ R } % 8]>()
-        .collect::<m![{ R } / 8], m![{ R } % 8]>()
-        .to_vrf();
-    let mut output = DmTensor::new();
-    device
-        .main
-        .begin(local.view())
-        .fetch::<m![{ R } / 8], m![{ R } % 8]>()
-        .collect::<m![{ R } / 8], m![{ R } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_clip(ClipBinaryOpF32::Max, &other)
-        .vector_final()
-        .commit_trim::<m![{ R } % 8]>()
-        .commit_prefix::<m![{ R } / 8], _, _>(output.view_mut(), rows.div_ceil(8));
-    output
-}
-
 impl Add {
     /// Sum two DM views in FP32 without rounding or allocating. `Fetched` includes the
     /// two-term `Inputs` axis; `Time` omits it. The caller commits or rounds the stream,
@@ -608,6 +420,194 @@ pub(crate) mod norm {
                 .commit_trim::<Stored>()
         }
     }
+}
+
+/// `op` of the two operands `stream` interleaves along `A`, in FP32. `Time` is the stream's time
+/// without `A`, `Narrow` and `Half` its four-element split; the result is in `Time` again.
+pub(crate) fn zip<
+    'l,
+    A: AxisName,
+    Time: M,
+    Narrow: M,
+    Half: M,
+    const T: Tu,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Packet: M,
+>(
+    stream: VectorInitTensor<'l, T, f32, Chip, Cluster, Slice, Source, Packet>,
+    op: FpBinaryOp,
+) -> VectorTensor<
+    'l,
+    T,
+    stage::Widen,
+    f32,
+    Chip,
+    Cluster,
+    Slice,
+    Time,
+    Packet,
+    Fresh,
+    { IntraFirst },
+    stage::Zipped,
+> {
+    stream
+        .vector_intra_slice_unzip::<A, Time>()
+        .vector_narrow_split::<Narrow, Half>()
+        .vector_fp_zip(op)
+        .vector_widen_concat::<Time, Packet>()
+}
+
+/// Each row's E4M3 scale over `Reduce` into `Rows`, in FP32: its largest magnitude over E4M3's
+/// largest value, at least [`SMALLEST`].
+pub(crate) fn row_scale<
+    'l,
+    Reduce: AxisName,
+    Rows: M,
+    const T: Tu,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Time: M,
+    Packet: M,
+>(
+    stream: VectorNarrowTensor<
+        'l,
+        T,
+        f32,
+        Chip,
+        Cluster,
+        Slice,
+        Time,
+        Packet,
+        Fresh,
+        { IntraFirst },
+    >,
+) -> VectorClipTensor<'l, T, f32, Chip, Cluster, Slice, Rows, m![1 # 8], Fresh, { IntraFirst }> {
+    stream
+        .vector_fp_binary_with_mode(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            BinaryArgMode::Mode00,
+            0.0f32,
+        )
+        .vector_fp_unary(FpUnaryOp::Sqrt)
+        .vector_intra_slice_reduce::<Reduce, Rows, m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_fp_div(<f8e4m3 as Finite>::LARGEST)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(ClipBinaryOpF32::Max, SMALLEST)
+}
+
+/// The values of `stream` divided by their rows' `scale`, cast to E4M3 in `Time` packets of
+/// `Packet`.
+pub(crate) fn quantize<
+    'l,
+    Time: M,
+    Packet: M,
+    Scale: M,
+    const T: Tu,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Narrow: M,
+    Half: M,
+>(
+    stream: VectorNarrowTensor<
+        'l,
+        T,
+        f32,
+        Chip,
+        Cluster,
+        Slice,
+        Narrow,
+        Half,
+        Fresh,
+        { IntraFirst },
+    >,
+    scale: &VrfTensor<f32, Chip, Cluster, Slice, Scale>,
+) -> CommitTrimTensor<'l, T, f8e4m3, Chip, Cluster, Slice, Time, Packet> {
+    stream
+        .vector_fp_div(scale)
+        .vector_widen_concat::<Time, Packet>()
+        .vector_final()
+        .cast::<f8e4m3, m![{ Packet } # 32]>()
+        .commit_trim::<Packet>()
+}
+
+/// BF16 values of `stream`'s FP32 codes: each times its `scale`, then through `tensor`, rounded
+/// once. `tensor` is the identity, or a tensor scale's division before the values round.
+pub(crate) fn restore<
+    'l,
+    Time: M,
+    Packet: M,
+    Scale: M,
+    Stage,
+    const T: Tu,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Narrow: M,
+    Half: M,
+>(
+    stream: VectorNarrowTensor<
+        'l,
+        T,
+        f32,
+        Chip,
+        Cluster,
+        Slice,
+        Narrow,
+        Half,
+        Fresh,
+        { IntraFirst },
+    >,
+    scale: &VrfTensor<f32, Chip, Cluster, Slice, Scale>,
+    tensor: impl FnOnce(
+        Scaled<'l, T, stage::Fp, Chip, Cluster, Slice, Narrow, Half>,
+    ) -> Scaled<'l, T, Stage, Chip, Cluster, Slice, Narrow, Half>,
+) -> CommitTrimTensor<'l, T, bf16, Chip, Cluster, Slice, Time, Packet>
+where
+    Stage: stage::Stage + stage::CanTransitionTo<stage::Widen>,
+{
+    tensor(stream.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale))
+        .vector_widen_concat::<Time, Packet>()
+        .vector_final()
+        .cast::<bf16, m![{ Packet } # 16]>()
+        .commit_trim::<Packet>()
+}
+
+/// Agree token scales when the two clusters own disjoint input features of the same rows.
+/// The input already contains a maximum over each cluster's complete input half. Only scale
+/// metadata crosses clusters; activations retain their contraction ownership.
+pub(crate) fn cluster_max<X: M, C: M, S: M, R: M>(
+    device: &mut Device,
+    local: &DmTensor<f32, X, C, S, R>,
+    rows: usize,
+) -> DmTensor<f32, X, C, S, R> {
+    const {
+        assert!(C::SIZE == 2 && R::SIZE.is_multiple_of(8));
+    }
+    let remote: DmTensor<f32, X, C, S, R> = local.view().cluster_swap().to_dm(&mut device.tdma);
+    let other: VrfTensor<f32, X, C, S, R> = device
+        .sub
+        .begin(remote.view())
+        .fetch::<m![{ R } / 8], m![{ R } % 8]>()
+        .collect::<m![{ R } / 8], m![{ R } % 8]>()
+        .to_vrf();
+    let mut output = DmTensor::new();
+    device
+        .main
+        .begin(local.view())
+        .fetch::<m![{ R } / 8], m![{ R } % 8]>()
+        .collect::<m![{ R } / 8], m![{ R } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Max, &other)
+        .vector_final()
+        .commit_trim::<m![{ R } % 8]>()
+        .commit_prefix::<m![{ R } / 8], _, _>(output.view_mut(), rows.div_ceil(8));
+    output
 }
 
 #[cfg(test)]

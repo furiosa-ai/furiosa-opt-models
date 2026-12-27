@@ -1,24 +1,20 @@
 //! Explicit quantization leaves (`Magnitude`, `Scale`, `Encode`) with format-pinned scale laws.
 
-use crate::ops::primitives::ZipWith;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::Module;
 use crate::ops::functional::pointwise::cast::Finite;
+use crate::ops::primitives::ZipWith;
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::quant::scaled::{Fp8Channel, ScaleFormat};
-
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 use pass::{
     MAGNITUDE, encode_bf16, encode_chunks, encode_f32, magnitude_compact, scale_amax, scale_bf16,
 };
+pub use quantize::Quantize;
 
 mod pass;
 mod quantize;
-
-pub use quantize::Quantize;
 
 type Dm<D, X, C, S, E> = DmTensor<D, X, C, S, E>;
 

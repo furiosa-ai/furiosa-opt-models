@@ -3,21 +3,9 @@
 //! A block has `4 * HeadSlices` rows and a span as many keys, so each slice holds four rows of one
 //! key-value head. Value channels are followed by ones, whose products carry the softmax mass.
 
-use std::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::{BlockTable, HeadSpill, Reach};
 use crate::tensor::cache::{Block, KeyValue};
-
-mod land;
-mod layout;
-mod mask;
-mod normalize;
-mod score;
-mod state;
-mod weigh;
-
+use furiosa_opt_std::prelude::*;
 pub use land::{DecodeKeys, DecodeLiveValues, DecodeValues, LandQueries, LandSpan};
 pub use layout::*;
 pub use mask::{
@@ -29,7 +17,16 @@ pub use state::{
     AddProducts, DecayPeak, DecayProduct, HeldPeak, KeepPeak, KeepProduct, PeakOperand, RaisePeak,
     ShareOperand,
 };
+use std::marker::PhantomData;
 pub use weigh::{Exponents, RegisterWeights, Weigh};
+
+mod land;
+mod layout;
+mod mask;
+mod normalize;
+mod score;
+mod state;
+mod weigh;
 
 axes![Limits = 3];
 

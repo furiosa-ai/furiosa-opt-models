@@ -10,6 +10,7 @@ use furiosa_opt_std::prelude::*;
 
 /// Features under one block scale.
 const BLOCK: usize = 16;
+
 /// Lanes a tensor scale takes in the register.
 const LANES: usize = 8;
 
@@ -56,6 +57,42 @@ type Operands<'c, 's, X, C, S, E, B> = (
     DmTensorView<'c, f4e2m1, X, C, S, E>,
     DmTensorView<'s, f8e4m3, X, C, S, B>,
 );
+
+impl<'c, 's, X: M, C: M, S: M, E: M + 'static, B: M> Module<Operands<'c, 's, X, C, S, E, B>>
+    for Restore<DmTensor<bf16, X, C, S, E>>
+{
+    type Output = DmTensor<bf16, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        operands: Operands<'c, 's, X, C, S, E, B>,
+    ) -> Self::Output {
+        restore(device, operands, |values| values)
+    }
+}
+
+impl<'c, 's, 'f, X: M, C: M, S: M, E: M + 'static, B: M>
+    Module<(
+        Operands<'c, 's, X, C, S, E, B>,
+        &'f VrfTensor<f32, X, C, S, m![1 # 8]>,
+    )> for Restore<DmTensor<bf16, X, C, S, E>>
+{
+    type Output = DmTensor<bf16, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (operands, factor): (
+            Operands<'c, 's, X, C, S, E, B>,
+            &'f VrfTensor<f32, X, C, S, m![1 # 8]>,
+        ),
+    ) -> Self::Output {
+        restore(device, operands, |values| {
+            values.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), factor)
+        })
+    }
+}
 
 /// The FP32 products of codes and block scales, before `tensor` and the rounding.
 fn restore<X: M, C: M, S: M, E: M + 'static, B: M, Stage>(
@@ -137,40 +174,4 @@ where
     }
     // SAFETY: inverse of the flattening above.
     unsafe { restored.reshape() }
-}
-
-impl<'c, 's, X: M, C: M, S: M, E: M + 'static, B: M> Module<Operands<'c, 's, X, C, S, E, B>>
-    for Restore<DmTensor<bf16, X, C, S, E>>
-{
-    type Output = DmTensor<bf16, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        operands: Operands<'c, 's, X, C, S, E, B>,
-    ) -> Self::Output {
-        restore(device, operands, |values| values)
-    }
-}
-
-impl<'c, 's, 'f, X: M, C: M, S: M, E: M + 'static, B: M>
-    Module<(
-        Operands<'c, 's, X, C, S, E, B>,
-        &'f VrfTensor<f32, X, C, S, m![1 # 8]>,
-    )> for Restore<DmTensor<bf16, X, C, S, E>>
-{
-    type Output = DmTensor<bf16, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (operands, factor): (
-            Operands<'c, 's, X, C, S, E, B>,
-            &'f VrfTensor<f32, X, C, S, m![1 # 8]>,
-        ),
-    ) -> Self::Output {
-        restore(device, operands, |values| {
-            values.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), factor)
-        })
-    }
 }

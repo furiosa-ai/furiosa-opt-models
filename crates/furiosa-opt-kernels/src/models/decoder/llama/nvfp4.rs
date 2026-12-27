@@ -14,14 +14,6 @@ use crate::models::decoder::{
     catalog::{self, Geometry, Head, KvHeads},
     form, qwen3,
 };
-#[path = "../dense/mod.rs"]
-pub mod stack;
-#[path = "../dense/restored.rs"]
-pub mod weights;
-
-pub use stack::DEPTH;
-use stack::{EPSILON, SCALE};
-
 use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::generic::Named;
@@ -41,7 +33,14 @@ use crate::tensor::{
     scalar::F32,
 };
 use furiosa_opt_std::prelude::*;
+pub use stack::DEPTH;
+use stack::{EPSILON, SCALE};
 use std::marker::PhantomData;
+
+#[path = "../dense/mod.rs"]
+pub mod stack;
+#[path = "../dense/restored.rs"]
+pub mod weights;
 
 /// The served causal model: a native catalog tree and validated, unused cache calibration.
 #[derive(DeviceSend)]
@@ -131,6 +130,10 @@ type GatePad = m![1];
 /// Llama's heads have no norm.
 type HeadGain<S> = PhantomData<S>;
 
+/// Marker for validated, unused cache calibration. BF16 KV uses neither scale.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct Calibration;
+
 #[inline]
 fn head_gains<Q: M, K: M>(_: &mut Device, _: &Layer<Hbm>) -> (HeadGain<Q>, HeadGain<K>) {
     (PhantomData, PhantomData)
@@ -140,10 +143,6 @@ fn head_gains<Q: M, K: M>(_: &mut Device, _: &Layer<Hbm>) -> (HeadGain<Q>, HeadG
 fn normalize_head<T, G>(_: &mut Device, rows: T, _: &G) -> T {
     rows
 }
-
-/// Marker for validated, unused cache calibration. BF16 KV uses neither scale.
-#[derive(Clone, Copy, Default, DeviceSend)]
-pub struct Calibration;
 
 #[inline]
 fn slice_weights<

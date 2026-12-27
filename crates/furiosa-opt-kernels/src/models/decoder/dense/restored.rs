@@ -1,10 +1,6 @@
 //! NVFP4 weights, stored a weight tile of a slice at a time: codes and block scales reach DM as
 //! stored, and `Main` restores a tile to BF16 before it is multiplied.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 pub use super::Layer;
 pub(super) use super::head_gains;
 use super::{
@@ -26,9 +22,12 @@ use crate::tensor::{
     parallel::Chip,
     quant::nvfp4::W4A16,
 };
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 pub type Base = decoder::Over<Size, Body<Hbm>, form::Nvfp4BlockScaled<W4A16>>;
 pub type Stack<const L: usize> = Layer<Layered<L, Hbm>>;
+
 /// A slice multiplies every query head of a key head; their rows then part.
 pub type QuerySplit = m![KvHeads % 4];
 pub type QueryOut = m![Groups, Head];
@@ -82,21 +81,132 @@ type Heads = (
     Staged<ClQ, KeyS, KeyE, KeyB>,
     Staged<ClQ, KeyS, KeyE, KeyB>,
 );
+
 type GateUp = (
     Staged<ClInter, GateS, GateE, GateB>,
     Staged<ClInter, GateS, GateE, GateB>,
 );
-
-#[inline]
-pub fn layer<const L: usize>(stack: &Stack<L>, index: usize) -> Layer<Hbm> {
-    slice_layer(stack, index)
-}
 
 axes![Kinds = 8, Entry = 256];
 
 /// Every projection's tensor scale of every layer in every slice: a launch lands them once, as
 /// a transfer into every slice takes as long for one scale as for a layer's weight tile.
 pub type Constants = DmTensor<f32, Chip, m![2], m![256], m![Entry, 1 # 8]>;
+
+/// A value repeated over one packet.
+type OfValue = Packets<m![1], m![1 # 8]>;
+
+/// More rows than one group: a weight tile restores to BF16 once for all of them.
+pub mod many {
+    use super::*;
+    use crate::ops::functional::linear::restore::Restore;
+
+    /// The BF16 values of a weight tile, each `code * block scale * tensor scale` rounded once.
+    #[inline]
+    pub fn ready<C: M, S: M, E: M + 'static, B: M>(
+        device: &mut Device,
+        constants: &Constants,
+        entry: usize,
+        weight: Staged<C, S, E, B>,
+    ) -> DmTensor<bf16, Chip, C, S, E> {
+        let factor =
+            Contramap::<VrfTensor<f32, Chip, C, S, m![1 # 8]>, Ordered<OfValue, Sub>>::new()
+                .forward(&mut *device, factor::<C, S>(constants, entry));
+        Restore::<DmTensor<bf16, Chip, C, S, E>>::new().forward(
+            device,
+            ((weight.codes.view(), weight.scales.view()), &factor),
+        )
+    }
+}
+
+/// One group of rows: its partials take the block scales, which costs less than restoring.
+pub mod few {
+    use super::*;
+    use crate::ops::functional::linear::dot::blocks::ContractBlocks;
+
+    impl<'a, Dst, Rows, C: M, S: M, E: M, B: M>
+        Module<(&'a Rows, &'a Staged<C, S, E, B>, &'a Constants, usize)> for Multiply<Dst>
+    where
+        ContractBlocks<Dst>: for<'w> Module<
+                (
+                    &'w Rows,
+                    (
+                        DmTensorView<'w, f4e2m1, Chip, C, S, E>,
+                        DmTensorView<'w, f8e4m3, Chip, C, S, B>,
+                        &'w DmTensor<f32, Chip, C, S, m![1 # 8]>,
+                    ),
+                ),
+                Output = Dst,
+            >,
+    {
+        type Output = Dst;
+
+        #[inline]
+        fn forward(
+            &self,
+            device: &mut Device,
+            (rows, weight, constants, entry): (
+                &'a Rows,
+                &'a Staged<C, S, E, B>,
+                &'a Constants,
+                usize,
+            ),
+        ) -> Dst {
+            let factor =
+                Contramap::<DmTensor<f32, Chip, C, S, m![1 # 8]>, Ordered<OfValue, Sub>>::new()
+                    .forward(&mut *device, factor::<C, S>(constants, entry));
+            let weight = (weight.codes.view(), weight.scales.view(), &factor);
+            ContractBlocks::<Dst>::new().forward(device, (rows, weight))
+        }
+    }
+
+    #[inline]
+    pub fn ready<C: M, S: M, E: M, B: M>(
+        _: &mut Device,
+        _: &Constants,
+        _: usize,
+        weight: Staged<C, S, E, B>,
+    ) -> Staged<C, S, E, B> {
+        weight
+    }
+}
+
+/// What only the key and the value projection read: nothing, their share of the features is the
+/// query's.
+pub type Apart<T> = PhantomData<T>;
+
+/// The output projection's weights, which the attention before it loads into their place once its
+/// last history read is in flight: the scores that follow need no transfer.
+pub struct Guest<'l>(pub &'l Layer<Hbm>);
+
+impl Guest<'_> {
+    /// Where the weights go.
+    #[inline]
+    pub fn place() -> Staged<ClO, OutputS, OutputE, OutputB> {
+        Staged {
+            codes: DmTensor::new(),
+            scales: DmTensor::new(),
+        }
+    }
+}
+
+impl Module<&mut Staged<ClO, OutputS, OutputE, OutputB>> for Guest<'_> {
+    type Output = ();
+
+    #[inline]
+    fn forward(&self, device: &mut Device, place: &mut Staged<ClO, OutputS, OutputE, OutputB>) {
+        let weights = &self.0.self_attn.output.0;
+        let codes = weights.weight.view();
+        codes.to_dm_view(&mut device.tdma, place.codes.view_mut());
+        let scales = weights.weight_scale.view();
+        scales.to_dm_view(&mut device.tdma, place.scales.view_mut());
+    }
+}
+
+#[inline]
+pub fn layer<const L: usize>(stack: &Stack<L>, index: usize) -> Layer<Hbm> {
+    slice_layer(stack, index)
+}
 
 #[inline]
 pub fn constants<const L: usize>(device: &mut Device, stack: &Stack<L>) -> Constants {
@@ -173,88 +283,6 @@ fn factor<C: M, S: M>(
     factors.tile::<m![Entry], 1, m![Entry = 1 # Entry, 1 # 8]>(entry)
 }
 
-/// A value repeated over one packet.
-type OfValue = Packets<m![1], m![1 # 8]>;
-
-/// More rows than one group: a weight tile restores to BF16 once for all of them.
-pub mod many {
-    use super::*;
-    use crate::ops::functional::linear::restore::Restore;
-
-    /// The BF16 values of a weight tile, each `code * block scale * tensor scale` rounded once.
-    #[inline]
-    pub fn ready<C: M, S: M, E: M + 'static, B: M>(
-        device: &mut Device,
-        constants: &Constants,
-        entry: usize,
-        weight: Staged<C, S, E, B>,
-    ) -> DmTensor<bf16, Chip, C, S, E> {
-        let factor =
-            Contramap::<VrfTensor<f32, Chip, C, S, m![1 # 8]>, Ordered<OfValue, Sub>>::new()
-                .forward(&mut *device, factor::<C, S>(constants, entry));
-        Restore::<DmTensor<bf16, Chip, C, S, E>>::new().forward(
-            device,
-            ((weight.codes.view(), weight.scales.view()), &factor),
-        )
-    }
-}
-
-/// One group of rows: its partials take the block scales, which costs less than restoring.
-pub mod few {
-    use super::*;
-    use crate::ops::functional::linear::dot::blocks::ContractBlocks;
-
-    #[inline]
-    pub fn ready<C: M, S: M, E: M, B: M>(
-        _: &mut Device,
-        _: &Constants,
-        _: usize,
-        weight: Staged<C, S, E, B>,
-    ) -> Staged<C, S, E, B> {
-        weight
-    }
-
-    impl<'a, Dst, Rows, C: M, S: M, E: M, B: M>
-        Module<(&'a Rows, &'a Staged<C, S, E, B>, &'a Constants, usize)> for Multiply<Dst>
-    where
-        ContractBlocks<Dst>: for<'w> Module<
-                (
-                    &'w Rows,
-                    (
-                        DmTensorView<'w, f4e2m1, Chip, C, S, E>,
-                        DmTensorView<'w, f8e4m3, Chip, C, S, B>,
-                        &'w DmTensor<f32, Chip, C, S, m![1 # 8]>,
-                    ),
-                ),
-                Output = Dst,
-            >,
-    {
-        type Output = Dst;
-
-        #[inline]
-        fn forward(
-            &self,
-            device: &mut Device,
-            (rows, weight, constants, entry): (
-                &'a Rows,
-                &'a Staged<C, S, E, B>,
-                &'a Constants,
-                usize,
-            ),
-        ) -> Dst {
-            let factor =
-                Contramap::<DmTensor<f32, Chip, C, S, m![1 # 8]>, Ordered<OfValue, Sub>>::new()
-                    .forward(&mut *device, factor::<C, S>(constants, entry));
-            let weight = (weight.codes.view(), weight.scales.view(), &factor);
-            ContractBlocks::<Dst>::new().forward(device, (rows, weight))
-        }
-    }
-}
-
-/// What only the key and the value projection read: nothing, their share of the features is the
-/// query's.
-pub type Apart<T> = PhantomData<T>;
-
 #[inline]
 pub fn apart<T>(_: &mut Device, _: impl FnOnce(&mut Device) -> T) -> Apart<T> {
     PhantomData
@@ -300,34 +328,6 @@ pub fn stage_output(
     layer: &Layer<Hbm>,
 ) -> Staged<ClO, OutputS, OutputE, OutputB> {
     stage(device, &layer.self_attn.output.0, 0)
-}
-
-/// The output projection's weights, which the attention before it loads into their place once its
-/// last history read is in flight: the scores that follow need no transfer.
-pub struct Guest<'l>(pub &'l Layer<Hbm>);
-
-impl Guest<'_> {
-    /// Where the weights go.
-    #[inline]
-    pub fn place() -> Staged<ClO, OutputS, OutputE, OutputB> {
-        Staged {
-            codes: DmTensor::new(),
-            scales: DmTensor::new(),
-        }
-    }
-}
-
-impl Module<&mut Staged<ClO, OutputS, OutputE, OutputB>> for Guest<'_> {
-    type Output = ();
-
-    #[inline]
-    fn forward(&self, device: &mut Device, place: &mut Staged<ClO, OutputS, OutputE, OutputB>) {
-        let weights = &self.0.self_attn.output.0;
-        let codes = weights.weight.view();
-        codes.to_dm_view(&mut device.tdma, place.codes.view_mut());
-        let scales = weights.weight_scale.view();
-        scales.to_dm_view(&mut device.tdma, place.scales.view_mut());
-    }
 }
 
 /// Output tile `tile` of the gate and of the up projection.

@@ -13,36 +13,23 @@
     reason = "device code is compiled for one size and one weight form at a time"
 )]
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::models::decoder::{self, form::Affine};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 /// Llama's heads have no norm.
 type HeadGain<S> = PhantomData<S>;
 
-#[inline]
-fn gain<S: M>(_: &mut Device, (): &()) -> HeadGain<S> {
-    PhantomData
-}
-
-#[inline]
-fn normalize_head<T, G>(_: &mut Device, rows: T, _: &G) -> T {
-    rows
-}
-
 /// Llama 3 8B.
 #[path = "."]
 pub mod llama3_8b {
+    use super::{Affine, HeadGain, decoder, gain, normalize_head};
+    use furiosa_opt_std::prelude::*;
+
     #[path = "../dense/mod.rs"]
     pub mod stack;
     #[path = "../dense/affine.rs"]
     pub mod weights;
-
-    use furiosa_opt_std::prelude::*;
-
-    use super::{Affine, HeadGain, decoder, gain, normalize_head};
 
     pub type Size = super::super::Size<"8B">;
     pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
@@ -73,14 +60,13 @@ pub mod llama3_8b {
 /// Mistral 7B: Llama 3 8B's widths over its own vocabulary.
 #[path = "."]
 pub mod mistral_7b {
+    use super::{Affine, HeadGain, decoder, gain, normalize_head};
+    use furiosa_opt_std::prelude::*;
+
     #[path = "../dense/mod.rs"]
     pub mod stack;
     #[path = "../dense/affine.rs"]
     pub mod weights;
-
-    use furiosa_opt_std::prelude::*;
-
-    use super::{Affine, HeadGain, decoder, gain, normalize_head};
 
     pub type Size = super::super::Size<"Mistral-7B">;
     pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
@@ -106,4 +92,14 @@ pub mod mistral_7b {
     type KeysPad = m![2];
     type OutputPad = m![1];
     type GatePad = m![1];
+}
+
+#[inline]
+fn gain<S: M>(_: &mut Device, (): &()) -> HeadGain<S> {
+    PhantomData
+}
+
+#[inline]
+fn normalize_head<T, G>(_: &mut Device, rows: T, _: &G) -> T {
+    rows
 }

@@ -9,8 +9,6 @@
     reason = "device code is compiled for one size and one weight form at a time"
 )]
 
-pub mod schedule;
-
 use super::Form;
 pub use super::serve::*;
 pub(super) use super::{Inter16th, Inter32nd, Inter64th, InterHalf, Qkv, Size};
@@ -37,6 +35,8 @@ use crate::tensor::quant::scaled::{Fp8Channel, Scaled};
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+pub mod schedule;
 
 const _: () = assert!(QueryHeads::<Size>::SIZE * Head::SIZE == ExtraQWidth::SIZE);
 

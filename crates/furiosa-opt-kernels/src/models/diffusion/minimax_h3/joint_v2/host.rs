@@ -1,7 +1,5 @@
 //! Host images of a block's checkpoint tensors and of a request, in the block's device layouts.
 
-use furiosa_opt_std::prelude::*;
-
 use super::super::packing::Plan;
 use super::mapping::{
     AdalnLayout, Chip, ChipAxis, DownLayout, Head, HeadNormLayout, JoinedCap, KeySpan, KeySpans,
@@ -9,6 +7,7 @@ use super::mapping::{
     UpLayout, Width,
 };
 use super::{BlockWeights, Request};
+use furiosa_opt_std::prelude::*;
 
 const CHIPS: usize = ChipAxis::SIZE;
 const WIDTH: usize = Width::SIZE;
@@ -16,6 +15,7 @@ const HEAD: usize = Head::SIZE;
 const TIME: usize = TimeFeatures::SIZE;
 const HEADS: usize = 56;
 const INTER: usize = 14336;
+
 /// Rotated pairs of a head; its other channels keep their order.
 const ANGLES: usize = 48;
 const ZERO: bf16 = bf16::from_bits(0);
@@ -37,6 +37,99 @@ pub struct BlockSource<'a> {
     pub out_proj: &'a [bf16],
     pub fc1: &'a [bf16],
     pub fc2: &'a [bf16],
+}
+
+impl BlockWeights {
+    pub async fn upload(device: &mut Device, w: BlockSource<'_>) -> Result<Self, Error> {
+        let pdma = &mut device.pdma;
+        Ok(Self {
+            adaln: pack_adaln(w.adaln_weight, w.adaln_bias)
+                .to_hbm(pdma)
+                .await?,
+            norm1: pack_norm(w.norm1).to_hbm(pdma).await?,
+            qkv_proj: pack_qkv(w.qkv).to_hbm(pdma).await?,
+            qk_norm: pack_head_norms(w.q_norm, w.k_norm).to_hbm(pdma).await?,
+            out_proj: pack_out(w.out_proj).to_hbm(pdma).await?,
+            norm2: pack_norm(w.norm2).to_hbm(pdma).await?,
+            gate_proj: [
+                pack_gate(w.fc1, 0).to_hbm(pdma).await?,
+                pack_gate(w.fc1, 1).to_hbm(pdma).await?,
+            ],
+            up_proj: [
+                pack_up(w.fc1, 0).to_hbm(pdma).await?,
+                pack_up(w.fc1, 1).to_hbm(pdma).await?,
+            ],
+            down_proj: [
+                pack_down(w.fc2, 0).to_hbm(pdma).await?,
+                pack_down(w.fc2, 1).to_hbm(pdma).await?,
+            ],
+        })
+    }
+}
+
+impl Request {
+    /// The request's metadata from its packing `plan` and `rotation`, 64 cosines then 64 sines a
+    /// joined row.
+    pub async fn upload(
+        device: &mut Device,
+        plan: &Plan,
+        rotation: &[bf16],
+    ) -> Result<Self, Error> {
+        let (local_rows, text_rows) = (plan.work_rows(), plan.text_rows());
+        let joined = CHIPS * local_rows;
+        assert!(
+            local_rows.is_multiple_of(RowTile::SIZE)
+                && (2 * RowTile::SIZE..=LocalCap::SIZE).contains(&local_rows)
+                && text_rows.is_multiple_of(Row::SIZE)
+                && rotation.len() >= joined * HEAD,
+            "the blocks take whole row tiles, whole text groups, and one angle row a joined row"
+        );
+        let token = |chip, row| {
+            if plan.token(chip, row).is_some() {
+                ONE
+            } else {
+                ZERO
+            }
+        };
+        let keep: Vec<bf16> = (0..CHIPS * LocalCap::SIZE)
+            .flat_map(|at| [token(at / LocalCap::SIZE, at % LocalCap::SIZE); Ones::SIZE])
+            .collect();
+        let visible: Vec<bf16> = (0..KeySpans::SIZE * KeySpan::SIZE * Ones::SIZE)
+            .map(|at| {
+                let block = KeySpan::SIZE / 32;
+                let span = at / (KeySpan::SIZE * Ones::SIZE);
+                let (slice, key) = (at / (block * Ones::SIZE) % 32, at % block);
+                let row = span * KeySpan::SIZE + slice * block + key;
+                if row < joined {
+                    token(row / local_rows, row % local_rows)
+                } else {
+                    ZERO
+                }
+            })
+            .collect();
+        let table = |half: usize, fill: bf16| -> Vec<bf16> {
+            let mut table = Vec::with_capacity(JoinedCap::SIZE * HEAD / 2);
+            for row in rotation.chunks_exact(HEAD).take(joined) {
+                table.extend_from_slice(&row[half * HEAD / 2..][..HEAD / 2]);
+            }
+            table.resize(JoinedCap::SIZE * HEAD / 2, fill);
+            table
+        };
+        let mut bias = vec![ZERO; ModRows::SIZE * Time::SIZE];
+        for lane in bias.iter_mut().skip(TIME).step_by(Time::SIZE) {
+            *lane = ONE;
+        }
+        Ok(Self {
+            cos: replicate(device, &table(0, ONE)).await?,
+            sin: replicate(device, &table(1, ZERO)).await?,
+            visible: replicate(device, &visible).await?,
+            keep: upload(device, keep).await?,
+            time: replicate(device, &bias).await?,
+            text_groups: replicate(device, &[(text_rows / Row::SIZE) as i32]).await?,
+            local_rows: replicate(device, &[local_rows as i32]).await?,
+            joined_rows: replicate(device, &[joined as i32]).await?,
+        })
+    }
 }
 
 /// Checkpoint channel at `lane` of a head whose rotated pairs sit across its two halves.
@@ -175,97 +268,4 @@ pub fn pack_down(weight: &[bf16], half: usize) -> Image<DownLayout> {
     copies(&image([8, 32, 672, 224], |[sl, k, row, e]| {
         weight[(sl * 672 + row) * INTER + half * INTER / 2 + k * 224 + e]
     }))
-}
-
-impl BlockWeights {
-    pub async fn upload(device: &mut Device, w: BlockSource<'_>) -> Result<Self, Error> {
-        let pdma = &mut device.pdma;
-        Ok(Self {
-            adaln: pack_adaln(w.adaln_weight, w.adaln_bias)
-                .to_hbm(pdma)
-                .await?,
-            norm1: pack_norm(w.norm1).to_hbm(pdma).await?,
-            qkv_proj: pack_qkv(w.qkv).to_hbm(pdma).await?,
-            qk_norm: pack_head_norms(w.q_norm, w.k_norm).to_hbm(pdma).await?,
-            out_proj: pack_out(w.out_proj).to_hbm(pdma).await?,
-            norm2: pack_norm(w.norm2).to_hbm(pdma).await?,
-            gate_proj: [
-                pack_gate(w.fc1, 0).to_hbm(pdma).await?,
-                pack_gate(w.fc1, 1).to_hbm(pdma).await?,
-            ],
-            up_proj: [
-                pack_up(w.fc1, 0).to_hbm(pdma).await?,
-                pack_up(w.fc1, 1).to_hbm(pdma).await?,
-            ],
-            down_proj: [
-                pack_down(w.fc2, 0).to_hbm(pdma).await?,
-                pack_down(w.fc2, 1).to_hbm(pdma).await?,
-            ],
-        })
-    }
-}
-
-impl Request {
-    /// The request's metadata from its packing `plan` and `rotation`, 64 cosines then 64 sines a
-    /// joined row.
-    pub async fn upload(
-        device: &mut Device,
-        plan: &Plan,
-        rotation: &[bf16],
-    ) -> Result<Self, Error> {
-        let (local_rows, text_rows) = (plan.work_rows(), plan.text_rows());
-        let joined = CHIPS * local_rows;
-        assert!(
-            local_rows.is_multiple_of(RowTile::SIZE)
-                && (2 * RowTile::SIZE..=LocalCap::SIZE).contains(&local_rows)
-                && text_rows.is_multiple_of(Row::SIZE)
-                && rotation.len() >= joined * HEAD,
-            "the blocks take whole row tiles, whole text groups, and one angle row a joined row"
-        );
-        let token = |chip, row| {
-            if plan.token(chip, row).is_some() {
-                ONE
-            } else {
-                ZERO
-            }
-        };
-        let keep: Vec<bf16> = (0..CHIPS * LocalCap::SIZE)
-            .flat_map(|at| [token(at / LocalCap::SIZE, at % LocalCap::SIZE); Ones::SIZE])
-            .collect();
-        let visible: Vec<bf16> = (0..KeySpans::SIZE * KeySpan::SIZE * Ones::SIZE)
-            .map(|at| {
-                let block = KeySpan::SIZE / 32;
-                let span = at / (KeySpan::SIZE * Ones::SIZE);
-                let (slice, key) = (at / (block * Ones::SIZE) % 32, at % block);
-                let row = span * KeySpan::SIZE + slice * block + key;
-                if row < joined {
-                    token(row / local_rows, row % local_rows)
-                } else {
-                    ZERO
-                }
-            })
-            .collect();
-        let table = |half: usize, fill: bf16| -> Vec<bf16> {
-            let mut table = Vec::with_capacity(JoinedCap::SIZE * HEAD / 2);
-            for row in rotation.chunks_exact(HEAD).take(joined) {
-                table.extend_from_slice(&row[half * HEAD / 2..][..HEAD / 2]);
-            }
-            table.resize(JoinedCap::SIZE * HEAD / 2, fill);
-            table
-        };
-        let mut bias = vec![ZERO; ModRows::SIZE * Time::SIZE];
-        for lane in bias.iter_mut().skip(TIME).step_by(Time::SIZE) {
-            *lane = ONE;
-        }
-        Ok(Self {
-            cos: replicate(device, &table(0, ONE)).await?,
-            sin: replicate(device, &table(1, ZERO)).await?,
-            visible: replicate(device, &visible).await?,
-            keep: upload(device, keep).await?,
-            time: replicate(device, &bias).await?,
-            text_groups: replicate(device, &[(text_rows / Row::SIZE) as i32]).await?,
-            local_rows: replicate(device, &[local_rows as i32]).await?,
-            joined_rows: replicate(device, &[joined as i32]).await?,
-        })
-    }
 }

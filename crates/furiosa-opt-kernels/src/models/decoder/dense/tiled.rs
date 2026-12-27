@@ -21,63 +21,6 @@ impl AxisName for Places {
 
 type Inter = InterHbm<R, m![Places]>;
 
-/// Row tile `t` of the gated product.
-#[inline]
-fn load_inter(device: &mut Device, inter: &Inter, t: usize) -> DownRows<R> {
-    inter
-        .view()
-        .tile::<m![Places], 1, m![Places = 1 # Places, R, Intermediate]>(t)
-        .to_dm(&mut device.tdma)
-}
-
-/// Projects every row tile up to `last` by one output tile of the gate and the up projection.
-#[inline]
-fn widen<W>(
-    device: &mut Device,
-    steps: &Steps<R>,
-    last: usize,
-    spread: &HiddenHbm,
-    weights: &(W, W),
-    into: &mut Inter,
-    tile: usize,
-) where
-    Multiply<MlpOut<R>>:
-        for<'w> Module<(&'w GateTrf<R>, &'w W, &'w Constants, usize), Output = MlpOut<R>>,
-{
-    let mut rows = Move::<GateRows<R>>::new().forward(device, (spread, 0));
-    for t in 0..last {
-        let register = Fill::<GateTrf<R>>::new().forward(device, &rows);
-        rows = Move::<GateRows<R>>::new().forward(device, (spread, t + 1));
-        let product = steps.gated(device, &register, weights);
-        steps.store_inter(device, into, &product, (t, tile));
-    }
-    let register = Fill::<GateTrf<R>>::new().forward(device, &rows);
-    let product = steps.gated(device, &register, weights);
-    steps.store_inter(device, into, &product, (last, tile));
-}
-
-/// Row tile `t` of the residual stream plus the down projection's.
-#[inline]
-fn sum_down(
-    device: &mut Device,
-    steps: &Steps<R>,
-    middle: &ResidualHbm,
-    down: &DownOut<R, Tiles>,
-    t: usize,
-) -> Residual<R> {
-    let residual = Move::<Residual<R>>::new().forward(device, (middle, t));
-    let mut rows = Act::<R>::new();
-    down.view()
-        .tile::<Tiles, 1, m![
-            { Tiles } = 1 # ({ Tiles }),
-            Hidden % DownPart / DownTile,
-            R % 8,
-            Hidden % DownTile
-        ]>(t)
-        .to_dm_view(&mut device.tdma, rows.view_mut());
-    steps.add(device, &residual, &rows)
-}
-
 pub(super) struct Tiled;
 
 impl Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Tiled {
@@ -256,4 +199,61 @@ impl Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Tiled {
         }
         output
     }
+}
+
+/// Row tile `t` of the gated product.
+#[inline]
+fn load_inter(device: &mut Device, inter: &Inter, t: usize) -> DownRows<R> {
+    inter
+        .view()
+        .tile::<m![Places], 1, m![Places = 1 # Places, R, Intermediate]>(t)
+        .to_dm(&mut device.tdma)
+}
+
+/// Projects every row tile up to `last` by one output tile of the gate and the up projection.
+#[inline]
+fn widen<W>(
+    device: &mut Device,
+    steps: &Steps<R>,
+    last: usize,
+    spread: &HiddenHbm,
+    weights: &(W, W),
+    into: &mut Inter,
+    tile: usize,
+) where
+    Multiply<MlpOut<R>>:
+        for<'w> Module<(&'w GateTrf<R>, &'w W, &'w Constants, usize), Output = MlpOut<R>>,
+{
+    let mut rows = Move::<GateRows<R>>::new().forward(device, (spread, 0));
+    for t in 0..last {
+        let register = Fill::<GateTrf<R>>::new().forward(device, &rows);
+        rows = Move::<GateRows<R>>::new().forward(device, (spread, t + 1));
+        let product = steps.gated(device, &register, weights);
+        steps.store_inter(device, into, &product, (t, tile));
+    }
+    let register = Fill::<GateTrf<R>>::new().forward(device, &rows);
+    let product = steps.gated(device, &register, weights);
+    steps.store_inter(device, into, &product, (last, tile));
+}
+
+/// Row tile `t` of the residual stream plus the down projection's.
+#[inline]
+fn sum_down(
+    device: &mut Device,
+    steps: &Steps<R>,
+    middle: &ResidualHbm,
+    down: &DownOut<R, Tiles>,
+    t: usize,
+) -> Residual<R> {
+    let residual = Move::<Residual<R>>::new().forward(device, (middle, t));
+    let mut rows = Act::<R>::new();
+    down.view()
+        .tile::<Tiles, 1, m![
+            { Tiles } = 1 # ({ Tiles }),
+            Hidden % DownPart / DownTile,
+            R % 8,
+            Hidden % DownTile
+        ]>(t)
+        .to_dm_view(&mut device.tdma, rows.view_mut());
+    steps.add(device, &residual, &rows)
 }

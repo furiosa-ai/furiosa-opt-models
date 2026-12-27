@@ -9,20 +9,17 @@
     reason = "device code is compiled for one size and one weight form at a time"
 )]
 
+use crate::models::decoder::form::TokenScaled;
+use crate::tensor::memory::{Hbm, Layered};
+pub use channel::*;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
+
 #[path = "../channel_fp8/mod.rs"]
 mod channel;
 // Beside the tree, not inside: a kernel is found by its path, which a private module would hide.
 #[path = "../serve.rs"]
 pub mod serve;
-
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
-use crate::models::decoder::form::TokenScaled;
-use crate::tensor::memory::{Hbm, Layered};
-
-pub use channel::*;
 
 type Form = TokenScaled;
 

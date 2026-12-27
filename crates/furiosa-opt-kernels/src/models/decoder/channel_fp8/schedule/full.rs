@@ -3,20 +3,18 @@
 //! - The heads and the gated feed-forward take the rows in two waves that stay in their registers.
 //! - The output and down projections, whose outputs cross both clusters, take them tile by tile.
 
-use furiosa_opt_std::prelude::*;
-
 use super::super::{ClO, DEPTH, HiddenHbm, Launch, Stack};
 use super::{map::*, tiled::pair, whole::tile::*};
 use crate::Module;
 use crate::ops::{functional::index::scatter::Scatter, primitives::method::Main};
+use furiosa_opt_std::prelude::*;
+use gated::{GatedWaves, Half, Middle};
+use heads::{Ahead, Begin, Heads};
+use wave::{Coded, Normed, Stage, Staged, WaveCodes};
 
 mod gated;
 mod heads;
 mod wave;
-
-use gated::{GatedWaves, Half, Middle};
-use heads::{Ahead, Begin, Heads};
-use wave::{Coded, Normed, Stage, Staged, WaveCodes};
 
 /// A row's factor beside its cluster's own outputs.
 type ByOut<S> = RowFactors<ClO, S, R>;
