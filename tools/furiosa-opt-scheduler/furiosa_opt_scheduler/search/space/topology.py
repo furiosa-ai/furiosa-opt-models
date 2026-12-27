@@ -53,7 +53,7 @@ class Region:
                 if not members <= names or carries:
                     return None
                 carries[axis] = updates
-        if not common and not carries and len(order) > 1:
+        if not common and not carries and not graph.layers and len(order) > 1:
             return None
         plan = Plan[Undecided](chips=source.chips, tensors=tuple(values.values()), ops=order)
         return cls(
@@ -71,7 +71,7 @@ class Region:
 
     def tiles(self, envelope: Factors, shard: str | None = None) -> Iterator[Loop[Undecided]]:
         if self.layers:
-            if not self.carries and self.common:
+            if not self.carries:
                 for loop in self.domain_tiles(envelope, shard, None):
                     if all(n == envelope[a] for a, n in loop.tile.items() if a != loop.axis):
                         yield loop.model_copy(update={"repeat": self.layers.count})
