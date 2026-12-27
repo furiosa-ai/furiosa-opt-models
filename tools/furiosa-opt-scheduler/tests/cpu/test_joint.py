@@ -57,6 +57,16 @@ def test_endpoint_backlog() -> None:
     assert result and result.lower_ps == (2800 + 3600) // 2
 
 
+def test_delayed_consumer() -> None:
+    """Backlog delays the final dependent store even on a separate engine."""
+    tasks = [
+        Task("body", [Alternative(1000, 1, {}, endpoints=(800, 1200))], {}),
+        Task("store", [Alternative(0, 0, {}, after=500)], {}, tail=("body",)),
+    ]
+    result = Joint(tasks, (), launch=Launch(3)).solve()
+    assert result and result.lower_ps == (2800 + 3600) // 2 + 500
+
+
 def test_alternate_clock() -> None:
     """A rejected issue order leaves the reverse order of the same binding feasible."""
     tasks = [Task(n, [Alternative(500, 1, {})], {}) for n in ("a", "b")]

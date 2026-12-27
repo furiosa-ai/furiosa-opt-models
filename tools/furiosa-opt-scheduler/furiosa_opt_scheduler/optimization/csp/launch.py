@@ -32,31 +32,39 @@ class Launch(NamedTuple):
             finish = model.new_int_var(0, ceiling, "finish")
             endpoints.append(finish)
             ends: dict[str, cp.LinearExpr] = {}
+            period = joint.ii * TICK
+            trips = self.trips * self.outer
             for task in joint.tasks:
                 row = joint.rows[task.name]
+                if task.name not in joint.starts and not (
+                    task.tail and any(a.after for a, _ in row)
+                ):
+                    continue
+                end = ends[task.name] = model.new_int_var(0, ceiling, task.name)
+                length = sum(
+                    (a.endpoints[index] if a.endpoints else a.ps or a.after) * p for a, p in row
+                )
                 if task.name in joint.starts:
-                    length = sum((a.endpoints[index] if a.endpoints else a.ps) * p for a, p in row)
-                    ends[task.name] = joint.starts[task.name] * TICK + length
-                elif task.tail and any(a.after for a, _ in row):
-                    end = model.new_int_var(0, ceiling, task.name)
-                    duration = sum(
-                        (a.endpoints[index] if a.endpoints else a.after) * p for a, p in row
-                    )
-                    for src in task.tail:
-                        model.add(end >= ends[src] + duration)
-                    ends[task.name] = end
-            period = joint.ii * TICK
-            for end in ends.values():
+                    start = joint.starts[task.name] * TICK
+                    model.add(end >= start + length)
+                    if index:
+                        delay = length - period
+                        enforce_if(model.add(end >= start + period + self.trips * delay), drain)
+                        enforce_if(
+                            model.add(end >= start + period + trips * delay), drain.negated()
+                        )
+                for src in task.tail:
+                    model.add(end >= ends[src] + length)
                 one = before + end + (self.trips - 1) * period
                 enforce_if(model.add(finish >= one * self.outer), drain)
-                full = before + end + (self.trips * self.outer - 1) * period
+                full = before + end + (trips - 1) * period
                 enforce_if(model.add(finish >= full), drain.negated())
             for group in joint.locks:
                 load = sum(
                     (a.endpoints[index] if a.endpoints else a.ps) * pick
                     for a, pick in (alternatives[i] for i in group)
                 )
-                model.add(finish >= before + load * self.trips * self.outer)
+                model.add(finish >= before + load * trips)
                 enforce_if(model.add(finish >= (before + load * self.trips) * self.outer), drain)
         cost = model.new_int_var(0, ceiling, "midpoint")
         model.add(2 * cost + 1 >= sum(endpoints))
