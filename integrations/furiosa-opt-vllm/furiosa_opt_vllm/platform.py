@@ -127,7 +127,7 @@ class FuriosaPlatform(Platform):
                 except NotImplementedError as error:
                     raise Refused("model", str(error)) from None
                 encoder_loads = encoder_options(vllm_config)
-                verify_checkpoint(
+                _ = verify_checkpoint(
                     model_config,
                     vllm_config.load_config,
                     "model",
@@ -137,13 +137,13 @@ class FuriosaPlatform(Platform):
                 from furiosa_opt_vllm.decoder import root
 
                 decoder_loads = decoder_options(vllm_config)
-                verify_checkpoint(
+                model = verify_checkpoint(
                     model_config,
                     vllm_config.load_config,
                     "model",
                     lambda ckpt: root(ckpt, decoder_loads),
                 )
-            adapters(vllm_config)
+                adapters(vllm_config, model.spec.limits.adapters)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
 

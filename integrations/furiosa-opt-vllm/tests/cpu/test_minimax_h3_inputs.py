@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import cast
 
 import numpy as np
@@ -13,23 +12,9 @@ import furiosa_opt_models as engine
 from furiosa_opt_vllm.omni import inputs as h3_inputs
 from furiosa_opt_vllm.omni.inputs import transformer_inputs
 
-_NATIVE_TENSOR = engine.Tensor
-
-
-@pytest.fixture(autouse=True)
-def owned_prompt_import(monkeypatch: pytest.MonkeyPatch) -> None:
-    # NumPy cannot export BF16, so the prompt is an engine tensor already; media and position
-    # operands still take the real DLPack conversion.
-    def from_dlpack(value: object) -> object:
-        if isinstance(value, _NATIVE_TENSOR):
-            return value
-        return _NATIVE_TENSOR.from_dlpack(value)
-
-    monkeypatch.setattr(engine, "Tensor", SimpleNamespace(from_dlpack=from_dlpack))
-
 
 def _prompt(fill: float) -> object:
-    return _NATIVE_TENSOR([[fill] * 5120], dtype="bfloat16")
+    return engine.Tensor([[fill] * 5120], dtype="bfloat16")
 
 
 @pytest.fixture
@@ -98,32 +83,32 @@ def test_transformer_converts_omni_metadata_to_typed_operands(
     transformer_kwargs: dict[str, object],
 ) -> None:
     inputs = transformer_inputs(**transformer_kwargs)
-    assert inputs["times"] == (0.75, 0.25)
-    assert inputs["bounds"] == [0, 3, 4]
-    assert (inputs["video_rows"], inputs["audio_rows"], inputs["text_rows"]) == ([0], [1], [2])
-    assert inputs["selected_video"] == [0]
-    assert inputs["video_mask"] == [False]
-    assert inputs["audio_mask"] == [True]
-    assert inputs["prompt"].dtype == "bfloat16"
-    assert inputs["video"].shape == [4, 96]
-    assert inputs["audio"].shape == [4, 32]
+    assert inputs.times == (0.75, 0.25)
+    assert inputs.bounds == [0, 3, 4]
+    assert (inputs.video_rows, inputs.audio_rows, inputs.text_rows) == ([0], [1], [2])
+    assert inputs.selected_video == [0]
+    assert inputs.video_mask == [False]
+    assert inputs.audio_mask == [True]
+    assert inputs.prompt.dtype == "bfloat16"
+    assert inputs.video.shape == [4, 96]
+    assert inputs.audio.shape == [4, 32]
     np.testing.assert_array_equal(
-        inputs["video"].numpy(), cast(np.ndarray, transformer_kwargs["x"])[0]
+        inputs.video.numpy(), cast(np.ndarray, transformer_kwargs["x"])[0]
     )
     np.testing.assert_array_equal(
-        inputs["audio"].numpy(), cast(np.ndarray, transformer_kwargs["audio_x"])[0]
+        inputs.audio.numpy(), cast(np.ndarray, transformer_kwargs["audio_x"])[0]
     )
-    assert inputs["positions"].numpy().tolist() == [
+    assert inputs.positions.numpy().tolist() == [
         [0.0, 4.0, 8.0],
         [1.0, 5.0, 9.0],
         [2.0, 6.0, 10.0],
         [3.0, 7.0, 11.0],
     ]
     transformer_kwargs["update_audio_mask"] = np.array([False], dtype=np.bool_)
-    assert transformer_inputs(**transformer_kwargs)["audio_mask"] == [False]
+    assert transformer_inputs(**transformer_kwargs).audio_mask == [False]
     transformer_kwargs["skip_mask_out_condition"] = True
     overridden = transformer_inputs(**transformer_kwargs)
-    assert (overridden["video_mask"], overridden["audio_mask"]) == ([True], [True])
+    assert (overridden.video_mask, overridden.audio_mask) == ([True], [True])
 
 
 def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str, object]) -> None:
@@ -145,18 +130,18 @@ def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str,
 
 def test_engine_transformer_normalizer_owns_shared_h3_semantics() -> None:
     inputs = transformer_inputs(**_engine_transformer_inputs())
-    assert inputs["times"] == (1.0, 2.0)
-    assert inputs["text_rows"] == [0]
-    assert inputs["audio_rows"] == [2]
-    assert inputs["video_rows"] == [1]
-    assert inputs["selected_video"] == [1]
-    assert inputs["video_mask"] == [True]
-    assert inputs["audio_mask"] == [True]
+    assert inputs.times == (1.0, 2.0)
+    assert inputs.text_rows == [0]
+    assert inputs.audio_rows == [2]
+    assert inputs.video_rows == [1]
+    assert inputs.selected_video == [1]
+    assert inputs.video_mask == [True]
+    assert inputs.audio_mask == [True]
 
     without_request_count = _engine_transformer_inputs()
     packed = cast(dict[str, object], without_request_count["packed_seq_params"])
     packed.pop("num_requests")
-    assert transformer_inputs(**without_request_count)["bounds"] == [0, 3, 4]
+    assert transformer_inputs(**without_request_count).bounds == [0, 3, 4]
 
     class CorruptRequestCount:
         @property

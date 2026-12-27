@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use furiosa_opt_models::decoder::{
-    self, Adapter, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+    self, Adapter, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
 use furiosa_opt_models::{CausalLM, Checkpoint, Decoder, Dtype, Error, Tensor, device, host};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
@@ -146,9 +146,7 @@ impl Peft {
         std::fs::write(file, safetensors::serialize(views, &None).unwrap()).unwrap();
         let config = directory.join("adapter_config.json");
         std::fs::write(config, self.config.to_string()).unwrap();
-        let mut saved = Checkpoint::from_dir(directory).unwrap();
-        saved.config = self.config.clone();
-        saved
+        Checkpoint::open(directory).unwrap()
     }
 
     /// `base` with this adapter merged into its weights: `W + scale * B A` of each adapted module
@@ -196,7 +194,7 @@ fn base(checkpoint: &Checkpoint, device: &mut Device) -> Decoder<device::Dram> {
     let options = decoder::Options::new()
         .architecture("Qwen3Model")
         .adapters();
-    Decoder::<host::Storage>::from_checkpoint(checkpoint, options)
+    Decoder::<host::Storage>::new(checkpoint, options)
         .unwrap()
         .to_device(device)
         .unwrap()
@@ -210,10 +208,8 @@ async fn batch(device: &mut Device, entries: &[(usize, Option<&Adapter>)]) -> Ba
         ids.extend_from_slice(PROMPTS[index]);
         sequences.push(Sequence {
             len: PROMPTS[index].len().try_into().unwrap(),
-            history: History {
-                tokens: 0,
-                groups: vec![cache::Slot::Paged(vec![index as u32])],
-            },
+            past: 0,
+            cache: vec![cache::Table::Paged(vec![index as u32])],
             mask: Mask::Causal,
             keep: Keep::All,
             adapter: adapter.cloned(),
@@ -257,7 +253,7 @@ fn distance(left: &[f32], right: &[f32]) -> f32 {
 #[test]
 fn adapted_rows_match_merged_weights() {
     let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
-    let checkpoint = Checkpoint::from_dir(directory).unwrap();
+    let checkpoint = Checkpoint::open(directory).unwrap();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
     let every = MODULES.map(|(path, ..)| path.split_once('.').unwrap().1);
     let pefts = [
@@ -280,22 +276,22 @@ fn adapted_rows_match_merged_weights() {
         .map(|peft| base(&peft.merged(&checkpoint), &mut device))
         .collect();
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.spec().limits.cache, 4).unwrap();
+        let cache = Cache::new(&mut device, &model.spec().limits.cache[0], 4).unwrap();
         let call = batch(
             &mut device,
             &[(0, None), (1, Some(&adapters[0])), (2, Some(&adapters[1]))],
         )
         .await;
-        let rows = model.forward(&mut device, &cache, &call).await.unwrap();
+        let rows = model.forward(&mut device, &[&cache], &call).await.unwrap();
         let mixed = hidden(&mut device, rows).await;
         // Prompt `index` alone through `model`, with `adapter` in the only slot of its call.
         let alone = async |device: &mut Device,
                            model: &Decoder<device::Dram>,
                            index,
                            adapter: Option<&Adapter>| {
-            let cache = Cache::new(device, &model.spec().limits.cache, 4).unwrap();
+            let cache = Cache::new(device, &model.spec().limits.cache[0], 4).unwrap();
             let call = batch(device, &[(index, adapter)]).await;
-            let rows = model.forward(device, &cache, &call).await.unwrap();
+            let rows = model.forward(device, &[&cache], &call).await.unwrap();
             hidden(device, rows).await
         };
         // The rows of prompt `index` among the mixed call's, which returns them in request order.
@@ -327,15 +323,15 @@ fn adapted_rows_match_merged_weights() {
 #[test]
 fn loads_for_adapters_only_lines_that_take_them() {
     let config = |model: &str, revision: &str| {
-        Checkpoint::from_dir(snapshot(model, revision, &["config.json"])).unwrap()
+        Checkpoint::open(snapshot(model, revision, &["config.json"])).unwrap()
     };
-    let small = CausalLM::<host::Storage>::from_checkpoint(
+    let small = CausalLM::<host::Storage>::new(
         &config("Qwen/Qwen3-0.6B", REVISION),
         decoder::Options::new().adapters(),
     )
     .unwrap();
     assert_eq!(small.spec().size, "0.6B");
-    match CausalLM::<host::Storage>::from_checkpoint(
+    match CausalLM::<host::Storage>::new(
         &config("furiosa-ai/Qwen3-8B-FP8", BLOCK_SCALED),
         decoder::Options::new().adapters(),
     ) {

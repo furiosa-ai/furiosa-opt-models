@@ -41,12 +41,12 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     config = AutoConfig.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))
     location = Location(directory, None)
-    model = engine.CausalLM.from_checkpoint(location.mapped())
+    model = engine.CausalLM(location.mapped())
     decoder = Decoder.load(model, location, device, config.vocab_size)
     heads, head = config.num_key_value_heads, config.head_dim
-    block, layers = decoder.pool.block, len(decoder.layers)
+    block, layers = decoder.cache.block_size, len(decoder.cache.layers)
     pages = Pages.parse(decoder, heads, head)
-    cache = Cache(model.spec.limits.cache, device, pages, 4 * block)
+    cache = Cache(device, pages, 4 * block)
     source = torch.tensor([block + 1, block + 3])
     target = torch.tensor([2 * block + 2, 2 * block + 5])
     expected = [
@@ -80,14 +80,14 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     tokenizer = AutoTokenizer.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))
     location = Location(directory, None)
-    model = engine.Decoder.from_checkpoint(location.mapped(), architecture="Qwen3Model")
+    model = engine.Decoder(location.mapped(), architecture="Qwen3Model")
     decoder = Decoder.load(
         model, location, device, config.vocab_size, options={"architecture": "Qwen3Model"}
     )
-    block, loaded = decoder.pool.block, decoder.loaded
+    block, loaded = decoder.cache.block_size, decoder.loaded
     assert loaded is not None
     pages = Pages.parse(decoder, config.num_key_value_heads, config.head_dim)
-    cache = Cache(model.spec.limits.cache, device, pages, 9 * block)
+    cache = Cache(device, pages, 9 * block)
     storage = cache.storage
     assert storage is not None
     text = "The capital of France is Paris. The capital of Japan is Tokyo. The capital of Italy is"
@@ -97,20 +97,18 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     source, target = [1, 2, 3, 4], [5, 6, 7, 8]
 
     def call(
-        blocks: list[int], cached: int, ids: list[int], keep: engine.decoder.Keep
+        blocks: list[int], past: int, ids: list[int], keep: engine.decoder.Keep
     ) -> torch.Tensor:
         tokens = engine.Tensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_device(device)
         batch = engine.decoder.Batch(
             engine.decoder.Input.ids(tokens),
             [
                 engine.decoder.Sequence(
-                    len(ids),
-                    engine.decoder.History(cached, [engine.decoder.Slot.paged(blocks)]),
-                    keep,
+                    len(ids), past, [engine.decoder.Table.paged(blocks)], keep=keep
                 )
             ],
         )
-        return torch.as_tensor(loaded.forward(device, storage, batch).to_host(device).numpy())
+        return torch.as_tensor(loaded.forward(device, [storage], batch).to_host(device).numpy())
 
     def prefill(blocks: list[int], ids: list[int]) -> None:
         for start in range(0, len(ids), decoder.rows):

@@ -1,9 +1,9 @@
-//! What a load reads: a config and tensors by name, and the quantization the load applies to them.
+//! What a load reads: documents and tensors by name, and the quantization the load applies to them.
 //!
 //! - A [`View`] hides which memory a tensor lies in and whether an entry is its header alone, so
 //!   one parser checks all; reading the values of a header fails.
-//! - A view of a [`Checkpoint`] reads its config, and one of tensors alone, which update a loaded
-//!   model, a null config.
+//! - A view reads one document as its config: `config.json` unless [`View::configured`] names
+//!   another. A view of tensors alone, which update a loaded model, reads a null config.
 //! - Neither knows a quantization: [`View::quantized`] adds the one a load asks for.
 
 use std::collections::BTreeMap;
@@ -17,6 +17,8 @@ use crate::tensor::TensorMeta;
 use crate::tensor::{Dtype, HostMemory, Tensor, TensorView};
 
 static NO_CONFIG: Value = Value::Null;
+
+static NO_CONFIGS: BTreeMap<String, Value> = BTreeMap::new();
 
 /// One checkpoint entry: a header, and the values it describes when the checkpoint holds them.
 pub(crate) trait StoredEntry: Send + Sync + 'static {
@@ -76,10 +78,12 @@ impl<T: StoredEntry> Entries for BTreeMap<String, T> {
     }
 }
 
-/// The config and tensors one load borrows, with the quantization that load applies.
+/// The documents and tensors one load borrows, with the quantization that load applies.
 #[derive(Clone, Copy)]
 pub(crate) struct View<'a> {
-    config: &'a Value,
+    configs: &'a BTreeMap<String, Value>,
+    /// The document the load reads as its config.
+    document: &'a str,
     entries: &'a dyn Entries,
     quantization: Option<Quantization>,
 }
@@ -88,7 +92,7 @@ impl Checkpoint {
     /// This checkpoint as a load reads it, its weights as stored.
     pub(crate) fn view(&self) -> View<'_> {
         View {
-            config: &self.config,
+            configs: &self.configs,
             ..View::from_tensors(&self.tensors)
         }
     }
@@ -98,10 +102,20 @@ impl<'a> View<'a> {
     /// `tensors` alone, with a null config.
     pub(crate) fn from_tensors<T: StoredEntry>(tensors: &'a BTreeMap<String, T>) -> Self {
         Self {
-            config: &NO_CONFIG,
+            configs: &NO_CONFIGS,
+            document: "config.json",
             entries: tensors,
             quantization: None,
         }
+    }
+
+    /// The same checkpoint, whose config is its document `name`, `Missing` when it holds none.
+    pub(crate) fn configured(self, name: &str) -> Result<Self, Error> {
+        let (document, _) = self
+            .configs
+            .get_key_value(name)
+            .ok_or_else(|| Error::Missing(vec![name.into()]))?;
+        Ok(Self { document, ..self })
     }
 
     /// The same checkpoint, whose BF16 projections the load quantizes as `quantization` says. A
@@ -128,7 +142,7 @@ impl<'a> View<'a> {
     /// `quantization_config` is absent or null, as Transformers reads it. A declaration only where
     /// frameworks also look, which a load would take for BF16, is refused.
     pub(crate) fn declaration(self) -> Result<Option<&'a Value>, Error> {
-        let config = self.config;
+        let config = self.config();
         let declared = |key: &str| config.pointer(key).filter(|found| !found.is_null());
         if let Some(declaration) = declared("/quantization_config") {
             return Ok(Some(declaration));
@@ -143,8 +157,19 @@ impl<'a> View<'a> {
         }
     }
 
+    /// The document the load reads as its config, null when the checkpoint holds none.
     pub(crate) fn config(self) -> &'a Value {
-        self.config
+        self.document(self.document).unwrap_or(&NO_CONFIG)
+    }
+
+    /// The name of the document [`View::config`] reads.
+    pub(crate) fn config_name(self) -> &'a str {
+        self.document
+    }
+
+    /// The document `name`, if the checkpoint holds it.
+    pub(crate) fn document(self, name: &str) -> Option<&'a Value> {
+        self.configs.get(name)
     }
 
     /// The names of every tensor, in order.

@@ -48,8 +48,23 @@ class Image:
 @typing.final
 class Spec:
     r"""
-    Topology and tensor widths of a `Vision` or `Audio` encoder.
+    Capabilities, topology and tensor widths of a `Vision` or `Audio` encoder.
     """
+    @property
+    def architecture(self) -> builtins.str:
+        r"""
+        The upstream architecture name the encoder implements.
+        """
+    @property
+    def size(self) -> builtins.str:
+        r"""
+        The checkpoint's size, as the hub spells it, such as `12B`.
+        """
+    @property
+    def precision(self) -> builtins.str:
+        r"""
+        The dtype of the projection weights.
+        """
     @property
     def chips(self) -> builtins.int:
         r"""

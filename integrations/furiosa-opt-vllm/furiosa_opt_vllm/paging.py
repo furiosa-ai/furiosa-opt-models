@@ -8,7 +8,7 @@ from vllm.v1.sample.logits_processor import build_logitsprocs
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.cache import assigned, budget
+from furiosa_opt_vllm.cache import assigned, block_bytes, budget, fit
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.encoder import Encoder
 
@@ -25,30 +25,29 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
         case Encoder():
             return {}
         case Decoder(model=loaded):
-            cache = loaded.spec.limits.cache
+            caches = loaded.spec.limits.cache
         case _:
             assert_never(runner.model)
     config = runner.vllm_config.model_config
     # PyTorch exposes its named dtypes through an untyped module lookup.
     dtype = cast("torch.dtype", getattr(torch, loaded.spec.kv_cache))
     specs: dict[str, KVCacheSpec] = {}
-    for group in cache.groups:
-        pool = cache.pools[group.pool]
-        match group.kind, group.window:
-            case engine.decoder.Kind.Paged(), engine.decoder.Window.Full():
+    for cache in caches:
+        match cache:
+            case engine.decoder.CacheSpec.Paged(
+                layers, block_size, page, engine.decoder.Window.Full()
+            ):
                 spec = FullAttentionSpec(
-                    block_size=pool.block,
+                    block_size=block_size,
                     num_kv_heads=config.get_num_kv_heads(runner.vllm_config.parallel_config),
                     head_size=config.get_head_size(),
                     dtype=dtype,
                 )
             case _:
-                raise NotImplementedError("the plugin pages only full-history attention groups")
-        if spec.page_size_bytes != pool.bytes:
-            raise ValueError(
-                f"the engine pages {pool.bytes} bytes a block, vLLM {spec.page_size_bytes}"
-            )
-        specs |= {f"layers.{index}": spec for index in group.layers}
+                raise NotImplementedError("the plugin pages only full-history attention caches")
+        if spec.page_size_bytes != page:
+            raise ValueError(f"the engine pages {page} bytes a block, vLLM {spec.page_size_bytes}")
+        specs |= {f"layers.{index}": spec for index in layers}
     return specs
 
 
@@ -59,7 +58,7 @@ def available(runner: Runner) -> int:
         case Encoder():
             return 0
         case Decoder(model=loaded, device=device):
-            cache = loaded.spec.limits.cache
+            caches = loaded.spec.limits.cache
         case _:
             assert_never(runner.model)
     config = runner.vllm_config.cache_config
@@ -75,8 +74,8 @@ def available(runner: Runner) -> int:
             config.gpu_memory_utilization,
             runner.state.workspace,
         )
-    blocks = cache.blocks(memory)
-    return runner.selection.capacity(blocks, cache.block_bytes) * cache.block_bytes
+    size = block_bytes(caches)
+    return runner.selection.capacity(fit(caches, memory), size) * size
 
 
 def initialize(runner: Runner, config: KVCacheConfig) -> None:
@@ -114,10 +113,10 @@ def initialize(runner: Runner, config: KVCacheConfig) -> None:
                 raise ValueError("the encoder has no persistent cache")
         case Decoder(model=loaded, device=device):
             expected = describe(runner)
-            cache = loaded.spec.limits.cache
-            # A request names its blocks group by group, as vLLM's block tables list them.
+            caches = loaded.spec.limits.cache
+            # A request names its blocks cache by cache, as vLLM's block tables list its groups.
             if [set(group.layer_names) for group in config.kv_cache_groups] != [
-                {f"layers.{index}" for index in group.layers} for group in cache.groups
+                {f"layers.{index}" for index in cache.layers} for cache in caches
             ]:
                 raise ValueError("vLLM's cache groups differ from the loaded model's")
             if config.num_blocks <= 0:
@@ -128,7 +127,9 @@ def initialize(runner: Runner, config: KVCacheConfig) -> None:
                 for name in group.layer_names
             ):
                 raise ValueError("vLLM's cache spec differs from the loaded model's")
-            runner.cache = engine.decoder.Cache(cache, device, config.num_blocks)
+            runner.caches = [
+                engine.decoder.Cache(cache, device, config.num_blocks) for cache in caches
+            ]
         case _:
             assert_never(model)
     runner.input_batch = batch

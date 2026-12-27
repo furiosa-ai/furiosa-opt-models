@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use furiosa_opt_models::decoder::{
-    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+    self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, device, host};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
@@ -67,7 +67,7 @@ fn snapshot((repository, revision): (&str, &str), include: &[&str]) -> PathBuf {
 
 /// A hub checkpoint, weights included.
 fn checkpoint(hub: (&str, &str)) -> Checkpoint {
-    Checkpoint::from_dir(snapshot(hub, &["*.json", "*.safetensors"])).unwrap()
+    Checkpoint::open(snapshot(hub, &["*.json", "*.safetensors"])).unwrap()
 }
 
 /// One sequence a call: the token at `position` appended after the `position` cached ones.
@@ -79,10 +79,8 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
     let ids = Tensor::<device::Dram>::new(buffer, vec![1], Dtype::I32).unwrap();
     let sequence = Sequence {
         len: NonZeroUsize::MIN,
-        history: History {
-            tokens: position,
-            groups: vec![cache::Slot::Paged(BLOCKS.to_vec())],
-        },
+        past: position,
+        cache: vec![cache::Table::Paged(BLOCKS.to_vec())],
         mask: Mask::Causal,
         keep: Keep::Last,
         adapter: None,
@@ -107,7 +105,7 @@ async fn token(device: &mut Device, tokens: Tensor) -> i32 {
 fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
     let checkpoint = checkpoint(hub);
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new())
+    let model = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new())
         .unwrap()
         .to_device(&mut device)
         .unwrap();
@@ -116,13 +114,13 @@ fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let cache = Cache::new(&mut device, &model.spec().limits.cache, 4).unwrap();
+        let cache = Cache::new(&mut device, &model.spec().limits.cache[0], 4).unwrap();
         let (mut selected, mut continued, mut steps) = (0, Vec::new(), Vec::new());
         for position in 0..prompt.len() + count - 1 {
             let input = prompt.get(position).copied().unwrap_or(selected);
             let call = batch(&mut device, input, position).await;
             let start = Instant::now();
-            let tokens = model.forward(&mut device, &cache, &call).await.unwrap();
+            let tokens = model.forward(&mut device, &[&cache], &call).await.unwrap();
             selected = token(&mut device, tokens).await;
             steps.push(start.elapsed());
             if position + 1 >= prompt.len() {
@@ -168,9 +166,8 @@ fn the_config_selects_the_8b_implementation() {
     let directory = tempfile::tempdir().unwrap();
     let config = std::fs::read(snapshot(LLAMA, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
-    let checkpoint = Checkpoint::from_dir(directory.path()).unwrap();
-    let selected =
-        CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new()).unwrap();
+    let checkpoint = Checkpoint::open(directory.path()).unwrap();
+    let selected = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new()).unwrap();
     let spec = selected.spec();
     assert_eq!(
         (spec.architecture, spec.size, spec.chips),
@@ -184,9 +181,8 @@ fn the_config_selects_the_mistral_implementation() {
     let directory = tempfile::tempdir().unwrap();
     let config = std::fs::read(snapshot(MISTRAL, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
-    let checkpoint = Checkpoint::from_dir(directory.path()).unwrap();
-    let selected =
-        CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new()).unwrap();
+    let checkpoint = Checkpoint::open(directory.path()).unwrap();
+    let selected = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new()).unwrap();
     let spec = selected.spec();
     assert_eq!(
         (spec.architecture, spec.size, spec.chips),

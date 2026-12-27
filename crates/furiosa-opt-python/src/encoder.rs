@@ -10,13 +10,13 @@
 //! needs its own typed API; these classes are not a universal media container.
 
 use super::Error;
-use super::tensor::Tensor;
+use super::tensor::{Element, Tensor};
 use furiosa_opt_models::encoder;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
-/// Topology and tensor widths of a `Vision` or `Audio` encoder.
+/// Capabilities, topology and tensor widths of a `Vision` or `Audio` encoder.
 #[gen_stub_pyclass]
 #[pyclass(frozen, eq, module = "engine.encoder")]
 #[derive(PartialEq)]
@@ -25,6 +25,24 @@ pub(super) struct Spec(pub(super) encoder::Spec);
 #[gen_stub_pymethods]
 #[pymethods]
 impl Spec {
+    /// The upstream architecture name the encoder implements.
+    #[getter]
+    fn architecture(&self) -> &'static str {
+        self.0.architecture
+    }
+
+    /// The checkpoint's size, as the hub spells it, such as `12B`.
+    #[getter]
+    fn size(&self) -> &'static str {
+        self.0.size
+    }
+
+    /// The dtype of the projection weights.
+    #[getter]
+    fn precision(&self) -> Element {
+        Element(self.0.precision)
+    }
+
     /// The chips the encoder runs on.
     #[getter]
     fn chips(&self) -> usize {
@@ -43,14 +61,16 @@ impl Spec {
         self.0.output
     }
 
-    fn __repr__(&self) -> String {
-        let encoder::Spec {
-            chips,
-            input,
-            output,
-            ..
-        } = self.0;
-        format!("Spec(chips={chips}, input={input}, output={output})")
+    fn __repr__(&self) -> PyResult<String> {
+        Ok(format!(
+            "Spec(architecture='{}', size='{}', precision='{}', chips={}, input={}, output={})",
+            self.0.architecture,
+            self.0.size,
+            self.precision().name()?,
+            self.0.chips,
+            self.0.input,
+            self.0.output
+        ))
     }
 }
 

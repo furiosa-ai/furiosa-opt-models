@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import cast
 
 import furiosa_opt_models as engine
@@ -30,12 +30,14 @@ def draft_device(
     return engine.Device(requested)
 
 
-def paged_blocks(cache: engine.decoder.CacheSpec, role: str) -> tuple[int, ...]:
-    """The block size of each paged attention group, refusing another cache layout."""
-    groups = cache.groups
-    if not groups or any(not isinstance(group.kind, engine.decoder.Kind.Paged) for group in groups):
-        raise ValueError(f"{role} decoder requires paged attention cache groups")
-    return tuple(cache.pools[group.pool].block for group in groups)
+def paged_blocks(caches: Sequence[engine.decoder.CacheSpec], role: str) -> tuple[int, ...]:
+    """The block size of each paged cache, refusing any other kind of cache."""
+    sizes = tuple(
+        cache.block_size for cache in caches if isinstance(cache, engine.decoder.CacheSpec.Paged)
+    )
+    if not sizes or len(sizes) != len(caches):
+        raise ValueError(f"{role} decoder requires paged attention caches")
+    return sizes
 
 
 def validate_draft_decoder(
@@ -46,7 +48,7 @@ def validate_draft_decoder(
     draft_blocks = paged_blocks(draft.cache, "draft")
     if draft_blocks != target_blocks:
         raise ValueError(
-            "target and draft cache group block sizes differ "
+            "target and draft cache block sizes differ "
             f"(target {target_blocks}, draft {draft_blocks})"
         )
     if draft.window < context:

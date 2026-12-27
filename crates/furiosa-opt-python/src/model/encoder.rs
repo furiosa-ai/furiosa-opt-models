@@ -26,21 +26,20 @@ impl Vision {
     ///         checkpoint, or an option value is invalid.
     ///     NotImplementedError: The registry refuses the architecture, the encoder has no vision
     ///         path, or a requested option is unsupported.
-    #[staticmethod]
+    #[new]
     #[gen_stub(override_return_type(type_repr = "Vision[host.Storage]"))]
     #[pyo3(signature = (checkpoint, *, chips=None, architecture=None))]
-    fn from_checkpoint(
+    fn new(
         checkpoint: Checkpoint,
         chips: Option<usize>,
         architecture: Option<String>,
     ) -> Result<Self, Error> {
         let options = encoder_options(chips, architecture);
-        let model =
-            models::Vision::<models::host::Storage>::from_checkpoint(&checkpoint.0, options)?;
+        let model = models::Vision::<models::host::Storage>::new(&checkpoint.0, options)?;
         Ok(Self(ModelMemory::stored(model)))
     }
 
-    /// Topology and input and output widths of this vision encoder.
+    /// Capabilities, topology, and input and output widths of this vision encoder.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
         with_model!(self.0, py, model => Spec(*model.spec()))
@@ -162,21 +161,20 @@ impl Audio {
     ///         checkpoint, or an option value is invalid.
     ///     NotImplementedError: The registry refuses the architecture, the encoder has no audio
     ///         path, or a requested option is unsupported.
-    #[staticmethod]
+    #[new]
     #[gen_stub(override_return_type(type_repr = "Audio[host.Storage]"))]
     #[pyo3(signature = (checkpoint, *, chips=None, architecture=None))]
-    fn from_checkpoint(
+    fn new(
         checkpoint: Checkpoint,
         chips: Option<usize>,
         architecture: Option<String>,
     ) -> Result<Self, Error> {
         let options = encoder_options(chips, architecture);
-        let model =
-            models::Audio::<models::host::Storage>::from_checkpoint(&checkpoint.0, options)?;
+        let model = models::Audio::<models::host::Storage>::new(&checkpoint.0, options)?;
         Ok(Self(ModelMemory::stored(model)))
     }
 
-    /// Topology and input and output widths of this audio encoder.
+    /// Capabilities, topology, and input and output widths of this audio encoder.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
         with_model!(self.0, py, model => Spec(*model.spec()))

@@ -234,6 +234,23 @@ def test_text_encoder_refuses_media() -> None:
         _ = encoder.encode_ids(ids, pixel_values=rows)
 
 
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32", "int32"])
+def test_torch_shares_engine_memory(dtype: str) -> None:
+    """PyTorch reads and writes a host tensor's own memory, in the engine's dtype."""
+    import torch
+
+    import furiosa_opt_models as engine
+
+    values = torch.tensor([[1, -2], [3, 4]], dtype=getattr(torch, dtype))
+    host = engine.Tensor.from_dlpack(values)
+    shared = torch.from_dlpack(host)
+    assert shared.dtype == values.dtype and torch.equal(shared, values)
+    _ = shared.neg_()
+    assert host.numpy().tolist() == [[-1, 2], [-3, -4]]
+    host.write(bytes(values.nbytes))
+    assert not shared.any()
+
+
 @pytest.mark.parametrize("revision", [None, "main", "release", "a" * 40])
 def test_framework_uses_the_preflight_snapshot(
     moving_checkpoint: tuple[Path, Path],

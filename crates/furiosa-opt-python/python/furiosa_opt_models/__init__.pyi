@@ -12,7 +12,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import decoder, device, diffusion, encoder, host
+from . import checkpoint, decoder, device, diffusion, encoder, host
 
 __all__ = [
     "Adapter",
@@ -30,6 +30,7 @@ __all__ = [
     "Submitted",
     "Tensor",
     "Vision",
+    "checkpoint",
     "decoder",
     "device",
     "diffusion",
@@ -84,10 +85,10 @@ class Audio(typing.Generic[_M]):
     @property
     def spec(self) -> encoder.Spec:
         r"""
-        Topology and input and output widths of this audio encoder.
+        Capabilities, topology, and input and output widths of this audio encoder.
         """
-    @staticmethod
-    def from_checkpoint(
+    def __new__(
+        cls,
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
@@ -201,8 +202,8 @@ class CausalLM(typing.Generic[_M]):
         r"""
         Capabilities and compiled limits of this causal language model.
         """
-    @staticmethod
-    def from_checkpoint(
+    def __new__(
+        cls,
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
@@ -232,7 +233,7 @@ class CausalLM(typing.Generic[_M]):
             ValueError: The configuration is malformed.
             NotImplementedError: This causal language model runs no adapters, or the configuration
                 asks for an update no term holds, such as DoRA, a bias or a rank past
-                `decoder.RANK`.
+                `spec.limits.adapters.rank`.
         """
     @typing.overload
     def to_host(self: CausalLM[host.Storage], device: None = None) -> CausalLM[host.Dram]: ...
@@ -301,44 +302,45 @@ class CausalLM(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def forward(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Run `batch` on `cache`, returning the kept rows' greedy token IDs, one-dimensional I32 in
-        sequence order and then position order, once the device accepted the call; reading them
-        waits for it.
+        Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
+        rows' greedy token IDs, one-dimensional I32 in sequence order and then position order, once
+        the device accepted the call; reading them waits for it.
 
         Raises:
             TypeError: This causal language model is not in `device.Dram`.
-            ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
-                adapters, or the model, cache or a tensor lies on another device.
+            ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
+                model, a cache or a tensor lies on another device.
             NotImplementedError: The batch asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(device, cache, batch)`.
+        Alias for `forward(device, caches, batch)`.
         """
 
 @dataclasses.dataclass
 class Checkpoint:
     r"""
-    The config and stored tensors of one model or pipeline, as plain data.
+    The configs and stored tensors of one model or pipeline, as plain data: each JSON document by
+    its file's path in the checkpoint, such as `config.json`, and each tensor by name.
     """
 
-    config: dict[str, typing.Any]
+    configs: dict[str, typing.Any]
     tensors: dict[str, Tensor[host.Storage]]
     @classmethod
-    def from_dir(cls, path: builtins.str | os.PathLike | pathlib.Path) -> Checkpoint:
+    def open(cls, directory: builtins.str | os.PathLike | pathlib.Path) -> Checkpoint:
         r"""
-        The checkpoint of a model's or a pipeline's directory `path`, its tensors mapped; a model
-        without `config.json` has an empty config.
+        The checkpoint of a model's or a pipeline's `directory`: its `checkpoint.configs` and
+        `checkpoint.tensors`.
 
         Raises:
             ValueError: A file is malformed, or two files hold one tensor.
-            OSError: A file cannot be read.
+            OSError: The directory or a file cannot be read.
         """
     def read(self) -> Checkpoint:
         r"""
@@ -354,17 +356,12 @@ class Classifier(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
-    def spec(self) -> decoder.Spec:
+    def spec(self) -> decoder.ClassifierSpec:
         r"""
-        Capabilities and compiled limits of this sequence classifier.
+        Capabilities, compiled limits and labels of this sequence classifier.
         """
-    @property
-    def num_labels(self) -> builtins.int:
-        r"""
-        Labels each kept row is scored on.
-        """
-    @staticmethod
-    def from_checkpoint(
+    def __new__(
+        cls,
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
@@ -394,7 +391,7 @@ class Classifier(typing.Generic[_M]):
             ValueError: The configuration is malformed.
             NotImplementedError: This sequence classifier runs no adapters, or the configuration
                 asks for an update no term holds, such as DoRA, a bias or a rank past
-                `decoder.RANK`.
+                `spec.limits.adapters.rank`.
         """
     @typing.overload
     def to_host(self: Classifier[host.Storage], device: None = None) -> Classifier[host.Dram]: ...
@@ -463,24 +460,25 @@ class Classifier(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def forward(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Run `batch` on `cache`, returning `[rows, columns]` FP32 scores of the kept rows with the
-        label columns first once the device accepted the call; reading them waits for it.
+        Run `batch` on `caches`, one for each of the limits' `cache` in order, returning
+        `[rows, columns]` FP32 scores of the kept rows with the label columns first once the device
+        accepted the call; reading them waits for it.
 
         Raises:
             TypeError: This sequence classifier is not in `device.Dram`.
-            ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
-                adapters, or the model, cache or a tensor lies on another device.
+            ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
+                model, a cache or a tensor lies on another device.
             NotImplementedError: The batch asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(device, cache, batch)`.
+        Alias for `forward(device, caches, batch)`.
         """
 
 @typing.final
@@ -495,8 +493,8 @@ class Decoder(typing.Generic[_M]):
         r"""
         Capabilities and compiled limits of this decoder.
         """
-    @staticmethod
-    def from_checkpoint(
+    def __new__(
+        cls,
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
@@ -525,7 +523,8 @@ class Decoder(typing.Generic[_M]):
         Raises:
             ValueError: The configuration is malformed.
             NotImplementedError: This decoder runs no adapters, or the configuration asks for an
-                update no term holds, such as DoRA, a bias or a rank past `decoder.RANK`.
+                update no term holds, such as DoRA, a bias or a rank past
+                `spec.limits.adapters.rank`.
         """
     @typing.overload
     def to_host(self: Decoder[host.Storage], device: None = None) -> Decoder[host.Dram]: ...
@@ -593,25 +592,25 @@ class Decoder(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def forward(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Run `batch` on `cache`, returning the kept rows' hidden values, `[rows, hidden]` BF16 in
-        sequence order and then position order, once the device accepted the call; reading them
-        waits for it.
+        Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
+        rows' hidden values, `[rows, hidden]` BF16 in sequence order and then position order, once
+        the device accepted the call; reading them waits for it.
 
         Raises:
             TypeError: This decoder is not in `device.Dram`.
-            ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
-                adapters, or the model, cache or a tensor lies on another device.
+            ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
+                model, a cache or a tensor lies on another device.
             NotImplementedError: The batch asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(device, cache, batch)`.
+        Alias for `forward(device, caches, batch)`.
         """
 
 @typing.final
@@ -654,6 +653,7 @@ class Device:
         Copy each `(source, host)` pair on this device in one batch; return once submitted.
 
         Raises:
+            BufferError: A `memoryview` or another export of a host buffer's memory is held.
             ValueError: A buffer lies on another device, a pair has unequal chip and host lengths,
                 or two destinations overlap in the same `HostBuffer`.
             RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
@@ -666,9 +666,22 @@ class Device:
         Copy each `(host, target)` pair on this device in one batch; return once submitted.
 
         Raises:
+            BufferError: A `memoryview` or another export of a host buffer's memory is held.
             ValueError: A buffer lies on another device, or a pair has unequal host and chip lengths.
             RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
                 later failure.
+        """
+    def copy(self, pairs: collections.abc.Sequence[tuple[DramBuffer, DramBuffer]]) -> Submitted:
+        r"""
+        Copy each `(source, target)` pair on this device as if in turn, without the host; return
+        once submitted.
+
+        Raises:
+            ValueError: A buffer lies on another device, a pair has unequal lengths or bytes that
+                are not whole aligned 4-byte words, or a target overlaps its own source.
+            NotImplementedError: The device has more than one chip.
+            RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
+                failure.
         """
 
 @typing.final
@@ -682,17 +695,24 @@ class Diffusion(typing.Generic[_M]):
     @property
     def spec(self) -> diffusion.Spec:
         r"""
-        Topology, concurrency, and noise-schedule boundary of this diffusion pipeline.
+        Capabilities, topology, concurrency, and noise-schedule boundary of this pipeline.
         """
-    @staticmethod
-    def from_checkpoint(checkpoint: Checkpoint) -> Diffusion[host.Storage]:
+    def __new__(
+        cls,
+        checkpoint: Checkpoint,
+        *,
+        chips: builtins.int | None = None,
+        architecture: builtins.str | None = None,
+    ) -> Diffusion[host.Storage]:
         r"""
-        Validate `checkpoint`'s diffusion pipeline architecture and component documents, reading no
-        weights and opening no device.
+        Select and validate a diffusion pipeline from `checkpoint`'s component documents and options,
+        reading no weights and opening no device.
 
         Raises:
-            ValueError: The checkpoint names no diffusion pipeline or a document is malformed.
-            NotImplementedError: The registry refuses the pipeline architecture.
+            ValueError: The checkpoint names no listed architecture, a document is missing or
+                malformed, or an option value is invalid.
+            NotImplementedError: The registry refuses the architecture, it is no diffusion pipeline,
+                or a requested option is unsupported.
         """
     @typing.overload
     def to_host(self: Diffusion[host.Storage], device: None = None) -> Diffusion[host.Dram]: ...
@@ -785,10 +805,26 @@ class DramBuffer:
         submitted into `out`.
 
         Raises:
+            BufferError: A `memoryview` or another export of the memory of `out` is held.
             ValueError: This buffer lies on another device, or `len(out)` is not this buffer's `len`
                 times the chip count.
             RuntimeError: The transfer, or a call that writes the bytes, failed before this
                 returns; the `Submitted` handle raises a later failure.
+        """
+    def wait(self) -> None:
+        r"""
+        Wait for the calls and copies submitted before this one that write the bytes, without
+        copying them.
+
+        Raises:
+            RuntimeError: One of them failed.
+        """
+    def done(self) -> builtins.bool:
+        r"""
+        Whether the calls and copies that `wait` waits for ended, without waiting for them.
+
+        Raises:
+            RuntimeError: One of them failed.
         """
 
 @typing.final
@@ -796,11 +832,10 @@ class HostBuffer:
     r"""
     Host memory that copies read and write, page-locked where the system provides it; a `slice`
     shares it, so one buffer holds the bytes of many copies. The buffer protocol lets `memoryview`,
-    NumPy and PyTorch read and change its bytes in place once a copy's `Submitted` handle is done.
+    NumPy and PyTorch read and change its bytes in place.
 
-    Exporting waits for the copies already submitted on the bytes, and only for those. A later
-    copy through any view of the same bytes reads or writes them while the export is held, so wait
-    for that copy's `Submitted` handle before using the export.
+    Exporting waits for the copies already submitted on the bytes, and only for those. A copy
+    through any view of the memory is refused with `BufferError` until every export is released.
     """
     def __new__(cls, source: int | typing_extensions.Buffer) -> HostBuffer:
         r"""
@@ -836,6 +871,7 @@ class HostBuffer:
         `DramBuffer` when `out` is `None`, or return a `Submitted` handle once submitted into `out`.
 
         Raises:
+            BufferError: A `memoryview` or another export of this memory is held.
             ValueError: `out` lies on another device, or the byte length does not match `len(out)`
                 times the chip count or does not split evenly across the chips.
             RuntimeError: The transfer failed before this returns; the `Submitted` handle raises a
@@ -853,6 +889,20 @@ class HostBuffer:
         Raises:
             ValueError: `size` does not match the buffer length.
             OSError: Opening, seeking, or reading `path` fails.
+        """
+    def wait(self) -> None:
+        r"""
+        Wait for every copy submitted before this call that reads or writes these bytes.
+
+        Raises:
+            RuntimeError: One of them failed.
+        """
+    def done(self) -> builtins.bool:
+        r"""
+        Whether every copy that `wait` waits for ended, without waiting for them.
+
+        Raises:
+            RuntimeError: One of them failed.
         """
 
 @typing.final
@@ -913,8 +963,8 @@ class StorageBuffer:
 @typing.final
 class Submitted:
     r"""
-    A submitted copy between host and device memory. It runs to its end whether or not anyone keeps
-    this handle or asks it.
+    A submitted copy between host and device memory, or within device memory. It runs to its end
+    whether or not anyone keeps this handle or asks it.
     """
     def done(self) -> builtins.bool:
         r"""
@@ -984,6 +1034,33 @@ class Tensor(typing.Generic[_M]):
         Raises:
             ValueError: The tensor is not on the host or its dtype is unsupported.
         """
+    def __dlpack_device__(self) -> tuple[builtins.int, builtins.int]:
+        r"""
+        The DLPack device of the values: `(1, 0)`, the host's memory.
+
+        Raises:
+            TypeError: This tensor is not in `host.Dram`.
+        """
+    def __dlpack__(
+        self,
+        *,
+        stream: object | None = None,
+        max_version: tuple[builtins.int, builtins.int] | None = None,
+        dl_device: tuple[builtins.int, builtins.int] | None = None,
+        copy: builtins.bool | None = None,
+    ) -> typing_extensions.CapsuleType:
+        r"""
+        Export the values as a DLPack capsule, for example to `torch.from_dlpack`, once the copies
+        on them ended. The consumer shares and may write this memory unless `copy` is `True`.
+
+        A transfer of the memory is refused with `BufferError` until the consumer's tensor, or a
+        capsule nobody consumed, is freed. `max_version` of 1.0 or later gives a versioned capsule.
+
+        Raises:
+            TypeError: This tensor is not in `host.Dram`.
+            BufferError: `stream` is not `None`, or `dl_device` is not the host's memory.
+            RuntimeError: A copy that wrote the values failed.
+        """
     @staticmethod
     def from_bytes(
         dtype: builtins.str, shape: list[int], data: typing_extensions.Buffer
@@ -1031,10 +1108,19 @@ class Tensor(typing.Generic[_M]):
         """
     def wait(self) -> None:
         r"""
-        Wait for the calls submitted before this one that write a device tensor, without copying it.
+        Wait, without copying the tensor, for the calls and copies submitted before this one that
+        write a device tensor, or for the copies that read or write a host tensor.
 
         Raises:
-            TypeError: This tensor is not in `device.Dram`.
+            TypeError: This tensor is in `host.Storage`.
+            RuntimeError: One of them failed.
+        """
+    def done(self) -> builtins.bool:
+        r"""
+        Whether the calls and copies that `wait` waits for ended, without waiting for them.
+
+        Raises:
+            TypeError: This tensor is in `host.Storage`.
             RuntimeError: One of them failed.
         """
     @typing.overload
@@ -1056,6 +1142,7 @@ class Tensor(typing.Generic[_M]):
             TypeError: This tensor is already in `host.Dram`, `device` is given without a tensor in
                 `device.Dram` or missing with one, `out` is given with a tensor in `host.Storage`,
                 or `out` is not in `host.Dram`.
+            BufferError: A `memoryview` or another export of the memory of `out` is held.
             ValueError: This tensor lies on another device, or `out` has another shape or dtype.
             OSError: Reading a stored tensor fails.
             RuntimeError: The transfer fails, or a call that writes a device tensor failed.
@@ -1071,23 +1158,10 @@ class Tensor(typing.Generic[_M]):
 
         Raises:
             TypeError: This tensor is already in `device.Dram`, or `out` is not in `device.Dram`.
+            BufferError: A `memoryview` or another export of a host tensor's memory is held.
             ValueError: `out` lies on another device, or has another shape or dtype.
             OSError: Reading a stored tensor fails.
             RuntimeError: The transfer fails.
-        """
-    def splice(
-        self, device: Device, runs: collections.abc.Sequence[tuple[int, Tensor[device.Dram]]]
-    ) -> Tensor[device.Dram]:
-        r"""
-        One-dimensional I32 values on `device` with `runs`, each the row it starts at and its I32
-        values, copied over them in turn; this tensor keeps its own values.
-
-        Raises:
-            TypeError: This tensor or a run is not in `device.Dram`.
-            ValueError: Values are not one-dimensional I32, a run passes the last row, or a tensor
-                lies on another device.
-            NotImplementedError: `device` has more than one chip.
-            RuntimeError: The device refuses the copies.
         """
     def __getitem__(self, rows: slice, /) -> Tensor[device.Dram]:
         r"""
@@ -1108,10 +1182,10 @@ class Vision(typing.Generic[_M]):
     @property
     def spec(self) -> encoder.Spec:
         r"""
-        Topology and input and output widths of this vision encoder.
+        Capabilities, topology, and input and output widths of this vision encoder.
         """
-    @staticmethod
-    def from_checkpoint(
+    def __new__(
+        cls,
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,

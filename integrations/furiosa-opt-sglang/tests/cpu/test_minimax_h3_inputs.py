@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import cast
 
 import numpy as np
@@ -12,20 +11,6 @@ import pytest
 import furiosa_opt_models as engine
 from furiosa_opt_sglang.minimax_h3 import inputs as h3_inputs
 from furiosa_opt_sglang.minimax_h3.inputs import transformer_inputs
-
-_NATIVE_TENSOR = engine.Tensor
-
-
-@pytest.fixture(autouse=True)
-def owned_prompt_import(monkeypatch: pytest.MonkeyPatch) -> None:
-    # NumPy cannot export BF16. Supply an owned native prompt at this unit boundary;
-    # media and position operands still use the real native DLPack conversion.
-    def from_dlpack(value: object) -> object:
-        if isinstance(value, _NATIVE_TENSOR):
-            return value
-        return _NATIVE_TENSOR.from_dlpack(value)
-
-    monkeypatch.setattr(engine, "Tensor", SimpleNamespace(from_dlpack=from_dlpack))
 
 
 @pytest.fixture
@@ -37,7 +22,7 @@ def transformer_kwargs() -> dict[str, object]:
         "x": np.arange(1, 385, dtype=np.float32).reshape(1, 4, 96),
         "audio_x": -np.arange(1, 129, dtype=np.float32).reshape(1, 4, 32),
         "img_position_ids": np.arange(12, dtype=np.float64).reshape(1, 3, 4).transpose(0, 2, 1),
-        "prompt_embeds": _NATIVE_TENSOR([[1.0] * 5120], dtype="bfloat16"),
+        "prompt_embeds": engine.Tensor([[1.0] * 5120], dtype="bfloat16"),
         "unique_timesteps": np.array([0.25, 0.75], dtype=np.float32),
         "inverse_indices": np.array([1, 0, 0, 1], dtype=np.int64),
         "token_tags": np.array([0, 2, 1, 0], dtype=np.int64),
@@ -63,30 +48,30 @@ def test_converts_framework_metadata_to_typed_operands(
     transformer_kwargs: dict[str, object],
 ) -> None:
     inputs = transformer_inputs(**transformer_kwargs)
-    assert inputs["times"] == (0.75, 0.25)
-    assert inputs["bounds"] == [0, 3, 4]
-    assert (inputs["video_rows"], inputs["audio_rows"], inputs["text_rows"]) == ([0], [1], [2])
-    assert inputs["selected_video"] == [0]
-    assert inputs["video_mask"] == [False]
-    assert inputs["audio_mask"] == [True]
-    assert inputs["prompt"].dtype == "bfloat16"
+    assert inputs.times == (0.75, 0.25)
+    assert inputs.bounds == [0, 3, 4]
+    assert (inputs.video_rows, inputs.audio_rows, inputs.text_rows) == ([0], [1], [2])
+    assert inputs.selected_video == [0]
+    assert inputs.video_mask == [False]
+    assert inputs.audio_mask == [True]
+    assert inputs.prompt.dtype == "bfloat16"
     np.testing.assert_array_equal(
-        inputs["video"].numpy(), cast(np.ndarray, transformer_kwargs["x"])[0]
+        inputs.video.numpy(), cast(np.ndarray, transformer_kwargs["x"])[0]
     )
     np.testing.assert_array_equal(
-        inputs["audio"].numpy(), cast(np.ndarray, transformer_kwargs["audio_x"])[0]
+        inputs.audio.numpy(), cast(np.ndarray, transformer_kwargs["audio_x"])[0]
     )
-    assert inputs["positions"].numpy().tolist() == [
+    assert inputs.positions.numpy().tolist() == [
         [0.0, 4.0, 8.0],
         [1.0, 5.0, 9.0],
         [2.0, 6.0, 10.0],
         [3.0, 7.0, 11.0],
     ]
     transformer_kwargs["update_audio_mask"] = np.array([False], dtype=np.bool_)
-    assert transformer_inputs(**transformer_kwargs)["audio_mask"] == [False]
+    assert transformer_inputs(**transformer_kwargs).audio_mask == [False]
     transformer_kwargs["skip_mask_out_condition"] = True
     overridden = transformer_inputs(**transformer_kwargs)
-    assert (overridden["video_mask"], overridden["audio_mask"]) == ([True], [True])
+    assert (overridden.video_mask, overridden.audio_mask) == ([True], [True])
 
 
 @pytest.mark.parametrize(
@@ -122,7 +107,7 @@ def test_refuses_invalid_operands(
 def test_request_count_defaults_only_when_absent(transformer_kwargs: dict[str, object]) -> None:
     packed = cast("dict[str, object]", transformer_kwargs["packed_seq_params"])
     del packed["num_requests"]
-    assert transformer_inputs(**transformer_kwargs)["bounds"] == [0, 3, 4]
+    assert transformer_inputs(**transformer_kwargs).bounds == [0, 3, 4]
 
     class CorruptRequestCount:
         @property

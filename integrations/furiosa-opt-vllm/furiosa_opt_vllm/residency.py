@@ -88,14 +88,16 @@ def release(runner: Runner, tags: Collection[str], copy: engine.Checkpoint | Non
                 runner.model = replace(served, loaded=None, copy=None)
                 runner.asleep[tag] = Weights(copy)
             case "kv_cache":
-                if runner.cache is None:
+                if not runner.caches:
                     raise RuntimeError("initialize_kv_cache must precede sleep mode")
-                runner.asleep[tag] = Storage(runner.cache.spec, runner.cache.blocks)
+                runner.asleep[tag] = Storage(
+                    [cache.spec for cache in runner.caches], runner.caches[0].count
+                )
                 if isinstance(runner.selection, Speculation) and isinstance(
                     proposer := runner.selection.proposer, Drafting
                 ):
                     proposer.release_cache()
-                runner.cache = None
+                runner.caches = []
 
 
 def wake_up(runner: Runner, tags: Collection[str] | None) -> None:
@@ -115,15 +117,16 @@ def wake_up(runner: Runner, tags: Collection[str] | None) -> None:
                     draft.decoder = replace(draft.decoder, copy=source)
                     draft.loaded(restored, draft.decoder.source(source))
                 runner.model = restored
-            case Storage(spec, blocks):
-                runner.cache = engine.decoder.Cache(spec, decoder(runner).device, blocks)
+            case Storage(specs, blocks):
+                device = decoder(runner).device
+                runner.caches = [engine.decoder.Cache(spec, device, blocks) for spec in specs]
                 if isinstance(runner.selection, Speculation) and isinstance(
                     proposer := runner.selection.proposer, Drafting
                 ):
                     try:
                         proposer.restore_cache()
                     except Exception:
-                        runner.cache = None
+                        runner.caches = []
                         raise
             case None:
                 continue

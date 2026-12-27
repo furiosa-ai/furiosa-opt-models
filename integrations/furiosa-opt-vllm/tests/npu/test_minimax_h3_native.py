@@ -398,10 +398,8 @@ def h3_forward(h3_pipeline: Loaded) -> Forward:
     return captured
 
 
-def finite_output(
-    output: tuple[engine.Tensor[engine.host.Dram], engine.Tensor[engine.host.Dram]],
-) -> None:
-    for value in output:
+def finite_output(output: engine.diffusion.StepOutput) -> None:
+    for value in (output.video, output.audio):
         if not bool(np.isfinite(value.numpy()).all()):
             pytest.fail("native H3 conversion returned no finite tensor", pytrace=False)
 
@@ -422,17 +420,17 @@ def callback_deadline(h3_forward: Forward) -> Iterator[None]:
 @pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
 def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward: Forward) -> None:
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm.omni.components import to_torch
 
     native, device = h3_pipeline.transformer, h3_pipeline.device
-    inputs = transformer_inputs(**h3_forward.kwargs)
+    step = transformer_inputs(**h3_forward.kwargs)
     video = engine.Tensor.empty([1, 24, 37, 48, 84], dtype="float32")
     audio = engine.Tensor.empty([2, 32, 207], dtype="float32")
+    target = engine.diffusion.VideoTarget.Video(frames=1)
     calls: list[tuple[str, Callable[[], object]]] = [
         ("reset", native.reset_cache),
-        ("transformer", lambda: native.forward(device, **inputs)),
+        ("transformer", lambda: native.forward(device, step)),
         ("text", lambda: h3_pipeline.text.forward(device, [1])),
-        ("video", lambda: h3_pipeline.video.forward(device, video, frame_num=1)),
+        ("video", lambda: h3_pipeline.video.forward(device, video, target=target)),
         ("audio", lambda: h3_pipeline.audio.forward(device, audio)),
     ]
     invoked = False
@@ -451,13 +449,13 @@ def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward:
         return True
 
     native.reset_cache()
-    finite_output(native.forward_cached(device, decide, **inputs))
+    finite_output(native.forward_cached(device, step, decide))
     if not invoked:
         pytest.fail("native H3 did not invoke its decision callback", pytrace=False)
     # The caught refusals leave the outer evaluation and subsequent ordinary calls usable.
-    finite_output(native.forward(device, **inputs))
+    finite_output(native.forward(device, step))
     _ = tensor(
-        to_torch(h3_pipeline.text.forward(device, [1])),
+        torch.from_dlpack(h3_pipeline.text.forward(device, [1])),
         (1, 5120),
         torch.bfloat16,
         "recovered encoder",
@@ -472,9 +470,9 @@ def test_callback_exception_invalidates_cache(
     h3_pipeline: Loaded, h3_forward: Forward, failure_kind: str
 ) -> None:
     native, device = h3_pipeline.transformer, h3_pipeline.device
-    inputs = transformer_inputs(**h3_forward.kwargs)
+    step = transformer_inputs(**h3_forward.kwargs)
     native.reset_cache()
-    expected = native.forward_cached(device, lambda _: True, **inputs)
+    expected = native.forward_cached(device, step, lambda _: True)
     failure = LookupError("opt H3 callback failure")
 
     def fail(means: Statistics) -> bool:
@@ -488,7 +486,7 @@ def test_callback_exception_invalidates_cache(
     kind = RuntimeError if failure_kind == "reentry" else LookupError
     reason = "cannot reenter" if failure_kind == "reentry" else "opt H3 callback failure"
     with pytest.raises(kind, match=reason) as caught:
-        _ = native.forward_cached(device, fail, **inputs)
+        _ = native.forward_cached(device, step, fail)
     if failure_kind == "python" and caught.value is not failure:
         pytest.fail("native binding replaced the callback exception", pytrace=False)
 
@@ -497,15 +495,15 @@ def test_callback_exception_invalidates_cache(
             pytest.fail("failed callback left a published cache", pytrace=False)
         return True
 
-    actual = native.forward_cached(device, recover, **inputs)
+    actual = native.forward_cached(device, step, recover)
     finite_output(actual)
     if any(
         not np.array_equal(left.numpy(), right.numpy())
-        for left, right in zip(actual, expected, strict=True)
+        for left, right in ((actual.video, expected.video), (actual.audio, expected.audio))
     ):
         pytest.fail("callback recovery changed a forced-compute output", pytrace=False)
     # The recovered anchor can also serve the cached branch on the next call.
-    finite_output(native.forward_cached(device, lambda _: False, **inputs))
+    finite_output(native.forward_cached(device, step, lambda _: False))
 
 
 @pytest.mark.usefixtures("callback_deadline")
@@ -515,7 +513,7 @@ def test_callback_allows_queued_other_thread_reset(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:
     native, device = h3_pipeline.transformer, h3_pipeline.device
-    inputs = transformer_inputs(**h3_forward.kwargs)
+    step = transformer_inputs(**h3_forward.kwargs)
     started, finished = Event(), Event()
     errors: list[BaseException] = []
 
@@ -543,7 +541,7 @@ def test_callback_allows_queued_other_thread_reset(
 
     native.reset_cache()
     try:
-        finite_output(native.forward_cached(device, decide, **inputs))
+        finite_output(native.forward_cached(device, step, decide))
     finally:
         # Never join inside the callback: the reset legitimately waits for this call to finish.
         if worker.ident is not None:
@@ -556,4 +554,4 @@ def test_callback_allows_queued_other_thread_reset(
             pytest.fail("queued reset did not invalidate the completed call's cache", pytrace=False)
         return True
 
-    finite_output(native.forward_cached(device, fresh, **inputs))
+    finite_output(native.forward_cached(device, step, fresh))

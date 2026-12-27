@@ -1,11 +1,11 @@
-//! The batches and cache of a decoder's calls, as a framework builds them.
+//! The batches and caches of a decoder's calls, as a framework builds them.
 //!
 //! - A `Batch` pairs a flat `Input` and `Position` across all appended tokens of a step with one
-//!   `Sequence` per sequence, whose `History` names its cached token count and per-group `Slot`s.
-//! - A root's `spec` is a `Spec`: its architecture, precision and `Limits`, whose `CacheSpec`
-//!   describes the cache its calls read. `Cache(spec, device, blocks)` allocates `blocks` blocks of
-//!   every layer on `device`, which the framework assigns to sequences.
-//! - A root's `forward(device, cache, batch)` takes the cache sequences append to and the flat
+//!   `Sequence` per sequence, which names its `past` cached tokens and a `Table` for each cache.
+//! - A root's `spec` is a `Spec`: its architecture, precision and `Limits`, which list a
+//!   `CacheSpec` for each cache its calls take. `Cache(spec, device, count)` allocates `count`
+//!   entries of every layer on `device`, which the framework assigns to sequences.
+//! - A root's `forward(device, caches, batch)` takes the caches sequences append to and the flat
 //!   batch, and returns the rows they keep.
 
 use super::Error;
@@ -20,44 +20,37 @@ use pyo3::types::{PyModule, PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{
     gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pyclass_enum, gen_stub_pymethods,
 };
-use pyo3_stub_gen::{PyStubType, TypeInfo, module_variable};
+use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::num::NonZeroUsize;
 use std::sync::{PoisonError, RwLock};
 
-module_variable!("engine.decoder", "RANK", usize, decoder::RANK);
-module_variable!("engine.decoder", "SLOTS", usize, decoder::SLOTS);
-
-/// Adds the batch and cache classes, and the limits of an adapter, to `module`.
+/// Adds the batch, cache and spec classes to `module`.
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("RANK", decoder::RANK)?;
-    module.add("SLOTS", decoder::SLOTS)?;
     module.add_class::<Batch>()?;
     module.add_class::<Sequence>()?;
-    module.add_class::<History>()?;
-    module.add_class::<Slot>()?;
+    module.add_class::<Table>()?;
     module.add_class::<Input>()?;
     module.add_class::<EmbeddingOverride>()?;
     module.add_class::<Position>()?;
     module.add_class::<Mask>()?;
     module.add_class::<Keep>()?;
     module.add_class::<Spec>()?;
+    module.add_class::<ClassifierSpec>()?;
     module.add_class::<Tiling>()?;
     module.add_class::<Limits>()?;
+    module.add_class::<AdapterLimits>()?;
     module.add_class::<CacheSpec>()?;
-    module.add_class::<Pool>()?;
-    module.add_class::<Group>()?;
-    module.add_class::<Kind>()?;
     module.add_class::<Window>()?;
     module.add_class::<Cache>()?;
     Ok(())
 }
 
-/// A model root on a device whose calls run batches on a cache.
+/// A model root on a device whose calls run batches on caches.
 pub(super) trait Run: Send + Sync {
     async fn run(
         &self,
         device: &mut NpuDevice,
-        cache: &decoder::Cache,
+        caches: &[&decoder::Cache],
         batch: &decoder::Batch,
     ) -> Result<EngineTensor, models::Error>;
 }
@@ -68,10 +61,10 @@ macro_rules! impl_run {
             async fn run(
                 &self,
                 device: &mut NpuDevice,
-                cache: &decoder::Cache,
+                caches: &[&decoder::Cache],
                 batch: &decoder::Batch,
             ) -> Result<EngineTensor, models::Error> {
-                self.forward(device, cache, batch).await
+                self.forward(device, caches, batch).await
             }
         }
     )+};
@@ -79,12 +72,12 @@ macro_rules! impl_run {
 
 impl_run!(Decoder, CausalLM, Classifier);
 
-/// Runs `batch` on `cache` with `model`, which lies on `device`.
+/// Runs `batch` on `caches` with `model`, which lies on `device`.
 pub(super) fn forward_with<M: Run>(
     py: Python<'_>,
     model: &RwLock<M>,
     device: &Device,
-    cache: &Cache,
+    caches: &[PyRef<'_, Cache>],
     batch: &Batch,
 ) -> Result<Tensor, Error> {
     let sequences = batch
@@ -97,9 +90,10 @@ pub(super) fn forward_with<M: Run>(
         batch.position.get().0.clone(),
         sequences,
     )?;
+    let caches: Vec<&decoder::Cache> = caches.iter().map(|cache| &cache.0).collect();
     let rows = device.run(py, |Context { device, runtime }| {
         let model = model.read().unwrap_or_else(PoisonError::into_inner);
-        runtime.block_on(model.run(device, &cache.0, &batch))
+        runtime.block_on(model.run(device, &caches, &batch))
     })?;
     Ok(Tensor::from_device(rows))
 }
@@ -139,139 +133,54 @@ fn optional(value: Option<impl ToString>) -> String {
     value.map_or_else(|| "None".to_owned(), |value| value.to_string())
 }
 
-/// Per-sequence cache addressing for one cache group.
-#[gen_stub_pyclass]
+/// The entries of one `Cache` that a sequence reads and writes.
+#[gen_stub_pyclass_complex_enum]
 #[pyclass(frozen, eq, module = "engine.decoder")]
-pub(super) struct Slot(decoder::cache::Slot);
-
-impl PartialEq for Slot {
-    fn eq(&self, other: &Self) -> bool {
-        use decoder::cache::Slot::{Cross, Mirrored, Paged, Recurrent};
-        match (&self.0, &other.0) {
-            (Paged(blocks), Paged(others)) => blocks == others,
-            (
-                Mirrored { owner, replicas },
-                Mirrored {
-                    owner: other,
-                    replicas: others,
-                },
-            ) => owner == other && replicas == others,
-            (
-                Recurrent { id, restore, save },
-                Recurrent {
-                    id: other,
-                    restore: from,
-                    save: into,
-                },
-            ) => (id, restore, save) == (other, from, into),
-            (
-                Cross { blocks, write },
-                Cross {
-                    blocks: others,
-                    write: rows,
-                },
-            ) => {
-                blocks == others
-                    && match (write, rows) {
-                        (Some(write), Some(rows)) => same(write, rows),
-                        (write, rows) => write.is_none() && rows.is_none(),
-                    }
-            }
-            _ => false,
-        }
-    }
+#[derive(PartialEq)]
+pub(super) enum Table {
+    /// The blocks that hold the sequence's positions, in position order.
+    Paged { blocks: Vec<u32> },
+    /// The state the appended tokens start from, a zero state for `None`, and the states they
+    /// write: one after the last token, or one after each token.
+    Recurrent { read: Option<u32>, write: Vec<u32> },
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
-impl Slot {
-    /// Paged cache block IDs in logical position order.
+impl Table {
+    /// The `blocks` of a paged cache that hold the sequence's positions, in position order.
     #[staticmethod]
     fn paged(blocks: Vec<u32>) -> Self {
-        Self(decoder::cache::Slot::Paged(blocks))
+        Self::Paged { blocks }
     }
 
-    /// Partitioned owner block IDs paired with per-chip replica block IDs.
+    /// The states of a recurrent cache that the appended tokens `write`, one after the last token
+    /// or one after each token, starting from the state `read`, or from a zero state.
     #[staticmethod]
-    fn mirrored(owner: Vec<u32>, replicas: Vec<(usize, Vec<u32>)>) -> Self {
-        Self(decoder::cache::Slot::Mirrored { owner, replicas })
-    }
-
-    /// Recurrent state slot `id`, with optional `restore` and `save` snapshot IDs.
-    #[staticmethod]
-    #[pyo3(signature = (id, *, restore=None, save=None))]
-    fn recurrent(id: u32, restore: Option<u32>, save: Option<u32>) -> Self {
-        Self(decoder::cache::Slot::Recurrent { id, restore, save })
-    }
-
-    /// Cross-attention block IDs with optional encoder rows to `write` once.
-    #[staticmethod]
-    #[pyo3(signature = (blocks, *, write=None))]
-    fn cross(
-        blocks: Vec<u32>,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram] | None", imports = ("engine",)))]
-        write: Option<&Tensor>,
-    ) -> PyResult<Self> {
-        let write = write.map(|rows| rows.as_device().cloned()).transpose()?;
-        Ok(Self(decoder::cache::Slot::Cross { blocks, write }))
+    #[pyo3(signature = (write, *, read=None))]
+    fn recurrent(write: Vec<u32>, read: Option<u32>) -> Self {
+        Self::Recurrent { read, write }
     }
 
     fn __repr__(&self) -> String {
-        use decoder::cache::Slot::{Cross, Mirrored, Paged, Recurrent};
-        match &self.0 {
-            Paged(blocks) => format!("Slot.paged({blocks:?})"),
-            Mirrored { owner, replicas } => format!("Slot.mirrored({owner:?}, {replicas:?})"),
-            Recurrent { id, restore, save } => format!(
-                "Slot.recurrent({id}, restore={}, save={})",
-                optional(*restore),
-                optional(*save)
-            ),
-            Cross { blocks, write } => format!(
-                "Slot.cross({blocks:?}, write={})",
-                optional(write.as_ref().map(describe))
-            ),
-            slot => format!("{slot:?}"),
+        match self {
+            Self::Paged { blocks } => format!("Table.paged({blocks:?})"),
+            Self::Recurrent { read, write } => {
+                format!("Table.recurrent({write:?}, read={})", optional(*read))
+            }
         }
     }
 }
 
-/// Cached sequence history: previously written token count and per-group cache slots.
-#[gen_stub_pyclass]
-#[pyclass(frozen, eq, module = "engine.decoder")]
-pub(super) struct History {
-    /// Positions already in the cache.
-    #[pyo3(get)]
-    tokens: usize,
-    /// One cache slot per group of the cache spec.
-    #[pyo3(get)]
-    groups: Vec<Py<Slot>>,
-}
-
-impl PartialEq for History {
-    fn eq(&self, other: &Self) -> bool {
-        self.tokens == other.tokens
-            && (self.groups.iter().map(Py::get)).eq(other.groups.iter().map(Py::get))
-    }
-}
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl History {
-    /// Build cached sequence history from `tokens` written positions and per-group `groups`.
-    #[new]
-    fn new(tokens: usize, groups: Vec<Py<Slot>>) -> Self {
-        Self { tokens, groups }
-    }
-
-    fn __repr__(&self) -> String {
-        let groups: Vec<_> = (self.groups.iter())
-            .map(|slot| slot.get().__repr__())
-            .collect();
-        format!(
-            "History(tokens={}, groups=[{}])",
-            self.tokens,
-            groups.join(", ")
-        )
+impl From<&Table> for decoder::cache::Table {
+    fn from(table: &Table) -> Self {
+        match table {
+            Table::Paged { blocks } => Self::Paged(blocks.clone()),
+            Table::Recurrent { read, write } => Self::Recurrent {
+                read: *read,
+                write: write.clone(),
+            },
+        }
     }
 }
 
@@ -424,7 +333,7 @@ impl PartialEq for Position {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Position {
-    /// Assign positions `history.tokens .. history.tokens + len` per sequence.
+    /// Assign positions `past .. past + len` per sequence.
     #[staticmethod]
     fn sequential() -> Self {
         Self(decoder::Position::Sequential)
@@ -541,15 +450,18 @@ pub(super) struct Sequence {
     /// Number of appended tokens for this sequence.
     #[pyo3(get)]
     len: usize,
-    /// Cached history and per-group cache slots for this sequence.
+    /// Positions the sequence already holds in the caches.
     #[pyo3(get)]
-    history: Py<History>,
-    /// The appended rows the call returns.
+    past: usize,
+    /// The entries the sequence reads and writes of each cache of the call, in order.
     #[pyo3(get)]
-    keep: Kept,
+    cache: Vec<Py<Table>>,
     /// In-step attention visibility mask for this sequence's appended rows.
     #[pyo3(get)]
     mask: Py<Mask>,
+    /// The appended rows the call returns.
+    #[pyo3(get)]
+    keep: Kept,
     /// Optional LoRA adapter this sequence runs with.
     #[pyo3(get)]
     adapter: Option<Py<Adapter>>,
@@ -558,9 +470,10 @@ pub(super) struct Sequence {
 impl PartialEq for Sequence {
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len
-            && self.history.get() == other.history.get()
-            && self.keep == other.keep
+            && self.past == other.past
+            && (self.cache.iter().map(Py::get)).eq(other.cache.iter().map(Py::get))
             && self.mask.get() == other.mask.get()
+            && self.keep == other.keep
             && match (&self.adapter, &other.adapter) {
                 (Some(one), Some(other)) => one.is(other),
                 (one, other) => one.is_none() && other.is_none(),
@@ -571,22 +484,25 @@ impl PartialEq for Sequence {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Sequence {
-    /// Build one sequence slice of `len` tokens after `history`, keeping `keep` rows.
+    /// Build one sequence slice of `len` tokens after `past` cached ones, which reads and writes
+    /// the entries `cache` names, a `Table` for each cache of the call. `mask` is causal unless
+    /// given.
     ///
     /// Raises:
     ///     TypeError: `adapter` is not in `device.Dram`.
     ///     ValueError: `keep` is a range with a step other than 1 or a negative bound.
     #[new]
     #[pyo3(
-        signature = (len, history, keep=Kept(decoder::Keep::Last), *, mask=None, adapter=None),
-        text_signature = "(len, history, keep=..., *, mask=None, adapter=None)"
+        signature = (len, past, cache, *, mask=None, keep=Kept(decoder::Keep::Last), adapter=None),
+        text_signature = "(len, past, cache, *, mask=None, keep=..., adapter=None)"
     )]
     fn new(
         py: Python<'_>,
         len: usize,
-        history: Py<History>,
-        keep: Kept,
+        past: usize,
+        cache: Vec<Py<Table>>,
         mask: Option<Py<Mask>>,
+        keep: Kept,
         #[gen_stub(override_type(type_repr = "engine.Adapter[engine.device.Dram] | None", imports = ("engine",)))]
         adapter: Option<Py<Adapter>>,
     ) -> PyResult<Self> {
@@ -599,20 +515,25 @@ impl Sequence {
         };
         Ok(Self {
             len,
-            history,
-            keep,
+            past,
+            cache,
             mask,
+            keep,
             adapter,
         })
     }
 
     fn __repr__(&self) -> String {
+        let tables: Vec<_> = (self.cache.iter())
+            .map(|table| table.get().__repr__())
+            .collect();
         format!(
-            "Sequence(len={}, history={}, keep={}, mask={}, adapter={})",
+            "Sequence(len={}, past={}, cache=[{}], mask={}, keep={}, adapter={})",
             self.len,
-            self.history.get().__repr__(),
-            self.keep.describe(),
+            self.past,
+            tables.join(", "),
             self.mask.get().__repr__(),
+            self.keep.describe(),
             optional(self.adapter.as_ref().map(|_| "<Adapter>"))
         )
     }
@@ -621,14 +542,13 @@ impl Sequence {
 impl Sequence {
     /// This sequence as the engine reads it.
     fn read(&self) -> Result<decoder::Sequence, Error> {
-        let History { tokens, groups } = self.history.get();
         Ok(decoder::Sequence {
             len: NonZeroUsize::new(self.len)
                 .ok_or_else(|| models::Error::InvalidInput("request has no tokens".into()))?,
-            history: decoder::History {
-                tokens: *tokens,
-                groups: groups.iter().map(|slot| slot.get().0.clone()).collect(),
-            },
+            past: self.past,
+            cache: (self.cache.iter())
+                .map(|table| table.get().into())
+                .collect(),
             mask: self.mask.get().0.clone(),
             keep: self.keep.0.clone(),
             adapter: (self.adapter.as_ref())
@@ -792,7 +712,7 @@ pub(super) enum Tiling {
     Fixed,
 }
 
-/// Capabilities and compiled limits of a `Decoder`, a `CausalLM` or a `Classifier`.
+/// Capabilities and compiled limits of a `Decoder` or a `CausalLM`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, eq, module = "engine.decoder")]
 #[derive(PartialEq)]
@@ -864,6 +784,85 @@ impl Spec {
     }
 }
 
+/// Capabilities and compiled limits of a `Classifier`, and its labels.
+#[gen_stub_pyclass]
+#[pyclass(frozen, eq, module = "engine.decoder")]
+#[derive(PartialEq)]
+pub(super) struct ClassifierSpec(pub(super) decoder::ClassifierSpec);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl ClassifierSpec {
+    /// The upstream architecture name the model implements.
+    #[getter]
+    fn architecture(&self) -> &'static str {
+        self.0.architecture
+    }
+
+    /// The checkpoint's size, as the hub spells it, such as `0.6B`.
+    #[getter]
+    fn size(&self) -> &'static str {
+        self.0.size
+    }
+
+    /// The dtype of the projection weights.
+    #[getter]
+    fn precision(&self) -> Element {
+        Element(self.0.precision)
+    }
+
+    /// The dtype the cache stores keys and values in.
+    #[getter]
+    fn kv_cache(&self) -> Element {
+        Element(self.0.kv_cache)
+    }
+
+    /// The chips the model runs on.
+    #[getter]
+    fn chips(&self) -> usize {
+        self.0.chips
+    }
+
+    /// How a call tiles the attention of its rows.
+    #[getter]
+    fn tiling(&self) -> Tiling {
+        match self.0.tiling {
+            decoder::Tiling::Adaptive => Tiling::Adaptive,
+            decoder::Tiling::Fixed => Tiling::Fixed,
+        }
+    }
+
+    /// What one call may hold.
+    #[getter]
+    fn limits(&self) -> Limits {
+        Limits(self.0.limits.clone())
+    }
+
+    /// Labels each kept row is scored on.
+    #[getter]
+    fn num_labels(&self) -> usize {
+        self.0.num_labels
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        let tiling = match self.0.tiling {
+            decoder::Tiling::Adaptive => "Tiling.ADAPTIVE",
+            decoder::Tiling::Fixed => "Tiling.FIXED",
+        };
+        Ok(format!(
+            "ClassifierSpec(architecture='{}', size='{}', precision='{}', kv_cache='{}', chips={}, \
+             tiling={tiling}, limits={}, num_labels={})",
+            self.0.architecture,
+            self.0.size,
+            self.precision().name()?,
+            self.kv_cache().name()?,
+            self.0.chips,
+            self.limits().__repr__(),
+            self.0.num_labels
+        ))
+    }
+}
+
 /// What one call of a decoder may hold.
 #[gen_stub_pyclass]
 #[pyclass(frozen, eq, module = "engine.decoder")]
@@ -891,202 +890,230 @@ impl Limits {
         self.0.prompt_slots
     }
 
-    /// The cache the calls read.
+    /// The caches the calls take, in order.
     #[getter]
-    fn cache(&self) -> CacheSpec {
-        CacheSpec(self.0.cache.clone())
+    fn cache(&self) -> Vec<CacheSpec> {
+        self.0.cache.iter().cloned().map(CacheSpec::from).collect()
     }
 
-    /// Distinct LoRA adapters one call runs with at most; zero for a model that runs none.
+    /// What LoRA adapters one call may run, or `None` for a model that runs none.
     #[getter]
-    fn adapters(&self) -> usize {
-        self.0.adapters
+    fn adapters(&self) -> Option<AdapterLimits> {
+        self.0.adapters.map(AdapterLimits)
     }
 
     fn __repr__(&self) -> String {
+        let cache: Vec<_> = self.cache().iter().map(CacheSpec::__repr__).collect();
         format!(
-            "Limits(window={}, rows={}, prompt_slots={}, cache={}, adapters={})",
+            "Limits(window={}, rows={}, prompt_slots={}, cache=[{}], adapters={})",
             self.0.window,
             self.0.rows,
             optional(self.0.prompt_slots),
-            self.cache().__repr__(),
-            self.0.adapters
+            cache.join(", "),
+            optional(self.adapters().map(|adapters| adapters.__repr__()))
         )
     }
 }
 
-/// The cache a decoder's calls read: block formats, and the groups of layers that use them.
-/// `Cache(spec, device, blocks)` allocates its storage on `device`.
+/// What LoRA adapters one call of a decoder may run.
 #[gen_stub_pyclass]
 #[pyclass(frozen, eq, module = "engine.decoder")]
 #[derive(PartialEq)]
-pub(super) struct CacheSpec(decoder::cache::Spec);
+pub(super) struct AdapterLimits(decoder::AdapterLimits);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl AdapterLimits {
+    /// Distinct adapters one call runs at most.
+    #[getter]
+    fn slots(&self) -> usize {
+        self.0.slots
+    }
+
+    /// The largest rank of an adapter.
+    #[getter]
+    fn rank(&self) -> usize {
+        self.0.rank
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "AdapterLimits(slots={}, rank={})",
+            self.0.slots, self.0.rank
+        )
+    }
+}
+
+/// The layers and the entry format of one `Cache`. `Cache(spec, device, count)` allocates its
+/// storage on `device`.
+#[gen_stub_pyclass_complex_enum]
+#[pyclass(frozen, eq, module = "engine.decoder")]
+#[derive(PartialEq)]
+pub(super) enum CacheSpec {
+    /// Keys and values: an entry is a block of `block_size` positions, `block_bytes` in one layer.
+    Paged {
+        layers: Vec<usize>,
+        block_size: usize,
+        block_bytes: usize,
+        window: Window,
+    },
+    /// Recurrent states: an entry is one state, `state_bytes` in one layer.
+    Recurrent {
+        layers: Vec<usize>,
+        state_bytes: usize,
+    },
+}
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl CacheSpec {
-    /// Block formats, which groups name by index.
+    /// The model layers the cache holds, in storage order.
     #[getter]
-    fn pools(&self) -> Vec<Pool> {
-        self.0.pools.iter().copied().map(Pool).collect()
+    fn layers(&self) -> Vec<usize> {
+        decoder::cache::Spec::from(self).layers().to_vec()
     }
 
-    /// The cached layers, a kind and a pool each; a request names its blocks of every group.
+    /// Bytes one entry spans in one layer, on each chip.
     #[getter]
-    fn groups(&self) -> Vec<Group> {
-        self.0.groups.iter().cloned().map(Group).collect()
+    fn entry_bytes(&self) -> usize {
+        decoder::cache::Spec::from(self).entry_bytes()
     }
 
-    /// Blocks a `Cache` of this spec holds at most, whatever its memory: every layer addresses its
-    /// blocks by I32 byte offsets.
+    /// Bytes one entry spans across all layers, on each chip.
+    #[getter]
+    fn total_entry_bytes(&self) -> usize {
+        decoder::cache::Spec::from(self).total_entry_bytes()
+    }
+
+    /// Entries a `Cache` of this spec holds at most, whatever its memory: every layer addresses its
+    /// entries by I32 byte offsets.
     #[getter]
     fn capacity(&self) -> usize {
-        self.0.capacity()
+        decoder::cache::Spec::from(self).capacity()
     }
 
-    /// Bytes one block spans on each chip, across all layers of all groups.
-    #[getter]
-    fn block_bytes(&self) -> usize {
-        self.0.block_bytes()
-    }
-
-    /// Blocks whose layers fit `bytes_per_chip` together, `capacity` at most.
-    fn blocks(&self, bytes_per_chip: usize) -> usize {
-        self.0.blocks(bytes_per_chip)
-    }
-
-    fn __repr__(&self) -> String {
-        let pools: Vec<_> = self.pools().iter().map(Pool::__repr__).collect();
-        let groups: Vec<_> = self.groups().iter().map(Group::__repr__).collect();
-        format!(
-            "CacheSpec(pools=[{}], groups=[{}])",
-            pools.join(", "),
-            groups.join(", ")
-        )
-    }
-}
-
-/// A block format.
-#[gen_stub_pyclass]
-#[pyclass(frozen, eq, module = "engine.decoder")]
-#[derive(PartialEq)]
-pub(super) struct Pool(decoder::Pool);
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl Pool {
-    /// Tokens one block holds.
-    #[getter]
-    fn block(&self) -> usize {
-        self.0.block
-    }
-
-    /// Bytes one block of one layer spans: a page.
-    #[getter]
-    fn bytes(&self) -> usize {
-        self.0.bytes
-    }
-
-    fn __repr__(&self) -> String {
-        format!("Pool(block={}, bytes={})", self.0.block, self.0.bytes)
-    }
-}
-
-/// Layers whose cache has one kind and takes its blocks from one pool.
-#[gen_stub_pyclass]
-#[pyclass(frozen, eq, module = "engine.decoder")]
-#[derive(PartialEq)]
-pub(super) struct Group(decoder::Group);
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl Group {
-    /// Index of the pool in `CacheSpec.pools`.
-    #[getter]
-    fn pool(&self) -> usize {
-        self.0.pool
-    }
-
-    /// The model layers the group caches.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr = "range"))]
-    fn layers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyRange>> {
-        let layers = &self.0.layers;
-        PyRange::new(py, layers.start.try_into()?, layers.end.try_into()?)
-    }
-
-    /// What the group's blocks hold.
-    #[getter]
-    fn kind(&self) -> Kind {
-        match self.0.kind {
-            decoder::Kind::Paged => Kind::Paged {},
-            decoder::Kind::Recurrent => Kind::Recurrent {},
-            decoder::Kind::Cross { length } => Kind::Cross { length },
+    /// Keys and values of `layers` in blocks of `block_size` positions, `block_bytes` in one layer,
+    /// of which each row attends to those in `window`, all of them unless given.
+    #[staticmethod]
+    #[pyo3(signature = (layers, block_size, block_bytes, window=None))]
+    fn paged(
+        layers: Vec<usize>,
+        block_size: usize,
+        block_bytes: usize,
+        window: Option<Window>,
+    ) -> Self {
+        Self::Paged {
+            layers,
+            block_size,
+            block_bytes,
+            window: window.unwrap_or(Window::Full {}),
         }
     }
 
-    /// Attention history window enforced on the group.
-    #[getter]
-    fn window(&self) -> Window {
-        match self.0.window {
-            decoder::cache::Window::Full => Window::Full {},
-            decoder::cache::Window::Sliding(width) => Window::Sliding { width },
-            decoder::cache::Window::Chunked(width) => Window::Chunked { width },
-            decoder::cache::Window::Groups { size, count } => Window::Groups { size, count },
+    /// Recurrent states of `layers`, `state_bytes` in one layer.
+    #[staticmethod]
+    fn recurrent(layers: Vec<usize>, state_bytes: usize) -> Self {
+        Self::Recurrent {
+            layers,
+            state_bytes,
         }
     }
 
-    fn __repr__(&self) -> String {
-        let (pool, layers) = (self.0.pool, &self.0.layers);
-        format!(
-            "Group(pool={pool}, layers=range({}, {}), kind={}, window={})",
-            layers.start,
-            layers.end,
-            self.kind().__repr__(),
-            self.window().__repr__()
-        )
+    /// Entries whose layers fit `bytes_per_chip` together, `capacity` at most.
+    fn fit(&self, bytes_per_chip: usize) -> usize {
+        decoder::cache::Spec::from(self).fit(bytes_per_chip)
     }
-}
 
-/// What the blocks of a group hold.
-#[gen_stub_pyclass_complex_enum]
-#[pyclass(frozen, eq, module = "engine.decoder")]
-#[derive(PartialEq)]
-pub(super) enum Kind {
-    /// Keys and values of positions, a block of positions each, in the request's block order.
-    Paged {},
-    /// A recurrent state a block: the current one, then one for each draft position.
-    Recurrent {},
-    /// Keys and values of `length` encoder positions, which a call writes once and later calls
-    /// read.
-    Cross { length: usize },
-}
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl Kind {
     fn __repr__(&self) -> String {
         match self {
-            Self::Paged {} => "Kind.Paged()".to_owned(),
-            Self::Recurrent {} => "Kind.Recurrent()".to_owned(),
-            Self::Cross { length } => format!("Kind.Cross({length})"),
+            Self::Paged {
+                layers,
+                block_size,
+                block_bytes,
+                window,
+            } => format!(
+                "CacheSpec.paged({layers:?}, block_size={block_size}, block_bytes={block_bytes}, \
+                 window={})",
+                window.__repr__()
+            ),
+            Self::Recurrent {
+                layers,
+                state_bytes,
+            } => format!("CacheSpec.recurrent({layers:?}, state_bytes={state_bytes})"),
         }
     }
 }
 
-/// Attention history window enforced on a cache group.
+impl From<decoder::cache::Spec> for CacheSpec {
+    fn from(spec: decoder::cache::Spec) -> Self {
+        match spec {
+            decoder::cache::Spec::Paged {
+                layers,
+                block_size,
+                block_bytes,
+                window,
+            } => Self::Paged {
+                layers,
+                block_size,
+                block_bytes,
+                window: match window {
+                    decoder::cache::Window::Full => Window::Full {},
+                    decoder::cache::Window::Sliding(width) => Window::Sliding { width },
+                    decoder::cache::Window::Chunked(width) => Window::Chunked { width },
+                },
+            },
+            decoder::cache::Spec::Recurrent {
+                layers,
+                state_bytes,
+            } => Self::Recurrent {
+                layers,
+                state_bytes,
+            },
+            spec => unreachable!("no binding of {spec:?}"),
+        }
+    }
+}
+
+impl From<&CacheSpec> for decoder::cache::Spec {
+    fn from(spec: &CacheSpec) -> Self {
+        match spec {
+            CacheSpec::Paged {
+                layers,
+                block_size,
+                block_bytes,
+                window,
+            } => Self::Paged {
+                layers: layers.clone(),
+                block_size: *block_size,
+                block_bytes: *block_bytes,
+                window: match *window {
+                    Window::Full {} => decoder::cache::Window::Full,
+                    Window::Sliding { width } => decoder::cache::Window::Sliding(width),
+                    Window::Chunked { width } => decoder::cache::Window::Chunked(width),
+                },
+            },
+            CacheSpec::Recurrent {
+                layers,
+                state_bytes,
+            } => Self::Recurrent {
+                layers: layers.clone(),
+                state_bytes: *state_bytes,
+            },
+        }
+    }
+}
+
+/// The cached positions the layers of a paged cache attend to.
 #[gen_stub_pyclass_complex_enum]
 #[pyclass(frozen, eq, module = "engine.decoder")]
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) enum Window {
-    /// Attends to the entire cached history.
+    /// All of them.
     Full {},
-    /// Sliding window covering the `width` most recent positions.
+    /// The `width` most recent ones.
     Sliding { width: usize },
-    /// Fixed-size chunks of `width` positions.
+    /// Those of the row's own chunk, of `width` positions each.
     Chunked { width: usize },
-    /// Grouped window of `count` groups, each spanning `size` positions.
-    Groups { size: usize, count: usize },
 }
 
 #[gen_stub_pymethods]
@@ -1097,13 +1124,12 @@ impl Window {
             Self::Full {} => "Window.Full()".to_owned(),
             Self::Sliding { width } => format!("Window.Sliding({width})"),
             Self::Chunked { width } => format!("Window.Chunked({width})"),
-            Self::Groups { size, count } => format!("Window.Groups({size}, {count})"),
         }
     }
 }
 
-/// The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on a `Device`. The
-/// framework assigns the blocks to sequences.
+/// The storage of one `CacheSpec`: `count` entries of every layer it lists, on a `Device`. The
+/// framework assigns the entries to sequences.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct Cache(decoder::Cache);
@@ -1111,26 +1137,49 @@ pub(super) struct Cache(decoder::Cache);
 #[gen_stub_pymethods]
 #[pymethods]
 impl Cache {
-    /// Allocate `blocks` blocks of every layer `spec` lists on `device`.
+    /// Allocate `count` entries of every layer `spec` lists on `device`.
     ///
     /// Raises:
-    ///     ValueError: `blocks` is zero or more than a layer's I32 byte offsets reach.
+    ///     ValueError: `count` is zero or more than the spec's `capacity`.
     ///     RuntimeError: The allocation fails.
     #[new]
-    fn new(
-        py: Python<'_>,
-        spec: &CacheSpec,
-        device: &Device,
-        blocks: usize,
-    ) -> Result<Self, Error> {
+    fn new(py: Python<'_>, spec: &CacheSpec, device: &Device, count: usize) -> Result<Self, Error> {
         let context = device.lock(py);
-        Ok(Self(decoder::Cache::new(&context.device, &spec.0, blocks)?))
+        Ok(Self(decoder::Cache::new(
+            &context.device,
+            &spec.into(),
+            count,
+        )?))
     }
 
-    /// Blocks per layer.
+    /// A cache on the storage of `layers`, which it shares: a buffer for each layer of `spec`, in
+    /// its order, all of one length that is a whole number of entries. The buffers of a paged cache
+    /// follow one another in memory, as slices of one `DramBuffer` do.
+    ///
+    /// Raises:
+    ///     ValueError: `layers` do not hold the layers of `spec`.
+    #[staticmethod]
+    fn from_layers(
+        spec: &CacheSpec,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[engine.DramBuffer]", imports = ("collections.abc", "engine")))]
+        layers: Vec<PyRef<'_, DramBuffer>>,
+    ) -> Result<Self, Error> {
+        let layers = (layers.iter())
+            .map(|layer| layer.0.alias(..))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self(decoder::Cache::from_layers(&spec.into(), layers)?))
+    }
+
+    /// The spec the cache was built for.
     #[getter]
-    fn blocks(&self) -> usize {
-        self.0.blocks()
+    fn spec(&self) -> CacheSpec {
+        self.0.spec().clone().into()
+    }
+
+    /// Entries per layer.
+    #[getter]
+    fn count(&self) -> usize {
+        self.0.count()
     }
 
     /// HBM bytes all layers hold together on each chip.
@@ -1139,7 +1188,7 @@ impl Cache {
         self.0.bytes()
     }
 
-    /// Each layer's storage, group by group, for host snapshots of assigned blocks; a copy to the
+    /// Each layer's storage, in spec order, for host snapshots of assigned entries; a copy to the
     /// host waits for the calls submitted before it that write these bytes.
     #[getter]
     fn layers(&self) -> Result<Vec<DramBuffer>, Error> {
@@ -1148,10 +1197,15 @@ impl Cache {
             .collect()
     }
 
-    /// The spec the cache was allocated for.
-    #[getter]
-    fn spec(&self) -> CacheSpec {
-        CacheSpec(self.0.spec().clone())
+    /// The storage of model layer `layer_id`, or `None` when the spec does not list it.
+    fn layer(&self, layer_id: usize) -> Result<Option<DramBuffer>, Error> {
+        let layer = self.0.layer(layer_id).map(|layer| layer.alias(..));
+        Ok(layer.transpose()?.map(DramBuffer))
+    }
+
+    /// Entries per layer.
+    fn __len__(&self) -> usize {
+        self.0.count()
     }
 }
 
@@ -1199,8 +1253,8 @@ mod tests {
 decoder = engine.decoder
 buffer = engine.DramBuffer(device, 16)
 tensor = lambda shape, dtype: engine.Tensor.from_buffer(buffer, shape, dtype)
-history = decoder.History(0, [decoder.Slot.paged([0])])
-decoder.Batch(decoder.Input.ids(tensor([2], 'int32')), [decoder.Sequence(2, history)])
+sequence = decoder.Sequence(2, 0, [decoder.Table.paged([0])])
+decoder.Batch(decoder.Input.ids(tensor([2], 'int32')), [sequence])
 rows = tensor([2, 4], 'bfloat16')
 override = decoder.EmbeddingOverride(1, rows)
 assert (override.offset, override.embeddings.shape) == (1, [2, 4])
@@ -1211,7 +1265,6 @@ for call in (
     lambda: decoder.EmbeddingOverride(0, host),
     lambda: decoder.Position.explicit(host),
     lambda: decoder.Mask.custom(host),
-    lambda: decoder.Slot.cross([0], write=host),
 ):
     try:
         call()
@@ -1248,8 +1301,8 @@ decoder = engine.decoder
 buffer = engine.DramBuffer(device, 32)
 def batch(blocks=(0, 1), offset=0, **options):
     ids = engine.Tensor.from_buffer(buffer.slice(offset, 8), [2], 'int32')
-    history = decoder.History(3, [decoder.Slot.paged(list(blocks))])
-    return decoder.Batch(decoder.Input.ids(ids), [decoder.Sequence(2, history, **options)])
+    sequence = decoder.Sequence(2, 3, [decoder.Table.paged(blocks)], **options)
+    return decoder.Batch(decoder.Input.ids(ids), [sequence])
 assert batch() == batch()
 for other in (
     batch(blocks=(0, 2)),
@@ -1260,25 +1313,77 @@ for other in (
     assert batch() != other, other
 assert repr(batch()) == (
     'Batch(input=Input.ids(<I32 [2]>), sequences=[Sequence(len=2, '
-    'history=History(tokens=3, groups=[Slot.paged([0, 1])]), keep=Keep.LAST, '
-    'mask=Mask.causal(), adapter=None)], position=Position.sequential())'
+    'past=3, cache=[Table.paged([0, 1])], mask=Mask.causal(), keep=Keep.LAST, '
+    'adapter=None)], position=Position.sequential())'
 ), batch()
-Slot = decoder.Slot
-rows = engine.Tensor.from_buffer(buffer, [1, 4], 'bfloat16')
-slots = [
-    Slot.paged([1]),
-    Slot.mirrored([1], [(1, [2])]),
-    Slot.recurrent(1, save=2),
-    Slot.cross([1]),
-    Slot.cross([1], write=rows),
+",
+        );
+    }
+
+    /// Tables, cache specs and windows compare by content, match as the variants they are and
+    /// print as the calls that build them.
+    #[test]
+    fn matches_cache_variants() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "decoder").unwrap();
+            register(&module).unwrap();
+            let code = c"
+tables = [Table.paged([1]), Table.recurrent([1]), Table.recurrent([1, 2], read=0)]
+specs = [
+    CacheSpec.paged([0, 1], 16, 64),
+    CacheSpec.paged([0, 1], 16, 64, Window.Sliding(8)),
+    CacheSpec.recurrent([2], 32),
 ]
-for index, slot in enumerate(slots):
-    assert [slot == other for other in slots] == [index == at for at in range(len(slots))]
-assert repr(slots[2]) == 'Slot.recurrent(1, restore=None, save=2)'
-Window, Kind = decoder.Window, decoder.Kind
-assert Window.Sliding(8) == Window.Sliding(8) != Window.Sliding(4)
-assert Window.Full() != Window.Sliding(8) and Kind.Paged() == Kind.Paged() != Kind.Cross(1)
-assert repr(Window.Sliding(8)) == 'Window.Sliding(8)'
+windows = [Window.Full(), Window.Sliding(8), Window.Sliding(4), Window.Chunked(8)]
+for values in (tables, specs, windows):
+    for index, value in enumerate(values):
+        assert [value == other for other in values] == [index == at for at in range(len(values))]
+        assert eval(repr(value)) == value, value
+assert repr(tables[2]) == 'Table.recurrent([1, 2], read=0)'
+match tables[2]:
+    case Table.Recurrent(read, write):
+        assert (read, write) == (0, [1, 2])
+    case _:
+        raise AssertionError(tables[2])
+match specs[1]:
+    case CacheSpec.Paged(layers, block_size, block_bytes, Window.Sliding(width)):
+        assert (layers, block_size, block_bytes, width) == ([0, 1], 16, 64, 8)
+    case _:
+        raise AssertionError(specs[1])
+assert specs[0] == CacheSpec.Paged([0, 1], 16, 64, Window.Full())
+assert specs[2] == CacheSpec.Recurrent([2], 32) and specs[2].layers == [2]
+assert (specs[0].entry_bytes, specs[0].total_entry_bytes, specs[0].fit(300)) == (64, 128, 2)
+assert specs[0].capacity == 2**25
+";
+            py.run(code, Some(&module.dict()), None).unwrap();
+        });
+    }
+
+    /// A cache on the caller's buffers shares their bytes, finds a layer by its model index and is
+    /// as long as its entries; buffers that are not its layers are refused.
+    #[test]
+    fn holds_the_callers_layers() {
+        crate::tensor::tests::run_on_device(
+            c"
+decoder = engine.decoder
+spec = decoder.CacheSpec.paged([3, 5], 16, 64)
+pool = engine.DramBuffer(device, 384)
+cache = decoder.Cache.from_layers(spec, [pool.slice(0, 192), pool.slice(192, 192)])
+assert (cache.spec, len(cache), cache.count, cache.bytes) == (spec, 3, 3, 384)
+assert [layer.addr for layer in cache.layers] == [pool.addr, pool.addr + 192]
+assert cache.layer(5).addr == pool.addr + 192 and cache.layer(0) is None
+assert len(decoder.Cache(spec, device, 2)) == 2
+for call in (
+    lambda: decoder.Cache(spec, device, 0),
+    lambda: decoder.Cache.from_layers(spec, [pool]),
+):
+    try:
+        call()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('must be refused')
 ",
         );
     }

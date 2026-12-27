@@ -46,7 +46,7 @@ def root(checkpoint: engine.Checkpoint, options: DecoderOptions) -> Root[engine.
     refusal: NotImplementedError | None = None
     for candidate in (engine.CausalLM, engine.Decoder, engine.Classifier):
         try:
-            return candidate.from_checkpoint(checkpoint, **options)
+            return candidate(checkpoint, **options)
         except NotImplementedError as error:
             refusal = refusal or error
     assert refusal is not None
@@ -94,7 +94,7 @@ class Decoder:
 
     def source(self, checkpoint: engine.Checkpoint) -> Root[engine.host.Storage]:
         """`checkpoint` as another root of this decoder's class and options, to load from."""
-        return type(self.model).from_checkpoint(checkpoint, **self.options)
+        return type(self.model)(checkpoint, **self.options)
 
     @property
     def rows(self) -> int:

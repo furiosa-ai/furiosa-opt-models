@@ -12,19 +12,20 @@ const CHECKPOINT: &str = r#"
 @dataclasses.dataclass
 class Checkpoint:
     r"""
-    The config and stored tensors of one model or pipeline, as plain data.
+    The configs and stored tensors of one model or pipeline, as plain data: each JSON document by
+    its file's path in the checkpoint, such as `config.json`, and each tensor by name.
     """
-    config: dict[str, typing.Any]
+    configs: dict[str, typing.Any]
     tensors: dict[str, Tensor[host.Storage]]
     @classmethod
-    def from_dir(cls, path: builtins.str | os.PathLike | pathlib.Path) -> Checkpoint:
+    def open(cls, directory: builtins.str | os.PathLike | pathlib.Path) -> Checkpoint:
         r"""
-        The checkpoint of a model's or a pipeline's directory `path`, its tensors mapped; a model
-        without `config.json` has an empty config.
+        The checkpoint of a model's or a pipeline's `directory`: its `checkpoint.configs` and
+        `checkpoint.tensors`.
 
         Raises:
             ValueError: A file is malformed, or two files hold one tensor.
-            OSError: A file cannot be read.
+            OSError: The directory or a file cannot be read.
         """
     def read(self) -> Checkpoint:
         r"""

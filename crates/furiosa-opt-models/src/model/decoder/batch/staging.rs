@@ -34,15 +34,15 @@ impl<R: AxisName, B: AxisName, Chips: M> Staged<R, B, Chips> {
 
 impl<A> Plan<'_, A> {
     /// Stages the call for at most `R` rows, a copy on every chip of `Chips`, and `reads` (values
-    /// and capacities in words) in one transfer, with a view of each; the history is cache group
-    /// `group`'s.
+    /// and capacities in words) in one transfer, with a view of each; the history is
+    /// cache `cache`'s.
     pub(crate) async fn stage<R: AxisName, B: AxisName, Chips: M>(
         &self,
         device: &mut Device,
         reads: &[(Vec<i32>, usize)],
-        group: usize,
+        cache: usize,
     ) -> Result<(Staged<R, B, Chips>, Vec<HbmBuffer>), Error> {
-        let compact = &self.compact[group];
+        let compact = &self.compact[cache];
         let history = compact.arrays::<R, B, R>()?;
         if compact.rows() > R::SIZE {
             return Err(Error::InvalidInput(
@@ -230,10 +230,8 @@ impl Staging {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::cache::{Slot, Spec, Window};
-    use super::super::super::{
-        Batch, Cache, Group, History, Input, Keep, Kind, Limits, Mask, Pool, Position, Sequence,
-    };
+    use super::super::super::cache::{Spec, Table, Window};
+    use super::super::super::{Batch, Cache, Input, Keep, Limits, Mask, Position, Sequence};
     use super::*;
     use crate::tensor::{Dtype, Tensor, device};
     use furiosa_opt_kernels::tensor::parallel::Chip;
@@ -264,21 +262,15 @@ mod tests {
                 window: 64,
                 rows: Envelope::SIZE,
                 prompt_slots: None,
-                cache: Spec {
-                    pools: vec![Pool {
-                        block: 16,
-                        bytes: 64,
-                    }],
-                    groups: vec![Group {
-                        pool: 0,
-                        layers: 0..1,
-                        kind: Kind::Paged,
-                        window: Window::Full,
-                    }],
-                },
-                adapters: 0,
+                cache: vec![Spec::Paged {
+                    layers: vec![0],
+                    block_size: 16,
+                    block_bytes: 64,
+                    window: Window::Full,
+                }],
+                adapters: None,
             };
-            let cache = Cache::new(&device, &limits.cache, 4)?;
+            let cache = Cache::new(&device, &limits.cache[0], 4)?;
             let ids = [11i32, 12, 13, 21, 22];
             let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
             let tokens = (HostBufferSlice::from(&bytes[..])
@@ -295,27 +287,23 @@ mod tests {
                 vec![
                     Sequence {
                         len: NonZeroUsize::new(3).unwrap(),
-                        history: History {
-                            tokens: 0,
-                            groups: vec![Slot::Paged(vec![0])],
-                        },
+                        past: 0,
+                        cache: vec![Table::Paged(vec![0])],
                         mask: Mask::Causal,
                         keep: Keep::Last,
                         adapter: None,
                     },
                     Sequence {
                         len: NonZeroUsize::new(2).unwrap(),
-                        history: History {
-                            tokens: 0,
-                            groups: vec![Slot::Paged(vec![1])],
-                        },
+                        past: 0,
+                        cache: vec![Table::Paged(vec![1])],
                         mask: Mask::Causal,
                         keep: Keep::Last,
                         adapter: None,
                     },
                 ],
             )?;
-            let plan = Plan::<()>::new(&batch, &limits, &cache)?;
+            let plan = Plan::<()>::new(&batch, &limits, &[&cache])?;
             let read = vec![5, 6, 7];
             let (staged, views) = plan
                 .stage::<Envelope, Tables, Chip>(&mut device, &[(read.clone(), 70)], 0)

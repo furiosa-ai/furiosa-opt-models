@@ -59,9 +59,9 @@ class _Plan(Generic[SequenceId]):
 
     def sequence(self, run: _Run, kept: int) -> engine.decoder.Sequence:
         """`run` of this plan in a call that returns its last `kept` rows."""
-        slots = [engine.decoder.Slot.paged(table) for table in self.request.blocks]
-        history = engine.decoder.History(run.start, slots)
-        return engine.decoder.Sequence(run.length, history, range(run.length - kept, run.length))
+        tables = [engine.decoder.Table.paged(table) for table in self.request.blocks]
+        keep = range(run.length - kept, run.length)
+        return engine.decoder.Sequence(run.length, run.start, tables, keep=keep)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,8 +83,8 @@ class _Row:
 
 @final
 class DraftSession(Generic[SequenceId]):
-    """A draft cache that framework block tables address, and the known-token prefix each sequence
-    has written into it.
+    """The draft caches that framework block tables address, and the known-token prefix each
+    sequence has written into them.
 
     Callers retire a sequence before replacing its tokens or blocks, and serialize proposals with
     lifecycle changes. Without a mask each draft feeds the next call; with one, the drafts after the
@@ -93,19 +93,20 @@ class DraftSession(Generic[SequenceId]):
 
     def __init__(
         self,
-        cache: engine.decoder.CacheSpec,
+        specs: Sequence[engine.decoder.CacheSpec],
         device: engine.Device,
         blocks: int,
         vocabulary: int,
         mask: int | None = None,
     ) -> None:
-        """A session of `blocks` blocks of `cache` for draft models on `device` whose token IDs
-        index `vocabulary`."""
-        _ = paged_blocks(cache, "draft session")
+        """A session of `blocks` blocks of a cache of each of `specs`, for draft models on `device`
+        whose token IDs index `vocabulary`."""
+        self._sizes = paged_blocks(specs, "draft session")
         self._device = device
         self._vocabulary = vocabulary
         self._mask = mask
-        self._cache = engine.decoder.Cache(cache, device, blocks)
+        self._specs = list(specs)
+        self._caches = [engine.decoder.Cache(spec, device, blocks) for spec in specs]
         self._held: dict[SequenceId, int] = {}
 
     def propose(
@@ -114,7 +115,7 @@ class DraftSession(Generic[SequenceId]):
         """Each request's drafts by `model` in input order, bounded by cache and window
         capacity."""
         limits = model.spec.limits
-        if limits.cache != self._cache.spec:
+        if limits.cache != self._specs:
             raise ValueError("the draft model's cache layout differs from the session's")
         plans = self._plan(requests, limits)
         # A failed decoder call may leave partial writes; retries must rebuild the prefix.
@@ -143,16 +144,15 @@ class DraftSession(Generic[SequenceId]):
     ) -> dict[int, _Plan[SequenceId]]:
         if len({request.sequence for request in requests}) != len(requests):
             raise ValueError("a drafting batch must contain each sequence at most once")
-        sizes = paged_blocks(limits.cache, "draft session")
         plans: dict[int, _Plan[SequenceId]] = {}
         for index, request in enumerate(requests):
             if not request.drafts:
                 continue
-            if len(request.blocks) != len(sizes):
+            if len(request.blocks) != len(self._sizes):
                 raise ValueError(
-                    f"got {len(request.blocks)} request tables for {len(sizes)} draft cache groups"
+                    f"got {len(request.blocks)} request tables for {len(self._sizes)} draft caches"
                 )
-            tables = zip(request.blocks, sizes, strict=True)
+            tables = zip(request.blocks, self._sizes, strict=True)
             capacity = min(limits.window, *(len(table) * size for table, size in tables))
             # The last known row yields draft 1 without another cache slot. If `end == capacity`,
             # it still fits. Recompute that row because rejection may replace its previous draft.
@@ -174,7 +174,6 @@ class DraftSession(Generic[SequenceId]):
     ) -> Iterator[tuple[_Run, ...]]:
         """`runs` split into the calls the model takes in order: within its rows and prompt slots,
         and each cache slot written once a call, as requests sharing a prefix block would not."""
-        sizes = paged_blocks(limits.cache, "draft session")
         pending = deque(runs)
         while pending:
             rows, prompts = limits.rows, limits.prompt_slots
@@ -188,8 +187,8 @@ class DraftSession(Generic[SequenceId]):
                     length = 1
                 tables = plans[run.index].request.blocks
                 slots = {
-                    (group, table[position // size] * size + position % size)
-                    for group, (table, size) in enumerate(zip(tables, sizes, strict=True))
+                    (cache, table[position // size] * size + position % size)
+                    for cache, (table, size) in enumerate(zip(tables, self._sizes, strict=True))
                     for position in range(run.start, run.start + length)
                 }
                 if not written.isdisjoint(slots):
@@ -283,7 +282,7 @@ class DraftSession(Generic[SequenceId]):
     ) -> None:
         """Submit one call and append its output rows to the drafts of the plans in `owners`."""
         batch = engine.decoder.Batch(engine.decoder.Input.ids(tokens), sequences)
-        output = model.forward(self._device, self._cache, batch)
+        output = model.forward(self._device, self._caches, batch)
         for row, index in enumerate(owners):
             drafted[index].append(_Row(output, row))
 

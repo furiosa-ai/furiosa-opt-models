@@ -872,8 +872,9 @@ impl Implementation {
     }
 }
 
-/// Resolve the registry architecture and implementations for `source`, using `override_arch` when
-/// provided or the config's `architectures` followed by `_class_name`.
+/// Resolve the registry architecture and implementations for `source`: `override_arch` when given,
+/// else those `config.json` names in `architectures` and `_class_name`, then the pipeline that
+/// `model_index.json` names.
 pub(crate) fn resolve_architecture(
     source: View<'_>,
     override_arch: Option<&'static str>,
@@ -882,16 +883,22 @@ pub(crate) fn resolve_architecture(
         return Implementation::listed(&[name]);
     }
     let config = source.config();
+    let index = source.document("model_index.json");
     let names: Vec<&str> = config["architectures"]
         .as_array()
         .into_iter()
         .flatten()
         .chain([&config["_class_name"]])
+        .chain(index.map(|index| &index["_class_name"]))
         .filter_map(Value::as_str)
         .collect();
     if names.is_empty() {
+        let name = match index {
+            Some(_) => "model_index.json:_class_name",
+            None => "config.json:architectures",
+        };
         return Err(Error::InvalidData {
-            name: "config.json:architectures".into(),
+            name: name.into(),
             reason: "the config names no architecture".into(),
         });
     }
@@ -974,7 +981,7 @@ mod tests {
             "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
         });
         let media = Checkpoint {
-            config,
+            configs: [("config.json".into(), config)].into(),
             ..Default::default()
         };
         let media = media.view();
@@ -983,7 +990,7 @@ mod tests {
         let (chosen, scope) = Implementation::choose_encoder(name, encoders, media).unwrap();
         assert_eq!((chosen.size(), scope), ("12B", "model"));
         let small = Checkpoint {
-            config: json!({ "size": "small" }),
+            configs: [("config.json".into(), json!({ "size": "small" }))].into(),
             ..Default::default()
         };
         let small = small.view();
@@ -1031,10 +1038,10 @@ mod tests {
     fn selects_the_first_listed_architecture() {
         let refusal = |config| {
             let checkpoint = Checkpoint {
-                config,
+                configs: [("config.json".into(), config)].into(),
                 ..Default::default()
             };
-            match CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new()) {
+            match CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new()) {
                 Err(Error::InvalidData { name, .. }) => ("invalid", name),
                 Err(Error::Unsupported { name, .. }) => ("unsupported", name),
                 other => panic!("{:?}", other.map(|chosen| chosen.spec().architecture)),
@@ -1069,71 +1076,81 @@ mod tests {
     #[test]
     fn refuses_cross_interface_models_without_a_device() {
         let media = Checkpoint {
-            config: json!({
-                "model_type": "gemma4_unified",
-                "text_config": {"hidden_size": 3840},
-                "vision_config": {
-                    "mm_embed_dim": 3840,
-                    "mm_posemb_size": 1120,
-                    "patch_size": 16,
-                    "pooling_kernel_size": 3,
-                    "rms_norm_eps": 1e-6,
-                },
-                "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
-                "architectures": ["Gemma4UnifiedForConditionalGeneration"],
-            }),
+            configs: [(
+                "config.json".into(),
+                json!({
+                    "model_type": "gemma4_unified",
+                    "text_config": {"hidden_size": 3840},
+                    "vision_config": {
+                        "mm_embed_dim": 3840,
+                        "mm_posemb_size": 1120,
+                        "patch_size": 16,
+                        "pooling_kernel_size": 3,
+                        "rms_norm_eps": 1e-6,
+                    },
+                    "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
+                    "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+                }),
+            )]
+            .into(),
             ..Default::default()
         };
 
-        let vision =
-            Vision::<host::Storage>::from_checkpoint(&media, encoder::Options::new()).unwrap();
+        let vision = Vision::<host::Storage>::new(&media, encoder::Options::new()).unwrap();
         assert_eq!(vision.spec().chips, 1);
         assert_eq!(vision.spec().input, 6912);
         assert_eq!(vision.spec().output, 3840);
-        let audio =
-            Audio::<host::Storage>::from_checkpoint(&media, encoder::Options::new()).unwrap();
+        let audio = Audio::<host::Storage>::new(&media, encoder::Options::new()).unwrap();
         assert_eq!(audio.spec().chips, 1);
         assert_eq!(audio.spec().input, 640);
         assert_eq!(audio.spec().output, 3840);
 
         assert!(matches!(
-            Decoder::<host::Storage>::from_checkpoint(&media, decoder::Options::new()),
+            Decoder::<host::Storage>::new(&media, decoder::Options::new()),
             Err(Error::Unsupported { name, reason })
                 if name == "encoder" && reason == "a media encoder loads alone; use Vision or Audio"
         ));
 
         let qwen3 = Checkpoint {
-            config: json!({"architectures": ["Qwen3ForCausalLM"]}),
+            configs: [(
+                "config.json".into(),
+                json!({"architectures": ["Qwen3ForCausalLM"]}),
+            )]
+            .into(),
             ..Default::default()
         };
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(&qwen3, encoder::Options::new()),
+            Vision::<host::Storage>::new(&qwen3, encoder::Options::new()),
             Err(Error::Unsupported { name, reason })
                 if name == "encoder"
                     && reason == "this architecture holds no media encoder that loads alone"
         ));
         assert!(matches!(
-            Audio::<host::Storage>::from_checkpoint(&qwen3, encoder::Options::new()),
+            Audio::<host::Storage>::new(&qwen3, encoder::Options::new()),
             Err(Error::Unsupported { name, reason })
                 if name == "encoder"
                     && reason == "this architecture holds no media encoder that loads alone"
         ));
 
         let h3 = Checkpoint {
-            config: json!({"_class_name": "MiniMaxH3Pipeline"}),
+            configs: [(
+                "model_index.json".into(),
+                json!({"_class_name": "MiniMaxH3Pipeline"}),
+            )]
+            .into(),
             ..Default::default()
         };
         assert!(matches!(
-            Decoder::<host::Storage>::from_checkpoint(&h3, decoder::Options::new()),
+            Decoder::<host::Storage>::new(&h3, decoder::Options::new()),
             Err(Error::Unsupported { name, reason })
                 if name == "pipeline" && reason == "a pipeline loads through its family"
         ));
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(&h3, encoder::Options::new()),
+            Vision::<host::Storage>::new(&h3, encoder::Options::new()),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
-            Audio::<host::Storage>::from_checkpoint(&h3, encoder::Options::new()),
+            Audio::<host::Storage>::new(&h3, encoder::Options::new()),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
     }

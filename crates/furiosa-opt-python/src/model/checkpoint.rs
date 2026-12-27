@@ -1,5 +1,5 @@
-//! Checkpoints: the config and named tensors of the package's `Checkpoint` dataclass, which a model
-//! root reads.
+//! Checkpoints: the documents and named tensors of the package's `Checkpoint` dataclass, which a
+//! model root reads, and the submodule `checkpoint`, whose functions read each from a directory.
 
 use super::named_tensors;
 use crate::Error;
@@ -7,26 +7,41 @@ use crate::tensor::Tensor;
 use furiosa_opt_models as models;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use pyo3_stub_gen::derive::gen_stub_pyfunction;
 use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-/// A Python `Checkpoint`: its `config`, and its `tensors` in `host.Storage`.
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(configs, module)?)?;
+    module.add_function(wrap_pyfunction!(tensors, module)?)?;
+    Ok(())
+}
+
+/// A Python `Checkpoint`: its `configs`, and its `tensors` in `host.Storage`.
 pub(crate) struct Checkpoint(pub(crate) models::Checkpoint);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for Checkpoint {
     type Error = PyErr;
 
     fn extract(object: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        let json: String = (object.py().import("json")?)
-            .call_method1("dumps", (object.getattr("config")?,))?
-            .extract()?;
-        let config = parse_config(&json)?;
+        let json = object.py().import("json")?;
+        let configs = object
+            .getattr("configs")?
+            .cast::<PyDict>()?
+            .iter()
+            .map(|(name, document)| {
+                let name: String = name.extract()?;
+                let text: String = json.call_method1("dumps", (document,))?.extract()?;
+                let document = parse_config(&name, &text)?;
+                Ok((name, document))
+            })
+            .collect::<PyResult<_>>()?;
         let tensors = named_tensors(&object.getattr("tensors")?, |tensor| {
             tensor.as_storage().cloned()
         })?;
-        Ok(Self(models::Checkpoint { config, tensors }))
+        Ok(Self(models::Checkpoint { configs, tensors }))
     }
 }
 
@@ -36,27 +51,44 @@ impl PyStubType for Checkpoint {
     }
 }
 
-/// The config of the checkpoint directory at `path`, `None` when it has none, and its tensors by
-/// name, mapped.
+/// The JSON documents of a model's or a pipeline's `directory` by their paths in it, such as
+/// `config.json`, `tokenizer.json` or `transformer/config.json`; opens no weight file.
+///
+/// Raises:
+///     ValueError: A document is malformed.
+///     OSError: The directory or a file cannot be read.
+#[gen_stub_pyfunction(module = "engine.checkpoint")]
 #[pyfunction]
-pub(crate) fn _checkpoint_from_dir(
-    py: Python<'_>,
-    path: PathBuf,
-) -> Result<(Py<PyAny>, Py<PyDict>), Error> {
-    let mapped = py.detach(|| models::Checkpoint::from_dir(path))?;
-    let config = py
-        .import("json")?
-        .call_method1("loads", (mapped.config.to_string(),))?;
-    let tensors = PyDict::new(py);
-    for (name, tensor) in mapped.tensors {
-        tensors.set_item(name, Tensor::from_storage(tensor))?;
+#[gen_stub(override_return_type(type_repr = "dict[str, typing.Any]", imports = ("typing",)))]
+fn configs(py: Python<'_>, directory: PathBuf) -> Result<Bound<'_, PyDict>, Error> {
+    let json = py.import("json")?;
+    let configs = PyDict::new(py);
+    for (name, document) in py.detach(|| models::checkpoint::configs(directory))? {
+        configs.set_item(name, json.call_method1("loads", (document.to_string(),))?)?;
     }
-    Ok((config.unbind(), tensors.unbind()))
+    Ok(configs)
 }
 
-/// `json`, as Python's `json.dumps` writes it, parsed as a config. Python spells an infinite float
+/// The tensors of a model's or a pipeline's `directory` by name, their bytes mapped; reads no
+/// config. A pipeline's names start with their folders' dotted path.
+///
+/// Raises:
+///     ValueError: A file is malformed, or two files hold one tensor.
+///     OSError: The directory or a file cannot be read.
+#[gen_stub_pyfunction(module = "engine.checkpoint")]
+#[pyfunction]
+#[gen_stub(override_return_type(type_repr = "dict[str, engine.Tensor[engine.host.Storage]]", imports = ("engine",)))]
+fn tensors(py: Python<'_>, directory: PathBuf) -> Result<Bound<'_, PyDict>, Error> {
+    let tensors = PyDict::new(py);
+    for (name, tensor) in py.detach(|| models::checkpoint::tensors(directory))? {
+        tensors.set_item(name, Tensor::from_storage(tensor))?;
+    }
+    Ok(tensors)
+}
+
+/// `json`, as Python's `json.dumps` writes it, parsed as the document `name`. Python spells an infinite float
 /// as a bare `Infinity`, which JSON lacks; `1e9999` overflows to the same float.
-fn parse_config<C: FromStr<Err: Display>>(json: &str) -> Result<C, Error> {
+fn parse_config<C: FromStr<Err: Display>>(name: &str, json: &str) -> Result<C, Error> {
     let mut quoted = false;
     let normalized: String = json
         .split_inclusive('"')
@@ -72,7 +104,7 @@ fn parse_config<C: FromStr<Err: Display>>(json: &str) -> Result<C, Error> {
         })
         .collect();
     normalized.parse::<C>().map_err(|error| {
-        let (name, reason) = ("config".into(), error.to_string());
+        let (name, reason) = (name.to_owned(), error.to_string());
         models::Error::InvalidData { name, reason }.into()
     })
 }
@@ -82,24 +114,24 @@ pub(super) mod tests {
     use super::*;
     use pyo3::exceptions::{PyTypeError, PyValueError};
 
-    /// A scope that holds `Checkpoint(config, tensors)`, as the package's dataclass, and `Tensor`.
+    /// A scope that holds `Checkpoint(configs, tensors)`, as the package's dataclass, and `Tensor`.
     pub(in crate::model) fn scope(py: Python<'_>) -> Bound<'_, PyDict> {
         let scope = PyDict::new(py);
         scope.set_item("Tensor", py.get_type::<Tensor>()).unwrap();
         let code = c"
 import types
 
-def Checkpoint(config, tensors=None):
-    return types.SimpleNamespace(config=config, tensors=tensors or {})
+def Checkpoint(configs, tensors=None):
+    return types.SimpleNamespace(configs=configs, tensors=tensors or {})
 ";
         py.run(code, Some(&scope), None).unwrap();
         scope
     }
 
-    /// A checkpoint is a config that JSON spells, infinite floats included, and stored tensors by
-    /// name; a `NaN` is refused with `ValueError`, and other tensors or names with `TypeError`.
+    /// A checkpoint is documents that JSON spells, infinite floats included, and stored tensors, both
+    /// by name; a `NaN` is refused with `ValueError`, and other values or names with `TypeError`.
     #[test]
-    fn reads_a_config_and_stored_tensors() {
+    fn reads_documents_and_stored_tensors() {
         Python::initialize();
         Python::attach(|py| {
             let scope = scope(py);
@@ -108,20 +140,24 @@ def Checkpoint(config, tensors=None):
                     .extract::<Checkpoint>()
                     .map(|Checkpoint(checkpoint)| checkpoint)
             };
-            let stored = c"Checkpoint({'a': 1}, {'w': Tensor.from_bytes('uint8', [2], b'ab')})";
+            let stored = c"Checkpoint({'config.json': {'a': 1}, 'b/config.json': [2]}, {'w': Tensor.from_bytes('uint8', [2], b'ab')})";
             let checkpoint = read(stored).unwrap();
-            assert_eq!(checkpoint.config["a"], 1);
+            assert_eq!(checkpoint.configs["config.json"]["a"], 1);
+            assert_eq!(checkpoint.configs["b/config.json"][0], 2);
             assert_eq!(checkpoint.tensors["w"].bytes(), b"ab");
             // An infinity inside a string stays, past an escaped quote too.
-            let infinite = c"Checkpoint({'a': 'x\" Infinity', 'b': [-float('inf')]})";
-            assert_eq!(read(infinite).unwrap().config["a"], "x\" Infinity");
-            assert!(read(c"Checkpoint(None)").unwrap().config.is_null());
+            let infinite = c"Checkpoint({'c': {'a': 'x\" Infinity', 'b': [-float('inf')]}})";
+            assert_eq!(read(infinite).unwrap().configs["c"]["a"], "x\" Infinity");
 
-            let error = read(c"Checkpoint({'a': float('nan')})").err().unwrap();
+            let error = read(c"Checkpoint({'config.json': {'a': float('nan')}})")
+                .err()
+                .unwrap();
             assert!(error.is_instance_of::<PyValueError>(py), "{error}");
             let reason = error.value(py).to_string();
-            assert_eq!(reason, "config: expected value at line 1 column 7");
+            assert_eq!(reason, "config.json: expected value at line 1 column 7");
             for refused in [
+                c"Checkpoint(None)",
+                c"Checkpoint({1: {}})",
                 c"Checkpoint({}, [1])",
                 c"Checkpoint({}, {'w': 1})",
                 c"Checkpoint({}, {'w': Tensor([1])})",
@@ -133,18 +169,16 @@ def Checkpoint(config, tensors=None):
         });
     }
 
-    /// A directory gives its config, `None` without a `config.json`, and its tensors by name.
+    /// A directory gives its documents without opening a weight file, and its tensors by name
+    /// without parsing a document.
     #[test]
     fn maps_a_directory() {
         Python::initialize();
         Python::attach(|py| {
             let scope = scope(py);
-            scope
-                .set_item(
-                    "from_dir",
-                    wrap_pyfunction!(_checkpoint_from_dir, py).unwrap(),
-                )
-                .unwrap();
+            let module = PyModule::new(py, "checkpoint").unwrap();
+            register(&module).unwrap();
+            scope.set_item("checkpoint", module).unwrap();
             let code = c"
 import json
 import pathlib
@@ -157,18 +191,27 @@ with tempfile.TemporaryDirectory() as tmp:
     (pathlib.Path(tmp) / 'model.safetensors').write_bytes(
         struct.pack('<Q', len(header)) + header + raw
     )
-    config, tensors = from_dir(tmp)
-    assert config is None and list(tensors) == ['w']
+    (pathlib.Path(tmp) / 'config.json').write_text('{')
+    tensors = checkpoint.tensors(tmp)
+    assert list(tensors) == ['w']
     assert (tensors['w'].shape, tensors['w'].dtype) == ([2], 'float32')
     assert bytes(tensors['w'].buffer) == raw
     (pathlib.Path(tmp) / 'config.json').write_text(json.dumps({'a': [1, 0.5]}))
-    assert from_dir(tmp)[0] == {'a': [1, 0.5]}
-try:
-    from_dir('/nonexistent')
-except FileNotFoundError:
-    pass
-else:
-    raise AssertionError('a missing directory must raise FileNotFoundError')
+    (pathlib.Path(tmp) / 'model.safetensors').write_bytes(b'short')
+    assert checkpoint.configs(tmp) == {'config.json': {'a': [1, 0.5]}}
+    try:
+        checkpoint.tensors(tmp)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('a malformed file must raise ValueError')
+for read in (checkpoint.configs, checkpoint.tensors):
+    try:
+        read('/nonexistent')
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError('a missing directory must raise FileNotFoundError')
 ";
             py.run(code, Some(&scope), None).unwrap();
         });

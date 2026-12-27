@@ -7,8 +7,8 @@
 - `quantization` parses vLLM's quantization options into the quantization a load gives a BF16
   checkpoint, which the platform and the runner both parse too.
 - `decoder_options` and `encoder_options` build the keyword options of the engine's decoder and
-  media encoder roots' `from_checkpoint` from vLLM's config, so the engine alone decides which
-  chips, cache dtypes, models and LoRA adapters load.
+  media encoder roots from vLLM's config, so the engine alone decides which chips, cache dtypes,
+  models and LoRA adapters load.
 - `verify_checkpoint` refuses a checkpoint the engine cannot load, before the engine core starts,
   whose startup error vLLM reports without its reason; `adapters` refuses LoRA settings past the
   adapter terms the engine compiles.
@@ -20,7 +20,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict, assert_never, cast, final
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    TypeAlias,
+    TypedDict,
+    TypeVar,
+    assert_never,
+    cast,
+    final,
+)
 
 import torch
 from typing_extensions import override
@@ -42,9 +52,11 @@ if TYPE_CHECKING:
 # The engine's name of the quantization a load gives a BF16 checkpoint's projections.
 Quantization: TypeAlias = Literal["fp8_per_tensor"]
 
+Stateless = TypeVar("Stateless")
+
 
 class DecoderOptions(TypedDict, total=False):
-    """Keyword options of `from_checkpoint` of the engine's decoder roots."""
+    """Keyword options of the engine's decoder roots."""
 
     chips: int
     kv_cache: str
@@ -56,7 +68,7 @@ class DecoderOptions(TypedDict, total=False):
 
 
 class EncoderOptions(TypedDict, total=False):
-    """Keyword options of `engine.Vision.from_checkpoint` and `engine.Audio.from_checkpoint`."""
+    """Keyword options of `engine.Vision` and `engine.Audio`."""
 
     chips: int
     architecture: str
@@ -624,11 +636,11 @@ class Draft:
             loads["kv_cache"] = cache_dtype
         if envs.VLLM_BATCH_INVARIANT:
             loads["batch_invariant"] = True
-        verify_checkpoint(
+        _ = verify_checkpoint(
             settings.draft_model_config,
             load,
             "speculative_config.model",
-            lambda ckpt: engine.CausalLM.from_checkpoint(ckpt, **loads),
+            lambda ckpt: engine.CausalLM(ckpt, **loads),
         )
         return cls(
             settings.draft_model_config,
@@ -699,34 +711,31 @@ def verify_checkpoint(
     model: ModelConfig,
     load: LoadConfig,
     option: str,
-    build: Callable[[engine.Checkpoint], object],
-) -> None:
-    """Refuse under `option` the checkpoint of `model`, where `load` finds it, if `build` cannot
-    construct a stateless engine model from it. The config alone decides first, so a refused
+    build: Callable[[engine.Checkpoint], Stateless],
+) -> Stateless:
+    """The stateless engine model `build` constructs from the checkpoint of `model`, where `load`
+    finds it, refused under `option` if it cannot. The config alone decides first, so a refused
     checkpoint downloads no weight."""
     from furiosa_opt_vllm import checkpoint
 
     try:
         _ = build(checkpoint.configured(model, load.download_dir))
-        _ = build(checkpoint.located(model, load.download_dir).mapped())
+        return build(checkpoint.located(model, load.download_dir).mapped())
     except (NotImplementedError, ValueError) as error:
         raise Refused(option, str(error)) from None
 
 
-def adapters(config: VllmConfig) -> None:
-    """Refuse LoRA settings past the adapter terms the engine compiles: a rank above theirs, or
-    more adapters in a batch than a call runs."""
+def adapters(config: VllmConfig, limits: engine.decoder.AdapterLimits | None) -> None:
+    """Refuse LoRA settings past the model's `limits`: a rank above theirs, or more adapters in a
+    batch than a call runs."""
     lora = config.lora_config
     if lora is None:
         return
-    # The engine loads once vLLM checks a configuration, not when vLLM imports the platform.
-    import furiosa_opt_models as engine
-
-    rank, slots = engine.decoder.RANK, engine.decoder.SLOTS
-    if lora.max_lora_rank > rank:
-        raise Refused("max_lora_rank", f"supports max_lora_rank up to {rank}")
-    if lora.max_loras > slots:
-        raise Refused("max_loras", f"supports max_loras up to {slots}")
+    assert limits is not None, "decoder options for LoRA select a model that runs adapters"
+    if lora.max_lora_rank > limits.rank:
+        raise Refused("max_lora_rank", f"supports max_lora_rank up to {limits.rank}")
+    if lora.max_loras > limits.slots:
+        raise Refused("max_loras", f"supports max_loras up to {limits.slots}")
 
 
 # vLLM's ngram or suffix proposer, or a draft model.

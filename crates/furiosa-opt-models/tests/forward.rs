@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use furiosa_opt_models::decoder::{
-    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+    self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, device, host};
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
@@ -50,23 +50,28 @@ forward! {
 /// One call of each case the workloads reach on the decoder that the checkpoint of hub `repo` at
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
-    let mut checkpoint = Checkpoint::from_dir(snapshot((repo, revision))).unwrap();
+    let mut checkpoint = Checkpoint::open(snapshot((repo, revision))).unwrap();
     if repo.ends_with("NVFP4") {
         // The published config quantizes activations too; the model keeps them in BF16.
-        let quantization = &mut checkpoint.config["quantization_config"];
+        let quantization =
+            &mut checkpoint.configs.get_mut("config.json").unwrap()["quantization_config"];
         quantization["quant_algo"] = "W4A16_NVFP4".into();
         quantization["config_groups"]["group_0"]["input_activations"] = serde_json::Value::Null;
     }
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new())
+    let model = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new())
         .unwrap()
         .to_device(&mut device)
         .unwrap();
     let limits = &model.spec().limits;
-    let (chunk, block) = (
-        limits.rows,
-        limits.cache.pools[limits.cache.groups[0].pool].block,
-    );
+    let chunk = limits.rows;
+    let spec = &limits.cache[0];
+    let &cache::Spec::Paged {
+        block_size: block, ..
+    } = spec
+    else {
+        panic!("{spec:?} is not paged");
+    };
     let (lengths, widths) = workloads();
     // Each case: its name, the positions cached before the call, a request's tokens, the requests.
     let mut cases: Vec<(String, usize, usize, usize)> = lengths
@@ -100,7 +105,7 @@ fn measure((repo, revision): (&str, &str)) {
     // Profiling attaches to functions as they load, at their first call.
     let _trace = trace(repo);
     runtime.block_on(async {
-        let cache = Cache::new(&device, &limits.cache, blocks * rows).unwrap();
+        let cache = Cache::new(&device, spec, blocks * rows).unwrap();
         let zeros = vec![0_u8; chunk * size_of::<i32>()];
         let ids = HostBufferSlice::from(&zeros[..])
             .to_hbm(&mut device.pdma)
@@ -114,14 +119,12 @@ fn measure((repo, revision): (&str, &str)) {
             let sequences = (0..count)
                 .map(|row| Sequence {
                     len: tokens.try_into().unwrap(),
-                    history: History {
-                        tokens: cached,
-                        groups: vec![cache::Slot::Paged(
-                            (0..used(cached, tokens))
-                                .map(|block| (block + row * blocks) as u32)
-                                .collect(),
-                        )],
-                    },
+                    past: cached,
+                    cache: vec![cache::Table::Paged(
+                        (0..used(cached, tokens))
+                            .map(|block| (block + row * blocks) as u32)
+                            .collect(),
+                    )],
                     mask: Mask::Causal,
                     keep: Keep::Last,
                     adapter: None,
@@ -134,7 +137,7 @@ fn measure((repo, revision): (&str, &str)) {
                     None => tracing::Span::none(),
                 };
                 async {
-                    let _rows = model.forward(&mut device, &cache, &batch).await?;
+                    let _rows = model.forward(&mut device, &[&cache], &batch).await?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
                     (device.synchronize().await).map_err(|source| Error::Device {

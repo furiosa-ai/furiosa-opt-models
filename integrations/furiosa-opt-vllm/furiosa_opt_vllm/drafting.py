@@ -20,7 +20,7 @@ from vllm import envs
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.admission import Refused
-from furiosa_opt_vllm.cache import budget
+from furiosa_opt_vllm.cache import block_bytes, budget, fit
 from furiosa_opt_vllm.decoder import RELEASED, Decoder
 from furiosa_opt_vllm.draft_session import DraftRequest, DraftSession, validate_draft_decoder
 
@@ -121,7 +121,7 @@ class Drafter:
         # The config alone selects the `host.Storage` model, so a draft model whose cache cannot
         # follow the target's is refused before a device opens or a weight is read.
         try:
-            model = engine.CausalLM.from_checkpoint(mapped, **loads)
+            model = engine.CausalLM(mapped, **loads)
             validate_draft_decoder(target.model, model, draft.max_model_len)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_config.model", str(error)) from None
@@ -153,13 +153,14 @@ class Drafter:
         `blocks` is target capacity at `target_bytes_per_block`. Colocation splits that resolved
         budget; disjoint placement applies the framework's utilization headroom to the draft cache.
         """
-        cache = self.decoder.model.spec.limits.cache
+        caches = self.decoder.model.spec.limits.cache
         device = self.decoder.device
         if device.placement == self.target_device.placement:
             shared = blocks * target_bytes_per_block
-            return min(shared // (target_bytes_per_block + cache.block_bytes), cache.capacity)
+            blocks = shared // (target_bytes_per_block + block_bytes(caches))
+            return min(blocks, *(cache.capacity for cache in caches))
         memory = budget(device.available, device.capacity, self.draft.memory_utilization)
-        return min(blocks, cache.blocks(memory))
+        return min(blocks, fit(caches, memory))
 
 
 @final
@@ -172,7 +173,7 @@ class Drafting:
     ) -> None:
         self.drafter = drafter
         self._requests = requests
-        self._spec = drafter.decoder.model.spec.limits.cache
+        self._specs = drafter.decoder.model.spec.limits.cache
         self._blocks = blocks
         # None while sleep mode released the cache.
         self.session: DraftSession | None = None
@@ -185,7 +186,7 @@ class Drafting:
     def restore_cache(self) -> None:
         """Allocate empty draft KV storage after vLLM restores its target cache."""
         self.session = DraftSession(
-            self._spec,
+            self._specs,
             self.drafter.decoder.device,
             self._blocks,
             self.drafter.decoder.vocabulary,

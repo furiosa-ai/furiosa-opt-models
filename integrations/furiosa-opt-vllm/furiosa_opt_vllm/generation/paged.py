@@ -43,20 +43,22 @@ def operand(
     if len(fed) == len(ids):
         return gather([fed[row] for row in range(len(ids))], decoder.device)
     known = upload(ids, decoder.vocabulary, decoder.device)
-    if not fed:
-        return known
-    return known.splice(
-        decoder.device, [(row, output[index : index + 1]) for row, (output, index) in fed.items()]
-    )
+    if fed:
+        _ = decoder.device.copy(
+            [
+                (output[index : index + 1].buffer, known[row : row + 1].buffer)
+                for row, (output, index) in fed.items()
+            ]
+        )
+    return known
 
 
 def forward(
     runner: Runner, decoder: Decoder, call: Call, slots: Mapping[str, int]
 ) -> engine.Tensor[engine.device.Dram]:
-    """`decoder`'s output of `call`'s rows, appended to the runner's cache in one flat engine
+    """`decoder`'s output of `call`'s rows, appended to the runner's caches in one flat engine
     batch, where each request runs with the adapter of its slot in `slots`, or none."""
-    cache = runner.cache
-    if cache is None:
+    if not runner.caches:
         raise RuntimeError("initialize_kv_cache must precede paged execution")
     loaded = decoder.loaded
     if loaded is None:
@@ -66,14 +68,16 @@ def forward(
     sequences: list[engine.decoder.Sequence] = []
     for req_id, run in groupby(range(len(call.requests)), key=call.requests.__getitem__):
         rows = list(run)
-        blocks = runner.requests[req_id].block_ids
-        history = engine.decoder.History(
-            call.positions[rows[0]], [engine.decoder.Slot.paged(group) for group in blocks]
-        )
+        tables = [
+            engine.decoder.Table.paged(blocks) for blocks in runner.requests[req_id].block_ids
+        ]
+        past = call.positions[rows[0]]
         keep = range(len(rows) - sum(call.kept[row] for row in rows), len(rows))
         slot = slots.get(req_id)
         adapter = adapters[slot] if slot is not None else None
-        sequences.append(engine.decoder.Sequence(len(rows), history, keep, adapter=adapter))
+        sequences.append(
+            engine.decoder.Sequence(len(rows), past, tables, keep=keep, adapter=adapter)
+        )
     batch = engine.decoder.Batch(engine.decoder.Input.ids(call.tokens), sequences)
-    return loaded.forward(decoder.device, cache, batch)
+    return loaded.forward(decoder.device, runner.caches, batch)
     # --8<-- [end:execute]

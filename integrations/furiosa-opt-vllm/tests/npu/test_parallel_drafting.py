@@ -19,6 +19,7 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
+import furiosa_opt_models as engine
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Draft, speculative
 from furiosa_opt_vllm.decoder import Decoder
@@ -111,7 +112,9 @@ def _propose_parallel_drafts(
     _ = gc.collect()
     target = Decoder.load(config)
     assert target.model.spec.architecture == "Qwen3ForCausalLM"
-    block = target.model.spec.limits.cache.pools[0].block
+    (cache,) = target.model.spec.limits.cache
+    assert isinstance(cache, engine.decoder.CacheSpec.Paged)
+    block = cache.block_size
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
     runner = Runner(config)
     runner.input_batch = InputBatch(
@@ -203,7 +206,7 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
         assert isinstance(proposer, Drafting)
         return (
             target_model.loaded is None,
-            runner.cache is None,
+            not runner.caches,
             proposer.drafter.decoder.loaded is None,
             proposer.session is None,
         )

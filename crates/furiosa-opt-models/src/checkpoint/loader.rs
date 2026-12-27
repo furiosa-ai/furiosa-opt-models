@@ -198,6 +198,19 @@ impl<'a> Loader<'a> {
         result
     }
 
+    /// Runs `visit` reading the checkpoint's document `name` as its config, `Missing` without one.
+    pub(crate) fn configured<R>(
+        &mut self,
+        name: &str,
+        visit: impl FnOnce(&mut Self) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let configured = self.source.configured(name)?;
+        let previous = mem::replace(&mut self.source, configured);
+        let result = visit(self);
+        self.source = previous;
+        result
+    }
+
     /// Runs `visit` for field `tree` (checkpoint segment `own`) reading the checkpoint at `target`,
     /// a path relative to the declaring struct.
     pub(crate) fn tied<R>(
@@ -353,7 +366,7 @@ impl<'a> Loader<'a> {
         key: &str,
     ) -> Result<(String, &'a serde_json::Value), Error> {
         let path = Self::join(&[Self::join(&self.cursor.scope), key.into()]);
-        let name = format!("config.json:{path}");
+        let name = format!("{}:{path}", self.source.config_name());
         self.read(&name);
         let value = path
             .split('.')

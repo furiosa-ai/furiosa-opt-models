@@ -56,13 +56,11 @@ class Encoder:
         audio: engine.Audio[engine.host.Storage] | None = None
         error: NotImplementedError | None = None
         try:
-            vision = engine.Vision.from_checkpoint(
-                checkpoint, chips=chips, architecture=architecture
-            )
+            vision = engine.Vision(checkpoint, chips=chips, architecture=architecture)
         except NotImplementedError as err:
             error = err
         try:
-            audio = engine.Audio.from_checkpoint(checkpoint, chips=chips, architecture=architecture)
+            audio = engine.Audio(checkpoint, chips=chips, architecture=architecture)
         except NotImplementedError as err:
             error = error or err
         if vision is None and audio is None:

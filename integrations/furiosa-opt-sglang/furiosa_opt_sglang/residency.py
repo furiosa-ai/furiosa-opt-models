@@ -95,9 +95,7 @@ def reload(module: Module) -> None:
     model, decoder, _ = served(module)
     mapped = decoder.checkpoint.mapped()
     copy = mapped.read() if decoder.copy is not None else None
-    source = type(decoder.model).from_checkpoint(
-        mapped if copy is None else copy, **decoder.options
-    )
+    source = type(decoder.model)(mapped if copy is None else copy, **decoder.options)
     decoder.device.synchronize()
     released = replace(decoder, loaded=None)
     module.loaded = replace(model, core=released)
@@ -121,7 +119,7 @@ def release(module: Module, tags: Collection[str] | None, flush: Callable[[], bo
         match tag:
             case "kv_cache":
                 assert cache.storage is not None, "an awake KV cache holds its storage"
-                module.asleep[tag] = Storage(cache.storage.spec, cache.storage.blocks)
+                module.asleep[tag] = Storage(cache.storage.spec, cache.storage.count)
                 cache.storage = None
             case "weights":
                 module.loaded = replace(model, core=replace(decoder, loaded=None, copy=None))
@@ -143,7 +141,7 @@ def resume(module: Module, tags: Collection[str] | None) -> None:
         match released:
             case Weights(copy):
                 checkpoint = decoder.checkpoint.mapped() if copy is None else copy
-                source = type(decoder.model).from_checkpoint(checkpoint, **decoder.options)
+                source = type(decoder.model)(checkpoint, **decoder.options)
                 loaded = source.to_device(decoder.device)
                 module.loaded = replace(model, core=replace(decoder, loaded=loaded, copy=copy))
             case Storage(spec, blocks):

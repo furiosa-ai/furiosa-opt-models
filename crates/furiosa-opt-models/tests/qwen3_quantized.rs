@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use furiosa_opt_models::decoder::{
-    self, Batch, Cache, History, Input, Keep, Mask, Position, Quantization, Sequence, cache,
+    self, Batch, Cache, Input, Keep, Mask, Position, Quantization, Sequence, cache,
 };
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
@@ -46,7 +46,7 @@ fn snapshot(include: &[&str]) -> PathBuf {
 }
 
 fn checkpoint() -> Checkpoint {
-    Checkpoint::from_dir(snapshot(&["*.json", "*.safetensors"])).unwrap()
+    Checkpoint::open(snapshot(&["*.json", "*.safetensors"])).unwrap()
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -69,10 +69,8 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
     let ids = Tensor::<device::Dram>::new(buffer, vec![1], Dtype::I32).unwrap();
     let sequence = Sequence {
         len: NonZeroUsize::MIN,
-        history: History {
-            tokens: position,
-            groups: vec![cache::Slot::Paged(BLOCKS.to_vec())],
-        },
+        past: position,
+        cache: vec![cache::Table::Paged(BLOCKS.to_vec())],
         mask: Mask::Causal,
         keep: Keep::Last,
         adapter: None,
@@ -99,7 +97,7 @@ fn continues_the_prompt_quantized_at_load() {
     let checkpoint = checkpoint();
     let mut device = device();
     for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-        let model = CausalLM::<host::Storage>::from_checkpoint(
+        let model = CausalLM::<host::Storage>::new(
             &checkpoint,
             decoder::Options::new().quantization(quantization),
         )
@@ -107,12 +105,12 @@ fn continues_the_prompt_quantized_at_load() {
         .to_device(&mut device)
         .unwrap();
         runtime().block_on(async {
-            let cache = Cache::new(&mut device, &model.spec().limits.cache, 4).unwrap();
+            let cache = Cache::new(&mut device, &model.spec().limits.cache[0], 4).unwrap();
             let (mut selected, mut continued) = (0, Vec::new());
             for position in 0..QWEN.len() + CONTINUATION.len() - 1 {
                 let input = QWEN.get(position).copied().unwrap_or(selected);
                 let call = batch(&mut device, input, position).await;
-                let tokens = model.forward(&mut device, &cache, &call).await.unwrap();
+                let tokens = model.forward(&mut device, &[&cache], &call).await.unwrap();
                 selected = token(&mut device, tokens).await;
                 if position + 1 >= QWEN.len() {
                     continued.push(selected);
@@ -134,24 +132,25 @@ fn selects_the_line_of_the_quantization_from_the_config() {
         let mut config = config.clone();
         config["quantization_config"] = declared;
         Checkpoint {
-            config,
+            configs: [("config.json".into(), config)].into(),
             ..Default::default()
         }
     };
     let online = |quantization| decoder::Options::new().quantization(quantization);
     let precision = |options: decoder::Options, checkpoint: &Checkpoint| {
-        let selected = CausalLM::<host::Storage>::from_checkpoint(checkpoint, options).unwrap();
+        let selected = CausalLM::<host::Storage>::new(checkpoint, options).unwrap();
         (selected.spec().size, selected.spec().precision)
     };
-    let refusal = |options: decoder::Options, checkpoint: &Checkpoint| {
-        match CausalLM::<host::Storage>::from_checkpoint(checkpoint, options) {
+    let refusal =
+        |options: decoder::Options, checkpoint: &Checkpoint| match CausalLM::<host::Storage>::new(
+            checkpoint, options,
+        ) {
             Err(Error::InvalidData { name, .. }) => name,
             other => panic!("{:?} is not `InvalidData`", other.map(drop)),
-        }
-    };
+        };
     for stored in [
         Checkpoint {
-            config: config.clone(),
+            configs: [("config.json".into(), config.clone())].into(),
             ..Default::default()
         },
         declaring(serde_json::Value::Null),

@@ -29,12 +29,9 @@ import furiosa_opt_models as engine
 from furiosa_opt_vllm.omni.inputs import transformer_inputs
 
 
-def to_torch(host: engine.Tensor[engine.host.Dram]) -> torch.Tensor:
-    """The values of `host` as a PyTorch tensor that shares its memory."""
-    # The engine's tensor exports no DLPack capsule, only its buffer.
-    memory = memoryview(cast("engine.HostBuffer", host.buffer))
-    dtype = cast("torch.dtype", getattr(torch, host.dtype))
-    return torch.frombuffer(memory, dtype=dtype).reshape(host.shape)
+def velocities(output: engine.diffusion.StepOutput) -> tuple[torch.Tensor, torch.Tensor]:
+    """The video and audio velocities of `output` as PyTorch tensors that share its memory."""
+    return torch.from_dlpack(output.video), torch.from_dlpack(output.audio)
 
 
 class Component(Protocol):
@@ -43,11 +40,7 @@ class Component(Protocol):
     @property
     def forward(
         self,
-    ) -> Callable[
-        ...,
-        engine.Tensor[engine.host.Dram]
-        | tuple[engine.Tensor[engine.host.Dram], engine.Tensor[engine.host.Dram]],
-    ]: ...
+    ) -> Callable[..., engine.Tensor[engine.host.Dram] | engine.diffusion.StepOutput]: ...
 
 
 class Pretrained(Protocol):
@@ -77,11 +70,7 @@ class Adapter(nn.Module):
 
     @override
     def forward(self, *args: object, **kwargs: object) -> object:
-        match self.component.forward(self.npu, *args, **kwargs):
-            case (video, audio):
-                return to_torch(video), to_torch(audio)
-            case values:
-                return to_torch(values)
+        return torch.from_dlpack(self.component.forward(self.npu, *args, **kwargs))
 
     # The engine answers architecture calls; the skeleton keeps host state such as a processor.
     @override
@@ -120,8 +109,9 @@ class VideoDecoderAdapter(Adapter):
     def forward(
         self, z: torch.Tensor, *, frame_num: int | None = None, process_image: bool = False
     ) -> object:
-        latents = engine.Tensor.from_dlpack(z)
-        return super().forward(latents, frame_num=frame_num, process_image=process_image)
+        targets = engine.diffusion.VideoTarget
+        target = targets.Image() if process_image else targets.Video(frames=frame_num)
+        return super().forward(engine.Tensor.from_dlpack(z), target=target)
 
     def decode_base(
         self, z: torch.Tensor, frame_num: int | None = None, process_image: bool = False
@@ -165,15 +155,16 @@ class TransformerAdapter(Adapter):
     def forward(self, *args: object, **kwargs: object) -> object:
         if args:
             raise TypeError("transformer takes forward keyword arguments")
-        return super().forward(**transformer_inputs(**kwargs))
+        component = cast("engine.diffusion.Denoiser", self.component)
+        return velocities(component.forward(self.npu, transformer_inputs(**kwargs)))
 
     def cached_forward(
         self, decide: Callable[[tuple[float, float] | None], bool], /, **kwargs: object
     ) -> tuple[torch.Tensor, torch.Tensor]:
         component = cast("engine.diffusion.Denoiser", self.component)
-        video, audio = component.forward_cached(self.npu, decide, **transformer_inputs(**kwargs))
+        output = component.forward_cached(self.npu, transformer_inputs(**kwargs), decide)
         try:
-            return to_torch(video), to_torch(audio)
+            return velocities(output)
         except BaseException:
             # The framework conversion follows native cache publication. Clear those rows if
             # conversion fails, preserving the original exception.

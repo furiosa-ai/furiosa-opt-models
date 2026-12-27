@@ -1,9 +1,9 @@
-//! Sequence classifier root (`Classifier`): a decoder that scores batches on a cache.
+//! Sequence classifier root (`Classifier`): a decoder that scores batches on caches.
 
 use super::decoder::decoder_options;
 use super::{Adapter, Checkpoint, ClassifierModel, ModelMemory};
 use crate::Error;
-use crate::decoder::{self, Batch, Cache, Spec};
+use crate::decoder::{self, Batch, Cache, ClassifierSpec};
 use crate::tensor::{Device, Element, Tensor};
 use furiosa_opt_models as models;
 use pyo3::prelude::*;
@@ -30,7 +30,7 @@ impl Classifier {
         clippy::too_many_arguments,
         reason = "Each decoder option has its own Python keyword."
     )]
-    #[staticmethod]
+    #[new]
     #[gen_stub(override_return_type(type_repr = "Classifier[host.Storage]"))]
     #[pyo3(signature = (
         checkpoint,
@@ -43,7 +43,7 @@ impl Classifier {
         quantization=None,
         adapters=false,
     ))]
-    fn from_checkpoint(
+    fn new(
         checkpoint: Checkpoint,
         chips: Option<usize>,
         kv_cache: Option<Element>,
@@ -62,21 +62,14 @@ impl Classifier {
             quantization,
             adapters,
         )?;
-        let model =
-            models::Classifier::<models::host::Storage>::from_checkpoint(&checkpoint.0, options)?;
+        let model = models::Classifier::<models::host::Storage>::new(&checkpoint.0, options)?;
         Ok(Self(ModelMemory::stored(model)))
     }
 
-    /// Capabilities and compiled limits of this sequence classifier.
+    /// Capabilities, compiled limits and labels of this sequence classifier.
     #[getter]
-    fn spec(&self, py: Python<'_>) -> Spec {
-        with_model!(self.0, py, model => Spec(model.spec().clone()))
-    }
-
-    /// Labels each kept row is scored on.
-    #[getter]
-    fn num_labels(&self, py: Python<'_>) -> usize {
-        with_model!(self.0, py, model => model.num_labels())
+    fn spec(&self, py: Python<'_>) -> ClassifierSpec {
+        with_model!(self.0, py, model => ClassifierSpec(model.spec().clone()))
     }
 
     /// Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
@@ -86,7 +79,7 @@ impl Classifier {
     ///     ValueError: The configuration is malformed.
     ///     NotImplementedError: This sequence classifier runs no adapters, or the configuration
     ///         asks for an update no term holds, such as DoRA, a bias or a rank past
-    ///         `decoder.RANK`.
+    ///         `spec.limits.adapters.rank`.
     #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
     fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
         let adapter = with_model!(self.0, py, model => model.adapter(&checkpoint.0));
@@ -160,13 +153,14 @@ impl Classifier {
         self.0.overwrite(py, args, kwargs)
     }
 
-    /// Run `batch` on `cache`, returning `[rows, columns]` FP32 scores of the kept rows with the
-    /// label columns first once the device accepted the call; reading them waits for it.
+    /// Run `batch` on `caches`, one for each of the limits' `cache` in order, returning
+    /// `[rows, columns]` FP32 scores of the kept rows with the label columns first once the device
+    /// accepted the call; reading them waits for it.
     ///
     /// Raises:
     ///     TypeError: This sequence classifier is not in `device.Dram`.
-    ///     ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
-    ///         adapters, or the model, cache or a tensor lies on another device.
+    ///     ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
+    ///         model, a cache or a tensor lies on another device.
     ///     NotImplementedError: The batch asks for what the model does not serve.
     ///     RuntimeError: The device refuses the call.
     #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
@@ -174,21 +168,23 @@ impl Classifier {
         &self,
         py: Python<'_>,
         device: &Device,
-        cache: &Cache,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
+        caches: Vec<PyRef<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
-        decoder::forward_with(py, self.0.placed()?, device, cache, batch)
+        decoder::forward_with(py, self.0.placed()?, device, &caches, batch)
     }
 
-    /// Alias for `forward(device, cache, batch)`.
+    /// Alias for `forward(device, caches, batch)`.
     #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
     fn __call__(
         &self,
         py: Python<'_>,
         device: &Device,
-        cache: &Cache,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
+        caches: Vec<PyRef<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
-        self.forward(py, device, cache, batch)
+        self.forward(py, device, caches, batch)
     }
 }

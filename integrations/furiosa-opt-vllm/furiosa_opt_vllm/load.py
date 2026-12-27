@@ -60,11 +60,16 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
         case _:
             pass
     limits = model.spec.limits
-    cache = limits.cache
-    if any(pool.block != config.cache_config.block_size for pool in cache.pools):
-        raise ValueError(f"the compiled cache uses block_size={cache.pools[0].block}")
+    for cache in limits.cache:
+        match cache:
+            case engine.decoder.CacheSpec.Paged(block_size=size) if (
+                size != config.cache_config.block_size
+            ):
+                raise ValueError(f"the compiled cache uses block_size={size}")
+            case _:
+                pass
     if config.lora_config is not None:
-        assert limits.adapters > 0, "a load for adapters selects a model that runs them"
+        assert limits.adapters is not None, "a load for adapters selects a model that runs them"
         runner.adapters = lora.Adapters(
             config.lora_config, model, decoder.device, config.model_config.max_model_len
         )

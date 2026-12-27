@@ -46,35 +46,25 @@ impl Weights {
             });
         }
         let component = inputs.layout().text_encoder();
-        let directory = component
-            .directory()
-            .to_str()
-            .expect("checked JSON component name");
-        // The checked text schema accepts the public merged config's nested and flat forms.
-        // Tensor names continue to use the physical prefix, including an optional source_path.
-        let key = if loader.source().config()[directory]
-            .get("text_config")
-            .is_some()
-        {
-            format!("{directory}.text_config")
-        } else {
-            directory.to_owned()
-        };
-        let staged = loader.config(&key, |l| {
-            l.field("text_encoder", component.tensor_prefix(), |l| {
-                l.strict(|l| {
-                    for prefix in [
-                        "model.visual",
-                        "visual",
-                        "lm_head",
-                        "model.language_model.norm",
-                    ] {
-                        l.ignore(prefix);
-                    }
-                    for at in text::LAYERS..config.checkpoint_layers() {
-                        l.ignore(&format!("model.language_model.layers.{at}"));
-                    }
-                    l.field("body", "model.language_model", text::Body::<P, Lazy>::load)
+        let staged = loader.configured(&component.config_name(), |l| {
+            // The checked text schema accepts the nested and the flat form.
+            let nested = l.source().config().get("text_config").is_some();
+            l.config(if nested { "text_config" } else { "" }, |l| {
+                l.field("text_encoder", component.tensor_prefix(), |l| {
+                    l.strict(|l| {
+                        for prefix in [
+                            "model.visual",
+                            "visual",
+                            "lm_head",
+                            "model.language_model.norm",
+                        ] {
+                            l.ignore(prefix);
+                        }
+                        for at in text::LAYERS..config.checkpoint_layers() {
+                            l.ignore(&format!("model.language_model.layers.{at}"));
+                        }
+                        l.field("body", "model.language_model", text::Body::<P, Lazy>::load)
+                    })
                 })
             })
         })?;

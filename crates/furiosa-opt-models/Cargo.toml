@@ -30,7 +30,7 @@ rustix = "1"
 tracing-core = "0.1"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["macros", "sync"] }
 furiosa-opt-kernels = { path = "../furiosa-opt-kernels", features = ["test-support"] }
 tempfile = "3"
 tracing-chrometrace = "0.2"

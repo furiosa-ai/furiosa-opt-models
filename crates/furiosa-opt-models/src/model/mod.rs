@@ -77,10 +77,9 @@ impl<T> HbmWeights<T> {
     pub(crate) fn check_exclusive(&self) -> Result<(), Error> {
         self.check()?;
         if Arc::strong_count(&self.ownership) > 1 {
-            return Err(Error::InvalidData {
-                name: "weights".into(),
-                reason: "HBM weights are shared with another handle; use replace instead".into(),
-            });
+            return Err(Error::InvalidInput(
+                "HBM weights are shared with another handle; use replace instead".into(),
+            ));
         }
         Ok(())
     }
@@ -244,7 +243,7 @@ mod tests {
         });
         assert!(matches!(
             refused,
-            Err(Error::InvalidData { name, .. }) if name == "weights"
+            Err(Error::InvalidInput(reason)) if reason.starts_with("HBM weights are shared")
         ));
         assert!(!touched);
 
@@ -254,7 +253,7 @@ mod tests {
         });
         assert!(matches!(
             refused_child,
-            Err(Error::InvalidData { name, .. }) if name == "weights"
+            Err(Error::InvalidInput(reason)) if reason.starts_with("HBM weights are shared")
         ));
         assert!(!touched);
 
@@ -262,7 +261,7 @@ mod tests {
         drop(child);
         assert!(matches!(
             grandchild.overwrite(|_| Ok(())),
-            Err(Error::InvalidData { name, .. }) if name == "weights"
+            Err(Error::InvalidInput(reason)) if reason.starts_with("HBM weights are shared")
         ));
 
         drop(parent);

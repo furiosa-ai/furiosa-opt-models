@@ -1,6 +1,6 @@
 //! A short W4A16 continuation through the engine, with inline input and expected tokens.
 use furiosa_opt_models::decoder::{
-    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+    self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, device, host};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
@@ -38,8 +38,9 @@ fn checkpoint() -> Checkpoint {
         .expect("hf downloads the pinned checkpoint");
     assert!(output.status.success());
     let path = String::from_utf8(output.stdout).unwrap();
-    let mut checkpoint = Checkpoint::from_dir(path.trim()).unwrap();
-    let declared = &mut checkpoint.config["quantization_config"];
+    let mut checkpoint = Checkpoint::open(path.trim()).unwrap();
+    let config = checkpoint.configs.get_mut("config.json").unwrap();
+    let declared = &mut config["quantization_config"];
     declared["quant_algo"] = "W4A16_NVFP4".into();
     declared["config_groups"]["group_0"]["input_activations"] = serde_json::Value::Null;
     checkpoint
@@ -47,10 +48,8 @@ fn checkpoint() -> Checkpoint {
 fn sequence(len: usize, cached: usize, blocks: &[u32], keep: Keep) -> Sequence {
     Sequence {
         len: len.try_into().unwrap(),
-        history: History {
-            tokens: cached,
-            groups: vec![cache::Slot::Paged(blocks.to_vec())],
-        },
+        past: cached,
+        cache: vec![cache::Table::Paged(blocks.to_vec())],
         mask: Mask::Causal,
         keep,
         adapter: None,
@@ -82,7 +81,7 @@ async fn tokens(device: &mut Device, buffer: Tensor) -> Vec<i32> {
 #[test]
 fn continues_the_prompt_with_w4a16_tokens() {
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = CausalLM::<host::Storage>::from_checkpoint(&checkpoint(), decoder::Options::new())
+    let model = CausalLM::<host::Storage>::new(&checkpoint(), decoder::Options::new())
         .unwrap()
         .to_device(&mut device)
         .unwrap();
@@ -94,7 +93,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
         for chunk in [1, PROMPT.len()] {
             let count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
             let blocks: Vec<u32> = (0..count as u32).rev().collect();
-            let cache = Cache::new(&device, &model.spec().limits.cache, count).unwrap();
+            let cache = Cache::new(&device, &model.spec().limits.cache[0], count).unwrap();
             let (mut cached, mut selected) = (0, 0);
             for ids in PROMPT.chunks(chunk) {
                 let call = batch(
@@ -103,7 +102,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
                     vec![sequence(ids.len(), cached, &blocks, Keep::Last)],
                 )
                 .await;
-                let output = model.forward(&mut device, &cache, &call).await.unwrap();
+                let output = model.forward(&mut device, &[&cache], &call).await.unwrap();
                 selected = tokens(&mut device, output).await[0];
                 cached += ids.len();
             }
@@ -115,7 +114,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
                     vec![sequence(1, cached, &blocks, Keep::Last)],
                 )
                 .await;
-                let output = model.forward(&mut device, &cache, &call).await.unwrap();
+                let output = model.forward(&mut device, &[&cache], &call).await.unwrap();
                 selected = tokens(&mut device, output).await[0];
                 got.push(selected);
                 cached += 1;
@@ -131,13 +130,11 @@ fn continues_the_prompt_with_w4a16_tokens() {
 fn batch_invariant_tokens_keep_their_bits() {
     let checkpoint = checkpoint();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = CausalLM::<host::Storage>::from_checkpoint(
-        &checkpoint,
-        decoder::Options::new().batch_invariant(),
-    )
-    .unwrap()
-    .to_device(&mut device)
-    .unwrap();
+    let model =
+        CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new().batch_invariant())
+            .unwrap()
+            .to_device(&mut device)
+            .unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -145,14 +142,14 @@ fn batch_invariant_tokens_keep_their_bits() {
     runtime.block_on(async {
         let count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
         let blocks: Vec<u32> = (0..count as u32).collect();
-        let cache = Cache::new(&device, &model.spec().limits.cache, count).unwrap();
+        let cache = Cache::new(&device, &model.spec().limits.cache[0], count).unwrap();
         let first = batch(
             &mut device,
             &PROMPT,
             vec![sequence(PROMPT.len(), 0, &blocks, Keep::Last)],
         )
         .await;
-        let output = model.forward(&mut device, &cache, &first).await.unwrap();
+        let output = model.forward(&mut device, &[&cache], &first).await.unwrap();
         let mut selected = tokens(&mut device, output).await[0];
         let mut alone = vec![selected];
         for step in 1..CONTINUATION.len() {
@@ -162,14 +159,14 @@ fn batch_invariant_tokens_keep_their_bits() {
                 vec![sequence(1, PROMPT.len() + step - 1, &blocks, Keep::Last)],
             )
             .await;
-            let output = model.forward(&mut device, &cache, &next).await.unwrap();
+            let output = model.forward(&mut device, &[&cache], &next).await.unwrap();
             selected = tokens(&mut device, output).await[0];
             alone.push(selected);
         }
 
         let others = 15;
         let followed: Vec<u32> = (others as u32..(others + count) as u32).collect();
-        let cache = Cache::new(&device, &model.spec().limits.cache, others + count).unwrap();
+        let cache = Cache::new(&device, &model.spec().limits.cache[0], others + count).unwrap();
         let (mut ids, mut sequences) = (Vec::new(), Vec::with_capacity(others + 1));
         for index in 0..others {
             ids.extend_from_slice(&[128000, 300 + index as i32, 9]);
@@ -178,7 +175,7 @@ fn batch_invariant_tokens_keep_their_bits() {
         ids.extend_from_slice(&PROMPT[..19]);
         sequences.push(sequence(19, 0, &followed, Keep::None));
         let call = batch(&mut device, &ids, sequences).await;
-        let output = model.forward(&mut device, &cache, &call).await.unwrap();
+        let output = model.forward(&mut device, &[&cache], &call).await.unwrap();
         let mut peers = tokens(&mut device, output).await;
         assert_eq!(peers.len(), others);
 
@@ -190,7 +187,7 @@ fn batch_invariant_tokens_keep_their_bits() {
         ids.extend_from_slice(&PROMPT[19..]);
         sequences.push(sequence(PROMPT.len() - 19, 19, &followed, Keep::Last));
         let call = batch(&mut device, &ids, sequences).await;
-        let output = model.forward(&mut device, &cache, &call).await.unwrap();
+        let output = model.forward(&mut device, &[&cache], &call).await.unwrap();
         let step_tokens = tokens(&mut device, output).await;
         assert_eq!(step_tokens.len(), others + 1);
         peers = step_tokens[..others].to_vec();
@@ -206,7 +203,7 @@ fn batch_invariant_tokens_keep_their_bits() {
             ids.push(selected);
             sequences.push(sequence(1, PROMPT.len() + step - 1, &followed, Keep::Last));
             let call = batch(&mut device, &ids, sequences).await;
-            let output = model.forward(&mut device, &cache, &call).await.unwrap();
+            let output = model.forward(&mut device, &[&cache], &call).await.unwrap();
             let step_tokens = tokens(&mut device, output).await;
             assert_eq!(step_tokens.len(), others + 1);
             peers = step_tokens[..others].to_vec();

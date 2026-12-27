@@ -1,11 +1,20 @@
-//! The `dlpack.h` C ABI, and the copy of an exporter's capsule into a host tensor.
+//! The `dlpack.h` C ABI: the copy of an exporter's capsule into a host tensor, and the capsule that
+//! shares a host tensor's memory with a consumer.
 
-use super::Element;
+use super::buffer::{HostBuffer, HostMemory};
+use super::{Dtype, Element};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::types::IntoPyDict;
 use pyo3::{ffi, prelude::*};
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::slice;
+use std::sync::Arc;
+
+/// `kDLCPU`, and its one device.
+pub(super) const HOST: (i32, i32) = (1, 0);
+
+/// Set in a versioned capsule whose values no one else holds.
+const IS_COPIED: u64 = 1 << 1;
 
 /// Copy the host tensor `value` exports as a DLPack capsule.
 pub(super) fn import(value: &Bound<'_, PyAny>) -> PyResult<super::Tensor> {
@@ -24,7 +33,7 @@ pub(super) fn import(value: &Bound<'_, PyAny>) -> PyResult<super::Tensor> {
     // SAFETY: the capsule names select the DLPack struct layout the exporter promises; the
     // capsule is renamed after copying so ownership passes to this call exactly once.
     unsafe {
-        let versioned = ffi::PyCapsule_GetPointer(capsule.as_ptr(), c"dltensor_versioned".as_ptr());
+        let versioned = ffi::PyCapsule_GetPointer(capsule.as_ptr(), Versioned::NAME.as_ptr());
         if !versioned.is_null() {
             let managed = versioned.cast::<Versioned>();
             // Another major version may lay out the tensor differently; the exporter still owns it.
@@ -40,7 +49,7 @@ pub(super) fn import(value: &Bound<'_, PyAny>) -> PyResult<super::Tensor> {
         }
         ffi::PyErr_Clear();
         let managed =
-            ffi::PyCapsule_GetPointer(capsule.as_ptr(), c"dltensor".as_ptr()).cast::<Managed>();
+            ffi::PyCapsule_GetPointer(capsule.as_ptr(), Managed::NAME.as_ptr()).cast::<Managed>();
         if managed.is_null() {
             return Err(PyErr::fetch(py));
         }
@@ -51,6 +60,151 @@ pub(super) fn import(value: &Bound<'_, PyAny>) -> PyResult<super::Tensor> {
         }
         tensor
     }
+}
+
+/// An export of a host tensor's memory, and the axes its capsule points at.
+pub(super) struct Export {
+    memory: Arc<HostMemory>,
+    data: *const u8,
+    dtype: [u8; 2],
+    shape: Vec<i64>,
+    strides: Vec<i64>,
+}
+
+impl Export {
+    /// Begins the export of the values of `shape` and `dtype` that `buffer` holds, once the copies
+    /// on them ended.
+    pub(super) fn new(
+        py: Python<'_>,
+        buffer: &HostBuffer,
+        shape: &[usize],
+        dtype: Dtype,
+    ) -> PyResult<Self> {
+        let dtype = Element(dtype).to_dlpack()?;
+        Ok(Self {
+            data: buffer.export(py)?,
+            memory: Arc::clone(&buffer.memory),
+            dtype,
+            shape: shape.iter().map(|&axis| axis as i64).collect(),
+            strides: contiguous(shape),
+        })
+    }
+
+    /// The capsule of consumers that ask for DLPack 1.0 or later.
+    pub(super) fn versioned(self, py: Python<'_>, copied: bool) -> PyResult<Py<PyAny>> {
+        Versioned {
+            version: [1, 0],
+            tensor: self.tensor(),
+            context: self.into_context(),
+            deleter: Some(Versioned::free),
+            flags: if copied { IS_COPIED } else { 0 },
+        }
+        .into_capsule(py)
+    }
+
+    /// The capsule of consumers that name no version.
+    pub(super) fn legacy(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Managed {
+            tensor: self.tensor(),
+            context: self.into_context(),
+            deleter: Some(Managed::free),
+        }
+        .into_capsule(py)
+    }
+
+    /// The tensor these axes describe, which stays valid until this export drops.
+    fn tensor(&self) -> Tensor {
+        Tensor {
+            data: self.data,
+            device: HOST.into(),
+            ndim: self.shape.len() as i32,
+            dtype: self.dtype,
+            lanes: 1,
+            shape: self.shape.as_ptr(),
+            strides: self.strides.as_ptr(),
+            offset: 0,
+        }
+    }
+
+    fn into_context(self) -> *mut c_void {
+        Box::into_raw(Box::new(self)).cast()
+    }
+}
+
+impl Drop for Export {
+    fn drop(&mut self) {
+        self.memory.release();
+    }
+}
+
+/// A `dlpack.h` struct that a capsule points at, whose context is a boxed [`Export`].
+trait Exchange: Sized {
+    /// The capsule's name until a consumer takes the struct and renames it.
+    const NAME: &'static CStr;
+
+    fn context(&self) -> *mut c_void;
+
+    /// The capsule that owns this struct until a consumer takes it.
+    fn into_capsule(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let managed = Box::into_raw(Box::new(self));
+        // SAFETY: the pointer and the static name outlive the capsule, which frees the struct
+        // unless a consumer took it.
+        unsafe {
+            let capsule =
+                ffi::PyCapsule_New(managed.cast(), Self::NAME.as_ptr(), Some(Self::release));
+            Py::from_owned_ptr_or_err(py, capsule).inspect_err(|_| Self::free(managed))
+        }
+    }
+
+    /// The deleter a consumer calls once, on any thread.
+    ///
+    /// # Safety
+    /// `managed` came from `into_capsule` and is not used again.
+    unsafe extern "C" fn free(managed: *mut Self) {
+        // SAFETY: `into_capsule` boxed the struct and `into_context` its context.
+        unsafe {
+            let managed = Box::from_raw(managed);
+            drop(Box::from_raw(managed.context().cast::<Export>()));
+        }
+    }
+
+    /// The capsule's destructor, which frees a struct no consumer took.
+    ///
+    /// # Safety
+    /// Python calls it once, with a capsule that `into_capsule` made.
+    unsafe extern "C" fn release(capsule: *mut ffi::PyObject) {
+        // SAFETY: a capsule that kept its name still owns the struct it points at.
+        unsafe {
+            if ffi::PyCapsule_IsValid(capsule, Self::NAME.as_ptr()) == 1 {
+                Self::free(ffi::PyCapsule_GetPointer(capsule, Self::NAME.as_ptr()).cast());
+            }
+        }
+    }
+}
+
+impl Exchange for Managed {
+    const NAME: &'static CStr = c"dltensor";
+
+    fn context(&self) -> *mut c_void {
+        self.context
+    }
+}
+
+impl Exchange for Versioned {
+    const NAME: &'static CStr = c"dltensor_versioned";
+
+    fn context(&self) -> *mut c_void {
+        self.context
+    }
+}
+
+/// The strides, in elements, of a C-contiguous tensor of `shape`.
+fn contiguous(shape: &[usize]) -> Vec<i64> {
+    let mut strides = vec![1_i64; shape.len()];
+    for axis in (1..shape.len()).rev() {
+        strides[axis - 1] = strides[axis].saturating_mul(shape[axis].max(1) as i64);
+    }
+    strides
 }
 
 #[repr(C)]
@@ -87,8 +241,7 @@ impl Tensor {
     /// # Safety
     /// `self` points at live exporter memory described by its shape and strides.
     unsafe fn to_host(&self) -> PyResult<super::Tensor> {
-        const CPU: i32 = 1;
-        if self.device[0] != CPU {
+        if self.device[0] != HOST.0 {
             return Err(PyValueError::new_err("from_dlpack requires host memory"));
         }
         if self.lanes != 1 {
@@ -117,18 +270,7 @@ impl Tensor {
         let start = isize::try_from(self.offset)
             .map_err(|_| PyValueError::new_err("invalid dlpack byte offset"))?;
         let width = dtype.size();
-        let contiguous = shape
-            .iter()
-            .rev()
-            .scan(1, |stride, &axis| {
-                let current = *stride;
-                *stride *= axis;
-                Some(current as i64)
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>();
+        let contiguous = contiguous(&shape);
         let strides = if self.strides.is_null() {
             contiguous.as_slice()
         } else {
@@ -195,7 +337,7 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use super::Tensor;
-    use crate::tensor::tests::run;
+    use crate::tensor::tests::{run, run_on_device};
     use pyo3::Python;
     use std::ptr;
 
@@ -348,5 +490,125 @@ host = Tensor.from_dlpack(source)
 assert host.shape == [4, 3]
 np.testing.assert_array_equal(host.numpy(), source)
 ");
+    }
+
+    /// A host tensor's versioned and legacy capsules share its memory, name its dtype and shape, and
+    /// give back its values; `copy=True` exports a copy instead.
+    #[test]
+    fn exports_host_tensors() {
+        run(c"
+class Legacy:
+    def __init__(self, host):
+        self.host = host
+    def __dlpack__(self):
+        return self.host.__dlpack__()
+
+for host in (
+    Tensor([[1, 2, 3], [4, 5, 6]]),
+    Tensor([[1.5, -2.0]], dtype='bfloat16'),
+    Tensor([0.5], dtype='float64'),
+    Tensor([True, False], dtype='bool'),
+    Tensor(7),
+    Tensor.empty([2, 0, 3], dtype='float32'),
+):
+    assert host.__dlpack_device__() == (1, 0)
+    for exporter in (host, Legacy(host)):
+        back = Tensor.from_dlpack(exporter)
+        assert (back.dtype, back.shape) == (host.dtype, host.shape)
+        np.testing.assert_array_equal(back.numpy(), host.numpy())
+
+host = Tensor([1, 2, 3])
+names = [
+    repr(host.__dlpack__(max_version=version)).split()[2]
+    for version in (None, (0, 8), (1, 0), (2, 0))
+]
+assert names == ['\"dltensor\"'] * 2 + ['\"dltensor_versioned\"'] * 2, names
+
+class Fresh:
+    def __dlpack__(self, max_version=None):
+        return host.__dlpack__(max_version=max_version, copy=True)
+
+class Host:
+    def __init__(self, exporter):
+        self.exporter = exporter
+    def __dlpack_device__(self):
+        return (1, 0)
+    def __dlpack__(self, **options):
+        return self.exporter.__dlpack__(max_version=options.get('max_version'))
+
+shared, copied = np.from_dlpack(host), np.from_dlpack(Host(Fresh()))
+host.write(np.array([4, 5, 6], dtype=np.int32).tobytes())
+assert (shared.tolist(), copied.tolist()) == ([4, 5, 6], [1, 2, 3])
+");
+    }
+
+    /// A stream, another device, and a tensor outside host memory are refused, each with why.
+    #[test]
+    fn refuses_exports_off_the_host() {
+        run_on_device(
+            c"
+stored = engine.Tensor.from_bytes('uint8', [2], b'ab')
+host = stored.to_host()
+memory = 'only a Tensor[host.Dram] exports DLPack; call to_host() first'
+for call, kind, reason in (
+    (lambda: host.__dlpack__(stream=1), BufferError, 'host memory takes no DLPack stream'),
+    (
+        lambda: host.__dlpack__(dl_device=(2, 0)),
+        BufferError,
+        'a host tensor exports DLPack only to host memory',
+    ),
+    *(
+        (call, TypeError, memory)
+        for tensor in (stored, host.to_device(device))
+        for call in (tensor.__dlpack__, tensor.__dlpack_device__)
+    ),
+):
+    try:
+        call()
+    except kind as error:
+        assert str(error) == reason, error
+    else:
+        raise AssertionError(reason)
+host.__dlpack__(dl_device=(1, 0), copy=False)
+",
+        );
+    }
+
+    /// Transfers of exported memory are refused while a capsule or its consumer lives, and run once
+    /// either is freed; a copy leaves the tensor free.
+    #[test]
+    fn holds_transfers_until_an_export_ends() {
+        run_on_device(
+            c"
+import numpy as np
+
+host = engine.Tensor([1, 2, 3, 4])
+placed = host.to_device(device)
+
+def refused():
+    for transfer in (lambda: host.to_device(device), lambda: placed.to_host(device, host)):
+        try:
+            transfer()
+        except BufferError:
+            continue
+        return False
+    return True
+
+for version in (None, (1, 0)):
+    capsule = host.__dlpack__(max_version=version)
+    assert refused()
+    del capsule
+    assert not refused()
+array = np.from_dlpack(host)
+assert refused()
+part = array[1:]
+del array
+assert refused() and part.tolist() == [2, 3, 4]
+del part
+assert not refused()
+copied = host.__dlpack__(copy=True)
+assert not refused()
+",
+        );
     }
 }

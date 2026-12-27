@@ -1,24 +1,30 @@
 //! Build model roots from checkpoint configs in [`host::Storage`], load their weight trees into
 //! [`device::Dram`], and run them for a serving framework.
 //!
-//! - A [`Checkpoint`] is a config and tensors by name, given in memory or mapped from a directory;
-//!   a weight tree loads from it onto a device tensor by tensor.
+//! - A [`Checkpoint`] is JSON documents and tensors by name, given in memory or opened from a
+//!   directory, where [`checkpoint::configs`] reads the first without any weight file; a weight
+//!   tree loads from it onto a device tensor by tensor.
 //! - A [`Memory`] is a place and its medium. A [`Tensor`] or model root in [`host::Storage`] reads
 //!   its checkpoint, in [`host::Dram`] is staged for upload, and in [`device::Dram`] runs.
 //! - The `registry` lists every upstream architecture name with the decoders, media encoders, and
-//!   pipelines that implement it. `from_checkpoint` of [`Decoder`], [`CausalLM`], [`Classifier`],
-//!   [`Vision`], [`Audio`] and [`Diffusion`] validates config before any weight
-//!   is read or device opened.
+//!   pipelines that implement it. `new` of [`Decoder`], [`CausalLM`], [`Classifier`], [`Vision`],
+//!   [`Audio`] and [`Diffusion`] validates a checkpoint's documents before any weight is read or
+//!   device opened, and `spec` describes what the root serves.
 //! - The first three share one engine and differ in what a call returns: hidden values, token IDs
 //!   or scores. Each refuses a checkpoint of another.
 //! - `to_device` loads a root's weights onto a device and returns a root whose `forward` calls
 //!   launch compiled device work and return once the runtime accepted it. A component of a
 //!   [`Diffusion`] pipeline instead returns finished values in host memory.
+//! - A [`Tensor`]'s `to_device`, and its `to_host` from a device, return [`Prepared`] work:
+//!   `.await` runs it, `.submit()` starts it and returns [`Submitted`], and
+//!   [`output`](PreparedExt::output) writes it into an existing tensor.
+//! - [`copy`] moves bytes between [`DramBuffer`]s of one device without the host.
 //! - `replace` and `overwrite` update a loaded root's weights from tensors by name, without a
 //!   config.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and plans them, then
 //!   launches on the views the decoder keeps of the cache.
-//! - Every load, transfer and call fails with [`Error`], so one `?` chains them.
+//! - Every load, transfer and call fails with [`Error`], or with a runtime error that `?` converts
+//!   to it, so one `?` chains them.
 //!   [`Error::InvalidInput`] refuses a shape, index, range or option the caller passed, and
 //!   [`Error::Unsupported`] refuses a well-formed request that nothing implements.
 //!   [`Error::Device`] is a failure of the device, [`Error::OutOfMemory`] host memory or an
@@ -35,7 +41,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(unreachable_pub)]
 
-pub(crate) mod checkpoint;
+pub mod checkpoint;
 mod error;
 pub(crate) mod model;
 pub(crate) mod registry;
@@ -43,10 +49,12 @@ pub(crate) mod tensor;
 
 pub use checkpoint::Checkpoint;
 pub use error::Error;
+pub use furiosa_opt_std::runtime::{Prepared, Submitted};
 pub use model::decoder::{Adapter, CausalLM, Classifier, Decoder};
 pub use model::diffusion::Diffusion;
 pub use model::encoder::{Audio, Vision};
 pub use model::{decoder, diffusion, encoder};
 pub use tensor::{
-    DramBuffer, Dtype, HostBuffer, HostMemory, Memory, StorageBuffer, Tensor, device, host,
+    DramBuffer, Dtype, HostBuffer, HostMemory, Memory, PreparedExt, StorageBuffer, Tensor,
+    ToDevice, ToHost, copy, device, host,
 };

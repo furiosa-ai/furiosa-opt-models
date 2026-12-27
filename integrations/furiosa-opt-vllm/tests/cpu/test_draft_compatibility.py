@@ -49,7 +49,7 @@ def test_refuses_different_token_to_id_mappings_before_opening_device(
         pytest.fail("tokenizer mismatch must be refused before opening or loading the draft")
 
     monkeypatch.setattr(engine, "Device", fail_if_loaded)
-    monkeypatch.setattr(engine, "CausalLM", SimpleNamespace(from_checkpoint=fail_if_loaded))
+    monkeypatch.setattr(engine, "CausalLM", fail_if_loaded)
     monkeypatch.setattr(checkpoint, "located", fail_if_loaded)
     placement = engine.Placement([0], range(8))
     device = SimpleNamespace(placement=placement)

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ._native import *  # noqa: F403
-from ._native import Tensor, _checkpoint_from_dir, host
+from ._native import Tensor, checkpoint, host
 from ._native import __all__ as _exports
 
 __all__ = [*_exports, "Checkpoint"]
@@ -17,26 +17,27 @@ diffusion = importlib.import_module(f"{__name__}.diffusion")
 
 @dataclass
 class Checkpoint:
-    """The config and stored tensors of one model or pipeline, as plain data."""
+    """The configs and stored tensors of one model or pipeline, as plain data: each JSON document by
+    its file's path in the checkpoint, such as `config.json`, and each tensor by name.
+    """
 
-    config: dict[str, Any]
+    configs: dict[str, Any]
     tensors: dict[str, Tensor[host.Storage]]
 
     @classmethod
-    def from_dir(cls, path: str | os.PathLike[str]) -> "Checkpoint":
-        """The checkpoint of a model's or a pipeline's directory `path`, its tensors mapped; a model
-        without `config.json` has an empty config.
+    def open(cls, directory: str | os.PathLike[str]) -> "Checkpoint":
+        """The checkpoint of a model's or a pipeline's `directory`: its `checkpoint.configs` and
+        `checkpoint.tensors`.
 
         Raises:
             ValueError: A file is malformed, or two files hold one tensor.
-            OSError: A file cannot be read.
+            OSError: The directory or a file cannot be read.
         """
-        config, tensors = _checkpoint_from_dir(path)
-        return cls(config or {}, tensors)
+        return cls(checkpoint.configs(directory), checkpoint.tensors(directory))
 
     def read(self) -> "Checkpoint":
         """This checkpoint with every tensor copied into host memory, where neither the page cache's
         eviction nor a later change to its files reaches them.
         """
         tensors = {name: tensor.detach() for name, tensor in self.tensors.items()}
-        return Checkpoint(dict(self.config), tensors)
+        return Checkpoint(dict(self.configs), tensors)

@@ -129,7 +129,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
             or server_args.pipeline_config.audio_vae_config.arch_config.sample_rate != 32_000
         ):
             raise ValueError("Furiosa MiniMax H3 requires stereo audio at 32 kHz")
-        stored = engine.Diffusion.from_checkpoint(engine.Checkpoint.from_dir(self.model_path))
+        stored = engine.Diffusion(engine.Checkpoint.open(self.model_path))
         device = engine.Device(self._placement)
         owner = stored.to_device(device)
         self._engine_pipeline = owner

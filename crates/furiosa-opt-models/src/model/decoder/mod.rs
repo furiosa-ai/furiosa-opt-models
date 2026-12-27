@@ -1,12 +1,14 @@
 //! Serve a decoder: each request appends tokens to one sequence in the cache, and a call of several
 //! requests returns the rows they keep once the device accepted its launches.
 //!
-//! - Row `i` of a request is position `p = cached + i`; it writes slot `rows[0][p / B] * B + p % B`
-//!   of the paged cache group and attends to `p + 1` positions, where `B` is the group's block of
-//!   tokens.
+//! - Row `i` of a request is position `p = past + i`; it writes position `p % B` of the block
+//!   `table[p / B]` of its paged cache and attends to `p + 1` positions, where `B` is the cache's
+//!   `block_size`.
 //! - `Batch::new` refuses operands that do not fit their sequences; `Plan::new` plans the call, and
 //!   refuses one its decoder does not serve as unsupported.
-//! - A call borrows the views its decoder keeps of the `Cache`; it reads no token ID on the host.
+//! - A call takes one `Cache` for each `cache::Spec` its limits list, and each request a
+//!   `cache::Table` for each; it borrows the views its decoder keeps of them, and reads no token ID
+//!   on the host.
 //! - `Decoder`, `CausalLM` and `Classifier` each return one output: hidden values, token IDs or
 //!   scores. In `host::Storage` a root validates a checkpoint's config and `Options` without a
 //!   device; `to_host` stages kernel-layout weights in host memory, and `to_device` loads weights
@@ -22,13 +24,13 @@ mod batch;
 pub mod cache;
 mod kinds;
 
-pub use crate::checkpoint::Quantization;
-pub use adapters::{Adapter, SLOTS};
-pub use cache::{Cache, Group, Kind, Pool};
-pub use furiosa_opt_kernels::models::decoder::{RANK, Tiling};
+pub use crate::checkpoint::quantization::Quantization;
+pub use adapters::Adapter;
+pub use cache::Cache;
+pub use furiosa_opt_kernels::models::decoder::Tiling;
 pub use kinds::{CausalLM, Classifier, Decoder};
 
-use adapters::Binding;
+use adapters::{Binding, SLOTS};
 pub(crate) use batch::{Plan, Rows};
 
 use crate::Error;
@@ -41,7 +43,7 @@ use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::decoder::qwen3::{LmHead, fp8};
 use furiosa_opt_kernels::models::decoder::{
     self, BlockIndex, COLUMNS, Columns, Decode, ForCausalLM, ForSequenceClassification, Head,
-    KvHeads, Masks, Rank, States, form, llama,
+    KvHeads, Masks, RANK, Rank, States, form, llama,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::{
@@ -81,10 +83,19 @@ pub struct Limits {
     pub rows: usize,
     /// Multi-row requests per call when adaptive tiling uses separate prompt slots.
     pub prompt_slots: Option<usize>,
-    /// The cache the calls read.
-    pub cache: cache::Spec,
-    /// Adapters a call runs at most; none for a decoder whose projections take no adapter terms.
-    pub adapters: usize,
+    /// The caches the calls take, in order.
+    pub cache: Vec<cache::Spec>,
+    /// What adapters a call may run; none for a decoder whose projections take no adapter terms.
+    pub adapters: Option<AdapterLimits>,
+}
+
+/// What LoRA adapters one call of a decoder may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AdapterLimits {
+    /// Distinct adapters one call runs at most.
+    pub slots: usize,
+    /// The largest rank of an adapter.
+    pub rank: usize,
 }
 
 /// What a call returns of each kept row.
@@ -98,7 +109,7 @@ pub(crate) enum Output {
     Scores,
 }
 
-/// Capabilities and compiled limits of a [`Decoder`], a [`CausalLM`] or a [`Classifier`].
+/// Capabilities and compiled limits of a [`Decoder`] or a [`CausalLM`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -109,6 +120,21 @@ pub struct Spec {
     pub chips: usize,
     pub tiling: Tiling,
     pub limits: Limits,
+}
+
+/// Capabilities and compiled limits of a [`Classifier`]: those of a [`Spec`], and its labels.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassifierSpec {
+    pub architecture: &'static str,
+    pub size: &'static str,
+    pub precision: Dtype,
+    pub kv_cache: Dtype,
+    pub chips: usize,
+    pub tiling: Tiling,
+    pub limits: Limits,
+    /// Labels each kept row is scored on.
+    pub num_labels: usize,
 }
 
 /// Embeddings, BF16 `[count, hidden]`, that `count` appended rows from `offset` take instead of
@@ -153,19 +179,15 @@ pub enum Mask {
     Custom(Tensor),
 }
 
-/// Cached sequence history: previously written token count and per-group cache slots.
-#[derive(Clone, Debug)]
-pub struct History {
-    pub tokens: usize,
-    pub groups: Vec<cache::Slot>,
-}
-
 /// One sequence's slice of a flat [`Batch`].
 #[derive(Clone, Debug)]
 pub struct Sequence {
     /// Tokens the call appends.
     pub len: NonZeroUsize,
-    pub history: History,
+    /// Positions the sequence already holds in the caches.
+    pub past: usize,
+    /// The entries it reads and writes of each cache of the call, in order.
+    pub cache: Vec<cache::Table>,
     pub mask: Mask,
     pub keep: Keep,
     pub adapter: Option<Adapter>,
@@ -341,7 +363,7 @@ where
     fn forward<'a>(
         &'a self,
         device: &'a mut Device,
-        cache: &'a Cache,
+        caches: &'a [&'a Cache],
         batch: &'a Batch,
     ) -> Pin<Box<dyn Future<Output = Result<Tensor, Error>> + Send + 'a>> {
         let DecoderState::Hbm(weights) = &self.state else {
@@ -351,7 +373,10 @@ where
         Box::pin(async move {
             let decoder = weights.check()?;
             let limits = limits::<D::Size>(D::ADAPTERS, tiling);
-            let plan = Plan::new(batch, &limits, cache)?;
+            let plan = Plan::new(batch, &limits, caches)?;
+            let &[cache] = caches else {
+                unreachable!("a planned call holds the one cache its limits list");
+            };
             let mut blocks = cache.lend(|layers| {
                 let layers = (layers.iter())
                     .map(|layer| layer.alias(..).map_err(cache::device_error))
@@ -506,85 +531,107 @@ fn score_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usize)>
     Ok(None)
 }
 
-/// The label count a root holds: `usize` for one with a score head, `()` for any other.
-trait Labels: Copy {
-    /// The count that `source`, whose weights lie under `scope`, gives.
-    fn read(source: View<'_>, scope: &str) -> Result<Self, Error>;
-
-    /// The count once `updates` replaced weights: this one unless they hold a score head.
-    fn replaced(self, updates: View<'_>, scope: &str) -> Result<Self, Error>;
-}
-
-impl Labels for () {
-    fn read(_: View<'_>, _: &str) -> Result<Self, Error> {
-        Ok(())
-    }
-
-    fn replaced(self, _: View<'_>, _: &str) -> Result<Self, Error> {
-        Ok(())
-    }
-}
-
-impl Labels for usize {
-    fn read(source: View<'_>, scope: &str) -> Result<Self, Error> {
-        let config = source.config();
-        let (name, count) = match explicit_labels(source, scope)? {
-            Some(found) => found,
-            None => match config.get("num_labels") {
+/// The label count of a score head: the rows its tokens or weights select, else the one `source`'s
+/// config declares.
+fn labels(source: View<'_>, scope: &str) -> Result<usize, Error> {
+    let config = source.config();
+    let (name, count) = match explicit_labels(source, scope)? {
+        Some(found) => found,
+        None => match config.get("num_labels") {
+            Some(value) if !value.is_null() => {
+                let count = value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| Error::InvalidData {
+                        name: "config.json:num_labels".into(),
+                        reason: format!("{value} is no label count"),
+                    })?;
+                ("config.json:num_labels".into(), count)
+            }
+            _ => match config.get("id2label") {
                 Some(value) if !value.is_null() => {
-                    let count = value
-                        .as_u64()
-                        .and_then(|n| usize::try_from(n).ok())
-                        .ok_or_else(|| Error::InvalidData {
-                            name: "config.json:num_labels".into(),
-                            reason: format!("{value} is no label count"),
-                        })?;
-                    ("config.json:num_labels".into(), count)
+                    let count = value.as_object().map(serde_json::Map::len).ok_or_else(|| {
+                        Error::InvalidData {
+                            name: "config.json:id2label".into(),
+                            reason: format!("{value} is no label map"),
+                        }
+                    })?;
+                    ("config.json:id2label".into(), count)
                 }
-                _ => match config.get("id2label") {
-                    Some(value) if !value.is_null() => {
-                        let count =
-                            value.as_object().map(serde_json::Map::len).ok_or_else(|| {
-                                Error::InvalidData {
-                                    name: "config.json:id2label".into(),
-                                    reason: format!("{value} is no label map"),
-                                }
-                            })?;
-                        ("config.json:id2label".into(), count)
-                    }
-                    _ => ("config.json:num_labels".into(), 2),
-                },
+                _ => ("config.json:num_labels".into(), 2),
             },
-        };
-        checked_labels(&name, count)
+        },
+    };
+    checked_labels(&name, count)
+}
+
+/// What a root describes itself by: [`Spec`], or [`ClassifierSpec`] for one with a score head.
+trait Describe: Clone {
+    /// The description of the model `spec` that `source`, whose weights lie under `scope`, holds.
+    fn describe(spec: Spec, source: View<'_>, scope: &str) -> Result<Self, Error>;
+
+    /// The description once `updates` replaced weights: this one unless they hold a score head.
+    fn replaced(&self, updates: View<'_>, scope: &str) -> Result<Self, Error>;
+}
+
+impl Describe for Spec {
+    fn describe(spec: Spec, _: View<'_>, _: &str) -> Result<Self, Error> {
+        Ok(spec)
     }
 
-    fn replaced(self, updates: View<'_>, scope: &str) -> Result<Self, Error> {
-        match score_labels(updates, scope)? {
-            Some((name, count)) => checked_labels(&name, count),
-            None => Ok(self),
-        }
+    fn replaced(&self, _: View<'_>, _: &str) -> Result<Self, Error> {
+        Ok(self.clone())
+    }
+}
+
+impl Describe for ClassifierSpec {
+    fn describe(spec: Spec, source: View<'_>, scope: &str) -> Result<Self, Error> {
+        let Spec {
+            architecture,
+            size,
+            precision,
+            kv_cache,
+            chips,
+            tiling,
+            limits,
+        } = spec;
+        Ok(Self {
+            architecture,
+            size,
+            precision,
+            kv_cache,
+            chips,
+            tiling,
+            limits,
+            num_labels: labels(source, scope)?,
+        })
+    }
+
+    fn replaced(&self, updates: View<'_>, scope: &str) -> Result<Self, Error> {
+        let num_labels = match score_labels(updates, scope)? {
+            Some((name, count)) => checked_labels(&name, count)?,
+            None => self.num_labels,
+        };
+        Ok(Self {
+            num_labels,
+            ..self.clone()
+        })
     }
 }
 
 /// The implementation that serves a checkpoint, its weights in memory `M`. Each public root wraps
 /// one whose calls return that root's [`Output`].
-struct Served<M, L> {
+struct Served<M, S> {
     scope: &'static str,
-    spec: Spec,
-    labels: L,
+    spec: S,
     backend: Box<dyn ErasedDecoder>,
     _memory: PhantomData<M>,
 }
 
-impl<L: Labels> Served<host::Storage, L> {
+impl<S: Describe> Served<host::Storage, S> {
     /// The implementation `checkpoint`'s config and `options` select, refused unless its calls
     /// return `expected`; reads no weights and requires no device.
-    fn from_checkpoint(
-        checkpoint: &Checkpoint,
-        options: Options,
-        expected: Output,
-    ) -> Result<Self, Error> {
+    fn new(checkpoint: &Checkpoint, options: Options, expected: Output) -> Result<Self, Error> {
         let asked = options.chips.map(registry::non_zero_chips).transpose()?;
         let named = options
             .architecture
@@ -642,7 +689,6 @@ impl<L: Labels> Served<host::Storage, L> {
                     reason: format!("checkpoint does not serve {served}"),
                 });
             }
-            let labels = L::read(source, scope)?;
             let spec = Spec {
                 architecture,
                 size: implementation.size(),
@@ -654,71 +700,69 @@ impl<L: Labels> Served<host::Storage, L> {
             };
             Ok(Self {
                 scope,
-                spec,
-                labels,
+                spec: S::describe(spec, source, scope)?,
                 backend,
                 _memory: PhantomData,
             })
         })
     }
 
-    fn to_host(&self) -> Result<Served<host::Dram, L>, Error> {
+    fn to_host(&self) -> Result<Served<host::Dram, S>, Error> {
         Ok(self.with_backend(self.backend.to_host(None)?))
     }
 
-    fn to_device(&self, device: &mut Device) -> Result<Served<device::Dram, L>, Error> {
+    fn to_device(&self, device: &mut Device) -> Result<Served<device::Dram, S>, Error> {
         Ok(self.with_backend(self.backend.to_device(device)?))
     }
 }
 
-impl<M, L: Labels> Served<M, L> {
-    fn with_backend<N>(&self, backend: Box<dyn ErasedDecoder>) -> Served<N, L> {
+impl<M, S: Describe> Served<M, S> {
+    fn with_backend<N>(&self, backend: Box<dyn ErasedDecoder>) -> Served<N, S> {
         Served {
             scope: self.scope,
             spec: self.spec.clone(),
-            labels: self.labels,
             backend,
             _memory: PhantomData,
         }
     }
 }
 
-impl<L: Labels> Served<host::Dram, L> {
-    fn to_device(&self, device: &mut Device) -> Result<Served<device::Dram, L>, Error> {
+impl<S: Describe> Served<host::Dram, S> {
+    fn to_device(&self, device: &mut Device) -> Result<Served<device::Dram, S>, Error> {
         Ok(self.with_backend(self.backend.to_device(device)?))
     }
 
     fn replace(&self, updates: View<'_>) -> Result<Self, Error> {
-        let labels = self.labels.replaced(updates, self.scope)?;
+        let spec = self.spec.replaced(updates, self.scope)?;
         let mut next = self.with_backend(self.backend.replace(None, updates)?);
-        next.labels = labels;
+        next.spec = spec;
         Ok(next)
     }
 
     fn overwrite(&mut self, updates: View<'_>) -> Result<(), Error> {
-        let labels = self.labels.replaced(updates, self.scope)?;
+        let spec = self.spec.replaced(updates, self.scope)?;
         self.backend.overwrite(None, updates)?;
-        self.labels = labels;
+        self.spec = spec;
         Ok(())
     }
 }
 
-impl<L: Labels> Served<device::Dram, L> {
-    fn to_host(&self, device: &mut Device) -> Result<Served<host::Dram, L>, Error> {
+impl<S: Describe> Served<device::Dram, S> {
+    fn to_host(&self, device: &mut Device) -> Result<Served<host::Dram, S>, Error> {
         Ok(self.with_backend(self.backend.to_host(Some(device))?))
     }
 
     fn replace(&self, device: &mut Device, updates: View<'_>) -> Result<Self, Error> {
-        let labels = self.labels.replaced(updates, self.scope)?;
+        let spec = self.spec.replaced(updates, self.scope)?;
         let mut next = self.with_backend(self.backend.replace(Some(device), updates)?);
-        next.labels = labels;
+        next.spec = spec;
         Ok(next)
     }
 
     fn overwrite(&mut self, device: &mut Device, updates: View<'_>) -> Result<(), Error> {
-        let labels = self.labels.replaced(updates, self.scope)?;
+        let spec = self.spec.replaced(updates, self.scope)?;
         self.backend.overwrite(Some(device), updates)?;
-        self.labels = labels;
+        self.spec = spec;
         Ok(())
     }
 }
@@ -953,7 +997,7 @@ where
     const ADAPTERS: usize = SLOTS;
 
     fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
-        Adapter::<host::Storage>::from_checkpoint::<decoder::Adapter<S, Hbm>>(checkpoint)
+        Adapter::<host::Storage>::stored::<decoder::Adapter<S, Hbm>>(checkpoint)
     }
 
     fn states<'t>(
@@ -1063,7 +1107,9 @@ where
                 >(device, &reads, 0)
                 .await?;
         let mut views = views.into_iter();
-        let mut next = || (views.next()).ok_or_else(|| io::Error::other("a read array is missing"));
+        let mut next = || -> io::Result<_> {
+            Ok((views.next()).unwrap_or_else(|| unreachable!("a view for each read array")))
+        };
         let operands: decoder::Operands<R::Size> = key_value::Operands {
             batch: key_value::Batch {
                 positions: alias(&next()?, ..)?,
@@ -1108,7 +1154,7 @@ where
 }
 
 /// What a launch of the size `S` holds, its rows tiled as `tiling` says: the context its size is
-/// compiled for, one paged group of every layer's blocks, `adapters` adapters, and the launch's
+/// compiled for, one paged cache of every layer's blocks, `adapters` adapters, and the launch's
 /// rows; a fixed tiling attends every row as a work item, so it holds the size's call rows, which
 /// its items hold over the whole context.
 fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Limits {
@@ -1123,19 +1169,16 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             Tiling::Adaptive => Some(S::Sequences::SIZE),
             Tiling::Fixed => None,
         },
-        cache: cache::Spec {
-            pools: vec![Pool {
-                block: Block::SIZE,
-                bytes: CacheBlocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
-            }],
-            groups: vec![Group {
-                pool: 0,
-                layers: 0..S::LAYERS,
-                kind: Kind::Paged,
-                window: cache::Window::Full,
-            }],
-        },
-        adapters,
+        cache: vec![cache::Spec::Paged {
+            layers: (0..S::LAYERS).collect(),
+            block_size: Block::SIZE,
+            block_bytes: CacheBlocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
+            window: cache::Window::Full,
+        }],
+        adapters: (adapters > 0).then_some(AdapterLimits {
+            slots: adapters,
+            rank: RANK,
+        }),
     }
 }
 
@@ -1174,6 +1217,12 @@ mod tests {
     use furiosa_opt_kernels::models::decoder::qwen3;
     use furiosa_opt_std::prelude::Topology;
 
+    /// The adapters a call of a dense BF16 decoder may run.
+    const ADAPTED: Option<AdapterLimits> = Some(AdapterLimits {
+        slots: SLOTS,
+        rank: RANK,
+    });
+
     /// A launch of Qwen3-4B admits and plans a call past the 40960 positions a Qwen3 checkpoint
     /// declares, up to the context its size is compiled for: decode rows and a prompt that end at
     /// its last position, under a fixed tiling as many as the launch admits.
@@ -1191,10 +1240,8 @@ mod tests {
                 .collect();
             Sequence {
                 len: NonZeroUsize::new(rows).unwrap(),
-                history: History {
-                    tokens: cached,
-                    groups: vec![cache::Slot::Paged(blocks)],
-                },
+                past: cached,
+                cache: vec![cache::Table::Paged(blocks)],
                 mask: Mask::Causal,
                 keep: Keep::Last,
                 adapter: None,
@@ -1206,7 +1253,7 @@ mod tests {
             assert!(context > 40960, "{tiling:?}: {context} positions");
             // The rows every row of which the items hold over the whole context.
             let rows = limits.rows.min(<S as Decode>::Rows::SIZE);
-            let cache = Cache::new(&device, &limits.cache, 2 + rows)?;
+            let cache = Cache::new(&device, &limits.cache[0], 2 + rows)?;
             let mut sequences = vec![sequence(rows / 2, context, 0)];
             for row in 0..rows / 2 {
                 sequences.push(sequence(1, context, 2 + row));
@@ -1216,7 +1263,7 @@ mod tests {
                 .map_err(Error::device("decoder"))?;
             let input = Input::Ids(Tensor::<device::Dram>::new(ids, vec![total], Dtype::I32)?);
             let batch = Batch::new(input, Position::Sequential, sequences)?;
-            let planned = Plan::<Infallible>::new(&batch, &limits, &cache)?;
+            let planned = Plan::<Infallible>::new(&batch, &limits, &[&cache])?;
             planned.operands::<
                 decoder::Capacity<S>,
                 <S as Decode>::Reach,
@@ -1236,44 +1283,55 @@ mod tests {
     #[test]
     fn constructs_stateless_decoder_without_a_device() {
         let checkpoint = Checkpoint {
-            config: serde_json::json!({
-                "architectures": ["Qwen3ForCausalLM"],
-                "hidden_size": 1024,
-                "intermediate_size": 3072,
-                "num_hidden_layers": 28,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 8,
-                "head_dim": 128,
-                "vocab_size": 151936,
-                "rms_norm_eps": 1e-6,
-                "max_position_embeddings": 40960,
-                "rope_scaling": null,
-                "rope_theta": 1000000,
-                "tie_word_embeddings": true,
-                "use_sliding_window": false,
-                "attention_bias": false,
-            }),
+            configs: [(
+                "config.json".into(),
+                serde_json::json!({
+                    "architectures": ["Qwen3ForCausalLM"],
+                    "hidden_size": 1024,
+                    "intermediate_size": 3072,
+                    "num_hidden_layers": 28,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "vocab_size": 151936,
+                    "rms_norm_eps": 1e-6,
+                    "max_position_embeddings": 40960,
+                    "rope_scaling": null,
+                    "rope_theta": 1000000,
+                    "tie_word_embeddings": true,
+                    "use_sliding_window": false,
+                    "attention_bias": false,
+                }),
+            )]
+            .into(),
             ..Default::default()
         };
 
-        let decoder =
-            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new()).unwrap();
+        let decoder = CausalLM::<host::Storage>::new(&checkpoint, Options::new()).unwrap();
         assert_eq!(decoder.spec().architecture, "Qwen3ForCausalLM");
         assert_eq!(decoder.spec().size, "0.6B");
         assert_eq!(decoder.spec().precision, Dtype::Bf16);
         assert_eq!(decoder.spec().kv_cache, Dtype::Bf16);
         assert_eq!(decoder.spec().chips, 1);
         assert_eq!(decoder.spec().tiling, Tiling::Adaptive);
-        assert_eq!(decoder.spec().limits.adapters, SLOTS);
-        assert_eq!(decoder.spec().limits.cache.groups[0].layers, 0..28);
+        assert_eq!(decoder.spec().limits.adapters, ADAPTED);
+        let [cache] = decoder.spec().limits.cache.as_slice() else {
+            panic!("a dense decoder lists one cache");
+        };
+        assert!(matches!(cache, cache::Spec::Paged { .. }));
+        assert!(cache.layers().iter().copied().eq(0..28));
 
         let peft = Checkpoint {
-            config: serde_json::json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8}),
+            configs: [(
+                "adapter_config.json".into(),
+                serde_json::json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8}),
+            )]
+            .into(),
             ..Default::default()
         };
         assert!(decoder.adapter(&peft).is_ok());
 
-        let quantized = CausalLM::<host::Storage>::from_checkpoint(
+        let quantized = CausalLM::<host::Storage>::new(
             &checkpoint,
             Options::new()
                 .quantization(Quantization::Fp8PerTensor)
@@ -1282,33 +1340,33 @@ mod tests {
         .unwrap();
         assert_eq!(quantized.spec().precision, Dtype::F8E4M3);
         assert_eq!(quantized.spec().tiling, Tiling::Fixed);
-        assert_eq!(quantized.spec().limits.adapters, 0);
+        assert_eq!(quantized.spec().limits.adapters, None);
         assert!(matches!(
             quantized.adapter(&peft),
             Err(Error::Unsupported { name, .. }) if name == "adapters"
         ));
 
         assert!(matches!(
-            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new().chips(0)),
+            CausalLM::<host::Storage>::new(&checkpoint, Options::new().chips(0)),
             Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
         ));
         assert!(matches!(
-            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new().chips(2)),
+            CausalLM::<host::Storage>::new(&checkpoint, Options::new().chips(2)),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            CausalLM::<host::Storage>::from_checkpoint(
+            CausalLM::<host::Storage>::new(
                 &checkpoint,
                 Options::new().kv_cache(Dtype::F8E4M3)
             ),
             Err(Error::Unsupported { name, .. }) if name == "kv_cache"
         ));
         assert!(matches!(
-            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new().layers(0..4)),
+            CausalLM::<host::Storage>::new(&checkpoint, Options::new().layers(0..4)),
             Err(Error::Unsupported { name, .. }) if name == "layers"
         ));
         assert!(matches!(
-            CausalLM::<host::Storage>::from_checkpoint(
+            CausalLM::<host::Storage>::new(
                 &checkpoint,
                 Options::new()
                     .quantization(Quantization::Fp8PerChannel)
@@ -1322,41 +1380,44 @@ mod tests {
     #[test]
     fn reports_decoder_spec() {
         let checkpoint = Checkpoint {
-            config: serde_json::json!({
-                "architectures": ["Qwen3ForCausalLM"],
-                "hidden_size": 1024,
-                "intermediate_size": 3072,
-                "num_hidden_layers": 28,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 8,
-                "head_dim": 128,
-                "vocab_size": 151936,
-                "rms_norm_eps": 1e-6,
-                "max_position_embeddings": 40960,
-                "rope_scaling": null,
-                "rope_theta": 1000000,
-                "tie_word_embeddings": true,
-                "use_sliding_window": false,
-                "attention_bias": false,
-            }),
+            configs: [(
+                "config.json".into(),
+                serde_json::json!({
+                    "architectures": ["Qwen3ForCausalLM"],
+                    "hidden_size": 1024,
+                    "intermediate_size": 3072,
+                    "num_hidden_layers": 28,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "vocab_size": 151936,
+                    "rms_norm_eps": 1e-6,
+                    "max_position_embeddings": 40960,
+                    "rope_scaling": null,
+                    "rope_theta": 1000000,
+                    "tie_word_embeddings": true,
+                    "use_sliding_window": false,
+                    "attention_bias": false,
+                }),
+            )]
+            .into(),
             ..Default::default()
         };
 
-        let decoder =
-            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new()).unwrap();
+        let decoder = CausalLM::<host::Storage>::new(&checkpoint, Options::new()).unwrap();
         let spec = decoder.spec();
         assert_eq!(spec.chips, 1);
-        assert_eq!(spec.limits.adapters, SLOTS);
+        assert_eq!(spec.limits.adapters, ADAPTED);
         assert!(spec.limits.prompt_slots.is_some());
 
-        let fixed = CausalLM::<host::Storage>::from_checkpoint(
+        let fixed = CausalLM::<host::Storage>::new(
             &checkpoint,
             Options::new()
                 .quantization(Quantization::Fp8PerTensor)
                 .batch_invariant(),
         )
         .unwrap();
-        assert_eq!(fixed.spec().limits.adapters, 0);
+        assert_eq!(fixed.spec().limits.adapters, None);
         assert_eq!(fixed.spec().limits.prompt_slots, None);
     }
 
@@ -1401,7 +1462,7 @@ mod tests {
             fn forward<'a>(
                 &'a self,
                 _: &'a mut Device,
-                _: &'a Cache,
+                _: &'a [&'a Cache],
                 _: &'a Batch,
             ) -> Pin<Box<dyn Future<Output = Result<Tensor, Error>> + Send + 'a>> {
                 unreachable!("no call is launched")
@@ -1409,9 +1470,9 @@ mod tests {
         }
 
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let mut decoder = Served::<device::Dram, usize> {
+        let mut decoder = Served::<device::Dram, ClassifierSpec> {
             scope: "",
-            spec: Spec {
+            spec: ClassifierSpec {
                 architecture: "Qwen3ForSequenceClassification",
                 size: "8B",
                 precision: Dtype::Bf16,
@@ -1419,8 +1480,8 @@ mod tests {
                 chips: 1,
                 tiling: Tiling::Adaptive,
                 limits: Untouched.limits(),
+                num_labels: 2,
             },
-            labels: 2,
             backend: Box::new(Untouched),
             _memory: PhantomData,
         };
@@ -1431,7 +1492,7 @@ mod tests {
             decoder.overwrite(&mut device, View::from_tensors(&updates)),
             Err(Error::Unsupported { name, .. }) if name == "score.weight"
         ));
-        assert_eq!(decoder.labels, 2);
+        assert_eq!(decoder.spec.num_labels, 2);
     }
 
     axes![Width = 8];
@@ -1577,10 +1638,8 @@ mod tests {
         let adapter = Adapter::new(42u32);
         let sequence = Sequence {
             len: NonZeroUsize::new(2).unwrap(),
-            history: History {
-                tokens: 16,
-                groups: vec![cache::Slot::Paged(vec![0, 1])],
-            },
+            past: 16,
+            cache: vec![cache::Table::Paged(vec![0, 1])],
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter: Some(adapter.clone()),
@@ -1593,7 +1652,7 @@ mod tests {
         let cloned_batch = batch.clone();
         assert_eq!(cloned_batch.sequences.len(), 2);
         assert_eq!(cloned_batch.sequences[0].len.get(), 2);
-        assert_eq!(cloned_batch.sequences[0].history.tokens, 16);
+        assert_eq!(cloned_batch.sequences[0].past, 16);
         assert_eq!(
             *cloned_batch.sequences[0]
                 .adapter
@@ -1607,43 +1666,35 @@ mod tests {
 
     /// Flat batch planning deduplicates shared adapters into unique slots and refuses more than
     /// `SLOTS` distinct adapters before any launch.
-    #[test]
-    fn plans_batch_and_deduplicates_adapters() -> Result<(), Error> {
+    #[tokio::test]
+    async fn plans_batch_and_deduplicates_adapters() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let limits = Limits {
             window: 64,
             rows: 16,
             prompt_slots: None,
-            cache: cache::Spec {
-                pools: vec![Pool {
-                    block: 16,
-                    bytes: 64,
-                }],
-                groups: vec![Group {
-                    pool: 0,
-                    layers: 0..1,
-                    kind: Kind::Paged,
-                    window: cache::Window::Full,
-                }],
-            },
-            adapters: SLOTS,
+            cache: vec![cache::Spec::Paged {
+                layers: vec![0],
+                block_size: 16,
+                block_bytes: 64,
+                window: cache::Window::Full,
+            }],
+            adapters: ADAPTED,
         };
-        let cache = Cache::new(&device, &limits.cache, 4)?;
+        let cache = Cache::new(&device, &limits.cache[0], 4)?;
         let host_ids = Tensor::<host::Dram>::new(
             crate::HostBuffer::new(HostBuffer::from(vec![0u8; 24])),
             vec![6],
             Dtype::I32,
         )?;
-        let hbm_ids = host_ids.to_device(&mut device)?;
+        let hbm_ids = host_ids.to_device(&mut device).await?;
         let a1 = Adapter::new(1u32);
         let a2 = Adapter::new(2u32);
         let a3 = Adapter::new(3u32);
         let seq = |len: usize, block: u32, adapter: Option<Adapter>| Sequence {
             len: NonZeroUsize::new(len).unwrap(),
-            history: History {
-                tokens: 0,
-                groups: vec![cache::Slot::Paged(vec![block])],
-            },
+            past: 0,
+            cache: vec![cache::Table::Paged(vec![block])],
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter,
@@ -1658,7 +1709,7 @@ mod tests {
                 seq(3, 2, Some(a1.clone())),
             ],
         )?;
-        let planned = Plan::<u32>::new(&shared, &limits, &cache)?;
+        let planned = Plan::<u32>::new(&shared, &limits, &[&cache])?;
         assert_eq!(planned.adapters().unwrap().held(), [&1u32, &2u32]);
         assert_eq!(planned.kept(), [2, 0, 5]);
 
@@ -1671,14 +1722,14 @@ mod tests {
                 seq(2, 2, Some(a3)),
             ],
         )?;
-        let error = Plan::<u32>::new(&too_many, &limits, &cache)
+        let error = Plan::<u32>::new(&too_many, &limits, &[&cache])
             .err()
             .expect("more than SLOTS distinct adapters must fail");
         assert!(matches!(error, Error::InvalidInput(_)), "{error}");
         Ok(())
     }
 
-    /// Planning refuses well-formed batches whose input, mask or cache slot the decoder does not
+    /// Planning refuses well-formed batches whose input, mask or cache table the decoder does not
     /// serve, before any launch.
     #[test]
     fn refuses_unserved_batches() -> Result<(), Error> {
@@ -1687,40 +1738,31 @@ mod tests {
             window: 64,
             rows: 16,
             prompt_slots: None,
-            cache: cache::Spec {
-                pools: vec![Pool {
-                    block: 16,
-                    bytes: 64,
-                }],
-                groups: vec![Group {
-                    pool: 0,
-                    layers: 0..1,
-                    kind: Kind::Paged,
-                    window: cache::Window::Full,
-                }],
-            },
-            adapters: 0,
+            cache: vec![cache::Spec::Paged {
+                layers: vec![0],
+                block_size: 16,
+                block_bytes: 64,
+                window: cache::Window::Full,
+            }],
+            adapters: None,
         };
-        let cache = Cache::new(&device, &limits.cache, 4)?;
+        let cache = Cache::new(&device, &limits.cache[0], 4)?;
         let hbm = |bytes: usize, shape: Vec<usize>, dtype: Dtype| {
             let buffer = HbmBuffer::alloc(&device, bytes).map_err(Error::device("decoder"))?;
             Tensor::<device::Dram>::new(buffer, shape, dtype)
         };
-        let seq = |mask: Mask, slot: cache::Slot| Sequence {
+        let seq = |mask: Mask, table: cache::Table| Sequence {
             len: NonZeroUsize::new(2).unwrap(),
-            history: History {
-                tokens: 4,
-                groups: vec![slot],
-            },
+            past: 4,
+            cache: vec![table],
             mask,
             keep: Keep::All,
             adapter: None,
         };
-        let paged = || cache::Slot::Paged(vec![0]);
-        let recurrent = cache::Slot::Recurrent {
-            id: 0,
-            restore: None,
-            save: None,
+        let paged = || cache::Table::Paged(vec![0]);
+        let recurrent = cache::Table::Recurrent {
+            read: Some(0),
+            write: vec![0],
         };
         let ids = Input::Ids(hbm(8, vec![2], Dtype::I32)?);
         let embeddings = Input::Embeddings(hbm(64, vec![2, 16], Dtype::Bf16)?);
@@ -1743,11 +1785,11 @@ mod tests {
             (
                 ids,
                 seq(Mask::Causal, recurrent),
-                "only paged cache slots are served",
+                "only paged cache tables are served",
             ),
         ] {
             let batch = Batch::new(input, Position::Sequential, vec![sequence])?;
-            let refused = Plan::<()>::new(&batch, &limits, &cache).err();
+            let refused = Plan::<()>::new(&batch, &limits, &[&cache]).err();
             assert!(
                 matches!(&refused, Some(Error::Unsupported { reason: found, .. }) if found == reason),
                 "{reason}: {refused:?}"

@@ -2,6 +2,7 @@
 
 Diffusion support uses each framework's native API, and furiosa-opt-models runs supported model computation on RNGD.
 The plugin adapts component calls; the serving framework keeps its Python and HTTP request/response APIs.
+To run a pipeline's components without a framework, see [Diffusion pipelines](../reference/python.md#diffusion-pipelines).
 
 ## Framework integrations
 
@@ -122,7 +123,7 @@ Extra encoder chips and separate resident text stages are also outside scope.
 
 SGLang refuses multiple workers, request batching, framework compilation, ComfyUI execution, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. furiosa-opt-models serializes active inference on its one H3 pipeline.
 vLLM-Omni refuses sleep/wake, framework weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
-furiosa-opt-models refuses KV-cache options, batch-invariant attention tiling, and partial-layer loading.
+furiosa-opt-models refuses still-image decoding (`VideoTarget.Image`), KV-cache options, batch-invariant attention tiling, and partial-layer loading.
 Lifecycle support in other models does not establish H3 support.
 
 ### Tests

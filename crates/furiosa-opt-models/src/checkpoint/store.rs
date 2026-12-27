@@ -1,15 +1,13 @@
-//! A checkpoint: a config and tensors by name, mapped from a model's or a pipeline's files or given
-//! in memory.
+//! A checkpoint: its JSON documents by file and its tensors by name, mapped from a model's or a
+//! pipeline's files or given in memory.
 //!
-//! - A model's folder holds the files its `model.safetensors.index.json` names, else its
-//!   `.safetensors` files, and `config.json`.
-//! - A pipeline's folder holds `model_index.json` and a folder per component, nested or not: a
-//!   tensor's name is its folder's path, dotted, then its own (`video_vae.source.decoder..`), and
-//!   the config is `model_index.json` with each folder's `config.json` at the folder's path.
-//! - What a load reads of other files lies in the config too, under keys no published config has:
-//!   `_model_index`, a pipeline's `model_index.json` before folders' configs replaced its entries;
-//!   `_metadata` at a folder's path, its `metadata.json`; and `classifier_token_ids`, the IDs
-//!   `tokenizer.json` gives the tokens of `classifier_from_token`.
+//! - [`configs`] reads documents under the names a Hugging Face repository gives their files, as
+//!   they are, and opens no weight file; [`tensors`] maps weights and reads no config.
+//! - A model's folder holds `config.json` or `adapter_config.json`, `tokenizer.json`, and the files
+//!   its `model.safetensors.index.json` names, else its `.safetensors` files.
+//! - A pipeline's folder holds `model_index.json` and a folder per component, nested or not, each
+//!   with its `config.json`, `metadata.json` and weights: a tensor's name is its folder's path,
+//!   dotted, then its own (`video_vae.source.decoder..`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -25,163 +23,188 @@ use serde_json::Value;
 use crate::Error;
 use crate::tensor::{Dtype, Tensor, host};
 
-/// The config and stored tensors of one model or pipeline, as plain data.
+/// The document that makes a folder a pipeline's.
+const PIPELINE: &str = "model_index.json";
+
+/// The configs and stored tensors of one model or pipeline, as plain data.
 #[derive(Clone, Default)]
 pub struct Checkpoint {
-    /// The parsed config, null when there is none.
-    pub config: Value,
+    /// Each JSON document by its file's path in the checkpoint, such as `config.json` or
+    /// `transformer/config.json`.
+    pub configs: BTreeMap<String, Value>,
     pub tensors: BTreeMap<String, Tensor<host::Storage>>,
 }
 
-/// Counts the tensors, which run to thousands.
+/// Names the documents and counts the tensors, which run to thousands.
 impl fmt::Debug for Checkpoint {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Checkpoint")
+            .field("configs", &self.configs.keys())
             .field("tensors", &self.tensors.len())
             .finish_non_exhaustive()
     }
 }
 
 impl Checkpoint {
-    /// The checkpoint of a model's or a pipeline's directory `dir`, its tensors mapped. A name in
-    /// two files is refused; a model without `config.json` has a null config.
-    pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::open(dir.as_ref()).map_err(Error::from)
-    }
-
-    fn open(directory: &Path) -> io::Result<Self> {
-        fn folders(root: &Path, relative: &Path) -> io::Result<Vec<PathBuf>> {
-            let mut entries = fs::read_dir(root.join(relative))?
-                .map(|entry| Ok(relative.join(entry?.file_name())))
-                .collect::<io::Result<Vec<PathBuf>>>()?;
-            entries.sort();
-            let hidden = |path: &PathBuf| {
-                path.file_name()
-                    .map(|name| name.as_encoded_bytes().starts_with(b"."))
-            };
-            entries.retain(|path| root.join(path).is_dir() && hidden(path) == Some(false));
-            let nested = entries.into_iter().map(|folder| {
-                let below = folders(root, &folder)?;
-                Ok([vec![folder], below].concat())
-            });
-            Ok(nested.collect::<io::Result<Vec<_>>>()?.concat())
-        }
-        let invalid = |path: &Path, error: String| {
-            let error = format!("{}: {error}", path.display());
-            io::Error::new(io::ErrorKind::InvalidData, error)
-        };
-        let parse = |path: &Path| match fs::read(path) {
-            Ok(bytes) => parse_json(&bytes)
-                .map(Some)
-                .map_err(|error| invalid(path, error.to_string())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        };
-        let index = directory.join("model_index.json");
-        let pipeline = parse(&index)?;
-        let folders = match &pipeline {
-            Some(_) => folders(directory, Path::new(""))?,
-            None => vec![PathBuf::new()],
-        };
-        let segments = |folder: &Path| {
-            let segments: Option<Vec<String>> =
-                folder.iter().map(|s| Some(s.to_str()?.into())).collect();
-            segments.ok_or_else(|| invalid(&directory.join(folder), "a name not in UTF-8".into()))
-        };
-        let mut tensors = BTreeMap::new();
-        for folder in &folders {
-            let place = directory.join(folder);
-            let prefix: String = segments(folder)?.into_iter().map(|s| s + ".").collect();
-            // A hub snapshot may also hold the indexed weights under another layout, which
-            // Transformers does not read (`consolidated.safetensors`).
-            let index = place.join("model.safetensors.index.json");
-            let mut files: Vec<_> = match parse(&index)? {
-                Some(document) => {
-                    let shards = document["weight_map"].as_object().ok_or_else(|| {
-                        invalid(&index, "holds no weight_map of names to files".into())
-                    })?;
-                    let named = shards.values().map(|file| {
-                        file.as_str()
-                            .map(|file| place.join(file))
-                            .ok_or_else(|| invalid(&index, format!("{file} is no file name")))
-                    });
-                    let named: io::Result<BTreeSet<_>> = named.collect();
-                    named?.into_iter().collect()
-                }
-                None => fs::read_dir(&place)?
-                    .map(|entry| Ok(entry?.path()))
-                    .filter(|path| {
-                        path.as_ref()
-                            .is_ok_and(|path| path.extension().is_some_and(|e| e == "safetensors"))
-                    })
-                    .collect::<io::Result<_>>()?,
-            };
-            files.sort();
-            for path in files {
-                let named = |error: io::Error| match error.kind() {
-                    io::ErrorKind::InvalidData => invalid(&path, error.to_string()),
-                    _ => error,
-                };
-                for (name, stored) in map_tensors(&path).map_err(named)? {
-                    let name = format!("{prefix}{name}");
-                    if tensors.insert(name.clone(), stored).is_some() {
-                        return Err(invalid(&path, format!("{name} is in another file too")));
-                    }
-                }
-            }
-        }
-        let mut config = match &pipeline {
-            None => parse(&directory.join("config.json"))?.unwrap_or_default(),
-            Some(declared) => {
-                let mut document = declared.clone();
-                *entry(&mut document, &["_model_index".to_owned()])
-                    .ok_or_else(|| invalid(&index, "is no JSON object".into()))? = declared.clone();
-                for folder in &folders {
-                    let mut place = segments(folder)?;
-                    let path = directory.join(folder).join("config.json");
-                    if let Some(component) = parse(&path)? {
-                        *entry(&mut document, &place).ok_or_else(|| {
-                            let nested = "nests in a component configured by no file";
-                            invalid(&path, nested.into())
-                        })? = component;
-                    }
-                    place.push("_metadata".into());
-                    let metadata = parse(&directory.join(folder).join("metadata.json"))?;
-                    // No load reads a component configured by no file: its declaration stays.
-                    if let Some(metadata) = metadata
-                        && let Some(place) = entry(&mut document, &place)
-                    {
-                        *place = metadata;
-                    }
-                }
-                document
-            }
-        };
-        if let Some(tokens) = config
-            .get("classifier_from_token")
-            .and_then(Value::as_array)
-            && tokens.iter().all(Value::is_string)
-            && let Some(tokenizer) = parse(&directory.join("tokenizer.json"))?
-        {
-            let tokens = tokens.iter().filter_map(Value::as_str);
-            let ids: Vec<Value> = tokens.map(|token| token_id(&tokenizer, token)).collect();
-            config["classifier_token_ids"] = ids.into();
-        }
-        Ok(Self { config, tensors })
+    /// The checkpoint of a model's or a pipeline's directory `dir`: its [`configs`] and
+    /// [`tensors`].
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, Error> {
+        Ok(Self {
+            configs: configs(&dir)?,
+            tensors: tensors(&dir)?,
+        })
     }
 }
 
+/// The JSON documents of a model's or a pipeline's directory `dir` by their paths in it, those it
+/// lacks left out; opens no weight file.
+///
+/// - A model's are `config.json`, `adapter_config.json` and `tokenizer.json`.
+/// - A pipeline's are `model_index.json` and each folder's `config.json` and `metadata.json`.
+///
+/// A malformed document is [`Error::InvalidData`]; [`Error::Io`] is a failure to read a file.
+pub fn configs(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Value>, Error> {
+    let dir = dir.as_ref();
+    fs::metadata(dir)?;
+    let names = match components(dir)? {
+        None => ["config.json", "adapter_config.json", "tokenizer.json"]
+            .map(str::to_owned)
+            .to_vec(),
+        Some(folders) => folders
+            .iter()
+            .flat_map(|folder| {
+                ["config.json", "metadata.json"].map(|name| format!("{folder}/{name}"))
+            })
+            .chain([PIPELINE.to_owned()])
+            .collect(),
+    };
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let document = parse(&dir.join(&name)).transpose()?;
+            Some(document.map(|document| (name, document)))
+        })
+        .collect()
+}
+
+/// The tensors of a model's or a pipeline's directory `dir` by name, their bytes mapped; reads no
+/// config.
+///
+/// A malformed file, a dtype no tensor stores and a name in two files are [`Error::InvalidData`];
+/// [`Error::Io`] is a failure to open or map a file.
+pub fn tensors(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor<host::Storage>>, Error> {
+    let dir = dir.as_ref();
+    let places: Vec<(PathBuf, String)> = match components(dir)? {
+        None => vec![(dir.to_owned(), String::new())],
+        Some(folders) => folders
+            .iter()
+            .map(|folder| (dir.join(folder), folder.replace('/', ".") + "."))
+            .collect(),
+    };
+    let mut tensors = BTreeMap::new();
+    for (place, prefix) in places {
+        for path in shards(&place)? {
+            for (name, stored) in map_tensors(&path)? {
+                let name = format!("{prefix}{name}");
+                if tensors.insert(name.clone(), stored).is_some() {
+                    return Err(invalid(&path, format!("{name} is in another file too")));
+                }
+            }
+        }
+    }
+    Ok(tensors)
+}
+
+/// The refusal of the file or folder at `path` for `reason`.
+fn invalid(path: &Path, reason: impl fmt::Display) -> Error {
+    Error::InvalidData {
+        name: path.display().to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+/// The JSON document at `path`, if there is a file.
+fn parse(path: &Path) -> Result<Option<Value>, Error> {
+    match fs::read(path) {
+        Ok(bytes) => parse_json(&bytes)
+            .map(Some)
+            .map_err(|error| invalid(path, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The folders below a pipeline's directory `dir`, hidden ones left out, by their paths in it with
+/// `/` between names; none for a model's directory.
+fn components(dir: &Path) -> Result<Option<Vec<String>>, Error> {
+    fn below(place: &Path, prefix: &str) -> Result<Vec<String>, Error> {
+        let mut entries = fs::read_dir(place)?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<io::Result<Vec<PathBuf>>>()?;
+        entries.sort();
+        let hidden = |path: &PathBuf| {
+            path.file_name()
+                .is_none_or(|name| name.as_encoded_bytes().starts_with(b"."))
+        };
+        entries.retain(|path| path.is_dir() && !hidden(path));
+        let nested = entries.iter().map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid(path, "a name not in UTF-8"))?;
+            let folder = format!("{prefix}{name}");
+            let below = below(path, &format!("{folder}/"))?;
+            Ok([vec![folder], below].concat())
+        });
+        Ok(nested.collect::<Result<Vec<_>, Error>>()?.concat())
+    }
+    match dir.join(PIPELINE).try_exists()? {
+        true => below(dir, "").map(Some),
+        false => Ok(None),
+    }
+}
+
+/// The safetensors files of the folder `place`: those its index names, else all it holds.
+fn shards(place: &Path) -> Result<BTreeSet<PathBuf>, Error> {
+    // A hub snapshot may also hold the indexed weights under another layout, which Transformers
+    // does not read (`consolidated.safetensors`).
+    let index = place.join("model.safetensors.index.json");
+    let Some(document) = parse(&index)? else {
+        let entries = fs::read_dir(place)?.map(|entry| Ok(entry?.path()));
+        return entries
+            .filter(|path: &io::Result<PathBuf>| {
+                path.as_ref().map_or(true, |path| {
+                    path.extension().is_some_and(|e| e == "safetensors")
+                })
+            })
+            .collect::<io::Result<_>>()
+            .map_err(Error::from);
+    };
+    let shards = document["weight_map"]
+        .as_object()
+        .ok_or_else(|| invalid(&index, "holds no weight_map of names to files"))?;
+    shards
+        .values()
+        .map(|file| {
+            file.as_str()
+                .map(|file| place.join(file))
+                .ok_or_else(|| invalid(&index, format!("{file} is no file name")))
+        })
+        .collect()
+}
+
 /// The tensors of the safetensors file at `path` by name, their bytes mapped.
-fn map_tensors(path: &Path) -> io::Result<Vec<(String, Tensor<host::Storage>)>> {
+fn map_tensors(path: &Path) -> Result<Vec<(String, Tensor<host::Storage>)>, Error> {
     // SAFETY: nothing writes the checkpoint's files while it is open.
     let mapping = Arc::new(unsafe { Mmap::map(&File::open(path)?)? });
-    let file = SafeTensors::deserialize(&mapping[..])
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    let file = SafeTensors::deserialize(&mapping[..]).map_err(|error| invalid(path, error))?;
     let mapped = file.tensors().into_iter().map(|(name, view)| {
         let start = view.data().as_ptr().addr() - mapping.as_ptr().addr();
+        let dtype = Dtype::from_safetensors(view.dtype())
+            .map_err(|error| invalid(path, format!("{name}: {error}")))?;
         let stored = Tensor::from_mapped(
-            Dtype::from_safetensors(view.dtype())?,
+            dtype,
             view.shape().to_vec(),
             mapping.clone(),
             start..start + view.data().len(),
@@ -189,34 +212,6 @@ fn map_tensors(path: &Path) -> io::Result<Vec<(String, Tensor<host::Storage>)>> 
         Ok((name, stored))
     });
     mapped.collect()
-}
-
-/// The value at `path` below `document`, null where nothing was; none below a value that is no
-/// object.
-fn entry<'a>(document: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
-    let mut place = document;
-    for segment in path {
-        if !(place.is_object() || place.is_null()) {
-            return None;
-        }
-        place = &mut place[segment.as_str()];
-    }
-    Some(place)
-}
-
-/// The ID `tokenizer` gives `token`, an added token or one of its model's; for a token it does not
-/// hold, the reason a load of its score head reports.
-fn token_id(tokenizer: &Value, token: &str) -> Value {
-    let added = tokenizer["added_tokens"].as_array().into_iter().flatten();
-    added
-        .filter(|entry| entry["content"] == token)
-        .find_map(|entry| entry["id"].as_u64())
-        .or_else(|| tokenizer["model"]["vocab"][token].as_u64())
-        .and_then(|id| u32::try_from(id).ok())
-        .map_or_else(
-            || format!("tokenizer.json holds no ID of {token:?}").into(),
-            Value::from,
-        )
 }
 
 /// `bytes` parsed as the JSON Python's `json` writes, which spells an infinite float as a bare
@@ -273,72 +268,119 @@ fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use safetensors::tensor::TensorView;
     use serde_json::json;
 
-    /// A directory gives its config, infinite floats included, or a null one.
+    fn write(root: &Path, name: &str, bytes: impl AsRef<[u8]>) -> Result<(), Error> {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().expect("a file lies in a folder"))?;
+        Ok(fs::write(path, bytes)?)
+    }
+
+    /// A safetensors file of one tensor `w`.
+    fn weights() -> Vec<u8> {
+        let view = TensorView::new(safetensors::Dtype::BF16, vec![1], &[0, 0]).unwrap();
+        safetensors::serialize([("w", view)], &None).unwrap()
+    }
+
+    /// A model's directory gives the documents it holds under their file names, infinite floats
+    /// included, without its weights' index or any file no load reads.
     #[test]
-    fn reads_the_config_of_a_directory() -> Result<(), Error> {
+    fn reads_the_documents_of_a_model() -> Result<(), Error> {
         let folder = tempfile::tempdir()?;
-        assert!(Checkpoint::from_dir(folder.path())?.config.is_null());
-        fs::write(folder.path().join("config.json"), b"{\"a\": Infinity}")?;
-        assert!(Checkpoint::from_dir(folder.path())?.config["a"].is_number());
+        let root = folder.path();
+        assert!(configs(root)?.is_empty());
+        write(root, "config.json", b"{\"a\": Infinity}")?;
+        write(root, "tokenizer.json", b"{}")?;
+        write(root, "generation_config.json", b"{}")?;
+        write(root, "model.safetensors.index.json", b"{")?;
+        write(root, "nested/config.json", b"{}")?;
+        let found = configs(root)?;
+        assert!(found.keys().eq(["config.json", "tokenizer.json"]));
+        assert!(found["config.json"]["a"].is_number());
         Ok(())
     }
 
-    /// A pipeline's config keeps its index as declared and each folder's metadata at the folder's
-    /// path, but none in place of a declaration no file configures.
+    /// A pipeline's directory gives its index and each folder's documents as their files hold
+    /// them, and its tensors under their folders' dotted paths; hidden folders give nothing.
     #[test]
-    fn keeps_the_index_and_metadata_of_a_pipeline() -> Result<(), Error> {
-        let root = tempfile::tempdir()?;
-        let write = |name: &str, value: &Value| -> io::Result<()> {
-            let path = root.path().join(name);
-            fs::create_dir_all(path.parent().expect("a file lies in a folder"))?;
-            fs::write(path, value.to_string())
-        };
-        let index = json!({"vae": ["lib", "Vae"], "scheduler": ["lib", "Scheduler"]});
-        write("model_index.json", &index)?;
-        write("vae/config.json", &json!({"width": 8}))?;
-        write("vae/metadata.json", &json!({"at": "vae"}))?;
-        write("vae/source/metadata.json", &json!({"at": "source"}))?;
-        write("scheduler/metadata.json", &json!({"at": "scheduler"}))?;
-        let expected = json!({
-            "_model_index": index,
-            "vae": {
-                "width": 8,
-                "_metadata": {"at": "vae"},
-                "source": {"_metadata": {"at": "source"}},
-            },
-            "scheduler": ["lib", "Scheduler"],
-        });
-        assert_eq!(Checkpoint::from_dir(root.path())?.config, expected);
+    fn keeps_the_documents_of_a_pipeline_apart() -> Result<(), Error> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let documents = [
+            ("model_index.json", json!({"vae": ["lib", "Vae"]})),
+            ("vae/config.json", json!({"width": 8})),
+            ("vae/metadata.json", json!({"at": "vae"})),
+            ("vae/source/metadata.json", json!({"at": "source"})),
+        ];
+        for (name, document) in &documents {
+            write(root, name, document.to_string())?;
+        }
+        write(root, ".cache/config.json", b"{")?;
+        write(root, "vae/source/model.safetensors", weights())?;
+        let expected = documents.map(|(name, document)| (name.to_owned(), document));
+        let Checkpoint { configs, tensors } = Checkpoint::open(root)?;
+        assert_eq!(configs, BTreeMap::from(expected));
+        assert!(tensors.keys().eq(["vae.source.w"]));
         Ok(())
     }
 
-    /// The tokens a score head is read from take their IDs from `tokenizer.json`, an added token's
-    /// first, and one it does not hold a reason instead.
+    /// Malformed content is `InvalidData` by its file, whichever function meets it, and each
+    /// ignores what the other reads; a missing directory or shard is `Io`.
     #[test]
-    fn resolves_the_tokens_of_a_score_head() -> Result<(), Error> {
+    fn classifies_refusals_by_their_cause() -> Result<(), Error> {
+        const INDEX: &str = "model.safetensors.index.json";
+        let stored = weights();
+        let header = br#"{"w": {"dtype": "C64", "shape": [1], "data_offsets": [0, 8]}}"#;
+        let length = (header.len() as u64).to_le_bytes();
+        let unserved = [&length[..], header, &[0; 8]].concat();
+        let refused: [(&[(&str, &[u8])], &str); 6] = [
+            (&[("a.safetensors", b"short")], "a.safetensors"),
+            (&[("a.safetensors", &unserved)], "a.safetensors"),
+            (
+                &[("a.safetensors", &stored), ("b.safetensors", &stored)],
+                "b.safetensors",
+            ),
+            (&[(INDEX, b"{")], INDEX),
+            (&[(INDEX, b"{}")], INDEX),
+            (&[(INDEX, br#"{"weight_map": {"w": 1}}"#)], INDEX),
+        ];
+        for (files, name) in refused {
+            let folder = tempfile::tempdir()?;
+            for (file, bytes) in files {
+                write(folder.path(), file, bytes)?;
+            }
+            assert!(configs(folder.path())?.is_empty());
+            let error = tensors(folder.path()).unwrap_err();
+            assert!(
+                matches!(&error, Error::InvalidData { name: found, .. } if found.ends_with(name)),
+                "{name}: {error:?}"
+            );
+        }
         let folder = tempfile::tempdir()?;
-        let write =
-            |name: &str, value: Value| fs::write(folder.path().join(name), value.to_string());
-        let config = json!({"classifier_from_token": ["no", "yes", "maybe"]});
-        write("config.json", config.clone())?;
-        assert_eq!(Checkpoint::from_dir(folder.path())?.config, config);
-        write(
-            "tokenizer.json",
-            json!({
-                "added_tokens": [{"id": 9, "content": "yes"}],
-                "model": {"vocab": {"no": 2, "yes": 3}},
-            }),
-        )?;
-        let config = Checkpoint::from_dir(folder.path())?.config;
-        let ids = &config["classifier_token_ids"];
-        assert_eq!((&ids[0], &ids[1]), (&json!(2), &json!(9)));
-        assert!(
-            ids[2]
-                .as_str()
-                .is_some_and(|reason| reason.contains("maybe"))
-        );
+        write(folder.path(), "config.json", b"{")?;
+        assert!(tensors(folder.path())?.is_empty());
+        for error in [
+            configs(folder.path()).unwrap_err(),
+            Checkpoint::open(folder.path()).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, Error::InvalidData { name, .. } if name.ends_with("config.json")),
+                "{error:?}"
+            );
+        }
+        write(folder.path(), INDEX, br#"{"weight_map": {"w": "gone"}}"#)?;
+        let missing = folder.path().join("missing");
+        for error in [
+            tensors(folder.path()).unwrap_err(),
+            tensors(&missing).unwrap_err(),
+            configs(&missing).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, Error::Io(source) if source.kind() == io::ErrorKind::NotFound),
+                "{error:?}"
+            );
+        }
         Ok(())
     }
 }

@@ -36,9 +36,9 @@ def test_encoder_matches_transformers() -> None:
         list[tuple[torch.Tensor, torch.Tensor]],
         tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     ]:
-        checkpoint = engine.Checkpoint.from_dir(directory)
-        vision_storage = engine.Vision.from_checkpoint(checkpoint)
-        audio_storage = engine.Audio.from_checkpoint(checkpoint)
+        checkpoint = engine.Checkpoint.open(directory)
+        vision_storage = engine.Vision(checkpoint)
+        audio_storage = engine.Audio(checkpoint)
         device = engine.Device(engine.Placement.visible([0], PES))
         vision = vision_storage.to_device(device)
         audio = audio_storage.to_device(device)

@@ -416,7 +416,7 @@ mod tests {
 
     fn configured(config: serde_json::Value) -> Checkpoint {
         Checkpoint {
-            config,
+            configs: [("config.json".into(), config)].into(),
             ..Default::default()
         }
     }

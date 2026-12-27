@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import tempfile
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from pathlib import Path
-from shutil import copyfile
 from typing import final
 
 from torch import nn
@@ -32,16 +30,14 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     if od_config.model_class_name == "MiniMaxH3Pipeline":
         normalize_and_validate_options(od_config)
     path = directory(od_config)
-    remote = not Path(od_config.model).is_dir()
     # Metadata suffices for registry selection and component-document checks.
     # Preserve the registry's refusal for other architectures before fetching weights.
-    checkpoint = configured(path) if remote else engine.Checkpoint.from_dir(path)
-    stored = engine.Diffusion.from_checkpoint(checkpoint)
+    configs = engine.checkpoint.configs(path)
+    stored = engine.Diffusion(engine.Checkpoint(configs, {}))
     if od_config.model_class_name != "MiniMaxH3Pipeline":
         raise NotImplementedError(f"{od_config.model_class_name}: the engine loads no pipeline")
-    if remote:
-        fetch(od_config, path)
-        stored = engine.Diffusion.from_checkpoint(engine.Checkpoint.from_dir(path))
+    fetch(od_config, path)
+    stored = engine.Diffusion(engine.Checkpoint(configs, engine.checkpoint.tensors(path)))
     served = [name for name in COMPONENTS if od_config.model_loaded.get(name, True)]
     registered = construct(od_config, path, served)
     device = engine.Device(
@@ -126,7 +122,7 @@ def directory(od_config: OmniDiffusionConfig) -> Path:
                 None,
                 ["*.json"],
                 od_config.revision,
-                # An index makes `Checkpoint.from_dir` open its shards, which are not fetched yet.
+                # An index serves its shards alone, fetched once the engine admits the load.
                 ignore_patterns=["*.safetensors.index.json"],
                 require_all=True,
             )
@@ -156,19 +152,6 @@ def fetch(od_config: OmniDiffusionConfig, path: Path) -> None:
         snapshot.name,
         require_all=True,
     )
-
-
-def configured(path: Path) -> engine.Checkpoint:
-    """The pipeline's JSON configuration, isolated from any cached weight files or indexes."""
-    with tempfile.TemporaryDirectory() as temporary:
-        metadata = Path(temporary)
-        for document in path.rglob("*.json"):
-            if not document.is_file() or document.name.endswith(".safetensors.index.json"):
-                continue
-            target = metadata / document.relative_to(path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _ = copyfile(document, target)
-        return engine.Checkpoint.from_dir(metadata)
 
 
 @final

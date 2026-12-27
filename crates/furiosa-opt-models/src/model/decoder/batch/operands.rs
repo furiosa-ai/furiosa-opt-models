@@ -144,7 +144,7 @@ impl<A> Plan<'_, A> {
     /// The arrays a launch's attention front reads, in the order its operands bind them: positions,
     /// write slots, the work items of `KvHeads` heads grouped `G` of `Head` features in `Waves`,
     /// the prompt chunks over at most `W` windows, the count of selected rows and the selected rows
-    /// of cache group `group`; each as the values the launch uses and all its words. Its rows
+    /// of cache `cache`; each as the values the launch uses and all its words. Its rows
     /// attend tiled as `tiling` says. Refuses a call the launch cannot hold before anything moves.
     pub(crate) fn operands<
         Capacity: AxisName,
@@ -157,11 +157,11 @@ impl<A> Plan<'_, A> {
         W: AxisName,
     >(
         &self,
-        group: usize,
+        cache: usize,
         tiling: Tiling,
     ) -> Result<Vec<(Vec<i32>, usize)>, Error> {
         let plans = Plans::<W>::new::<Capacity, Reach, Sequences, KvHeads, Head>(
-            &self.appended[group],
+            &self.appended[cache],
             &self.kept,
             tiling,
         )?;

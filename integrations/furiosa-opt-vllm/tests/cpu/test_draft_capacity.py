@@ -90,7 +90,7 @@ def drafter(
     *, shared_device: bool, available: int, capacity: int = 1000, utilization: float = 0.8
 ) -> Drafter:
     """A drafter whose cache spans 32 bytes a block."""
-    cache = SimpleNamespace(block_bytes=32, capacity=2**31 // 8, blocks=lambda memory: memory // 32)
+    cache = [engine.decoder.CacheSpec.paged([0, 1], 16, 16)]
     target_placement = engine.Placement([0], range(8))
     target_device = SimpleNamespace(
         available=available, capacity=capacity, placement=target_placement
@@ -129,15 +129,12 @@ def test_reallocates_draft_cache_for_live_request_mapping(monkeypatch: pytest.Mo
     """A resized target pool gets a fresh draft cache that reads the new request table."""
     fake = SimpleNamespace(
         decoder=SimpleNamespace(
-            Cache=lambda _spec, _device, blocks: SimpleNamespace(blocks=blocks),
-            Kind=engine.decoder.Kind,
+            Cache=lambda _spec, _device, blocks: SimpleNamespace(count=blocks),
+            CacheSpec=engine.decoder.CacheSpec,
         )
     )
     monkeypatch.setattr(draft_session, "engine", fake)
-    cache = SimpleNamespace(
-        pools=[SimpleNamespace(block=16)],
-        groups=[SimpleNamespace(pool=0, kind=engine.decoder.Kind.Paged())],
-    )
+    cache = [engine.decoder.CacheSpec.paged([0], 16, 16)]
     model = SimpleNamespace(spec=SimpleNamespace(limits=SimpleNamespace(cache=cache)))
     decoder = SimpleNamespace(model=model, device=None, vocabulary=32)
     prior = Drafting(
@@ -157,5 +154,5 @@ def test_reallocates_draft_cache_for_live_request_mapping(monkeypatch: pytest.Mo
     assert isinstance(speculation.proposer, Drafting)
     assert speculation.proposer.session is not prior.session
     assert speculation.proposer.session is not None
-    assert speculation.proposer.session._cache.blocks == 128
+    assert [cache.count for cache in speculation.proposer.session._caches] == [128]
     assert speculation.proposer._requests is requests

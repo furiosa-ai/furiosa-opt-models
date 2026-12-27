@@ -132,7 +132,7 @@ class Draft:
         # The stored root is selected from the config alone, so a draft model whose cache cannot
         # follow the target's is refused before a device opens or a weight is read.
         try:
-            draft_model = engine.CausalLM.from_checkpoint(mapped, **loads)
+            draft_model = engine.CausalLM(mapped, **loads)
             validate_draft_decoder(target_spec.limits, draft_model.spec.limits, context)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_draft_model_path", str(error)) from None

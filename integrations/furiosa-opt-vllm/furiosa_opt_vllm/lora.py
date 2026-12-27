@@ -161,5 +161,7 @@ class Adapters:
         # vLLM's own refusals, such as a rank above --max-lora-rank.
         peft = PEFTHelper.from_dict(config | {"vllm_max_position_embeddings": self.positions})
         peft.validate_legal(self.config)
-        checkpoint = engine.Checkpoint(config, engine.Checkpoint.from_dir(path).tensors)
+        checkpoint = engine.Checkpoint(
+            {"adapter_config.json": config}, engine.checkpoint.tensors(path)
+        )
         return self.model.adapter(checkpoint).to_device(self.device)

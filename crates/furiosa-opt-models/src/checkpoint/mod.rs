@@ -1,14 +1,15 @@
-//! Stage-1 checkpoint parsing and Stage-2 leaf-level memory transfers.
+//! Read a model's or a pipeline's checkpoint from its directory: [`Checkpoint::open`] composes its
+//! JSON documents, [`configs`], with its mapped tensors, [`tensors`].
 //!
-//! - Public surface: [`Checkpoint`], and the load-time [`Quantization`].
+//! Inside the crate, this module also loads weight trees from a checkpoint:
+//!
 //! - Stage 1 (`Load::load(&mut Loader<'_>)`) is host-only, 0-byte copy, and device-free, parsing the
-//!   [`View`] of a checkpoint into `Model<Lazy>` (strict full load) or `Model<Delta>` (partial
+//!   `View` of a checkpoint into `Model<Lazy>` (strict full load) or `Model<Delta>` (partial
 //!   update).
 //! - Stage 2 (`Transfer` via `LeafOp`, `PatchOp`) streams leaves between `Lazy`, `Staged`, `Hbm`,
 //!   and `&Hbm`, keeping peak host RAM to a single leaf during `Lazy -> Hbm`.
 
-pub use quantization::Quantization;
-pub use store::Checkpoint;
+pub use store::{Checkpoint, configs, tensors};
 
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ pub(crate) use leaf::{
     write_hbm,
 };
 pub(crate) use loader::Loader;
-pub(crate) use quantization::{precision, read_quantized};
+pub(crate) use quantization::{Quantization, precision, read_quantized};
 pub(crate) use view::View;
 
 use crate::Error;

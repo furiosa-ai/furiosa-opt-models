@@ -17,7 +17,7 @@ mod run;
 pub(crate) use run::{CHIPS, serve_audio, serve_vision};
 
 use crate::Error;
-use crate::checkpoint::{Checkpoint, View};
+use crate::checkpoint::{self, Checkpoint, View};
 use crate::model::decoder::Rows;
 use crate::registry::{self, ErasedEncoder, Implementation};
 use crate::{Dtype, HostMemory, Tensor, device, host};
@@ -50,7 +50,7 @@ impl<Input, M> fmt::Debug for Encoder<Input, M> {
 }
 
 impl<Input, M> Encoder<Input, M> {
-    /// Topology and input/output widths of this encoder.
+    /// Capabilities, topology and tensor widths of this encoder.
     pub fn spec(&self) -> &Spec {
         &self.spec
     }
@@ -66,14 +66,14 @@ impl<Input, M> Encoder<Input, M> {
 
 impl Encoder<Image, host::Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
-    pub fn from_checkpoint(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
+    pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(checkpoint, options, "vision", Implementation::serve_vision)
     }
 }
 
 impl Encoder<Clip, host::Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
-    pub fn from_checkpoint(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
+    pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(checkpoint, options, "audio", Implementation::serve_audio)
     }
 }
@@ -219,6 +219,7 @@ fn open<Input>(
         .transpose()?;
     let source = checkpoint.view();
     let (architecture, implementations) = registry::resolve_architecture(source, named)?;
+    let precision = checkpoint::precision(source, true)?;
     let (implementation, scope) =
         Implementation::choose_encoder(architecture, implementations, source)?;
     let chips = implementation.chips();
@@ -234,6 +235,9 @@ fn open<Input>(
             reason: format!("this encoder has no {modality} path"),
         })?;
     let spec = Spec {
+        architecture,
+        size: implementation.size(),
+        precision,
         chips,
         input: backend.input_width(),
         output: backend.output_width(),
@@ -245,12 +249,17 @@ fn open<Input>(
     })
 }
 
-/// Topology and tensor widths of a media encoder modality.
+/// Capabilities, topology and tensor widths of a [`Vision`] or an [`Audio`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
+    pub architecture: &'static str,
+    pub size: &'static str,
+    pub precision: Dtype,
     pub chips: usize,
+    /// Values of an input row: a patch, or a frame of samples.
     pub input: usize,
+    /// Values of an output row: the language model's width.
     pub output: usize,
 }
 
@@ -332,51 +341,57 @@ mod tests {
         assert_handle_traits::<Clip>();
 
         let checkpoint = Checkpoint {
-            config: json!({
-                "model_type": "gemma4_unified",
-                "text_config": {"hidden_size": 3840},
-                "vision_config": {
-                    "mm_embed_dim": 3840,
-                    "mm_posemb_size": 1120,
-                    "patch_size": 16,
-                    "pooling_kernel_size": 3,
-                    "rms_norm_eps": 1e-6,
-                },
-                "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
-                "architectures": ["Gemma4UnifiedForConditionalGeneration"],
-            }),
+            configs: [(
+                "config.json".into(),
+                json!({
+                    "model_type": "gemma4_unified",
+                    "text_config": {"hidden_size": 3840},
+                    "vision_config": {
+                        "mm_embed_dim": 3840,
+                        "mm_posemb_size": 1120,
+                        "patch_size": 16,
+                        "pooling_kernel_size": 3,
+                        "rms_norm_eps": 1e-6,
+                    },
+                    "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
+                    "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+                }),
+            )]
+            .into(),
             ..Default::default()
         };
 
         let vision_spec = Spec {
+            architecture: "Gemma4UnifiedForConditionalGeneration",
+            size: "12B",
+            precision: Dtype::Bf16,
             chips: 1,
             input: 6912,
             output: 3840,
         };
         let audio_spec = Spec {
-            chips: 1,
             input: 640,
-            output: 3840,
+            ..vision_spec
         };
         assert_eq!(
-            *Vision::<host::Storage>::from_checkpoint(&checkpoint, Options::new())
+            *Vision::<host::Storage>::new(&checkpoint, Options::new())
                 .unwrap()
                 .spec(),
             vision_spec
         );
         assert_eq!(
-            *Audio::<host::Storage>::from_checkpoint(&checkpoint, Options::new())
+            *Audio::<host::Storage>::new(&checkpoint, Options::new())
                 .unwrap()
                 .spec(),
             audio_spec
         );
 
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(&checkpoint, Options::new().chips(0)),
+            Vision::<host::Storage>::new(&checkpoint, Options::new().chips(0)),
             Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
         ));
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(
+            Vision::<host::Storage>::new(
                 &checkpoint,
                 Options::new().architecture("UnknownEncoder")
             ),
@@ -385,31 +400,31 @@ mod tests {
         let two_chips = Options::new().chips(2);
         let qwen = Options::new().architecture("Qwen3ForCausalLM");
         let missing_arch = Checkpoint {
-            config: json!({}),
+            configs: [("config.json".into(), json!({}))].into(),
             ..Default::default()
         };
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(&checkpoint, two_chips.clone()),
+            Vision::<host::Storage>::new(&checkpoint, two_chips.clone()),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            Audio::<host::Storage>::from_checkpoint(&checkpoint, two_chips),
+            Audio::<host::Storage>::new(&checkpoint, two_chips),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(&checkpoint, qwen.clone()),
+            Vision::<host::Storage>::new(&checkpoint, qwen.clone()),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
-            Audio::<host::Storage>::from_checkpoint(&checkpoint, qwen),
+            Audio::<host::Storage>::new(&checkpoint, qwen),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(&missing_arch, Options::new()),
+            Vision::<host::Storage>::new(&missing_arch, Options::new()),
             Err(Error::InvalidData { .. })
         ));
         assert!(matches!(
-            Audio::<host::Storage>::from_checkpoint(&missing_arch, Options::new()),
+            Audio::<host::Storage>::new(&missing_arch, Options::new()),
             Err(Error::InvalidData { .. })
         ));
     }

@@ -19,26 +19,38 @@ from furiosa_opt_vllm.draft_session import DraftRequest, DraftSession, validate_
 BLOCKS = 32
 VOCABULARY = 5
 MASK = 4
-NPU = cast(engine.Device, object())
 
 CausalLM: TypeAlias = engine.CausalLM[engine.device.Dram]
 Stored: TypeAlias = engine.CausalLM[engine.host.Storage]
 
 
+class Device:
+    """Copies between arrays that stand in for device buffers."""
+
+    def copy(self, pairs: Sequence[tuple[NDArray[np.int32], NDArray[np.int32]]]) -> None:
+        for source, target in pairs:
+            assert source.shape == target.shape
+            target[:] = source
+
+
+NPU = cast(engine.Device, cast(object, Device()))
+
+
 @dataclass(frozen=True, slots=True)
 class Tensor:
-    """Token IDs on the host, each operation checking the device it is given."""
+    """Token IDs on the host, each operation checking the device it is given; a slice shares its
+    rows."""
 
-    values: tuple[int, ...]
+    buffer: NDArray[np.int32]
 
     @staticmethod
     def from_dlpack(value: NDArray[np.int32]) -> Tensor:
-        return Tensor(tuple(value.tolist()))
+        return Tensor(value.copy())
 
     @staticmethod
-    def from_buffer(size: int, shape: list[int], dtype: str) -> Tensor:
-        assert dtype == "int32" and [size] == [4 * count for count in shape]
-        return Tensor((0,) * shape[0])
+    def from_buffer(buffer: NDArray[np.int32], shape: list[int], dtype: str) -> Tensor:
+        assert dtype == "int32" and shape == [buffer.size]
+        return Tensor(buffer)
 
     def to_device(self, npu: object) -> Tensor:
         assert npu is NPU
@@ -48,25 +60,11 @@ class Tensor:
         assert npu is NPU
         return self
 
-    def splice(self, npu: object, runs: Sequence[tuple[int, Tensor]]) -> Tensor:
-        assert npu is NPU
-        values = list(self.values)
-        for start, run in runs:
-            values[start : start + len(run.values)] = run.values
-        assert len(values) == len(self.values)
-        return Tensor(tuple(values))
-
     def numpy(self) -> NDArray[np.int32]:
-        return np.asarray(self.values, dtype=np.int32)
+        return self.buffer
 
     def __getitem__(self, rows: slice) -> Tensor:
-        return Tensor(self.values[rows])
-
-
-@dataclass(frozen=True, slots=True)
-class History:
-    tokens: int
-    groups: list[tuple[int, ...]]
+        return Tensor(self.buffer[rows])
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,8 +72,16 @@ class Row:
     """One sequence's slice of a recorded call."""
 
     len: int
-    history: History
+    past: int
+    cache: list[engine.decoder.Table]
     keep: engine.decoder.Keep | range
+
+    @property
+    def blocks(self) -> list[tuple[int, ...]]:
+        """The block table of each cache."""
+        tables = [table for table in self.cache if isinstance(table, engine.decoder.Table.Paged)]
+        assert len(tables) == len(self.cache)
+        return [tuple(table.blocks) for table in tables]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,15 +90,11 @@ class Batch:
     sequences: list[Row]
 
 
-def layout(*block_sizes: int) -> SimpleNamespace:
-    """A cache of one paged attention group for each block size."""
-    return SimpleNamespace(
-        pools=[SimpleNamespace(block=size) for size in block_sizes],
-        groups=[
-            SimpleNamespace(pool=index, kind=engine.decoder.Kind.Paged())
-            for index in range(len(block_sizes))
-        ],
-    )
+def layout(*block_sizes: int) -> list[engine.decoder.CacheSpec]:
+    """A paged cache for each block size."""
+    return [
+        engine.decoder.CacheSpec.paged([layer], size, 64) for layer, size in enumerate(block_sizes)
+    ]
 
 
 @dataclass(slots=True)
@@ -104,7 +106,7 @@ class Model:
     window: int = 2048
     rows: int = 8
     prompt_slots: int | None = None
-    cache: SimpleNamespace = field(default_factory=lambda: layout(16))
+    cache: list[engine.decoder.CacheSpec] = field(default_factory=lambda: layout(16))
     fails: bool = False
     calls: list[list[Row]] = field(default_factory=list)
 
@@ -112,22 +114,21 @@ class Model:
     def spec(self) -> SimpleNamespace:
         return SimpleNamespace(limits=self)
 
-    def forward(self, npu: object, cache: SimpleNamespace, batch: Batch) -> Tensor:
+    def forward(self, npu: object, caches: list[SimpleNamespace], batch: Batch) -> Tensor:
         assert npu is NPU
-        tokens = batch.input.values
+        tokens = batch.input.buffer.tolist()
         assert sum(row.len for row in batch.sequences) == len(tokens) <= self.rows
         prompts = sum(row.len > 1 for row in batch.sequences)
         assert self.prompt_slots is None or prompts <= self.prompt_slots
+        sizes = [cache.spec.block_size for cache in caches]
         written = [
-            (group, blocks[position // pool.block], position % pool.block)
+            (at, blocks[position // size], position % size)
             for row in batch.sequences
-            for group, (blocks, pool) in enumerate(
-                zip(row.history.groups, self.cache.pools, strict=True)
-            )
-            for position in range(row.history.tokens, row.history.tokens + row.len)
+            for at, (blocks, size) in enumerate(zip(row.blocks, sizes, strict=True))
+            for position in range(row.past, row.past + row.len)
         ]
         assert len(set(written)) == len(written), "two appended positions share a cache slot"
-        assert all(0 <= block < cache.blocks for _, block, _ in written)
+        assert all(0 <= block < caches[at].count for at, block, _ in written)
         self.calls.append(list(batch.sequences))
         if self.fails:
             raise RuntimeError("draft forward failed")
@@ -138,7 +139,7 @@ class Model:
             kept = own[-1:] if row.keep == engine.decoder.Keep.LAST else [own[i] for i in row.keep]
             selected += [(token + 1) % VOCABULARY for token in kept]
             start += row.len
-        return Tensor(tuple(selected))
+        return Tensor(np.asarray(selected, dtype=np.int32))
 
 
 @pytest.fixture
@@ -146,15 +147,14 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     """A recorder, in a session module whose engine is these stand-ins."""
     fake = SimpleNamespace(
         Tensor=Tensor,
-        DramBuffer=lambda _npu, size: size,
+        DramBuffer=lambda _npu, size: np.zeros(size // 4, dtype=np.int32),
         decoder=SimpleNamespace(
             Batch=Batch,
             Sequence=Row,
-            History=History,
-            Slot=SimpleNamespace(paged=tuple),
+            Table=engine.decoder.Table,
             Input=SimpleNamespace(ids=lambda ids: ids),
-            Cache=lambda _spec, _npu, blocks: SimpleNamespace(blocks=blocks),
-            Kind=engine.decoder.Kind,
+            Cache=lambda spec, _npu, blocks: SimpleNamespace(spec=spec, count=blocks),
+            CacheSpec=engine.decoder.CacheSpec,
             Keep=engine.decoder.Keep,
         ),
     )
@@ -164,8 +164,7 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
 
 
 def session(model: Model, mask: int | None = None) -> DraftSession:
-    cache = cast(engine.decoder.CacheSpec, cast(object, model.cache))
-    return DraftSession(cache, NPU, BLOCKS, VOCABULARY, mask)
+    return DraftSession(model.cache, NPU, BLOCKS, VOCABULARY, mask)
 
 
 def request(
@@ -211,7 +210,8 @@ def test_reuses_the_known_prefix_as_blocks_append(model: Model) -> None:
     drafting = session(model, MASK)
     _ = propose(drafting, model, request("a", (1, 2), ((3, 4),), 2))
     _ = propose(drafting, model, request("a", (1, 2, 0), ((3, 4, 5),), 2))
-    assert model.calls[0][0].history == History(2, [(3, 4, 5)])
+    row = model.calls[0][0]
+    assert (row.past, row.blocks) == (2, [(3, 4, 5)])
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["retire", "reset"])
@@ -224,7 +224,8 @@ def test_rebuilds_a_forgotten_prefix(model: Model, reset: bool) -> None:
     else:
         drafting.retire("a")
     _ = propose(drafting, model, request("a", (3, 2, 1, 0), ((8,),), 1))
-    assert model.calls[0][0].history == History(0, [(8,)])
+    row = model.calls[0][0]
+    assert (row.past, row.blocks) == (0, [(8,)])
 
 
 def test_rebuilds_the_prefix_after_a_failed_call(model: Model) -> None:
@@ -235,21 +236,21 @@ def test_rebuilds_the_prefix_after_a_failed_call(model: Model) -> None:
         _ = propose(drafting, model, request("a", (1, 2, 3, 0), ((7,),), 1))
     model.fails = False
     _ = propose(drafting, model, request("a", (1, 2, 3, 0, 1), ((7,),), 1))
-    assert model.calls[0][0].history.tokens == 0
+    assert model.calls[0][0].past == 0
 
 
 def test_refuses_another_cache(model: Model) -> None:
     """A model whose cache differs from the session's cannot write into it."""
     drafting = session(model)
     model.cache = layout(32)
-    with pytest.raises(ValueError, match="cache differs"):
+    with pytest.raises(ValueError, match="caches differ"):
         _ = propose(drafting, model, request("a", (1,), ((3,),), 1))
     assert model.calls == []
 
 
 def test_refuses_recurrent_state(model: Model) -> None:
-    model.cache.groups[0].kind = engine.decoder.Kind.Recurrent()
-    with pytest.raises(ValueError, match="requires paged attention cache groups"):
+    model.cache.append(engine.decoder.CacheSpec.recurrent([1], 64))
+    with pytest.raises(ValueError, match="requires paged attention caches"):
         _ = session(model)
 
 
@@ -258,7 +259,7 @@ def test_skips_the_model_without_drafts(model: Model) -> None:
     assert model.calls == []
 
 
-def test_clips_drafts_to_the_window_and_every_group(model: Model) -> None:
+def test_clips_drafts_to_the_window_and_every_cache(model: Model) -> None:
     """The last draft takes no cache slot, so a request drafts one past its room."""
     model.window = 5
     assert len(propose(session(model), model, request("a", (1, 2, 3, 0), ((0,),), 3))[0]) == 2
@@ -284,7 +285,7 @@ def test_writes_a_shared_block_once_a_call(model: Model, mask: int | None) -> No
     tables = {"first": (5, 6), "second": (5, 7), "other": (8, 9)}
     requests = [request(name, prompt, (table,), 2) for name, table in tables.items()]
     assert all(len(drafts) == 2 for drafts in propose(session(model, mask), model, *requests))
-    written = [[row.history.groups[0] for row in call] for call in model.calls[:2]]
+    written = [[row.blocks[0] for row in call] for call in model.calls[:2]]
     assert written == [[(5, 6), (8, 9)], [(5, 7)]]
 
 
