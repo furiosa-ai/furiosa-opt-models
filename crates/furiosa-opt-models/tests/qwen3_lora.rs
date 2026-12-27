@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Adapter, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, Hbm, HbmBuffer, Storage, Tensor};
+use furiosa_opt_models::{
+    CausalLM, Checkpoint, Decoder, Dtype, Error, Hbm, HbmBuffer, Storage, Tensor,
+};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
 use safetensors::tensor::TensorView;
 use serde_json::{Value, json};
@@ -195,7 +197,7 @@ fn base(checkpoint: &Checkpoint, device: &mut Device) -> Decoder<Hbm> {
     let options = decoder::Options::new()
         .architecture("Qwen3Model")
         .adapters();
-    Decoder::<Storage>::open(checkpoint, options)
+    Decoder::<Storage>::from_checkpoint(checkpoint, options)
         .unwrap()
         .to_hbm(device)
         .unwrap()
@@ -208,7 +210,7 @@ async fn batch(device: &mut Device, entries: &[(usize, Option<&Adapter>)]) -> Ba
     for &(index, adapter) in entries {
         ids.extend_from_slice(PROMPTS[index]);
         sequences.push(Sequence {
-            len: PROMPTS[index].len(),
+            len: PROMPTS[index].len().try_into().unwrap(),
             history: History {
                 tokens: 0,
                 groups: vec![cache::Slot::Paged(vec![index as u32])],
@@ -223,11 +225,8 @@ async fn batch(device: &mut Device, entries: &[(usize, Option<&Adapter>)]) -> Ba
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    Batch {
-        input: Input::Ids(Tensor::<HbmBuffer>::new(buffer, vec![ids.len()], Dtype::I32).unwrap()),
-        position: Position::Sequential,
-        sequences,
-    }
+    let ids = Tensor::<HbmBuffer>::new(buffer, vec![ids.len()], Dtype::I32).unwrap();
+    Batch::new(Input::Ids(ids), Position::Sequential, sequences).unwrap()
 }
 
 /// The BF16 values of a call's hidden rows, read once the call completed.
@@ -271,11 +270,7 @@ fn adapted_rows_match_merged_weights() {
     let adapters: Vec<Adapter> = (pefts.iter().zip(&directories))
         .map(|(peft, directory)| {
             let saved = peft.save(directory.path());
-            model
-                .open_adapter(&saved)
-                .unwrap()
-                .to_hbm(&mut device)
-                .unwrap()
+            model.adapter(&saved).unwrap().to_hbm(&mut device).unwrap()
         })
         .collect();
     let merged: Vec<Decoder<Hbm>> = (pefts.iter())
@@ -331,13 +326,13 @@ fn loads_for_adapters_only_lines_that_take_them() {
     let config = |model: &str, revision: &str| {
         Checkpoint::from_dir(snapshot(model, revision, &["config.json"])).unwrap()
     };
-    let small = Decoder::<Storage>::open(
+    let small = CausalLM::<Storage>::from_checkpoint(
         &config("Qwen/Qwen3-0.6B", REVISION),
         decoder::Options::new().adapters(),
     )
     .unwrap();
     assert_eq!(small.config().size, "0.6B");
-    match Decoder::<Storage>::open(
+    match CausalLM::<Storage>::from_checkpoint(
         &config("furiosa-ai/Qwen3-8B-FP8", BLOCK_SCALED),
         decoder::Options::new().adapters(),
     ) {

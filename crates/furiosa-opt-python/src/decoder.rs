@@ -12,7 +12,9 @@
 use super::model::Checkpoint;
 use super::tensor::{Device, HbmBuffer, Tensor};
 use super::{Context, Error, Shared};
+use furiosa_opt_models as models;
 use furiosa_opt_models::{Dtype, Hbm, decoder};
+use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -21,6 +23,7 @@ use pyo3_stub_gen::derive::{
     gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pyclass_enum, gen_stub_pymethods,
 };
 use pyo3_stub_gen::{PyStubType, TypeInfo};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -46,24 +49,62 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Runs `batch` on `cache` with the decoder that `decoder` reads from `model`.
-pub(super) fn forward_with<M: Send + Sync>(
+type EngineTensor = models::Tensor<furiosa_opt_std::prelude::HbmBuffer>;
+
+/// A model root in HBM whose calls run batches on a cache.
+pub(super) trait Run: Send + Sync {
+    async fn run(
+        &self,
+        device: &mut NpuDevice,
+        cache: &decoder::Cache,
+        batch: &decoder::Batch,
+    ) -> Result<EngineTensor, models::Error>;
+}
+
+macro_rules! impl_run {
+    ($($root:ident),+) => {$(
+        impl Run for models::$root<Hbm> {
+            async fn run(
+                &self,
+                device: &mut NpuDevice,
+                cache: &decoder::Cache,
+                batch: &decoder::Batch,
+            ) -> Result<EngineTensor, models::Error> {
+                self.forward(device, cache, batch).await
+            }
+        }
+    )+};
+}
+
+impl_run!(Decoder, CausalLM, Classifier);
+
+/// Runs `batch` on `cache` with `model`, its token ID overrides spliced in first.
+pub(super) fn forward_with<M: Run>(
     py: Python<'_>,
     model: &RwLock<M>,
     context: &Shared,
     cache: &Cache,
     batch: &Batch,
-    decoder: impl FnOnce(&M) -> &decoder::Decoder<Hbm> + Send,
 ) -> Result<Tensor, Error> {
     if !Arc::ptr_eq(&cache.context, context) {
         return Err(PyValueError::new_err("the cache lies on another device").into());
     }
-    let batch = batch.on(context)?;
-    let rows = py.detach(|| {
+    let (input, runs) = batch.input.get().on(context)?;
+    let position = batch.position.get().on(context)?;
+    let sequences = batch
+        .sequences
+        .iter()
+        .map(|sequence| sequence.get().on(context))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = py.detach(move || {
         let model = model.read().unwrap_or_else(PoisonError::into_inner);
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(decoder(&model).forward(device, &cache.inner, &batch))
+        runtime.block_on(async {
+            let input = input.splice(device, &runs)?;
+            let batch = decoder::Batch::new(input, position, sequences)?;
+            model.run(device, &cache.inner, &batch).await
+        })
     })?;
     Ok(Tensor::from_engine(rows, context))
 }
@@ -227,15 +268,6 @@ impl Override {
     }
 }
 
-impl Override {
-    fn on(&self, context: &Shared) -> Result<decoder::Override, Error> {
-        Ok(decoder::Override {
-            offset: self.offset,
-            rows: self.rows.get().on(context)?,
-        })
-    }
-}
-
 enum InputKind {
     Ids(Py<Tensor>),
     Mixed {
@@ -293,18 +325,32 @@ impl Input {
 }
 
 impl Input {
-    fn on(&self, context: &Shared) -> Result<decoder::Input, Error> {
-        match &self.0 {
-            InputKind::Ids(ids) => Ok(decoder::Input::Ids(ids.get().on(context)?)),
-            InputKind::Mixed { ids, overrides } => Ok(decoder::Input::Mixed {
-                ids: ids.get().on(context)?,
-                overrides: overrides
-                    .iter()
-                    .map(|item| item.get().on(context))
-                    .collect::<Result<_, _>>()?,
-            }),
-            InputKind::Embeds(embeds) => Ok(decoder::Input::Embeds(embeds.get().on(context)?)),
-        }
+    /// The engine's input, and the overrides that are token IDs, by their first row.
+    fn on(&self, context: &Shared) -> Result<(decoder::Input, Vec<(usize, EngineTensor)>), Error> {
+        let mut runs = Vec::new();
+        let input = match &self.0 {
+            InputKind::Ids(ids) => decoder::Input::Ids(ids.get().on(context)?),
+            InputKind::Mixed { ids, overrides } => {
+                let mut embedded = Vec::new();
+                for item in overrides {
+                    let Override { offset, rows } = item.get();
+                    let (offset, rows) = (*offset, rows.get().on(context)?);
+                    match rows.dtype() {
+                        Dtype::I32 => runs.push((offset, rows)),
+                        _ => embedded.push(decoder::EmbeddingOverride {
+                            offset,
+                            embeddings: rows,
+                        }),
+                    }
+                }
+                decoder::Input::Mixed {
+                    ids: ids.get().on(context)?,
+                    overrides: embedded,
+                }
+            }
+            InputKind::Embeds(embeds) => decoder::Input::Embeddings(embeds.get().on(context)?),
+        };
+        Ok((input, runs))
     }
 }
 
@@ -483,10 +529,11 @@ impl Sequence {
 impl Sequence {
     fn on(&self, context: &Shared) -> Result<decoder::Sequence, Error> {
         Ok(decoder::Sequence {
-            len: self.len,
+            len: NonZeroUsize::new(self.len)
+                .ok_or_else(|| models::Error::InvalidInput("request has no tokens".into()))?,
             history: self.history.get().on(context)?,
             mask: self.mask.get().on(context)?,
-            keep: self.keep.0,
+            keep: self.keep.0.clone(),
             adapter: self
                 .adapter
                 .as_ref()
@@ -531,20 +578,6 @@ impl Batch {
             input,
             position,
             sequences,
-        })
-    }
-}
-
-impl Batch {
-    fn on(&self, context: &Shared) -> Result<decoder::Batch, Error> {
-        Ok(decoder::Batch {
-            input: self.input.get().on(context)?,
-            position: self.position.get().on(context)?,
-            sequences: self
-                .sequences
-                .iter()
-                .map(|sequence| sequence.get().on(context))
-                .collect::<Result<_, _>>()?,
         })
     }
 }
@@ -598,7 +631,7 @@ impl From<decoder::Output> for Output {
 }
 
 /// A `Keep`, or the `range` of the rows a request keeps.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Kept(decoder::Keep);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for Kept {
@@ -614,7 +647,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Kept {
         };
         let row = |bound: isize| usize::try_from(bound).ok();
         match (rows.step()?, row(rows.start()?), row(rows.stop()?)) {
-            (1, Some(start), Some(stop)) => Ok(Self(decoder::Keep::Range(start, stop))),
+            (1, Some(start), Some(stop)) => Ok(Self(decoder::Keep::Range(start..stop))),
             _ => Err(PyValueError::new_err(
                 "kept rows are a range of consecutive rows",
             )),
@@ -632,8 +665,8 @@ impl<'py> IntoPyObject<'py> for Kept {
             decoder::Keep::None => Keep::None.into_bound_py_any(py),
             decoder::Keep::Last => Keep::Last.into_bound_py_any(py),
             decoder::Keep::All => Keep::All.into_bound_py_any(py),
-            decoder::Keep::Range(start, stop) => {
-                PyRange::new(py, start.try_into()?, stop.try_into()?).map(Bound::into_any)
+            decoder::Keep::Range(rows) => {
+                PyRange::new(py, rows.start.try_into()?, rows.end.try_into()?).map(Bound::into_any)
             }
         }
     }
@@ -817,21 +850,19 @@ impl Cache {
     }
 }
 
+/// Opens a PEFT LoRA checkpoint in `Storage` as an adapter of one model's calls.
+pub(super) type OpenAdapter = Arc<
+    dyn Fn(&models::Checkpoint) -> Result<decoder::Adapter<models::Storage>, models::Error>
+        + Send
+        + Sync,
+>;
+
 /// The LoRA adapters a decoder's calls run their sequences with: `RANK`, the rank every update
 /// holds, and `SLOTS`, the distinct adapters one call runs with at most.
 /// `Adapter(spec, device, checkpoint)` loads one onto `device`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
-pub(super) struct AdapterSpec {
-    loader: decoder::AdapterLoader,
-}
-
-impl AdapterSpec {
-    /// The adapters of `model`; none when its calls run none.
-    pub(super) fn of<M>(model: &decoder::Decoder<M>) -> Option<Self> {
-        model.adapters().map(|loader| Self { loader })
-    }
-}
+pub(super) struct AdapterSpec(pub(super) OpenAdapter);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -875,7 +906,7 @@ impl Adapter {
         checkpoint: &Checkpoint,
     ) -> Result<Self, Error> {
         let inner = py.detach(|| {
-            let adapter = spec.loader.load(&checkpoint.0)?;
+            let adapter = (spec.0)(&checkpoint.0)?;
             let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
             adapter.to_hbm(&mut context.device)
         })?;
@@ -916,7 +947,7 @@ mod tests {
                     .map(|Kept(keep)| keep)
             };
             assert_eq!(keep(c"Keep.LAST").unwrap(), decoder::Keep::Last);
-            assert_eq!(keep(c"range(1, 3)").unwrap(), decoder::Keep::Range(1, 3));
+            assert_eq!(keep(c"range(1, 3)").unwrap(), decoder::Keep::Range(1..3));
             for refused in [c"range(0, 4, 2)", c"range(-1, 2)", c"range(0, -1)"] {
                 let error = keep(refused).unwrap_err();
                 assert!(error.is_instance_of::<PyValueError>(py), "{refused:?}");

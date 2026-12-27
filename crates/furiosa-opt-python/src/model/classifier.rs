@@ -1,9 +1,9 @@
 //! Sequence classifier root (`Classifier`): a decoder that scores batches on a cache.
 
-use super::decoder::decoder_options;
+use super::decoder::{adapter_source, decoder_options};
 use super::{Checkpoint, ClassifierModel, ModelMemory};
 use crate::Error;
-use crate::decoder::{self, AdapterSpec, Batch, Cache, CacheSpec, Output};
+use crate::decoder::{self, AdapterSpec, Batch, Cache, CacheSpec, OpenAdapter, Output};
 use crate::tensor::{Device, Element, Tensor};
 use furiosa_opt_models as models;
 use pyo3::prelude::*;
@@ -15,7 +15,10 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 /// and scores batches via `forward` or `__call__` in `Hbm`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine")]
-pub(crate) struct Classifier(ModelMemory<ClassifierModel>);
+pub(crate) struct Classifier {
+    model: ModelMemory<ClassifierModel>,
+    adapters: Option<OpenAdapter>,
+}
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -64,82 +67,90 @@ impl Classifier {
             quantization,
             adapters,
         )?;
-        let inner = models::Classifier::<models::Storage>::open(&checkpoint.0, opts)?;
-        Ok(Self(ModelMemory::Storage(inner)))
+        let inner =
+            models::Classifier::<models::Storage>::from_checkpoint(&checkpoint.0, opts.clone())?;
+        let adapters = adapter_source(&checkpoint.0, opts, inner.config())?;
+        Ok(Self {
+            model: ModelMemory::Storage(inner),
+            adapters,
+        })
     }
 
     /// The upstream architecture name the sequence classifier implements.
     #[getter]
     fn architecture(&self, py: Python<'_>) -> &'static str {
-        self.0.with_config(py, |config| config.architecture)
+        self.model.with_config(py, |config| config.architecture)
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
     fn size(&self, py: Python<'_>) -> &'static str {
-        self.0.with_config(py, |config| config.size)
+        self.model.with_config(py, |config| config.size)
     }
 
     /// The dtype of the projection weights.
     #[getter]
     fn precision(&self, py: Python<'_>) -> Element {
-        self.0.with_config(py, |config| Element(config.precision))
+        self.model
+            .with_config(py, |config| Element(config.precision))
     }
 
     /// The chips the model runs on.
     #[getter]
     fn chips(&self, py: Python<'_>) -> usize {
-        self.0.with_config(py, |config| config.chips)
+        self.model.with_config(py, |config| config.chips)
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
     fn kv_cache(&self, py: Python<'_>) -> Element {
-        self.0.with_config(py, |config| Element(config.kv_cache))
+        self.model
+            .with_config(py, |config| Element(config.kv_cache))
     }
 
     /// The cache the model's calls read.
     #[getter]
     fn cache(&self, py: Python<'_>) -> CacheSpec {
-        self.0.with_config(py, CacheSpec::of)
+        self.model.with_config(py, CacheSpec::of)
     }
 
     /// Positions a sequence reaches at most: the context the model attends.
     #[getter]
     fn window(&self, py: Python<'_>) -> usize {
-        self.0.with_config(py, |config| config.limits.window)
+        self.model.with_config(py, |config| config.limits.window)
     }
 
     /// Rows of one call at most, across its sequences.
     #[getter]
     fn rows(&self, py: Python<'_>) -> usize {
-        self.0.with_config(py, |config| config.limits.rows)
+        self.model.with_config(py, |config| config.limits.rows)
     }
 
     /// Multi-row sequences per call, or None when only the row budget applies.
     #[getter]
     fn prompt_slots(&self, py: Python<'_>) -> Option<usize> {
-        self.0.with_config(py, |config| config.limits.prompt_slots)
+        self.model
+            .with_config(py, |config| config.limits.prompt_slots)
     }
 
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self, py: Python<'_>) -> Output {
-        self.0.with_config(py, |config| config.output.into())
+        self.model.with_config(py, |config| config.output.into())
     }
 
     /// Number of score labels.
     #[getter]
     fn num_labels(&self, py: Python<'_>) -> usize {
-        self.0
+        self.model
             .with_config(py, |config| config.num_labels)
             .expect("classifier has num_labels")
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
-    fn adapters(&self, py: Python<'_>) -> Option<AdapterSpec> {
-        self.0.adapters(py)
+    fn adapters(&self) -> Option<AdapterSpec> {
+        self.adapters.clone().map(AdapterSpec)
     }
 
     /// Stage this sequence classifier's weights from `Storage` or download them from `Hbm` into
@@ -151,7 +162,10 @@ impl Classifier {
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Classifier[Host]"))]
     fn to_host(&self, py: Python<'_>) -> Result<Self, Error> {
-        self.0.to_host(py).map(Self)
+        Ok(Self {
+            model: self.model.to_host(py)?,
+            adapters: self.adapters.clone(),
+        })
     }
 
     /// Load this sequence classifier's weights from `Storage` or `Host` into HBM of `device`.
@@ -162,7 +176,10 @@ impl Classifier {
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Classifier[Hbm]"))]
     fn to_hbm(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
-        self.0.to_hbm(py, device).map(Self)
+        Ok(Self {
+            model: self.model.to_hbm(py, device)?,
+            adapters: self.adapters.clone(),
+        })
     }
 
     /// Build a new sequence classifier in the same memory replacing leaves present in `delta` and
@@ -174,7 +191,10 @@ impl Classifier {
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Classifier[_M]"))]
     fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
-        self.0.replace(py, delta).map(Self)
+        Ok(Self {
+            model: self.model.replace(py, delta)?,
+            adapters: self.adapters.clone(),
+        })
     }
 
     /// Overwrite this sequence classifier's weights in place from `delta`.
@@ -184,7 +204,7 @@ impl Classifier {
     ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
     fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
-        self.0.overwrite(py, delta)
+        self.model.overwrite(py, delta)
     }
 
     /// Run `batch` on `cache`, returning `[rows, columns]` FP32 scores with the label columns
@@ -198,8 +218,8 @@ impl Classifier {
     ///     RuntimeError: The device refuses the call.
     #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
     fn forward(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
-        let (inner, context) = self.0.hbm()?;
-        decoder::forward_with(py, inner, context, cache, batch, models::Classifier::model)
+        let (inner, context) = self.model.hbm()?;
+        decoder::forward_with(py, inner, context, cache, batch)
     }
 
     /// Alias for `forward(cache, batch)`.

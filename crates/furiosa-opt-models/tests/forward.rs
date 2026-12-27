@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, HbmBuffer, Storage, Tensor};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, HbmBuffer, Storage, Tensor};
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
 use tracing::Instrument;
 
@@ -50,7 +50,7 @@ forward! {
 fn measure((repo, revision): (&str, &str)) {
     let checkpoint = Checkpoint::from_dir(snapshot((repo, revision))).unwrap();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
+    let model = CausalLM::<Storage>::from_checkpoint(&checkpoint, decoder::Options::new())
         .unwrap()
         .to_hbm(&mut device)
         .unwrap();
@@ -101,28 +101,25 @@ fn measure((repo, revision): (&str, &str)) {
         for (case, cached, tokens, count) in cases {
             let total = count * tokens;
             let buffer = ids.alias(0..total * size_of::<i32>()).unwrap();
-            let batch = Batch {
-                input: Input::Ids(
-                    Tensor::<HbmBuffer>::new(buffer, vec![total], Dtype::I32).unwrap(),
-                ),
-                position: Position::Sequential,
-                sequences: (0..count)
-                    .map(|row| Sequence {
-                        len: tokens,
-                        history: History {
-                            tokens: cached,
-                            groups: vec![cache::Slot::Paged(
-                                (0..used(cached, tokens))
-                                    .map(|block| (block + row * blocks) as u32)
-                                    .collect(),
-                            )],
-                        },
-                        mask: Mask::Causal,
-                        keep: Keep::Last,
-                        adapter: None,
-                    })
-                    .collect(),
-            };
+            let input =
+                Input::Ids(Tensor::<HbmBuffer>::new(buffer, vec![total], Dtype::I32).unwrap());
+            let sequences = (0..count)
+                .map(|row| Sequence {
+                    len: tokens.try_into().unwrap(),
+                    history: History {
+                        tokens: cached,
+                        groups: vec![cache::Slot::Paged(
+                            (0..used(cached, tokens))
+                                .map(|block| (block + row * blocks) as u32)
+                                .collect(),
+                        )],
+                    },
+                    mask: Mask::Causal,
+                    keep: Keep::Last,
+                    adapter: None,
+                })
+                .collect();
+            let batch = Batch::new(input, Position::Sequential, sequences).unwrap();
             for sample in 0..WARMUPS + REPETITIONS {
                 let span = match sample.checked_sub(WARMUPS) {
                     Some(step) => tracing::info_span!("forward", case, step = step + 1),

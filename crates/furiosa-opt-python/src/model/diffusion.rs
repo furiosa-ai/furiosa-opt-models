@@ -145,7 +145,7 @@ impl Diffusion {
     #[staticmethod]
     #[gen_stub(override_return_type(type_repr = "Diffusion[Storage]"))]
     fn open(checkpoint: &Checkpoint) -> Result<Self, Error> {
-        let inner = root::Diffusion::<root::Storage>::open(&checkpoint.0)?;
+        let inner = root::Diffusion::<root::Storage>::from_checkpoint(&checkpoint.0)?;
         Ok(Self(DiffusionMemory::Storage(inner)))
     }
 

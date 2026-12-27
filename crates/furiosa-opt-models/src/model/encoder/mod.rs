@@ -66,14 +66,14 @@ impl<I, M> Encoder<I, M> {
 
 impl Encoder<Image, Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
-    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
+    pub fn from_checkpoint(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(checkpoint, options, "vision", Implementation::serve_vision)
     }
 }
 
 impl Encoder<Clip, Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
-    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
+    pub fn from_checkpoint(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(checkpoint, options, "audio", Implementation::serve_audio)
     }
 }
@@ -340,51 +340,51 @@ mod tests {
             output: 3840,
         };
         assert_eq!(
-            *Vision::<Storage>::open(&checkpoint, Options::new())
+            *Vision::<Storage>::from_checkpoint(&checkpoint, Options::new())
                 .unwrap()
                 .config(),
             vision_config
         );
         assert_eq!(
-            *Audio::<Storage>::open(&checkpoint, Options::new())
+            *Audio::<Storage>::from_checkpoint(&checkpoint, Options::new())
                 .unwrap()
                 .config(),
             audio_config
         );
 
         assert!(matches!(
-            Vision::<Storage>::open(&checkpoint, Options::new().chips(0)),
+            Vision::<Storage>::from_checkpoint(&checkpoint, Options::new().chips(0)),
             Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
         ));
         assert!(matches!(
-            Vision::<Storage>::open(&checkpoint, Options::new().architecture("UnknownEncoder")),
+            Vision::<Storage>::from_checkpoint(&checkpoint, Options::new().architecture("UnknownEncoder")),
             Err(Error::InvalidInput(reason)) if reason.starts_with("UnknownEncoder: ")
         ));
         let two_chips = Options::new().chips(2);
         let qwen = Options::new().architecture("Qwen3ForCausalLM");
         let missing_arch = Checkpoint::default().with_config(json!({}));
         assert!(matches!(
-            Vision::<Storage>::open(&checkpoint, two_chips.clone()),
+            Vision::<Storage>::from_checkpoint(&checkpoint, two_chips.clone()),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            Audio::<Storage>::open(&checkpoint, two_chips),
+            Audio::<Storage>::from_checkpoint(&checkpoint, two_chips),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            Vision::<Storage>::open(&checkpoint, qwen.clone()),
+            Vision::<Storage>::from_checkpoint(&checkpoint, qwen.clone()),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
-            Audio::<Storage>::open(&checkpoint, qwen),
+            Audio::<Storage>::from_checkpoint(&checkpoint, qwen),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
-            Vision::<Storage>::open(&missing_arch, Options::new()),
+            Vision::<Storage>::from_checkpoint(&missing_arch, Options::new()),
             Err(Error::InvalidData { .. })
         ));
         assert!(matches!(
-            Audio::<Storage>::open(&missing_arch, Options::new()),
+            Audio::<Storage>::from_checkpoint(&missing_arch, Options::new()),
             Err(Error::InvalidData { .. })
         ));
     }

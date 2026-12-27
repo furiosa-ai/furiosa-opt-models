@@ -10,15 +10,15 @@ use serde_json::json;
 fn refuses_h3_checkpoint() {
     let source = Checkpoint::default().with_config(json!({"_class_name": "MiniMaxH3Pipeline"}));
     assert!(matches!(
-        Decoder::<Storage>::open(&source, decoder::Options::new()),
+        Decoder::<Storage>::from_checkpoint(&source, decoder::Options::new()),
         Err(Error::Unsupported { name, .. }) if name == "pipeline"
     ));
     assert!(matches!(
-        Vision::<Storage>::open(&source, encoder::Options::new()),
+        Vision::<Storage>::from_checkpoint(&source, encoder::Options::new()),
         Err(Error::Unsupported { name, .. }) if name == "encoder"
     ));
     assert!(matches!(
-        Audio::<Storage>::open(&source, encoder::Options::new()),
+        Audio::<Storage>::from_checkpoint(&source, encoder::Options::new()),
         Err(Error::Unsupported { name, .. }) if name == "encoder"
     ));
 }
@@ -27,7 +27,7 @@ fn refuses_h3_checkpoint() {
 #[test]
 fn requires_component_documents() {
     let source = Checkpoint::default().with_config(json!({"_class_name": "MiniMaxH3Pipeline"}));
-    match Diffusion::<Storage>::open(&source) {
+    match Diffusion::<Storage>::from_checkpoint(&source) {
         Err(Error::Missing(names)) => assert_eq!(names, ["model_index.json"]),
         Err(other) => panic!("expected missing component index, got {other:?}"),
         Ok(_) => panic!("expected missing component index, got Ok"),
@@ -166,6 +166,6 @@ fn checks_valid_documents() {
     );
 
     let source = Checkpoint::from_dir(root.path()).unwrap();
-    let diffusion = Diffusion::<Storage>::open(&source).unwrap();
+    let diffusion = Diffusion::<Storage>::from_checkpoint(&source).unwrap();
     assert_eq!(diffusion.config().chips, 4);
 }

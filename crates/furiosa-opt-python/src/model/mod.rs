@@ -4,7 +4,6 @@
 //! A framework opens a `Checkpoint`, validates a model root in `Storage` without a device, then
 //! stages weights in `Host` or loads them into `Hbm` to run calls.
 
-use super::decoder::AdapterSpec;
 use super::tensor::Device;
 use super::{Error, Shared};
 use furiosa_opt_models as models;
@@ -196,48 +195,15 @@ impl<T: Placed> ModelMemory<T> {
     }
 }
 
-/// A model root whose calls may run LoRA adapters.
-trait Adapted {
-    fn adapters(&self) -> Option<AdapterSpec>;
-}
-
-impl<M> Adapted for models::Decoder<M> {
-    fn adapters(&self) -> Option<AdapterSpec> {
-        AdapterSpec::of(self)
-    }
-}
-
-impl<M> Adapted for models::CausalLM<M> {
-    fn adapters(&self) -> Option<AdapterSpec> {
-        AdapterSpec::of(self.model())
-    }
-}
-
-impl<M> Adapted for models::Classifier<M> {
-    fn adapters(&self) -> Option<AdapterSpec> {
-        AdapterSpec::of(self.model())
-    }
-}
-
-impl<T: Placed<Storage: Adapted, Host: Adapted, Hbm: Adapted>> ModelMemory<T> {
-    fn adapters(&self, py: Python<'_>) -> Option<AdapterSpec> {
-        match self {
-            Self::Storage(model) => model.adapters(),
-            Self::Host(inner) => Self::read(inner, py).adapters(),
-            Self::Hbm { inner, .. } => Self::read(inner, py).adapters(),
-        }
-    }
-}
-
 macro_rules! impl_placed {
-    ($name:ident, $root:ident, $kind:literal, $config:ty) => {
+    ($name:ident, $($root:ident)::+, $kind:literal, $config:ty) => {
         struct $name;
 
         impl Placed for $name {
             const KIND: &'static str = $kind;
-            type Storage = models::$root<models::Storage>;
-            type Host = models::$root<models::Host>;
-            type Hbm = models::$root<models::Hbm>;
+            type Storage = $($root)::+<models::Storage>;
+            type Host = $($root)::+<models::Host>;
+            type Hbm = $($root)::+<models::Hbm>;
             type Config = $config;
 
             fn storage_config(model: &Self::Storage) -> &Self::Config {
@@ -285,26 +251,36 @@ macro_rules! impl_placed {
     };
 }
 
-impl_placed!(DecoderModel, Decoder, "decoder", models::decoder::Config);
+impl_placed!(
+    DecoderModel,
+    decoder::AnyDecoder,
+    "decoder",
+    models::decoder::Config
+);
 impl_placed!(
     CausalModel,
-    CausalLM,
+    models::CausalLM,
     "causal language model",
     models::decoder::Config
 );
 impl_placed!(
     ClassifierModel,
-    Classifier,
+    models::Classifier,
     "sequence classifier",
     models::decoder::Config
 );
 impl_placed!(
     VisionModel,
-    Vision,
+    models::Vision,
     "vision encoder",
     models::encoder::Config
 );
-impl_placed!(AudioModel, Audio, "audio encoder", models::encoder::Config);
+impl_placed!(
+    AudioModel,
+    models::Audio,
+    "audio encoder",
+    models::encoder::Config
+);
 
 #[cfg(test)]
 mod tests {
@@ -314,7 +290,7 @@ mod tests {
     /// A config that Python's `json` writes with a `NaN` is refused with `ValueError` and where it
     /// stops parsing, loaded layers are a range of consecutive ones, `Checkpoint` exposes `keys`,
     /// `__getitem__`, and `from_tensors`, and `Storage` models refuse `replace`, `overwrite`,
-    /// and `forward` with `TypeError`.
+    /// and `forward` with `TypeError`. `Decoder.open` opens a model of every output.
     #[test]
     fn refuses_configs_and_layers_it_cannot_read() {
         Python::initialize();
@@ -392,6 +368,11 @@ causal = CausalLM.open(checkpoint)
 assert causal.architecture == 'Qwen3ForCausalLM'
 classifier = Classifier.open(scorer)
 assert classifier.architecture == 'Qwen3ForSequenceClassification'
+base = Decoder.open(Checkpoint('.', {**qwen3, 'architectures': ['Qwen3Model']}))
+assert base.architecture == 'Qwen3Model'
+assert (base.num_labels, model.num_labels, Decoder.open(scorer).num_labels) == (None, None, 2)
+for root in (base, model, causal, classifier):
+    assert root.adapters is not None, root.architecture
 try:
     Classifier.open(checkpoint)
 except NotImplementedError:

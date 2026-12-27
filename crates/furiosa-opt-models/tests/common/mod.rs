@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use furiosa_opt_models::config::Family;
-use furiosa_opt_models::{Checkpoint, Decoder, Error, Storage, Tensor, TensorMeta, decoder};
+use furiosa_opt_models::{CausalLM, Checkpoint, Error, Storage, Tensor, TensorMeta, decoder};
 use serde_json::Value;
 
 /// The weights of a model folder stored whole, and the index of weights stored in shards, as
@@ -185,7 +185,7 @@ pub fn zeroed(headers: Checkpoint<TensorMeta>) -> Checkpoint {
 pub fn size(architecture: &str, headers: &Checkpoint<TensorMeta>) -> Result<&'static str, Error> {
     let options = decoder::Options::new().architecture(architecture);
     let checkpoint = zeroed(headers.clone());
-    Ok(Decoder::<Storage>::open(&checkpoint, options)?
+    Ok(CausalLM::<Storage>::from_checkpoint(&checkpoint, options)?
         .config()
         .size)
 }

@@ -78,7 +78,8 @@ fn assert_refused(parsed: Result<Decoder<Storage>, Error>, architecture: &str) {
 #[test]
 fn t5_is_refused_until_its_root_exists() {
     for published in [T5_SMALL, T5_V1_1_SMALL] {
-        let parsed = Decoder::<Storage>::open(&published.checkpoint(), decoder::Options::new());
+        let parsed =
+            Decoder::<Storage>::from_checkpoint(&published.checkpoint(), decoder::Options::new());
         assert_refused(parsed, "T5ForConditionalGeneration");
     }
 }
@@ -87,7 +88,8 @@ fn t5_is_refused_until_its_root_exists() {
 /// name yet.
 #[test]
 fn mt5_is_refused_until_its_root_exists() {
-    let parsed = Decoder::<Storage>::open(&MT5_SMALL.checkpoint(), decoder::Options::new());
+    let parsed =
+        Decoder::<Storage>::from_checkpoint(&MT5_SMALL.checkpoint(), decoder::Options::new());
     assert_refused(parsed, "MT5ForConditionalGeneration");
 }
 
@@ -96,7 +98,7 @@ fn mt5_is_refused_until_its_root_exists() {
 #[test]
 fn t5_encoder_is_refused_until_its_root_exists() {
     let options = decoder::Options::new().architecture("T5EncoderModel");
-    let parsed = Decoder::<Storage>::open(&T5_V1_1_SMALL.checkpoint(), options);
+    let parsed = Decoder::<Storage>::from_checkpoint(&T5_V1_1_SMALL.checkpoint(), options);
     assert_refused(parsed, "T5EncoderModel");
 }
 

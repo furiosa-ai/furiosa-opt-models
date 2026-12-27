@@ -1,13 +1,14 @@
 //! Qwen3 quantized to FP8 at load through the engine's Rust API: a BF16 checkpoint loaded with each
 //! quantization decodes; the quantizations it refuses are refused before any weight is read.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Quantization, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Error, HbmBuffer, Storage, Tensor};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, HbmBuffer, Storage, Tensor};
 use furiosa_opt_std::prelude::*;
 
 /// The hub revision of Qwen/Qwen3-0.6B these tests read.
@@ -65,20 +66,18 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    Batch {
-        input: Input::Ids(Tensor::<HbmBuffer>::new(buffer, vec![1], Dtype::I32).unwrap()),
-        position: Position::Sequential,
-        sequences: vec![Sequence {
-            len: 1,
-            history: History {
-                tokens: position,
-                groups: vec![cache::Slot::Paged(BLOCKS.to_vec())],
-            },
-            mask: Mask::Causal,
-            keep: Keep::Last,
-            adapter: None,
-        }],
-    }
+    let ids = Tensor::<HbmBuffer>::new(buffer, vec![1], Dtype::I32).unwrap();
+    let sequence = Sequence {
+        len: NonZeroUsize::MIN,
+        history: History {
+            tokens: position,
+            groups: vec![cache::Slot::Paged(BLOCKS.to_vec())],
+        },
+        mask: Mask::Causal,
+        keep: Keep::Last,
+        adapter: None,
+    };
+    Batch::new(Input::Ids(ids), Position::Sequential, vec![sequence]).unwrap()
 }
 
 /// The I32 token of a one-row output, read back once its call completed.
@@ -100,7 +99,7 @@ fn continues_the_prompt_quantized_at_load() {
     let checkpoint = checkpoint();
     let mut device = device();
     for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-        let model = Decoder::<Storage>::open(
+        let model = CausalLM::<Storage>::from_checkpoint(
             &checkpoint,
             decoder::Options::new().quantization(quantization),
         )
@@ -138,16 +137,15 @@ fn selects_the_line_of_the_quantization_from_the_config() {
     };
     let online = |quantization| decoder::Options::new().quantization(quantization);
     let precision = |options: decoder::Options, checkpoint: &Checkpoint| {
-        let selected = Decoder::<Storage>::open(checkpoint, options).unwrap();
+        let selected = CausalLM::<Storage>::from_checkpoint(checkpoint, options).unwrap();
         (selected.config().size, selected.config().precision)
     };
-    let refusal =
-        |options: decoder::Options, checkpoint: &Checkpoint| match Decoder::<Storage>::open(
-            checkpoint, options,
-        ) {
+    let refusal = |options: decoder::Options, checkpoint: &Checkpoint| {
+        match CausalLM::<Storage>::from_checkpoint(checkpoint, options) {
             Err(Error::InvalidData { name, .. }) => name,
             other => panic!("{:?} is not `InvalidData`", other.map(drop)),
-        };
+        }
+    };
     for stored in [
         Checkpoint::default().with_config(config.clone()),
         declaring(serde_json::Value::Null),

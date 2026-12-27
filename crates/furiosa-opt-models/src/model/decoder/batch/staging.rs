@@ -238,6 +238,7 @@ mod tests {
     use super::*;
     use crate::tensor::{Dtype, Tensor};
     use furiosa_opt_kernels::tensor::parallel::Chip;
+    use std::num::NonZeroUsize;
 
     axes![Envelope = 8, Tables = 64];
 
@@ -285,16 +286,16 @@ mod tests {
                 .to_hbm(&mut device.pdma)
                 .await)
                 .map_err(Error::device("batch"))?;
-            let batch = Batch {
-                input: Input::Ids(Tensor::<HbmBuffer>::new(
+            let batch = Batch::new(
+                Input::Ids(Tensor::<HbmBuffer>::new(
                     tokens,
                     vec![ids.len()],
                     Dtype::I32,
                 )?),
-                position: Position::Sequential,
-                sequences: vec![
+                Position::Sequential,
+                vec![
                     Sequence {
-                        len: 3,
+                        len: NonZeroUsize::new(3).unwrap(),
                         history: History {
                             tokens: 0,
                             groups: vec![Slot::Paged(vec![0])],
@@ -304,7 +305,7 @@ mod tests {
                         adapter: None,
                     },
                     Sequence {
-                        len: 2,
+                        len: NonZeroUsize::new(2).unwrap(),
                         history: History {
                             tokens: 0,
                             groups: vec![Slot::Paged(vec![1])],
@@ -314,8 +315,8 @@ mod tests {
                         adapter: None,
                     },
                 ],
-            };
-            let plan = Plan::<()>::new(&mut device, &batch, &limits, &cache)?;
+            )?;
+            let plan = Plan::<()>::new(&batch, &limits, &cache)?;
             let read = vec![5, 6, 7];
             let (staged, views) = plan
                 .stage::<Envelope, Tables, Chip>(&mut device, &[(read.clone(), 70)], 0)

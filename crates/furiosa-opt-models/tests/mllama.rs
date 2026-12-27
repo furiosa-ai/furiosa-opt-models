@@ -25,7 +25,7 @@ const MLLAMA_11B: Published = Published::new(
 /// refuses: no type serves the name yet.
 #[test]
 fn mllama_is_refused_until_its_root_exists() {
-    match Decoder::<Storage>::open(&MLLAMA_11B.checkpoint(), decoder::Options::new()) {
+    match Decoder::<Storage>::from_checkpoint(&MLLAMA_11B.checkpoint(), decoder::Options::new()) {
         Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, "MllamaForConditionalGeneration");
             assert_eq!(reason, "no model type is implemented");

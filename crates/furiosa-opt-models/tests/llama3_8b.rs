@@ -1,6 +1,7 @@
 //! Llama's tree in BF16 through the engine's Rust API, Llama-3-8B and Mistral-7B: the
 //! implementation each checkpoint selects, loaded and decoded one position a call.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -8,7 +9,7 @@ use std::time::Instant;
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, HbmBuffer, Storage, Tensor};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, HbmBuffer, Storage, Tensor};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
 
 /// The hub repository and revision of Llama-3-8B this test reads.
@@ -75,20 +76,18 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    Batch {
-        input: Input::Ids(Tensor::<HbmBuffer>::new(buffer, vec![1], Dtype::I32).unwrap()),
-        position: Position::Sequential,
-        sequences: vec![Sequence {
-            len: 1,
-            history: History {
-                tokens: position,
-                groups: vec![cache::Slot::Paged(BLOCKS.to_vec())],
-            },
-            mask: Mask::Causal,
-            keep: Keep::Last,
-            adapter: None,
-        }],
-    }
+    let ids = Tensor::<HbmBuffer>::new(buffer, vec![1], Dtype::I32).unwrap();
+    let sequence = Sequence {
+        len: NonZeroUsize::MIN,
+        history: History {
+            tokens: position,
+            groups: vec![cache::Slot::Paged(BLOCKS.to_vec())],
+        },
+        mask: Mask::Causal,
+        keep: Keep::Last,
+        adapter: None,
+    };
+    Batch::new(Input::Ids(ids), Position::Sequential, vec![sequence]).unwrap()
 }
 
 /// The I32 token of a one-row output, read back once its call completed.
@@ -108,7 +107,7 @@ async fn token(device: &mut Device, tokens: Tensor<HbmBuffer>) -> i32 {
 fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
     let checkpoint = checkpoint(hub);
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
+    let model = CausalLM::<Storage>::from_checkpoint(&checkpoint, decoder::Options::new())
         .unwrap()
         .to_hbm(&mut device)
         .unwrap();
@@ -170,7 +169,8 @@ fn the_config_selects_the_8b_implementation() {
     let config = std::fs::read(snapshot(LLAMA, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
     let checkpoint = Checkpoint::from_dir(directory.path()).unwrap();
-    let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
+    let selected =
+        CausalLM::<Storage>::from_checkpoint(&checkpoint, decoder::Options::new()).unwrap();
     let config = selected.config();
     assert_eq!(
         (config.architecture, config.size, config.chips),
@@ -185,7 +185,8 @@ fn the_config_selects_the_mistral_implementation() {
     let config = std::fs::read(snapshot(MISTRAL, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
     let checkpoint = Checkpoint::from_dir(directory.path()).unwrap();
-    let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
+    let selected =
+        CausalLM::<Storage>::from_checkpoint(&checkpoint, decoder::Options::new()).unwrap();
     let config = selected.config();
     assert_eq!(
         (config.architecture, config.size, config.chips),

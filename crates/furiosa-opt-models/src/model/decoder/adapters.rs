@@ -1,7 +1,7 @@
 //! The LoRA adapters a decoder's calls run their requests with.
 //!
 //! - An adapter is a PEFT checkpoint loaded into HBM as the decoder's adapter tree
-//!   (`Decoder::Adapter`). Nothing changes it, so a call reads it where it lies: a framework makes
+//!   (`Adapting::Adapter`). Nothing changes it, so a call reads it where it lies: a framework makes
 //!   an adapter active by putting it in a slot of the list it calls with, without a copy.
 //! - A call holds at most [`SLOTS`] adapters, and each slot's update runs on every row: a slot no
 //!   request names reads another slot's adapter, its selection zero on every row.
@@ -344,25 +344,9 @@ impl<M> PartialEq for Adapter<M> {
 
 impl<M> Eq for Adapter<M> {}
 
-/// Opens PEFT LoRA checkpoints as adapters of one decoder type.
-#[derive(Clone, Copy)]
-pub struct AdapterLoader(pub(super) fn(&Checkpoint) -> Result<Adapter<Storage>, Error>);
-
-impl AdapterLoader {
-    /// Open `checkpoint` in `Storage`; the adapter's `to_hbm` then loads its terms onto a device.
-    pub fn load(self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error> {
-        (self.0)(checkpoint)
-    }
-}
-
-impl fmt::Debug for AdapterLoader {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("AdapterLoader")
-    }
-}
-
 impl Adapter<Storage> {
-    pub(super) fn open_typed<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
+    /// The adapter tree `T` that `checkpoint` holds, once its LoRA config is one the terms serve.
+    pub(super) fn from_checkpoint<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
     where
         T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
         T::In<Lazy>: Load,
@@ -541,11 +525,11 @@ mod tests {
         };
         let (valid, invalid) = (lora(4), lora(64));
         assert!(matches!(
-            Adapter::<Storage>::open_typed::<MockTree>(&invalid),
+            Adapter::<Storage>::from_checkpoint::<MockTree>(&invalid),
             Err(Error::Unsupported { name, .. }) if name == "adapter_config.json:r"
         ));
 
-        let storage = Adapter::<Storage>::open_typed::<MockTree>(&valid).unwrap();
+        let storage = Adapter::<Storage>::from_checkpoint::<MockTree>(&valid).unwrap();
         assert_eq!(storage, storage.clone());
         let host = storage.to_host().unwrap();
         assert_eq!(host, host.clone());

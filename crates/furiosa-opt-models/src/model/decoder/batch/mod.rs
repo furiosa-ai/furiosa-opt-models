@@ -1,13 +1,15 @@
 //! One call of a decoder: its requests validated and planned on the host, then its operands
 //! staged on the device.
 //!
-//! - `Plan::new` is the only place a request is validated. It reads no token ID: the IDs stay on
-//!   the device, and the framework keeps each one in the vocabulary.
+//! - `Batch::new` refuses operands that do not fit their sequences, and `Plan::new` a call its
+//!   decoder or cache does not serve. Neither reads a token ID: the IDs stay on the device, and the
+//!   framework keeps each one in the vocabulary.
 //! - The call's rows are the appended rows of its one-row requests, then of the others, each in
 //!   request order; its compact history names each request's rows, its cached positions and the
 //!   blocks they use. A call returns its kept rows in request order.
 
 mod compact;
+mod flat;
 mod operands;
 mod staging;
 
@@ -16,8 +18,7 @@ use super::{
     cache::Slot,
 };
 use crate::Error;
-use crate::tensor::{Dtype, share};
-use furiosa_opt_kernels::ops::index::copy;
+use crate::tensor::share;
 use furiosa_opt_std::prelude::*;
 use std::{collections::HashSet, marker::PhantomData, ops::Range};
 
@@ -95,14 +96,9 @@ pub(crate) struct Plan<'a, A> {
 }
 
 impl<'a, A> Plan<'a, A> {
-    /// Validate and plan `batch` on `cache` within `limits` in a single pass, refusing any
-    /// invalid or unsupported call before allocating or copying on `device`.
-    pub(crate) fn new(
-        device: &mut Device,
-        batch: &'a Batch,
-        limits: &Limits,
-        cache: &Cache,
-    ) -> Result<Self, Error>
+    /// Plan `batch` on `cache` within `limits` on the host alone, refusing a call the decoder does
+    /// not serve or that breaks a limit.
+    pub(crate) fn new(batch: &'a Batch, limits: &Limits, cache: &Cache) -> Result<Self, Error>
     where
         A: 'static,
     {
@@ -129,109 +125,13 @@ impl<'a, A> Plan<'a, A> {
         if blocks.is_empty() {
             return Err(unsupported("a call plans paged cache groups"));
         }
-        if batch.sequences.is_empty() {
-            return Err(invalid("call has no requests"));
-        }
-
-        let mut input_spans = Vec::with_capacity(batch.sequences.len());
-        let mut total = 0usize;
-        for sequence in &batch.sequences {
-            if sequence.len == 0 {
-                return Err(invalid("request has no tokens"));
-            }
-            let end = total
-                .checked_add(sequence.len)
-                .ok_or_else(|| invalid("batch token count overflows usize"))?;
-            input_spans.push(total..end);
-            total = end;
-        }
-
-        let (ids, overrides) = match &batch.input {
-            Input::Ids(ids) => (ids, [].as_slice()),
-            Input::Mixed { ids, overrides } => (ids, overrides.as_slice()),
-            Input::Embeds(_) => return Err(unsupported("embedding inputs are not served")),
+        let ids = match batch.input() {
+            Input::Ids(ids) => ids,
+            Input::Mixed { ids, overrides } if overrides.is_empty() => ids,
+            Input::Mixed { .. } => return Err(unsupported("embedding overrides are not served")),
+            Input::Embeddings(_) => return Err(unsupported("embedding inputs are not served")),
         };
-        if ids.dtype() != Dtype::I32 {
-            return Err(invalid("token IDs must have I32 dtype"));
-        }
-        match ids.shape() {
-            [count] if *count == total => {}
-            [_] => return Err(invalid("sequence lengths do not match token count")),
-            _ => return Err(invalid("token IDs must be one-dimensional")),
-        }
-
-        let mut has_row_overrides = false;
-        let mut id_overrides: Vec<(Range<usize>, &HbmBuffer)> = Vec::new();
-        for item in overrides {
-            match item.rows.dtype() {
-                Dtype::Bf16 => {
-                    let [count, width] = match item.rows.shape() {
-                        &[count, width] => [count, width],
-                        _ => return Err(invalid("BF16 override rows must be two-dimensional")),
-                    };
-                    if count == 0 || width == 0 {
-                        return Err(invalid("override rows must be non-empty"));
-                    }
-                    let end = item
-                        .offset
-                        .checked_add(count)
-                        .ok_or_else(|| invalid("override range overflows usize"))?;
-                    let seq_index = input_spans
-                        .iter()
-                        .position(|span| span.start <= item.offset && item.offset < span.end)
-                        .ok_or_else(|| invalid("override lies outside batch tokens"))?;
-                    if end > input_spans[seq_index].end {
-                        return Err(invalid("override crosses sequence boundary"));
-                    }
-                    has_row_overrides = true;
-                }
-                Dtype::I32 => {
-                    let count = match item.rows.shape() {
-                        &[count] => count,
-                        _ => return Err(invalid("I32 override rows must be one-dimensional")),
-                    };
-                    if count == 0 {
-                        return Err(invalid("override rows must be non-empty"));
-                    }
-                    let end = item
-                        .offset
-                        .checked_add(count)
-                        .ok_or_else(|| invalid("override range overflows usize"))?;
-                    if end > total {
-                        return Err(invalid("override lies outside batch tokens"));
-                    }
-                    id_overrides.push((item.offset..end, item.rows.buffer()));
-                }
-                _ => return Err(invalid("override rows must have BF16 or I32 dtype")),
-            }
-        }
-        if has_row_overrides {
-            return Err(unsupported("row overrides are not served"));
-        }
-        if !id_overrides.is_empty() && device.topology().chips != 1 {
-            return Err(unsupported("token ID overrides run on one chip"));
-        }
-
-        if let Position::Explicit(positions) = &batch.position {
-            if positions.dtype() != Dtype::I32 {
-                return Err(invalid("explicit positions must have I32 dtype"));
-            }
-            match positions.shape() {
-                [count] | [1, count] if *count == total => {}
-                [3, count] if *count == total => {
-                    if batch.sequences.len() > 1 {
-                        return Err(unsupported(
-                            "multi-section explicit positions require a single sequence",
-                        ));
-                    }
-                }
-                [_] | [1, _] | [3, _] => {
-                    return Err(invalid(
-                        "explicit position count does not match token count",
-                    ));
-                }
-                _ => return Err(invalid("explicit positions must have shape [n] or [R, n]")),
-            }
+        if let Position::Explicit(_) = batch.position() {
             return Err(unsupported("explicit positions are not served"));
         }
 
@@ -267,15 +167,7 @@ impl<'a, A> Plan<'a, A> {
                 Mask::Causal => {}
                 Mask::Full => return Err(unsupported("full visibility masks are not served")),
                 Mask::Spans(_) => return Err(unsupported("span visibility masks are not served")),
-                Mask::Custom(mask) => {
-                    if !matches!(mask.dtype(), Dtype::U8 | Dtype::Bool) {
-                        return Err(invalid("custom mask must have BOOL or U8 dtype"));
-                    }
-                    if mask.shape() != [sequence.len, sequence.len] {
-                        return Err(invalid("custom mask shape must match sequence length"));
-                    }
-                    return Err(unsupported("visibility masks are not served"));
-                }
+                Mask::Custom(_) => return Err(unsupported("visibility masks are not served")),
             }
 
             if sequence.history.groups.len() != blocks.len() {
@@ -291,7 +183,7 @@ impl<'a, A> Plan<'a, A> {
                 };
                 groups.push(ids);
             }
-            let end = sequence.history.tokens.saturating_add(sequence.len);
+            let end = sequence.history.tokens.saturating_add(sequence.len.get());
             if end > limits.window {
                 return Err(invalid("request extends past the context window"));
             }
@@ -308,16 +200,9 @@ impl<'a, A> Plan<'a, A> {
                 }
             }
             seq_blocks.push(groups);
-
-            match sequence.keep {
-                Keep::Range(from, to) if from > to || to > sequence.len => {
-                    return Err(invalid("kept rows lie outside the appended rows"));
-                }
-                _ => {}
-            }
         }
 
-        let spans = layout(batch.sequences.iter().map(|sequence| sequence.len));
+        let spans = layout(batch.sequences.iter().map(|sequence| sequence.len.get()));
         let count = spans.iter().map(|span| span.end).max().unwrap_or(0);
         if count > limits.rows {
             return Err(invalid("call has more rows than compiled"));
@@ -331,7 +216,7 @@ impl<'a, A> Plan<'a, A> {
                 .all(|(sequence, groups)| {
                     let ids = groups[group];
                     let cached = sequence.history.tokens;
-                    (cached..cached + sequence.len)
+                    (cached..cached + sequence.len.get())
                         .all(|p| written.insert(ids[p / block] as usize * block + p % block))
                 })
         });
@@ -340,11 +225,11 @@ impl<'a, A> Plan<'a, A> {
         }
 
         let kept: Vec<usize> = (batch.sequences.iter().zip(&spans))
-            .flat_map(|(sequence, span)| match sequence.keep {
+            .flat_map(|(sequence, span)| match &sequence.keep {
                 Keep::None => span.end..span.end,
                 Keep::Last => span.end - 1..span.end,
                 Keep::All => span.clone(),
-                Keep::Range(from, to) => span.start + from..span.start + to,
+                Keep::Range(rows) => span.start + rows.start..span.start + rows.end,
             })
             .collect();
         let mut ascending = kept.clone();
@@ -385,43 +270,14 @@ impl<'a, A> Plan<'a, A> {
             .into_iter()
             .unzip();
 
-        let ids_buffer = if id_overrides.is_empty() {
-            ids.buffer().alias(..).map_err(Error::device("batch"))?
-        } else {
-            let mut buffer =
-                HbmBuffer::alloc(device, ids.buffer().size()).map_err(Error::device("batch"))?;
-            copy(device, [(ids.buffer(), &mut buffer)])?;
-            let word = size_of::<i32>();
-            let overlaps = id_overrides.iter().enumerate().any(|(i, (a, _))| {
-                id_overrides[i + 1..]
-                    .iter()
-                    .any(|(b, _)| a.start < b.end && b.start < a.end)
-            });
-            if overlaps {
-                for (range, source) in &id_overrides {
-                    let mut target = buffer
-                        .alias(range.start * word..range.end * word)
-                        .map_err(Error::device("batch"))?;
-                    copy(device, [(*source, &mut target)])?;
-                }
-            } else {
-                let mut targets = id_overrides
-                    .iter()
-                    .map(|(range, _)| {
-                        buffer
-                            .alias(range.start * word..range.end * word)
-                            .map_err(Error::device("batch"))
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?;
-                let sources = id_overrides.iter().map(|(_, source)| *source);
-                copy(device, sources.zip(&mut targets))?;
-            }
-            buffer
-        };
-        let tokens = input_spans
-            .into_iter()
-            .zip(spans)
-            .map(|(input_span, call_span)| Ok((Rows::new(&ids_buffer, input_span)?, call_span)))
+        let mut start = 0;
+        let tokens = (batch.sequences.iter().zip(spans))
+            .map(|(sequence, span)| {
+                let end = start + sequence.len.get();
+                let rows = Rows::new(ids.buffer(), start..end)?;
+                start = end;
+                Ok((rows, span))
+            })
             .collect::<Result<Vec<_>, Error>>()?;
 
         Ok(Self {
@@ -461,9 +317,10 @@ fn layout(lens: impl Iterator<Item = usize> + Clone) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::super::cache::Window;
-    use super::super::{History, Override, Pool, Sequence, Spec};
+    use super::super::{EmbeddingOverride, History, Pool, Sequence, Spec};
     use super::*;
-    use crate::Tensor;
+    use crate::{Dtype, Tensor};
+    use std::num::NonZeroUsize;
 
     /// One paged group of one layer whose blocks hold `block` tokens, and no adapter.
     fn limits(block: usize) -> Limits {
@@ -493,20 +350,15 @@ mod tests {
 
     /// `count` token IDs on the device; a plan reads none of them.
     fn ids(device: &Device, count: usize) -> Result<Tensor<HbmBuffer>, Error> {
-        let bytes = count.max(1) * size_of::<i32>();
+        let bytes = count * size_of::<i32>();
         let buffer = HbmBuffer::alloc(device, bytes).map_err(Error::device("batch"))?;
-        let buffer = if count == 0 {
-            buffer.alias(0..0).map_err(Error::device("batch"))?
-        } else {
-            buffer
-        };
         Tensor::<HbmBuffer>::new(buffer, vec![count], Dtype::I32)
     }
 
     /// One sequence appending `count` tokens after `cached` positions in `blocks`, keeping the last.
     fn sequence(blocks: &[u32], cached: usize, count: usize) -> Sequence {
         Sequence {
-            len: count,
+            len: NonZeroUsize::new(count).unwrap(),
             history: History {
                 tokens: cached,
                 groups: vec![Slot::Paged(blocks.to_vec())],
@@ -519,22 +371,14 @@ mod tests {
 
     /// A flat batch covering `sequences` with matching sequential I32 token storage on `device`.
     fn batch(device: &Device, sequences: Vec<Sequence>) -> Result<Batch, Error> {
-        let total = sequences.iter().map(|s| s.len).sum();
-        Ok(Batch {
-            input: Input::Ids(ids(device, total)?),
-            position: Position::Sequential,
-            sequences,
-        })
+        let total = sequences.iter().map(|s| s.len.get()).sum();
+        let input = Input::Ids(ids(device, total)?);
+        Batch::new(input, Position::Sequential, sequences)
     }
 
     /// A plan of unit-typed adapters.
-    fn plan<'a>(
-        device: &mut Device,
-        batch: &'a Batch,
-        limits: &Limits,
-        cache: &Cache,
-    ) -> Result<Plan<'a, ()>, Error> {
-        Plan::new(device, batch, limits, cache)
+    fn plan<'a>(batch: &'a Batch, limits: &Limits, cache: &Cache) -> Result<Plan<'a, ()>, Error> {
+        Plan::new(batch, limits, cache)
     }
 
     /// Rows view the storage they lie in: a range ending at its end is accepted; one past it, one
@@ -565,11 +409,11 @@ mod tests {
     /// cache there, as a framework pads its block table, is accepted.
     #[test]
     fn accepts_any_block_past_the_used_ones() -> Result<(), Error> {
-        let mut device = device()?;
+        let device = device()?;
         let limits = limits(4);
         let cache = Cache::new(&device, &limits.cache, 8)?;
         let call = batch(&device, vec![sequence(&[7, 5, 99], 3, 2)])?;
-        plan(&mut device, &call, &limits, &cache)?;
+        plan(&call, &limits, &cache)?;
         Ok(())
     }
 
@@ -577,7 +421,7 @@ mod tests {
     /// from its own blocks; a request must name blocks for every group.
     #[test]
     fn plans_every_cache_group() -> Result<(), Error> {
-        let mut device = device()?;
+        let device = device()?;
         let mut limits = limits(4);
         limits.cache.groups.push(Group {
             pool: 0,
@@ -588,11 +432,11 @@ mod tests {
         let cache = Cache::new(&device, &limits.cache, 8)?;
         let mut seq = sequence(&[7, 5], 3, 2);
         let missing = batch(&device, vec![seq.clone()])?;
-        let error = plan(&mut device, &missing, &limits, &cache).err();
+        let error = plan(&missing, &limits, &cache).err();
         assert!(matches!(error, Some(Error::InvalidInput(_))));
         seq.history.groups.push(Slot::Paged(vec![1, 6]));
         let call = batch(&device, vec![seq])?;
-        let planned = plan(&mut device, &call, &limits, &cache)?;
+        let planned = plan(&call, &limits, &cache)?;
         axes![Segments = 1, Blocks = 64, Kept = 1];
         for (group, ids) in [(0, [7, 5]), (1, [1, 6])] {
             let [_, blocks, _, _] = planned.compact[group].arrays::<Segments, Blocks, Kept>()?;
@@ -605,7 +449,7 @@ mod tests {
     /// `Range` the ones it names and `None` none, with the rows of earlier requests first.
     #[test]
     fn keeps_selected_rows_in_request_order() -> Result<(), Error> {
-        let mut device = device()?;
+        let device = device()?;
         let limits = limits(16);
         let cache = Cache::new(&device, &limits.cache, 8)?;
         let keeping = |blocks: &[u32], cached, count, keep| Sequence {
@@ -618,11 +462,11 @@ mod tests {
                 keeping(&[7], 5, 1, Keep::Last),
                 keeping(&[2], 0, 2, Keep::None),
                 keeping(&[5], 0, 2, Keep::All),
-                keeping(&[6], 0, 3, Keep::Range(1, 3)),
+                keeping(&[6], 0, 3, Keep::Range(1..3)),
             ],
         )?;
         let kept = [0, 3, 4, 6, 7];
-        assert_eq!(plan(&mut device, &call, &limits, &cache)?.kept(), kept);
+        assert_eq!(plan(&call, &limits, &cache)?.kept(), kept);
         Ok(())
     }
 
@@ -634,10 +478,10 @@ mod tests {
     }
 
     /// Each rule refuses a call that breaks only it, as invalid input with its own message; a kept
-    /// range may be empty but not reversed.
+    /// range may be empty.
     #[test]
     fn refuses_invalid_requests() -> Result<(), Error> {
-        let mut device = device()?;
+        let device = device()?;
         let limits = limits(16);
         let cache = Cache::new(&device, &limits.cache, 64)?;
         let other = Cache::new(&device, &self::limits(4).cache, 64)?;
@@ -659,21 +503,7 @@ mod tests {
         let wide_cache = Cache::new(&device, &wide.cache, 64)?;
         let mut two = sequence(&[7], 0, 1);
         two.history.groups.push(Slot::Paged(vec![8]));
-        let past = Sequence {
-            keep: Keep::Range(0, 2),
-            ..sequence(&[7], 0, 1)
-        };
-        let reversed = Sequence {
-            keep: Keep::Range(1, 0),
-            ..sequence(&[7], 0, 1)
-        };
         let cases = [
-            (
-                batch(&device, vec![])?,
-                &limits,
-                &cache,
-                "call has no requests",
-            ),
             (
                 batch(&device, vec![sequence(&[7], 0, 1)])?,
                 &limits,
@@ -685,12 +515,6 @@ mod tests {
                 &limits,
                 &cache,
                 "request holds a block list for each cache group",
-            ),
-            (
-                batch(&device, vec![sequence(&[7], 0, 0)])?,
-                &limits,
-                &cache,
-                "request has no tokens",
             ),
             (
                 batch(&device, vec![sequence(&[7], 2, 3)])?,
@@ -720,18 +544,6 @@ mod tests {
                 "block ID is outside the cache",
             ),
             (
-                batch(&device, vec![past])?,
-                &limits,
-                &cache,
-                "kept rows lie outside the appended rows",
-            ),
-            (
-                batch(&device, vec![reversed])?,
-                &limits,
-                &cache,
-                "kept rows lie outside the appended rows",
-            ),
-            (
                 batch(&device, vec![sequence(&[7], 0, 9)])?,
                 &limits,
                 &cache,
@@ -745,24 +557,18 @@ mod tests {
             ),
         ];
         for (call, limits, cache, message) in cases {
-            let error = plan(&mut device, &call, limits, cache)
-                .err()
-                .expect(message);
+            let error = plan(&call, limits, cache).err().expect(message);
             assert!(
                 matches!(&error, Error::InvalidInput(reason) if reason == message),
                 "{message}: {error}"
             );
         }
         let empty = Sequence {
-            keep: Keep::Range(1, 1),
+            keep: Keep::Range(1..1),
             ..sequence(&[7], 0, 1)
         };
         let empty_call = batch(&device, vec![empty])?;
-        assert!(
-            plan(&mut device, &empty_call, &limits, &cache)?
-                .kept()
-                .is_empty()
-        );
+        assert!(plan(&empty_call, &limits, &cache)?.kept().is_empty());
         Ok(())
     }
 
@@ -770,7 +576,7 @@ mod tests {
     /// feature's own message, and so is a cache without paged groups or with another kind of group.
     #[test]
     fn refuses_unserved_requests() -> Result<(), Error> {
-        let mut device = device()?;
+        let device = device()?;
         let limits = limits(16);
         let cache = Cache::new(&device, &limits.cache, 8)?;
         let plain = || sequence(&[7], 0, 1);
@@ -792,11 +598,11 @@ mod tests {
                 ..plain()
             }],
         )?;
-        let explicit_pos = Batch {
-            input: Input::Ids(ids(&device, 1)?),
-            position: Position::Explicit(hbm(&device, 4, vec![1], Dtype::I32)?),
-            sequences: vec![plain()],
-        };
+        let explicit_pos = Batch::new(
+            Input::Ids(ids(&device, 1)?),
+            Position::Explicit(hbm(&device, 4, vec![1], Dtype::I32)?),
+            vec![plain()],
+        )?;
         let custom_mask = batch(
             &device,
             vec![Sequence {
@@ -804,27 +610,25 @@ mod tests {
                 ..plain()
             }],
         )?;
-        let row_override = Batch {
-            input: Input::Mixed {
+        let embedding_override = Batch::new(
+            Input::Mixed {
                 ids: ids(&device, 1)?,
-                overrides: vec![Override {
+                overrides: vec![EmbeddingOverride {
                     offset: 0,
-                    rows: hbm(&device, 32, vec![1, 16], Dtype::Bf16)?,
+                    embeddings: hbm(&device, 32, vec![1, 16], Dtype::Bf16)?,
                 }],
             },
-            position: Position::Sequential,
-            sequences: vec![plain()],
-        };
+            Position::Sequential,
+            vec![plain()],
+        )?;
         let cases = [
             (adapted, "adapters are not served"),
             (explicit_pos, "explicit positions are not served"),
             (custom_mask, "visibility masks are not served"),
-            (row_override, "row overrides are not served"),
+            (embedding_override, "embedding overrides are not served"),
         ];
         for (call, message) in cases {
-            let error = plan(&mut device, &call, &limits, &cache)
-                .err()
-                .expect(message);
+            let error = plan(&call, &limits, &cache).err().expect(message);
             assert!(
                 matches!(&error, Error::Unsupported { reason, .. } if reason == message),
                 "{message}: {error}"
@@ -846,9 +650,7 @@ mod tests {
             let mut layered = limits.clone();
             edit(&mut layered.cache.groups);
             let cache = Cache::new(&device, &layered.cache, 8)?;
-            let error = plan(&mut device, &plain_call, &layered, &cache)
-                .err()
-                .expect("a group");
+            let error = plan(&plain_call, &layered, &cache).err().expect("a group");
             assert!(matches!(error, Error::Unsupported { .. }), "{case}");
             assert_eq!(
                 error.to_string(),
@@ -863,7 +665,7 @@ mod tests {
     /// compiled, and refuses an adapter loaded for another model type.
     #[test]
     fn refuses_excess_and_mismatched_adapters() -> Result<(), Error> {
-        let mut device = device()?;
+        let device = device()?;
         let limits = Limits {
             adapters: 2,
             ..limits(16)
@@ -885,18 +687,18 @@ mod tests {
                 with(2, a1.clone()),
             ],
         )?;
-        let planned = Plan::<u32>::new(&mut device, &shared, &limits, &cache)?;
+        let planned = Plan::<u32>::new(&shared, &limits, &cache)?;
         assert_eq!(planned.adapters().unwrap().held(), [&1u32, &2u32]);
 
         let too_many = batch(&device, vec![with(0, a1.clone()), with(1, a2), with(2, a3)])?;
-        let error = Plan::<u32>::new(&mut device, &too_many, &limits, &cache)
+        let error = Plan::<u32>::new(&too_many, &limits, &cache)
             .err()
             .expect("more adapters than compiled");
         assert!(matches!(error, Error::InvalidInput(_)));
         assert_eq!(error.to_string(), "call holds more adapters than compiled");
 
         let mismatched = batch(&device, vec![with(0, a1)])?;
-        let error = Plan::<()>::new(&mut device, &mismatched, &limits, &cache)
+        let error = Plan::<()>::new(&mismatched, &limits, &cache)
             .err()
             .expect("adapter for another model");
         assert!(matches!(error, Error::InvalidInput(_)));

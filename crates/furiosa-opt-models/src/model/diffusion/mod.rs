@@ -151,7 +151,7 @@ impl<M> Diffusion<M> {
 impl Diffusion<Storage> {
     /// Validate `checkpoint`'s diffusion pipeline architecture and component documents without
     /// opening a device.
-    pub fn open(checkpoint: &Checkpoint) -> Result<Self, Error> {
+    pub fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, Error> {
         let source = checkpoint.view();
         let (architecture, implementations) = registry::resolve_architecture(source, None)?;
         let implementation =
@@ -334,8 +334,8 @@ mod tests {
 
     fn assert_data_traits<T: Clone + Debug + Send + Sync>() {}
 
-    /// `Diffusion::open` refuses non-diffusion, unknown, and unimplemented checkpoints without
-    /// opening a device, and diffusion types satisfy `Debug + Send + Sync`.
+    /// `Diffusion::from_checkpoint` refuses non-diffusion, unknown, and unimplemented checkpoints
+    /// without opening a device, and diffusion types satisfy `Debug + Send + Sync`.
     #[test]
     fn rejects_non_diffusion() {
         assert_handle_traits::<SharedDevice>();
@@ -361,27 +361,27 @@ mod tests {
         let decoder =
             Checkpoint::default().with_config(json!({"architectures": ["Qwen3ForCausalLM"]}));
         assert!(matches!(
-            Diffusion::<Storage>::open(&decoder),
+            Diffusion::<Storage>::from_checkpoint(&decoder),
             Err(Error::Unsupported { name, .. }) if name == "pipeline"
         ));
 
         let unimplemented =
             Checkpoint::default().with_config(json!({"_class_name": "FluxPipeline"}));
         assert!(matches!(
-            Diffusion::<Storage>::open(&unimplemented),
+            Diffusion::<Storage>::from_checkpoint(&unimplemented),
             Err(Error::Unsupported { name, .. }) if name == "FluxPipeline"
         ));
 
         let missing = Checkpoint::default().with_config(json!({}));
         assert!(matches!(
-            Diffusion::<Storage>::open(&missing),
+            Diffusion::<Storage>::from_checkpoint(&missing),
             Err(Error::InvalidData { name, .. }) if name == "config.json:architectures"
         ));
 
         let unknown =
             Checkpoint::default().with_config(json!({"_class_name": "UnknownDiffusionPipeline"}));
         assert!(matches!(
-            Diffusion::<Storage>::open(&unknown),
+            Diffusion::<Storage>::from_checkpoint(&unknown),
             Err(Error::InvalidData { name, .. }) if name == "UnknownDiffusionPipeline"
         ));
     }

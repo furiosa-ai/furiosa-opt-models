@@ -915,7 +915,7 @@ mod tests {
     use crate::Error;
     use crate::Storage;
     use crate::checkpoint::Checkpoint;
-    use crate::model::decoder::{self, Decoder};
+    use crate::model::decoder::{self, CausalLM, Decoder};
     use crate::model::encoder::{self, Audio, Vision};
     use serde_json::json;
     use std::collections::HashSet;
@@ -1018,7 +1018,7 @@ mod tests {
     fn selects_the_first_listed_architecture() {
         let refusal = |config| {
             let checkpoint = Checkpoint::default().with_config(config);
-            match Decoder::<Storage>::open(&checkpoint, decoder::Options::new()) {
+            match CausalLM::<Storage>::from_checkpoint(&checkpoint, decoder::Options::new()) {
                 Err(Error::InvalidData { name, .. }) => ("invalid", name),
                 Err(Error::Unsupported { name, .. }) => ("unsupported", name),
                 other => panic!("{:?}", other.map(|chosen| chosen.config().architecture)),
@@ -1066,17 +1066,17 @@ mod tests {
             "architectures": ["Gemma4UnifiedForConditionalGeneration"],
         }));
 
-        let vision = Vision::<Storage>::open(&media, encoder::Options::new()).unwrap();
+        let vision = Vision::<Storage>::from_checkpoint(&media, encoder::Options::new()).unwrap();
         assert_eq!(vision.config().chips, 1);
         assert_eq!(vision.config().input, 6912);
         assert_eq!(vision.config().output, 3840);
-        let audio = Audio::<Storage>::open(&media, encoder::Options::new()).unwrap();
+        let audio = Audio::<Storage>::from_checkpoint(&media, encoder::Options::new()).unwrap();
         assert_eq!(audio.config().chips, 1);
         assert_eq!(audio.config().input, 640);
         assert_eq!(audio.config().output, 3840);
 
         assert!(matches!(
-            Decoder::<Storage>::open(&media, decoder::Options::new()),
+            Decoder::<Storage>::from_checkpoint(&media, decoder::Options::new()),
             Err(Error::Unsupported { name, reason })
                 if name == "encoder" && reason == "a media encoder loads alone; use Vision or Audio"
         ));
@@ -1084,13 +1084,13 @@ mod tests {
         let qwen3 =
             Checkpoint::default().with_config(json!({"architectures": ["Qwen3ForCausalLM"]}));
         assert!(matches!(
-            Vision::<Storage>::open(&qwen3, encoder::Options::new()),
+            Vision::<Storage>::from_checkpoint(&qwen3, encoder::Options::new()),
             Err(Error::Unsupported { name, reason })
                 if name == "encoder"
                     && reason == "this architecture holds no media encoder that loads alone"
         ));
         assert!(matches!(
-            Audio::<Storage>::open(&qwen3, encoder::Options::new()),
+            Audio::<Storage>::from_checkpoint(&qwen3, encoder::Options::new()),
             Err(Error::Unsupported { name, reason })
                 if name == "encoder"
                     && reason == "this architecture holds no media encoder that loads alone"
@@ -1098,16 +1098,16 @@ mod tests {
 
         let h3 = Checkpoint::default().with_config(json!({"_class_name": "MiniMaxH3Pipeline"}));
         assert!(matches!(
-            Decoder::<Storage>::open(&h3, decoder::Options::new()),
+            Decoder::<Storage>::from_checkpoint(&h3, decoder::Options::new()),
             Err(Error::Unsupported { name, reason })
                 if name == "pipeline" && reason == "a pipeline loads through its family"
         ));
         assert!(matches!(
-            Vision::<Storage>::open(&h3, encoder::Options::new()),
+            Vision::<Storage>::from_checkpoint(&h3, encoder::Options::new()),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
-            Audio::<Storage>::open(&h3, encoder::Options::new()),
+            Audio::<Storage>::from_checkpoint(&h3, encoder::Options::new()),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
     }

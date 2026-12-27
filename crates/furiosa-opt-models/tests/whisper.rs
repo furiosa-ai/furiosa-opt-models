@@ -29,7 +29,7 @@ const WHISPER_TINY_EN: Published = Published::new(
 /// type serves the name yet.
 #[test]
 fn whisper_is_refused_until_its_root_exists() {
-    match Decoder::<Storage>::open(&WHISPER_TINY.checkpoint(), decoder::Options::new()) {
+    match Decoder::<Storage>::from_checkpoint(&WHISPER_TINY.checkpoint(), decoder::Options::new()) {
         Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, "WhisperForConditionalGeneration");
             assert_eq!(reason, "no model type is implemented");

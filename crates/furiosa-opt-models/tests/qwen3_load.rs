@@ -2,7 +2,7 @@
 
 mod common;
 
-use furiosa_opt_models::{Decoder, Dtype, Storage, decoder};
+use furiosa_opt_models::{CausalLM, Dtype, Storage, decoder};
 
 use common::{Published, zeroed};
 
@@ -19,7 +19,7 @@ const QWEN3_8B_FP8: Published = Published::new(
 #[test]
 fn qwen3_8b_loads_strictly() {
     let checkpoint = zeroed(QWEN3_8B.declared());
-    let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
+    let model = CausalLM::<Storage>::from_checkpoint(&checkpoint, decoder::Options::new()).unwrap();
     assert_eq!(
         (model.config().size, model.config().precision),
         ("8B", Dtype::Bf16)
@@ -31,12 +31,12 @@ fn qwen3_8b_loads_strictly() {
 #[test]
 fn one_line_serves_each_precision() {
     let (bf16, fp8) = (QWEN3_8B.checkpoint(), QWEN3_8B_FP8.checkpoint());
-    let model = Decoder::<Storage>::open(&bf16, decoder::Options::new()).unwrap();
+    let model = CausalLM::<Storage>::from_checkpoint(&bf16, decoder::Options::new()).unwrap();
     assert_eq!(
         (model.config().size, model.config().precision),
         ("8B", Dtype::Bf16)
     );
-    let quantized = Decoder::<Storage>::open(&fp8, decoder::Options::new()).unwrap();
+    let quantized = CausalLM::<Storage>::from_checkpoint(&fp8, decoder::Options::new()).unwrap();
     assert_eq!(
         (quantized.config().size, quantized.config().precision),
         ("8B", Dtype::F8E4M3)

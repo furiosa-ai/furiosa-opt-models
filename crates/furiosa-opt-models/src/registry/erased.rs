@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::{Device, HbmBuffer};
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::model::decoder::{self, Adapter, Batch, Cache, Limits, Output};
+use crate::model::decoder::{Adapter, Batch, Cache, Limits, Output};
 use crate::tensor::{Storage, Tensor};
 
 pub(crate) trait Decoder: Send + Sync {
@@ -14,9 +14,7 @@ pub(crate) trait Decoder: Send + Sync {
 
     fn output(&self) -> Output;
 
-    fn adapters(&self) -> Option<decoder::AdapterLoader>;
-
-    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error>;
+    fn adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error>;
 
     fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn Decoder>, Error>;
 

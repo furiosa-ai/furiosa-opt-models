@@ -2,7 +2,7 @@
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Dtype, HbmBuffer, Storage, Tensor};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, HbmBuffer, Storage, Tensor};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
 use std::process::{Command, Stdio};
 
@@ -46,7 +46,7 @@ fn checkpoint() -> Checkpoint {
 }
 fn sequence(len: usize, cached: usize, blocks: &[u32], keep: Keep) -> Sequence {
     Sequence {
-        len,
+        len: len.try_into().unwrap(),
         history: History {
             tokens: cached,
             groups: vec![cache::Slot::Paged(blocks.to_vec())],
@@ -63,11 +63,8 @@ async fn batch(device: &mut Device, ids: &[i32], sequences: Vec<Sequence>) -> Ba
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    Batch {
-        input: Input::Ids(Tensor::<HbmBuffer>::new(buffer, vec![ids.len()], Dtype::I32).unwrap()),
-        position: Position::Sequential,
-        sequences,
-    }
+    let ids = Tensor::<HbmBuffer>::new(buffer, vec![ids.len()], Dtype::I32).unwrap();
+    Batch::new(Input::Ids(ids), Position::Sequential, sequences).unwrap()
 }
 async fn tokens(device: &mut Device, buffer: Tensor<HbmBuffer>) -> Vec<i32> {
     let mut bytes = vec![0; buffer.buffer().size()];
@@ -85,7 +82,7 @@ async fn tokens(device: &mut Device, buffer: Tensor<HbmBuffer>) -> Vec<i32> {
 #[test]
 fn continues_the_prompt_with_w4a16_tokens() {
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = Decoder::<Storage>::open(&checkpoint(), decoder::Options::new())
+    let model = CausalLM::<Storage>::from_checkpoint(&checkpoint(), decoder::Options::new())
         .unwrap()
         .to_hbm(&mut device)
         .unwrap();
@@ -134,10 +131,13 @@ fn continues_the_prompt_with_w4a16_tokens() {
 fn batch_invariant_tokens_keep_their_bits() {
     let checkpoint = checkpoint();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new().batch_invariant())
-        .unwrap()
-        .to_hbm(&mut device)
-        .unwrap();
+    let model = CausalLM::<Storage>::from_checkpoint(
+        &checkpoint,
+        decoder::Options::new().batch_invariant(),
+    )
+    .unwrap()
+    .to_hbm(&mut device)
+    .unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

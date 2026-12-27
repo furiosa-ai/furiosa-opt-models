@@ -4,8 +4,11 @@
 //! - `Checkpoint` maps a checkpoint directory; a weight tree loads from it into HBM tensor by
 //!   tensor.
 //! - The `registry` lists every upstream architecture name with the decoders, media encoders, and
-//!   pipelines that implement it. [`Decoder::open`], [`Vision::open`], [`Audio::open`], and
-//!   [`Diffusion::open`] validate config in `Storage` before any weight is read or device opened.
+//!   pipelines that implement it. `from_checkpoint` of [`Decoder`], [`CausalLM`], [`Classifier`],
+//!   [`Vision`], [`Audio`] and [`Diffusion`] validates config in `Storage` before any weight is
+//!   read or device opened.
+//! - The first three share one engine and differ in what a call returns: hidden values, token IDs
+//!   or scores. Each refuses a checkpoint of another.
 //! - Calling `to_hbm` on a `Storage` root loads its weights into HBM and returns an `Hbm` root
 //!   whose `forward` calls launch compiled device work and return once the runtime accepted it.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and plans them, then

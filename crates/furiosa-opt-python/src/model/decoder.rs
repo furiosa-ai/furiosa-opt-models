@@ -1,22 +1,162 @@
 //! Decoder roots (`Decoder`, `CausalLM`): models that run batches on a cache.
 
-use super::{CausalModel, Checkpoint, DecoderModel, ModelMemory};
+use super::{CausalModel, Checkpoint, DecoderModel, Load, ModelMemory};
 use crate::Error;
-use crate::decoder::{self, AdapterSpec, Batch, Cache, CacheSpec, Output};
+use crate::decoder::{self, AdapterSpec, Batch, Cache, CacheSpec, OpenAdapter, Output, Run};
 use crate::tensor::{Device, Element, Tensor};
 use furiosa_opt_models as models;
+use furiosa_opt_std::prelude::{Device as NpuDevice, HbmBuffer};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::ops::Range;
+use std::sync::Arc;
+
+/// The engine root behind a Python `Decoder`, which opens a checkpoint of any output.
+pub(super) enum AnyDecoder<M> {
+    Hidden(models::Decoder<M>),
+    Causal(models::CausalLM<M>),
+    Score(models::Classifier<M>),
+}
+
+/// Evaluates `$use` with the engine root of `$any` bound to `$root`.
+macro_rules! with_root {
+    ($any:expr, $root:ident => $use:expr) => {
+        match $any {
+            AnyDecoder::Hidden($root) => $use,
+            AnyDecoder::Causal($root) => $use,
+            AnyDecoder::Score($root) => $use,
+        }
+    };
+}
+
+/// [`with_root`] for a `$next` that loads the same root in another memory.
+macro_rules! map_root {
+    ($any:expr, $root:ident => $next:expr) => {
+        match $any {
+            AnyDecoder::Hidden($root) => $next.map(AnyDecoder::Hidden),
+            AnyDecoder::Causal($root) => $next.map(AnyDecoder::Causal),
+            AnyDecoder::Score($root) => $next.map(AnyDecoder::Score),
+        }
+    };
+}
+
+impl AnyDecoder<models::Storage> {
+    /// Open the root whose output `checkpoint`'s architecture returns.
+    fn from_checkpoint(
+        checkpoint: &models::Checkpoint,
+        options: models::decoder::Options,
+    ) -> Load<Self> {
+        // A root refuses a checkpoint of another output by this name, and by no other.
+        let another = |error: &models::Error| match error {
+            models::Error::Unsupported { name, .. } => name == "kind",
+            _ => false,
+        };
+        match models::CausalLM::<models::Storage>::from_checkpoint(checkpoint, options.clone()) {
+            Err(error) if another(&error) => {}
+            opened => return opened.map(Self::Causal),
+        }
+        match models::Classifier::<models::Storage>::from_checkpoint(checkpoint, options.clone()) {
+            Err(error) if another(&error) => {}
+            opened => return opened.map(Self::Score),
+        }
+        models::Decoder::<models::Storage>::from_checkpoint(checkpoint, options).map(Self::Hidden)
+    }
+
+    pub(super) fn to_host(&self) -> Load<AnyDecoder<models::Host>> {
+        map_root!(self, root => root.to_host())
+    }
+
+    pub(super) fn to_hbm(&self, device: &mut NpuDevice) -> Load<AnyDecoder<models::Hbm>> {
+        map_root!(self, root => root.to_hbm(device))
+    }
+}
+
+impl<M> AnyDecoder<M> {
+    pub(super) fn config(&self) -> &models::decoder::Config {
+        with_root!(self, root => root.config())
+    }
+}
+
+impl AnyDecoder<models::Host> {
+    pub(super) fn to_hbm(&self, device: &mut NpuDevice) -> Load<AnyDecoder<models::Hbm>> {
+        map_root!(self, root => root.to_hbm(device))
+    }
+
+    pub(super) fn replace(&self, delta: &models::Checkpoint) -> Load<Self> {
+        map_root!(self, root => root.replace(delta))
+    }
+
+    pub(super) fn overwrite(&mut self, delta: &models::Checkpoint) -> Load<()> {
+        with_root!(self, root => root.overwrite(delta))
+    }
+}
+
+impl AnyDecoder<models::Hbm> {
+    pub(super) fn to_host(&self, device: &mut NpuDevice) -> Load<AnyDecoder<models::Host>> {
+        map_root!(self, root => root.to_host(device))
+    }
+
+    pub(super) fn replace(&self, device: &mut NpuDevice, delta: &models::Checkpoint) -> Load<Self> {
+        map_root!(self, root => root.replace(device, delta))
+    }
+
+    pub(super) fn overwrite(
+        &mut self,
+        device: &mut NpuDevice,
+        delta: &models::Checkpoint,
+    ) -> Load<()> {
+        with_root!(self, root => root.overwrite(device, delta))
+    }
+}
+
+impl Run for AnyDecoder<models::Hbm> {
+    async fn run(
+        &self,
+        device: &mut NpuDevice,
+        cache: &models::decoder::Cache,
+        batch: &models::decoder::Batch,
+    ) -> Load<models::Tensor<HbmBuffer>> {
+        with_root!(self, root => root.forward(device, cache, batch).await)
+    }
+}
+
+/// Opens adapters for the root that `checkpoint` and `options` selected, `None` if its `config` runs
+/// none. It keeps a root without weights, so an `AdapterSpec` holds none of its model's memory.
+pub(super) fn adapter_source(
+    checkpoint: &models::Checkpoint,
+    options: models::decoder::Options,
+    config: &models::decoder::Config,
+) -> Result<Option<OpenAdapter>, Error> {
+    if config.limits.adapters == 0 {
+        return Ok(None);
+    }
+    // Selection reads the config and a score head's label count; the other tensors' names only pick
+    // the prefix weights load under, which no adapter reads.
+    let heads = checkpoint
+        .tensors
+        .iter()
+        .filter(|(name, _)| name.ends_with("score.weight"))
+        .map(|(name, head)| (name.clone(), head.detach()))
+        .collect();
+    let bare = models::Checkpoint::from_tensors(heads).with_config(checkpoint.config.clone());
+    let root = AnyDecoder::from_checkpoint(&bare, options)?;
+    let open: OpenAdapter = Arc::new(
+        move |adapter: &models::Checkpoint| with_root!(&root, root => root.adapter(adapter)),
+    );
+    Ok(Some(open))
+}
 
 /// Decoder root (`Decoder[Storage]`, `Decoder[Host]`, or `Decoder[Hbm]`): validates config in
 /// `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and serves requests
 /// via `forward` or `__call__` in `Hbm`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine")]
-pub(crate) struct Decoder(ModelMemory<DecoderModel>);
+pub(crate) struct Decoder {
+    model: ModelMemory<DecoderModel>,
+    adapters: Option<OpenAdapter>,
+}
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -64,80 +204,87 @@ impl Decoder {
             quantization,
             adapters,
         )?;
-        let inner = models::Decoder::<models::Storage>::open(&checkpoint.0, opts)?;
-        Ok(Self(ModelMemory::Storage(inner)))
+        let inner = AnyDecoder::from_checkpoint(&checkpoint.0, opts.clone())?;
+        let adapters = adapter_source(&checkpoint.0, opts, inner.config())?;
+        Ok(Self {
+            model: ModelMemory::Storage(inner),
+            adapters,
+        })
     }
 
     /// The upstream architecture name the decoder implements.
     #[getter]
     fn architecture(&self, py: Python<'_>) -> &'static str {
-        self.0.with_config(py, |config| config.architecture)
+        self.model.with_config(py, |config| config.architecture)
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
     fn size(&self, py: Python<'_>) -> &'static str {
-        self.0.with_config(py, |config| config.size)
+        self.model.with_config(py, |config| config.size)
     }
 
     /// The dtype of the projection weights.
     #[getter]
     fn precision(&self, py: Python<'_>) -> Element {
-        self.0.with_config(py, |config| Element(config.precision))
+        self.model
+            .with_config(py, |config| Element(config.precision))
     }
 
     /// The chips the model runs on.
     #[getter]
     fn chips(&self, py: Python<'_>) -> usize {
-        self.0.with_config(py, |config| config.chips)
+        self.model.with_config(py, |config| config.chips)
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
     fn kv_cache(&self, py: Python<'_>) -> Element {
-        self.0.with_config(py, |config| Element(config.kv_cache))
+        self.model
+            .with_config(py, |config| Element(config.kv_cache))
     }
 
     /// The cache the model's calls read.
     #[getter]
     fn cache(&self, py: Python<'_>) -> CacheSpec {
-        self.0.with_config(py, CacheSpec::of)
+        self.model.with_config(py, CacheSpec::of)
     }
 
     /// Positions a request reaches at most: the context the model attends.
     #[getter]
     fn window(&self, py: Python<'_>) -> usize {
-        self.0.with_config(py, |config| config.limits.window)
+        self.model.with_config(py, |config| config.limits.window)
     }
 
     /// Rows of one call at most, across its requests.
     #[getter]
     fn rows(&self, py: Python<'_>) -> usize {
-        self.0.with_config(py, |config| config.limits.rows)
+        self.model.with_config(py, |config| config.limits.rows)
     }
 
     /// Multi-row requests per call, or None when only the row budget applies.
     #[getter]
     fn prompt_slots(&self, py: Python<'_>) -> Option<usize> {
-        self.0.with_config(py, |config| config.limits.prompt_slots)
+        self.model
+            .with_config(py, |config| config.limits.prompt_slots)
     }
 
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self, py: Python<'_>) -> Output {
-        self.0.with_config(py, |config| config.output.into())
+        self.model.with_config(py, |config| config.output.into())
     }
 
     /// Number of score labels when this decoder has a sequence score head, or None.
     #[getter]
     fn num_labels(&self, py: Python<'_>) -> Option<usize> {
-        self.0.with_config(py, |config| config.num_labels)
+        self.model.with_config(py, |config| config.num_labels)
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
-    fn adapters(&self, py: Python<'_>) -> Option<AdapterSpec> {
-        self.0.adapters(py)
+    fn adapters(&self) -> Option<AdapterSpec> {
+        self.adapters.clone().map(AdapterSpec)
     }
 
     /// Stage this decoder's weights from `Storage` or download them from `Hbm` into host memory.
@@ -148,7 +295,10 @@ impl Decoder {
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Decoder[Host]"))]
     fn to_host(&self, py: Python<'_>) -> Result<Self, Error> {
-        self.0.to_host(py).map(Self)
+        Ok(Self {
+            model: self.model.to_host(py)?,
+            adapters: self.adapters.clone(),
+        })
     }
 
     /// Load this decoder's weights from `Storage` or `Host` into HBM of `device`.
@@ -159,7 +309,10 @@ impl Decoder {
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Decoder[Hbm]"))]
     fn to_hbm(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
-        self.0.to_hbm(py, device).map(Self)
+        Ok(Self {
+            model: self.model.to_hbm(py, device)?,
+            adapters: self.adapters.clone(),
+        })
     }
 
     /// Build a new decoder in the same memory replacing leaves present in `delta` and sharing
@@ -171,7 +324,10 @@ impl Decoder {
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Decoder[_M]"))]
     fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
-        self.0.replace(py, delta).map(Self)
+        Ok(Self {
+            model: self.model.replace(py, delta)?,
+            adapters: self.adapters.clone(),
+        })
     }
 
     /// Overwrite this decoder's weights in place from `delta`.
@@ -181,7 +337,7 @@ impl Decoder {
     ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
     fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
-        self.0.overwrite(py, delta)
+        self.model.overwrite(py, delta)
     }
 
     /// The rows `batch` keeps, in sequence order and then position order, as `output` names them:
@@ -198,8 +354,8 @@ impl Decoder {
     ///     RuntimeError: The device refuses the call.
     #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
     fn forward(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
-        let (inner, context) = self.0.hbm()?;
-        decoder::forward_with(py, inner, context, cache, batch, |model| model)
+        let (inner, context) = self.model.hbm()?;
+        decoder::forward_with(py, inner, context, cache, batch)
     }
 
     /// Alias for `forward(cache, batch)`.
@@ -214,7 +370,10 @@ impl Decoder {
 /// and serves batches via `forward` or `__call__` in `Hbm`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine")]
-pub(crate) struct CausalLM(ModelMemory<CausalModel>);
+pub(crate) struct CausalLM {
+    model: ModelMemory<CausalModel>,
+    adapters: Option<OpenAdapter>,
+}
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -263,74 +422,82 @@ impl CausalLM {
             quantization,
             adapters,
         )?;
-        let inner = models::CausalLM::<models::Storage>::open(&checkpoint.0, opts)?;
-        Ok(Self(ModelMemory::Storage(inner)))
+        let inner =
+            models::CausalLM::<models::Storage>::from_checkpoint(&checkpoint.0, opts.clone())?;
+        let adapters = adapter_source(&checkpoint.0, opts, inner.config())?;
+        Ok(Self {
+            model: ModelMemory::Storage(inner),
+            adapters,
+        })
     }
 
     /// The upstream architecture name the causal language model implements.
     #[getter]
     fn architecture(&self, py: Python<'_>) -> &'static str {
-        self.0.with_config(py, |config| config.architecture)
+        self.model.with_config(py, |config| config.architecture)
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
     fn size(&self, py: Python<'_>) -> &'static str {
-        self.0.with_config(py, |config| config.size)
+        self.model.with_config(py, |config| config.size)
     }
 
     /// The dtype of the projection weights.
     #[getter]
     fn precision(&self, py: Python<'_>) -> Element {
-        self.0.with_config(py, |config| Element(config.precision))
+        self.model
+            .with_config(py, |config| Element(config.precision))
     }
 
     /// The chips the model runs on.
     #[getter]
     fn chips(&self, py: Python<'_>) -> usize {
-        self.0.with_config(py, |config| config.chips)
+        self.model.with_config(py, |config| config.chips)
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
     fn kv_cache(&self, py: Python<'_>) -> Element {
-        self.0.with_config(py, |config| Element(config.kv_cache))
+        self.model
+            .with_config(py, |config| Element(config.kv_cache))
     }
 
     /// The cache the model's calls read.
     #[getter]
     fn cache(&self, py: Python<'_>) -> CacheSpec {
-        self.0.with_config(py, CacheSpec::of)
+        self.model.with_config(py, CacheSpec::of)
     }
 
     /// Positions a sequence reaches at most: the context the model attends.
     #[getter]
     fn window(&self, py: Python<'_>) -> usize {
-        self.0.with_config(py, |config| config.limits.window)
+        self.model.with_config(py, |config| config.limits.window)
     }
 
     /// Rows of one call at most, across its sequences.
     #[getter]
     fn rows(&self, py: Python<'_>) -> usize {
-        self.0.with_config(py, |config| config.limits.rows)
+        self.model.with_config(py, |config| config.limits.rows)
     }
 
     /// Multi-row sequences per call, or None when only the row budget applies.
     #[getter]
     fn prompt_slots(&self, py: Python<'_>) -> Option<usize> {
-        self.0.with_config(py, |config| config.limits.prompt_slots)
+        self.model
+            .with_config(py, |config| config.limits.prompt_slots)
     }
 
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self, py: Python<'_>) -> Output {
-        self.0.with_config(py, |config| config.output.into())
+        self.model.with_config(py, |config| config.output.into())
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
-    fn adapters(&self, py: Python<'_>) -> Option<AdapterSpec> {
-        self.0.adapters(py)
+    fn adapters(&self) -> Option<AdapterSpec> {
+        self.adapters.clone().map(AdapterSpec)
     }
 
     /// Stage this causal language model's weights from `Storage` or download them from `Hbm` into
@@ -342,7 +509,10 @@ impl CausalLM {
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "CausalLM[Host]"))]
     fn to_host(&self, py: Python<'_>) -> Result<Self, Error> {
-        self.0.to_host(py).map(Self)
+        Ok(Self {
+            model: self.model.to_host(py)?,
+            adapters: self.adapters.clone(),
+        })
     }
 
     /// Load this causal language model's weights from `Storage` or `Host` into HBM of `device`.
@@ -353,7 +523,10 @@ impl CausalLM {
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "CausalLM[Hbm]"))]
     fn to_hbm(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
-        self.0.to_hbm(py, device).map(Self)
+        Ok(Self {
+            model: self.model.to_hbm(py, device)?,
+            adapters: self.adapters.clone(),
+        })
     }
 
     /// Build a new causal language model in the same memory replacing leaves present in `delta` and
@@ -365,7 +538,10 @@ impl CausalLM {
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "CausalLM[_M]"))]
     fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
-        self.0.replace(py, delta).map(Self)
+        Ok(Self {
+            model: self.model.replace(py, delta)?,
+            adapters: self.adapters.clone(),
+        })
     }
 
     /// Overwrite this causal language model's weights in place from `delta`.
@@ -375,7 +551,7 @@ impl CausalLM {
     ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
     fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
-        self.0.overwrite(py, delta)
+        self.model.overwrite(py, delta)
     }
 
     /// Run `batch` on `cache`, returning kept greedy token IDs once the device accepted the call;
@@ -389,8 +565,8 @@ impl CausalLM {
     ///     RuntimeError: The device refuses the call.
     #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
     fn forward(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
-        let (inner, context) = self.0.hbm()?;
-        decoder::forward_with(py, inner, context, cache, batch, models::CausalLM::model)
+        let (inner, context) = self.model.hbm()?;
+        decoder::forward_with(py, inner, context, cache, batch)
     }
 
     /// Alias for `forward(cache, batch)`.
