@@ -2,6 +2,8 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::functional::normalization::{FeatureSlices, Offset, Part, Squares};
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::specialize::normalization::{capacity, last};
 use crate::tensor::{axis::Rows, live::Live, parallel::Chip};
 
@@ -94,13 +96,8 @@ impl<Width: AxisName, const EPSILON: usize>
     {
         let reach = reach::<Span>(rows.rows());
         let gain: VrfTensor<f32, Chip, m![Span / (Span / 2)], FeatureSlices<Width>, Offset<Width>> =
-            context
-                .sub
-                .begin(self.weight().view())
-                .fetch::<m![{ Offset<Width> } / 8], m![{ Offset<Width> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Offset<Width> } / 8], m![{ Offset<Width> } % 8]>()
-                .to_vrf();
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+                .forward(context, self.weight().view());
         // The variances of the rows each slice holds, reduced over the slices of their features.
         let mut variance: DmTensor<f32, Chip, m![Span / (Span / 2)], m![256], m![{ Half }, 1 # 8]> =
             DmTensor::new();

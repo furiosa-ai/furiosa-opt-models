@@ -3,6 +3,8 @@ use crate::Module;
 use crate::ops::functional::linear::affine::query::Tile;
 use crate::ops::functional::linear::query::group::TilePair;
 use crate::ops::functional::vector::Quantization;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -61,13 +63,7 @@ impl<'a, Hidden: AxisName, All: AxisName> Module<(&'a Spread<Hidden, All>, usize
             m![All % 64 / 32],
             m![All % 32 / 8, Hidden / 64],
             m![All / 64, All % 8],
-        > = context
-            .sub
-            .begin(broadcast)
-            .fetch::<m![All / 64], m![All % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![All / 64], m![All % 8]>()
-            .to_vrf();
+        > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, broadcast);
         let mut quantized = SpreadInput::<Hidden, All>::new();
         Rows::<Hidden, All>::rows(&mut context.main, rows.view(), &scale)
             .commit_prefix::<m![All / 64], _, _>(quantized.view_mut(), blocks);

@@ -4,6 +4,10 @@ use core::borrow::Borrow;
 
 use furiosa_opt_std::prelude::*;
 
+use crate::Module;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
+
 use super::super::{Chunk, Cluster, FeatureSlices};
 use crate::tensor::form::Weight;
 
@@ -27,13 +31,7 @@ impl<Width: AxisName, Chips: M, C: M, S: M, Part: Count> Learned<Width, Chips, C
     for DmTensor<bf16, Chips, C, S, m![Width % ({ Part })]>
 {
     fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width % ({ Part })]> {
-        device
-            .sub
-            .begin(self.view())
-            .fetch::<m![Width % ({ Part }) / 8], m![Width % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Width % ({ Part }) / 8], m![Width % 8]>()
-            .to_vrf()
+        self.view().lanes(device)
     }
 }
 
@@ -41,13 +39,7 @@ impl<Width: AxisName, Chips: M, C: M, S: M, Part: Count> Learned<Width, Chips, C
     for DmTensorView<'_, bf16, Chips, C, S, m![Width % ({ Part })]>
 {
     fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width % ({ Part })]> {
-        device
-            .sub
-            .begin(self.clone())
-            .fetch::<m![Width % ({ Part }) / 8], m![Width % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Width % ({ Part }) / 8], m![Width % 8]>()
-            .to_vrf()
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, self.clone())
     }
 }
 

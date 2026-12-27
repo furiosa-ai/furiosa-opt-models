@@ -7,6 +7,9 @@ use super::projection::{Block, Cluster, OneRow, Partials, Reduced, Slices};
 use crate::{Module, ops::functional::scalar, tensor::parallel::Chip};
 use furiosa_opt_std::prelude::*;
 
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
+
 use super::quantize::{Group, Quantization};
 use crate::tensor::form::BlockScaled;
 use crate::tensor::form::nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16};
@@ -115,12 +118,9 @@ where
         // SAFETY: names each copy of the input half after the output block its slices project.
         let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> =
             unsafe { input.reshape() };
-        let input: TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> = device
-            .sub
-            .begin(input.view())
-            .fetch::<m![I % (I / 2) / 16], m![I % 16]>()
-            .collect::<m![I % (I / 2) / 16], m![I % 16]>()
-            .to_trf();
+        let input: TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> =
+            Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+                .forward(device, input.view());
         let output: &Scale = self.contract.output.borrow();
         let scale: DmTensor<f32, Chip, Cluster, Reduced<O>, m![1 # 8]> =
             output.to_dm(&mut device.tdma);

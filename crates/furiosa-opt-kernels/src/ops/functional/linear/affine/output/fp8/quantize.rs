@@ -1,5 +1,8 @@
 use super::*;
+use crate::Module;
 use crate::ops::functional::vector::Quantization;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 
 /// Only the activation quantizer differs: Qwen's BF16 partition scales or native FP32 token
 /// scales agreed across input-half clusters. Weight staging and projection scheduling are shared.
@@ -173,12 +176,8 @@ impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
         };
         let scale: VrfTensor<f32, Chip, Cluster<QWidth>, RowWise<Hidden, QWidth, Capacity>,
             m![Capacity % 32]> =
-            context.sub.begin(broadcast.tile::<m![Capacity % (Capacity / 4) / 32], 1,
-                m![Capacity % (Capacity / 4) / 32 = 1 # 4, Capacity % 32]>(0))
-            .fetch::<m![Capacity % 32 / 8], m![Capacity % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Capacity % 32 / 8], m![Capacity % 8]>()
-            .to_vrf();
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, broadcast.tile::<m![Capacity % (Capacity / 4) / 32], 1,
+                m![Capacity % (Capacity / 4) / 32 = 1 # 4, Capacity % 32]>(0));
         Tile::<Hidden, QWidth, Capacity>::rows(&mut context.main, window(), &scale)
             .commit_view(quantized.view_mut().tile::<m![Capacity % (Capacity / 4) / 32], 1,
                     m![Capacity % (Capacity / 4) / 32 = 1 #{!} 4, Capacity % 32,
@@ -218,13 +217,7 @@ impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
             Cluster<QWidth>,
             RowWise<Hidden, QWidth, Capacity>,
             m![Capacity % (Capacity / 4)],
-        > = context
-            .sub
-            .begin(broadcast)
-            .fetch::<m![Capacity % (Capacity / 4) / 8], m![Capacity % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Capacity % (Capacity / 4) / 8], m![Capacity % 8]>()
-            .to_vrf();
+        > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, broadcast);
         Quarter::<Hidden, QWidth, Capacity>::rows(&mut context.main, input.view(), &scale)
             .commit_prefix::<m![Capacity % (Capacity / 4)], _, _>(quantized.view_mut(), 8 * waves);
     }

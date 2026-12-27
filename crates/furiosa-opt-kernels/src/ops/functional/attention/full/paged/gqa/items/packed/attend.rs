@@ -1,5 +1,7 @@
 use super::*;
 use crate::Module;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 
 /// Attends each packed row of `items` over its history in `pool` into `attended`, 64 columns a wave
 /// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.
@@ -186,16 +188,13 @@ where
                 (queries, wave),
                 SwitchConfig::CustomBroadcast { ring_size: 4 },
             );
-            let limit: Self::PackedVrf<i32, m![Pack, 1 # 8], Chips> = context
-                .sub
-                .begin(
+            let limit: Self::PackedVrf<i32, m![Pack, 1 # 8], Chips> =
+                Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(
+                    context,
                     limits
                         .view()
                         .tile::<m![Waves % 4], 1, m![1 # 4, Pack, 1 # 8]>(wave % 4),
-                )
-                .fetch::<m![Pack], m![1 # 8]>()
-                .collect::<m![Pack], m![1 # 8]>()
-                .to_vrf();
+                );
             self.attend::<m![Pack, Groups], m![Pack, Slot / 8], _, _, _, _, _, _, _, _>(
                 context,
                 ((&heads, &limit), (keys, in_dm)),

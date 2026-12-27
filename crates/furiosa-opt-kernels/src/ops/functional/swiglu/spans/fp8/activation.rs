@@ -1,5 +1,8 @@
 use super::*;
+use crate::Module;
 use crate::ops::functional::vector::Quantization;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 
 /// A product panel's first `rows` rows as E4M3 rows and their BF16 row scales.
 pub(super) struct QuantizeProduct;
@@ -60,13 +63,7 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
             Cluster<Intermediate>,
             DownSlice<Hidden, Intermediate>,
             m![Rows],
-        > = context
-            .sub
-            .begin(broadcast)
-            .fetch::<m![Rows / 8], m![Rows % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Rows / 8], m![Rows % 8]>()
-            .to_vrf();
+        > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, broadcast);
         Panel::<Hidden, Intermediate, Rows>::rows(&mut context.main, product.view(), &scale)
             .commit_prefix::<m![Rows], _, _>(quantized.view_mut(), rows);
     }
