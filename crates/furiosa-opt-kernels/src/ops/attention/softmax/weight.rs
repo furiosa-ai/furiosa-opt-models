@@ -429,6 +429,26 @@ impl<'a, 'b, Chips: M, Cl: M, S: M, R: AxisName>
     Module<(
         &'a VrfTensor<f32, Chips, Cl, S, m![R]>,
         &'b DmTensor<f32, Chips, Cl, S, m![R]>,
+    )> for Decay<DmTensor<f32, Chips, Cl, S, m![R]>, Direct<Main>>
+{
+    type Output = DmTensor<f32, Chips, Cl, S, m![R]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (prev, next): (
+            &'a VrfTensor<f32, Chips, Cl, S, m![R]>,
+            &'b DmTensor<f32, Chips, Cl, S, m![R]>,
+        ),
+    ) -> Self::Output {
+        decay(&mut device.main, prev, next)
+    }
+}
+
+impl<'a, 'b, Chips: M, Cl: M, S: M, R: AxisName>
+    Module<(
+        &'a VrfTensor<f32, Chips, Cl, S, m![R]>,
+        &'b DmTensor<f32, Chips, Cl, S, m![R]>,
     )> for Decay<DmTensor<f32, Chips, Cl, S, m![R]>, Direct<Sub>>
 {
     type Output = DmTensor<f32, Chips, Cl, S, m![R]>;
@@ -441,21 +461,27 @@ impl<'a, 'b, Chips: M, Cl: M, S: M, R: AxisName>
             &'b DmTensor<f32, Chips, Cl, S, m![R]>,
         ),
     ) -> Self::Output {
-        device
-            .sub
-            .begin(next.view())
-            .fetch::<m![R / 8], m![R % 8]>()
-            .collect::<m![R / 8], m![R % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R / 4], m![R % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, prev)
-            .vector_fp_unary(FpUnaryOp::NegExp)
-            .vector_widen_concat::<m![R / 8], m![R % 8]>()
-            .vector_final()
-            .commit_trim::<m![R % 8]>()
-            .commit()
+        decay(&mut device.sub, prev, next)
     }
+}
+
+fn decay<const T: Tu, Chips: M, Cl: M, S: M, R: AxisName>(
+    tu: &mut TuContext<T>,
+    prev: &VrfTensor<f32, Chips, Cl, S, m![R]>,
+    next: &DmTensor<f32, Chips, Cl, S, m![R]>,
+) -> DmTensor<f32, Chips, Cl, S, m![R]> {
+    tu.begin(next.view())
+        .fetch::<m![R / 8], m![R % 8]>()
+        .collect::<m![R / 8], m![R % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![R / 4], m![R % 4]>()
+        .vector_fp_binary(FpBinaryOp::SubF, prev)
+        .vector_fp_unary(FpUnaryOp::NegExp)
+        .vector_widen_concat::<m![R / 8], m![R % 8]>()
+        .vector_final()
+        .commit_trim::<m![R % 8]>()
+        .commit()
 }
 
 impl<'a, 'b, 'c, Chips: M, Cl: M, S: M, R: AxisName, Channel: AxisName>

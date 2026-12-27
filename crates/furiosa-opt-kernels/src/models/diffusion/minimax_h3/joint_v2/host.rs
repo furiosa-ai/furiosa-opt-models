@@ -187,12 +187,10 @@ impl Request {
         let keep: Vec<bf16> = (0..CHIPS * LocalCap::SIZE)
             .flat_map(|at| [token(at / LocalCap::SIZE, at % LocalCap::SIZE); Ones::SIZE])
             .collect();
-        // Padding keys end the last, odd span, and the two spans after it repeat the first two.
-        let spans = joined.div_ceil(KSpan::SIZE) / 2 * 2 + 1;
         let visible: Vec<bf16> = (0..KSpans::SIZE * KSpan::SIZE * Ones::SIZE)
             .map(|at| {
                 let block = KSpan::SIZE / 32;
-                let span = at / (KSpan::SIZE * Ones::SIZE) % spans;
+                let span = at / (KSpan::SIZE * Ones::SIZE);
                 let (slice, key) = (at / (block * Ones::SIZE) % 32, at % block);
                 let row = span * KSpan::SIZE + slice * block + key;
                 if row < joined {

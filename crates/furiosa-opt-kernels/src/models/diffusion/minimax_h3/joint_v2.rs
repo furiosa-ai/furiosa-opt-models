@@ -52,8 +52,8 @@ axes![
     PackedCap = 10496,
     JoinedCap = 40960,
     JoinedGroups = 2560,
-    KeyCap = 48640,
-    KeyGroups = 3040,
+    KeyCap = 43520,
+    KeyGroups = 2720,
     RowTile = 256,
     GroupTile = 16,
     GroupBlock = 8,
@@ -87,7 +87,6 @@ axes![
     PaddedAttended = 2048,
     InterPair = 2,
     Band = 8,
-    SpanGroups = 160,
     InterTile = 3584,
     InterHalf = 7168,
     QTile = 4096,
@@ -96,7 +95,7 @@ axes![
     QSl = 8,
     QSub = 32,
     QRows = 16,
-    KSpans = 19,
+    KSpans = 17,
     KSpan = 2560,
     KSl = 32,
     KBlk = 80,
@@ -138,8 +137,7 @@ pub type PackedHbm = Hbm<m![PackedCap, Width]>;
 /// One for a row that holds a token and zero for a padding row, in every lane.
 pub type KeepHbm = Hbm<m![LocalGroups, Row, Ones]>;
 pub type RotHbm = Hbm<m![JoinedGroups, Row, Head % (Head / 2)]>;
-/// One per visible key and zero per padding key, for every query's softmax mass. The two spans
-/// after the last, odd one repeat the first two.
+/// One per visible key and zero per padding key, for every query's softmax mass.
 pub type VisibleHbm = Hbm<m![KSpans, KSl, Ones, KBlk]>;
 type LocalModHbm = Hbm<m![ModRows, LocalMod / 2688, LocalMod % 2688]>;
 type ModHbm = Hbm<m![ModRows, FullMod]>;
@@ -259,24 +257,10 @@ type QkvWeightDm = Dm<ClBlock, QkvSlice, m![JointLanes % 672, Width % 168]>;
 type LanesDm = Dm<ClBlock, m![JointLanes / 168, { BlockGroups }], m![Row % 8, JointLanes % 168]>;
 type PartSlice = m![QueryKey, HeadPad, { BlockGroups }];
 type StripSlice = m![HeadPad, GroupTile % 8, Row / 8];
-/// Whole heads of a key span over all slices.
-type HeadSpanDm =
-    Dm<m![SpanGroups / 80], m![HeadPad, SpanGroups % 80 / 5], m![SpanGroups % 5, Row, Head]>;
 type ValueTileDm = Dm<
     m![ValueHalf],
     m![GroupTile, Row / 8, ValueLanes / 128],
     m![ValueLanes % 128 / 8, Row % 8, ValueLanes % 8],
->;
-type ValueSpanDm = Dm<
-    m![ValueHalf],
-    m![SpanGroups / 5, ValueLanes / 128],
-    m![
-        SpanGroups % 5,
-        Row / 8,
-        ValueLanes % 128 / 8,
-        Row % 8,
-        ValueLanes % 8
-    ],
 >;
 /// Whole heads of a row tile over all slices.
 type StripDm = Dm<ClTile, StripSlice, m![Row % 8, Head]>;
@@ -753,11 +737,10 @@ fn norm_keep(
     }
 }
 
-/// Which rows of row tile `tile` hold a token.
-fn rows_keep(device: &mut Device, keep: &KeepHbm, tile: usize) -> RowsKeepVrf {
-    let keep = Transfer::<RowsKeepDm, Tdma>::new().forward(device, (keep, tile));
+/// Which rows of a row tile hold a token.
+fn fill_keep(device: &mut Device, keep: &RowsKeepDm) -> RowsKeepVrf {
     let keep: Vrf<ClTile, m![GroupTile % 8, 32], m![Row, Ones]> =
-        Transfer::<Vrf<_, _, _>, Direct<Sub>>::new().forward(device, &keep);
+        Transfer::<Vrf<_, _, _>, Direct<Sub>>::new().forward(device, keep);
     // SAFETY: every lane and every feature part holds the same copy.
     unsafe { keep.reshape() }
 }
@@ -772,14 +755,22 @@ fn norm_input(
     plan: BlockPlan,
 ) -> (HiddenHbm, Windows) {
     let gain = rows_gain(device, gain);
-    let norm = |device: &mut Device, normed: HiddenHbm, tile: usize| -> (HiddenHbm, RowsDm) {
+    let last = row_tiles - 1;
+    let load = |device: &mut Device, tile: usize| {
         let shift = rows_param(device, mods, 0, tile);
         let scale = rows_param(device, mods, 1, tile);
-        let keep = rows_keep(device, keep, tile);
+        let keep = Transfer::<RowsKeepDm, Tdma>::new().forward(device, (keep, tile));
         let rows = Transfer::<RowsDm, Tdma>::new().forward(device, (input, tile));
-        let rows = norm_keep(device, &rows, &gain, (&scale, &shift), &keep, plan.ve_sub);
-        let normed = Transfer::<HiddenHbm, Tdma>::new().forward(device, (normed, tile, &rows));
-        (normed, rows)
+        (rows, shift, scale, keep)
+    };
+    let norm = |device: &mut Device,
+                (rows, shift, scale, keep): &(RowsDm, RowsParamDm, RowsParamDm, RowsKeepDm)|
+     -> RowsDm {
+        let keep = fill_keep(device, keep);
+        norm_keep(device, rows, &gain, (scale, shift), &keep, plan.ve_sub)
+    };
+    let store = |device: &mut Device, normed: HiddenHbm, tile: usize, rows: &RowsDm| {
+        Transfer::<HiddenHbm, Tdma>::new().forward(device, (normed, tile, rows))
     };
     // The rows of an early exchange lie in a buffer of their own, which no later store touches.
     let exchange = |device: &mut Device, rows: &RowsDm| -> RowsHbm<WindowGroups> {
@@ -787,15 +778,30 @@ fn norm_input(
         let alone = Transfer::<RowsHbm<GroupTile>, Tdma>::new().forward(device, (alone, 0, rows));
         gather_window(device, &alone, 0)
     };
-    let (normed, first) = norm(device, HiddenHbm::new(), 0);
-    let (mut normed, second) = norm(device, normed, 1.min(row_tiles - 1));
+    let first = load(device, 0);
+    let first = norm(device, &first);
+    let normed = store(device, HiddenHbm::new(), 0, &first);
+    let second = load(device, 1.min(last));
+    let second = norm(device, &second);
+    let mut normed = store(device, normed, 1.min(last), &second);
     let windows = if plan.ag_pdma {
         (exchange(device, &first), exchange(device, &second))
     } else {
         (RowsHbm::new(), RowsHbm::new())
     };
-    for tile in 2..row_tiles {
-        (normed, _) = norm(device, normed, tile);
+    // The next tile loads while this one is normed.
+    let mut even = load(device, 2.min(last));
+    for pair in 1..row_tiles / 2 {
+        let odd = load(device, 2 * pair + 1);
+        let rows = norm(device, &even);
+        normed = store(device, normed, 2 * pair, &rows);
+        even = load(device, last.min(2 * pair + 2));
+        let rows = norm(device, &odd);
+        normed = store(device, normed, 2 * pair + 1, &rows);
+    }
+    for _ in 0..row_tiles % 2 {
+        let rows = norm(device, &even);
+        normed = store(device, normed, last, &rows);
     }
     (normed, windows)
 }
@@ -813,8 +819,7 @@ fn gather_window<Groups: AxisName>(
 }
 
 /// Gathers the normed rows and projects them into compact queries, keys and values. Padding keys
-/// up to an odd number of spans repeat row tile 0 with zero values, so no row maximum moves; two
-/// more spans repeat the first two.
+/// up to an odd number of spans repeat row tile 0 with zero values, so no row maximum moves.
 fn project_heads(
     device: &mut Device,
     (weight, gain): (QkvWeightBcastDm, &HeadNormWeightHbm),
@@ -914,16 +919,6 @@ fn project_heads(
         let to = InnerTile::<{ GroupTile::SIZE }>(tiles + pad);
         key = Transfer::<HeadsHbm<KeyGroups>, Tdma>::new().forward(device, (key, to, &pad_key));
         value = Transfer::<ValuesHbm, Tdma>::new().forward(device, (value, to, &pad_value));
-    }
-    for span in 0..2usize {
-        let (from, to) = (
-            InnerTile::<{ SpanGroups::SIZE }>(span),
-            InnerTile::<{ SpanGroups::SIZE }>(spans + span),
-        );
-        let head = Transfer::<HeadSpanDm, Tdma>::new().forward(device, (&key, from));
-        key = Transfer::<HeadsHbm<KeyGroups>, Tdma>::new().forward(device, (key, to, &head));
-        let head = Transfer::<ValueSpanDm, Tdma>::new().forward(device, (&value, from));
-        value = Transfer::<ValuesHbm, Tdma>::new().forward(device, (value, to, &head));
     }
     // SAFETY: slot `s` of cluster `c` is head `8 * c + s`, and groups of 16 rows are contiguous.
     unsafe { (query.reshape(), key.reshape(), value) }
@@ -1025,7 +1020,7 @@ fn turn_block(
     }
     .tile::<m![KeyGroups / 8], 1, m![
         ValueHalf,
-        KeyGroups / 8 = 1 #{!} 380,
+        KeyGroups / 8 = 1 #{!} 340,
         GroupBlock,
         Row / 8,
         ValueLanes / 8,
@@ -1034,7 +1029,7 @@ fn turn_block(
     ]>(block)
     .tile::<m![ValueLanes / 8], 80, m![
         ValueHalf,
-        KeyGroups / 8 = 1 #{!} 380,
+        KeyGroups / 8 = 1 #{!} 340,
         GroupBlock,
         Row / 8,
         ValueLanes / 8 = 80 #{!} 128,
@@ -1045,7 +1040,7 @@ fn turn_block(
     let to = unsafe {
         to.reshape::<Chip, m![
             ValueHalf,
-            1 #{!} 380,
+            1 #{!} 340,
             GroupBlock,
             Row / 8,
             SplitLanes / 8 #{!} 128,
@@ -1086,7 +1081,7 @@ fn turn_block(
     }
     .tile::<m![KeyGroups / 8], 1, m![
         ValueHalf,
-        KeyGroups / 8 = 1 #{!} 380,
+        KeyGroups / 8 = 1 #{!} 340,
         GroupBlock,
         Row / 8,
         ValueLanes / 8,
@@ -1095,7 +1090,7 @@ fn turn_block(
     ]>(block)
     .tile::<m![ValueLanes / 8], 32, m![
         ValueHalf,
-        KeyGroups / 8 = 1 #{!} 380,
+        KeyGroups / 8 = 1 #{!} 340,
         GroupBlock,
         Row / 8,
         ValueLanes / 8 = 32 #{!} 128,
@@ -1106,7 +1101,7 @@ fn turn_block(
     let to = unsafe {
         to.reshape::<Chip, m![
             ValueHalf,
-            1 #{!} 380,
+            1 #{!} 340,
             GroupBlock,
             Row / 8,
             [ValuePair, Head / 8] #{!} 128,
@@ -1157,7 +1152,7 @@ fn store_heads(
     }
     .tile::<m![KeyGroups / 8], 1, m![
         HeadPad,
-        KeyGroups / 8 = 1 #{!} 380,
+        KeyGroups / 8 = 1 #{!} 340,
         GroupBlock,
         Row,
         Head
@@ -1304,41 +1299,53 @@ fn rotate_heads(
     }
 }
 
-/// Where the query tiles of one lane of heads come from and their means go.
-trait Lane {
-    fn queries(&self, device: &mut Device, q: usize) -> QHeadDm;
-    fn keys(&self, device: &mut Device, k: usize) -> KeyDm;
-    fn values(&self, device: &mut Device, k: usize) -> SquaresDm;
+/// Where the query tiles of some heads come from and their means go. A tile attends one key span of
+/// its heads at a time.
+trait Tiles {
+    fn queries(&self, device: &mut Device, tile: usize) -> QHeadDm;
+    fn keys(&self, device: &mut Device, at: (usize, usize)) -> KeyDm;
+    fn values(&self, device: &mut Device, at: (usize, usize)) -> SquaresDm;
     fn store(
         &self,
         device: &mut Device,
         into: JoinedHeadsHbm,
-        q: usize,
+        tile: usize,
         means: MeanDm,
     ) -> JoinedHeadsHbm;
 }
 
 type SlotHeads<'a> = (&'a SlotHbm<JoinedCap>, &'a SlotHbm<KeyCap>, &'a ValuesHbm);
 
-/// Head slot `.1`, a query tile at a time.
-struct SlotLane<'a>(SlotHeads<'a>, usize);
+/// The query tiles of every head slot, a slot after the other.
+struct SlotTiles<'a>(SlotHeads<'a>);
 
-/// The four head slots from `4 * .1`, a query tail of each at a time.
-struct QuadLane<'a>(SlotHeads<'a>, usize);
+impl SlotTiles<'_> {
+    const fn slot(tile: usize) -> usize {
+        tile % ClusterHeads::SIZE
+    }
+}
 
-impl Lane for SlotLane<'_> {
-    fn queries(&self, device: &mut Device, q: usize) -> QHeadDm {
-        let Self((query, _, _), h) = *self;
+/// The query tails from `.1`, of four head slots at a time.
+struct QuadTiles<'a>(SlotHeads<'a>, usize);
+
+impl QuadTiles<'_> {
+    const QUADS: usize = HeadSlot::SIZE / HeadQuad::SIZE;
+}
+
+impl Tiles for SlotTiles<'_> {
+    fn queries(&self, device: &mut Device, tile: usize) -> QHeadDm {
+        let (query, _, _) = self.0;
+        let (h, q) = (Self::slot(tile), tile / ClusterHeads::SIZE);
         let tile = Transfer::<QTileDm, Tdma>::new().forward(device, (query, (h, q)));
         // SAFETY: `QTile == QSl * QSub * QRows` preserves slice and row-major element order.
         unsafe { tile.reshape() }
     }
 
-    fn keys(&self, device: &mut Device, k: usize) -> KeyDm {
-        load_span(device, self.0.1, (self.1, k))
+    fn keys(&self, device: &mut Device, (tile, k): (usize, usize)) -> KeyDm {
+        load_span(device, self.0.1, (Self::slot(tile), k))
     }
 
-    fn values(&self, device: &mut Device, k: usize) -> SquaresDm {
+    fn values(&self, device: &mut Device, (tile, k): (usize, usize)) -> SquaresDm {
         // SAFETY: rows of a cluster's slots are contiguous.
         let span = unsafe {
             self.0.2.view().reshape::<Chip, m![
@@ -1368,7 +1375,7 @@ impl Lane for SlotLane<'_> {
             Head / 8,
             KSpan % 8,
             Head % 8
-        ]>(self.1)
+        ]>(Self::slot(tile))
         .to_dm::<m![ValueHalf], m![8, KSpan / 80], m![KSpan % 80 / 8, Head / 8, KSpan % 8, Head % 8]>(
             &mut device.tdma,
         );
@@ -1380,10 +1387,10 @@ impl Lane for SlotLane<'_> {
         &self,
         device: &mut Device,
         mut into: JoinedHeadsHbm,
-        q: usize,
+        tile: usize,
         means: MeanDm,
     ) -> JoinedHeadsHbm {
-        let Self(_, h) = *self;
+        let (h, q) = (Self::slot(tile), tile / ClusterHeads::SIZE);
         // Slot `h` of cluster `c` leaves as attended head `2 * h + c`.
         let means = by_quarters::<ClHeads, m![QTile / 512, QTile % 512 / 16]>(device, means);
         // SAFETY: row groups and head slots are contiguous.
@@ -1421,9 +1428,10 @@ impl Lane for SlotLane<'_> {
     }
 }
 
-impl Lane for QuadLane<'_> {
-    fn queries(&self, device: &mut Device, q: usize) -> QHeadDm {
-        let Self((query, _, _), quad) = *self;
+impl Tiles for QuadTiles<'_> {
+    fn queries(&self, device: &mut Device, tile: usize) -> QHeadDm {
+        let Self((query, _, _), first) = *self;
+        let (quad, q) = (tile % Self::QUADS, first + tile / Self::QUADS);
         // SAFETY: rows are contiguous below every head.
         let tile = unsafe {
             query.view().reshape::<Chip, m![
@@ -1458,11 +1466,11 @@ impl Lane for QuadLane<'_> {
         unsafe { tile.reshape() }
     }
 
-    fn keys(&self, device: &mut Device, k: usize) -> KeyDm {
-        load_quad(device, self.0.1, (self.1, k))
+    fn keys(&self, device: &mut Device, (tile, k): (usize, usize)) -> KeyDm {
+        load_quad(device, self.0.1, (tile % Self::QUADS, k))
     }
 
-    fn values(&self, device: &mut Device, k: usize) -> SquaresDm {
+    fn values(&self, device: &mut Device, (tile, k): (usize, usize)) -> SquaresDm {
         // SAFETY: rows of a cluster's slots are contiguous.
         let span = unsafe {
             self.0.2.view().reshape::<Chip, m![
@@ -1495,7 +1503,7 @@ impl Lane for QuadLane<'_> {
             Head / 8,
             KSpan % 8,
             Head % 8
-        ]>(self.1)
+        ]>(tile % Self::QUADS)
         .to_dm::<m![ValueHalf], m![HeadQuad, 2, KSpan / 80], m![
             KSpan % 80 / 8,
             Head / 8,
@@ -1510,10 +1518,10 @@ impl Lane for QuadLane<'_> {
         &self,
         device: &mut Device,
         mut into: JoinedHeadsHbm,
-        q: usize,
+        tile: usize,
         means: MeanDm,
     ) -> JoinedHeadsHbm {
-        let Self(_, quad) = *self;
+        let (quad, q) = (tile % Self::QUADS, self.1 + tile / Self::QUADS);
         // Slot `h` of cluster `c` leaves as attended head `2 * h + c`.
         let means =
             by_quarters::<ClHeads, m![HeadQuad, QTail / 512, QTail % 512 / 16]>(device, means);
@@ -1619,11 +1627,11 @@ fn load_span(device: &mut Device, heads: &SlotHbm<KeyCap>, span: (usize, usize))
 /// A value span, and its channels' place above eight copies of its visibility.
 fn load_values(
     device: &mut Device,
-    lane: &impl Lane,
+    tiles: &impl Tiles,
     visible: &VisibleHbm,
-    k: usize,
+    at: (usize, usize),
 ) -> (SquaresDm, ValuesDm) {
-    let span = lane.values(device, k);
+    let span = tiles.values(device, at);
     let mut staged = ValuesDm::new();
     let ones = staged
         .view_mut()
@@ -1637,7 +1645,7 @@ fn load_values(
     };
     visible
         .view()
-        .tile::<m![KSpans], 1, m![KSpans = 1 # KSpans, KSl, Ones, KBlk]>(k)
+        .tile::<m![KSpans], 1, m![KSpans = 1 # KSpans, KSl, Ones, KBlk]>(at.1)
         .to_dm_view(&mut device.tdma, ones);
     (span, staged)
 }
@@ -1657,19 +1665,12 @@ fn stage_values(device: &mut Device, (span, mut staged): (SquaresDm, ValuesDm)) 
     staged
 }
 
-/// Weighs a span under its raised maximum, and decays the sums of the spans before it.
-fn weigh_span(
-    device: &mut Device,
-    scores: &ScoresDm,
-    (previous, peak): (&RowsF32Vrf, &RowsF32Dm),
-) -> (WeightsDm, RowsF32Dm) {
+/// Weighs a span under its raised maximum `peak`.
+fn weigh_span(device: &mut Device, scores: &ScoresDm, peak: &RowsF32Dm) -> WeightsDm {
     let spread = Transfer::<SpreadF32Vrf, Switch<Sub>>::new().forward(device, peak);
     // SAFETY: every key slice of a query group holds the same copy.
     let spread: Vrf<ClHeads, KeySlice, m![QSub, QRows]> = unsafe { spread.reshape() };
-    let factor = Decay::<RowsF32Dm, Direct<Sub>>::new().forward(device, (previous, peak));
-    let weights =
-        ShiftExp::<WeightsDm, Direct<Sub>, SCALE>::new().forward(device, (scores, &spread));
-    (weights, factor)
+    ShiftExp::<WeightsDm, Direct<Sub>, SCALE>::new().forward(device, (scores, &spread))
 }
 
 fn raise_peak(device: &mut Device, scores: &ScoresDm, previous: &RowsF32Vrf) -> RowsF32Dm {
@@ -1683,18 +1684,16 @@ fn attend(
     visible: &VisibleHbm,
     live_joined_rows: usize,
 ) -> JoinedAttnHbm {
-    let mut attended = JoinedHeadsHbm::new();
+    let attended = JoinedHeadsHbm::new();
     let spans = live_joined_rows.div_ceil(KSpan::SIZE) / 2 * 2 + 1;
     let tails = live_joined_rows.div_ceil(QTail::SIZE);
-    for h in 0..ClusterHeads::SIZE {
-        let lane = SlotLane(heads, h);
-        attended = attend_lane(device, &lane, visible, spans, (0, tails / 4), attended);
-    }
-    for quad in 0..const { HeadSlot::SIZE / HeadQuad::SIZE } {
-        let lane = QuadLane(heads, quad);
-        let tiles = (tails / 4 * 4, tails % 4);
-        attended = attend_lane(device, &lane, visible, spans, tiles, attended);
-    }
+    let floor = Fill::<RowsF32Dm, NEG_LARGE>::new().forward(device, ());
+    let slots = SlotTiles(heads);
+    let count = tails / 4 * ClusterHeads::SIZE;
+    let attended = Attend(&slots, visible, &floor).all(device, spans, count, attended);
+    let quads = QuadTiles(heads, tails / 4 * 4);
+    let count = tails % 4 * QuadTiles::QUADS;
+    let attended = Attend(&quads, visible, &floor).all(device, spans, count, attended);
     // SAFETY: `PaddedAttended == HeadSlot * 2 * Head`, 32 features at a time in both.
     unsafe { attended.reshape() }
 }
@@ -1712,142 +1711,171 @@ struct Scored {
     key: KTrf,
 }
 
-/// Attends `count` query tiles from `first`. A tile's last span is weighed beside the scores of the
-/// next tile's first, so `Main` does not wait between two tiles.
-///
-/// Every step reads one score buffer and writes the other, so steps come in pairs and each pair is
-/// a loop trip: a loop returns its state to the buffers it came in.
-fn attend_lane(
-    device: &mut Device,
-    lane: &impl Lane,
-    visible: &VisibleHbm,
-    spans: usize,
-    (first, count): (usize, usize),
-    mut attended: JoinedHeadsHbm,
-) -> JoinedHeadsHbm {
-    let mut queries = lane.queries(device, first);
-    let mut scored = first_span(device, lane, visible, &queries);
-    let once = count.min(1);
-    let next = |tile: usize| first + tile.min(count - 1);
-    for pair in 0..count / 2 {
-        let tile = 2 * pair;
-        let odd_queries = lane.queries(device, next(tile + 1));
-        for k in 0..spans / 2 {
-            let odd = attend_span::<false>(device, lane, visible, 2 * k, &queries, &scored);
-            scored = attend_span::<false>(device, lane, visible, 2 * k + 1, &queries, &odd);
+/// Exact online softmax of query tiles over the visible keys. `.2` is the row maximum of no rows.
+struct Attend<'a, T>(&'a T, &'a VisibleHbm, &'a RowsF32Dm);
+
+impl<T: Tiles> Attend<'_, T> {
+    /// Attends `count` tiles to `spans` key spans each. A tile's last span is weighed beside the
+    /// scores of the next tile's first, so `Main` does not wait between two tiles.
+    ///
+    /// Every step reads one score buffer and writes the other, so a loop trip takes two steps: it
+    /// returns its state to the buffers it came in, which it cannot reuse in between.
+    fn all(
+        &self,
+        device: &mut Device,
+        spans: usize,
+        count: usize,
+        mut attended: JoinedHeadsHbm,
+    ) -> JoinedHeadsHbm {
+        let once = count.min(1);
+        // The last tile starts itself again, and nothing reads those scores.
+        let next = |tile: usize| (tile + 1).min(count - 1);
+        let mut queries = self.0.queries(device, 0);
+        let mut scored = self.start(device, &queries);
+        for pair in 0..count / 2 {
+            let (even, odd) = (2 * pair, 2 * pair + 1);
+            let odd_queries = self.0.queries(device, odd);
+            for k in 0..spans / 2 - 1 {
+                scored = self.pair(device, (even, 2 * k), spans, &queries, &scored);
+            }
+            for _ in 0..once {
+                scored = self.approach(device, (even, odd), spans, &queries, &scored);
+            }
+            for _ in 0..once {
+                let ended = self.span::<true>(device, (odd, 1), (odd, 0), &odd_queries, &scored);
+                attended = self.store(device, even, &ended, attended);
+                scored = self.span::<false>(device, (odd, 2), (odd, 1), &odd_queries, &ended);
+            }
+            queries = self.0.queries(device, next(odd));
+            for k in 1..spans / 2 {
+                scored = self.pair(device, (odd, 2 * k - 1), spans, &odd_queries, &scored);
+            }
+            for _ in 0..once {
+                let (key, values) = ((next(odd), 0), (odd, spans - 1));
+                let before = self.span::<false>(device, key, values, &odd_queries, &scored);
+                let (key, values) = ((next(odd), 1), (next(odd), 0));
+                scored = self.span::<true>(device, key, values, &queries, &before);
+                attended = self.store(device, odd, &scored, attended);
+            }
         }
-        for _ in 0..once {
-            let odd = attend_span::<true>(device, lane, visible, spans - 1, &odd_queries, &scored);
-            attended = store_means(device, lane, first + tile, &odd.sums, attended);
-            scored = attend_span::<false>(device, lane, visible, 0, &odd_queries, &odd);
+        if count % 2 == 1 {
+            // Nothing follows this tile, so its last pair may load the last keys for no one.
+            let tile = count - 1;
+            for k in 0..spans / 2 {
+                scored = self.pair(device, (tile, 2 * k), spans, &queries, &scored);
+            }
+            let ended = self.span::<true>(device, (tile, 1), (tile, 0), &queries, &scored);
+            attended = self.store(device, tile, &ended, attended);
         }
-        queries = lane.queries(device, next(tile + 2));
-        for k in 1..spans / 2 {
-            let odd = attend_span::<false>(device, lane, visible, 2 * k - 1, &odd_queries, &scored);
-            scored = attend_span::<false>(device, lane, visible, 2 * k, &odd_queries, &odd);
-        }
-        for _ in 0..once {
-            let odd = attend_span::<false>(device, lane, visible, spans - 2, &odd_queries, &scored);
-            scored = attend_span::<true>(device, lane, visible, spans - 1, &queries, &odd);
-            attended = store_means(device, lane, first + tile + 1, &scored.sums, attended);
+        attended
+    }
+
+    /// Scores the first span of tile 0.
+    fn start(&self, device: &mut Device, queries: &QHeadDm) -> Scored {
+        let Self(tiles, visible, floor) = *self;
+        let key = tiles.keys(device, (0, 0));
+        let key = fill_key(device, key);
+        let scores = score_span(device, queries, &key);
+        let next_key = tiles.keys(device, (0, 1));
+        let next = load_values(device, tiles, visible, (0, 0));
+        let previous = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, floor);
+        let sums = Zero::<SumsDm>::new().forward(device, ());
+        let peak = raise_peak(device, &scores, &previous);
+        let key = fill_key(device, next_key);
+        let values = stage_values(device, next);
+        let values = Transfer::<VTrf, Direct<Sub>>::new().forward(device, &values);
+        Scored {
+            scores,
+            values,
+            previous,
+            peak,
+            sums,
+            key,
         }
     }
-    if count % 2 == 1 {
-        for k in 0..spans / 2 {
-            let odd = attend_span::<false>(device, lane, visible, 2 * k, &queries, &scored);
-            scored = attend_span::<false>(device, lane, visible, 2 * k + 1, &queries, &odd);
+
+    /// Spans `k` and `k + 1` of a tile.
+    fn pair(
+        &self,
+        device: &mut Device,
+        (tile, k): (usize, usize),
+        spans: usize,
+        queries: &QHeadDm,
+        scored: &Scored,
+    ) -> Scored {
+        let key = (tile, (k + 3).min(spans - 1));
+        let scored = self.span::<false>(device, (tile, k + 2), (tile, k + 1), queries, scored);
+        self.span::<false>(device, key, (tile, k + 2), queries, &scored)
+    }
+
+    /// The two spans of `tile` before its last, after which come the keys of `next`.
+    fn approach(
+        &self,
+        device: &mut Device,
+        (tile, next): (usize, usize),
+        spans: usize,
+        queries: &QHeadDm,
+        scored: &Scored,
+    ) -> Scored {
+        let (key, values) = ((tile, spans - 1), (tile, spans - 2));
+        let scored = self.span::<false>(device, key, values, queries, scored);
+        self.span::<false>(device, (next, 0), (tile, spans - 1), queries, &scored)
+    }
+
+    /// Adds the scored span to its tile's sums. Beside its weights on `Sub`, `Main` scores the next
+    /// span for `queries`. That one takes its values from `values`, and the one after it its keys
+    /// from `key`. After the `LAST` span of a tile the next starts from no maximum, whose decay
+    /// clears the sums.
+    fn span<const LAST: bool>(
+        &self,
+        device: &mut Device,
+        key: (usize, usize),
+        values: (usize, usize),
+        queries: &QHeadDm,
+        scored: &Scored,
+    ) -> Scored {
+        let Self(tiles, visible, floor) = *self;
+        // A load waits for all that `Main` was given before it: here the row maximum, not a score.
+        let next_key = tiles.keys(device, key);
+        let next = load_values(device, tiles, visible, values);
+        // `Main` has time under the exponential, and the engine is free until that starts.
+        let factor = Decay::<RowsF32Dm, Direct<Main>>::new()
+            .forward(device, (&scored.previous, &scored.peak));
+        let scores = score_span(device, queries, &scored.key);
+        let weights = weigh_span(device, &scored.scores, &scored.peak);
+        let product =
+            Contract::<SumsDm, Direct<Main>>::new().forward(device, (&weights, &scored.values));
+        let peak = if LAST { floor } else { &scored.peak };
+        let previous = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, peak);
+        let factor = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &factor);
+        let key = fill_key(device, next_key);
+        let values = stage_values(device, next);
+        let sums = Accumulate::<SumsDm, Direct<Main>>::new()
+            .forward(device, (&scored.sums, &factor, &product));
+        let peak = raise_peak(device, &scores, &previous);
+        // The contraction no longer reads its bank.
+        let values = Transfer::<VTrf, Direct<Sub>>::new().forward(device, &values);
+        Scored {
+            scores,
+            values,
+            previous,
+            peak,
+            sums,
+            key,
         }
-        let last = attend_span::<true>(device, lane, visible, spans - 1, &queries, &scored);
-        attended = store_means(device, lane, first + count - 1, &last.sums, attended);
     }
-    attended
-}
 
-/// Scores the first span of the query tile `queries`.
-fn first_span(
-    device: &mut Device,
-    lane: &impl Lane,
-    visible: &VisibleHbm,
-    queries: &QHeadDm,
-) -> Scored {
-    let key = lane.keys(device, 0);
-    let key = fill_key(device, key);
-    let scores = score_span(device, queries, &key);
-    let next_key = lane.keys(device, 1);
-    let next = load_values(device, lane, visible, 0);
-    let previous = no_peak(device);
-    let sums = Zero::<SumsDm>::new().forward(device, ());
-    let peak = raise_peak(device, &scores, &previous);
-    let key = fill_key(device, next_key);
-    let values = stage_values(device, next);
-    let values = Transfer::<VTrf, Direct<Sub>>::new().forward(device, &values);
-    Scored {
-        scores,
-        values,
-        previous,
-        peak,
-        sums,
-        key,
+    /// Stores the means of `tile`, whose sums the step after its last span clears.
+    fn store(
+        &self,
+        device: &mut Device,
+        tile: usize,
+        ended: &Scored,
+        attended: JoinedHeadsHbm,
+    ) -> JoinedHeadsHbm {
+        let means = mean_of(device, &ended.sums);
+        self.0.store(device, attended, tile, means)
     }
-}
-
-/// The row maximum of no rows.
-fn no_peak(device: &mut Device) -> RowsF32Vrf {
-    let floor = Fill::<RowsF32Dm, NEG_LARGE>::new().forward(device, ());
-    Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &floor)
-}
-
-/// Adds the scored span `k` to its tile's sums. Beside its weights on `Sub`, `Main` scores the next
-/// span for `queries`: span `k + 1`, or the first of the next tile when this one is the `LAST`. That
-/// tile starts from no maximum, whose decay clears the sums of this one.
-fn attend_span<const LAST: bool>(
-    device: &mut Device,
-    lane: &impl Lane,
-    visible: &VisibleHbm,
-    k: usize,
-    queries: &QHeadDm,
-    scored: &Scored,
-) -> Scored {
-    // A load waits for the work `Main` was given before it: these for the row maximum, not a score.
-    let next_key = lane.keys(device, k + 2);
-    let next = load_values(device, lane, visible, k + 1);
-    let scores = score_span(device, queries, &scored.key);
-    let (weights, factor) = weigh_span(device, &scored.scores, (&scored.previous, &scored.peak));
-    let product =
-        Contract::<SumsDm, Direct<Main>>::new().forward(device, (&weights, &scored.values));
-    let previous = if LAST {
-        no_peak(device)
-    } else {
-        Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &scored.peak)
-    };
-    let factor = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &factor);
-    let key = fill_key(device, next_key);
-    let values = stage_values(device, next);
-    let sums = Accumulate::<SumsDm, Direct<Main>>::new()
-        .forward(device, (&scored.sums, &factor, &product));
-    let peak = raise_peak(device, &scores, &previous);
-    // The contraction no longer reads its bank.
-    let values = Transfer::<VTrf, Direct<Sub>>::new().forward(device, &values);
-    Scored {
-        scores,
-        values,
-        previous,
-        peak,
-        sums,
-        key,
-    }
-}
-
-/// Stores the means of query tile `q`.
-fn store_means(
-    device: &mut Device,
-    lane: &impl Lane,
-    q: usize,
-    sums: &SumsDm,
-    attended: JoinedHeadsHbm,
-) -> JoinedHeadsHbm {
-    let means = mean_of(device, sums);
-    lane.store(device, attended, q, means)
 }
 
 /// Weighted value sums over the visible softmax mass in their trailing channels.
@@ -2142,10 +2170,9 @@ fn feed_forward(
 ) -> HiddenHbm {
     #[unroll]
     for half in 0..2 {
-        let gate_w = Transfer::<UpWeightDm, Tdma>::new().forward(device, &weights.gate_proj[half]);
-        let up_w = Transfer::<UpWeightDm, Tdma>::new().forward(device, &weights.up_proj[half]);
         let bands = row_tiles * const { GroupTile::SIZE / Band::SIZE };
-        let inter = gate_up(device, normed, (&gate_w, &up_w), bands, plan);
+        let weights_up = (&weights.gate_proj[half], &weights.up_proj[half]);
+        let inter = gate_up(device, normed, weights_up, bands, plan);
         // SAFETY: `InterHalf == InterPair * InterTile` in contiguous order.
         let inter: InterHalfHbm = unsafe { inter.reshape() };
         let down_w =
@@ -2199,13 +2226,16 @@ fn swiglu(device: &mut Device, gate: &InterDm, up: &InterDm, ve_sub: bool) -> In
 fn gate_up(
     device: &mut Device,
     normed: &HiddenHbm,
-    (gate_w, up_w): (&UpWeightDm, &UpWeightDm),
+    (gate_w, up_w): (&MlpUpWeightHbm, &MlpUpWeightHbm),
     bands: usize,
     plan: BlockPlan,
 ) -> InterHbm {
     let mut inter = InterHbm::new();
+    // The first gates need no more than the first rows and one weight, so the other loads under them.
     let mut act = load_up(device, normed, 0);
     let mut first = fill_up(device, &act, 0);
+    let gate_w = &Transfer::<UpWeightDm, Tdma>::new().forward(device, gate_w);
+    let up_w = &Transfer::<UpWeightDm, Tdma>::new().forward(device, up_w);
     for pair in 0..bands / 2 {
         let (even, odd) = (2 * pair, 2 * pair + 1);
         let (mut gate, mut up) = (InterDm::new(), InterDm::new());
