@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from math import ceil, prod
 
 from ..cost.logical import Floor
+from ..ir.fusion import variants
 from ..ir.graph import Graph, Order
 from ..ir.plan import Decided, Factors, Kind, Partition, Plan, Tensor, Undecided
 from ..ir.work import MemorySpace as Mem
@@ -11,7 +12,7 @@ from ..machine import Machine
 from ..optimization.csp.benders import SearchError
 from .certificate import Certificate, serial
 from .space.legality import DM_ALIGNMENT_BYTES, Limits
-from .space.projection import Projection
+from .space.projection import Projection, splits
 from .space.sequence import Binding, Frontier
 from .space.tiles import Block, blocks
 from .space.topology import Region
@@ -214,28 +215,17 @@ class Search:
 
 
 def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certificate:
-    floor = Floor.of(graph.bind(point), graph.layers.count if graph.layers else 1)
     limits = Limits(Machine(chips=graph.chips))
-    splits: list[Factors] = [{}]
-    if graph.chips > 1 and not any(t.space for t in graph.tensors):
-        written = {n for o in graph.ops for n in o.outputs}
-        shared = set(graph.axes).intersection(*(t.axes for t in graph.tensors if t.id in written))
-        shared.update(
-            a for op in graph.bind(point).ops for a in op.reduce_axes if a not in graph.carries
-        )
-        if graph.layers:
-            shared.difference_update(
-                a for t in graph.tensors if t.id in graph.layers.feedback for a in t.axes
-            )
-        splits.extend(
-            {a: graph.chips} for a in sorted(shared) if not graph.extents[a] % graph.chips
-        )
     frontier = Frontier()
     selected: list[Block] = []
-    for split in splits:
-        search = Search(graph, point, limits, split, memo if memo is not None else {}, frontier)
-        if path := search.winner(sum(b.cost for b in selected) or 1 << 60):
-            selected = path
+    winner = graph
+    for candidate in variants(graph):
+        frontier.counts["variants"] += 1
+        cache = memo if candidate is graph and memo is not None else {}
+        for split in splits(candidate, point):
+            search = Search(candidate, point, limits, split, cache, frontier)
+            if path := search.winner(sum(b.cost for b in selected) or 1 << 60):
+                selected, winner = path, candidate
     if not selected:
         raise SearchError("no feasible graph partition")
     tensors: dict[str, Tensor[Decided]] = {}
@@ -254,6 +244,7 @@ def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certif
         loops=tuple(b.loop for b in selected),
     )
     fixed = Plan[Undecided].model_validate_json(plan.model_dump_json())
+    floor = Floor.of(winner.bind(point), graph.layers.count if graph.layers else 1)
     result = serial(fixed, (0,) * len(selected), floor)
     if result.proof.upper_us != sum(b.cost for b in selected) / 1e6:
         raise SearchError("selected price differs from fixed replay")

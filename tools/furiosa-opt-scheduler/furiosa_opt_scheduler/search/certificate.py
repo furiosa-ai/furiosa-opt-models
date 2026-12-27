@@ -7,6 +7,7 @@ from typing import Literal, NamedTuple
 from pydantic import Field
 
 from ..cost.logical import Floor
+from ..ir.fusion import variants
 from ..ir.graph import Graph
 from ..ir.plan import Decided, Kind, Op, Plan, PlanError, Undecided
 from ..ir.schema import StrictModel
@@ -72,6 +73,15 @@ class Certificate(StrictModel):
         if isinstance(source, Graph):
             fixed = Plan[Undecided].model_validate_json(self.plan.model_dump_json())
             point = {a: n for t in fixed.tensors for a, n in t.axes.items() if a in source.runtime}
+            ids = {op.id for op in fixed.ops}
+            logical_ids = {op.id for op in source.expand()[1]}
+            candidate = next(
+                (g for g in variants(source) if {o.id for o in g.expand()[1]} == logical_ids & ids),
+                None,
+            )
+            if candidate is None:
+                raise PlanError("invalid command fusion")
+            source = candidate
             logical = source.bind(point)
             ops = {o.id: o for o in logical.ops}
             if (
