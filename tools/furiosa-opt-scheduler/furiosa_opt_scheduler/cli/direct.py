@@ -169,7 +169,8 @@ def price(
     points: Path | None = None,
     out: Path | None = None,
 ) -> Result[CliResult, CliError]:
-    """Replay --dump-visa or compare --diff BEFORE AFTER under identical bindings."""
+    """Replay --dump-visa or compare --diff BEFORE AFTER. Span deltas include overlapping work.
+    --bg-pcie-gbps reserves decimal GB/s per chip."""
     if (dump_visa is None) == (opts.diff is None):
         return Err(input_error("specify exactly one of --dump-visa and --diff"))
     if not math.isfinite(opts.host_us) or opts.host_us < 0:
