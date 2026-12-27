@@ -98,6 +98,13 @@ def test_cyclic_overlap() -> None:
         return min(choices, key=lambda b: b.cost)
 
     winner = best(main, sub)
+    clock = winner.loop.clock
+    assert clock
+    pipe = Pipeline(winner.rows, 4, limits, clock=clock)
+    events, _ = pipe.graph(work.Memory(), 2)
+    issues = [e.release for e in events.events if e.item.origin == winner.rows[4].op.id]
+    assert issues[1] - issues[0] == pytest.approx(clock.ii / 1e6)
+    assert issues[4] - issues[0] == pytest.approx(4 * clock.ii / 1e6)
     serial = best(main, main)
     assert winner.rows[6].commands[-1].ps > serial.rows[6].commands[-1].ps
     assert winner.cost < min(serial.cost, best(sub, main).cost, best(sub, sub).cost)

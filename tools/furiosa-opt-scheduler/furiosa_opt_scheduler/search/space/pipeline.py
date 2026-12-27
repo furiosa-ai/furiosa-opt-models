@@ -112,7 +112,12 @@ class Pipeline:
         readers: dict[tuple[str, int], set[int]] = defaultdict(set)
         last: dict[str, tuple[str, int]] = {}
         count = len(self.rows)
-        periodic = self.clock and all(r.op.phase == "body" for r in self.rows)
+        prologue = sum(c.ps for r in self.rows if r.op.phase == "before" for c in r.commands)
+        origin = (
+            min((p.start(self.clock.ii) for p in self.clock.positions.values()), default=0)
+            if self.clock
+            else 0
+        )
         feedback = {n for row in self.rows for n in row.op.carry.values()}
         boundary: dict[int, dict[str, tuple[int, ...]]] = {}
         for step in range(groups * (self.trips + 2)):
@@ -139,8 +144,11 @@ class Pipeline:
                         last[dst] = last[src]
                     continue
                 seq = op.sequence
+                release = 0.0
                 if self.clock and op.id in self.clock.positions:
-                    rank = time * self.clock.ii + self.clock.positions[op.id].start(self.clock.ii)
+                    start = self.clock.positions[op.id].start(self.clock.ii)
+                    rank = prologue + time * self.clock.ii + start - origin
+                    release = rank / 1e6
                 elif isinstance(seq, mp.Shift):
                     assert isinstance(seq.axis, mp.At)
                     rank = (
@@ -176,7 +184,6 @@ class Pipeline:
                     coord = (("group", group), ("trip", trip))
                     if self.tiles > 1:
                         coord += (("layer", layer), ("tile", tile))
-                    release = rank / 1e6 if periodic else 0.0
                     events.append(Event(OpId(i), coord, item, (op.stage or op.id,), release))
                     priority.append(rank)
                     deps = {idx}
