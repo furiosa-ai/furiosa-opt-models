@@ -349,7 +349,7 @@ type QuerySlice = Pair<m![QSl], m![QSub]>;
 type RowsF32Dm = DmF32<ClHeads, QuerySlice, m![QRows]>;
 type RowsF32Vrf = Vrf<ClHeads, QuerySlice, m![QRows]>;
 /// A value a query row, a copy in every key slice.
-type SpreadF32Dm = DmF32<ClHeads, Pair<m![QSl], m![32]>, m![QSub, QRows]>;
+type SpreadF32Vrf = Vrf<ClHeads, Pair<m![QSl], m![32]>, m![QSub, QRows]>;
 type SumsDm = DmF32<ClHeads, Pair<m![QSl], m![QSub]>, m![QRows, Channel]>;
 type MeanDm = Dm<ClHeads, Pair<m![QSl], m![QSub]>, m![QRows, Head]>;
 
@@ -1314,7 +1314,7 @@ trait Lane {
         device: &mut Device,
         into: JoinedHeadsHbm,
         q: usize,
-        means: (MeanDm, QHeadDm),
+        means: MeanDm,
     ) -> JoinedHeadsHbm;
 }
 
@@ -1381,7 +1381,7 @@ impl Lane for SlotLane<'_> {
         device: &mut Device,
         mut into: JoinedHeadsHbm,
         q: usize,
-        means: (MeanDm, QHeadDm),
+        means: MeanDm,
     ) -> JoinedHeadsHbm {
         let Self(_, h) = *self;
         // Slot `h` of cluster `c` leaves as attended head `2 * h + c`.
@@ -1511,7 +1511,7 @@ impl Lane for QuadLane<'_> {
         device: &mut Device,
         mut into: JoinedHeadsHbm,
         q: usize,
-        means: (MeanDm, QHeadDm),
+        means: MeanDm,
     ) -> JoinedHeadsHbm {
         let Self(_, quad) = *self;
         // Slot `h` of cluster `c` leaves as attended head `2 * h + c`.
@@ -1555,25 +1555,20 @@ impl Lane for QuadLane<'_> {
     }
 }
 
-/// Rows of a head turned to 32 features by row, so a slice's store is one run. The turned means
-/// take the queries' buffer: freed at the last score, it would go to the weights that `Sub` writes
-/// beside that score, and they would wait for it.
+/// Rows of a head turned to 32 features by row, so a slice's store is one run.
 fn by_quarters<C: M, S: M>(
     device: &mut Device,
-    (means, queries): (MeanDm, QHeadDm),
+    means: MeanDm,
 ) -> Dm<C, S, m![Head / 32, Row, Head % 32]> {
     // SAFETY: `QRows == Row`, and `C` and `S` name the query tile's clusters and slices in order.
     let means: Dm<C, S, m![Row, Head]> = unsafe { means.reshape() };
-    // SAFETY: the queries are read for the last time, and every element is written.
-    let mut turned: Dm<C, S, m![Head / 32, Row, Head % 32]> = unsafe { queries.reshape() };
     device
         .sub
         .begin(means.view())
         .fetch::<m![Head / 32, Row, Head % 32 / 16], m![Head % 16]>()
         .collect::<m![Head / 32, Row, Head % 32 / 16], m![Head % 16]>()
         .commit_trim::<m![Head % 16]>()
-        .commit_view(turned.view_mut());
-    turned
+        .commit()
 }
 
 /// Span `k` of the four head slots from `4 * quad`, two copies each.
@@ -1662,22 +1657,23 @@ fn stage_values(device: &mut Device, (span, mut staged): (SquaresDm, ValuesDm)) 
     staged
 }
 
-/// The running row maximum, decay, spread maximum, and value sums of a query tile.
-type SpreadDm = DmF32<ClHeads, KeySlice, m![QSub, QRows]>;
-type Running = (RowsF32Vrf, RowsF32Dm, SpreadDm, SumsDm);
-
-/// Raises the running row maximum over `scores`, returning the new peak, decay, and broadcast peak.
-fn raise_span(
+/// Weighs a span under its raised maximum, and decays the sums of the spans before it.
+fn weigh_span(
     device: &mut Device,
     scores: &ScoresDm,
-    prev: &RowsF32Vrf,
-) -> (RowsF32Dm, RowsF32Dm, SpreadDm) {
-    let peak = RaiseMax::<SCALE, RowsF32Dm, Direct<Main>>::new().forward(device, (scores, prev));
-    let factor = Decay::<RowsF32Dm, Direct<Sub>>::new().forward(device, (prev, &peak));
-    let spread = Transfer::<SpreadF32Dm, Switch<Sub>>::new().forward(device, &peak);
+    (previous, peak): (&RowsF32Vrf, &RowsF32Dm),
+) -> (WeightsDm, RowsF32Dm) {
+    let spread = Transfer::<SpreadF32Vrf, Switch<Sub>>::new().forward(device, peak);
     // SAFETY: every key slice of a query group holds the same copy.
-    let spread: SpreadDm = unsafe { spread.reshape() };
-    (peak, factor, spread)
+    let spread: Vrf<ClHeads, KeySlice, m![QSub, QRows]> = unsafe { spread.reshape() };
+    let factor = Decay::<RowsF32Dm, Direct<Sub>>::new().forward(device, (previous, peak));
+    let weights =
+        ShiftExp::<WeightsDm, Direct<Sub>, SCALE>::new().forward(device, (scores, &spread));
+    (weights, factor)
+}
+
+fn raise_peak(device: &mut Device, scores: &ScoresDm, previous: &RowsF32Vrf) -> RowsF32Dm {
+    RaiseMax::<SCALE, RowsF32Dm, Direct<Main>>::new().forward(device, (scores, previous))
 }
 
 /// Exact online softmax over an odd number of key spans.
@@ -1688,155 +1684,170 @@ fn attend(
     live_joined_rows: usize,
 ) -> JoinedAttnHbm {
     let mut attended = JoinedHeadsHbm::new();
-    let pairs = live_joined_rows.div_ceil(KSpan::SIZE) / 2;
+    let spans = live_joined_rows.div_ceil(KSpan::SIZE) / 2 * 2 + 1;
     let tails = live_joined_rows.div_ceil(QTail::SIZE);
     for h in 0..ClusterHeads::SIZE {
         let lane = SlotLane(heads, h);
-        attended = attend_lane(device, &lane, visible, pairs, (0, tails / 4), attended);
+        attended = attend_lane(device, &lane, visible, spans, (0, tails / 4), attended);
     }
     for quad in 0..const { HeadSlot::SIZE / HeadQuad::SIZE } {
         let lane = QuadLane(heads, quad);
         let tiles = (tails / 4 * 4, tails % 4);
-        attended = attend_lane(device, &lane, visible, pairs, tiles, attended);
+        attended = attend_lane(device, &lane, visible, spans, tiles, attended);
     }
     // SAFETY: `PaddedAttended == HeadSlot * 2 * Head`, 32 features at a time in both.
     unsafe { attended.reshape() }
 }
 
-/// The row maximum and sums of no rows.
-type Rest = (RowsF32Dm, SumsDm);
-
-fn at_rest(device: &mut Device) -> Rest {
-    (
-        Fill::<RowsF32Dm, NEG_LARGE>::new().forward(device, ()),
-        Zero::<SumsDm>::new().forward(device, ()),
-    )
+/// A scored key span, and what the next one starts from.
+struct Scored {
+    scores: ScoresDm,
+    values: VTrf,
+    /// The row maximum before this span, in registers, and with it.
+    previous: RowsF32Vrf,
+    peak: RowsF32Dm,
+    /// The value sums before this span.
+    sums: SumsDm,
+    /// The register of the next span's keys.
+    key: KTrf,
 }
 
-/// Attends `count` query tiles from `first`, freeing each tile's FP32 score buffers before the next.
+/// Attends `count` query tiles from `first`. A tile's last span is weighed beside the scores of the
+/// next tile's first, so `Main` does not wait between two tiles.
+///
+/// Every step reads one score buffer and writes the other, so steps come in pairs and each pair is
+/// a loop trip: a loop returns its state to the buffers it came in.
 fn attend_lane(
     device: &mut Device,
     lane: &impl Lane,
     visible: &VisibleHbm,
-    pairs: usize,
+    spans: usize,
     (first, count): (usize, usize),
     mut attended: JoinedHeadsHbm,
 ) -> JoinedHeadsHbm {
-    for step in 0..count {
-        attended = attend_tile(device, lane, visible, pairs, first + step, attended);
+    let mut queries = lane.queries(device, first);
+    let mut scored = first_span(device, lane, visible, &queries);
+    let once = count.min(1);
+    let next = |tile: usize| first + tile.min(count - 1);
+    for pair in 0..count / 2 {
+        let tile = 2 * pair;
+        let odd_queries = lane.queries(device, next(tile + 1));
+        for k in 0..spans / 2 {
+            let odd = attend_span::<false>(device, lane, visible, 2 * k, &queries, &scored);
+            scored = attend_span::<false>(device, lane, visible, 2 * k + 1, &queries, &odd);
+        }
+        for _ in 0..once {
+            let odd = attend_span::<true>(device, lane, visible, spans - 1, &odd_queries, &scored);
+            attended = store_means(device, lane, first + tile, &odd.sums, attended);
+            scored = attend_span::<false>(device, lane, visible, 0, &odd_queries, &odd);
+        }
+        queries = lane.queries(device, next(tile + 2));
+        for k in 1..spans / 2 {
+            let odd = attend_span::<false>(device, lane, visible, 2 * k - 1, &odd_queries, &scored);
+            scored = attend_span::<false>(device, lane, visible, 2 * k, &odd_queries, &odd);
+        }
+        for _ in 0..once {
+            let odd = attend_span::<false>(device, lane, visible, spans - 2, &odd_queries, &scored);
+            scored = attend_span::<true>(device, lane, visible, spans - 1, &queries, &odd);
+            attended = store_means(device, lane, first + tile + 1, &scored.sums, attended);
+        }
+    }
+    if count % 2 == 1 {
+        for k in 0..spans / 2 {
+            let odd = attend_span::<false>(device, lane, visible, 2 * k, &queries, &scored);
+            scored = attend_span::<false>(device, lane, visible, 2 * k + 1, &queries, &odd);
+        }
+        let last = attend_span::<true>(device, lane, visible, spans - 1, &queries, &scored);
+        attended = store_means(device, lane, first + count - 1, &last.sums, attended);
     }
     attended
 }
 
-/// Attends query tile `q`. `ShiftExp(k)` runs on `Sub` beside `score_span(k + 1)` on `Main`, and
-/// `RaiseMax(k + 1)` runs on `Sub` beside `Contract(weights(k), values(k))` on `Main`.
-fn attend_tile(
+/// Scores the first span of the query tile `queries`.
+fn first_span(
     device: &mut Device,
     lane: &impl Lane,
     visible: &VisibleHbm,
-    pairs: usize,
-    q: usize,
-    attended: JoinedHeadsHbm,
-) -> JoinedHeadsHbm {
+    queries: &QHeadDm,
+) -> Scored {
     let key = lane.keys(device, 0);
     let key = fill_key(device, key);
-    let queries = lane.queries(device, q);
-    let first_scores = score_span(device, &queries, &key);
-    let first_key = lane.keys(device, 1);
-    let span = load_values(device, lane, visible, 0);
-    let (peak, sums) = at_rest(device);
-    let first_key = Transfer::<KTrf, Direct<Main>>::new().forward(device, &first_key);
-    let peak = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &peak);
-    let (first_peak, first_factor, first_spread) = raise_span(device, &first_scores, &peak);
-    let first_peak = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &first_peak);
-    let first_values = stage_values(device, span);
-    let first = (&first_scores, &first_values);
-    let (mut scores, mut key, mut values, mut running) = attend_span(
-        device,
-        lane,
-        visible,
-        (&queries, &first_key),
-        0,
-        first,
-        (&first_peak, &first_factor, &first_spread, &sums),
-        |device, key| fill_key(device, key),
-    );
-    for pair in 0..pairs - 1 {
-        let k = 2 * pair + 1;
-        let odd = attend_span(
-            device,
-            lane,
-            visible,
-            (&queries, &key),
-            k,
-            (&scores, &values),
-            (&running.0, &running.1, &running.2, &running.3),
-            |device, key| fill_key(device, key),
-        );
-        (scores, key, values, running) = attend_span(
-            device,
-            lane,
-            visible,
-            (&queries, &odd.1),
-            k + 1,
-            (&odd.0, &odd.2),
-            (&odd.3.0, &odd.3.1, &odd.3.2, &odd.3.3),
-            |device, key| fill_key(device, key),
-        );
+    let scores = score_span(device, queries, &key);
+    let next_key = lane.keys(device, 1);
+    let next = load_values(device, lane, visible, 0);
+    let previous = no_peak(device);
+    let sums = Zero::<SumsDm>::new().forward(device, ());
+    let peak = raise_peak(device, &scores, &previous);
+    let key = fill_key(device, next_key);
+    let values = stage_values(device, next);
+    let values = Transfer::<VTrf, Direct<Sub>>::new().forward(device, &values);
+    Scored {
+        scores,
+        values,
+        previous,
+        peak,
+        sums,
+        key,
     }
-    let k = 2 * pairs - 1;
-    let odd = attend_span(
-        device,
-        lane,
-        visible,
-        (&queries, &key),
-        k,
-        (&scores, &values),
-        (&running.0, &running.1, &running.2, &running.3),
-        |_, key| key,
-    );
-    let weights =
-        ShiftExp::<WeightsDm, Direct<Sub>, SCALE>::new().forward(device, (&odd.0, &odd.3.2));
-    let values = Transfer::<VTrf, Direct<Main>>::new().forward(device, &odd.2);
-    let product = Contract::<SumsDm, Direct<Main>>::new().forward(device, (&weights, &values));
-    let factor = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &odd.3.1);
-    let sums =
-        Accumulate::<SumsDm, Direct<Main>>::new().forward(device, (&odd.3.3, &factor, &product));
-    let means = mean_of(device, &sums);
-    lane.store(device, attended, q, (means, queries))
 }
 
-/// Adds span `k` to the running sums, scores span `k + 1`, and raises the peak over span `k + 1`.
-#[allow(clippy::too_many_arguments)]
-fn attend_span<K>(
+/// The row maximum of no rows.
+fn no_peak(device: &mut Device) -> RowsF32Vrf {
+    let floor = Fill::<RowsF32Dm, NEG_LARGE>::new().forward(device, ());
+    Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &floor)
+}
+
+/// Adds the scored span `k` to its tile's sums. Beside its weights on `Sub`, `Main` scores the next
+/// span for `queries`: span `k + 1`, or the first of the next tile when this one is the `LAST`. That
+/// tile starts from no maximum, whose decay clears the sums of this one.
+fn attend_span<const LAST: bool>(
     device: &mut Device,
     lane: &impl Lane,
     visible: &VisibleHbm,
-    scored: (&QHeadDm, &KTrf),
     k: usize,
-    (scores, values): (&ScoresDm, &ValuesDm),
-    (peak, factor, spread, sums): (&RowsF32Vrf, &RowsF32Dm, &SpreadDm, &SumsDm),
-    keep: impl FnOnce(&mut Device, KeyDm) -> K,
-) -> (ScoresDm, K, ValuesDm, Running) {
-    let next_scores = score_span(device, scored.0, scored.1);
+    queries: &QHeadDm,
+    scored: &Scored,
+) -> Scored {
+    // A load waits for the work `Main` was given before it: these for the row maximum, not a score.
     let next_key = lane.keys(device, k + 2);
-    let span = load_values(device, lane, visible, k + 1);
-    let weights =
-        ShiftExp::<WeightsDm, Direct<Sub>, SCALE>::new().forward(device, (scores, spread));
-    let values = Transfer::<VTrf, Direct<Main>>::new().forward(device, values);
-    let product = Contract::<SumsDm, Direct<Main>>::new().forward(device, (&weights, &values));
-    let key = keep(device, next_key);
-    let factor = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, factor);
-    let values = stage_values(device, span);
-    let sums = Accumulate::<SumsDm, Direct<Main>>::new().forward(device, (sums, &factor, &product));
-    let (next_peak, next_factor, next_spread) = raise_span(device, &next_scores, peak);
-    let next_peak = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &next_peak);
-    (
-        next_scores,
-        key,
+    let next = load_values(device, lane, visible, k + 1);
+    let scores = score_span(device, queries, &scored.key);
+    let (weights, factor) = weigh_span(device, &scored.scores, (&scored.previous, &scored.peak));
+    let product =
+        Contract::<SumsDm, Direct<Main>>::new().forward(device, (&weights, &scored.values));
+    let previous = if LAST {
+        no_peak(device)
+    } else {
+        Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &scored.peak)
+    };
+    let factor = Transfer::<RowsF32Vrf, Direct<Sub>>::new().forward(device, &factor);
+    let key = fill_key(device, next_key);
+    let values = stage_values(device, next);
+    let sums = Accumulate::<SumsDm, Direct<Main>>::new()
+        .forward(device, (&scored.sums, &factor, &product));
+    let peak = raise_peak(device, &scores, &previous);
+    // The contraction no longer reads its bank.
+    let values = Transfer::<VTrf, Direct<Sub>>::new().forward(device, &values);
+    Scored {
+        scores,
         values,
-        (next_peak, next_factor, next_spread, sums),
-    )
+        previous,
+        peak,
+        sums,
+        key,
+    }
+}
+
+/// Stores the means of query tile `q`.
+fn store_means(
+    device: &mut Device,
+    lane: &impl Lane,
+    q: usize,
+    sums: &SumsDm,
+    attended: JoinedHeadsHbm,
+) -> JoinedHeadsHbm {
+    let means = mean_of(device, sums);
+    lane.store(device, attended, q, means)
 }
 
 /// Weighted value sums over the visible softmax mass in their trailing channels.

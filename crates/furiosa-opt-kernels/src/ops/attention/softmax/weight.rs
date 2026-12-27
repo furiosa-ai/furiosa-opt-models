@@ -362,7 +362,7 @@ fn raise_max<
 impl<'a, 'b, Chips, Cl, QSl, QSub, KSl, R, KBlk, const SCALE: usize>
     Module<(
         &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
-        &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
+        &'b VrfTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
     )>
     for ShiftExp<
         DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
@@ -385,22 +385,17 @@ where
         device: &mut Device,
         (scores, peak): (
             &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
-            &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
+            &'b VrfTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
         ),
     ) -> Self::Output {
-        let peak_vrf = stage_peak(device, peak);
-        scaled_weights::<{ Tu::Sub }, SCALE, _, _, _, _, _, _, _>(
-            &mut device.sub,
-            scores,
-            &peak_vrf,
-        )
+        scaled_weights::<{ Tu::Sub }, SCALE, _, _, _, _, _, _, _>(&mut device.sub, scores, peak)
     }
 }
 
 impl<'a, 'b, Chips, Cl, QSl, QSub, KSl, R, KBlk, const SCALE: usize>
     Module<(
         &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
-        &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
+        &'b VrfTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
     )>
     for ShiftExp<
         DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
@@ -423,15 +418,10 @@ where
         device: &mut Device,
         (scores, peak): (
             &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
-            &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
+            &'b VrfTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
         ),
     ) -> Self::Output {
-        let peak_vrf = stage_peak(device, peak);
-        scaled_weights::<{ Tu::Main }, SCALE, _, _, _, _, _, _, _>(
-            &mut device.main,
-            scores,
-            &peak_vrf,
-        )
+        scaled_weights::<{ Tu::Main }, SCALE, _, _, _, _, _, _, _>(&mut device.main, scores, peak)
     }
 }
 
@@ -505,28 +495,6 @@ impl<'a, 'b, 'c, Chips: M, Cl: M, S: M, R: AxisName, Channel: AxisName>
     }
 }
 
-fn stage_peak<Chips: M, Cl: M, QSl: M, QSub: M, KSl: M, R: AxisName>(
-    device: &mut Device,
-    peak: &DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-) -> VrfTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]> {
-    const {
-        assert!(
-            R::SIZE >= 8 && R::SIZE.is_multiple_of(8),
-            "online softmax peak requires per-slice rows divisible by 8"
-        );
-        assert!(
-            QSub::SIZE * R::SIZE * 4 <= VRF - 1024,
-            "online softmax peak vector exceeds 7 KiB VRF budget"
-        );
-    }
-    device
-        .sub
-        .begin(peak.view())
-        .fetch::<m![{ QSub }, R / 8], m![R % 8]>()
-        .collect::<m![{ QSub }, R / 8], m![R % 8]>()
-        .to_vrf()
-}
-
 fn scaled_weights<
     const T: Tu,
     const SCALE: usize,
@@ -540,7 +508,7 @@ fn scaled_weights<
 >(
     tu: &mut TuContext<T>,
     scores: &DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
-    peak_vrf: &VrfTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
+    peak: &VrfTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
 ) -> DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]> {
     let neg_scale = const { -f32::from_bits(SCALE as u32) };
     tu.begin(scores.view())
@@ -552,7 +520,7 @@ fn scaled_weights<
         .vector_fp_ternary_with_mode(
             FpTernaryOp::FmaF,
             TernaryArgMode::Mode021,
-            (peak_vrf, neg_scale),
+            (peak, neg_scale),
         )
         .vector_fp_unary(FpUnaryOp::NegExp)
         .vector_widen_concat::<m![{ QSub }, R, KBlk / 8], m![KBlk % 8]>()
