@@ -72,7 +72,7 @@ struct Measured {
 ///
 /// TODO: replace them by a cost-model rule (row replication bytes, slab loads, routing)
 /// calibrated on their times, and delete the entries it matches within 1%.
-const MEASURED: [Measured; 45] = [
+const MEASURED: [Measured; 49] = [
     // Replicated
     Measured {
         input: 512,
@@ -88,13 +88,13 @@ const MEASURED: [Measured; 45] = [
     Measured {
         input: 1024,
         output: 6144,
-        parts: 4,
+        parts: 8,
         blocks: 32,
         passes: 1,
-        routing: Replicated,
+        routing: Ring,
         rows: 8,
-        listed: Some(79),
-        derived: Some(161),
+        listed: None,
+        derived: None,
     },
     Measured {
         input: 1152,
@@ -430,13 +430,13 @@ const MEASURED: [Measured; 45] = [
     Measured {
         input: 1024,
         output: 4096,
-        parts: 2,
-        blocks: 64,
+        parts: 16,
+        blocks: 16,
         passes: 1,
-        routing: Ring,
+        routing: Chunk,
         rows: 8,
-        listed: Some(72),
-        derived: Some(145),
+        listed: None,
+        derived: None,
     },
     // Qwen3-0.6B's and the Qwen3-TTS code predictor's gate and up projections, as 2048 by 6144
     // rings; the derived replicated tiling loads its slab at a sixth of the ring's rate.
@@ -492,6 +492,53 @@ const MEASURED: [Measured; 45] = [
     Measured {
         input: 3072,
         output: 1024,
+        parts: 16,
+        blocks: 16,
+        passes: 1,
+        routing: Chunk,
+        rows: 8,
+        listed: None,
+        derived: None,
+    },
+    // Qwen3-TTS Code2Wav PreTransformer (512 <-> 1024): avoid Replicated DMA fallback.
+    Measured {
+        input: 512,
+        output: 1024,
+        parts: 16,
+        blocks: 16,
+        passes: 1,
+        routing: Chunk,
+        rows: 8,
+        listed: None,
+        derived: None,
+    },
+    Measured {
+        input: 1024,
+        output: 512,
+        parts: 16,
+        blocks: 16,
+        passes: 1,
+        routing: Chunk,
+        rows: 8,
+        listed: None,
+        derived: None,
+    },
+    // Qwen3-0.6B's and the Qwen3-TTS code predictor's Q, K, and V projections: the derived
+    // replicated tiling stalled HBM DMAs at 350-1760 us per projection (96% of 5-layer latency).
+    Measured {
+        input: 1024,
+        output: 1024,
+        parts: 16,
+        blocks: 16,
+        passes: 1,
+        routing: Chunk,
+        rows: 8,
+        listed: None,
+        derived: None,
+    },
+    Measured {
+        input: 1024,
+        output: 2048,
         parts: 16,
         blocks: 16,
         passes: 1,

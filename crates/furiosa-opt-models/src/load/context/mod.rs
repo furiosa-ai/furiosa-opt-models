@@ -98,6 +98,13 @@ impl<'d> Context<'d> {
         (self.device.as_deref_mut()).expect("an HBM leaf loads through a context with a device")
     }
 
+    /// Whether the target device is a 4-PE half-chip (1 cluster = 256 slices).
+    pub fn is_pe4(&self) -> bool {
+        self.device
+            .as_deref()
+            .is_some_and(|device| device.topology().pes == 4)
+    }
+
     /// Marks `name` read: a strict traversal does not report it, and the current rule requires it.
     pub fn read(&mut self, name: &str) {
         self.read.push(name.into());

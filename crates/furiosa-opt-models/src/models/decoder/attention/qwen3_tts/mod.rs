@@ -31,17 +31,33 @@ use crate::models::decoder::launch;
 use crate::models::{Class, Family, Implements};
 use crate::modules::language::Greedy;
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
+use crate::ops::index::gather::Gather;
 use crate::ops::linear::Affine;
 use crate::ops::normalization::RmsNorm;
+use crate::ops::pointwise::add::Add;
 use crate::ops::swiglu;
 use crate::specialize::attention::Decode;
-use crate::tensor::axis;
+use crate::tensor::axis::{self, Sixteen};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;
+use crate::{Module, Op};
 
 pub mod codec;
+pub mod pe4;
 pub mod speaker;
+
+/// Shared code-predictor geometry axes used by `pe4::predictor` and the engine.
+pub mod predictor {
+    use furiosa_opt_std::prelude::*;
+
+    axes![
+        PredHidden = 1024,
+        Steps15 = 15,
+        ProjectedRows = 31744,
+        TopK50 = 50
+    ];
+}
 
 /// HF `Qwen3TTSTalkerForConditionalGeneration` of the talker size `S`, read under `talker`: the
 /// body, then the greedy codec head.
@@ -409,12 +425,21 @@ where
     }
 }
 
+/// Code predictor variant selected by target device topology (`pe=8` paged vs `pe=4` dense).
+pub enum PredictorVariant<P> {
+    Paged(Box<P>),
+    Pe4(Box<pe4::predictor::FastPredictorPe4>),
+}
+
 /// The talker and its code predictor together, as vLLM-Omni's `Qwen3TTSTalkerForConditionalGeneration`
 /// runs them a frame at a time: a talker row's scores of its frame's first entry, the frame's other
 /// entries by the predictor fed that row, and the rows a prompt and a frame give the talker.
 pub struct Speaker<Talker, Predictor> {
-    pub talker: Talker,
-    pub predictor: Predictor,
+    /// Paged `TalkerBase` fallback (`Some` on `pe=8`, `None` on `pe=4` to save 3.4 GiB HBM).
+    pub talker: Option<Talker>,
+    /// Dense 4-PE half-chip talker (`Some` on `pe=4`, `None` on `pe=8`).
+    pub fast_talker: Option<Box<pe4::talker::FastTalkerPe4>>,
+    pub predictor: PredictorVariant<Predictor>,
     pub embeddings: Embeddings,
 }
 
@@ -426,18 +451,143 @@ axes![
 ];
 
 /// The rows a talker reads: `model.text_embedding` and `text_projection`, a SiLU pair into the
-/// talker's width; and the talker's codec table and each later codebook's, stacked. The engine
-/// reduces a frame's sixteen gathered rows directly, in FP32, rounding once.
-#[derive(DeviceSend)]
+/// talker's width; and the talker's codec table and each later codebook's, stacked.
 pub struct Embeddings {
     pub text: HbmTensor<bf16, Chip, m![TextVocabulary, TextWidth]>,
-    pub fc1: Affine<
-        HbmTensor<bf16, Chip, m![TextInner, TextWidth]>,
-        HbmTensor<f32, Chip, m![TextInner]>,
+    pub fc1: Option<
+        Affine<
+            HbmTensor<bf16, Chip, m![TextInner, TextWidth]>,
+            HbmTensor<f32, Chip, m![TextInner]>,
+        >,
     >,
-    pub fc2: Affine<HbmTensor<bf16, Chip, m![Text, TextInner]>, HbmTensor<f32, Chip, m![Text]>>,
+    pub fc2:
+        Option<Affine<HbmTensor<bf16, Chip, m![Text, TextInner]>, HbmTensor<f32, Chip, m![Text]>>>,
+    pub text_proj_pe4: Option<pe4::ops::TextProjPe4>,
     /// The talker's 3072 rows, then each later codebook's 2048.
     pub codecs: HbmTensor<bf16, Chip, m![CodecRows, Text]>,
+}
+
+/// Half of `R` (rows per slice group across 2x128 = 256 slices per cluster).
+#[derive(Clone, Debug)]
+pub struct HalfFrameRows<R>(PhantomData<R>);
+impl<R: AxisName> AxisName for HalfFrameRows<R> {
+    const NAME: Ident = Ident::new("HalfFrameRows");
+    const SIZE: usize = {
+        assert!(R::SIZE.is_multiple_of(2));
+        R::SIZE / 2
+    };
+}
+
+type SumCluster = m![Text / 1024];
+type SumSlices<R> = m![[R / ({ Symbol<HalfFrameRows<R>> }), Text % 1024 / 8] # 256];
+type SumRows<R> = m![R % ({ Symbol<HalfFrameRows<R>> })];
+
+/// Single-launch gather + FP32 sum of 16 codebook rows (rounded once to BF16) + text residual add.
+/// `offsets` is group-major: `offsets[group * R + row]` is the byte offset of `group` for `row`.
+#[derive(DeviceSend)]
+pub struct FrameRows<'a, R: AxisName, Picks: AxisName> {
+    pub codecs: &'a HbmTensor<bf16, Chip, m![CodecRows, Text]>,
+    pub marker: PhantomData<(R, Picks)>,
+}
+
+impl<X, R: AxisName, Picks: AxisName> !Op<X> for FrameRows<'_, R, Picks> {}
+
+impl<'x, R: AxisName, Picks: AxisName, E>
+    Module<
+        (
+            &'x HbmTensor<i32, Chip, m![Picks]>,
+            &'x HbmTensor<bf16, Chip, m![R, Text]>,
+        ),
+        E,
+        &mut (),
+    > for FrameRows<'_, R, Picks>
+{
+    type Output = HbmTensor<bf16, Chip, m![R, Text]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: E,
+        _: &mut (),
+        (offsets, texts): (
+            &'x HbmTensor<i32, Chip, m![Picks]>,
+            &'x HbmTensor<bf16, Chip, m![R, Text]>,
+        ),
+    ) -> Self::Output {
+        const { assert!(Picks::SIZE == Sixteen::SIZE * R::SIZE) };
+        let gathered: HbmTensor<bf16, Chip, m![Picks, Text]> =
+            Op::forward(&Gather, &mut *device, (self.codecs, offsets));
+        // SAFETY: `Picks::SIZE == Sixteen::SIZE * R::SIZE`.
+        let grouped: HbmTensor<bf16, Chip, m![Sixteen, R, Text]> = unsafe { gathered.reshape() };
+        let mut acc: DmTensor<f32, Chip, SumCluster, SumSlices<R>, m![{ SumRows<R> }, Text % 8]> =
+            DmTensor::new();
+        #[unroll]
+        for group in 0..Sixteen::SIZE {
+            // SAFETY: tiling `Sixteen` to size 1 leaves `[R, Text]`.
+            let g_view: HbmTensorView<'_, bf16, Chip, m![R, Text]> = unsafe {
+                grouped
+                    .view()
+                    .tile::<m![Sixteen], 1, m![Sixteen = 1 # 16, R, Text]>(group)
+                    .reshape()
+            };
+            let g_dm: DmTensor<bf16, Chip, SumCluster, SumSlices<R>, m![{ SumRows<R> }, Text % 8]> =
+                g_view.to_dm(&mut device.tdma);
+            acc = if group == 0 {
+                device
+                    .main
+                    .begin(g_dm.view())
+                    .fetch::<SumRows<R>, m![Text % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<SumRows<R>, m![Text % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_final()
+                    .commit_trim::<m![Text % 8]>()
+                    .commit()
+            } else {
+                let prev_vrf: VrfTensor<
+                    f32,
+                    Chip,
+                    SumCluster,
+                    SumSlices<R>,
+                    m![{ SumRows<R> }, Text % 8],
+                > = device
+                    .sub
+                    .begin(acc.view())
+                    .fetch::<SumRows<R>, m![Text % 8]>()
+                    .collect::<SumRows<R>, m![Text % 8]>()
+                    .to_vrf();
+                device
+                    .main
+                    .begin(g_dm.view())
+                    .fetch::<SumRows<R>, m![Text % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<SumRows<R>, m![Text % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![{ SumRows<R> }, Text % 8 / 4], m![Text % 4]>()
+                    .vector_fp_binary(FpBinaryOp::AddF, &prev_vrf)
+                    .vector_widen_concat::<SumRows<R>, m![Text % 8]>()
+                    .vector_final()
+                    .commit_trim::<m![Text % 8]>()
+                    .commit()
+            };
+        }
+        let sum_dm: DmTensor<bf16, Chip, SumCluster, SumSlices<R>, m![{ SumRows<R> }, Text % 8]> =
+            device
+                .main
+                .begin(acc.view())
+                .fetch::<SumRows<R>, m![Text % 8]>()
+                .collect::<SumRows<R>, m![Text % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final()
+                .cast::<bf16, m![Text % 8 # 16]>()
+                .commit_trim::<m![Text % 8]>()
+                .commit();
+        let sum_bf16: HbmTensor<bf16, Chip, m![R, Text]> = sum_dm.to_hbm(&mut device.tdma);
+        Op::forward(&Add, &mut *device, (&sum_bf16, texts))
+    }
 }
 
 impl<'a> Load<&'a Checkpoint> for Embeddings {
@@ -450,12 +600,17 @@ impl<'a> Load<&'a Checkpoint> for Embeddings {
         let text = cx.field("text", "model.text_embedding.weight", |cx| {
             HbmTensor::load(cx, from)
         })?;
-        let fc1 = cx.field("fc1", "text_projection.linear_fc1", |cx| {
-            Affine::load(cx, from)
-        })?;
-        let fc2 = cx.field("fc2", "text_projection.linear_fc2", |cx| {
-            Affine::load(cx, from)
-        })?;
+        let (fc1, fc2, text_proj_pe4) = if cx.is_pe4() {
+            (None, None, Some(pe4::ops::TextProjPe4::load(cx, from)?))
+        } else {
+            let fc1 = cx.field("fc1", "text_projection.linear_fc1", |cx| {
+                Affine::load(cx, from)
+            })?;
+            let fc2 = cx.field("fc2", "text_projection.linear_fc2", |cx| {
+                Affine::load(cx, from)
+            })?;
+            (Some(fc1), Some(fc2), None)
+        };
         let mut codecs = rows(cx, "model.codec_embedding.weight", ROWS)?;
         for group in 0..GROUPS {
             let path = format!("code_predictor.model.codec_embedding.{group}.weight");
@@ -469,6 +624,7 @@ impl<'a> Load<&'a Checkpoint> for Embeddings {
             text,
             fc1,
             fc2,
+            text_proj_pe4,
             codecs,
         })
     }
@@ -478,15 +634,31 @@ impl<'a> Load<&'a Checkpoint> for Embeddings {
 /// what one ignores another reads.
 impl<'a, T: Load<&'a Checkpoint>, P: Load<&'a Checkpoint>> Load<&'a Checkpoint> for Speaker<T, P> {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        let is_pe4 = context.is_pe4();
         context.checkpoint(from, |cx| {
-            let talker = T::load(cx, from)?;
-            let predictor = P::load(cx, from)?;
-            let embeddings = Embeddings::load(cx, from)?;
-            Ok(Self {
-                talker,
-                predictor,
-                embeddings,
-            })
+            if is_pe4 {
+                let fast_talker = Some(Box::new(pe4::talker::FastTalkerPe4::load(cx, from)?));
+                let predictor = PredictorVariant::Pe4(Box::new(
+                    pe4::predictor::FastPredictorPe4::load(cx, from)?,
+                ));
+                let embeddings = Embeddings::load(cx, from)?;
+                Ok(Self {
+                    talker: None,
+                    fast_talker,
+                    predictor,
+                    embeddings,
+                })
+            } else {
+                let talker = Some(T::load(cx, from)?);
+                let predictor = PredictorVariant::Paged(Box::new(P::load(cx, from)?));
+                let embeddings = Embeddings::load(cx, from)?;
+                Ok(Self {
+                    talker,
+                    fast_talker: None,
+                    predictor,
+                    embeddings,
+                })
+            }
         })
     }
 }

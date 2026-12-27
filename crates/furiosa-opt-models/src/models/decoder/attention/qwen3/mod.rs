@@ -493,13 +493,13 @@ type HeadNorm<S, X> = full::HeadNorm<
 
 type Embed<S, X> = <S as Front>::Table<
     Embedding<
-        Vocabulary<S>,
+        Tokens<S>,
         Hidden<S>,
         Chip,
         Weight<
-            m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }],
+            m![{ Symbol<Tokens<S>> }, { Symbol<Hidden<S>> }],
             Chip,
-            <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
+            <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Tokens<S>> }, { Symbol<Hidden<S>> }]>,
         >,
     >,
 >;
