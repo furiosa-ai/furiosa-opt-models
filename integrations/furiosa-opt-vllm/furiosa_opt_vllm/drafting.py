@@ -201,7 +201,7 @@ class Drafting:
             if not tokens or not count:
                 continue
             req_id = batch.req_ids[index]
-            end = int(cast(np.int32, batch.num_tokens_no_spec[index]))
+            end = int(cast("np.int32", batch.num_tokens_no_spec[index]))
             requests.append(
                 DraftRequest(
                     req_id,
