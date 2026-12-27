@@ -7,7 +7,8 @@ use crate::ops::functional::normalization::{
     Spread,
     panels::{DeferredHeadNorm, ProjectedHeads, blocked_heads, row_heads},
 };
-use crate::ops::functional::vector::Zip;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{Contramap, Map, Ordered, Packets, Unzip, ZipWith};
 use crate::tensor::live::BlockPrefix;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -59,9 +60,6 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
         type Factors<H> = m![OutputHalf, Half, { HalfWidth<H> }];
         type FactorView<H> = m![OutputHalf, Half = 1 #{!} 2, { HalfWidth<H> }];
         type Rotated<N, H> = m![{ Local<N> }, OutputHalf, { HalfWidth<H> }];
-        type ProductTime<N, H> = m![{ Local<N> }, OutputHalf, Half, { HalfWidth<H> } / 8];
-        type InputTime<N, H> = m![{ Local<N> }, OutputHalf, Half, { HalfWidth<H> } / 16];
-        type ProductNarrow<N, H> = m![{ Local<N> }, OutputHalf, Half, { HalfWidth<H> } / 4];
         let mut values = DmTensor::<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>::new();
         // SAFETY: each norm feature slice holds a contiguous feature chunk. Splitting
         // the feature-slice axis into rotary halves keeps the physical order.
@@ -88,46 +86,29 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
         };
         land(device, &rotation.low, 0);
         land(device, &rotation.high, 1);
-        let factors: VrfTensor<f32, Chips, Groups<R>, Lanes<R, N>, Factors<Head>> = device
-            .sub
-            .begin(factors.view())
-            .fetch::<m![OutputHalf, Half, { HalfWidth<Head> } / 16], m![{ HalfWidth<Head> } % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![OutputHalf, Half, { HalfWidth<Head> } / 8], m![{ HalfWidth<Head> } % 8]>()
-            .to_vrf();
+        type Order<Outer, H> = Packets<
+            m![{ Outer }, Half, { HalfWidth<H> } / 8],
+            m![{ HalfWidth<H> } % 8],
+            m![{ HalfWidth<H> } % 8],
+            m![{ Outer }, Half, { HalfWidth<H> } / 16],
+            m![{ HalfWidth<H> } % 16],
+        >;
+        let factors = Contramap::<
+            VrfTensor<f32, Chips, Groups<R>, Lanes<R, N>, Factors<Head>>,
+            Ordered<Order<m![OutputHalf], Head>, Sub>,
+        >::new()
+        .forward(&mut *device, factors.view());
         // Round each product to BF16 before summing to match the scalar rotary contract.
-        let products: DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>> = device
-            .main
-            .begin(values.view())
-            .fetch::<InputTime<N, Head>, m![{ HalfWidth<Head> } % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<ProductTime<N, Head>, m![{ HalfWidth<Head> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<ProductNarrow<N, Head>, m![{ HalfWidth<Head> } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &factors)
-            .vector_widen_concat::<ProductTime<N, Head>, m![{ HalfWidth<Head> } % 8]>()
-            .vector_final()
-            .cast::<bf16, m![{ HalfWidth<Head> } % 8 # 16]>()
-            .commit_trim::<m![{ HalfWidth<Head> } % 8]>()
-            .commit();
-        let output: DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Rotated<N, Head>> = device
-            .main
-            .begin(products.view())
-            .fetch::<InputTime<N, Head>, m![{ HalfWidth<Head> } % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<ProductTime<N, Head>, m![{ HalfWidth<Head> } % 8]>()
-            .vector_init()
-            .vector_zip::<
-                Half,
-                m![{ Local<N> }, OutputHalf, { HalfWidth<Head> } / 8],
-                m![{ Local<N> }, OutputHalf, { HalfWidth<Head> } / 4],
-                m![{ HalfWidth<Head> } % 4],
-            >(FpBinaryOp::AddF)
-            .vector_final()
-            .cast::<bf16, m![{ HalfWidth<Head> } % 8 # 16]>()
-            .commit_trim::<m![{ HalfWidth<Head> } % 8]>()
-            .commit();
+        let products = Map::<
+            DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>,
+            Order<m![{ Local<N> }, OutputHalf], Head>,
+        >::on(Main, |x| x.narrow().mul(&factors).widen())
+        .forward(&mut *device, values.view());
+        let output = ZipWith::<
+            DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Rotated<N, Head>>,
+            Unzip<Half, m![{ Local<N> }, OutputHalf], m![{ HalfWidth<Head> } / 16], 16>,
+        >::eights(Main, |halves| halves.narrow().zip_add().widen())
+        .forward(&mut *device, products.view());
         // SAFETY: the two output halves have the same in-slice order as a full head.
         let output =
             unsafe { output.reshape::<Chips, Groups<R>, Lanes<R, N>, m![{ Local<N> }, Head]>() };

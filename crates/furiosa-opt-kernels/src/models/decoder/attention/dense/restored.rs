@@ -18,6 +18,8 @@ use crate::models::decoder::{
     form, launch,
 };
 use crate::ops::functional::linear::nvfp4::tiled;
+use crate::ops::method::Sub;
+use crate::ops::primitives::{Contramap, Ordered, Packets};
 use crate::tensor::{
     form::nvfp4::W4A16,
     memory::{Depth, Hbm, Layered, StackedTensor},
@@ -170,6 +172,9 @@ fn factor<C: M, S: M>(
     factors.tile::<m![Entry], 1, m![Entry = 1 # Entry, 1 # 8]>(entry)
 }
 
+/// A value repeated over one packet.
+type OfValue = Packets<m![1], m![1 # 8]>;
+
 /// More rows than one group: a weight tile restores to BF16 once for all of them.
 pub mod many {
     use super::*;
@@ -183,12 +188,9 @@ pub mod many {
         entry: usize,
         weight: Staged<C, S, E, B>,
     ) -> DmTensor<bf16, Chip, C, S, E> {
-        let factor: VrfTensor<f32, Chip, C, S, m![1 # 8]> = device
-            .sub
-            .begin(factor::<C, S>(constants, entry))
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .to_vrf();
+        let factor =
+            Contramap::<VrfTensor<f32, Chip, C, S, m![1 # 8]>, Ordered<OfValue, Sub>>::new()
+                .forward(&mut *device, factor::<C, S>(constants, entry));
         Restore::<DmTensor<bf16, Chip, C, S, E>>::new().forward(
             device,
             ((weight.codes.view(), weight.scales.view()), &factor),
@@ -239,13 +241,9 @@ pub mod few {
                 usize,
             ),
         ) -> Dst {
-            let factor: DmTensor<f32, Chip, C, S, m![1 # 8]> = device
-                .sub
-                .begin(factor::<C, S>(constants, entry))
-                .fetch::<m![1], m![1 # 8]>()
-                .collect::<m![1], m![1 # 8]>()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
+            let factor =
+                Contramap::<DmTensor<f32, Chip, C, S, m![1 # 8]>, Ordered<OfValue, Sub>>::new()
+                    .forward(&mut *device, factor::<C, S>(constants, entry));
             let weight = (weight.codes.view(), weight.scales.view(), &factor);
             ContractBlocks::<Dst>::new().forward(device, (rows, weight))
         }

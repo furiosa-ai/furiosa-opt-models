@@ -1,8 +1,10 @@
-//! Broadcast scalar packets: one value repeated over a vector packet, and the main-engine passes
-//! that compute on it.
+//! Broadcast scalar packets: one value repeated over a vector packet.
 
 use furiosa_opt_std::prelude::*;
 
+use crate::Module;
+use crate::ops::method::Sub;
+use crate::ops::primitives::{Contramap, Ordered, Packets};
 use crate::tensor::{
     mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices},
     parallel::Chip,
@@ -11,21 +13,6 @@ use crate::tensor::{
 
 /// Scalar repeated over the eight cells of a vector packet in both clusters and 256 slices.
 pub type Packet<D = i32, Chips = Chip> = DmTensor<D, Chips, Cluster, Slices, m![1 # 8]>;
-
-/// A packet in the main vector engine at stage `S`; it enters as I32 at the tag stage.
-pub type Stream<'l, S = stage::Tag, D = i32, Stash = Fresh, Chips = Chip> = VectorTensor<
-    'l,
-    { Tu::Main },
-    S,
-    D,
-    Chips,
-    Cluster,
-    Slices,
-    m![1],
-    m![1 # 8],
-    Stash,
-    { stage::VeOrder::IntraFirst },
->;
 
 /// Copy the one I32 element a view selects into a scalar of its own.
 pub(crate) fn read<Chips: M, E: M>(
@@ -48,30 +35,9 @@ pub(crate) fn register<D: VeScalar, Chips: M, Cluster: M, S: M>(
     device: &mut Device,
     input: &DmTensor<D, Chips, Cluster, S, m![1 # 8]>,
 ) -> VrfTensor<D, Chips, Cluster, S, m![1 # 8]> {
-    device
-        .sub
-        .begin(input.view())
-        .fetch::<m![1], m![1 # 8]>()
-        .collect::<m![1], m![1 # 8]>()
-        .to_vrf()
-}
-
-/// Apply `stages` to a packet in the main vector engine and commit their result.
-pub(crate) fn map<S: stage::Stage, D: VeScalar, Stash: StashState, Chips: M>(
-    device: &mut Device,
-    input: &Packet<i32, Chips>,
-    stages: impl FnOnce(Stream<'_, stage::Tag, i32, Fresh, Chips>) -> Stream<'_, S, D, Stash, Chips>,
-) -> Packet<D, Chips> {
-    stages(
-        device
-            .main
-            .begin(input.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero),
-    )
-    .vector_final()
-    .commit_trim::<m![1 # 8]>()
-    .commit()
+    Contramap::<
+        VrfTensor<D, Chips, Cluster, S, m![1 # 8]>,
+        Ordered<Packets<m![1], m![1 # 8]>, Sub>,
+    >::new()
+    .forward(device, input.view())
 }

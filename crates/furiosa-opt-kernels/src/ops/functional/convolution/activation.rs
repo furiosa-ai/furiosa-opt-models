@@ -6,10 +6,11 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::Term;
 use super::frames::{Blocks, Phase, Row, Stereo, Upsampled, Window};
 use super::transpose::INTEGER;
 use crate::Module;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{Contramap, Interleave, Ordered, Packets, ZipWith};
 use crate::tensor::parallel::Chip;
 
 /// Per-channel SnakeBeta parameters in the fixed-point forms its activation reads, each held as
@@ -46,48 +47,33 @@ where
         let periods: &HbmTensor<i32, X, m![C]> = self.periods.borrow();
         let offset: &HbmTensor<i32, X, m![C]> = self.offset.borrow();
         let weight: &HbmTensor<f32, X, m![C]> = self.weight.borrow();
+        type Order<C> = Ordered<Packets<m![C / 8], m![C % 8]>, Sub>;
         let periods: Parameter<i32, S, C, X> = periods.to_dm(&mut device.tdma);
-        let periods: Operand<i32, S, C, X> = device
-            .sub
-            .begin(periods.view())
-            .fetch::<m![C / 8], m![C % 8]>()
-            .collect::<m![C / 8], m![C % 8]>()
-            .to_vrf();
+        let periods = Contramap::<Operand<i32, S, C, X>, Order<C>>::new()
+            .forward(&mut *device, periods.view());
         let offset: Parameter<i32, S, C, X> = offset.to_dm(&mut device.tdma);
-        let offset: Operand<i32, S, C, X> = device
-            .sub
-            .begin(offset.view())
-            .fetch::<m![C / 8], m![C % 8]>()
-            .collect::<m![C / 8], m![C % 8]>()
-            .to_vrf();
+        let offset = Contramap::<Operand<i32, S, C, X>, Order<C>>::new()
+            .forward(&mut *device, offset.view());
         let weight: Parameter<f32, S, C, X> = weight.to_dm(&mut device.tdma);
-        let weight: Operand<f32, S, C, X> = device
-            .sub
-            .begin(weight.view())
-            .fetch::<m![C / 8], m![C % 8]>()
-            .collect::<m![C / 8], m![C % 8]>()
-            .to_vrf();
-        device
-            .main
-            .begin_interleaved::<Term, _, _, _, _, _>(fixed.view(), fixed.view())
-            .fetch::<m![{ Row<S> }, Phase, C / 8, Term], m![C % 8]>()
-            .collect::<m![{ Row<S> }, Phase, C / 8, Term], m![C % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Term, m![{ Row<S> }, Phase, C / 8]>()
-            .vector_fxp(FxpBinaryOp::MulFxp, &periods, ())
-            .vector_fxp(FxpBinaryOp::LeftShift, 12, ())
-            .vector_fxp(FxpBinaryOp::LogicRightShift, 11, ())
-            .vector_fxp(FxpBinaryOp::AddFxp, (), &offset)
-            .vector_fxp_to_fp(INTEGER)
-            .vector_narrow_split::<m![{ Row<S> }, Phase, C / 4], m![C % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), TAU, ())
-            .vector_fp_unary(FpUnaryOp::Cos, true, false)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &weight, ())
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<m![{ Row<S> }, Phase, C / 8], m![C % 8]>()
-            .vector_final()
-            .cast::<bf16, m![C % 8 # 16]>()
-            .commit_trim::<m![C % 8]>()
-            .commit()
+        let weight = Contramap::<Operand<f32, S, C, X>, Order<C>>::new()
+            .forward(&mut *device, weight.view());
+        ZipWith::<Self::Output, Interleave<m![{ Row<S> }, Phase, C / 8]>>::words(
+            Main,
+            |copies, ()| {
+                copies
+                    .mul_fixed(&periods, ())
+                    .shl1(12, ())
+                    .shr1(11, ())
+                    .add((), &offset)
+                    .from_fixed(INTEGER)
+                    .narrow()
+                    .mul(TAU, ())
+                    .cos_first()
+                    .mul1(&weight, ())
+                    .zip_add()
+                    .widen()
+            },
+        )
+        .forward(device, (fixed.view(), fixed.view(), ()))
     }
 }

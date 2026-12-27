@@ -7,6 +7,7 @@ use crate::ops::functional::pointwise::{
     add::{Add, Term},
     cast::convert,
 };
+use crate::ops::primitives::{Contramap, Ordered, Packets};
 use crate::specialize::collective;
 use crate::tensor::{axis::Rows, live::BlockPrefix, parallel::Parallel};
 use furiosa_opt_std::prelude::*;
@@ -105,7 +106,8 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
         let tile: Packed<bf16, W, N> = rows
             .tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass)
             .to_dm(&mut device.tdma);
-        let mut sum = widen(device, &tile);
+        let mut sum = Contramap::<Packed<f32, W, N>, Ordered<Packets<Time<W>, Lanes<W>>>>::new()
+            .forward(&mut *device, tile.view());
         #[unroll]
         for round in 0..const { collective::rounds(N) } {
             sum = AllReduce::<Parallel<N>>::round(device, sum, round);
@@ -134,20 +136,6 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
         );
     }
     output
-}
-
-fn widen<W: AxisName, const N: usize>(
-    device: &mut Device,
-    input: &Packed<bf16, W, N>,
-) -> Packed<f32, W, N> {
-    device
-        .main
-        .begin(input.view())
-        .fetch::<Time<W>, Lanes<W>>()
-        .fetch_cast::<f32>()
-        .collect::<Time<W>, Lanes<W>>()
-        .commit_trim::<Lanes<W>>()
-        .commit()
 }
 
 #[cfg(test)]

@@ -5,6 +5,8 @@ use std::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{Contramap, Ordered, Packets, Unzip, ZipWith};
 
 axes![One = 1, Half = 2, Turned = 2];
 
@@ -121,29 +123,26 @@ impl<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName>
                     .reshape::<Chips, C, S, m![T % 8, { H }, Half, Head % 64]>()
             }
             .tile::<m![T % 8 / 4], 1, m![T % 8 / 4 = 1 # 2, T % 4, { H }, Half, Head % 64]>(part);
-            device
-                .main
-                .begin_interleaved::<Turned, _, _, _, _, _>(rows.clone(), rows)
-                .fetch::<m![T % 4, { H }, Turned, Half, Head % 64 / 16], m![Head % 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![T % 4, { H }, Turned, Half, Head % 64 / 8], m![Head % 8]>()
-                .vector_init()
-                .vector_intra_slice_unzip::<Half, m![T % 4, { H }, Turned, Head % 64 / 8]>()
-                .vector_narrow_split::<m![T % 4, { H }, Turned, Head % 64 / 4], m![Head % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &low, ())
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), &high)
-                .vector_fp_zip(FpBinaryOp::AddF)
-                .vector_widen_concat::<m![T % 4, { H }, Turned, Head % 64 / 8], m![Head % 8]>()
-                .vector_final()
-                .cast::<bf16, m![Head % 8 # 16]>()
-                .commit_trim::<m![Head % 8]>()
-                .commit_view(out.view_mut().tile::<m![T % 8 / 4], 1, m![
-                    T % 8 / 4 = 1 #{!} 2,
-                    T % 4,
-                    { H },
-                    Turned,
-                    Head % 64
-                ]>(part));
+            type Place<T, H, Head> = m![T % 8 / 4 = 1 #{!} 2, T % 4, { H }, Turned, Head % 64];
+            ZipWith::<
+                DmTensor<bf16, Chips, C, S, Place<T, H, Head>>,
+                Unzip<Half, m![T % 4, { H }, Turned], m![Head % 64 / 16], 16, Symbol<Turned>>,
+            >::eights(Main, |halves| {
+                halves
+                    .narrow()
+                    .mul(&low, ())
+                    .mul1((), &high)
+                    .zip_add()
+                    .widen()
+            })
+            .forward(
+                &mut *device,
+                (
+                    rows,
+                    out.view_mut()
+                        .tile::<m![T % 8 / 4], 1, Place<T, H, Head>>(part),
+                ),
+            );
         }
         // SAFETY: inverse of the naming above.
         unsafe { out.reshape() }
@@ -163,13 +162,18 @@ fn operand<Chips: M, C: M, S: M, F: AxisName, T: AxisName, Head: AxisName>(
     }
     .tile::<m![F], 1, m![F = 1 # F, T % 8, Turned, Head % 64]>(tile)
     .tile::<m![T % 8 / 4], 1, m![F = 1 # F, T % 8 / 4 = 1 # 2, T % 4, Turned, Head % 64]>(part);
-    device
-        .sub
-        .begin(turns)
-        .fetch::<m![T % 4, Turned, Head % 64 / 16], m![Head % 16]>()
-        .fetch_cast::<f32>()
-        .collect::<m![T % 4, Turned, Head % 64 / 8], m![Head % 8]>()
-        .to_vrf()
+    type Order<T, Head> = Packets<
+        m![T % 4, Turned, Head % 64 / 8],
+        m![Head % 8],
+        m![Head % 8],
+        m![T % 4, Turned, Head % 64 / 16],
+        m![Head % 16],
+    >;
+    Contramap::<
+        VrfTensor<f32, Chips, C, S, m![T % 4, Turned, Head % 64]>,
+        Ordered<Order<T, Head>, Sub>,
+    >::new()
+    .forward(device, turns)
 }
 
 type Fused<Chips, C, B, P, T, Thirds, Head> =

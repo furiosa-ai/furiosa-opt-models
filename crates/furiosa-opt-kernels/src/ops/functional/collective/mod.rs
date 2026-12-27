@@ -5,6 +5,8 @@
 use std::marker::PhantomData;
 
 use crate::ops::functional::pointwise::add::Add;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{Contramap, Map, Ordered, Packets};
 use crate::specialize::collective;
 use crate::{
     Module,
@@ -19,6 +21,11 @@ pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled
 mod gather;
 pub mod packed;
 pub mod prefix;
+
+/// A slice's four columns of every 1024.
+type Columns<W> = Packets<m![W / 1024], m![W % 4 # 8], m![W % 4]>;
+/// The same of every row.
+type RowColumns<R, W> = Packets<m![R, W / 1024], m![W % 4 # 8], m![W % 4]>;
 
 /// Sum chip-local vectors in a fixed pairwise f32 order and replicate the result on every chip.
 #[derive(DeviceSend)]
@@ -68,14 +75,8 @@ impl<D: OutputScalar, W: AxisName, const N: usize> Module<HbmTensor<D, ChipMap<N
             assert!(W::SIZE > 0 && W::SIZE % 1024 == 0 && W::SIZE <= 32768);
         }
         let input: Local<D, ChipMap<N>, W> = input.to_dm(&mut device.tdma);
-        let input: Local<f32, ChipMap<N>, W> = device
-            .main
-            .begin(input.view())
-            .fetch::<m![W / 1024], m![W % 4 # 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![W / 1024], m![W % 4 # 8]>()
-            .commit_trim::<m![W % 4]>()
-            .commit();
+        let input = Contramap::<Local<f32, ChipMap<N>, W>, Ordered<Columns<W>>>::new()
+            .forward(&mut *device, input.view());
         let mut sum = input;
         #[unroll]
         for round in 0..const { collective::rounds(N) } {
@@ -110,14 +111,11 @@ impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
                     W
                 ]>(pass)
                 .to_dm(&mut device.tdma);
-            let mut sum: RowsLocal<f32, ChipMap<N>, T<R, W>, W> = device
-                .main
-                .begin(tile.view())
-                .fetch::<m![{ Symbol<T<R, W>> }, W / 1024], m![W % 4 # 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Symbol<T<R, W>> }, W / 1024], m![W % 4 # 8]>()
-                .commit_trim::<m![W % 4]>()
-                .commit();
+            let mut sum = Contramap::<
+                RowsLocal<f32, ChipMap<N>, T<R, W>, W>,
+                Ordered<RowColumns<T<R, W>, W>>,
+            >::new()
+            .forward(&mut *device, tile.view());
             #[unroll]
             for round in 0..const { collective::rounds(N) } {
                 sum = self.reduce_rows::<T<R, W>, W>(device, sum, round);
@@ -225,32 +223,16 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         round: usize,
     ) -> Local<f32, ChipMap<N>, W> {
         let (low, high) = Self::exchange(device, input, round);
-        let high: VrfTensor<
-            f32,
-            ChipMap<N>,
-            m![1 # 2],
-            ReductionSlices<W>,
-            m![W / 1024, W % 4 # 8],
-        > = device
-            .sub
-            .begin(high.view())
-            .fetch::<m![W / 1024], m![W % 4 # 8]>()
-            .collect::<m![W / 1024], m![W % 4 # 8]>()
-            .to_vrf();
+        let high = Contramap::<
+            VrfTensor<f32, ChipMap<N>, m![1 # 2], ReductionSlices<W>, m![W / 1024, W % 4 # 8]>,
+            Ordered<Columns<W>, Sub>,
+        >::new()
+        .forward(&mut *device, high.view());
         // Both partners use low + high, including when NaN operand order matters.
-        device
-            .main
-            .begin(low.view())
-            .fetch::<m![W / 1024], m![W % 4 # 8]>()
-            .collect::<m![W / 1024], m![W % 4 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![W / 1024, W % 4 / 4 # 2], m![W % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, &high)
-            .vector_widen_concat::<m![W / 1024], m![W % 4 # 8]>()
-            .vector_final()
-            .commit_trim::<m![W % 4]>()
-            .commit()
+        Map::<Local<f32, ChipMap<N>, W>, Columns<W>>::on(Main, |low| {
+            low.narrow().add(&high).widen()
+        })
+        .forward(device, low.view())
     }
 
     /// The pairwise sums of round `round`, every row at once.
@@ -261,32 +243,16 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         round: usize,
     ) -> RowsLocal<f32, ChipMap<N>, R, W> {
         let (low, high) = Self::exchange(device, input, round);
-        let high: VrfTensor<
-            f32,
-            ChipMap<N>,
-            m![1 # 2],
-            ReductionSlices<W>,
-            m![R, W / 1024, W % 4 # 8],
-        > = device
-            .sub
-            .begin(high.view())
-            .fetch::<m![R, W / 1024], m![W % 4 # 8]>()
-            .collect::<m![R, W / 1024], m![W % 4 # 8]>()
-            .to_vrf();
+        let high = Contramap::<
+            VrfTensor<f32, ChipMap<N>, m![1 # 2], ReductionSlices<W>, m![R, W / 1024, W % 4 # 8]>,
+            Ordered<RowColumns<R, W>, Sub>,
+        >::new()
+        .forward(&mut *device, high.view());
         // Both partners use low + high, including when NaN operand order matters.
-        device
-            .main
-            .begin(low.view())
-            .fetch::<m![R, W / 1024], m![W % 4 # 8]>()
-            .collect::<m![R, W / 1024], m![W % 4 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R, W / 1024, W % 4 / 4 # 2], m![W % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, &high)
-            .vector_widen_concat::<m![R, W / 1024], m![W % 4 # 8]>()
-            .vector_final()
-            .commit_trim::<m![W % 4]>()
-            .commit()
+        Map::<RowsLocal<f32, ChipMap<N>, R, W>, RowColumns<R, W>>::on(Main, |low| {
+            low.narrow().add(&high).widen()
+        })
+        .forward(device, low.view())
     }
 }
 
@@ -429,28 +395,15 @@ impl OutputScalar for bf16 {
         device: &mut Device,
         input: Local<f32, Chips, W>,
     ) -> Local<Self, Chips, W> {
-        device
-            .main
-            .begin(input.view())
-            .fetch::<m![W / 1024], m![W % 4 # 8]>()
-            .collect::<m![W / 1024], m![W % 4 # 8]>()
-            .cast::<bf16, m![W % 4 # 16]>()
-            .commit_trim::<m![W % 4]>()
-            .commit()
+        Map::<Local<Self, Chips, W>, Columns<W>>::cast(Main).forward(device, input.view())
     }
 
     fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
         device: &mut Device,
         input: RowsLocal<f32, Chips, R, W>,
     ) -> RowsLocal<Self, Chips, R, W> {
-        device
-            .main
-            .begin(input.view())
-            .fetch::<m![R, W / 1024], m![W % 4 # 8]>()
-            .collect::<m![R, W / 1024], m![W % 4 # 8]>()
-            .cast::<bf16, m![W % 4 # 16]>()
-            .commit_trim::<m![W % 4]>()
-            .commit()
+        Map::<RowsLocal<Self, Chips, R, W>, RowColumns<R, W>>::cast(Main)
+            .forward(device, input.view())
     }
 }
 

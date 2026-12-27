@@ -7,6 +7,7 @@ use crate::ops::functional::linear::Groups;
 use crate::ops::functional::normalization::span::Owned;
 use crate::ops::functional::normalization::{Blocked, Chunk, Spread};
 use crate::ops::functional::pointwise::{Float, add::Add};
+use crate::ops::primitives::{self, Contramap, Ordered};
 use crate::specialize::index::{
     FEATURES,
     embedding::{BLOCK, REST, SPAN},
@@ -239,19 +240,17 @@ where
                 .by_byte_offsets(&offset)
                 .to_dm(&mut device.tdma);
             // Feature chunks lead each slice, so the relayout moves every chunk's rows as one run.
-            let embedded: DmTensor<
-                bf16,
-                Chips,
-                m![Span / (Span / 2)],
-                m![Span % (Span / 2) / { P } # 256],
-                m![Hidden / 16, Span % { P }, Hidden % 16],
-            > = device
-                .main
-                .begin(whole.view())
-                .fetch::<m![Hidden / 16, Span % { P }], m![Hidden % 16]>()
-                .collect::<m![Hidden / 16, Span % { P }], m![Hidden % 16]>()
-                .commit_trim::<m![Hidden % 16]>()
-                .commit();
+            let embedded = Contramap::<
+                DmTensor<
+                    bf16,
+                    Chips,
+                    m![Span / (Span / 2)],
+                    m![Span % (Span / 2) / { P } # 256],
+                    m![Hidden / 16, Span % { P }, Hidden % 16],
+                >,
+                Ordered<primitives::Packets<m![Hidden / 16, Span % { P }], m![Hidden % 16]>>,
+            >::new()
+            .forward(&mut *device, whole.view());
             let mut rows = Owned::<Hidden, Span, Chips>::new();
             embedded
                 .view()

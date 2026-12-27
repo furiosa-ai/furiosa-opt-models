@@ -5,6 +5,8 @@ use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Blocked, Edge, Frames, LEAD, Pads, Row, Window, Zero};
 use crate::Module;
+use crate::ops::method::Main;
+use crate::ops::primitives::{Interleave, ZipWith};
 
 axes![Term = 2];
 
@@ -36,20 +38,11 @@ impl<C: AxisName, S: Window, X: M> Module<((&Blocked<f32, C, S, X>, &Blocked<f32
         device: &mut Device,
         ((x, y), scale): ((&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>), f32),
     ) -> Blocked<f32, C, S, X> {
-        device
-            .main
-            .begin_interleaved::<Term, _, _, _, _, _>(x.view(), y.view())
-            .fetch::<m![{ Row<S> }, C / 8, Term], m![C % 8]>()
-            .collect::<m![{ Row<S> }, C / 8, Term], m![C % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Term, m![{ Row<S> }, C / 8]>()
-            .vector_narrow_split::<m![{ Row<S> }, C / 4], m![C % 4]>()
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
-            .vector_widen_concat::<m![{ Row<S> }, C / 8], m![C % 8]>()
-            .vector_final()
-            .commit_trim::<m![C % 8]>()
-            .commit()
+        ZipWith::<Blocked<f32, C, S, X>, Interleave<m![{ Row<S> }, C / 8]>>::eights(
+            Main,
+            |pair, ()| pair.narrow().zip_add().mul(scale).widen(),
+        )
+        .forward(device, (x.view(), y.view(), ()))
     }
 }
 

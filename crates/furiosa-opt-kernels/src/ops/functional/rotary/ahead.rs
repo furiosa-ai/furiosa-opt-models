@@ -6,6 +6,8 @@ use super::{
     CoefficientRows, Lines, OutputHalf, RotateTile, Rotation, Row, TileCoefficients, tiles,
 };
 use crate::Module;
+use crate::ops::method::Sub;
+use crate::ops::primitives::{Contramap, Ordered, Packets};
 use crate::tensor::live::Live;
 
 type LandedTable<Width, Head, Chips> = DmTensor<
@@ -64,11 +66,15 @@ pub(super) fn write_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
     let operand = |device: &mut Device,
                    landed: &LandedTable<Width, Head, Chips>|
      -> TileCoefficients<Width, Head, Chips> {
-        device.sub.begin(landed.view())
-            .fetch::<m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } / 16], m![{ Symbol<Row<Head>> } % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8], m![{ Symbol<Row<Head>> } % 8]>()
-            .to_vrf()
+        type Order<Width, Head> = Packets<
+            m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8],
+            m![{ Symbol<Row<Head>> } % 8],
+            m![{ Symbol<Row<Head>> } % 8],
+            m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } / 16],
+            m![{ Symbol<Row<Head>> } % 16],
+        >;
+        Contramap::<TileCoefficients<Width, Head, Chips>, Ordered<Order<Width, Head>, Sub>>::new()
+            .forward(device, landed.view())
     };
     let rotate =
         |device: &mut Device,

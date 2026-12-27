@@ -6,6 +6,8 @@ use crate::ops::functional::attention::gqa::Cache;
 use crate::ops::functional::index::gather::RowStorage;
 use crate::ops::functional::linear::Groups;
 use crate::ops::functional::scalar;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{self, Along, Contramap, Fold, Map, Monoid, Ordered};
 use crate::tensor::cache::Block;
 use crate::tensor::scalar::Value;
 use crate::tensor::{
@@ -44,12 +46,10 @@ impl<D: Scalar, S: M, O: M, Chips: M> Module<&HbmTensor<i32, Chips, m![1]>>
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<i32, Chips, m![1]>) -> Self::Output {
         let input = scalar::packet(device, input);
-        scalar::map(device, &input, |index| {
-            index.vector_fxp(
-                FxpBinaryOp::MulInt,
-                const { (S::SIZE * D::BITS / 8) as i32 },
-            )
+        Map::<scalar::Packet<i32, Chips>, OfValue>::on(Main, |index| {
+            index.mul(const { (S::SIZE * D::BITS / 8) as i32 })
         })
+        .forward(&mut *device, input.view())
         .to_hbm(&mut device.tdma)
     }
 }
@@ -69,21 +69,11 @@ impl<D: Scalar, S: M, O: M, Rows: AxisName, Chips: M> Module<&HbmTensor<i32, Chi
 
         let ids: DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>> =
             ids.to_dm(&mut device.tdma);
-        let offsets: DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>> = device
-            .main
-            .begin(ids.view())
-            .fetch::<m![{ Groups<Rows> }], m![{ Layout<Rows>::Lanes } # 8]>()
-            .fetch_cast::<i32>()
-            .collect::<m![{ Groups<Rows> }], m![{ Layout<Rows>::Lanes } # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(
-                FxpBinaryOp::MulInt,
-                const { (S::SIZE * D::BITS / 8) as i32 },
-            )
-            .vector_final()
-            .commit_trim::<m![{ Layout<Rows>::Lanes } # 8]>()
-            .commit();
+        let offsets = Map::<
+            DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>>,
+            primitives::Packets<m![{ Groups<Rows> }], m![{ Layout<Rows>::Lanes } # 8]>,
+        >::on(Main, |id| id.mul(const { (S::SIZE * D::BITS / 8) as i32 }))
+        .forward(&mut *device, ids.view());
         offsets.to_hbm(&mut device.tdma)
     }
 }
@@ -234,6 +224,12 @@ impl<B: AxisName> AxisName for TableRows<B> {
 
 /// One value per row of an `R`-row envelope, padded to whole packets, on every slice.
 pub(crate) type Vector<R, D = i32, Chips = Chip> = DmTensor<D, Chips, Cluster, Slices, Packets<R>>;
+/// A vector's rows, a packet of eight lanes at a time.
+type OfRow<R> = primitives::Packets<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>;
+/// A table's rows, window by window.
+type OfWindow<W, R> = primitives::Packets<m![W, R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>;
+/// A value repeated over one packet.
+type OfValue = primitives::Packets<m![1], m![1 # 8]>;
 /// One value per window and row, on every slice.
 type Table<Chips, W, R, D = i32> = DmTensor<D, Chips, Cluster, Slices, m![W, { Packets<R> }]>;
 /// A vector as a vector-engine operand.
@@ -261,114 +257,55 @@ impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
         let window = scalar::packet(device, window);
         let window = scalar::register(device, &window);
         // The lowest visible token, then the first token of the window that holds it.
-        let low: Vector<R, i32, Chips> = device
-            .main
-            .begin(length.view())
-            .fetch::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .collect::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxp, &window)
-            .vector_clip(ClipBinaryOpI32::Max, 0)
-            .vector_final()
-            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-            .commit();
-        let first: Vector<R, i32, Chips> = device
-            .main
-            .begin(low.view())
-            .fetch::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .collect::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(
-                FxpBinaryOp::LogicRightShift,
-                const { Cache::SIZE.ilog2() as i32 },
-            )
-            .vector_fxp(FxpBinaryOp::LeftShift, const { Cache::SIZE.ilog2() as i32 })
-            .vector_final()
-            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-            .commit();
+        let low = Map::<Vector<R, i32, Chips>, OfRow<R>>::on(Main, |row| row.sub(&window).max(0))
+            .forward(&mut *device, length.view());
+        let first = Map::<Vector<R, i32, Chips>, OfRow<R>>::on(Main, |row| {
+            row.shr(const { Cache::SIZE.ilog2() as i32 })
+                .shl1(const { Cache::SIZE.ilog2() as i32 })
+        })
+        .forward(&mut *device, low.view());
         let first_operand = operand(device, &first);
-        let span: Vector<R, i32, Chips> = device
-            .main
-            .begin(length.view())
-            .fetch::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .collect::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxp, &first_operand)
-            .vector_final()
-            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-            .commit();
-        let lower: Vector<R, i32, Chips> = device
-            .main
-            .begin(low.view())
-            .fetch::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .collect::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxp, &first_operand)
-            .vector_final()
-            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-            .commit();
+        let past = Map::<Vector<R, i32, Chips>, OfRow<R>>::on(Main, |row| row.sub(&first_operand));
+        let span = past.forward(&mut *device, length.view());
+        let lower = past.forward(&mut *device, low.view());
         // The windows after the first that the longest span covers, reduced over one row a flit;
         // a row with no span covers none.
         let spans = rows(device, &span);
         let spans: HbmTensor<i32, Chips, m![R, 1 # 8]> = spans.to_hbm(&mut device.tdma);
         let spans: DmTensor<i32, Chips, Cluster, Slices, m![R, 1 # 8]> =
             spans.to_dm(&mut device.tdma);
-        let rest: DmTensor<i32, Chips, Cluster, Slices, m![1 # 8]> = device
-            .main
-            .begin(spans.view())
-            .fetch::<m![R], m![1 # 8]>()
-            .collect::<m![R], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxp, 1)
-            .vector_fxp(
-                FxpBinaryOp::ArithRightShift,
-                const { Cache::SIZE.ilog2() as i32 },
-            )
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_intra_slice_reduce::<R, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let spanned = scalar::map(device, &rest, |rest| {
-            rest.vector_fxp(FxpBinaryOp::AddFxp, 1)
-        });
+        let rest = Fold::<
+            { Monoid::Max },
+            scalar::Packet<i32, Chips>,
+            Along<R, primitives::Packets<m![R], m![1 # 8]>, m![1]>,
+        >::on(
+            Main,
+            |span| {
+                span.sub(1)
+                    .sar(const { Cache::SIZE.ilog2() as i32 })
+                    .first()
+            },
+            |rest| rest.pad(),
+        )
+        .forward(&mut *device, spans.view());
+        let spanned = Map::<scalar::Packet<i32, Chips>, OfValue>::on(Main, |rest| rest.add(1))
+            .forward(&mut *device, rest.view());
         // count = clip(span - 512 w, 0, 512) rounded up to blocks.
         let starts: Table<Chips, W, R> = starts.to_dm(&mut device.tdma);
         let span_operand = operand(device, &span);
-        let counts: Table<Chips, W, R> = device
-            .main
-            .begin(starts.view())
-            .fetch::<m![W, R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .collect::<m![W, R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::AddFxp, &span_operand)
-            .vector_clip(ClipBinaryOpI32::Max, 0)
-            .vector_clip(ClipBinaryOpI32::Min, const { Cache::SIZE as i32 })
-            .vector_final()
-            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-            .commit();
-        let counts: Table<Chips, W, R> = device
-            .main
-            .begin(counts.view())
-            .fetch::<m![W, R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .collect::<m![W, R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::AddFxp, const { Block::SIZE as i32 - 1 })
-            .vector_fxp(
-                FxpBinaryOp::LogicRightShift,
-                const { Block::SIZE.ilog2() as i32 },
-            )
-            .vector_final()
-            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-            .commit();
+        let counts = Map::<Table<Chips, W, R>, OfWindow<W, R>>::on(Main, |start| {
+            start
+                .add(&span_operand)
+                .max(0)
+                .min(const { Cache::SIZE as i32 })
+        })
+        .forward(&mut *device, starts.view());
+        let counts = Map::<Table<Chips, W, R>, OfWindow<W, R>>::on(Main, |count| {
+            count
+                .add(const { Block::SIZE as i32 - 1 })
+                .shr1(const { Block::SIZE.ilog2() as i32 })
+        })
+        .forward(&mut *device, counts.view());
         let counts: HbmTensor<i32, Chips, m![W, { Packets<R> }]> = counts.to_hbm(&mut device.tdma);
         Extents {
             counts: counts.to_hbm(&mut device.tdma),
@@ -399,51 +336,24 @@ impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
     ) -> HbmTensor<i32, Chips, m![R, W, BlockIndex]> {
         let (first, spanned) = (&self.first, &self.spanned);
         let starts = vector(device, starts);
-        let head: Vector<R, i32, Chips> = device
-            .main
-            .begin(first.view())
-            .fetch::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .collect::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(
-                FxpBinaryOp::LogicRightShift,
-                const { Block::SIZE.ilog2() as i32 },
-            )
-            .vector_final()
-            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-            .commit();
+        let head = Map::<Vector<R, i32, Chips>, OfRow<R>>::on(Main, |row| {
+            row.shr1(const { Block::SIZE.ilog2() as i32 })
+        })
+        .forward(&mut *device, first.view());
         let head = operand(device, &head);
-        let base: Vector<R, i32, Chips> = device
-            .main
-            .begin(starts.view())
-            .fetch::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .collect::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::AddFxp, &head)
-            .vector_fxp(FxpBinaryOp::MulInt, const { size_of::<i32>() as i32 })
-            .vector_final()
-            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-            .commit();
+        let base = Map::<Vector<R, i32, Chips>, OfRow<R>>::on(Main, |start| {
+            start.add(&head).mul(const { size_of::<i32>() as i32 })
+        })
+        .forward(&mut *device, starts.view());
         let base = operand(device, &base);
         let windows: Table<Chips, W, R> = rows.to_dm(&mut device.tdma);
-        let offsets: Table<Chips, W, R> = device
-            .main
-            .begin(windows.view())
-            .fetch::<m![W, R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .collect::<m![W, R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::AddFxp, &base)
-            .vector_clip(ClipBinaryOpI32::Max, 0)
-            .vector_clip(
-                ClipBinaryOpI32::Min,
-                const { ((B::SIZE - BlockIndex::SIZE) * size_of::<i32>()) as i32 },
-            )
-            .vector_final()
-            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-            .commit();
+        let offsets = Map::<Table<Chips, W, R>, OfWindow<W, R>>::on(Main, |window| {
+            window
+                .add(&base)
+                .max(0)
+                .min(const { ((B::SIZE - BlockIndex::SIZE) * size_of::<i32>()) as i32 })
+        })
+        .forward(&mut *device, windows.view());
         let mut output: HbmTensor<i32, Chips, m![R, W, BlockIndex]> = HbmTensor::new();
         for w in 0..spanned.extent::<m![W]>() {
             let mut index: HbmTensor<i32, Chips, m![R]> = HbmTensor::new();
@@ -461,17 +371,11 @@ impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
                 .gather::<m![{ Symbol<TableRows<B>> }], m![BlockIndex]>()
                 .by_byte_offsets(&index)
                 .to_dm(&mut device.tdma);
-            let scaled: Entries<Chips, R> = device
-                .main
-                .begin(ids.view())
-                .fetch::<m![BlockIndex / 8], m![BlockIndex % 8]>()
-                .collect::<m![BlockIndex / 8], m![BlockIndex % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_fxp(FxpBinaryOp::MulInt, bytes)
-                .vector_final()
-                .commit_trim::<m![BlockIndex % 8]>()
-                .commit();
+            let scaled = Map::<
+                Entries<Chips, R>,
+                primitives::Packets<m![BlockIndex / 8], m![BlockIndex % 8]>,
+            >::on(Main, |id| id.mul(bytes))
+            .forward(&mut *device, ids.view());
             scaled.view().to_hbm_view(
                 &mut device.tdma,
                 output
@@ -501,34 +405,18 @@ impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
     ) -> HbmTensor<f32, Chips, m![R, W, Cache]> {
         let extents = self;
         let lower = operand(device, &extents.lower);
-        let width: Vector<R, f32, Chips> = device
-            .main
-            .begin(extents.span.view())
-            .fetch::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .collect::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxp, &lower)
-            .vector_fxp_to_fp(31)
-            .vector_final()
-            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-            .commit();
+        let width = Map::<Vector<R, f32, Chips>, OfRow<R>>::words(Main, |span| {
+            span.sub(&lower).from_fixed(31)
+        })
+        .forward(&mut *device, extents.span.view());
         let width = rows(device, &width);
         let width = per_row(device, &width);
         // Window w's first visible token of each row, relative to the row's first window.
         let starts: Table<Chips, W, R> = starts.to_dm(&mut device.tdma);
-        let firsts: Table<Chips, W, R, f32> = device
-            .main
-            .begin(starts.view())
-            .fetch::<m![W, R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .collect::<m![W, R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::AddFxp, &lower)
-            .vector_fxp_to_fp(31)
-            .vector_final()
-            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-            .commit();
+        let firsts = Map::<Table<Chips, W, R, f32>, OfWindow<W, R>>::words(Main, |start| {
+            start.add(&lower).from_fixed(31)
+        })
+        .forward(&mut *device, starts.view());
         let firsts: HbmTensor<f32, Chips, m![W, { Packets<R> }]> = firsts.to_hbm(&mut device.tdma);
         let firsts: HbmTensor<f32, Chips, m![W, R]> = firsts.to_hbm(&mut device.tdma);
         let slots: WindowSlots<Chips, R> = slots.to_dm(&mut device.tdma);
@@ -541,57 +429,29 @@ impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
                 .to_hbm_view(&mut device.tdma, start.view_mut());
             let start = per_row(device, &start);
             // u (u - width) < 0 for u = t + 1/2 - start exactly where token t is visible.
-            let shifted: WindowSlots<Chips, R> = device
-                .main
-                .begin(slots.view())
-                .fetch::<m![R], m![Cache % 8]>()
-                .collect::<m![R], m![Cache % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![R, Cache % 8 / 4], m![Cache % 4]>()
-                .vector_fp_binary(FpBinaryOp::SubF, &start)
-                .vector_widen_concat::<m![R], m![Cache % 8]>()
-                .vector_final()
-                .commit_trim::<m![Cache % 8]>()
-                .commit();
-            let product: WindowSlots<Chips, R> = device
-                .main
-                .begin(shifted.view())
-                .fetch::<m![R], m![Cache % 8]>()
-                .collect::<m![R], m![Cache % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![R, Cache % 8 / 4], m![Cache % 4]>()
-                .vector_stash()
-                .vector_fp_binary(FpBinaryOp::SubF, &width)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-                .vector_widen_concat::<m![R], m![Cache % 8]>()
-                .vector_final()
-                .commit_trim::<m![Cache % 8]>()
-                .commit();
-            let masked: WindowSlots<Chips, R> = device
-                .main
-                .begin(product.view())
-                .fetch::<m![R], m![Cache % 8]>()
-                .collect::<m![R], m![Cache % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Comparison([Cmp::Less(0.0f32); 4]))
-                .vector_logic(LogicBinaryOpF32::BitAnd, 0.0f32)
-                .vector_logic(
-                    LogicBinaryOpF32::BitOr,
-                    Branched::imm(
-                        TagGuard::matches([
-                            BitReq::Zero,
-                            BitReq::Ignore,
-                            BitReq::Ignore,
-                            BitReq::Ignore,
-                        ]),
-                        PADDING_BIAS,
-                    ),
-                )
-                .vector_final()
-                .commit_trim::<m![Cache % 8]>()
-                .commit();
+            type OfSlot<R> = primitives::Packets<m![R], m![Cache % 8]>;
+            let shifted = Map::<WindowSlots<Chips, R>, OfSlot<R>>::on(Main, |slot| {
+                slot.narrow().sub(&start).widen()
+            })
+            .forward(&mut *device, slots.view());
+            let product = Map::<WindowSlots<Chips, R>, OfSlot<R>>::on(Main, |u| {
+                u.narrow().stash().sub(&width).mul(Stash).widen()
+            })
+            .forward(&mut *device, shifted.view());
+            let hidden =
+                TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+            let masked = Map::<WindowSlots<Chips, R>, OfSlot<R>>::tagged(
+                Main,
+                [Cmp::Less(0.0f32); 4],
+                |product| {
+                    product
+                        .bits()
+                        .and(0)
+                        .or(Branched::imm(hidden, PADDING_BIAS.to_bits() as i32))
+                        .floats()
+                },
+            )
+            .forward(&mut *device, product.view());
             masked.view().to_hbm_view(
                 &mut device.tdma,
                 output
@@ -641,12 +501,8 @@ fn operand<R: AxisName, Chips: M>(
     device: &mut Device,
     vector: &Vector<R, i32, Chips>,
 ) -> VectorOperand<Chips, R> {
-    device
-        .sub
-        .begin(vector.view())
-        .fetch::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-        .collect::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-        .to_vrf()
+    Contramap::<VectorOperand<Chips, R>, Ordered<OfRow<R>, Sub>>::new()
+        .forward(device, vector.view())
 }
 
 /// Each live row's value, zero past the live rows, whose values `zeros` holds.
@@ -702,12 +558,8 @@ fn per_row<R: AxisName, Chips: M>(
     let padded: HbmTensor<f32, Chips, m![R, 1 # 8]> = values.to_hbm(&mut device.tdma);
     let rows: DmTensor<f32, Chips, Cluster, m![Cache / 8 # 256], m![R, 1 # 8]> =
         padded.to_dm(&mut device.tdma);
-    device
-        .sub
-        .begin(rows.view())
-        .fetch::<m![R], m![1 # 8]>()
-        .collect::<m![R], m![1 # 8]>()
-        .to_vrf()
+    Contramap::<PerRow<Chips, R>, Ordered<primitives::Packets<m![R], m![1 # 8]>, Sub>>::new()
+        .forward(device, rows.view())
 }
 
 /// Each row's token position as F32, repeated over its rotated coordinates: one pass over a row a
@@ -724,20 +576,11 @@ pub(crate) fn positions<R: AxisName, E: AxisName, Chips: M>(
     let rows: DmTensor<f32, Chips, Cluster, m![R # 256], m![E]> =
         frequencies.to_dm(&mut device.tdma);
     // Zero bits plus the position, then fixed-point exponent 31 keeps it in integer units.
-    let output: DmTensor<f32, Chips, Cluster, m![R # 256], m![E]> = device
-        .main
-        .begin(rows.view())
-        .fetch::<m![E / 8], m![E % 8]>()
-        .collect::<m![E / 8], m![E % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_logic(LogicBinaryOpF32::BitAnd, 0.0f32)
-        .vector_reinterpret::<i32>()
-        .vector_fxp(FxpBinaryOp::AddFxp, &positions)
-        .vector_fxp_to_fp(31)
-        .vector_final()
-        .commit_trim::<m![E % 8]>()
-        .commit();
+    let output = Map::<
+        DmTensor<f32, Chips, Cluster, m![R # 256], m![E]>,
+        primitives::Packets<m![E / 8], m![E % 8]>,
+    >::on(Main, |x| x.bits().and(0).add(&positions).from_fixed(31))
+    .forward(&mut *device, rows.view());
     output.to_hbm(&mut device.tdma)
 }
 
@@ -748,17 +591,8 @@ pub(crate) fn writes<R: AxisName, Chips: M>(
     stride: i32,
 ) -> HbmTensor<i32, Chips, m![R]> {
     let slots = vector(device, slots);
-    let offsets: Vector<R, i32, Chips> = device
-        .main
-        .begin(slots.view())
-        .fetch::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-        .collect::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_fxp(FxpBinaryOp::MulInt, stride)
-        .vector_final()
-        .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
-        .commit();
+    let offsets = Map::<Vector<R, i32, Chips>, OfRow<R>>::on(Main, |slot| slot.mul(stride))
+        .forward(&mut *device, slots.view());
     rows(device, &offsets)
 }
 

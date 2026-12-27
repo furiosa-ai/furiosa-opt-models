@@ -3,6 +3,8 @@
 
 use super::{CACHED, Fields, Grid, LEN, Logical, Pairs, Quad, START, Segment, TABLE};
 use crate::Module;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{Along, Contramap, Fold, Map, Monoid, Ordered, Packets};
 use crate::tensor::cache::Block;
 use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
 use crate::tensor::memory::{Hbm, Memory};
@@ -58,89 +60,41 @@ where
             &HbmTensor<i32, Chips, m![B]>,
         ),
     ) -> Self::Output {
-        let column = |device: &mut Device,
-                      columns: &Columns<R, Chips>,
-                      field: usize|
-         -> SegmentOperand<R, Chips> {
-            device
-                .sub
-                .begin(
-                    columns
-                        .view()
-                        .tile::<
-                            m![Fields],
-                            1,
-                            m![Fields = 1 # Fields, { Symbol<Segment<R>> }, 1 # 8],
-                        >(field),
-                )
-                .fetch::<m![{ Symbol<Segment<R>> }], m![1 # 8]>()
-                .collect::<m![{ Symbol<Segment<R>> }], m![1 # 8]>()
-                .to_vrf()
-        };
-        let row_operand = |device: &mut Device, rows: &Rows<R, Chips>| -> RowOperand<R, Chips> {
-            device
-                .sub
-                .begin(rows.view())
-                .fetch::<m![R], m![1 # 8]>()
-                .collect::<m![R], m![1 # 8]>()
-                .to_vrf()
-        };
+        type Each<Time> = Packets<Time, m![1 # 8]>;
+        type OfRow<R> = Each<m![R]>;
+        type OfSegment<R> = Each<m![{ Symbol<Segment<R>> }]>;
+        type OfCell<R> = Each<m![R, { Symbol<Segment<R>> }]>;
+        type Quads<R, Chips> = DmTensor<i32, Chips, Cluster, Slices, m![R, Quad # 8]>;
+        type OfQuad<R> = Packets<m![R], m![Quad # 8]>;
+        let segment = Contramap::<SegmentOperand<R, Chips>, Ordered<OfSegment<R>, Sub>>::new();
+        let row = Contramap::<RowOperand<R, Chips>, Ordered<OfRow<R>, Sub>>::new();
         // `cells - value` for every row and segment.
         let less = |device: &mut Device,
                     cells: &Cells<R, Chips>,
                     value: &SegmentOperand<R, Chips>|
          -> Cells<R, Chips> {
-            device
-                .main
-                .begin(cells.view())
-                .fetch::<m![R, { Symbol<Segment<R>> }], m![1 # 8]>()
-                .collect::<m![R, { Symbol<Segment<R>> }], m![1 # 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_fxp(FxpBinaryOp::SubFxp, value)
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit()
+            Map::<Cells<R, Chips>, OfCell<R>>::on(Main, |cell| cell.sub(value))
+                .forward(device, cells.view())
         };
         // Each row's `-sum over s of [d < 0] v_s`.
         let masked = |device: &mut Device,
                       d: &Cells<R, Chips>,
                       value: &SegmentOperand<R, Chips>|
          -> Rows<R, Chips> {
-            device
-                .main
-                .begin(d.view())
-                .fetch::<m![R, { Symbol<Segment<R>> }], m![1 # 8]>()
-                .collect::<m![R, { Symbol<Segment<R>> }], m![1 # 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_fxp(FxpBinaryOp::ArithRightShift, 31)
-                .vector_fxp(FxpBinaryOp::MulInt, value)
-                .vector_narrow_trim::<m![1 # 4]>()
-                .vector_intra_slice_reduce::<Segment<R>, m![R], m![1 # 4]>(
-                    IntraSliceReduceOpI32::AddSat,
-                )
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit()
+            Fold::<{ Monoid::Sum }, Rows<R, Chips>, Along<Segment<R>, OfCell<R>, m![R]>>::on(
+                Main,
+                |d| d.sar(31).mul(value).first(),
+                |sum| sum.pad(),
+            )
+            .forward(device, d.view())
         };
         // Each row's value of the segment that holds it, from the two masked sums.
         let select = |device: &mut Device,
                       (starts, ends): (&Rows<R, Chips>, &Rows<R, Chips>)|
          -> Rows<R, Chips> {
-            let ends = row_operand(device, ends);
-            device
-                .main
-                .begin(starts.view())
-                .fetch::<m![R], m![1 # 8]>()
-                .collect::<m![R], m![1 # 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_fxp(FxpBinaryOp::SubFxp, &ends)
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit()
+            let ends = row.forward(&mut *device, ends.view());
+            Map::<Rows<R, Chips>, OfRow<R>>::on(Main, |start| start.sub(&ends))
+                .forward(device, starts.view())
         };
         // A field a flit in HBM first: a DMA into data memory moves whole eight-byte cells.
         let mut padded: HbmTensor<i32, Chips, m![Fields, { Symbol<Segment<R>> }, 1 # 8]> =
@@ -153,50 +107,32 @@ where
         }
         .to_hbm_view(&mut device.tdma, padded.view_mut());
         let columns: Columns<R, Chips> = padded.to_dm(&mut device.tdma);
-        let start = column(device, &columns, START);
-        let len = column(device, &columns, LEN);
-        let table = column(device, &columns, TABLE);
+        let field = |field: usize| {
+            columns
+                .view()
+                .tile::<m![Fields], 1, m![Fields = 1 # Fields, { Symbol<Segment<R>> }, 1 # 8]>(
+                    field,
+                )
+        };
+        let start = segment.forward(&mut *device, field(START));
+        let len = segment.forward(&mut *device, field(LEN));
+        let table = segment.forward(&mut *device, field(TABLE));
         let grid: Cells<R, Chips> = self.grid.borrow().to_dm(&mut device.tdma);
         // d = r - start and e = r - end: negative exactly where the segment begins or ends past r.
         let d = less(device, &grid, &start);
         let e = less(device, &d, &len);
         // The segment's position offset, cached - start.
-        let offset: DmTensor<
-            i32,
-            Chips,
-            Cluster,
-            Slices,
-            m![{ Symbol<Segment<R>> }, 1 # 8],
-        > = device
-            .main
-            .begin(
-                columns
-                    .view()
-                    .tile::<
-                        m![Fields],
-                        1,
-                        m![Fields = 1 # Fields, { Symbol<Segment<R>> }, 1 # 8],
-                    >(CACHED),
-            )
-            .fetch::<m![{ Symbol<Segment<R>> }], m![1 # 8]>()
-            .collect::<m![{ Symbol<Segment<R>> }], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxp, &start)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let offset = device
-            .sub
-            .begin(offset.view())
-            .fetch::<m![{ Symbol<Segment<R>> }], m![1 # 8]>()
-            .collect::<m![{ Symbol<Segment<R>> }], m![1 # 8]>()
-            .to_vrf();
+        let offset = Map::<
+            DmTensor<i32, Chips, Cluster, Slices, m![{ Symbol<Segment<R>> }, 1 # 8]>,
+            OfSegment<R>,
+        >::on(Main, |cached| cached.sub(&start))
+        .forward(&mut *device, field(CACHED));
+        let offset = segment.forward(&mut *device, offset.view());
         let shift = {
             let starts = masked(device, &d, &offset);
             let ends = masked(device, &e, &offset);
             let shift = select(device, (&starts, &ends));
-            row_operand(device, &shift)
+            row.forward(&mut *device, shift.view())
         };
         let tables = {
             let starts = masked(device, &d, &table);
@@ -204,130 +140,60 @@ where
             select(device, (&starts, &ends))
         };
         let iota: Rows<R, Chips> = self.iota.borrow().to_dm(&mut device.tdma);
-        let positions: Rows<R, Chips> = device
-            .main
-            .begin(iota.view())
-            .fetch::<m![R], m![1 # 8]>()
-            .collect::<m![R], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::AddFxp, &shift)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let lengths: Rows<R, Chips> = device
-            .main
-            .begin(iota.view())
-            .fetch::<m![R], m![1 # 8]>()
-            .collect::<m![R], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::AddFxp, &shift)
-            .vector_clip(ClipBinaryOpI32::AddFxp, 1)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let positions = Map::<Rows<R, Chips>, OfRow<R>>::on(Main, |row| row.add(&shift))
+            .forward(&mut *device, iota.view());
+        let lengths = Map::<Rows<R, Chips>, OfRow<R>>::on(Main, |row| row.add(&shift).plus(1))
+            .forward(&mut *device, iota.view());
         // Each row's token block, flat-table entry `e = table + position / 16`: a gather moves
         // eight-byte cells, four entries, and a weight of 16 on `e`'s lane picks it.
-        let tables_operand = row_operand(device, &tables);
-        let entries: Rows<R, Chips> = device
-            .main
-            .begin(positions.view())
-            .fetch::<m![R], m![1 # 8]>()
-            .collect::<m![R], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_logic(
-                LogicBinaryOpI32::LogicRightShift,
-                const { Block::SIZE.ilog2() as i32 },
-            )
-            .vector_fxp(FxpBinaryOp::AddFxp, &tables_operand)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let pairs: Rows<R, Chips> = device
-            .main
-            .begin(entries.view())
-            .fetch::<m![R], m![1 # 8]>()
-            .collect::<m![R], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_logic(LogicBinaryOpI32::BitAnd, -(Quad::SIZE as i32))
-            .vector_fxp(
-                FxpBinaryOp::LeftShift,
-                const { size_of::<i32>().ilog2() as i32 },
-            )
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let operand = row.forward(&mut *device, tables.view());
+        let entries = Map::<Rows<R, Chips>, OfRow<R>>::on(Main, |position| {
+            position
+                .shr(const { Block::SIZE.ilog2() as i32 })
+                .add(&operand)
+        })
+        .forward(&mut *device, positions.view());
+        let pairs = Map::<Rows<R, Chips>, OfRow<R>>::on(Main, |entry| {
+            entry
+                .and(-(Quad::SIZE as i32))
+                .shl1(const { size_of::<i32>().ilog2() as i32 })
+        })
+        .forward(&mut *device, entries.view());
         let pairs: HbmTensor<i32, Chips, m![R]> = pairs.to_hbm(&mut device.tdma);
         // SAFETY: the flat table holds whole window rows, a multiple of four entries.
         let blocks = unsafe { blocks.view().reshape::<Chips, m![B / 4, Quad]>() };
-        let ids: DmTensor<i32, Chips, Cluster, Slices, m![R, Quad # 8]> = blocks
+        let ids: Quads<R, Chips> = blocks
             .gather::<m![B / 4], m![Quad]>()
             .by_byte_offsets(&pairs)
             .to_dm(&mut device.tdma);
-        let entries = row_operand(device, &entries);
-        let lanes: DmTensor<i32, Chips, Cluster, Slices, m![R, Quad # 8]> =
-            self.pairs.borrow().to_dm(&mut device.tdma);
-        let weights: DmTensor<i32, Chips, Cluster, Slices, m![R, Quad # 8]> = device
-            .main
-            .begin(lanes.view())
-            .fetch::<m![R], m![Quad # 8]>()
-            .collect::<m![R], m![Quad # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_logic(LogicBinaryOpI32::BitXor, &entries)
-            .vector_logic(LogicBinaryOpI32::BitAnd, Quad::SIZE as i32 - 1)
-            .vector_fxp(FxpBinaryOp::SubFxp, 1)
-            .vector_fxp(FxpBinaryOp::ArithRightShift, 31)
-            .vector_fxp(FxpBinaryOp::MulInt, -(Block::SIZE as i32))
-            .vector_final()
-            .commit_trim::<m![Quad # 8]>()
-            .commit();
-        let weights: VrfTensor<i32, Chips, Cluster, Slices, m![R, Quad # 8]> = device
-            .sub
-            .begin(weights.view())
-            .fetch::<m![R], m![Quad # 8]>()
-            .collect::<m![R], m![Quad # 8]>()
-            .to_vrf();
-        let first: Rows<R, Chips> = device
-            .main
-            .begin(ids.view())
-            .fetch::<m![R], m![Quad # 8]>()
-            .collect::<m![R], m![Quad # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::MulInt, &weights)
-            .vector_narrow_trim::<m![Quad]>()
-            .vector_intra_slice_reduce::<Quad, m![R], m![1 # 4]>(IntraSliceReduceOpI32::AddSat)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let lanes: Rows<R, Chips> = device
-            .main
-            .begin(positions.view())
-            .fetch::<m![R], m![1 # 8]>()
-            .collect::<m![R], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_logic(LogicBinaryOpI32::BitAnd, const { Block::SIZE as i32 - 1 })
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let lanes = row_operand(device, &lanes);
-        let slots: Rows<R, Chips> = device
-            .main
-            .begin(first.view())
-            .fetch::<m![R], m![1 # 8]>()
-            .collect::<m![R], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::AddFxp, &lanes)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let entries = row.forward(&mut *device, entries.view());
+        let lanes: Quads<R, Chips> = self.pairs.borrow().to_dm(&mut device.tdma);
+        let weights = Map::<Quads<R, Chips>, OfQuad<R>>::on(Main, |lane| {
+            lane.xor(&entries)
+                .and(Quad::SIZE as i32 - 1)
+                .sub(1)
+                .sar(31)
+                .mul(-(Block::SIZE as i32))
+        })
+        .forward(&mut *device, lanes.view());
+        let weights = Contramap::<
+            VrfTensor<i32, Chips, Cluster, Slices, m![R, Quad # 8]>,
+            Ordered<OfQuad<R>, Sub>,
+        >::new()
+        .forward(&mut *device, weights.view());
+        let first = Fold::<{ Monoid::Sum }, Rows<R, Chips>, Along<Quad, OfQuad<R>, m![R]>>::on(
+            Main,
+            |id| id.mul(&weights).first(),
+            |sum| sum.pad(),
+        )
+        .forward(&mut *device, ids.view());
+        let lanes = Map::<Rows<R, Chips>, OfRow<R>>::on(Main, |position| {
+            position.and(const { Block::SIZE as i32 - 1 })
+        })
+        .forward(&mut *device, positions.view());
+        let lanes = row.forward(&mut *device, lanes.view());
+        let slots = Map::<Rows<R, Chips>, OfRow<R>>::on(Main, |first| first.add(&lanes))
+            .forward(&mut *device, first.view());
         Logical {
             positions: positions.to_hbm(&mut device.tdma),
             slots: slots.to_hbm(&mut device.tdma),
