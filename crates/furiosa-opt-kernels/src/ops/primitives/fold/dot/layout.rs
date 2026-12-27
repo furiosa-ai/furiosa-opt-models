@@ -10,7 +10,7 @@ use super::{
     VRF_SCALE_LIMIT, WeightDmElem,
 };
 use crate::ops::primitives::method::SLICES;
-use crate::tensor::map::{ConstMap, ConstMapping, SizeOf};
+use crate::tensor::map::ConstMapping;
 use crate::tensor::mapping;
 
 /// Compile-time `(Po, Pk)` DPE packet geometry resolver and legality checker.
@@ -180,66 +180,11 @@ impl<K: M + 'static, const ELEM_BYTES: usize> AxisName for Unsplit<K, ELEM_BYTES
     };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DstOrder {
-    RowMajor,
-    OutMajor,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Layout {
-    pub(super) order: DstOrder,
-    pub(super) rows: ConstMap,
-    pub(super) out: ConstMap,
-}
+/// Whether the rows and outputs of a contraction lie in its operands and destination as one pass
+/// reads and writes them.
+pub(super) struct Layout;
 
 impl Layout {
-    pub(super) const fn classify(
-        rows: ConstMap,
-        out_slice: ConstMap,
-        dst_elem: ConstMap,
-    ) -> Option<Self> {
-        let (lead, rest) = dst_elem.split_leading_disjoint(out_slice);
-        if !lead.is_empty() {
-            if rows.contains_map(lead)
-                && out_slice.contains_map(rest)
-                && rows.size().is_multiple_of(lead.size())
-                && out_slice.size().is_multiple_of(rest.size())
-            {
-                return Some(Self {
-                    order: DstOrder::RowMajor,
-                    rows: lead,
-                    out: rest,
-                });
-            }
-            return None;
-        }
-        let (head, trail) = dst_elem.split_trailing_disjoint(out_slice);
-        if trail.is_empty() {
-            if out_slice.contains_map(dst_elem) && out_slice.size().is_multiple_of(dst_elem.size())
-            {
-                return Some(Self {
-                    order: DstOrder::RowMajor,
-                    rows: ConstMap::unit(),
-                    out: dst_elem,
-                });
-            }
-            return None;
-        }
-        if rows.contains_map(trail)
-            && out_slice.contains_map(head)
-            && rows.size().is_multiple_of(trail.size())
-            && out_slice.size().is_multiple_of(head.size())
-        {
-            return Some(Self {
-                order: DstOrder::OutMajor,
-                rows: trail,
-                out: head,
-            });
-        }
-        None
-    }
-
     pub(super) const fn packed_act<
         OutSlice: ConstMapping,
         TrfRows: ConstMapping,
@@ -355,29 +300,6 @@ impl Layout {
         }
     }
 
-    pub(super) fn check_weight<
-        Rows: ConstMapping,
-        OutSlice: ConstMapping,
-        DstElem: ConstMapping,
-    >() {
-        const {
-            let layout = Self::classify(Rows::MAP, OutSlice::MAP, DstElem::MAP)
-                .expect("Weight-in-TRF DstElem must be [DstRows, DstOut] or [DstOut, Rows]");
-            let valid = match layout.order {
-                DstOrder::RowMajor => true,
-                DstOrder::OutMajor => layout.rows.eq(Rows::MAP),
-            };
-            assert!(
-                valid,
-                "Weight-in-TRF DstElem must be [DstRows, DstOut] or [DstOut, Rows]"
-            );
-            assert!(
-                layout.out.size().is_multiple_of(LANES),
-                "Weight-in-TRF DstOut must be a multiple of 8 lanes"
-            );
-        }
-    }
-
     pub(super) const fn act_out_major<Lane: ConstMapping, DstElem: ConstMapping>() -> bool {
         matches!(
             DstElem::MAP.try_split_tail(Lane::SIZE),
@@ -486,111 +408,6 @@ impl<
 pub(super) struct Stage;
 
 impl Stage {
-    pub(super) fn finish_weight<
-        'l,
-        DstD,
-        Chips,
-        Cluster,
-        Slice,
-        DstSlice,
-        Rows,
-        TrfOut,
-        Lane,
-        DstElem,
-    >(
-        stream: VectorTensor<
-            'l,
-            { Tu::Main },
-            stage::Widen,
-            f32,
-            Chips,
-            Cluster,
-            Slice,
-            m![{ Rows }, { TrfOut }],
-            Lane,
-            Fresh,
-            { stage::VeOrder::IntraFirst },
-        >,
-        dst: DmTensorViewMut<'l, DstD, Chips, Cluster, DstSlice, DstElem>,
-    ) where
-        DstD: ContractScalar,
-        Chips: M,
-        Cluster: M,
-        Slice: ConstMapping,
-        DstSlice: ConstMapping,
-        Rows: ConstMapping + 'static,
-        TrfOut: ConstMapping,
-        Lane: ConstMapping,
-        DstElem: ConstMapping + 'static,
-    {
-        type DstOutCol<D, R> = m![{ D } / ({ Symbol<SizeOf<R>> })];
-
-        if const {
-            matches!(
-                Layout::classify(Rows::MAP, TrfOut::MAP.concat(Lane::MAP), DstElem::MAP),
-                Some(Layout {
-                    order: DstOrder::RowMajor,
-                    ..
-                })
-            )
-        } {
-            if const { Slice::MAP.eq(DstSlice::MAP) } {
-                DstD::commit_view(stream.vector_final(), dst);
-            } else {
-                assert!(
-                    const { DstSlice::MAP.axes_in(Slice::MAP, TrfOut::MAP.concat(Lane::MAP), Rows::MAP) },
-                    "Stage::finish_weight DstSlice has axis absent from Slice/TrfOut/Lane/Rows"
-                );
-                DstD::commit_view(
-                    stream
-                        .vector_inter_slice_reduce::<DstSlice, m![{ DstElem } / 8]>(
-                            InterSliceReduceOpF32::Add,
-                        )
-                        .vector_final(),
-                    dst,
-                );
-            }
-        } else if const { Slice::MAP.eq(DstSlice::MAP) } {
-            DstD::commit_transposed::<
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                Rows,
-                m![{ DstOutCol<DstElem, Rows> } / 8],
-                _,
-            >(stream.vector_final(), dst);
-        } else {
-            assert!(
-                const { DstSlice::MAP.axes_in(Slice::MAP, TrfOut::MAP.concat(Lane::MAP), Rows::MAP) },
-                "Stage::finish_weight DstSlice has axis absent from Slice/TrfOut/Lane/Rows"
-            );
-            DstD::commit_transposed::<
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                Rows,
-                m![{ DstOutCol<DstElem, Rows> } / 8],
-                _,
-            >(
-                stream
-                    .vector_inter_slice_reduce::<
-                        DstSlice,
-                        m![{ Rows }, { DstOutCol<DstElem, Rows> } / 8],
-                    >(InterSliceReduceOpF32::Add)
-                    .vector_final(),
-                dst,
-            );
-        }
-    }
-
     pub(super) fn reorder_major<DstD, Chips, Cluster, Slice, Out, Inner, Pkt, SrcElem, DstElem>(
         device: &mut Device,
         src: DmTensorView<'_, DstD, Chips, Cluster, Slice, SrcElem>,
@@ -619,30 +436,6 @@ impl Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    axes![Row = 16, Out = 32];
-
-    /// `Layout::classify` distinguishes row-major, out-major, and unit-row shards accurately.
-    #[test]
-    fn classifies_row_major_out_major_and_unit_shards() {
-        let rows = <m![Row]>::MAP;
-        let out = <m![Out]>::MAP;
-
-        let rm = Layout::classify(rows, out, <m![Row, Out]>::MAP).expect("row-major");
-        assert_eq!(rm.order, DstOrder::RowMajor);
-        assert_eq!(rm.rows.size(), 16);
-        assert_eq!(rm.out.size(), 32);
-
-        let om = Layout::classify(rows, out, <m![Out, Row]>::MAP).expect("out-major");
-        assert_eq!(om.order, DstOrder::OutMajor);
-        assert_eq!(om.rows.size(), 16);
-        assert_eq!(om.out.size(), 32);
-
-        let unit = Layout::classify(rows, out, <m![Out % 16]>::MAP).expect("unit shard");
-        assert_eq!(unit.order, DstOrder::RowMajor);
-        assert_eq!(unit.rows.size(), 1);
-        assert_eq!(unit.out.size(), 16);
-    }
 
     /// `Packet::valid` enforces packet byte width, alignment, and DPE accumulator capacity.
     #[test]

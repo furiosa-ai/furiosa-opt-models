@@ -1,5 +1,5 @@
-//! Generic 2-operand contraction `Contract<Dst, Method>` over native BF16, `Fp8Block`, and
-//! `Fp8Channel` across arbitrary 5-level mappings and `[Row, Out]` / `[Out, Row]` layouts.
+//! Generic 2-operand contraction `Contract<Dst, Method>` over native BF16, `Fp8Channel` and
+//! `Fp8Tensor` across arbitrary 5-level mappings and `[Row, Out]` / `[Out, Row]` layouts.
 
 use core::marker::PhantomData;
 
@@ -11,7 +11,6 @@ use crate::ops::primitives::method::{ContractMethod, TRF, VRF};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 
 pub(crate) mod blocks;
-mod fp8_block;
 mod fp8_channel;
 mod fp8_tensor;
 mod layout;
@@ -364,18 +363,17 @@ impl ContractScalar for bf16 {
 
 /// Generic 2-operand contraction operator writing destination `Dst` under sealed `Method`.
 ///
-/// Only `Direct<Main>` and `Switch<Main>` implement [`ContractMethod`]:
+/// Only `Direct<Main>` and `Switch<Main>` implement [`ContractMethod`], so
+/// [`Fold::dot`](super::Fold::dot) takes no other:
 ///
 /// ```compile_fail,E0277
-/// use furiosa_opt_kernels::ops::primitives::fold::dot::Contract;
-/// use furiosa_opt_kernels::ops::primitives::method::Tdma;
-/// let _ = Contract::<(), Tdma>::new();
+/// use furiosa_opt_kernels::ops::primitives::{Fold, Monoid, method::Tdma};
+/// let _ = Fold::<{ Monoid::Sum }, ()>::dot(Tdma);
 /// ```
 ///
 /// ```compile_fail,E0277
-/// use furiosa_opt_kernels::ops::primitives::fold::dot::Contract;
-/// use furiosa_opt_kernels::ops::primitives::method::{Direct, Sub};
-/// let _ = Contract::<(), Direct<Sub>>::new();
+/// use furiosa_opt_kernels::ops::primitives::{Fold, Monoid, method::{Direct, Sub}};
+/// let _ = Fold::<{ Monoid::Sum }, ()>::dot(Direct::<Sub>::new());
 /// ```
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Contract<Dst, Method: ContractMethod>(PhantomData<fn() -> (Dst, Method)>);
