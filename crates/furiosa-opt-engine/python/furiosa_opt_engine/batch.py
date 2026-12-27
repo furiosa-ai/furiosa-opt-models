@@ -21,6 +21,7 @@ __all__ = [
     "Row",
     "admit",
     "operand",
+    "prompt_prefix",
 ]
 
 
@@ -125,6 +126,21 @@ class Call(Generic[Identity]):
             tuple(requests),
             tuple(i for i, row in enumerate(rows) if every or row.complete),
         )
+
+
+def prompt_prefix(sequences: Sequence[Identity], slots: int | None) -> int:
+    """Length of the prefix whose multi-row runs of one sequence fit a decoder's prompt slots."""
+    if slots is None or len(sequences) < 2 * (slots + 1):
+        return len(sequences)
+    start = 0
+    for _, run in groupby(sequences):
+        count = sum(1 for _ in run)
+        if count > 1:
+            if slots == 0:
+                return start
+            slots -= 1
+        start += count
+    return start
 
 
 def admit(ids: Sequence[int], vocabulary: int | None) -> None:

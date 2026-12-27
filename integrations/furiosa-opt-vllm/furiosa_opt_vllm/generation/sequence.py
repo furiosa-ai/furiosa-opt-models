@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import Call, Row
+from furiosa_opt_engine.batch import Call, Row, prompt_prefix
 from furiosa_opt_vllm import embedding, generation
 from furiosa_opt_vllm.decoder import RELEASED, Decoder
 from furiosa_opt_vllm.generation import Sampled, Scored, paged
@@ -32,21 +32,6 @@ def token_ids(input: list[int] | NDArray[np.float32]) -> list[int]:
             raise ValueError("this entry requires token IDs, not embedding rows")
         case _:
             assert_never(input)
-
-
-def prompt_prefix(ids: list[str], slots: int | None) -> int:
-    """Length of the prefix whose multi-row runs fit the decoder's prompt slots."""
-    if slots is None or len(ids) < 2 * (slots + 1):
-        return len(ids)
-    start = 0
-    for _, run in groupby(ids):
-        count = sum(1 for _ in run)
-        if count > 1:
-            if slots == 0:
-                return start
-            slots -= 1
-        start += count
-    return start
 
 
 def forward(

@@ -69,3 +69,16 @@ def test_operand_refuses_ids_outside_the_vocabulary(ids: list[int], vocabulary: 
 def test_operand_holds_vocabulary_ids_as_int32() -> None:
     assert batch.operand([0, 31], 32).tolist() == [0, 31]
     assert batch.operand([0, 31], 32).dtype == "int32"
+
+
+def test_prompt_prefix() -> None:
+    """A call takes at most its decoder's slots of multi-row requests; single rows take none."""
+    decode = [str(i) for i in range(16)]
+    prompts = [req for req in decode for _ in range(16)]
+    assert batch.prompt_prefix(decode, 8) == 16
+    assert batch.prompt_prefix(prompts[:128], 8) == 128
+    assert batch.prompt_prefix(prompts[:144], 8) == 128
+    mixed = ["decode", *prompts[:240]]
+    assert batch.prompt_prefix(mixed, 8) == 129
+    assert batch.prompt_prefix(mixed[129:], 8) == 112
+    assert batch.prompt_prefix(mixed, None) == 241
