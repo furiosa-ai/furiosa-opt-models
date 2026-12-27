@@ -695,7 +695,7 @@ class Diffusion(typing.Generic[_M]):
     @property
     def spec(self) -> diffusion.Spec:
         r"""
-        Topology, concurrency, and noise-schedule boundary of this diffusion pipeline.
+        Capabilities, topology, concurrency, and noise-schedule boundary of this pipeline.
         """
     def __new__(
         cls,
@@ -1033,6 +1033,33 @@ class Tensor(typing.Generic[_M]):
 
         Raises:
             ValueError: The tensor is not on the host or its dtype is unsupported.
+        """
+    def __dlpack_device__(self) -> tuple[builtins.int, builtins.int]:
+        r"""
+        The DLPack device of the values: `(1, 0)`, the host's memory.
+
+        Raises:
+            TypeError: This tensor is not in `host.Dram`.
+        """
+    def __dlpack__(
+        self,
+        *,
+        stream: object | None = None,
+        max_version: tuple[builtins.int, builtins.int] | None = None,
+        dl_device: tuple[builtins.int, builtins.int] | None = None,
+        copy: builtins.bool | None = None,
+    ) -> typing_extensions.CapsuleType:
+        r"""
+        Export the values as a DLPack capsule, for example to `torch.from_dlpack`, once the copies
+        on them ended. The consumer shares and may write this memory unless `copy` is `True`.
+
+        A transfer of the memory is refused with `BufferError` until the consumer's tensor, or a
+        capsule nobody consumed, is freed. `max_version` of 1.0 or later gives a versioned capsule.
+
+        Raises:
+            TypeError: This tensor is not in `host.Dram`.
+            BufferError: `stream` is not `None`, or `dl_device` is not the host's memory.
+            RuntimeError: A copy that wrote the values failed.
         """
     @staticmethod
     def from_bytes(

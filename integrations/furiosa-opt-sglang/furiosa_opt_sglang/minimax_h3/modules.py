@@ -13,13 +13,6 @@ import furiosa_opt_models as engine
 from .inputs import transformer_inputs
 
 
-def _to_torch(value: engine.Tensor[engine.host.Dram]) -> torch.Tensor:
-    """`value` as a PyTorch tensor over its host buffer, which it keeps alive."""
-    # The engine names its dtypes as PyTorch does, BF16 included, which NumPy lacks.
-    dtype = cast("torch.dtype", getattr(torch, value.dtype))
-    return torch.frombuffer(value.buffer, dtype=dtype).reshape(value.shape)
-
-
 class _EngineModule(nn.Module):
     """Retain one native component and the device its calls run on, which it does not hold."""
 
@@ -38,7 +31,7 @@ class _TextEncoderModule(_EngineModule):
             raise NotImplementedError("Furiosa H3 text-to-video does not accept media inputs")
         component = cast("engine.diffusion.Text", self.component)
         tokens = cast("list[int]", cast(torch.Tensor, args[0]).tolist())
-        return _to_torch(component.forward(self.engine_device, tokens))
+        return torch.from_dlpack(component.forward(self.engine_device, tokens))
 
     def encode_ids(self, input_ids: object, **media: object) -> object:
         return self.forward(input_ids, **media)
@@ -68,7 +61,13 @@ class _VideoDecoderModule(_EngineModule):
             raise NotImplementedError(f"Furiosa H3 video decoder options {unsupported}")
         component = cast("engine.diffusion.VideoVae", self.component)
         latents = engine.Tensor.from_dlpack(args[0])
-        return _to_torch(component.forward(self.engine_device, latents, **kwargs))
+        targets = engine.diffusion.VideoTarget
+        target = (
+            targets.Image()
+            if kwargs.get("process_image")
+            else targets.Video(frames=cast("int | None", kwargs.get("frame_num")))
+        )
+        return torch.from_dlpack(component.forward(self.engine_device, latents, target=target))
 
     def decode_base(
         self, z: object, frame_num: int | None = None, process_image: bool = False, **kwargs: object
@@ -89,7 +88,7 @@ class _AudioDecoderModule(_EngineModule):
             raise NotImplementedError(f"Furiosa H3 audio decoder options {sorted(kwargs)}")
         component = cast("engine.diffusion.AudioVae", self.component)
         latents = engine.Tensor.from_dlpack(args[0])
-        return _to_torch(component.forward(self.engine_device, latents))
+        return torch.from_dlpack(component.forward(self.engine_device, latents))
 
     def decode(self, z: object) -> object:
         return self.forward(z)
@@ -158,8 +157,8 @@ class _TransformerModule(_EngineModule):
             )
         call = {name: value for name, value in kwargs.items() if name in supported}
         component = cast("engine.diffusion.Denoiser", self.component)
-        video, audio = component.forward(self.engine_device, **transformer_inputs(**call))
-        return _to_torch(video), _to_torch(audio)
+        output = component.forward(self.engine_device, transformer_inputs(**call))
+        return torch.from_dlpack(output.video), torch.from_dlpack(output.audio)
 
     def _resolve_attention_backend_once(self) -> None:
         """Tell native H3 metadata builders the engine owns all attention work."""

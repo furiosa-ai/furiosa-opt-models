@@ -53,14 +53,32 @@ impl Options {
     }
 }
 
-/// Topology, concurrency, and optional noise-schedule boundary of a diffusion pipeline.
+/// Capabilities, topology, concurrency, and optional noise-schedule boundary of a [`Diffusion`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spec {
+    pub architecture: &'static str,
+    pub size: &'static str,
     pub chips: usize,
     /// Concurrent sequences the pipeline serves at most.
     pub max_num_seqs: usize,
     pub boundary: Option<f32>,
+}
+
+/// What a [`VideoVae`] decodes latents into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VideoTarget {
+    /// Video frames, the last `frames` of them when given.
+    Video { frames: Option<usize> },
+    /// A single still image.
+    Image,
+}
+
+/// Every video frame.
+impl Default for VideoTarget {
+    fn default() -> Self {
+        Self::Video { frames: None }
+    }
 }
 
 #[derive(Clone)]
@@ -129,7 +147,7 @@ impl<M> fmt::Debug for Diffusion<M> {
 }
 
 impl<M> Diffusion<M> {
-    /// Topology, concurrency, and noise-schedule boundary of this diffusion pipeline.
+    /// Capabilities, topology, concurrency, and noise-schedule boundary of this pipeline.
     pub fn spec(&self) -> &Spec {
         &self.spec
     }
@@ -201,6 +219,8 @@ impl Diffusion<host::Storage> {
         let inputs = minimax_h3::Inputs::read(source)?;
         Ok(Self {
             spec: Spec {
+                architecture,
+                size: implementation.size(),
                 chips,
                 max_num_seqs: 1,
                 boundary: None,
@@ -256,16 +276,12 @@ pub struct Denoiser<M = device::Dram>(Shared<M>);
 
 impl Denoiser<device::Dram> {
     /// Evaluate one denoising step on `device`, computing every block and retaining no rows.
-    pub async fn forward(
-        &self,
-        device: &mut Device,
-        input: StepInput,
-    ) -> Result<StepOutput, Error> {
+    pub async fn forward(&self, device: &mut Device, step: StepInput) -> Result<StepOutput, Error> {
         self.0
             .model()
             .denoise(
                 device,
-                input,
+                step,
                 None::<fn(Option<(f32, f32)>) -> Result<bool, Error>>,
             )
             .await
@@ -279,13 +295,13 @@ impl Denoiser<device::Dram> {
     pub async fn forward_cached<F>(
         &self,
         device: &mut Device,
-        input: StepInput,
+        step: StepInput,
         decide: F,
     ) -> Result<StepOutput, Error>
     where
         F: FnMut(Option<(f32, f32)>) -> Result<bool, Error> + Send,
     {
-        self.0.model().denoise(device, input, Some(decide)).await
+        self.0.model().denoise(device, step, Some(decide)).await
     }
 
     /// Discard the rows retained by [`Self::forward_cached`] before a new generation, once a
@@ -317,18 +333,14 @@ pub struct VideoVae<M = device::Dram>(Shared<M>);
 
 impl VideoVae<device::Dram> {
     /// Decode FP32 `latents` on `device` into channel-first FP32 frames
-    /// `[batch, channel, frame, row, column]`, keeping the last `frame_num` frames when given.
+    /// `[batch, channel, frame, row, column]`, as `target` asks.
     pub async fn forward(
         &self,
         device: &mut Device,
         latents: &Tensor<host::Dram>,
-        frame_num: Option<usize>,
-        process_image: bool,
+        target: VideoTarget,
     ) -> Result<Tensor<host::Dram>, Error> {
-        self.0
-            .model()
-            .decode_video(device, latents, frame_num, process_image)
-            .await
+        self.0.model().decode_video(device, latents, target).await
     }
 }
 
@@ -376,6 +388,8 @@ mod tests {
         assert_data_traits::<Spec>();
 
         let spec = Spec {
+            architecture: "MiniMaxH3Pipeline",
+            size: "FL2VA",
             chips: 4,
             max_num_seqs: 1,
             boundary: Some(0.5),

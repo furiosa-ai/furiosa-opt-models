@@ -24,7 +24,7 @@ use half::bf16;
 use numpy::IntoPyArray;
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyBufferError, PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyByteArray, PyInt, PyList, PyMemoryView, PySlice, PySliceMethods, PyString, PyTuple,
@@ -210,6 +210,56 @@ impl Tensor {
         #[gen_stub(override_type(type_repr = "object"))] value: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
         dlpack::import(value)
+    }
+
+    /// The DLPack device of the values: `(1, 0)`, the host's memory.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `host.Dram`.
+    fn __dlpack_device__(&self) -> PyResult<(i32, i32)> {
+        self.exportable().map(|_| dlpack::HOST)
+    }
+
+    /// Export the values as a DLPack capsule, for example to `torch.from_dlpack`, once the copies
+    /// on them ended. The consumer shares and may write this memory unless `copy` is `True`.
+    ///
+    /// A transfer of the memory is refused with `BufferError` until the consumer's tensor, or a
+    /// capsule nobody consumed, is freed. `max_version` of 1.0 or later gives a versioned capsule.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `host.Dram`.
+    ///     BufferError: `stream` is not `None`, or `dl_device` is not the host's memory.
+    ///     RuntimeError: A copy that wrote the values failed.
+    #[pyo3(signature = (*, stream=None, max_version=None, dl_device=None, copy=None))]
+    #[gen_stub(override_return_type(type_repr = "typing_extensions.CapsuleType", imports = ("typing_extensions",)))]
+    fn __dlpack__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "object | None"))] stream: Option<&Bound<'_, PyAny>>,
+        max_version: Option<(u32, u32)>,
+        dl_device: Option<(i32, i32)>,
+        copy: Option<bool>,
+    ) -> PyResult<Py<PyAny>> {
+        let (buffer, shape, dtype) = self.exportable()?;
+        if stream.is_some() {
+            return Err(PyBufferError::new_err("host memory takes no DLPack stream"));
+        }
+        if dl_device.is_some_and(|device| device != dlpack::HOST) {
+            return Err(PyBufferError::new_err(
+                "a host tensor exports DLPack only to host memory",
+            ));
+        }
+        let copied = copy == Some(true);
+        let export = if copied {
+            let bytes = self.read_host_bytes(py)?;
+            dlpack::Export::new(py, &prelude::HostBuffer::from(bytes).into(), shape, dtype)?
+        } else {
+            dlpack::Export::new(py, buffer, shape, dtype)?
+        };
+        match max_version {
+            Some((1.., _)) => export.versioned(py, copied),
+            _ => export.legacy(py),
+        }
     }
 
     /// Build a stored tensor from `dtype`, `shape`, and raw little-endian bytes of a C-contiguous
@@ -551,6 +601,13 @@ impl Tensor {
         }
     }
 
+    /// The host tensor's parts, for DLPack, which names no other memory of the engine.
+    fn exportable(&self) -> PyResult<(&HostBuffer, &[usize], Dtype)> {
+        self.as_host().map_err(|_| {
+            PyTypeError::new_err("only a Tensor[host.Dram] exports DLPack; call to_host() first")
+        })
+    }
+
     pub(super) fn read_host_bytes(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
         let (buffer, _, _) = self.as_host()?;
         let bytes = py.detach(|| -> Result<Vec<u8>, prelude::Error> {
@@ -666,20 +723,27 @@ const ELEMENTS: [(&str, Dtype, [u8; 2]); 12] = [
 ];
 
 impl Element {
-    fn find(matches: impl Fn(&(&str, Dtype, [u8; 2])) -> bool) -> PyResult<(&'static str, Self)> {
+    /// The element type of [`ELEMENTS`] that `matches`.
+    fn find(
+        matches: impl Fn(&(&str, Dtype, [u8; 2])) -> bool,
+    ) -> PyResult<(&'static str, Dtype, [u8; 2])> {
         ELEMENTS
             .iter()
             .find(|element| matches(element))
-            .map(|&(name, dtype, _)| (name, Self(dtype)))
+            .copied()
             .ok_or_else(|| PyValueError::new_err("unsupported tensor dtype"))
     }
 
     pub(super) fn name(self) -> PyResult<&'static str> {
-        Self::find(|&(_, dtype, _)| dtype == self.0).map(|(name, _)| name)
+        Self::find(|&(_, dtype, _)| dtype == self.0).map(|(name, _, _)| name)
     }
 
     fn from_dlpack(code: [u8; 2]) -> PyResult<Self> {
-        Self::find(|&(_, _, element)| element == code).map(|(_, element)| element)
+        Self::find(|&(_, _, held)| held == code).map(|(_, dtype, _)| Self(dtype))
+    }
+
+    fn to_dlpack(self) -> PyResult<[u8; 2]> {
+        Self::find(|&(_, dtype, _)| dtype == self.0).map(|(_, _, code)| code)
     }
 
     /// Bytes a contiguous tensor of `shape` spans.
@@ -695,7 +759,7 @@ impl TryFrom<&str> for Element {
     type Error = PyErr;
 
     fn try_from(name: &str) -> PyResult<Self> {
-        Self::find(|&(label, _, _)| label == name).map(|(_, element)| element)
+        Self::find(|&(label, _, _)| label == name).map(|(_, dtype, _)| Self(dtype))
     }
 }
 

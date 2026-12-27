@@ -48,7 +48,7 @@ class Metadata(TypedDict):
 
 
 class NormalizedMetadata(TypedDict):
-    """The checked metadata `Denoiser.forward` takes, with effective times and output masks."""
+    """The checked metadata of a `StepInput`, with effective times and output masks."""
 
     text_rows: list[int]
     audio_rows: list[int]
@@ -58,15 +58,6 @@ class NormalizedMetadata(TypedDict):
     times: tuple[float, float]
     video_mask: list[bool]
     audio_mask: list[bool]
-
-
-class TransformerInputs(NormalizedMetadata):
-    """The keyword arguments of `Denoiser.forward` and `Denoiser.forward_cached`."""
-
-    prompt: engine.Tensor[engine.host.Dram]
-    video: engine.Tensor[engine.host.Dram]
-    audio: engine.Tensor[engine.host.Dram]
-    positions: engine.Tensor[engine.host.Dram]
 
 
 def normalize_metadata(metadata: Metadata) -> NormalizedMetadata:
@@ -174,8 +165,8 @@ def transformer_inputs(
     skip_mask_out_condition: object = False,
     video_token_layout: object | None = None,
     rope_table: object | None = None,
-) -> TransformerInputs:
-    """The engine operands of a framework's native H3 transformer call.
+) -> engine.diffusion.StepInput:
+    """The engine step of a framework's native H3 transformer call.
 
     Raises:
         ValueError: A tensor has another shape or dtype, or the metadata breaks the contract
@@ -275,7 +266,7 @@ def transformer_inputs(
                 raise
             return engine.Tensor.from_dlpack(cast("object", value.copy()))
 
-    return TransformerInputs(
+    return engine.diffusion.StepInput(
         prompt=prompt,
         video=host(video[0]),
         audio=host(audio[0]),

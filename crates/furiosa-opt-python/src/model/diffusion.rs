@@ -6,11 +6,11 @@
 use super::{Checkpoint, Tier};
 use crate::Error;
 use crate::tensor::{Device, Tensor};
-use furiosa_opt_models::{self as root, Dtype, diffusion};
-use furiosa_opt_std::prelude::{self, Device as NpuDevice, bf16};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use furiosa_opt_models::{self as root, diffusion};
+use furiosa_opt_std::prelude::{self, Device as NpuDevice};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pymethods};
 use std::{
     collections::BTreeMap,
     pin::pin,
@@ -26,6 +26,9 @@ type HostTensor = root::Tensor<root::host::Dram>;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Spec>()?;
+    module.add_class::<StepInput>()?;
+    module.add_class::<StepOutput>()?;
+    module.add_class::<VideoTarget>()?;
     module.add_class::<Denoiser>()?;
     module.add_class::<Text>()?;
     module.add_class::<VideoVae>()?;
@@ -94,7 +97,7 @@ impl Diffusion {
         Ok(Self(Tier::Storage(model)))
     }
 
-    /// Topology, concurrency, and noise-schedule boundary of this diffusion pipeline.
+    /// Capabilities, topology, concurrency, and noise-schedule boundary of this pipeline.
     #[getter]
     fn spec(&self) -> Spec {
         Spec(*match &self.0 {
@@ -180,7 +183,7 @@ impl Diffusion {
     }
 }
 
-/// Topology, concurrency, and optional noise-schedule boundary of a diffusion pipeline.
+/// Capabilities, topology, concurrency, and optional noise-schedule boundary of a `Diffusion`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, eq, module = "engine.diffusion")]
 #[derive(PartialEq)]
@@ -189,6 +192,18 @@ pub(super) struct Spec(diffusion::Spec);
 #[gen_stub_pymethods]
 #[pymethods]
 impl Spec {
+    /// The upstream architecture name the pipeline implements.
+    #[getter]
+    fn architecture(&self) -> &'static str {
+        self.0.architecture
+    }
+
+    /// The checkpoint's size, as the hub spells it, such as `FL2VA`.
+    #[getter]
+    fn size(&self) -> &'static str {
+        self.0.size
+    }
+
     /// The chips the diffusion pipeline runs on.
     #[getter]
     fn chips(&self) -> usize {
@@ -213,9 +228,214 @@ impl Spec {
             None => "None".to_owned(),
         };
         format!(
-            "Spec(chips={}, max_num_seqs={}, boundary={boundary})",
-            self.0.chips, self.0.max_num_seqs
+            "Spec(architecture='{}', size='{}', chips={}, max_num_seqs={}, boundary={boundary})",
+            self.0.architecture, self.0.size, self.0.chips, self.0.max_num_seqs
         )
+    }
+}
+
+/// Host operands of one denoising step, whose times and masks already express the operation asked
+/// for.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.diffusion")]
+pub(super) struct StepInput {
+    prompt: Py<Tensor>,
+    video: Py<Tensor>,
+    audio: Py<Tensor>,
+    positions: Py<Tensor>,
+    /// The effective timesteps of the video, then of the audio.
+    #[pyo3(get)]
+    times: (f32, f32),
+    /// The sequence rows that hold the text.
+    #[pyo3(get)]
+    text_rows: Vec<usize>,
+    /// The sequence rows that hold the audio.
+    #[pyo3(get)]
+    audio_rows: Vec<usize>,
+    /// The sequence rows that hold the video.
+    #[pyo3(get)]
+    video_rows: Vec<usize>,
+    /// The video rows whose velocities the step returns, in order.
+    #[pyo3(get)]
+    selected_video: Vec<usize>,
+    /// The packed `[0, live rows, sequence]`.
+    #[pyo3(get)]
+    bounds: Vec<usize>,
+    /// Whether each selected video row takes its velocity or stays zero.
+    #[pyo3(get)]
+    video_mask: Vec<bool>,
+    /// Whether each audio row takes its velocity or stays zero.
+    #[pyo3(get)]
+    audio_mask: Vec<bool>,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl StepInput {
+    /// Hold the operands of one step, which `Denoiser` checks against its pipeline and copies when
+    /// a call runs.
+    ///
+    /// Raises:
+    ///     TypeError: A tensor is not in `host.Dram`.
+    #[new]
+    #[pyo3(signature = (*, prompt, video, audio, positions, times, text_rows, audio_rows, video_rows, selected_video, bounds, video_mask, audio_mask))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each operand of a step has its own Python keyword."
+    )]
+    fn new(
+        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+        prompt: Py<Tensor>,
+        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+        video: Py<Tensor>,
+        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+        audio: Py<Tensor>,
+        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+        positions: Py<Tensor>,
+        times: (f32, f32),
+        text_rows: Vec<usize>,
+        audio_rows: Vec<usize>,
+        video_rows: Vec<usize>,
+        selected_video: Vec<usize>,
+        bounds: Vec<usize>,
+        video_mask: Vec<bool>,
+        audio_mask: Vec<bool>,
+    ) -> PyResult<Self> {
+        for tensor in [&prompt, &video, &audio, &positions] {
+            tensor.get().as_host()?;
+        }
+        Ok(Self {
+            prompt,
+            video,
+            audio,
+            positions,
+            times,
+            text_rows,
+            audio_rows,
+            video_rows,
+            selected_video,
+            bounds,
+            video_mask,
+            audio_mask,
+        })
+    }
+
+    /// BF16 `[tokens, width]`, one row for each valid text token.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+    fn prompt(&self, py: Python<'_>) -> Py<Tensor> {
+        self.prompt.clone_ref(py)
+    }
+
+    /// FP32 `[sequence, patch]`, a row for each row of the packed sequence.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+    fn video(&self, py: Python<'_>) -> Py<Tensor> {
+        self.video.clone_ref(py)
+    }
+
+    /// FP32 `[sequence, latent]`, a row for each row of the packed sequence.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+    fn audio(&self, py: Python<'_>) -> Py<Tensor> {
+        self.audio.clone_ref(py)
+    }
+
+    /// FP64 `[sequence, 3]`, the coordinates of each row of the packed sequence.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+    fn positions(&self, py: Python<'_>) -> Py<Tensor> {
+        self.positions.clone_ref(py)
+    }
+}
+
+impl StepInput {
+    /// This step as the engine reads it, apart from memory Python may write while a call runs.
+    fn read(&self, py: Python<'_>) -> Result<diffusion::StepInput, Error> {
+        Ok(diffusion::StepInput {
+            prompt: host_copy(py, self.prompt.get())?,
+            video: host_copy(py, self.video.get())?,
+            audio: host_copy(py, self.audio.get())?,
+            positions: host_copy(py, self.positions.get())?,
+            times: self.times.into(),
+            text_rows: self.text_rows.clone(),
+            audio_rows: self.audio_rows.clone(),
+            video_rows: self.video_rows.clone(),
+            selected_video: self.selected_video.clone(),
+            bounds: self.bounds.clone(),
+            video_mask: self.video_mask.clone(),
+            audio_mask: self.audio_mask.clone(),
+        })
+    }
+}
+
+/// Finished velocities of one denoising step.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.diffusion")]
+pub(super) struct StepOutput {
+    video: Py<Tensor>,
+    audio: Py<Tensor>,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl StepOutput {
+    /// FP32 `[rows, patch]`, a row for each row of `StepInput.selected_video`, in order.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+    fn video(&self, py: Python<'_>) -> Py<Tensor> {
+        self.video.clone_ref(py)
+    }
+
+    /// FP32 `[rows, latent]`, a row for each row of `StepInput.audio_rows`, in order.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+    fn audio(&self, py: Python<'_>) -> Py<Tensor> {
+        self.audio.clone_ref(py)
+    }
+}
+
+impl StepOutput {
+    fn new(py: Python<'_>, output: diffusion::StepOutput) -> Result<Self, Error> {
+        Ok(Self {
+            video: Py::new(py, Tensor::from_host(output.video))?,
+            audio: Py::new(py, Tensor::from_host(output.audio))?,
+        })
+    }
+}
+
+/// What a `VideoVae` decodes latents into.
+#[gen_stub_pyclass_complex_enum]
+#[pyclass(frozen, eq, module = "engine.diffusion")]
+#[derive(Clone, PartialEq)]
+pub(super) enum VideoTarget {
+    /// Video frames, the last `frames` of them when given.
+    #[pyo3(constructor = (frames=None))]
+    Video { frames: Option<usize> },
+    /// A single still image.
+    Image {},
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl VideoTarget {
+    fn __repr__(&self) -> String {
+        match self {
+            Self::Video {
+                frames: Some(frames),
+            } => format!("VideoTarget.Video(frames={frames})"),
+            Self::Video { frames: None } => "VideoTarget.Video(frames=None)".to_owned(),
+            Self::Image {} => "VideoTarget.Image()".to_owned(),
+        }
+    }
+}
+
+impl From<VideoTarget> for diffusion::VideoTarget {
+    fn from(target: VideoTarget) -> Self {
+        match target {
+            VideoTarget::Video { frames } => Self::Video { frames },
+            VideoTarget::Image {} => Self::Image,
+        }
     }
 }
 
@@ -249,60 +469,34 @@ impl Denoiser {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Denoiser {
-    /// Evaluate one denoising step on `device`, computing every block and retaining no rows, and
-    /// return the FP32 video and audio velocities of the selected rows, `[rows, width]` each.
+    /// Evaluate one denoising step on `device`, computing every block and retaining no rows.
     ///
     /// Raises:
-    ///     TypeError: This denoiser is not in `device.Dram`, or an operand is not in `host.Dram`.
-    ///     ValueError: The pipeline refuses an operand, or lies on another device.
+    ///     TypeError: This denoiser is not in `device.Dram`.
+    ///     ValueError: The pipeline refuses an operand of `step`, or lies on another device.
     ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Each engine operand has its own Python keyword."
-    )]
-    #[pyo3(signature = (device, *, prompt, video, audio, positions, times, text_rows, audio_rows, video_rows, selected_video, bounds, video_mask, audio_mask))]
-    #[gen_stub(override_return_type(type_repr = "tuple[engine.Tensor[engine.host.Dram], engine.Tensor[engine.host.Dram]]", imports = ("engine",)))]
     fn forward(
         &self,
         py: Python<'_>,
         device: &Device,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
-        prompt: &Tensor,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
-        video: &Tensor,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
-        audio: &Tensor,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
-        positions: &Tensor,
-        times: (f32, f32),
-        text_rows: Vec<usize>,
-        audio_rows: Vec<usize>,
-        video_rows: Vec<usize>,
-        selected_video: Vec<usize>,
-        bounds: Vec<usize>,
-        video_mask: Vec<bool>,
-        audio_mask: Vec<bool>,
-    ) -> Result<(Tensor, Tensor), Error> {
+        step: &StepInput,
+    ) -> Result<StepOutput, Error> {
         let denoiser = self.placed()?;
-        let input = Operands {
-            prompt,
-            video,
-            audio,
-            positions,
-            times,
-            text_rows,
-            audio_rows,
-            video_rows,
-            selected_video,
-            bounds,
-            video_mask,
-            audio_mask,
-        }
-        .read(py)?;
+        let step = step.read(py)?;
         let output = run(py, device, |device| {
-            Ok(block_on(denoiser.forward(device, input))?)
+            Ok(block_on(denoiser.forward(device, step))?)
         })?;
-        Ok(velocities(output))
+        StepOutput::new(py, output)
+    }
+
+    /// Alias for `forward(device, step)`.
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        step: &StepInput,
+    ) -> Result<StepOutput, Error> {
+        self.forward(py, device, step)
     }
 
     /// Evaluate one denoising step as `forward` does, retaining its rows for the next cached step.
@@ -313,58 +507,22 @@ impl Denoiser {
     /// discards the retained rows.
     ///
     /// Raises:
-    ///     TypeError: This denoiser is not in `device.Dram`, an operand is not in `host.Dram`, or
-    ///         `decide` is not callable.
-    ///     ValueError: The pipeline refuses an operand, or lies on another device.
+    ///     TypeError: This denoiser is not in `device.Dram`, or `decide` is not callable.
+    ///     ValueError: The pipeline refuses an operand of `step`, or lies on another device.
     ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Each engine operand has its own Python keyword."
-    )]
-    #[pyo3(signature = (device, decide, /, *, prompt, video, audio, positions, times, text_rows, audio_rows, video_rows, selected_video, bounds, video_mask, audio_mask))]
-    #[gen_stub(override_return_type(type_repr = "tuple[engine.Tensor[engine.host.Dram], engine.Tensor[engine.host.Dram]]", imports = ("engine",)))]
     fn forward_cached(
         &self,
         py: Python<'_>,
         device: &Device,
+        step: &StepInput,
         #[gen_stub(override_type(type_repr = "collections.abc.Callable[[tuple[float, float] | None], bool]", imports = ("collections.abc",)))]
         decide: Py<PyAny>,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
-        prompt: &Tensor,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
-        video: &Tensor,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
-        audio: &Tensor,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
-        positions: &Tensor,
-        times: (f32, f32),
-        text_rows: Vec<usize>,
-        audio_rows: Vec<usize>,
-        video_rows: Vec<usize>,
-        selected_video: Vec<usize>,
-        bounds: Vec<usize>,
-        video_mask: Vec<bool>,
-        audio_mask: Vec<bool>,
-    ) -> Result<(Tensor, Tensor), Error> {
+    ) -> Result<StepOutput, Error> {
         let denoiser = self.placed()?;
         if !decide.bind(py).is_callable() {
             return Err(PyTypeError::new_err("the cache decision must be callable").into());
         }
-        let input = Operands {
-            prompt,
-            video,
-            audio,
-            positions,
-            times,
-            text_rows,
-            audio_rows,
-            video_rows,
-            selected_video,
-            bounds,
-            video_mask,
-            audio_mask,
-        }
-        .read(py)?;
+        let step = step.read(py)?;
         let output = run(py, device, |device| {
             let mut callback_error = None;
             let decide = |means: Option<(f32, f32)>| {
@@ -375,13 +533,13 @@ impl Denoiser {
                     },
                 )
             };
-            let result = block_on(denoiser.forward_cached(device, input, decide));
+            let result = block_on(denoiser.forward_cached(device, step, decide));
             match callback_error {
                 Some(error) => Err(error.into()),
                 None => Ok(result?),
             }
         })?;
-        Ok(velocities(output))
+        StepOutput::new(py, output)
     }
 
     /// Discard the rows `forward_cached` retained, once a running step ends, for a new generation.
@@ -392,73 +550,6 @@ impl Denoiser {
     fn reset_cache(&self, py: Python<'_>) -> Result<(), Error> {
         let denoiser = self.placed()?;
         Ok(py.detach(|| block_on(denoiser.reset_cache()))?)
-    }
-}
-
-fn velocities(output: diffusion::StepOutput) -> (Tensor, Tensor) {
-    (
-        Tensor::from_host(output.video),
-        Tensor::from_host(output.audio),
-    )
-}
-
-/// One denoising step's operands as Python passes them.
-struct Operands<'a> {
-    prompt: &'a Tensor,
-    video: &'a Tensor,
-    audio: &'a Tensor,
-    positions: &'a Tensor,
-    times: (f32, f32),
-    text_rows: Vec<usize>,
-    audio_rows: Vec<usize>,
-    video_rows: Vec<usize>,
-    selected_video: Vec<usize>,
-    bounds: Vec<usize>,
-    video_mask: Vec<bool>,
-    audio_mask: Vec<bool>,
-}
-
-impl Operands<'_> {
-    /// Checks each tensor's dtype and rank and copies its values for the engine.
-    fn read(self, py: Python<'_>) -> Result<diffusion::StepInput, Error> {
-        let prompt_shape = tensor_shape::<2>(self.prompt, Dtype::Bf16, "prompt")?;
-        let video_shape = tensor_shape::<2>(self.video, Dtype::F32, "video")?;
-        let audio_shape = tensor_shape::<2>(self.audio, Dtype::F32, "audio")?;
-        let [sequence, _] = video_shape;
-        if tensor_shape::<2>(self.positions, Dtype::F64, "positions")? != [sequence, 3] {
-            return Err(PyValueError::new_err("positions must be [sequence, 3] FP64").into());
-        }
-        let prompt = self.prompt.read_host_bytes(py)?;
-        let positions = self.positions.read_host_bytes(py)?;
-        Ok(diffusion::StepInput {
-            text_rows: self.text_rows,
-            audio_rows: self.audio_rows,
-            video_rows: self.video_rows,
-            selected_video: self.selected_video,
-            bounds: self.bounds,
-            sequence,
-            prompt: prompt
-                .chunks_exact(2)
-                .map(|bytes| bf16::from_bits(u16::from_le_bytes(bytes.try_into().unwrap())))
-                .collect(),
-            prompt_shape,
-            positions: positions
-                .chunks_exact(24)
-                .map(|bytes| {
-                    std::array::from_fn(|axis| {
-                        let start = axis * 8;
-                        f64::from_le_bytes(bytes[start..start + 8].try_into().unwrap())
-                    })
-                })
-                .collect(),
-            times: [self.times.0, self.times.1],
-            video: floats(py, self.video)?,
-            video_shape,
-            audio: floats(py, self.audio)?,
-            audio_shape,
-            video_mask: self.video_mask,
-            audio_mask: self.audio_mask,
-        })
     }
 }
 
@@ -488,6 +579,12 @@ impl Text {
         })
         .map(Tensor::from_host)
     }
+
+    /// Alias for `forward(device, tokens)`.
+    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+    fn __call__(&self, py: Python<'_>, device: &Device, tokens: Vec<i32>) -> Result<Tensor, Error> {
+        self.forward(py, device, tokens)
+    }
 }
 
 /// Video VAE decoder, tile order, and stitching, with optional last-frame trimming.
@@ -505,13 +602,14 @@ pub(super) struct VideoVae(
 #[pymethods]
 impl VideoVae {
     /// Decode FP32 `latents` on `device` into channel-first FP32 frames
-    /// `[batch, channel, frame, row, column]`, keeping the last `frame_num` frames when given.
+    /// `[batch, channel, frame, row, column]`, as `target` asks, by default every video frame.
     ///
     /// Raises:
     ///     TypeError: This video decoder is not in `device.Dram`, or `latents` not in `host.Dram`.
     ///     ValueError: The pipeline refuses an operand, or lies on another device.
+    ///     NotImplementedError: The pipeline does not decode `target`.
     ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
-    #[pyo3(signature = (device, latents, *, frame_num=None, process_image=false))]
+    #[pyo3(signature = (device, latents, *, target=None))]
     #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
     fn forward(
         &self,
@@ -519,20 +617,29 @@ impl VideoVae {
         device: &Device,
         #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
         latents: &Tensor,
-        frame_num: Option<usize>,
-        process_image: bool,
+        target: Option<VideoTarget>,
     ) -> Result<Tensor, Error> {
         let vae = self.0.placed("video decoder")?;
         let latents = host_copy(py, latents)?;
+        let target: diffusion::VideoTarget = target.map(Into::into).unwrap_or_default();
         run(py, device, |device| {
-            Ok(block_on(vae.forward(
-                device,
-                &latents,
-                frame_num,
-                process_image,
-            ))?)
+            Ok(block_on(vae.forward(device, &latents, target))?)
         })
         .map(Tensor::from_host)
+    }
+
+    /// Alias for `forward(device, latents, target=target)`.
+    #[pyo3(signature = (device, latents, *, target=None))]
+    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+        latents: &Tensor,
+        target: Option<VideoTarget>,
+    ) -> Result<Tensor, Error> {
+        self.forward(py, device, latents, target)
     }
 }
 
@@ -571,6 +678,18 @@ impl AudioVae {
         })
         .map(Tensor::from_host)
     }
+
+    /// Alias for `forward(device, latents)`.
+    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.host.Dram]", imports = ("engine",)))]
+        latents: &Tensor,
+    ) -> Result<Tensor, Error> {
+        self.forward(py, device, latents)
+    }
 }
 
 /// Run `future` to completion on this thread, which may already be blocking on another future.
@@ -603,33 +722,12 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn tensor_shape<const N: usize>(tensor: &Tensor, dtype: Dtype, name: &str) -> PyResult<[usize; N]> {
-    let (_, shape, held) = tensor.as_host()?;
-    if held != dtype {
-        return Err(PyValueError::new_err(format!(
-            "{name} must hold {dtype} values"
-        )));
-    }
-    shape
-        .try_into()
-        .map_err(|_| PyValueError::new_err(format!("{name} must have {N} dimensions")))
-}
-
 /// A copy of the host tensor `tensor`, which Python may write while a call reads it.
 fn host_copy(py: Python<'_>, tensor: &Tensor) -> Result<HostTensor, Error> {
     let (_, shape, dtype) = tensor.as_host()?;
     let bytes = tensor.read_host_bytes(py)?;
     let buffer = root::HostBuffer::new(prelude::HostBuffer::from_vec(bytes));
     Ok(HostTensor::new(buffer, shape.to_vec(), dtype)?)
-}
-
-/// The values of `host`, which [`tensor_shape`] checked to be float32.
-fn floats(py: Python<'_>, host: &Tensor) -> PyResult<Vec<f32>> {
-    Ok(host
-        .read_host_bytes(py)?
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
-        .collect())
 }
 
 #[cfg(test)]

@@ -205,10 +205,15 @@ impl HostMemory {
         let bytes = self.lock();
         if self.exports.load(Ordering::Acquire) > 0 {
             return Err(PyBufferError::new_err(
-                "cannot transfer a HostBuffer while an exported memoryview is active",
+                "cannot transfer host memory while Python holds an export of it",
             ));
         }
         Ok(bytes)
+    }
+
+    /// End an export that [`HostBuffer::export`] began, so transfers may use the memory again.
+    pub(super) fn release(&self) {
+        self.exports.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -394,25 +399,14 @@ impl HostBuffer {
         flags: c_int,
     ) -> PyResult<()> {
         let host = slf.get();
-        let address = slf
-            .py()
-            .detach(|| -> Result<usize, prelude::Error> {
-                let mut memory = host.memory.lock();
-                let mut bytes = memory
-                    .slice_mut(host.bytes.clone())
-                    .and_then(|bytes| bytes.into_bytes())?;
-                host.memory.exports.fetch_add(1, Ordering::AcqRel);
-                Ok(bytes.as_mut_ptr().expose_provenance())
-            })
-            .map_err(Error::from)?;
-        let buf = std::ptr::with_exposed_provenance_mut::<c_void>(address);
+        let buf = host.export(slf.py())?.cast::<c_void>();
         let len = host.bytes.len() as ffi::Py_ssize_t;
         // SAFETY: the view holds a reference to `slf`, whose memory never moves or resizes; the
         // static `B` format leaves nothing for a release to free.
         match unsafe { ffi::PyBuffer_FillInfo(view, slf.as_ptr(), buf, len, 0, flags) } {
             0 => Ok(()),
             _ => {
-                host.memory.exports.fetch_sub(1, Ordering::AcqRel);
+                host.memory.release();
                 Err(PyErr::fetch(slf.py()))
             }
         }
@@ -421,11 +415,27 @@ impl HostBuffer {
     /// End an export, so transfers may use the memory again.
     #[gen_stub(skip)]
     unsafe fn __releasebuffer__(&self, _view: *mut ffi::Py_buffer) {
-        self.memory.exports.fetch_sub(1, Ordering::AcqRel);
+        self.memory.release();
     }
 }
 
 impl HostBuffer {
+    /// Begin an export of the bytes at the returned address, once the copies writing or reading
+    /// them ended; transfers of the memory are refused until [`HostMemory::release`] ends it.
+    pub(super) fn export(&self, py: Python<'_>) -> PyResult<*mut u8> {
+        let address = py
+            .detach(|| -> Result<usize, prelude::Error> {
+                let mut memory = self.memory.lock();
+                let mut bytes = memory
+                    .slice_mut(self.bytes.clone())
+                    .and_then(|bytes| bytes.into_bytes())?;
+                self.memory.exports.fetch_add(1, Ordering::AcqRel);
+                Ok(bytes.as_mut_ptr().expose_provenance())
+            })
+            .map_err(Error::from)?;
+        Ok(std::ptr::with_exposed_provenance_mut(address))
+    }
+
     /// The copies on these bytes that run or failed.
     fn copies(&self) -> Vec<Submitted> {
         let copies = &self.memory.copies;
@@ -779,7 +789,7 @@ for host, transfers in (
         try:
             transfer()
         except BufferError as error:
-            reason = 'cannot transfer a HostBuffer while an exported memoryview is active'
+            reason = 'cannot transfer host memory while Python holds an export of it'
             assert str(error) == reason, error
         else:
             raise AssertionError('a transfer of exported memory must be refused')

@@ -124,11 +124,14 @@ def test_component_ownership() -> None:
     assert video.prepare_decoder_autocast_weights(torch.bfloat16) == 0
     with pytest.raises(ValueError, match="fp16 or bf16"):
         video.prepare_decoder_autocast_weights(torch.float32)
-    _ = video.decode_base(latents, frame_num=2, process_image=True)
+    _ = video.decode_base(latents, frame_num=2)
+    _ = video.decode_base(latents, process_image=True)
     _ = video.decode_base(latents, on_frames=None)
+    targets = engine.diffusion.VideoTarget
     assert _decoded(video_component, device) == [
-        ([[0.5, 1.5]], {"frame_num": 2, "process_image": True}),
-        ([[0.5, 1.5]], {"frame_num": None, "process_image": False}),
+        ([[0.5, 1.5]], {"target": targets.Video(frames=2)}),
+        ([[0.5, 1.5]], {"target": targets.Image()}),
+        ([[0.5, 1.5]], {"target": targets.Video()}),
     ]
     with pytest.raises(NotImplementedError, match="does not stream frames"):
         video.decode_base(latents, on_frames=lambda _: None)
@@ -151,7 +154,7 @@ def test_transformer_adapter(
     # The operand tests check the conversion; this one reads what the adapter passes on.
     monkeypatch.setattr(h3_modules, "transformer_inputs", dict)
     device = object()
-    component = _Component((engine.Tensor([0.25]), engine.Tensor([0.5])))
+    component = _Component(SimpleNamespace(video=engine.Tensor([0.25]), audio=engine.Tensor([0.5])))
     transformer = _TransformerModule(component, device)
     assert transformer.prepare_adaln_plans([torch.tensor([0.5])]) is None
     tags = torch.tensor([1], dtype=torch.int64)
@@ -165,8 +168,8 @@ def test_transformer_adapter(
         local_embedding_layout={"unused": True},
     )
     assert [velocity.tolist() for velocity in output] == [[0.25], [0.5]]
-    ((args, observed),) = component.calls
-    assert args == (device,)
+    (((used, observed), options),) = component.calls
+    assert used is device and not options
     assert observed["token_tags"] is tags
     assert observed["img_position_ids"].dtype == torch.float64
     assert "block_combined_indices" not in observed

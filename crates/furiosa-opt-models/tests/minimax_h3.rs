@@ -182,7 +182,11 @@ fn checks_valid_documents() {
 
     let source = Checkpoint::open(root.path()).unwrap();
     let diffusion = Diffusion::<host::Storage>::new(&source, diffusion::Options::new()).unwrap();
-    assert_eq!(diffusion.spec().chips, 4);
+    let spec = diffusion.spec();
+    assert_eq!(
+        (spec.architecture, spec.size, spec.chips),
+        ("MiniMaxH3Pipeline", "FL2VA", 4)
+    );
     let _: diffusion::Text<host::Storage> = diffusion.text();
     assert!(diffusion.experts().contains_key("default"));
     assert!(diffusion.audio().is_some());

@@ -97,8 +97,9 @@ submitted.wait()
 1. The first cached layer's device storage, a `DramBuffer`.
 2. `len(layer)` bytes for each chip of the device, here one.
 
-`memoryview(host)`, or a NumPy array over it, reads and writes the bytes in place once the copies on them ended.
-While such an export is held, a copy from or into that memory raises `BufferError`; release the export first, for example with `with memoryview(host) as view:`.
+`torch.from_dlpack(tensor)` or `np.from_dlpack(tensor)` shares the memory of a `Tensor` in `host.Dram`, and `memoryview(host)` that of a `HostBuffer`: each reads and writes the bytes in place once the copies on them ended.
+While such an export is held, a copy from or into that memory raises `BufferError`; drop the exported tensor first, or release a view with `with memoryview(host) as view:`.
+NumPy has no `bfloat16`, so `tensor.numpy()` copies those values as `float32` instead.
 `torch.frombuffer(host)` keeps no export, so give it `memoryview(host)` to have the tensor hold one.
 
 ## Update weights

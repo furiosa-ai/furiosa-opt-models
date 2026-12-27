@@ -2,7 +2,8 @@
 
 import itertools
 from collections.abc import Callable
-from typing import TypeAlias, cast, final
+from types import SimpleNamespace
+from typing import cast, final
 
 import pytest
 import torch
@@ -15,8 +16,6 @@ from vllm_omni.diffusion.hooks import HookRegistry
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.omni import components, teacache
 from furiosa_opt_vllm.omni.components import TransformerAdapter
-
-Velocities: TypeAlias = tuple[engine.Tensor[engine.host.Dram], engine.Tensor[engine.host.Dram]]
 
 
 @pytest.fixture(autouse=True)
@@ -104,21 +103,19 @@ class Component:
         self.fail = False
         self.resets = 0
 
-    def forward(self, _npu: object, **kwargs: object) -> Velocities:
+    def forward(self, _npu: object, _step: object) -> SimpleNamespace:
         raise AssertionError("the installed cache hook must call forward_cached")
 
     def forward_cached(
         self,
         _npu: object,
+        _step: object,
         decide: Callable[[tuple[float, float] | None], bool],
-        /,
-        **kwargs: object,
-    ) -> Velocities:
-        del kwargs
+    ) -> SimpleNamespace:
         self.decisions.append(decide(self.means))
         if self.fail:
             raise LookupError("native failure")
-        return engine.Tensor([1.0]), engine.Tensor([2.0])
+        return SimpleNamespace(video=engine.Tensor([1.0]), audio=engine.Tensor([2.0]))
 
     def reset_cache(self) -> None:
         self.resets += 1
