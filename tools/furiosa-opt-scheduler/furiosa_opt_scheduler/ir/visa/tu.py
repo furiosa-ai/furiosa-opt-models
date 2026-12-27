@@ -77,7 +77,7 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
             output=parse_dtype(args.output_element_type) if args.output_element_type else None,
         )
         if c_sh and (rows := c_sh.mappings.get(VisaAxisLevel.TRF_MAC_ROWS)) and rows.active_size():
-            dpe = dpe.mapped(chip, rows.active_size())
+            dpe = dpe.issued(chip, rows.active_size())
         return (dpe,) if fused is not None else (*sw, dpe)
     vrf_raw = op.inputs.get("vrf_inputs") if isinstance(op.inputs, dict) else None
     vrf_slots = len(vrf_raw) if isinstance(vrf_raw, tuple) else 0

@@ -53,7 +53,7 @@ def test_solo_bracket(item: Dpe | Link, measured: float) -> None:
 def test_reduced_projection(macs: int, measured: float) -> None:
     item = Dpe("projection", macs, Scalar.F8E4M3, MAIN, inter_slice=True, output=Scalar.BF16)
     assert Duration(measured) in duration(
-        item.mapped(CHIPS.chip, 8), MemoryContention.UNCONTENDED, CHIPS
+        item.issued(CHIPS.chip, 8), MemoryContention.UNCONTENDED, CHIPS
     )
 
 

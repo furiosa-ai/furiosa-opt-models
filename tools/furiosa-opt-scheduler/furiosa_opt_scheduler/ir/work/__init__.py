@@ -53,11 +53,15 @@ class Dpe:
     output: Scalar | None = None
 
     def mapped(self, chip: Chip, rows: int) -> Dpe:
+        return replace(self.issued(chip, rows), rows=rows)
+
+    def issued(self, chip: Chip, lanes: int) -> Dpe:
+        """VISA already counts issued MACs; TrfMacRows measures fetch reuse, not tile height."""
         fetch, packets = self.fetch, 0
         if fetch and fetch.slice_bytes and fetch.slice0 and fetch.slice1:
             width = chip.cluster.switch.packet_bytes
             packets = (fetch.slice_bytes + width - 1) // width * fetch.slice0 * fetch.slice1
-        reads = self.dtype.byte_size((self.macs + rows - 1) // rows)
+        reads = self.dtype.byte_size((self.macs + lanes - 1) // lanes)
         return replace(self, fetch_packets=packets, read_bytes=reads)
 
     @property
