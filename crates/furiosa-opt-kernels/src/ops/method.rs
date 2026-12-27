@@ -17,7 +17,7 @@ pub trait TensorUnit: sealed::Sealed + Copy + Default + 'static {
 }
 
 /// Legal execution method for `Transfer` operations.
-pub trait TransferMethod: sealed::Sealed + Copy + Default + 'static {}
+pub trait TransferMethod: sealed::Sealed + Copy + Default {}
 
 /// Legal execution method for `Contract` operations (`Main` only).
 pub trait ContractMethod: sealed::Sealed + Copy + Default + 'static {}

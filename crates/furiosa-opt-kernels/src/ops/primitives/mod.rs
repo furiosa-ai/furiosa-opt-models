@@ -11,7 +11,8 @@
 //!
 //! A caller names the destination, then the unit and a stage function over the pass's
 //! [`Lanes`]: `Map::<Roots>::on(Sub, |x| x.rsqrt())`. Stage functions compose inside one pass:
-//! `|x| x.mul(inverse).mul1(gain)` is still one command.
+//! `|x| x.mul(inverse).mul1(gain)` is still one command. A pass whose order is not that of its
+//! destination names its [`Packets`].
 
 use core::marker::PhantomData;
 
@@ -20,30 +21,34 @@ use furiosa_opt_std::prelude::*;
 
 use crate::tensor::map::{ConstMap, ConstMapping};
 
+pub use along::{Along, Dense, Down, Everywhere, Slices};
 pub use contramap::{Contramap, Prefix, at, at_mut};
 pub use flat_map::FlatMap;
 pub(crate) use float::Finite;
 pub use float::Float;
 pub use fold::{Across, Dot, Each, Fold, Monoid, SliceReduce};
 pub use map::Map;
+pub use packets::{InOrder, Ordered, Packets};
 pub use scan::{Cumsum, Scan};
 pub use stream::{Lanes, Pairs, Words};
 pub(crate) use zip_with::Term;
-pub use zip_with::{Interleave, ZipWith};
+pub use zip_with::{Interleave, Unzip, ZipWith};
 
+mod along;
 pub mod contract;
 pub mod contramap;
 mod flat_map;
 mod float;
 mod fold;
 mod map;
+mod packets;
 mod scan;
 mod stream;
 mod zip_with;
 
 /// Values of `D` a fetch of `E` takes a packet: 16 where they are two bytes each and lie together.
 #[derive(Clone, Debug)]
-struct Fetched<D, E>(PhantomData<(D, E)>);
+pub struct Fetched<D, E>(PhantomData<(D, E)>);
 
 impl<D: Scalar, E: ConstMapping> AxisName for Fetched<D, E> {
     const NAME: Ident = Ident::new("Fetched");

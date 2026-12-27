@@ -22,7 +22,7 @@ pub enum Monoid {
 }
 
 impl Monoid {
-    const fn within(self) -> IntraSliceReduceOpF32 {
+    pub(super) const fn within(self) -> IntraSliceReduceOpF32 {
         match self {
             Self::Max => IntraSliceReduceOpF32::Max,
             Self::Sum | Self::Mean => IntraSliceReduceOpF32::Add,
@@ -30,7 +30,7 @@ impl Monoid {
         }
     }
 
-    const fn across(self) -> InterSliceReduceOpF32 {
+    pub(super) const fn across(self) -> InterSliceReduceOpF32 {
         match self {
             Self::Max => InterSliceReduceOpF32::Max,
             Self::Sum | Self::Mean => InterSliceReduceOpF32::Add,
@@ -46,10 +46,25 @@ impl Monoid {
         }
     }
 
-    const fn words(self) -> (IntraSliceReduceOpI32, ClipBinaryOpI32) {
+    /// Within a slice, over slices, and onto a seed. A sum saturates.
+    pub(super) const fn words(
+        self,
+    ) -> (
+        IntraSliceReduceOpI32,
+        InterSliceReduceOpI32,
+        ClipBinaryOpI32,
+    ) {
         match self {
-            Self::Max => (IntraSliceReduceOpI32::Max, ClipBinaryOpI32::Max),
-            Self::Sum => (IntraSliceReduceOpI32::AddSat, ClipBinaryOpI32::AddFxpSat),
+            Self::Max => (
+                IntraSliceReduceOpI32::Max,
+                InterSliceReduceOpI32::Max,
+                ClipBinaryOpI32::Max,
+            ),
+            Self::Sum => (
+                IntraSliceReduceOpI32::AddSat,
+                InterSliceReduceOpI32::AddSat,
+                ClipBinaryOpI32::AddFxpSat,
+            ),
             Self::Mean => panic!("an I32 mean is not exact"),
             Self::BitOr => panic!("masks fold under `Each`"),
         }
@@ -65,13 +80,15 @@ impl Monoid {
 ///   hold the result. Both fold onto a seed;
 /// - [`Across`]: an axis whose rows go to a slice each;
 /// - [`Each`]: an axis taken a value at a time, a pass each;
-/// - [`Dot`]: the inner axis of a contraction, which its operands name.
+/// - [`Dot`]: the inner axis of a contraction, which its operands name;
+/// - [`Along`](super::Along), [`Down`](super::Down) and [`Slices`](super::Slices): an axis read in
+///   packets that the fold names.
 ///
 /// `Fold::<{ Monoid::Mean }, Dst, m![Width]>::on(Main, |x| x.square())`
 pub struct Fold<const BY: Monoid, Dst, Over = Dot, Unit = (), F = ()>(
-    Unit,
-    F,
-    PhantomData<fn() -> (Dst, Over)>,
+    pub(super) Unit,
+    pub(super) F,
+    pub(super) PhantomData<fn() -> (Dst, Over)>,
 );
 
 /// Axis `Over`, held over several slices, whose rows `Owner` go to a slice each.
@@ -696,7 +713,7 @@ where
             .vector_narrow_split::<m![{ Row }, Over / 4], m![Over % 4]>()
             .vector_intra_slice_reduce::<Over, Row, m![1 # 4]>(const { BY.words().0 })
             .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(const { BY.words().1 }, seed)
+            .vector_clip(const { BY.words().2 }, seed)
             .vector_final()
             .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
             .commit_trim::<m![{ Row } % 2]>()

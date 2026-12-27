@@ -12,7 +12,14 @@ use crate::tensor::map::ConstMapping;
 /// destination maps an I32 tensor, and any other an FP32 stream of its input.
 ///
 /// `Map::<Dst>::on(Sub, |x| x.rsqrt())`
-pub struct Map<Dst, Unit = (), F = ()>(Unit, F, PhantomData<fn() -> Dst>);
+///
+/// It reads the source in the order of `Dst`'s elements, or in the [`Packets`](super::Packets) of
+/// `Order`.
+pub struct Map<Dst, Order = (), Unit = (), F = ()>(
+    pub(super) Unit,
+    pub(super) F,
+    pub(super) PhantomData<fn() -> (Dst, Order)>,
+);
 
 impl<Out: Float, Chip: M, Cluster: M, Slice: M, Elem: ConstMapping>
     Map<DmTensor<Out, Chip, Cluster, Slice, Elem>>
@@ -20,7 +27,7 @@ impl<Out: Float, Chip: M, Cluster: M, Slice: M, Elem: ConstMapping>
     pub const fn on<const T: Tu, Unit, F, Stage, Stashed>(
         unit: Unit,
         f: F,
-    ) -> Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, Unit, F>
+    ) -> Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, (), Unit, F>
     where
         Unit: TensorUnit<Context = TuContext<T>>,
         F: for<'l> Fn(
@@ -46,7 +53,7 @@ impl<Out: Float, Chip: M, Cluster: M, Slice: M, Elem: ConstMapping>
 
 impl<'a, const T: Tu, In, Out, Chip, Cluster, Slice, Source, Elem, Unit, F, Stage, Stashed>
     Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
-    for Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, Unit, F>
+    for Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, (), Unit, F>
 where
     In: Float,
     Out: Float,
@@ -97,7 +104,7 @@ impl<Chip: M, Cluster: M, Slice: M, Elem: ConstMapping>
     pub const fn on<F, Stage, Stashed>(
         unit: Sub,
         f: F,
-    ) -> Map<VrfTensor<f32, Chip, Cluster, Slice, Elem>, Sub, F>
+    ) -> Map<VrfTensor<f32, Chip, Cluster, Slice, Elem>, (), Sub, F>
     where
         F: for<'l> Fn(
             Lanes<'l, { Tu::Sub }, Narrow, Chip, Cluster, Slice, m![{ Elem } / 4], m![{ Elem } % 4]>,
@@ -122,7 +129,7 @@ impl<Chip: M, Cluster: M, Slice: M, Elem: ConstMapping>
 
 impl<'a, In, Chip, Cluster, Slice, Source, Elem, F, Stage, Stashed>
     Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
-    for Map<VrfTensor<f32, Chip, Cluster, Slice, Elem>, Sub, F>
+    for Map<VrfTensor<f32, Chip, Cluster, Slice, Elem>, (), Sub, F>
 where
     In: Float,
     Chip: M,
@@ -167,7 +174,7 @@ impl<Chip: M, Cluster: M, Slice: M, Elem: M> Map<DmTensor<i32, Chip, Cluster, Sl
     pub const fn on<const T: Tu, Unit, F, Stage, Stashed>(
         unit: Unit,
         f: F,
-    ) -> Map<DmTensor<i32, Chip, Cluster, Slice, Elem>, Unit, (Tags, F)>
+    ) -> Map<DmTensor<i32, Chip, Cluster, Slice, Elem>, (), Unit, (Tags, F)>
     where
         Unit: TensorUnit<Context = TuContext<T>>,
         F: for<'l> Fn(
@@ -195,7 +202,7 @@ impl<Chip: M, Cluster: M, Slice: M, Elem: M> Map<DmTensor<i32, Chip, Cluster, Sl
         unit: Unit,
         comparisons: [Cmp<i32>; 4],
         f: F,
-    ) -> Map<DmTensor<i32, Chip, Cluster, Slice, Elem>, Unit, (Tags, F)>
+    ) -> Map<DmTensor<i32, Chip, Cluster, Slice, Elem>, (), Unit, (Tags, F)>
     where
         Unit: TensorUnit<Context = TuContext<T>>,
         F: for<'l> Fn(
@@ -220,7 +227,7 @@ impl<Chip: M, Cluster: M, Slice: M, Elem: M> Map<DmTensor<i32, Chip, Cluster, Sl
 
 impl<'a, const T: Tu, Chip, Cluster, Slice, Source, Elem, Unit, F, Stage, Stashed>
     Module<DmTensorView<'a, i32, Chip, Cluster, Slice, Source>>
-    for Map<DmTensor<i32, Chip, Cluster, Slice, Elem>, Unit, (Tags, F)>
+    for Map<DmTensor<i32, Chip, Cluster, Slice, Elem>, (), Unit, (Tags, F)>
 where
     Chip: M,
     Cluster: M,
