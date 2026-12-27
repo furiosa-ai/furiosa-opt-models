@@ -120,6 +120,7 @@ class Demand:
     services: dict[tuple[work.Item, ...], tuple[float, ...]]
     trips: int
     outer: int
+    boundary: str | None = None
 
     def bound(self, groups: Sequence[tuple[Candidate, ...]]) -> int:
         totals = [0.0] * (len(work.Engine) + 2)

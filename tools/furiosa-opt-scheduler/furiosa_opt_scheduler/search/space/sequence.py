@@ -9,9 +9,7 @@ from typing import NamedTuple
 
 from ...ir.plan import Kind, Layout
 from ...ir.work import MemorySpace as Mem
-from ...optimization.csp.joint_modulo import Alternative, Joint, Task
-from ...optimization.csp.modulo import TICK, Infeasible, Unresolved, schedule
-from ...structures.cycle import Clock
+from ...optimization.csp.joint_modulo import Alternative, Joint, Launch, Task
 from .legality import Placement
 from .period import Scheduled, cycle_of, dependencies
 from .pipeline import Pipeline
@@ -46,7 +44,6 @@ class Storage(NamedTuple):
 @dataclass(slots=True)
 class Frontier:
     counts: Counter[str] = field(default_factory=Counter)
-    clocks: dict[str, Clock] = field(default_factory=dict)
 
     def sequences(self, groups: list[Rows]) -> Iterator[Rows]:
         labels: dict[str, dict[Binding, int]] = {}
@@ -84,6 +81,7 @@ class Frontier:
         labels: dict[str, dict[Binding, int]] = {}
         edges = dependencies(base) if base.trips > 1 else {}
         owned = {n for row in base.rows for n in row.op.outputs}
+        producers: dict[str, str] = {}
         tasks: list[Task] = []
         for group in groups:
             op = group[0].op
@@ -107,36 +105,35 @@ class Frontier:
                         sizes,
                         fixed,
                         tuple(int(v * repeat * demand.outer * 1e6) for v in service),
+                        sum(s.ps for s in row.commands) if op.phase == "before" else 0,
+                        sum(s.ps - 1 for s in row.commands) if op.phase == "after" else 0,
+                        len(row.commands),
                     )
                 )
             owned.update(op.inputs)
+            tail = tuple(producers[n] for n in op.inputs if n in producers)
             tasks.append(
-                Task(op.id, options, edge.deps if edge else {}, edge.previous if edge else ())
+                Task(op.id, options, edge.deps if edge else {}, edge.previous if edge else (), tail)
             )
+            if edge or (op.phase == "after" and group[0].items and tail):
+                producers.update(dict.fromkeys(op.outputs, op.id))
+            elif op.kind == Kind.VIEW and tail:
+                producers.update(dict.fromkeys(op.outputs, tail[0]))
         joint = Joint(tasks, capacity)
-        periods = (
-            (base.trips - 1) * demand.outer if all(r.op.phase == "body" for r in base.rows) else 0
-        )
+        launch = Launch(base.trips, demand.outer, demand.boundary) if edges else None
         self.counts["models"] += 1
-        while result := joint.solve(ceiling() if ceiling else 1 << 60, periods):
+        while result := joint.solve(ceiling() if ceiling else 1 << 60, launch):
             rows = tuple(g[i] for g, i in zip(groups, result.choice, strict=True))
             pipe = replace(base, rows=rows)
             if edges and (cycle := cycle_of(pipe)):
                 cycle.verify(result.clock)
                 self.counts["cycles"] += 1
-                key = f"{result.clock.ii}:{cycle.model_dump_json()}"
-                if key not in self.clocks:
-                    try:
-                        self.clocks[key] = schedule(
-                            cycle, tick=TICK, period=result.clock.ii // TICK
-                        )
-                    except (Infeasible, Unresolved):
-                        self.clocks[key] = result.clock
-                pipe = replace(pipe, clock=self.clocks[key])
-                if pipe.memory() is None:
-                    pipe = replace(pipe, clock=result.clock)
+                pipe = replace(pipe, clock=result.clock)
             if memory := pipe.memory():
                 yield Scheduled(pipe, memory)
+                if ceiling and result.lower_ps >= ceiling():
+                    self.counts["closed"] += 1
+                    return
             if not joint.exclude(result.choice):
                 break
             self.counts["cuts"] += 1

@@ -161,6 +161,7 @@ def blocks(
             else {},
             counts[loop.axis] * loop.repeat,
             outer,
+            loop.boundary,
         )
         if ceiling and demand.bound(groups) >= ceiling():
             continue
