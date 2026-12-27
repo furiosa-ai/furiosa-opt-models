@@ -16,6 +16,7 @@ use furiosa_opt_std::prelude::*;
 pub use split::{Packed, Split};
 use std::marker::PhantomData;
 
+pub mod asr_window;
 pub mod flash;
 pub mod full;
 pub mod gqa;
