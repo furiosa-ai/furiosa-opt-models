@@ -42,7 +42,8 @@ class Pricing:
             elif item.dtype is Scalar.BF16 and item.fetch_packets and not item.occupies_ve:
                 tail = dpe.broadcast_tail
         completion = Overhead(tail, dpe.launch.tolerance).interval
-        padding = self.pad(item.rows, dpe.mac_rows) if item.rows and item.rows > 0 else 1.0
+        rows = dpe.mac_rows * (dpe.fp8_cols // dpe.bf16_cols if is_fp8 else 1)
+        padding = self.pad(item.rows, rows) if item.rows else 1.0
         body, ft = (item.macs * padding) / rate, item.fetch
         if ft is not None and ft.config == "Broadcast1" and ft.slice0 is not None:
             pkt_b = chip.cluster.switch.packet_bytes
