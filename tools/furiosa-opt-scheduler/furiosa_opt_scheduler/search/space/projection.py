@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from math import gcd, prod
 
+from ...cost.logical import Floor
 from ...ir.graph import Graph
 from ...ir.plan import Collective, Factors, Kind, Layout, Partition, Plan, Tensor, Undecided
 from ...ir.work import MemorySpace as Mem
@@ -13,21 +14,30 @@ __all__ = ["Projection", "project", "splits"]
 
 
 def splits(graph: Graph, point: Factors) -> Iterator[Factors]:
-    yield {}
     if graph.chips == 1 or any(t.space for t in graph.tensors):
+        yield {}
         return
     written = {n for o in graph.ops for n in o.outputs}
     shared = set(graph.axes).intersection(*(t.axes for t in graph.tensors if t.id in written))
-    shared.update(
-        a for op in graph.bind(point).ops for a in op.reduce_axes if a not in graph.carries
-    )
+    plan = graph.bind(point)
+    shared.update(a for op in plan.ops for a in op.reduce_axes if a not in graph.carries)
     if graph.layers:
         shared.difference_update(
             a for t in graph.tensors if t.id in graph.layers.feedback for a in t.axes
         )
-    for axis in sorted(shared):
+    axes = {t.id: t.axes for t in plan.tensors}
+    work_by_axis = {a: 0.0 for a in shared}
+    for op in plan.ops:
+        if op.kind == Kind.CONTRACT:
+            cost = Floor.of(plan.model_copy(update={"ops": (op,)})).array_us
+            for a in shared.intersection(axes[op.inputs[0]].keys() | axes[op.inputs[1]].keys()):
+                work_by_axis[a] += cost
+    for axis in sorted(
+        shared, key=lambda a: (-work_by_axis[a], -sum(a in t.axes for t in graph.tensors), a)
+    ):
         if not graph.extents[axis] % graph.chips:
             yield {axis: graph.chips}
+    yield {}
 
 
 def project(p: Placement, local: Tensor[Undecided], limits: Limits) -> Placement | None:
