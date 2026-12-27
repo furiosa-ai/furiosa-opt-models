@@ -13,7 +13,12 @@ __all__ = ["write_burst", "for_static_trips", "loop_bounds"]
 
 
 def loop_bounds(
-    raw: RawFor, trips: Mapping[int, int], scalars: Mapping[int, int], enclosing: set[int]
+    raw: RawFor,
+    trips: Mapping[int, int],
+    scalars: Mapping[int, int],
+    enclosing: set[int],
+    *,
+    conditional: bool = False,
 ) -> Result[tuple[int, int, Extent | None], str]:
     begin = parse_expr(raw.begin)
     start = begin.value if isinstance(begin, Const) else 0
@@ -28,7 +33,7 @@ def loop_bounds(
         result = eval_expr(expr, scalars)
         if isinstance(result, Ok):
             bound = result.value if extent is not None else max(0, result.value - start)
-        elif result.error.site in enclosing:
+        elif conditional or result.error.site in enclosing:
             deferred = Extent(
                 expr if extent is not None else Binary("Sub", expr, Const(start)), span
             )

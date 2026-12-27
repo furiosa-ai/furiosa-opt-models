@@ -19,7 +19,7 @@ from .access import Layout, Views
 from .arms import loop_bounds
 from .control import Var, parse_expr, scalar_vars
 from .dma import bind_gather
-from .lower import lower_op, lower_op_strict, sram_alloc
+from .lower import lower_op_strict, output_allocation, sram_alloc
 from .meta import RawStatementMeta, extract_origin
 from .program_tree import (
     Phi,
@@ -66,6 +66,7 @@ class Parser:
     choice_vars: dict[int, str] = field(default_factory=dict)
     choices: dict[str, None] = field(default_factory=dict)
     next_id: int = 0
+    branch_depth: int = 0
 
     def choice_of(self, meta: RawStatementMeta | None) -> str | None:
         """Returns and registers the innermost `choice:<name>` scope of a statement."""
@@ -177,7 +178,7 @@ class Parser:
             cmd = gather.value
         target = op.table if tag is vs.VisaOpKind.DMA_SCATTER else op.write_view_target()
         if target is None:
-            return Ok((self.create(cmd, out, lower_op(tag, op, cmd.origin, self.chips).alloc),))
+            return Ok((self.create(cmd, out, output_allocation(op, cmd.origin)),))
         written = rooted(self.roots, (target,))
         if out is not None:
             self.roots[out] = written
@@ -195,7 +196,10 @@ class Parser:
         """Parses a loop, taking runtime trips from the caller's binding for its variable."""
         if raw.variable is not None:
             self.loops.add(raw.variable)
-        if isinstance(bounds := loop_bounds(raw, self.trips, self.scalars, self.enclosing), Err):
+        bounds = loop_bounds(
+            raw, self.trips, self.scalars, self.enclosing, conditional=self.branch_depth > 0
+        )
+        if isinstance(bounds, Err):
             return bounds
         start, trips, deferred = bounds.value
         for raw_bound in (raw.extent, raw.end):
@@ -223,10 +227,12 @@ class Parser:
             self.inputs.update(used)
             if mixed := sorted(self.choice_vars[v] for v in used & self.choice_vars.keys()):
                 return Err(f"branch condition computes on choices {mixed}")
+        self.branch_depth += 1
         if isinstance(yes := self.body(raw.then_branch), Err):
             return yes
         if isinstance(no := self.body(raw.else_branch), Err):
             return no
+        self.branch_depth -= 1
         if isinstance(phis := self.phis(raw.phi_functions), Err):
             return phis
         params = tuple((v, self.extents[v]) for v in sorted(used & self.extents.keys()))

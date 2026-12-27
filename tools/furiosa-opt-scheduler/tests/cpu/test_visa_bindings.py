@@ -73,6 +73,15 @@ def test_dead_deletion() -> None:
     assert totals[0] == totals[1] != Interval.ZERO
 
 
+def test_dead_extent() -> None:
+    read = dma(0, fresh(10), (DRAM, MAIN))
+    nested = loop(3, {"Var": 8}, [read])
+    program = parsed(document([branch({"Var": 5}, ([nested], []))]))
+    result = build_event_graph(program, {}, {5: 0})
+    assert isinstance(result, Ok) and not result.value.events
+    assert isinstance(build_event_graph(program, {}, {5: 1}), Err)
+
+
 def test_trip_ambiguity(tmp_path: Path) -> None:
     """Equal trip counts need not select the same branch or require the same DM."""
     load = stmt({"ScalarFromTensor": {"var": 3, "tensor": 18, "limit": 8}})

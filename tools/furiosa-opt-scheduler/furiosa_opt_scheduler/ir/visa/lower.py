@@ -17,6 +17,7 @@ __all__ = [
     "LoweredOp",
     "lower_op",
     "lower_op_strict",
+    "output_allocation",
     "resolve_dma_engine",
     "sram_alloc",
 ]
@@ -163,7 +164,19 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
             for m in sh.mappings.values():
                 for sym, sz in m.axis_sizes().items():
                     ax_sizes[sym] = max(ax_sizes.get(sym, 0), sz)
-    writes_existing = op.write_view_target() is not None
+    if (
+        tag is not VisaOpKind.LOW_LEVEL_RESHAPE
+        and op.write_view_target() is None
+        and (alloc := output_allocation(op, origin)) is not None
+    ):
+        out_v = op.output_var()
+        defined = DefinedAlloc(out_v, alloc) if out_v is not None else None
+        return LoweredOp(items, alloc, defined, ax_sizes, scratch)
+    return LoweredOp(items, axes=ax_sizes, scratch=scratch)
+
+
+def output_allocation(op: RawTensorOp, origin: str) -> wk.Allocation | None:
+    args = op.args
     out_shape = (
         args.output_shape or args.trf_shape or args.vrf_shape or args.values_shape or args.shape
     )
@@ -173,12 +186,4 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
         or args.vrf_element_type
         or args.element_type
     )
-    if (
-        tag is not VisaOpKind.LOW_LEVEL_RESHAPE
-        and not writes_existing
-        and (alloc := sram_alloc(origin, out_shape, out_dtype)) is not None
-    ):
-        out_v = op.output_var()
-        defined = DefinedAlloc(out_v, alloc) if out_v is not None else None
-        return LoweredOp(items, alloc, defined, ax_sizes, scratch)
-    return LoweredOp(items, axes=ax_sizes, scratch=scratch)
+    return sram_alloc(origin, out_shape, out_dtype)
