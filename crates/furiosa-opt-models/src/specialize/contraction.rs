@@ -72,7 +72,7 @@ struct Measured {
 ///
 /// TODO: replace them by a cost-model rule (row replication bytes, slab loads, routing)
 /// calibrated on their times, and delete the entries it matches within 1%.
-const MEASURED: [Measured; 43] = [
+const MEASURED: [Measured; 47] = [
     // Replicated
     Measured {
         input: 512,
@@ -472,6 +472,31 @@ const MEASURED: [Measured; 43] = [
         derived: Some(201),
     },
     // Chunk
+    // The query, key and value projections of Qwen3-0.6B (1024 inputs) and Qwen3-4B (2560 inputs),
+    // timed by whole calls: a one-row decode call took 50 ms and 58 ms with the derived tilings,
+    // whose slabs of 4 to 16 output rows a slice load slowly, and 7.1 ms and 18 ms with these.
+    Measured {
+        input: 1024,
+        output: 1024,
+        parts: 32,
+        blocks: 8,
+        passes: 1,
+        routing: Chunk,
+        rows: 8,
+        listed: None,
+        derived: None,
+    },
+    Measured {
+        input: 1024,
+        output: 2048,
+        parts: 32,
+        blocks: 8,
+        passes: 1,
+        routing: Chunk,
+        rows: 8,
+        listed: None,
+        derived: None,
+    },
     Measured {
         input: 2048,
         output: 1024,
@@ -493,6 +518,28 @@ const MEASURED: [Measured; 43] = [
         rows: 8,
         listed: Some(52),
         derived: Some(204),
+    },
+    Measured {
+        input: 2560,
+        output: 1024,
+        parts: 16,
+        blocks: 8,
+        passes: 1,
+        routing: Chunk,
+        rows: 8,
+        listed: None,
+        derived: None,
+    },
+    Measured {
+        input: 2560,
+        output: 4096,
+        parts: 16,
+        blocks: 16,
+        passes: 1,
+        routing: Chunk,
+        rows: 8,
+        listed: None,
+        derived: None,
     },
     Measured {
         input: 4096,
