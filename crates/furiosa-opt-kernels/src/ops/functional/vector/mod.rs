@@ -244,41 +244,6 @@ impl<Time: M, Narrow: M, Reduce: AxisName, Rows: M, Slices: M, Outer: M, Inner: 
     }
 }
 
-/// SiLU from a stream narrowed to four lanes: `x * sigmoid(x)` of each FP32 value, `x` held in the
-/// stash. A caller rounds where its input does: FP32 sums once after, a BF16 gate also before.
-pub(crate) trait Silu<
-    'l,
-    const T: Tu,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    const O: stage::VeOrder,
->
-{
-    fn vector_silu(
-        self,
-    ) -> VectorFpTensor<'l, T, f32, Chip, Cluster, Slice, Time, Packet, Spent, O>;
-}
-
-impl<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M, const O: stage::VeOrder>
-    Silu<'l, T, Chip, Cluster, Slice, Time, Packet, O>
-    for VectorNarrowTensor<'l, T, f32, Chip, Cluster, Slice, Time, Packet, Fresh, O>
-{
-    fn vector_silu(
-        self,
-    ) -> VectorFpTensor<'l, T, f32, Chip, Cluster, Slice, Time, Packet, Spent, O> {
-        self.vector_stash()
-            .vector_fp_unary(FpUnaryOp::Sigmoid)
-            .vector_fp_binary_with_mode(
-                FpBinaryOp::MulF(FpMulAlu::Mul0),
-                BinaryArgMode::Mode10,
-                Stash,
-            )
-    }
-}
-
 /// A stream narrowed to four lanes in stage `Stage`, from its FP32 values times their block
 /// scales on.
 pub(crate) type Scaled<'l, const T: Tu, Stage, Chip, Cluster, Slice, Narrow, Half> = VectorTensor<

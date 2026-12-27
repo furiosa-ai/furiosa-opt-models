@@ -67,7 +67,6 @@ type Window<V> = Symbol<Extent<V>>;
 type Slices<V> = m![V % ({ Window<V> }) / ({ Segment<V> }) # 256];
 pub type Elements<V> = m![V / ({ Window<V> }), V % ({ Segment<V> })];
 type Time<V> = m![V / ({ Window<V> }), V % ({ Segment<V> }) / 8];
-type Segments<V> = m![V / ({ Window<V> }), V % ({ Segment<V> }) / 4];
 type Rows<D, V, Chips = Chip> = DmTensor<D, Chips, Cluster, Slices<V>, Elements<V>>;
 type Reduced<D, Chips = Chip> = DmTensor<D, Chips, Cluster, m![1 # 256], m![1 # 8]>;
 
@@ -170,8 +169,6 @@ impl<Rows: AxisName> AxisName for Selection<Rows> {
 type P<Hidden, V> = m![V % ({ PassRows<Hidden, V> })];
 type Index<Hidden, V> = m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })];
 type Lanes<Rows> = m![{ Layout<Rows>::Lanes } # 8];
-type Half<Rows> = m![{ Layout<Rows>::Lanes } # 8 % 4];
-type Times<Rows> = m![{ Groups<Rows> }, { Layout<Rows>::Lanes } # 8 / 4];
 
 /// The rows' lanes, a group a packet.
 type OfRows<Rows> = Packets<Groups<Rows>, Lanes<Rows>>;
