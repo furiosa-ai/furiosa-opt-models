@@ -10,7 +10,7 @@ from typing import NamedTuple
 from ...ir.plan import Kind, Layout
 from ...ir.work import MemorySpace as Mem
 from ...optimization.csp.joint_modulo import Alternative, Joint, Task
-from ...optimization.csp.modulo import TICK, Infeasible, schedule
+from ...optimization.csp.modulo import TICK, Infeasible, Unresolved, schedule
 from ...structures.cycle import Clock
 from .legality import Placement
 from .period import Scheduled, cycle_of, dependencies
@@ -124,13 +124,17 @@ class Frontier:
             if edges and (cycle := cycle_of(pipe)):
                 cycle.verify(result.clock)
                 self.counts["cycles"] += 1
-                key = cycle.model_dump_json()
+                key = f"{result.clock.ii}:{cycle.model_dump_json()}"
                 if key not in self.clocks:
                     try:
-                        self.clocks[key] = schedule(cycle, tick=TICK, period=result.clock.ii // TICK)
-                    except Infeasible:
+                        self.clocks[key] = schedule(
+                            cycle, tick=TICK, period=result.clock.ii // TICK
+                        )
+                    except (Infeasible, Unresolved):
                         self.clocks[key] = result.clock
                 pipe = replace(pipe, clock=self.clocks[key])
+                if pipe.memory() is None:
+                    pipe = replace(pipe, clock=result.clock)
             if memory := pipe.memory():
                 yield Scheduled(pipe, memory)
             if not joint.exclude(result.choice):

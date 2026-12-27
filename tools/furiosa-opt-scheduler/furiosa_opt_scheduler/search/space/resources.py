@@ -78,14 +78,19 @@ class Resources(NamedTuple):
 class Service:
     locks: int
     ps: int
+    lower: int
 
     @classmethod
     def of(cls, item: work.Item, machine: Machine) -> Service:
         locks = ItemProfile.of(item, machine).locks
         if isinstance(item, work.Link):
             locks |= ENG_BIT[item.channel]
-        us = duration(item, MemoryContention.UNCONTENDED, machine).midpoint.microseconds
-        return cls(locks, max(1, round(us * 1e6)))
+        time = duration(item, MemoryContention.UNCONTENDED, machine)
+        return cls(
+            locks,
+            max(1, round(time.midpoint.microseconds * 1e6)),
+            int(time.lower.microseconds * 1e6),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +130,8 @@ class Demand:
                 totals[i] += repeat * min(costs)
 
         def distance(reverse: bool) -> float:
+            if any(r.op.carry for group in groups for r in group):
+                return 0.0
             ready: dict[str, int] = {}
             first: int | None = None
             for group in reversed(groups) if reverse else groups:
@@ -137,7 +144,7 @@ class Demand:
                     for cmd in reversed(row.commands) if reverse else row.commands:
                         if cmd.locks & BIT_VE:
                             first = now if first is None else min(first, now)
-                        now += cmd.ps - 1
+                        now += cmd.lower
                     end = now if end is None else min(now, end)
                 assert end is not None
                 for n in dst:
