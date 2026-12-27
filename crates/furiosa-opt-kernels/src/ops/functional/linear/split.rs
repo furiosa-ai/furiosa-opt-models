@@ -2,7 +2,7 @@
 //! projections of FP32 rows or coefficients through their BF16 high and low parts.
 
 use crate::Module;
-use crate::ops::functional::index::packed::Rows;
+use crate::ops::functional::attention::packed::Rows;
 use crate::ops::functional::linear::Linear;
 use crate::ops::functional::normalization::adaptive::{
     Banded, Feature, Half, Operand, Slices, Strip, Strips, Tile,
@@ -717,7 +717,7 @@ where
         device: &mut Device,
         time: &'x HbmTensor<f32, X, m![R, 1 # 8]>,
     ) -> Self::Output {
-        use crate::ops::functional::pointwise::activation::Silu;
+        use crate::ops::functional::activation::Silu;
         type Each = m![Strip % 32 # 256];
         type Tiles<X> = DmTensor<f32, X, Half, Each, m![Part, Frequency]>;
         let frequencies: &HbmTensor<f32, X, m![Frequency]> = self.frequencies.borrow();
@@ -795,7 +795,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::functional::index::packed::Packed;
+    use crate::ops::functional::attention::packed::Packed;
     use crate::ops::functional::normalization::tests::random;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

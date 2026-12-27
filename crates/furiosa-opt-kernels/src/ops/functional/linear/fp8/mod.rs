@@ -3,9 +3,9 @@
 use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Reduced, Slices};
 use crate::Module;
-use crate::ops::functional::pointwise::cast::convert;
-use crate::ops::functional::scalar;
+use crate::ops::functional::activation::elementwise::cast::convert;
 use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::scalar;
 use crate::ops::primitives::{Contramap, Fold, Monoid, Parts, ZipWith};
 use crate::tensor::memory::Hbm;
 use crate::tensor::parallel::Chip;
@@ -229,9 +229,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::functional::activation::swiglu;
     use crate::ops::functional::attention::geometry;
     use crate::ops::functional::normalization::{RowMajor, Spread, tests::random};
-    use crate::ops::functional::swiglu;
     use crate::tensor::{axis::Sixteen, live::Live};
     use crate::tensor::{live::tests::count, scalar::Value};
     use std::iter;

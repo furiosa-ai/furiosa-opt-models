@@ -11,16 +11,16 @@ use furiosa_opt_kernels::modules::{
     feedforward::glu::Glu,
     transformer::PreNorm,
 };
-use furiosa_opt_kernels::ops::functional::{
-    attention::{
-        self,
-        full::paged::{self, Plan, Tiling, chunks},
-    },
-    index::{gather::Gather, scatter::Scatter, table::FIELDS},
-    normalization::RmsNorm,
-    pointwise::{activation::Silu, add::Add, multiply::Multiply},
-    rotary::{Rotary, Rotation},
-};
+use furiosa_opt_kernels::ops::functional::activation::Silu;
+use furiosa_opt_kernels::ops::functional::activation::elementwise::add::Add;
+use furiosa_opt_kernels::ops::functional::activation::elementwise::multiply::Multiply;
+use furiosa_opt_kernels::ops::functional::attention;
+use furiosa_opt_kernels::ops::functional::attention::full::paged::{self, Plan, Tiling, chunks};
+use furiosa_opt_kernels::ops::functional::attention::table::FIELDS;
+use furiosa_opt_kernels::ops::functional::embedding::gather::Gather;
+use furiosa_opt_kernels::ops::functional::embedding::scatter::Scatter;
+use furiosa_opt_kernels::ops::functional::normalization::RmsNorm;
+use furiosa_opt_kernels::ops::functional::rotary::{Rotary, Rotation};
 use furiosa_opt_kernels::tensor::{
     Weight,
     cache::{Block, Blocks},

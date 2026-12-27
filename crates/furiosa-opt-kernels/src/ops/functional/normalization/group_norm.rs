@@ -1,7 +1,7 @@
 //! Normalization of each channel group over its channels and spatial extent.
 
 use crate::Module;
-use crate::ops::functional::image::Image;
+use crate::ops::functional::convolution::image::Image;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

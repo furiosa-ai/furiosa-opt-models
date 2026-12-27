@@ -22,13 +22,16 @@ pub mod gqa;
 pub mod latent;
 pub mod mask;
 mod output;
+pub mod packed;
 mod producer;
+pub mod sequence;
 pub mod single;
 mod softmax {
     pub(super) mod merge;
 }
 mod split;
 mod strategy;
+pub mod table;
 
 /// Scaled dot-product attention `softmax(scale * QK^T) V` over the keys each query sees, query
 /// heads grouped over key/value heads, a decode's history attended as `STRATEGY` says.

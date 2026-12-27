@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::Module;
-use crate::ops::functional::index::table::FIELDS;
+use crate::ops::functional::attention::table::FIELDS;
 use std::{io, iter};
 
 pub(super) use super::wide::{Column, ColumnSlices};

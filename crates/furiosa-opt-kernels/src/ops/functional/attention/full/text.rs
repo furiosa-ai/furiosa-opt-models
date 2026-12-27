@@ -3,7 +3,7 @@
 use super::{Copy, Rows, Text};
 use crate::Module;
 use crate::ops::functional::attention::flash::{self, HeadPairs, Rows as TileRows};
-use crate::ops::functional::index::packed::Span;
+use crate::ops::functional::attention::packed::Span;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 

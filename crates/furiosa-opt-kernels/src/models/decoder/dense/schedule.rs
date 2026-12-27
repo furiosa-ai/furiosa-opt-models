@@ -31,17 +31,17 @@ use super::{
 };
 use crate::Module;
 use crate::models::decoder::catalog::{Head, KvHeads};
-use crate::ops::{
-    functional::{
-        attention::{self, full::paged},
-        index::{gather::Gather, scatter::Scatter},
-        normalization::RmsNorm,
-        pointwise::{Convert, SwiGlu, add::Add},
-        rotary::Rotary,
-        transfer::Transfer,
-    },
-    primitives::method::{Direct, Sub, Target, Tdma},
-};
+use crate::ops::functional::activation::SwiGlu;
+use crate::ops::functional::activation::elementwise::Convert;
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::attention;
+use crate::ops::functional::attention::full::paged;
+use crate::ops::functional::embedding::gather::Gather;
+use crate::ops::functional::embedding::scatter::Scatter;
+use crate::ops::functional::normalization::RmsNorm;
+use crate::ops::functional::rotary::Rotary;
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub, Target, Tdma};
 use crate::tensor::{cache::Layer as Slot, parallel::Chip, scalar::F32};
 
 mod rows;
@@ -61,8 +61,8 @@ mod many {
 
 axes![Rows8 = 8, Rows16 = 16];
 
-type Move<Dst> = Transfer<Dst, Tdma>;
-type Fill<Dst> = Transfer<Dst, Direct<Sub>>;
+type Move<Dst> = Contramap<Dst, Tdma>;
+type Fill<Dst> = Contramap<Dst, Direct<Sub>>;
 type HiddenNorm = RmsNorm<Hidden, EPSILON, Chip, ()>;
 
 /// A layer's projections, in the order a launch holds what restoring their weights reads.

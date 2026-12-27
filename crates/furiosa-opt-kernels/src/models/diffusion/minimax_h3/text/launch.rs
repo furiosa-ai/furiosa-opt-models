@@ -4,15 +4,11 @@ use super::super::packing::DEFAULT_MAX_TEXT;
 use super::{self as text, Head};
 use crate::Module;
 use crate::modules::attention;
-use crate::ops::functional::{
-    attention::gqa::causal,
-    embedding::Ids,
-    index::{
-        panels::{self, Count},
-        scatter::Store,
-    },
-    rotary::Rotation,
-};
+use crate::ops::functional::attention::gqa::causal;
+use crate::ops::functional::embedding::Ids;
+use crate::ops::functional::embedding::scatter::Store;
+use crate::ops::functional::linear::panels::{self, Count};
+use crate::ops::functional::rotary::Rotation;
 use crate::tensor::{
     live::{BlockPrefix, Live},
     memory::Hbm,

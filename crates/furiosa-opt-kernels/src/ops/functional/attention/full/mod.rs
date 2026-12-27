@@ -2,10 +2,10 @@
 
 use super::{Flash, Rows, Scale, Strategy, flash};
 use crate::Module;
-use crate::ops::functional::collective::Pieces;
-use crate::ops::functional::index::gather::RowStorage;
-use crate::ops::functional::index::packed;
-use crate::ops::functional::index::table::{KeyValue, Read};
+use crate::ops::functional::attention::packed;
+use crate::ops::functional::attention::table::{KeyValue, Read};
+use crate::ops::functional::embedding::gather::RowStorage;
+use crate::ops::functional::linear::collective::Pieces;
 use crate::ops::functional::linear::{self, Linear};
 use crate::ops::functional::normalization;
 use crate::ops::functional::rotary::{self, Rotary};
@@ -606,7 +606,7 @@ impl<
         ),
     ) -> Self::Output {
         use super::flash::{self, HeadPairs, Rows as TileRows};
-        use crate::ops::functional::index::packed::Span;
+        use crate::ops::functional::attention::packed::Span;
         const {
             assert!(
                 Heads::SIZE == 2 * HeadPairs::<W>::SIZE,
@@ -2650,8 +2650,8 @@ mod envelope_tests {
 
     use crate::Module;
     use crate::ops::functional::attention::flash::{Head, KeyCount, Span, Visible};
+    use crate::ops::functional::attention::packed;
     use crate::ops::functional::attention::{Attention, Flash, Strategy};
-    use crate::ops::functional::index::packed;
     use crate::tensor::parallel::Shard;
     use crate::tensor::scalar::F32;
     use furiosa_opt_std::prelude::*;

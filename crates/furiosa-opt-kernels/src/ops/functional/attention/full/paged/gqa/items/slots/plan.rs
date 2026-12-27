@@ -1,7 +1,7 @@
 //! Host planner for the slot domain: assigns each row a persistent slot spanning `2^d` columns.
 
 use super::*;
-use crate::ops::functional::index::table::{CACHED, FIELDS, LEN, START, TABLE};
+use crate::ops::functional::attention::table::{CACHED, FIELDS, LEN, START, TABLE};
 use crate::tensor::cache::Blocks;
 
 pub(in super::super) const ARRAYS: usize = 9;

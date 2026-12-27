@@ -1,6 +1,6 @@
 use super::{Attention, Chip, KeyValue, Strategy, TileGroups};
 use crate::Module;
-use crate::ops::functional::index::table::{BlockCounts, BlockIndex};
+use crate::ops::functional::attention::table::{BlockCounts, BlockIndex};
 use crate::ops::functional::linear;
 use crate::ops::primitives::method::Sub;
 use crate::ops::primitives::{Contramap, Ring};
@@ -516,10 +516,10 @@ mod tests {
     use super::shard::Partition;
     use super::{Cache, Chip, KeyValue, Live, Paged, Windowed};
     use crate::ops::functional::attention::geometry::QueryGroups;
+    use crate::ops::functional::attention::table::BlockCounts;
+    use crate::ops::functional::attention::table::block_counts;
+    use crate::ops::functional::attention::table::{BlockIndex, PADDING_BIAS, TEST_TOKENS};
     use crate::ops::functional::attention::tests::{Blocks, Chunks, Head, KvHeads};
-    use crate::ops::functional::index::table::BlockCounts;
-    use crate::ops::functional::index::table::block_counts;
-    use crate::ops::functional::index::table::{BlockIndex, PADDING_BIAS, TEST_TOKENS};
     use crate::ops::functional::normalization::tests::random;
     use crate::tensor::axis::Rows;
     use crate::tensor::axis::{Eight, Single, Sixteen};

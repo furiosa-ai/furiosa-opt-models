@@ -2,24 +2,22 @@
 use super::{AXES, Head, Width};
 use crate::Module;
 use crate::models::ScalarTensor;
+use crate::models::diffusion::autoencoder;
 use crate::models::diffusion::flux::FluxPipeline;
-use crate::ops::functional::index::sequence::Sum;
-use crate::ops::functional::index::table::Offset;
-use crate::ops::functional::rotary::Axial;
-use crate::{
-    models::{diffusion::autoencoder, encoder::clip, encoder_decoder::t5},
-    modules::diffusion::{self, flow_match},
-    ops::functional::{
-        convolution::Double,
-        image::{ChannelFirst, Grid, Image, Pack, Rows, Unpatch, Vector},
-        pointwise::{
-            activation::NewGelu,
-            guidance,
-            multiply::Scale,
-            rescale::{Denormalize, Rescale},
-        },
-    },
+use crate::models::encoder::clip;
+use crate::models::encoder_decoder::t5;
+use crate::modules::diffusion::{self, flow_match};
+use crate::ops::functional::activation::NewGelu;
+use crate::ops::functional::activation::elementwise::guidance;
+use crate::ops::functional::activation::elementwise::multiply::Scale;
+use crate::ops::functional::activation::elementwise::rescale::{Denormalize, Rescale};
+use crate::ops::functional::attention::sequence::Sum;
+use crate::ops::functional::attention::table::Offset;
+use crate::ops::functional::convolution::Double;
+use crate::ops::functional::convolution::image::{
+    ChannelFirst, Grid, Image, Pack, Rows, Unpatch, Vector,
 };
+use crate::ops::functional::rotary::Axial;
 use encode::rotary;
 use furiosa_opt_std::prelude::*;
 

@@ -11,7 +11,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::modules::generic::{Branch, Interleave};
 use crate::modules::{language, multimodal, residual, transformer};
-use crate::ops::functional::pointwise::activation::Tanh;
+use crate::ops::functional::activation::Tanh;
 pub use text::Model;
 
 pub mod text;

@@ -10,7 +10,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use furiosa_opt_kernels::ops::linear::{Affine, Linear};
+use furiosa_opt_kernels::ops::functional::linear::{Affine, Linear};
 use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;

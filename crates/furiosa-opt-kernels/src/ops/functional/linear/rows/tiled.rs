@@ -16,7 +16,7 @@ use super::{
     B, Blocked, Bs, Cluster, Hr, InDm, Lines, Np, Offset, Parts, Passes, Register, Result,
     Rounding, RowBlock, Rows, Sink, Source,
 };
-use crate::ops::functional::collective::{Owners, Pieces, TileRows, Tiled};
+use crate::ops::functional::linear::collective::{Owners, Pieces, TileRows, Tiled};
 use furiosa_opt_std::prelude::*;
 
 /// A whole HBM write unit, in bytes.
@@ -33,7 +33,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chip
 where
     W: Slab<I, O, R, Chips>,
 {
-    /// Every pass over rows that arrive [`InTiles`](crate::ops::functional::collective::InTiles), the
+    /// Every pass over rows that arrive [`InTiles`](crate::ops::functional::linear::collective::InTiles), the
     /// pass's slab landed once: the first tile's `HEAD` rows of each part, one block a part's slot,
     /// then each whole tile's blocks, each block into its own rows of `output`. A tile's first
     /// landing waits for its transfer alone, under the last contraction of the tile before it.

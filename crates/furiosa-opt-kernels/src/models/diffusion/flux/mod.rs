@@ -8,19 +8,14 @@ use crate::models::ScalarTensor;
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::{attention, diffusion, feedforward};
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::activation::{NewGelu, Silu};
 use crate::ops::functional::attention::Attention;
-use crate::ops::functional::image::{self, Rows};
-use crate::ops::functional::{
-    attention::full,
-    index::sequence,
-    linear::Coefficients,
-    pointwise::{
-        activation::{NewGelu, Silu},
-        add::Add,
-        gated,
-    },
-    rotary,
-};
+use crate::ops::functional::attention::{full, sequence};
+use crate::ops::functional::convolution::image::{self, Rows};
+use crate::ops::functional::linear::Coefficients;
+use crate::ops::functional::normalization::adaptive::gated;
+use crate::ops::functional::rotary;
 use furiosa_opt_std::prelude::*;
 use pipeline::encode;
 use std::marker::PhantomData;

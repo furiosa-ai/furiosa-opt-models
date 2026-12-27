@@ -17,13 +17,18 @@ pub use rows::panels::Blocked;
 pub(crate) use rows::{LiveProjection, Projection};
 
 pub mod affine;
+pub mod argmax;
+pub mod axis;
+pub mod collective;
 mod decode;
 pub(crate) mod experts;
 pub mod fp8;
 pub mod grouped;
 pub(crate) mod kernel;
+pub mod lora;
 pub mod modulation;
 pub mod nvfp4;
+pub mod panels;
 mod projection;
 mod quantize;
 pub mod restore;
@@ -33,6 +38,7 @@ pub mod sharded;
 pub mod split;
 pub(crate) mod stream;
 pub(crate) mod tiling;
+pub(crate) mod vector;
 
 /// Multiply BF16 input rows by retained [Out, In] coefficients transposed: its checkpoint's
 /// `weight`, held as `T`, a weight form or the ordinary HBM tensor, owned or borrowed.

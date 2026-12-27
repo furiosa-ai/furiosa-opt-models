@@ -19,12 +19,16 @@ use crate::modules::feedforward::glu::Glu;
 use crate::modules::generic::Named;
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
+use crate::ops::functional::activation::Silu;
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::activation::elementwise::multiply::Multiply;
 use crate::ops::functional::attention::full;
-use crate::ops::functional::index::{gather::Gather, scatter::Scatter};
+use crate::ops::functional::embedding::Embedding;
+use crate::ops::functional::embedding::gather::Gather;
+use crate::ops::functional::embedding::scatter::Scatter;
 use crate::ops::functional::linear::nvfp4::tiled;
-use crate::ops::functional::pointwise::{activation::Silu, multiply::Multiply};
+use crate::ops::functional::normalization::RmsNorm;
 use crate::ops::functional::rotary::Rotary;
-use crate::ops::functional::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
 use crate::tensor::{
     Weight,
     memory::{Hbm, Layered, Memory, StackedMemory},

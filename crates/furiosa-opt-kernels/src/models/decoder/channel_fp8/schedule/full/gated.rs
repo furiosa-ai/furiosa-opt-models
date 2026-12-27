@@ -13,18 +13,13 @@ use super::super::super::{
 use super::super::{map::*, tiled::pair::MiddleHbm, whole::tile::*};
 use super::wave::*;
 use crate::Module;
-use crate::ops::{
-    functional::{
-        linear::{
-            dot::{Contract, Descale},
-            scale::{Encode, Magnitude, Scale},
-        },
-        pointwise::SwiGlu,
-        reduction::Max,
-        transfer::{ClusterSwap, Transfer},
-    },
-    primitives::method::{Direct, Main, Sub, Switch, Target},
-};
+use crate::ops::functional::activation::SwiGlu;
+use crate::ops::functional::linear::axis::Max;
+use crate::ops::functional::linear::dot::{Contract, Descale};
+use crate::ops::functional::linear::scale::{Encode, Magnitude, Scale};
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::contramap::ClusterSwap;
+use crate::ops::primitives::method::{Direct, Main, Sub, Switch, Target};
 use crate::tensor::{
     memory::{Hbm, Layered},
     parallel::Chip,
@@ -195,7 +190,8 @@ impl
             let max = Spread::<RowMax<ClInter, GroupS>>::new().forward(device, &max);
             let max = Max::<Intermediate, RowMax<ClInter, m![8]>, Direct<Sub>>::new()
                 .forward(device, &max);
-            let peer = Transfer::<RowMax<ClInter, m![8]>, ClusterSwap>::new().forward(device, &max);
+            let peer =
+                Contramap::<RowMax<ClInter, m![8]>, ClusterSwap>::new().forward(device, &max);
             let max = Max::<Intermediate, RowMax<ClRep, m![8]>, Direct<Sub>>::new()
                 .forward(device, (&max, &peer));
             let scales =

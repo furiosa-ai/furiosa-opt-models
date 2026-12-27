@@ -9,18 +9,18 @@
 use super::mamba::{Body, CastEmbedding, Geometry, Head, ResidualBranch};
 use crate::Module;
 use crate::models::ScalarTensor;
+use crate::modules::recurrent::SelectiveScan;
 use crate::modules::recurrent::{Channels, Convolution, History, Projected, Projection};
 use crate::modules::recurrent::{GateFirst, RmsNormGated};
 use crate::modules::{language, recurrent, residual};
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::activation::elementwise::clamp::Clamp;
+use crate::ops::functional::activation::softplus::Softplus;
 use crate::ops::functional::attention::geometry;
+use crate::ops::functional::embedding::Lookup;
+use crate::ops::functional::linear::Affine;
+use crate::ops::functional::normalization::Rms;
 use crate::ops::functional::normalization::RmsNorm;
-use crate::ops::functional::{
-    embedding::Lookup,
-    linear::Affine,
-    normalization::Rms,
-    pointwise::{add::Add, clamp::Clamp, softplus::Softplus},
-    recurrent::SelectiveScan,
-};
 use crate::tensor::Weight;
 use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;

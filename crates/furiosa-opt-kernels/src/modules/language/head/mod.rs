@@ -3,14 +3,14 @@
 pub use readout::Selected;
 
 use crate::Module;
-use crate::ops::functional::index::gather::{self, Rows};
-use crate::ops::functional::index::scatter::Store;
+use crate::ops::functional::embedding::gather::{self, Rows};
+use crate::ops::functional::embedding::scatter::Store;
 use crate::ops::functional::linear::affine::{self};
+use crate::ops::functional::linear::argmax::{self, Argmax};
 use crate::ops::functional::linear::stream::{Columns, ToDm};
 use crate::ops::functional::linear::{Affine, Biased};
 use crate::ops::functional::normalization::span::Span;
 use crate::ops::functional::normalization::{Blocked, Spread};
-use crate::ops::functional::reduction::{self, Argmax};
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::{axis::Tile, parallel::Chip};
@@ -293,9 +293,9 @@ where
 
 /// Each row's token; every row of the envelope is projected.
 impl<H: AxisName, V: AxisName, R: AxisName> Module<&Spread<H, R>> for InDm<'_, H, V> {
-    type Output = reduction::Selected<R>;
+    type Output = argmax::Selected<R>;
 
-    fn forward(&self, device: &mut Device, input: &Spread<H, R>) -> reduction::Selected<R> {
+    fn forward(&self, device: &mut Device, input: &Spread<H, R>) -> argmax::Selected<R> {
         let mut candidates = self.argmax.candidates::<R>();
         self.head.forward(&mut *device, (input, &mut candidates));
         self.argmax.forward(device, candidates)

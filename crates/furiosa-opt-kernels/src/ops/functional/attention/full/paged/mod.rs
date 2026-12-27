@@ -13,8 +13,8 @@
 use crate::Module;
 use crate::ops::functional::attention;
 use crate::ops::functional::attention::gqa::Attended;
-use crate::ops::functional::index::gather::Gather;
-use crate::ops::functional::index::table::FIELDS;
+use crate::ops::functional::attention::table::FIELDS;
+use crate::ops::functional::embedding::gather::Gather;
 use crate::tensor::cache::{Blocks, Layer};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
@@ -34,7 +34,7 @@ pub mod causal;
 pub mod chunks;
 mod gqa {
     use super::*;
-    use crate::ops::functional::index::gather::{Gather, Prefix, Read};
+    use crate::ops::functional::embedding::gather::{Gather, Prefix, Read};
     use crate::tensor::cache::Block;
     use crate::tensor::cache::KeyValue;
 
@@ -435,8 +435,8 @@ impl<
 mod tests {
     use super::*;
     use crate::ops::functional::attention::gqa::{Cache, Pages};
+    use crate::ops::functional::attention::table::{BlockIndex, PADDING_BIAS};
     use crate::ops::functional::attention::{Attention, HISTORY_WAVES, Heads, Strategy, WAVES};
-    use crate::ops::functional::index::table::{BlockIndex, PADDING_BIAS};
     use crate::tensor::axis::Rows;
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::live::tests::count;

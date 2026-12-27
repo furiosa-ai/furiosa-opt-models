@@ -19,7 +19,7 @@
 //!   Banded reduces the input channels into one output channel; depthwise filters each channel
 //!   alone with one filter, the channels passing through the packet.
 use crate::Module;
-use crate::ops::functional::image::{self, Grid, Image};
+use crate::ops::functional::convolution::image::{Grid, Image};
 use crate::ops::functional::linear;
 use crate::tensor::Weight;
 use crate::tensor::axis::Single;
@@ -32,6 +32,7 @@ use tiling::{Group, Narrow, Outputs, Slabs, Strategy};
 
 pub mod activation;
 pub mod frames;
+pub mod image;
 pub mod input;
 pub mod output;
 pub mod residual;

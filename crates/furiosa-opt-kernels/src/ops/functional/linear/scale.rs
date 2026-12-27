@@ -1,7 +1,7 @@
 //! Explicit quantization leaves (`Magnitude`, `Scale`, `Encode`) with format-pinned scale laws.
 
 use crate::Module;
-use crate::ops::functional::pointwise::cast::Finite;
+use crate::ops::functional::activation::elementwise::cast::Finite;
 use crate::ops::primitives::ZipWith;
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::tensor::map::{AxisFactor, ConstMapping};

@@ -8,7 +8,7 @@ use crate::registry::ErasedEncoder;
 use crate::tensor::{Delta, Dtype, Lazy, Staged, Tensor, alias, device};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::vision_language::media as encoder_model;
-use furiosa_opt_kernels::ops::index::copy;
+use furiosa_opt_kernels::ops::primitives::copy::copy;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;

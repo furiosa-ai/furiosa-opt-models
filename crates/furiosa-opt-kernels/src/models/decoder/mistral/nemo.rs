@@ -5,26 +5,28 @@ use super::{
     Vocabulary,
 };
 use crate::Module;
+use crate::ops::functional::activation::SwiGlu;
+use crate::ops::functional::activation::elementwise::AccumulateTile;
+use crate::ops::functional::activation::elementwise::add::Add;
 use crate::ops::functional::attention::full::paged::causal::{
     self, CausalChunkPages, LandPositions, LoadHeads, ShareHeads, resident, streamed,
 };
-use crate::ops::{
-    functional::{
-        attention::full::paged::{
-            Items, ItemsShape, LayerPool, PagedItems, ReadItemsShape, Records, Waves, WideTime128,
-        },
-        index::scatter::Scatter,
-        linear::{dot::Contract, scale::Encode},
-        normalization::moments::{InvNorm, SquareSum},
-        pointwise::{AccumulateTile, SwiGlu, add::Add},
-        rotary::turn::{LoadFirstTurns, LoadTurns, StoreCluster, StoreQueries, Turn},
-        transfer::{
-            AllGather, ChipShard, Halves, InnerTile, LandHalves, LandTile, LeadingAxis, LoadTile,
-            Peer, SendHalves, SplitHalves, StageTile, StoreTile, Swap2, Transfer,
-        },
-    },
-    primitives::method::{Direct, Main, Sub, Target, Tdma},
+use crate::ops::functional::attention::full::paged::{
+    Items, ItemsShape, LayerPool, PagedItems, ReadItemsShape, Records, Waves, WideTime128,
 };
+use crate::ops::functional::embedding::scatter::Scatter;
+use crate::ops::functional::linear::dot::Contract;
+use crate::ops::functional::linear::scale::Encode;
+use crate::ops::functional::normalization::moments::{InvNorm, SquareSum};
+use crate::ops::functional::rotary::turn::{
+    LoadFirstTurns, LoadTurns, StoreCluster, StoreQueries, Turn,
+};
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::contramap::{
+    AllGather, ChipShard, Halves, InnerTile, LandHalves, LandTile, LeadingAxis, LoadTile, Peer,
+    SendHalves, SplitHalves, StageTile, StoreTile, Swap2,
+};
+use crate::ops::primitives::method::{Direct, Main, Sub, Target, Tdma};
 use crate::tensor::{
     cache::{Blocks, Layer},
     map::ConstMapping,
@@ -725,25 +727,25 @@ pub fn pack_slab(
 /// Moves tensors by `Tdma` into the layout the caller names or infers.
 fn dma<Dst, Args>(device: &mut Device, args: Args) -> Dst
 where
-    Transfer<Dst, Tdma>: Module<Args, Output = Dst>,
+    Contramap<Dst, Tdma>: Module<Args, Output = Dst>,
 {
-    Transfer::<Dst, Tdma>::new().forward(device, args)
+    Contramap::<Dst, Tdma>::new().forward(device, args)
 }
 
 /// Writes every chip's part of a tensor to all chips.
 fn gather<Dst, Args>(device: &mut Device, args: Args) -> Dst
 where
-    Transfer<Dst, AllGather<Tdma>>: Module<Args, Output = Dst>,
+    Contramap<Dst, AllGather<Tdma>>: Module<Args, Output = Dst>,
 {
-    Transfer::<Dst, AllGather<Tdma>>::new().forward(device, args)
+    Contramap::<Dst, AllGather<Tdma>>::new().forward(device, args)
 }
 
 /// Fills a register file from DM on `Sub`.
 fn register<Dst, Args>(device: &mut Device, args: Args) -> Dst
 where
-    Transfer<Dst, Direct<Sub>>: Module<Args, Output = Dst>,
+    Contramap<Dst, Direct<Sub>>: Module<Args, Output = Dst>,
 {
-    Transfer::<Dst, Direct<Sub>>::new().forward(device, args)
+    Contramap::<Dst, Direct<Sub>>::new().forward(device, args)
 }
 
 fn local_sq_tile<T: TileSpec>(device: &mut Device, res: &NormDmT<bf16, T>) -> RedDmT<T> {

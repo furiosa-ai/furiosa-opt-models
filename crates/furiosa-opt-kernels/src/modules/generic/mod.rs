@@ -1,6 +1,7 @@
 //! Generic module wrappers: they route operands and outputs between child modules and hold no
 //! model constants.
 
+pub use crate::module::Either;
 pub(crate) use interleave::Order;
 pub use interleave::{Branch, Interleave};
 pub(crate) use layers::Collection;
@@ -11,15 +12,6 @@ use furiosa_opt_std::prelude::{Device, DeviceSend, Topology};
 
 mod interleave;
 mod layers;
-
-/// A choice of value or module; a module choice is fixed when its parameters load.
-#[derive(Clone)]
-pub enum Either<A, B> {
-    /// Selects the first alternative.
-    Left(A),
-    /// Selects the second alternative.
-    Right(B),
-}
 
 /// `M` under the checkpoint and tree segment `NAME`; it computes and launches as `M`.
 #[derive(Clone, DeviceSend)]

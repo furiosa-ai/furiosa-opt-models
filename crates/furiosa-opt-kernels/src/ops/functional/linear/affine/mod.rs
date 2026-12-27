@@ -1,7 +1,7 @@
 //! Rows times transposed projection weights, with an optional per-output bias.
 
 use crate::Module;
-use crate::ops::functional::index::gather;
+use crate::ops::functional::embedding::gather;
 use crate::ops::functional::normalization;
 use crate::ops::functional::normalization::{Cluster, FeatureSlices};
 use crate::ops::primitives::method::{Direct, Main, Sub};
@@ -246,7 +246,7 @@ impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BI
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::functional::index::gather::{RowStorage, Rows};
+    use crate::ops::functional::embedding::gather::{RowStorage, Rows};
     use crate::tensor::axis::SixtyFour;
     use crate::tensor::memory::{alias, blocks};
     use crate::tests::DEVICE;

@@ -3,7 +3,7 @@
 //! layer of its own: its weight's mapping holds each chip's columns.
 
 use crate::Module;
-use crate::ops::functional::collective::{AllGather, AllReduce, Exchange, InTiles, Whole};
+use crate::ops::functional::linear::collective::{AllGather, AllReduce, Exchange, InTiles, Whole};
 use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

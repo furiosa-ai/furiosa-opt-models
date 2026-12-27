@@ -5,7 +5,7 @@ use super::{Plan, Rows};
 use crate::Error;
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::decoder::{FIELDS, History};
-use furiosa_opt_kernels::ops::index::copy;
+use furiosa_opt_kernels::ops::primitives::copy::copy;
 use furiosa_opt_kernels::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Cow, ops::Range};

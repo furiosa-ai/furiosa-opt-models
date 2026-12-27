@@ -11,17 +11,17 @@ pub use crate::models::Ids;
 use crate::models::ScalarTensor;
 use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::recurrent::Gate;
+use crate::modules::recurrent::SelectiveScan;
 use crate::modules::recurrent::{Convolution, Projection};
 use crate::modules::{language, recurrent, residual};
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::activation::elementwise::cast::Convert as Cast;
+use crate::ops::functional::activation::softplus::Softplus;
 use crate::ops::functional::attention::geometry;
+use crate::ops::functional::embedding::Lookup;
+use crate::ops::functional::linear::Affine;
+use crate::ops::functional::normalization::Rms;
 use crate::ops::functional::normalization::RmsNorm;
-use crate::ops::functional::{
-    embedding::Lookup,
-    linear::Affine,
-    normalization::Rms,
-    pointwise::{add::Add, cast::Convert as Cast, softplus::Softplus},
-    recurrent::SelectiveScan,
-};
 use crate::tensor::Weight;
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;

@@ -3841,5 +3841,5 @@ pub type BagelPipeline<Understanding, Encode, Prepare, Denoiser, Guidance, Updat
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py`.
 /// Separate mode inputs exclude unsupported sound+action and sound+transfer combinations.
 /// Shared encoder/transformer parameters may be borrowed by these independently callable functions.
-pub type Cosmos3OmniPipeline<Visual, Sound, Action, Transfer> =
-    (Visual, (Sound, (Action, Transfer)));
+pub type Cosmos3OmniPipeline<Visual, Sound, Action, Contramap> =
+    (Visual, (Sound, (Action, Contramap)));

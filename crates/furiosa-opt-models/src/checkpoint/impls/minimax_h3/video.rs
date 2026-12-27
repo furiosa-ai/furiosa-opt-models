@@ -18,9 +18,9 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     VideoEmbedding, VideoLayer,
 };
 use furiosa_opt_kernels::modules::attention;
-use furiosa_opt_kernels::ops::linear::{Affine, PerHead};
-use furiosa_opt_kernels::ops::normalization::LayerNorm;
-use furiosa_opt_kernels::ops::rotary::Rotary;
+use furiosa_opt_kernels::ops::functional::linear::{Affine, PerHead};
+use furiosa_opt_kernels::ops::functional::normalization::LayerNorm;
+use furiosa_opt_kernels::ops::functional::rotary::Rotary;
 use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;

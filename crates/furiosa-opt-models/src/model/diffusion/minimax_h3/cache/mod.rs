@@ -158,12 +158,17 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Workspace<
             hidden,
             probe,
             time: TimeBuffer::allocate(device)?,
-            totals: (
-                furiosa_opt_kernels::ops::pointwise::sum::Total::<Chips>::alloc(device)
+            totals:
+                (
+                    furiosa_opt_kernels::ops::functional::activation::elementwise::sum::Total::<
+                        Chips,
+                    >::alloc(device)
                     .map_err(Error::device("denoiser"))?,
-                furiosa_opt_kernels::ops::pointwise::sum::Total::<Chips>::alloc(device)
+                    furiosa_opt_kernels::ops::functional::activation::elementwise::sum::Total::<
+                        Chips,
+                    >::alloc(device)
                     .map_err(Error::device("denoiser"))?,
-            ),
+                ),
             velocities: (
                 denoiser::Video::<V>::alloc(device)
                     .map_err(Error::device("denoiser"))?

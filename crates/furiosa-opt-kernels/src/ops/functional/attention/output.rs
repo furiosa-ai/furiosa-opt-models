@@ -1,8 +1,8 @@
 use super::{geometry, gqa};
 use crate::Module;
+use crate::ops::functional::linear::vector;
 use crate::ops::functional::linear::{self, Groups, Linear};
 use crate::ops::functional::normalization::{self, Spread};
-use crate::ops::functional::vector;
 use crate::tensor::axis::{self, Lanes};
 use crate::tensor::live::Live;
 use crate::tensor::mapping::RowGroups as Layout;

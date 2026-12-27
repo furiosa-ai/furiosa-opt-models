@@ -3,13 +3,12 @@ use super::{NormalizedEncoder, Unpositioned};
 use crate::Module;
 pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::{attention, feedforward, language, transformer};
+use crate::ops::functional::activation::QuickGelu;
+use crate::ops::functional::activation::elementwise::add::Add;
 use crate::ops::functional::attention::Attention;
-use crate::ops::functional::{
-    embedding::Lookup,
-    linear::Coefficients,
-    normalization::LayerNorm,
-    pointwise::{activation::QuickGelu, add::Add},
-};
+use crate::ops::functional::embedding::Lookup;
+use crate::ops::functional::linear::Coefficients;
+use crate::ops::functional::normalization::LayerNorm;
 use crate::tensor::axis::Single;
 use furiosa_opt_std::prelude::*;
 pub use pool::Pool;

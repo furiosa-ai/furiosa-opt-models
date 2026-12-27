@@ -5,17 +5,17 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use furiosa_opt_kernels::ops::attention::full::{
+use furiosa_opt_kernels::ops::functional::attention::full::{
     HeadNorm, Joined as FullJoined, Joint, Projection, QkvSource, UnitDivision, head,
 };
-use furiosa_opt_kernels::ops::attention::gqa::causal::Causal;
-use furiosa_opt_kernels::ops::attention::{Attention, Flash, Packed, Split, Strategy};
-use furiosa_opt_kernels::ops::embedding::{Embedding, Factorized};
-use furiosa_opt_kernels::ops::linear::Linear;
-use furiosa_opt_kernels::ops::normalization::{
+use furiosa_opt_kernels::ops::functional::attention::gqa::causal::Causal;
+use furiosa_opt_kernels::ops::functional::attention::{Attention, Flash, Packed, Split, Strategy};
+use furiosa_opt_kernels::ops::functional::embedding::{Embedding, Factorized};
+use furiosa_opt_kernels::ops::functional::linear::Linear;
+use furiosa_opt_kernels::ops::functional::normalization::{
     AdaptiveRms, FinalNorm, LayerNorm, PerRow, RmsNorm, UnitRmsNorm,
 };
-use furiosa_opt_kernels::ops::rotary::{Coefficients, Component, Rotary, SplitHalf};
+use furiosa_opt_kernels::ops::functional::rotary::{Coefficients, Component, Rotary, SplitHalf};
 use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;

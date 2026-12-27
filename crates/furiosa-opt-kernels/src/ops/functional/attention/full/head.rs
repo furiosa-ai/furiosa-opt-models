@@ -1,7 +1,7 @@
 use super::HeadNorm;
 use crate::Module;
 use crate::module::Begin;
-use crate::modules::generic::Either;
+use crate::module::Either;
 use crate::ops::functional::normalization::span::kernel;
 use crate::ops::functional::normalization::tiling::whole;
 use crate::ops::functional::normalization::{self, Root, Scaled};

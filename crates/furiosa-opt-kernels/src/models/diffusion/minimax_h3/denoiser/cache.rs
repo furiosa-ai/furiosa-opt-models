@@ -8,11 +8,11 @@ use super::super::request;
 pub use super::launch::Hidden;
 use crate::Module;
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
-use crate::ops::functional::index::scatter::Store;
-use crate::ops::functional::pointwise::abs::Abs;
-use crate::ops::functional::pointwise::add::Add as AddRows;
-use crate::ops::functional::pointwise::subtract::Subtract as SubtractRows;
-use crate::ops::functional::pointwise::sum::Sum;
+use crate::ops::functional::activation::elementwise::abs::Abs;
+use crate::ops::functional::activation::elementwise::add::Add as AddRows;
+use crate::ops::functional::activation::elementwise::subtract::Subtract as SubtractRows;
+use crate::ops::functional::activation::elementwise::sum::Sum;
+use crate::ops::functional::embedding::scatter::Store;
 use furiosa_opt_std::prelude::*;
 
 /// Each chip's rounded-difference L1 distance and the right operand's L1 norm.
@@ -41,8 +41,8 @@ where
 
 /// Only lane zero of each FP32 eight-lane total is defined, independently on each chip.
 pub type Totals = (
-    crate::ops::functional::pointwise::sum::Total<Chips>,
-    crate::ops::functional::pointwise::sum::Total<Chips>,
+    crate::ops::functional::activation::elementwise::sum::Total<Chips>,
+    crate::ops::functional::activation::elementwise::sum::Total<Chips>,
 );
 pub type Operands<'a, R> = (&'a Hidden<R>, &'a Hidden<R>);
 

@@ -7,10 +7,11 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
+use crate::ops::functional::activation::NewGelu;
+use crate::ops::functional::activation::elementwise::arithmetic::ScaleAdd;
 use crate::ops::functional::linear::dot::rows::{FillRows, ProjectRows, RowRegister};
 use crate::ops::functional::normalization::Standardize;
-use crate::ops::functional::pointwise::{activation::NewGelu, arithmetic::ScaleAdd};
-use crate::ops::functional::transfer::Transfer;
+use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Main, Sub, Target, Tdma};
 use crate::tensor::parallel::Chip;
 
@@ -85,34 +86,34 @@ pub fn feed_forward(
     rows: &RowsHbm,
     step: &StepHbm,
 ) -> RowsHbm {
-    let shift = Transfer::<StepDm, Tdma>::new().forward(device, (step, 0));
-    let gain = Transfer::<StepDm, Tdma>::new().forward(device, (step, 1));
-    let up: UpWeightDm = Transfer::<UpWeightDm, Tdma>::new().forward(device, &weights.up);
-    let up_bias = Transfer::<UpBiasDm, Tdma>::new().forward(device, &weights.up_bias);
+    let shift = Contramap::<StepDm, Tdma>::new().forward(device, (step, 0));
+    let gain = Contramap::<StepDm, Tdma>::new().forward(device, (step, 1));
+    let up: UpWeightDm = Contramap::<UpWeightDm, Tdma>::new().forward(device, &weights.up);
+    let up_bias = Contramap::<UpBiasDm, Tdma>::new().forward(device, &weights.up_bias);
     let mut normed = RowsHbm::new();
     let mut inter = InterHbm::new();
     for tile in 0..TILES {
-        let input = Transfer::<NormDm, Tdma>::new().forward(device, (rows, tile));
-        let shift = Transfer::<StepVrf, Direct<Sub>>::new().forward(device, &shift);
-        let gain = Transfer::<StepVrf, Direct<Sub>>::new().forward(device, &gain);
+        let input = Contramap::<NormDm, Tdma>::new().forward(device, (rows, tile));
+        let shift = Contramap::<StepVrf, Direct<Sub>>::new().forward(device, &shift);
+        let gain = Contramap::<StepVrf, Direct<Sub>>::new().forward(device, &gain);
         let output = Standardize::<Hidden, EPSILON>::new().forward(device, (&input, &gain, &shift));
-        normed = Transfer::<RowsHbm, Tdma>::new().forward(device, (normed, tile, &output));
-        let act = Transfer::<UpDm, Tdma>::new().forward(device, (&normed, tile));
+        normed = Contramap::<RowsHbm, Tdma>::new().forward(device, (normed, tile, &output));
+        let act = Contramap::<UpDm, Tdma>::new().forward(device, (&normed, tile));
         let register = FillRows::<UpRegister>::new().forward(device, act.view());
-        let bias = Transfer::<UpBiasVrf, Direct<Sub>>::new().forward(device, &up_bias);
+        let bias = Contramap::<UpBiasVrf, Direct<Sub>>::new().forward(device, &up_bias);
         let mut expanded = InterDm::new();
         ProjectRows::<216>::new().forward(device, (&register, &up, &bias, expanded.view_mut()));
         let active = Target::<NewGelu, InterDm, Direct<Main>>::default().forward(device, &expanded);
-        inter = Transfer::<InterHbm, Tdma>::new().forward(device, (inter, tile, &active));
+        inter = Contramap::<InterHbm, Tdma>::new().forward(device, (inter, tile, &active));
     }
     drop(up);
-    let down: DownWeightDm = Transfer::<DownWeightDm, Tdma>::new().forward(device, &weights.down);
-    let down_bias = Transfer::<DownBiasDm, Tdma>::new().forward(device, &weights.down_bias);
-    let gate = Transfer::<GateDm, Tdma>::new().forward(device, (step, 2));
+    let down: DownWeightDm = Contramap::<DownWeightDm, Tdma>::new().forward(device, &weights.down);
+    let down_bias = Contramap::<DownBiasDm, Tdma>::new().forward(device, &weights.down_bias);
+    let gate = Contramap::<GateDm, Tdma>::new().forward(device, (step, 2));
     let mut output = RowsHbm::new();
     for tile in 0..TILES {
-        let act = Transfer::<DownDm, Tdma>::new().forward(device, (&inter, tile));
-        let base = Transfer::<SumDm, Tdma>::new().forward(device, (rows, tile));
+        let act = Contramap::<DownDm, Tdma>::new().forward(device, (&inter, tile));
+        let base = Contramap::<SumDm, Tdma>::new().forward(device, (rows, tile));
         let mut branch = SumDm::new();
         #[unroll]
         for half in 0..2 {
@@ -123,7 +124,7 @@ pub fn feed_forward(
                 Expanded % 432
             ]>(half);
             let register = FillRows::<DownRegister>::new().forward(device, part);
-            let bias = Transfer::<DownBiasVrf, Direct<Sub>>::new().forward(device, &down_bias);
+            let bias = Contramap::<DownBiasVrf, Direct<Sub>>::new().forward(device, &down_bias);
             let into = branch.view_mut().tile::<m![Tile / 32], 1, m![
                 Tile / 32 = 1 #{!} 2,
                 Tile % 8,
@@ -131,10 +132,10 @@ pub fn feed_forward(
             ]>(half);
             ProjectRows::<40>::new().forward(device, (&register, &down, &bias, into));
         }
-        let gate = Transfer::<GateVrf, Direct<Sub>>::new().forward(device, &gate);
+        let gate = Contramap::<GateVrf, Direct<Sub>>::new().forward(device, &gate);
         let sum = Target::<ScaleAdd, SumDm, Direct<Main>>::default()
             .forward(device, (&branch, &gate, &base));
-        output = Transfer::<RowsHbm, Tdma>::new().forward(device, (output, tile, &sum));
+        output = Contramap::<RowsHbm, Tdma>::new().forward(device, (output, tile, &sum));
     }
     output
 }

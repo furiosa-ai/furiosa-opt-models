@@ -3,11 +3,11 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
-pub use crate::modules::attention::cache::blocks as cache;
 pub use error::Error;
 pub use weight::Weight;
 
 pub mod axis;
+pub mod cache;
 mod error;
 pub mod live;
 pub mod map;

@@ -6,8 +6,8 @@ use super::kernel::{Contraction, Tiling};
 use super::projection::{Block, Cluster, OneRow, Reduced, Slices};
 use super::quantize::{Group, Quantization};
 use crate::Module;
-use crate::ops::functional::scalar;
 use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::scalar;
 use crate::ops::primitives::{Contramap, Fold, Monoid, Parts};
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;
@@ -155,7 +155,7 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::ops::functional::pointwise::cast::Finite;
+    use crate::ops::functional::activation::elementwise::cast::Finite;
     use crate::tensor::quant::nvfp4::Scale;
     use furiosa_opt_std::runtime::launch;
     use std::iter;

@@ -1,8 +1,8 @@
 //! NVFP4 coefficients restored to the BF16 values a contraction multiplies.
 
 use crate::Module;
-use crate::ops::functional::pointwise::Flat;
-use crate::ops::functional::vector::{self, Scaled};
+use crate::ops::functional::activation::elementwise::Flat;
+use crate::ops::functional::linear::vector::{self, Scaled};
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub};
 use core::marker::PhantomData;

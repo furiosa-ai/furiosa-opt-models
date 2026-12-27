@@ -10,7 +10,7 @@ use crate::tensor::{Staged, alias};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
 use furiosa_opt_kernels::modules::generic::{Layers, Named, Rolled};
 use furiosa_opt_kernels::modules::language::Backbone;
-use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
+use furiosa_opt_kernels::ops::functional::attention::gqa::causal::diagonal_mask;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;

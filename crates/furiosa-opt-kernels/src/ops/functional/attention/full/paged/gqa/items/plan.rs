@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::ops::functional::attention::DECODES;
-use crate::ops::functional::index::table::{CACHED, FIELDS, LEN, START};
+use crate::ops::functional::attention::table::{CACHED, FIELDS, LEN, START};
 use std::{iter, slice};
 
 /// The longest history a packed row has.

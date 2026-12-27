@@ -12,18 +12,19 @@ use crate::Module;
 use crate::models::encoder::Unpositioned;
 pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
+use crate::ops::functional::activation::Gelu;
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::activation::elementwise::multiply::Scale;
+use crate::ops::functional::activation::swiglu;
 use crate::ops::functional::attention::Attention;
 use crate::ops::functional::attention::geometry;
 pub use crate::ops::functional::attention::geometry::Vocabulary;
-use crate::ops::functional::swiglu;
-use crate::ops::functional::{
-    convolution::{Bias, Convolution, Temporal, Transpose},
-    embedding::Lookup,
-    index::{gather::Gather, scatter::Scatter},
-    linear::Affine,
-    normalization::LayerNorm,
-    pointwise::{activation::Gelu, add::Add, multiply::Scale},
-};
+use crate::ops::functional::convolution::{Bias, Convolution, Temporal, Transpose};
+use crate::ops::functional::embedding::Lookup;
+use crate::ops::functional::embedding::gather::Gather;
+use crate::ops::functional::embedding::scatter::Scatter;
+use crate::ops::functional::linear::Affine;
+use crate::ops::functional::normalization::LayerNorm;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

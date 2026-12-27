@@ -13,8 +13,8 @@
 
 use super::super::plan::Tiling;
 use super::*;
-use crate::ops::functional::index::table::FIELDS;
-use crate::ops::functional::index::table::{CACHED, LEN, START, TABLE};
+use crate::ops::functional::attention::table::FIELDS;
+use crate::ops::functional::attention::table::{CACHED, LEN, START, TABLE};
 use crate::tensor::cache::Blocks;
 use std::mem;
 

@@ -17,7 +17,8 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rows as TileRows,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{embeddings::Chips, video};
-use furiosa_opt_kernels::ops::attention::{flash::Span, single};
+use furiosa_opt_kernels::ops::functional::attention::flash::Span;
+use furiosa_opt_kernels::ops::functional::attention::single;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
 use half::f16;

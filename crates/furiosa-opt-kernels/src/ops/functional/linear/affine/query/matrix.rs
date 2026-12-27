@@ -8,7 +8,7 @@ use super::launch::{Launch, Next, Normalized};
 use super::{Cluster, Output, PairLocal, Pairs, Queries, QueryLocal, QuerySpread, Reduced, Tile};
 use crate::Module;
 use crate::module::Begin;
-use crate::modules::lora::{self, Term};
+use crate::ops::functional::linear::lora::{self, Term};
 use crate::ops::functional::linear::{Affine, Matrix, fp8};
 use crate::tensor::Weight;
 use crate::tensor::live::Live;

@@ -2,7 +2,15 @@
 //! product.
 
 use crate::Module;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::ops::functional::activation::Silu;
+use crate::ops::functional::activation::elementwise::multiply::Multiply;
+use crate::ops::functional::linear::panels::FeaturePanels;
+use crate::ops::functional::linear::rows::{KeptOutputs, panels};
+use crate::ops::functional::linear::{Affine, sharded::Sharded};
+use crate::tensor::live::BlockPrefix;
+use crate::tensor::memory::Memory;
+use core::borrow::Borrow;
+use furiosa_opt_std::prelude::*;
 
 /// Computes `down(activation(gate(x)) * up(x))`; the linears are its checkpoint's `gate_proj`,
 /// `up_proj` and `down_proj`.
@@ -35,15 +43,67 @@ where
     }
 }
 
+/// The gated MLP over a prompt's feature panels: its gate and up rows and their product are one pass.
+impl<I, O, WholeI, WholeO, H, R, T, C, X, Down, Out>
+    Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
+    for Glu<
+        Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>,
+        Silu,
+        Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>,
+        Multiply,
+        Down,
+    >
+where
+    I: AxisName,
+    O: AxisName,
+    WholeI: AxisName,
+    WholeO: AxisName,
+    H: AxisName,
+    R: AxisName,
+    T: AxisName,
+    C: M + 'static,
+    X: Memory,
+    X::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
+    Down: for<'x> Module<
+            &'x BlockPrefix<FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C>, R, T>,
+            Output = Out,
+        >,
+{
+    type Output = Out;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>,
+    ) -> Self::Output {
+        let Glu {
+            gate_proj: gate,
+            activation: Silu,
+            up_proj: up,
+            multiply: Multiply,
+            down_proj: down,
+        } = self;
+        let gated = input.with(panels::swiglu::<I, O, R, T, C, _>(
+            device,
+            gate.weight.tensor(),
+            up.weight.tensor(),
+            input.value(),
+            &input.with(()),
+        ));
+        down.forward(device, &gated)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::Module;
+    use crate::ops::functional::activation::Silu;
+    use crate::ops::functional::activation::elementwise::multiply::Multiply;
+    use crate::ops::functional::activation::swiglu::Intermediate;
     use crate::ops::functional::attention::geometry::Hidden;
     use crate::ops::functional::linear::{Affine, Groups};
     use crate::ops::functional::normalization::Spread;
-    use crate::ops::functional::pointwise::{activation::Silu, multiply::Multiply};
-    use crate::ops::functional::swiglu::Intermediate;
     use crate::tensor::axis::{Lanes, Rows, Sixteen};
     use crate::tensor::live::{Live, tests::count};
     use crate::tensor::{parallel::Chip, scalar::Value};

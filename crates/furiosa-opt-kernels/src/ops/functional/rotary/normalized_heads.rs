@@ -2,7 +2,7 @@
 
 use super::{CoefficientRows, Half, OutputHalf, Rotary, Rotation, Row};
 use crate::Module;
-use crate::ops::functional::index::panels;
+use crate::ops::functional::linear::panels;
 use crate::ops::functional::normalization::Spread;
 use crate::ops::functional::normalization::panels::{
     DeferredHeadNorm, ProjectedHeads, blocked_heads, row_heads,

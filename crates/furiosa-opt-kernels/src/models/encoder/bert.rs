@@ -4,18 +4,14 @@ use super::Unpositioned;
 use crate::Module;
 pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::{attention, feedforward, language, transformer};
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::activation::elementwise::cast::Convert as Cast;
+use crate::ops::functional::activation::{Gelu, Tanh};
 use crate::ops::functional::attention::Attention;
-use crate::ops::functional::index::gather::Gather;
-use crate::ops::functional::{
-    embedding::Lookup,
-    linear::Affine,
-    normalization::LayerNorm,
-    pointwise::{
-        activation::{Gelu, Tanh},
-        add::Add,
-        cast::Convert as Cast,
-    },
-};
+use crate::ops::functional::embedding::Lookup;
+use crate::ops::functional::embedding::gather::Gather;
+use crate::ops::functional::linear::Affine;
+use crate::ops::functional::normalization::LayerNorm;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

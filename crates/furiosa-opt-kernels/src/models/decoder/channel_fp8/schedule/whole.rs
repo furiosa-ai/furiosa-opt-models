@@ -5,7 +5,7 @@ use super::super::{ClDown, ClO, DEPTH, HiddenHbm, Launch, Stack};
 use super::map::*;
 use crate::Module;
 use crate::models::decoder::catalog::Head;
-use crate::ops::functional::index::scatter::Scatter;
+use crate::ops::functional::embedding::scatter::Scatter;
 use crate::ops::functional::rotary::Rotary;
 use crate::ops::primitives::method::Sub;
 use furiosa_opt_std::prelude::*;

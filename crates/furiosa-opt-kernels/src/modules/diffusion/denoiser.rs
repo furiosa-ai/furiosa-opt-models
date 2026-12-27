@@ -3,7 +3,7 @@
 
 use crate::Module;
 use crate::modules::generic::{Layers, Unrolled};
-use crate::ops::functional::image::Vector;
+use crate::ops::functional::convolution::image::Vector;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

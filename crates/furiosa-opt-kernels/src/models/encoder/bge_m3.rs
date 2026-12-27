@@ -1,17 +1,14 @@
 //! XLM-RoBERTa encoding with independently callable dense, ColBERT and sparse heads.
 use super::bert;
-use crate::{
-    Module,
-    modules::language,
-    ops::functional::{
-        index::gather::Gather,
-        linear::Affine,
-        normalization::Normalize,
-        pointwise::{activation::Relu, cast::Convert as Cast},
-        reduction::ScatterMax,
-    },
-    tensor::axis::Single,
-};
+use crate::Module;
+use crate::modules::language;
+use crate::ops::functional::activation::Relu;
+use crate::ops::functional::activation::elementwise::cast::Convert as Cast;
+use crate::ops::functional::embedding::gather::Gather;
+use crate::ops::functional::linear::Affine;
+use crate::ops::functional::linear::argmax::ScatterMax;
+use crate::ops::functional::normalization::Normalize;
+use crate::tensor::axis::Single;
 use furiosa_opt_std::prelude::*;
 
 /// Shared encoder with the requested retrieval heads.

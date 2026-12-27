@@ -1,6 +1,6 @@
 use super::*;
 use crate::Module;
-use crate::ops::functional::vector::Quantization;
+use crate::ops::functional::linear::vector::Quantization;
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::ops::primitives::{Contramap, Prefix};
 use core::marker::PhantomData;

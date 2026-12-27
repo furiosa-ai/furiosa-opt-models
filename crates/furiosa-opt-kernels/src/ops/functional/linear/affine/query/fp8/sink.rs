@@ -1,5 +1,5 @@
 use super::*;
-use crate::modules::generic::Either;
+use crate::module::Either;
 use crate::ops::functional::rotary::group::{OutputHalf, Rotated};
 use crate::tensor::live::Spill;
 

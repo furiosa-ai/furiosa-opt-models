@@ -6,18 +6,17 @@
 
 use crate::Module;
 pub use crate::models::ScalarTensor;
+use crate::modules::gaussian::Mode;
+pub use crate::modules::gaussian::Moments;
 use crate::modules::gaussian::{self, Sample};
 use crate::modules::{self, convolution, residual};
 use crate::modules::{attention::Full, language};
+use crate::ops::functional::activation::Silu;
+use crate::ops::functional::activation::elementwise::add::Add;
 use crate::ops::functional::attention;
-use crate::ops::functional::gaussian::Mode;
-pub use crate::ops::functional::gaussian::Moments;
-use crate::ops::functional::{
-    convolution::{Bias, Convolution, Flatten, Restore, Spatial, Upsample},
-    linear::Coefficients,
-    normalization::GroupNorm,
-    pointwise::{activation::Silu, add::Add},
-};
+use crate::ops::functional::convolution::{Bias, Convolution, Flatten, Restore, Spatial, Upsample};
+use crate::ops::functional::linear::Coefficients;
+use crate::ops::functional::normalization::GroupNorm;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

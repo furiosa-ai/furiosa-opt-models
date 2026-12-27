@@ -13,18 +13,18 @@ use crate::modules::language::Greedy;
 #[doc(inline)]
 pub use crate::modules::lora::{RANK, Rank, States};
 use crate::modules::parallel::RowParallel;
+#[doc(inline)]
+pub use crate::ops::functional::activation::elementwise::multiply::Temperature;
+use crate::ops::functional::activation::elementwise::multiply::{Multiply, QueryScale};
 use crate::ops::functional::attention::Strategy;
 #[doc(inline)]
 pub use crate::ops::functional::attention::full::paged::{Tiling, chunks::Masks};
-use crate::ops::functional::collective::AllGather;
 #[doc(inline)]
-pub use crate::ops::functional::index::table::{BlockIndex, FIELDS};
+pub use crate::ops::functional::attention::table::{BlockIndex, FIELDS};
 #[doc(inline)]
 pub use crate::ops::functional::linear::affine::{COLUMNS, Columns};
+use crate::ops::functional::linear::collective::AllGather;
 use crate::ops::functional::linear::{self, fp8};
-#[doc(inline)]
-pub use crate::ops::functional::pointwise::multiply::Temperature;
-use crate::ops::functional::pointwise::multiply::{Multiply, QueryScale};
 use crate::ops::functional::rotary;
 use crate::tensor::axis::{self, Single};
 use crate::tensor::mapping::Reshape;
@@ -426,8 +426,8 @@ pub mod form {
         Form, HeadMajorForm, Layered, Memory, PhantomData, Projection, SliceForm, StackedMemory,
         fp8, linear,
     };
+    use crate::ops::functional::activation::swiglu;
     use crate::ops::functional::linear::{output, query};
-    use crate::ops::functional::swiglu;
     use crate::tensor;
     use crate::tensor::Weight;
     use crate::tensor::memory::Hbm;

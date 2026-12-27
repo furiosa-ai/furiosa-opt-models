@@ -15,13 +15,13 @@ use crate::modules::feedforward::moe::TopK;
 use crate::modules::generic::{Branch, Interleave};
 use crate::modules::{attention, feedforward, feedforward::glu::Glu};
 use crate::modules::{language, transformer};
+use crate::ops::functional::activation::Silu;
+use crate::ops::functional::activation::elementwise::add;
+use crate::ops::functional::activation::elementwise::multiply::Multiply;
+use crate::ops::functional::activation::swiglu;
 use crate::ops::functional::attention::geometry;
+use crate::ops::functional::attention::table::ByteOffset;
 use crate::ops::functional::embedding;
-use crate::ops::functional::index::table::ByteOffset;
-use crate::ops::functional::pointwise::activation::Silu;
-use crate::ops::functional::pointwise::add;
-use crate::ops::functional::pointwise::multiply::Multiply;
-use crate::ops::functional::swiglu;
 use crate::ops::functional::{
     attention::{geometry::QueryGroups, latent},
     linear::{Affine, Experts},

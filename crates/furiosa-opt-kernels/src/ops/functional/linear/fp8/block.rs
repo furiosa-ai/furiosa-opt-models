@@ -4,7 +4,7 @@
 use super::super::projection::{Block, Cluster, Reduced, Slices};
 use super::Vector;
 use crate::Module;
-use crate::ops::functional::pointwise::cast::Finite;
+use crate::ops::functional::activation::elementwise::cast::Finite;
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::fold::dot::rounded::Rounded;
 use crate::ops::primitives::method::{Direct, Sub, VRF};

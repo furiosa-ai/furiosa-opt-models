@@ -8,7 +8,7 @@ use super::{
 use crate::Error;
 use crate::checkpoint::View;
 use furiosa_opt_kernels::models::decoder::{Projections, form};
-use furiosa_opt_kernels::ops::rotary::PairFrequencies;
+use furiosa_opt_kernels::ops::functional::rotary::PairFrequencies;
 use furiosa_opt_kernels::tensor::quant::nvfp4::{W4A4, W4A16};
 use furiosa_opt_std::prelude::AxisName;
 use serde::{Deserialize, de};

@@ -8,13 +8,13 @@ use crate::modules::vision::{
     self, Captured, Class, GatedPosition, Mask, Merge, Pad, Patch, Positions, Rows,
 };
 use crate::modules::{attention, feedforward, transformer};
-use crate::ops::functional::image::Grid;
-use crate::ops::functional::index::sequence::Sum;
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::activation::{Gelu, Tanh};
+use crate::ops::functional::attention::sequence::Sum;
+use crate::ops::functional::convolution::image::Grid;
 use crate::ops::functional::linear::Affine;
 use crate::ops::functional::normalization::LayerNorm;
-use crate::ops::functional::pointwise::activation::{Gelu, Tanh};
-use crate::ops::functional::pointwise::add::Add;
-use crate::ops::functional::pointwise::gated;
+use crate::ops::functional::normalization::adaptive::gated;
 use crate::tensor::axis::Single;
 use std::marker::PhantomData;
 

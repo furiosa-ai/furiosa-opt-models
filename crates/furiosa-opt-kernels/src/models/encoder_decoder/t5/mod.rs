@@ -15,17 +15,16 @@ pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::attention::relative;
 use crate::modules::multimodal;
 use crate::modules::{attention, feedforward, feedforward::glu::Glu, transformer};
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::activation::elementwise::multiply::Multiply;
+use crate::ops::functional::activation::swiglu;
 use crate::ops::functional::attention::Attention;
 pub use crate::ops::functional::attention::geometry::Heads;
 use crate::ops::functional::attention::geometry::{self, QueryWidth};
-use crate::ops::functional::swiglu;
-use crate::ops::functional::{
-    embedding::Lookup,
-    index::scatter::Store,
-    linear::Coefficients,
-    normalization::Rms,
-    pointwise::{add::Add, multiply::Multiply},
-};
+use crate::ops::functional::embedding::Lookup;
+use crate::ops::functional::embedding::scatter::Store;
+use crate::ops::functional::linear::Coefficients;
+use crate::ops::functional::normalization::Rms;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

@@ -4,11 +4,10 @@ use super::language::Hidden;
 use crate::Module;
 use crate::models::encoder::vision;
 use crate::modules::{feedforward::Mlp, language::SelectRow};
-use crate::ops::functional::{
-    index::gather::Gather,
-    linear::Affine,
-    pointwise::{activation::Gelu, cast::Convert as Cast},
-};
+use crate::ops::functional::activation::Gelu;
+use crate::ops::functional::activation::elementwise::cast::Convert as Cast;
+use crate::ops::functional::embedding::gather::Gather;
+use crate::ops::functional::linear::Affine;
 use furiosa_opt_std::prelude::*;
 
 /// Selected encoder depth with the class-token row removed.

@@ -2,10 +2,10 @@
 
 use super::{InDm, Tree};
 use crate::Module;
-use crate::ops::functional::index::scatter::Store;
+use crate::ops::functional::embedding::scatter::Store;
+use crate::ops::functional::linear::argmax;
 use crate::ops::functional::normalization::span::{Selection, Span};
 use crate::ops::functional::normalization::{Blocked, Spread};
-use crate::ops::functional::reduction;
 use crate::tensor::axis::Rows;
 use crate::tensor::live::{Fill, Live, OnTile, Spill};
 use crate::tensor::parallel::Chip;
@@ -118,13 +118,13 @@ impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName> OnTile<Devic
 
 /// Tile `index` of a span's tokens, stored where its rows sit among the launch's selected rows.
 impl<'a, Capacity: AxisName, R: AxisName>
-    Spill<Device, &'a reduction::Selected<R>, (Live<(), Capacity>, usize)>
+    Spill<Device, &'a argmax::Selected<R>, (Live<(), Capacity>, usize)>
     for HbmTensor<i32, Chip, m![Capacity]>
 {
     fn spill(
         &mut self,
         context: &mut Device,
-        tokens: &'a reduction::Selected<R>,
+        tokens: &'a argmax::Selected<R>,
         (tile, index): (Live<(), Capacity>, usize),
     ) {
         Store.forward(context, (tokens, (self, tile.start() / R::SIZE + index)));
@@ -136,8 +136,8 @@ mod tests {
     use super::super::Greedy;
     use super::*;
     use crate::ops::functional::linear::Affine;
+    use crate::ops::functional::linear::argmax::Argmax;
     use crate::ops::functional::normalization::tests::blocked;
-    use crate::ops::functional::reduction::Argmax;
     use crate::tests::DEVICE;
 
     axes![Hidden = 4096, Padded = 152064];

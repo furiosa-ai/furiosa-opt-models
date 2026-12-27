@@ -9,10 +9,8 @@ use crate::checkpoint::{borrow, download};
 use crate::model::diffusion::block_on;
 use crate::tensor::{Dtype, Staged, Tensor, alias, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, embeddings::Chips};
-use furiosa_opt_kernels::ops::convolution::{
-    frames::{Stereo, Window},
-    input::Latent as Channels,
-};
+use furiosa_opt_kernels::ops::functional::convolution::frames::{Stereo, Window};
+use furiosa_opt_kernels::ops::functional::convolution::input::Latent as Channels;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;

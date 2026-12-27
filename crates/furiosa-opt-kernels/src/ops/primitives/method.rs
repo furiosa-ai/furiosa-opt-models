@@ -25,7 +25,7 @@ pub trait TensorUnit: sealed::Sealed + Copy + Default + 'static {
     fn context(device: &mut Device) -> &mut Self::Context;
 }
 
-/// Legal execution method for `Transfer` operations.
+/// Legal execution method for a `Contramap`.
 pub trait TransferMethod: sealed::Sealed + Copy + Default {}
 
 /// Legal execution method for `Contract` operations (`Main` only).

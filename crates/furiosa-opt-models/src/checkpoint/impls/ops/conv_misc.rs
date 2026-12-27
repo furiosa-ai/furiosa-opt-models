@@ -5,33 +5,37 @@ use std::f64::consts::PI;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use furiosa_opt_kernels::ops::collective::{AllGather, AllReduce};
-use furiosa_opt_kernels::ops::convolution::activation::Snake;
-use furiosa_opt_kernels::ops::convolution::input::Lift;
-use furiosa_opt_kernels::ops::convolution::output::{Band, Lag, Lane, Term, Waveform};
-use furiosa_opt_kernels::ops::convolution::residual::{Mean as ResidualMean, Sum as ResidualSum};
-use furiosa_opt_kernels::ops::convolution::transpose::{
-    Coefficients as TransposeCoefficients, ConvolutionTranspose,
+use furiosa_opt_kernels::ops::functional::activation::SwiGlu;
+use furiosa_opt_kernels::ops::functional::activation::elementwise::abs::Abs;
+use furiosa_opt_kernels::ops::functional::activation::elementwise::add::Add;
+use furiosa_opt_kernels::ops::functional::activation::elementwise::cast::Convert;
+use furiosa_opt_kernels::ops::functional::activation::elementwise::clamp::Clamp;
+use furiosa_opt_kernels::ops::functional::activation::elementwise::multiply::{
+    Multiply, QueryScale, Scale,
 };
-use furiosa_opt_kernels::ops::convolution::{Coefficients, Convolution};
-use furiosa_opt_kernels::ops::index::gather::Gather;
-use furiosa_opt_kernels::ops::index::scatter::{RegisterShape, Registers, Scatter};
-use furiosa_opt_kernels::ops::index::table::{Derive, Grid, Pairs};
-use furiosa_opt_kernels::ops::pointwise::SwiGlu;
-use furiosa_opt_kernels::ops::pointwise::abs::Abs;
-use furiosa_opt_kernels::ops::pointwise::activation::{
+use furiosa_opt_kernels::ops::functional::activation::elementwise::rescale::Denormalize;
+use furiosa_opt_kernels::ops::functional::activation::elementwise::subtract::Subtract;
+use furiosa_opt_kernels::ops::functional::activation::elementwise::sum::Sum as PointwiseSum;
+use furiosa_opt_kernels::ops::functional::activation::softplus::Softplus;
+use furiosa_opt_kernels::ops::functional::activation::{
     Gelu, NewGelu, QuickGelu, Relu, Sigmoid, Silu, Tanh,
 };
-use furiosa_opt_kernels::ops::pointwise::add::Add;
-use furiosa_opt_kernels::ops::pointwise::cast::Convert;
-use furiosa_opt_kernels::ops::pointwise::clamp::Clamp;
-use furiosa_opt_kernels::ops::pointwise::gated::Add as GatedAdd;
-use furiosa_opt_kernels::ops::pointwise::multiply::{Multiply, QueryScale, Scale};
-use furiosa_opt_kernels::ops::pointwise::rescale::Denormalize;
-use furiosa_opt_kernels::ops::pointwise::softplus::Softplus;
-use furiosa_opt_kernels::ops::pointwise::subtract::Subtract;
-use furiosa_opt_kernels::ops::pointwise::sum::Sum as PointwiseSum;
-use furiosa_opt_kernels::ops::reduction::Argmax;
+use furiosa_opt_kernels::ops::functional::attention::table::{Derive, Grid, Pairs};
+use furiosa_opt_kernels::ops::functional::convolution::activation::Snake;
+use furiosa_opt_kernels::ops::functional::convolution::input::Lift;
+use furiosa_opt_kernels::ops::functional::convolution::output::{Band, Lag, Lane, Term, Waveform};
+use furiosa_opt_kernels::ops::functional::convolution::residual::{
+    Mean as ResidualMean, Sum as ResidualSum,
+};
+use furiosa_opt_kernels::ops::functional::convolution::transpose::{
+    Coefficients as TransposeCoefficients, ConvolutionTranspose,
+};
+use furiosa_opt_kernels::ops::functional::convolution::{Coefficients, Convolution};
+use furiosa_opt_kernels::ops::functional::embedding::gather::Gather;
+use furiosa_opt_kernels::ops::functional::embedding::scatter::{RegisterShape, Registers, Scatter};
+use furiosa_opt_kernels::ops::functional::linear::argmax::Argmax;
+use furiosa_opt_kernels::ops::functional::linear::collective::{AllGather, AllReduce};
+use furiosa_opt_kernels::ops::functional::normalization::gated::Add as GatedAdd;
 use furiosa_opt_kernels::tensor::mapping::{Reshape, Split};
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;

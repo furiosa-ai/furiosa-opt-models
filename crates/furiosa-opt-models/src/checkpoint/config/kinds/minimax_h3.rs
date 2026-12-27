@@ -9,11 +9,9 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio, denoiser, embeddings, text, transformer, video,
 };
 use furiosa_opt_kernels::models::vision_language::qwen3_vl;
-use furiosa_opt_kernels::ops::{
-    attention::flash,
-    convolution::frames::Stereo,
-    linear::{modulation, split},
-};
+use furiosa_opt_kernels::ops::functional::attention::flash;
+use furiosa_opt_kernels::ops::functional::convolution::frames::Stereo;
+use furiosa_opt_kernels::ops::functional::linear::{modulation, split};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Component as PathComponent, Path};

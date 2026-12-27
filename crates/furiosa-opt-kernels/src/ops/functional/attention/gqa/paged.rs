@@ -1,10 +1,11 @@
 use super::partition::Geometry;
 use super::{Attended, Cache, Paged, Windowed, shard};
-use crate::ops::functional::index::table::{BlockCounts, BlockIndex};
+use crate::Module;
+use crate::ops::functional::activation::elementwise::cast::Convert;
+use crate::ops::functional::attention::table::{BlockCounts, BlockIndex};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
 use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;
-use crate::{Module, ops::functional::pointwise::cast::Convert};
 use furiosa_opt_std::prelude::*;
 
 use crate::tensor::{mapping::BroadcastClusters as Cluster, parallel::Chip};

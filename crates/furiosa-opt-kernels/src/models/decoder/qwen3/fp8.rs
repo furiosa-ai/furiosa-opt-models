@@ -11,10 +11,9 @@
 
 use crate::models::decoder::{catalog::Head, form::BlockScaled};
 use crate::modules::attention::NormalizedQkv;
-use crate::ops::{
-    functional::{normalization::RmsNorm, transfer::Transfer},
-    primitives::method::{Direct, Sub, Target, Tdma},
-};
+use crate::ops::functional::normalization::RmsNorm;
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub, Target, Tdma};
 use crate::tensor::{
     memory::{Hbm, Layered},
     parallel::Chip,
@@ -63,15 +62,15 @@ fn head_gains<Q: M, K: M, const L: usize>(
     layer: usize,
 ) -> (HeadGain<Q>, HeadGain<K>)
 where
-    Transfer<HeadGain<Q>, Tdma>:
+    Contramap<HeadGain<Q>, Tdma>:
         for<'a> Module<&'a HbmTensor<bf16, Chip, m![Head]>, Output = HeadGain<Q>>,
-    Transfer<HeadGain<K>, Tdma>:
+    Contramap<HeadGain<K>, Tdma>:
         for<'a> Module<&'a HbmTensor<bf16, Chip, m![Head]>, Output = HeadGain<K>>,
 {
     let query = qkv.query_norm.0.weight.tensor.layer(layer);
-    let query = Transfer::<HeadGain<Q>, Tdma>::new().forward(device, &query);
+    let query = Contramap::<HeadGain<Q>, Tdma>::new().forward(device, &query);
     let key = qkv.key_norm.0.weight.tensor.layer(layer);
-    let key = Transfer::<HeadGain<K>, Tdma>::new().forward(device, &key);
+    let key = Contramap::<HeadGain<K>, Tdma>::new().forward(device, &key);
     (query, key)
 }
 

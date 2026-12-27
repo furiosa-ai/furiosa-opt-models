@@ -5,7 +5,7 @@
 //!   statistics reduce across slices, and per-feature operands stay in the slices that use them.
 
 use crate::Module;
-use crate::ops::functional::index::packed::{Packed, Rows, Table};
+use crate::ops::functional::attention::packed::{Packed, Rows, Table};
 use crate::ops::functional::normalization::rms_norm::share;
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Packets};
@@ -15,6 +15,7 @@ use std::borrow::Borrow;
 use std::marker::PhantomData;
 
 pub(crate) mod blocks;
+pub mod gated;
 pub(crate) mod live;
 pub(crate) mod rows;
 
@@ -264,7 +265,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::functional::index::packed::Group;
+    use crate::ops::functional::attention::packed::Group;
     use crate::ops::functional::normalization::tests::random;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

@@ -10,7 +10,7 @@
 use super::Plan;
 use crate::Error;
 use furiosa_opt_kernels::models::decoder::{FIELDS, Tiling};
-use furiosa_opt_kernels::ops::attention::full::paged::{self, chunks};
+use furiosa_opt_kernels::ops::functional::attention::full::paged::{self, chunks};
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;
 use std::ops::Range;

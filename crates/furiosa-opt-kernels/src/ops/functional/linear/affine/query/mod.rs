@@ -60,8 +60,8 @@ mod tests {
     use super::*;
     use crate::Module;
     use crate::module::Begin;
+    use crate::module::Either;
     use crate::modules::attention::{KeyValue, Projection};
-    use crate::modules::generic::Either;
     use crate::ops::functional::attention::full::head;
     use crate::ops::functional::attention::geometry::Hidden;
     use crate::ops::functional::linear::Affine;

@@ -2,7 +2,7 @@
 
 use super::live::{Projection, Slab};
 use super::{B, Nr, Offset, Result, Rows, Sink, Source};
-use crate::ops::functional::swiglu::product_dm;
+use crate::ops::functional::activation::swiglu::product_dm;
 use crate::tensor::live::BlockPrefix;
 use furiosa_opt_std::prelude::*;
 

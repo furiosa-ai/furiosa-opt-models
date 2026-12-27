@@ -5,8 +5,8 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::models::decoder::{Head, KvHeads, llama, qwen3};
-use furiosa_opt_kernels::ops::linear::grouped::{self, Chunk, Grouped};
-use furiosa_opt_kernels::ops::linear::sharded::Sharded;
+use furiosa_opt_kernels::ops::functional::linear::grouped::{self, Chunk, Grouped};
+use furiosa_opt_kernels::ops::functional::linear::sharded::Sharded;
 use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Layered, Memory, StackedTensor};
 use furiosa_opt_kernels::tensor::parallel::Chip;

@@ -2,10 +2,10 @@
 //! per timestep and modality, and the final norm's shift and scale of one timestep.
 
 use crate::Module;
-use crate::ops::functional::index::packed::{Modality, Table, Timestep};
+use crate::ops::functional::activation::Silu;
+use crate::ops::functional::attention::packed::{Modality, Table, Timestep};
 use crate::ops::functional::linear::kernel;
 use crate::ops::functional::normalization::Shift;
-use crate::ops::functional::pointwise::activation::Silu;
 use crate::tensor::parallel::{self, Shard};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -258,7 +258,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::functional::index::packed::Group;
+    use crate::ops::functional::attention::packed::Group;
     use crate::ops::functional::normalization::tests::random;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

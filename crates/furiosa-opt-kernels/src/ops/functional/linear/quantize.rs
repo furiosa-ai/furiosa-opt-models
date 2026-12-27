@@ -2,8 +2,8 @@
 //! values, bit for bit as the reference quantizer does.
 
 use crate::Module;
-use crate::ops::functional::pointwise::cast::Finite;
-use crate::ops::functional::vector;
+use crate::ops::functional::activation::elementwise::cast::Finite;
+use crate::ops::functional::linear::vector;
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, ZipWith};
 use core::marker::PhantomData;

@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::modules::diffusion::Adaptive;
-use crate::ops::functional::index::packed::{Rows, SpanPlan};
+use crate::ops::functional::attention::packed::{Rows, SpanPlan};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
@@ -199,17 +199,17 @@ where
 mod tests {
     use super::*;
     use crate::modules::generic::Named;
-    use crate::ops::functional::index::packed::{Group, Table};
+    use crate::ops::functional::attention::packed::{Group, Table};
     use crate::ops::functional::normalization::adaptive::AdaptiveRms;
-    use crate::ops::functional::pointwise::gated;
+    use crate::ops::functional::normalization::adaptive::gated;
     use crate::tensor::{Weight, axis, parallel::Chip};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
     type SpanPlan<R, const EDGE: usize> =
-        crate::ops::functional::index::packed::SpanPlan<R, EDGE, { [1, 5, 0] }>;
+        crate::ops::functional::attention::packed::SpanPlan<R, EDGE, { [1, 5, 0] }>;
     type SpanInputs<R, C, const EDGE: usize> =
-        crate::ops::functional::index::packed::live::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
+        crate::ops::functional::attention::packed::live::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
 
     const EPSILON: usize = (1e-5f32).to_bits() as usize;
     type Conditions<W, C = Chip> = (

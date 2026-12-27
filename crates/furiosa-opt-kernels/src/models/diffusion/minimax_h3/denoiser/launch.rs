@@ -8,13 +8,9 @@ use crate::models::diffusion::minimax_h3::{
     transformer,
 };
 use crate::modules::attention;
-use crate::ops::functional::{
-    attention::flash,
-    index::{
-        gather::{Gather, RowStorage},
-        packed::{Join, Span, Timestep, Trim},
-    },
-};
+use crate::ops::functional::attention::flash;
+use crate::ops::functional::attention::packed::{Join, Span, Timestep, Trim};
+use crate::ops::functional::embedding::gather::{Gather, RowStorage};
 use crate::tensor::{axis::Rows, memory::Hbm};
 use furiosa_opt_std::prelude::*;
 use std::fmt;

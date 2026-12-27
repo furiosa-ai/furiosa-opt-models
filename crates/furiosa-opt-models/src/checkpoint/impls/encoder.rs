@@ -4,7 +4,7 @@
 use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
     Embedders, MultimodalEmbedder, VisionEmbedder,
 };
-use furiosa_opt_kernels::ops::embedding::Factorized;
+use furiosa_opt_kernels::ops::functional::embedding::Factorized;
 
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};

@@ -11,11 +11,11 @@ use furiosa_opt_kernels::models::decoder::{
     Scheduled, form, llama, qwen3,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
-use furiosa_opt_kernels::ops::attention::gqa::Cache;
-use furiosa_opt_kernels::ops::index::table::BlockIndex;
-use furiosa_opt_kernels::ops::rotary::{
+use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
+use furiosa_opt_kernels::ops::functional::attention::table::BlockIndex;
+use furiosa_opt_kernels::ops::functional::rotary::group::{InputHalf, OutputHalf};
+use furiosa_opt_kernels::ops::functional::rotary::{
     self, Coefficients, Component, PairFrequencies, SplitHalf,
-    group::{InputHalf, OutputHalf},
 };
 use furiosa_opt_kernels::tensor::mapping::Packets;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};

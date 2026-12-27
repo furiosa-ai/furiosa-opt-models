@@ -2,7 +2,7 @@ use super::{Input, Quantize, RowGroups, activation::Copies};
 use crate::Module;
 use crate::ops::functional::linear::affine::query::Tile;
 use crate::ops::functional::linear::query::group::TilePair;
-use crate::ops::functional::vector::Quantization;
+use crate::ops::functional::linear::vector::Quantization;
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::parallel::Chip;

@@ -5,10 +5,10 @@ use super::kernel::Tiling;
 use super::sharded::Sharded;
 use super::tiling;
 use crate::Module;
-use crate::ops::functional::scalar;
-use crate::ops::functional::vector::{self, Scaled};
+use crate::ops::functional::linear::vector::{self, Scaled};
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::scalar;
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;
 use crate::tensor::quant::BlockScaled;
@@ -279,9 +279,9 @@ impl<In: AxisName, Out: AxisName, Contract, X: Memory>
 mod tests {
     use super::*;
     use crate::Module;
+    use crate::ops::functional::activation::swiglu;
     use crate::ops::functional::attention::geometry;
     use crate::ops::functional::normalization::{RowMajor, Spread, tests::random};
-    use crate::ops::functional::swiglu;
     use crate::tensor::{axis::Sixteen, live::Live};
     use crate::tensor::{live::tests::count, scalar::Value};
     use furiosa_opt_std::runtime::launch;

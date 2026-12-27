@@ -6,7 +6,7 @@
 //! Padding has no semantic position. Consumers must initialize computed padding before reading it.
 
 use crate::Error;
-use crate::ops::functional::index::packed::{RowPlan, SpanPlan};
+use crate::ops::functional::attention::packed::{RowPlan, SpanPlan};
 use crate::tensor::axis::Rows;
 use crate::tensor::live::BlockPrefix;
 use furiosa_opt_std::prelude::AxisName;
@@ -805,10 +805,8 @@ mod device_tests {
         tests::{RequestRows, key_plan},
     };
     use crate::ops::functional::attention::full::pack::tests::run;
-    use crate::ops::functional::index::packed::{
-        RowPlan,
-        row_tests::{Case, cases},
-    };
+    use crate::ops::functional::attention::packed::RowPlan;
+    use crate::ops::functional::attention::packed::row_tests::{Case, cases};
     use crate::tensor::axis;
     use furiosa_opt_std::prelude::*;
 

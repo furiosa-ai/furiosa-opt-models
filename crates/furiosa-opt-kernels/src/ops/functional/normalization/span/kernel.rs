@@ -15,7 +15,7 @@ pub(crate) type Eights<T, E> = Packets<m![{ T }, { E } / 8], m![{ E } % 8]>;
 pub(crate) type Window<T, const LEN: usize> = m![{ T } = { LEN } # ({ T } / 1)];
 pub(crate) type Place<T, const LEN: usize> = m![{ T } = { LEN } #{!} ({ T } / 1)];
 
-/// The same rows as the raw passes of [`vector::norm`](crate::ops::functional::vector::norm) take
+/// The same rows as the raw passes of [`vector::norm`](crate::ops::functional::linear::vector::norm) take
 /// them.
 pub(crate) type Rows<T, E> =
     Lanes<m![{ T }, { E } / 8], m![{ E } % 8], m![{ T }, { E } / 4], m![{ E } % 4]>;

@@ -10,20 +10,16 @@ use super::super::{
 };
 use crate::Module;
 use crate::models::decoder::catalog::Head;
-use crate::ops::{
-    functional::{
-        attention,
-        linear::{
-            dot::Contract,
-            scale::{Encode, Magnitude, Quantize, Scale},
-        },
-        normalization::RmsNorm,
-        pointwise::{SwiGlu, add::Add},
-        reduction::Max,
-        transfer::{ClusterSwap, Transfer},
-    },
-    primitives::method::{Direct, Main, Sub, Switch, Target, Tdma},
-};
+use crate::ops::functional::activation::SwiGlu;
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::attention;
+use crate::ops::functional::linear::axis::Max;
+use crate::ops::functional::linear::dot::Contract;
+use crate::ops::functional::linear::scale::{Encode, Magnitude, Quantize, Scale};
+use crate::ops::functional::normalization::RmsNorm;
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::contramap::ClusterSwap;
+use crate::ops::primitives::method::{Direct, Main, Sub, Switch, Target, Tdma};
 use crate::tensor::{
     parallel::Chip,
     quant::scaled::{Fp8Channel, Scaled},
@@ -31,13 +27,13 @@ use crate::tensor::{
 };
 
 /// A tensor by DMA, to or from HBM or between slices.
-pub(super) type Move<Dst> = Transfer<Dst, Tdma>;
+pub(super) type Move<Dst> = Contramap<Dst, Tdma>;
 /// A slice's own rows into its register or memory.
-pub(super) type Fill<Dst> = Transfer<Dst, Direct<Sub>>;
+pub(super) type Fill<Dst> = Contramap<Dst, Direct<Sub>>;
 /// A slice's own rows into its register by `Main`, idle while it fills.
-pub(super) type Load<Dst> = Transfer<Dst, Direct<Main>>;
+pub(super) type Load<Dst> = Contramap<Dst, Direct<Main>>;
 /// Rows into the register or memory of other slices.
-pub(super) type Spread<Dst> = Transfer<Dst, Switch<Sub>>;
+pub(super) type Spread<Dst> = Contramap<Dst, Switch<Sub>>;
 pub(super) type Project<Dst> = Contract<Dst, Direct<Main>>;
 pub(super) type Codes<Dst, Scales> = Quantize<Fp8Channel, Dst, Scales>;
 pub(super) type Residual<Dst, Unit> = Target<Add, Dst, Direct<Unit>>;
@@ -138,7 +134,7 @@ impl<R: AxisName> Module<(&InterOut<R>, &InterOut<R>)> for Gated<R> {
         let max = Magnitude::<Intermediate, SliceMax<R>>::new().forward(device, &product);
         let max = Spread::<TileMax<R>>::new().forward(device, &max);
         let max = Max::<Intermediate, ClusterMax<R>>::new().forward(device, &max);
-        let peer = Transfer::<ClusterMax<R>, ClusterSwap>::new().forward(device, &max);
+        let peer = Contramap::<ClusterMax<R>, ClusterSwap>::new().forward(device, &max);
         let max = Max::<Intermediate, TileScales<R>>::new().forward(device, (&max, &peer));
         let scales = Scale::<Fp8Channel, TileScales<R>>::new().forward(device, &max);
         let everywhere = Spread::<SliceScales<R>>::new().forward(device, &scales);

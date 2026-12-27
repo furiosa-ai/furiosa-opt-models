@@ -3,16 +3,16 @@
 
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::ops::linear::modulation::{self, HeadModulation, Modulations, ShiftScale};
-use furiosa_opt_kernels::ops::linear::nvfp4::tiled::Scales;
-use furiosa_opt_kernels::ops::linear::split::{
+use furiosa_opt_kernels::ops::functional::activation::swiglu;
+use furiosa_opt_kernels::ops::functional::activation::swiglu::spans::{self, Term};
+use furiosa_opt_kernels::ops::functional::linear::modulation::{
+    self, HeadModulation, Modulations, ShiftScale,
+};
+use furiosa_opt_kernels::ops::functional::linear::nvfp4::tiled::Scales;
+use furiosa_opt_kernels::ops::functional::linear::split::{
     Biased, Embedding, Frequency, Precise, ResidentEmbedding, TimeEmbedding,
 };
-use furiosa_opt_kernels::ops::linear::{Affine, Blocked, Linear, PerHead};
-use furiosa_opt_kernels::ops::swiglu::{
-    self,
-    spans::{self, Term},
-};
+use furiosa_opt_kernels::ops::functional::linear::{Affine, Blocked, Linear, PerHead};
 use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Layered, Memory, StackedTensor};
 use furiosa_opt_kernels::tensor::parallel::Chip;

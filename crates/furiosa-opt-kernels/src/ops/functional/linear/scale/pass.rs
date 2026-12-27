@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::{Dm, QuantLaw, ScaleRule};
-use crate::ops::functional::pointwise::Flat;
+use crate::ops::functional::activation::elementwise::Flat;
 use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::quant::scaled::ScaleFormat;
 

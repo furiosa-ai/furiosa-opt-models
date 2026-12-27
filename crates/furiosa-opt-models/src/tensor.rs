@@ -20,7 +20,7 @@ use std::ops::{Range, RangeBounds};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use furiosa_opt_kernels::ops::index;
+use furiosa_opt_kernels::ops::primitives::copy;
 use furiosa_opt_kernels::tensor::memory;
 use furiosa_opt_std::prelude::{
     self, Device, HbmBuffer, HbmTensor, HostTensor, M, MaterializableScalar, Pair, Scalar, bf16,
@@ -815,9 +815,9 @@ pub fn copy<'a>(
         // One launch orders its copies by length, so dependent pairs take a launch each.
         pairs
             .into_iter()
-            .try_for_each(|pair| index::copy(device, [pair]))?;
+            .try_for_each(|pair| copy::copy(device, [pair]))?;
     } else {
-        index::copy(device, pairs)?;
+        copy::copy(device, pairs)?;
     }
     Ok(())
 }

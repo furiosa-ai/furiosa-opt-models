@@ -208,8 +208,8 @@ mod tests {
 
     use super::Split;
     use crate::Module;
+    use crate::ops::functional::activation::elementwise::multiply::QueryScale;
     use crate::ops::functional::normalization::Spread;
-    use crate::ops::functional::pointwise::multiply::QueryScale;
     use crate::tensor;
     use crate::tensor::axis;
     use crate::tensor::scalar::Value;

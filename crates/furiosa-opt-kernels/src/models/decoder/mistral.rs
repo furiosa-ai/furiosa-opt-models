@@ -4,13 +4,13 @@
 use crate::models::decoder::catalog::Qwen2ForCausalLM;
 use crate::models::decoder::{self, Attention, Envelope, Query, Shape, form};
 use crate::modules::attention;
+use crate::ops::functional::activation::Silu;
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::activation::swiglu;
 use crate::ops::functional::attention::geometry;
 use crate::ops::functional::embedding::Embedding;
-use crate::ops::functional::index::scatter::Scatter;
+use crate::ops::functional::embedding::scatter::Scatter;
 use crate::ops::functional::normalization::RmsNorm;
-use crate::ops::functional::pointwise::activation::Silu;
-use crate::ops::functional::pointwise::add::Add;
-use crate::ops::functional::swiglu;
 use crate::tensor::axis::Single;
 use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;

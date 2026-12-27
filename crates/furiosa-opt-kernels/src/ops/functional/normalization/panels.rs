@@ -2,7 +2,7 @@
 
 use super::{Blocked, Chunk, Element, Learned, RmsNorm, Spread};
 use crate::Module;
-use crate::ops::functional::index::panels::{Count, FeaturePanels, read, read_heads};
+use crate::ops::functional::linear::panels::{Count, FeaturePanels, read, read_heads};
 use crate::ops::functional::rotary::NormalizedHeads;
 use crate::tensor::live::BlockPrefix;
 use crate::tensor::mapping::Reshape;
@@ -169,7 +169,7 @@ fn heads<Heads: AxisName, H: AxisName, T: AxisName, C: M>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::functional::index::panels::FeatureBlock;
+    use crate::ops::functional::linear::panels::FeatureBlock;
     use crate::ops::functional::linear::rows::panels::blocked;
     use crate::ops::functional::normalization::{EPSILON, UnitRmsNorm};
     use crate::tensor::Weight;

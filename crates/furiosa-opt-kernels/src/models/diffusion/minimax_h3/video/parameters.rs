@@ -8,7 +8,7 @@ use super::{EPSILON, Hidden};
 use crate::Module;
 use crate::ops::functional::linear::{self, Unrounded};
 use crate::ops::functional::normalization::LayerNorm;
-use crate::ops::functional::pointwise::gated;
+use crate::ops::functional::normalization::adaptive::gated;
 use crate::tensor::axis::Single;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::quant::rounded::Bf16Rounded;

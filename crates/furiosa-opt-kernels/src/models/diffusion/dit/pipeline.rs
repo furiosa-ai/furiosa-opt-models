@@ -2,14 +2,12 @@
 use super::{Channels, Columns, Height, IN_CHANNELS, OUT_CHANNELS, SAMPLE_SIZE};
 use crate::Module;
 use crate::models::ScalarTensor;
-use crate::{
-    models::diffusion::autoencoder,
-    modules::diffusion::{self, ddim},
-    ops::functional::{
-        convolution::Double,
-        pointwise::{guidance, multiply::Scale, rescale::Denormalize},
-    },
-};
+use crate::models::diffusion::autoencoder;
+use crate::modules::diffusion::{self, ddim};
+use crate::ops::functional::activation::elementwise::guidance;
+use crate::ops::functional::activation::elementwise::multiply::Scale;
+use crate::ops::functional::activation::elementwise::rescale::Denormalize;
+use crate::ops::functional::convolution::Double;
 use furiosa_opt_std::prelude::*;
 
 /// Passes the caller's class conditioning directly to the denoiser.

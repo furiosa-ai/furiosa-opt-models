@@ -9,9 +9,9 @@ use furiosa_opt_kernels::modules::convolution::{
 };
 use furiosa_opt_kernels::modules::diffusion::{Adaptive, DropExtra, Head, PairedHead};
 use furiosa_opt_kernels::modules::parallel::{Exchanged, Gathered, RowParallel};
-use furiosa_opt_kernels::ops::convolution::Convolution;
-use furiosa_opt_kernels::ops::convolution::activation::Snake;
-use furiosa_opt_kernels::ops::convolution::transpose::ConvolutionTranspose;
+use furiosa_opt_kernels::ops::functional::convolution::Convolution;
+use furiosa_opt_kernels::ops::functional::convolution::activation::Snake;
+use furiosa_opt_kernels::ops::functional::convolution::transpose::ConvolutionTranspose;
 use furiosa_opt_kernels::tensor::parallel::Parallelism;
 use furiosa_opt_std::prelude::{AxisName, M, bf16};
 

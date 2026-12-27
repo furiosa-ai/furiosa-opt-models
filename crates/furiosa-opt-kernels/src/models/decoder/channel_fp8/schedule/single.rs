@@ -10,16 +10,14 @@ use super::super::{ClInter, ClO, DEPTH, HiddenHbm, Intermediate, Launch, OWeight
 use super::{Rows8, map::*};
 use crate::Module;
 use crate::models::decoder::catalog::Head;
-use crate::ops::{
-    functional::{
-        attention::full::paged,
-        index::{gather::Gather, scatter::Scatter},
-        reduction::Sum,
-        rotary::Rotary,
-        transfer::{ClusterSwap, Transfer},
-    },
-    primitives::method::Sub,
-};
+use crate::ops::functional::attention::full::paged;
+use crate::ops::functional::embedding::gather::Gather;
+use crate::ops::functional::embedding::scatter::Scatter;
+use crate::ops::functional::linear::axis::Sum;
+use crate::ops::functional::rotary::Rotary;
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::contramap::ClusterSwap;
+use crate::ops::primitives::method::Sub;
 use crate::tensor::{
     cache::Layer as Slot,
     memory::{Hbm, Layered},
@@ -250,7 +248,7 @@ impl<R: AxisName> Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Single<R> {
             let by = Fill::<RowFactors<ClInter, DownOutS<R>, R>>::new().forward(device, &scales);
             let out = Fill::<DownOutFactors<R>>::new().forward(device, &w_down);
             let part = Project::<DownPart<R>>::new().forward(device, (&rows, &by, &w_down, &out));
-            let peer = Transfer::<DownPart<R>, ClusterSwap>::new().forward(device, &part);
+            let peer = Contramap::<DownPart<R>, ClusterSwap>::new().forward(device, &part);
             let down = Sum::<Intermediate, DownFull<R>>::new().forward(device, (&part, &peer));
             let down = Move::<OutHidden<R>>::new().forward(device, &down);
             let x = Residual::<OutHidden<R>, Sub>::default().forward(device, (&residual, &down));

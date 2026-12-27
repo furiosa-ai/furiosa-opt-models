@@ -3,9 +3,9 @@
 
 use crate::Module;
 use crate::module::Begin;
+use crate::ops::functional::activation::elementwise::add::{Add, Term};
 use crate::ops::functional::linear::Affine;
 use crate::ops::functional::normalization::span::{Owned, Span};
-use crate::ops::functional::pointwise::add::{Add, Term};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;

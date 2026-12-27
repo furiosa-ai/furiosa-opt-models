@@ -3,12 +3,11 @@ use super::{clip, vision};
 use crate::Module;
 use crate::modules::contrastive::{DotProduct, Factor};
 use crate::modules::language::{FeatureHead, Readout, SelectRow};
-use crate::ops::functional::{
-    index::{gather::Gather, table::Offset},
-    linear::Coefficients,
-    normalization::Normalize,
-    pointwise::activation::NewGelu,
-};
+use crate::ops::functional::activation::NewGelu;
+use crate::ops::functional::attention::table::Offset;
+use crate::ops::functional::embedding::gather::Gather;
+use crate::ops::functional::linear::Coefficients;
+use crate::ops::functional::normalization::Normalize;
 use furiosa_opt_std::prelude::*;
 
 /// Independent text and image encoders followed by pairwise scaled logits plus `Bias`.

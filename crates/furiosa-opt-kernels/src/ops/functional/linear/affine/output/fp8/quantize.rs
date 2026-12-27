@@ -1,6 +1,6 @@
 use super::*;
 use crate::Module;
-use crate::ops::functional::vector::Quantization;
+use crate::ops::functional::linear::vector::Quantization;
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub};
 

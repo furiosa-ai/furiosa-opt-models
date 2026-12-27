@@ -9,19 +9,14 @@ use crate::models::decoder::{
     catalog::{Geometry, Head, KvHeads},
 };
 use crate::modules::language::{Backbone, Normalized, Selected};
-use crate::ops::{
-    functional::{
-        attention::{full::paged, geometry},
-        embedding,
-        normalization::{Blocked, Offset, Part, RmsNorm},
-        rotary::{
-            self, Rotation,
-            group::{InputHalf, OutputHalf},
-        },
-        transfer::Transfer,
-    },
-    primitives::method::Tdma,
-};
+use crate::ops::functional::attention::full::paged;
+use crate::ops::functional::attention::geometry;
+use crate::ops::functional::embedding;
+use crate::ops::functional::normalization::{Blocked, Offset, Part, RmsNorm};
+use crate::ops::functional::rotary::group::{InputHalf, OutputHalf};
+use crate::ops::functional::rotary::{self, Rotation};
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::Tdma;
 use crate::tensor::{
     Weight,
     cache::Blocks,
@@ -204,7 +199,7 @@ pub fn layers(
     let live = Live::<(), Capacity>::read(rows);
     let work = work.read::<Capacity>();
     // The stack updates its rows in place, and a launch may not write its input.
-    let hidden = Transfer::<HiddenHbm, Tdma>::new().forward(device, input);
+    let hidden = Contramap::<HiddenHbm, Tdma>::new().forward(device, input);
     let stride = blocks.tokens.len() / DEPTH;
     let launch = Launch {
         rows: live.rows(),
@@ -281,7 +276,7 @@ fn blocked_to_rows(
         // Through DM, so that neither side of HBM moves a part of a burst.
         let mut dm = RowsDm::new();
         parts.view().to_dm_view(&mut device.tdma, dm.view_mut());
-        rows = Transfer::<HiddenHbm, Tdma>::new().forward(device, (rows, tile, &dm));
+        rows = Contramap::<HiddenHbm, Tdma>::new().forward(device, (rows, tile, &dm));
     }
     rows
 }
@@ -297,7 +292,7 @@ fn normalize_to_blocked(
     let gain: NormGainDm = norm.weight.tensor.to_dm(&mut device.tdma);
     let mut out: HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>> = HbmTensor::new();
     for tile in 0..live.count::<RowTile>() {
-        let x = Transfer::<ActInDm, Tdma>::new().forward(device, (rows, tile));
+        let x = Contramap::<ActInDm, Tdma>::new().forward(device, (rows, tile));
         let y = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x, &gain));
         let mut parts = PartsDm::new();
         y.view().to_dm_view(&mut device.tdma, parts.view_mut());

@@ -5,7 +5,7 @@ use furiosa_opt_std::prelude::*;
 use super::Attention;
 use super::chunks::{Cache, Chunks, Epoch, Record, Run, Runs, SlotTable};
 use crate::Module;
-use crate::ops::functional::index::gather::Gather;
+use crate::ops::functional::embedding::gather::Gather;
 use crate::tensor::cache::Block;
 use crate::tensor::cache::KeyValue;
 use crate::tensor::parallel::Chip;

@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::ops::functional::attention::full::paged::chunks::Cache as Panel;
 use crate::ops::functional::attention::gqa::shard::{Local, Partial, Partition};
-use crate::ops::functional::index::panels::Count;
+use crate::ops::functional::linear::panels::Count;
 use crate::tensor::axis::Rows;
 use crate::tensor::cache::KeyValue;
 use crate::tensor::live::BlockPrefix;

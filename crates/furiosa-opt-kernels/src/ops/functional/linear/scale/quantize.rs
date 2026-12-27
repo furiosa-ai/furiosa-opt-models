@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Encode, Scale};
 use crate::Module;
-use crate::ops::functional::transfer::Transfer;
+use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::tensor::quant::scaled::{ScaleFormat, Scaled};
 
@@ -37,7 +37,7 @@ where
             &'a DmTensor<bf16, X, C, S, Pair<Lead, K>>,
             Output = DmTensor<f32, X, C, ScaleS, Lead>,
         >,
-    Transfer<VrfTensor<f32, X, C, S, Lead>, Direct<Sub>>: for<'b> Module<
+    Contramap<VrfTensor<f32, X, C, S, Lead>, Direct<Sub>>: for<'b> Module<
             &'b DmTensor<f32, X, C, ScaleS, Lead>,
             Output = VrfTensor<f32, X, C, S, Lead>,
         >,
@@ -60,7 +60,7 @@ where
         let scales =
             Scale::<F, DmTensor<f32, X, C, ScaleS, Lead>, Exec>::new().forward(device, rows);
         let register =
-            Transfer::<VrfTensor<f32, X, C, S, Lead>, Direct<Sub>>::new().forward(device, &scales);
+            Contramap::<VrfTensor<f32, X, C, S, Lead>, Direct<Sub>>::new().forward(device, &scales);
         let codes = Encode::<F, DmTensor<D, X, C, S, Pair<Lead, K>>, Exec>::new()
             .forward(device, (rows, &register));
         Scaled::new(codes, scales)

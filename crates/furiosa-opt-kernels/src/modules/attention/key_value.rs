@@ -4,7 +4,7 @@
 use super::Context;
 use crate::Module;
 use crate::modules::language::Selected;
-use crate::ops::functional::index::table::{self, Derive, Extents, Fields, Logical};
+use crate::ops::functional::attention::table::{self, Derive, Extents, Fields, Logical};
 use crate::ops::functional::linear::query::Tile;
 use crate::ops::functional::rotary::{self, SplitHalf, group};
 use crate::ops::functional::{

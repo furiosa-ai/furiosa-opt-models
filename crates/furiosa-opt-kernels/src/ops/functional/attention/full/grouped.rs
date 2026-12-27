@@ -2,7 +2,7 @@
 
 use super::{Joint, Projection, QkvSource};
 use crate::Module;
-use crate::ops::functional::collective::{GatherTile as Tile, Pieces, Tiled};
+use crate::ops::functional::linear::collective::{GatherTile as Tile, Pieces, Tiled};
 use crate::ops::functional::linear::grouped::{Grouped, Layout};
 use crate::ops::functional::linear::{self, Linear};
 use crate::tensor::live::{BlockPrefix, Live, Partitioned};

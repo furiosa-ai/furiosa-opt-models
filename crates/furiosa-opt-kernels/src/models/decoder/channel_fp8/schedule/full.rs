@@ -6,7 +6,8 @@
 use super::super::{ClO, DEPTH, HiddenHbm, Launch, Stack};
 use super::{map::*, tiled::pair, whole::tile::*};
 use crate::Module;
-use crate::ops::{functional::index::scatter::Scatter, primitives::method::Main};
+use crate::ops::functional::embedding::scatter::Scatter;
+use crate::ops::primitives::method::Main;
 use furiosa_opt_std::prelude::*;
 use gated::{GatedWaves, Half, Middle};
 use heads::{Ahead, Begin, Heads};

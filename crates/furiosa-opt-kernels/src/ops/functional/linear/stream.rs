@@ -8,11 +8,11 @@
 //!   call; scores stage a 32-row tile's lanes each pass, the most a transposition takes.
 
 use crate::Module;
-use crate::ops::functional::index::gather;
+use crate::ops::functional::embedding::gather;
+use crate::ops::functional::linear::argmax::Candidates;
 use crate::ops::functional::linear::kernel::{self, Unrounded};
 use crate::ops::functional::linear::{Affine, Groups};
 use crate::ops::functional::normalization::{self, FeatureSlices, Spread};
-use crate::ops::functional::reduction::Candidates;
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::axis::Tile;

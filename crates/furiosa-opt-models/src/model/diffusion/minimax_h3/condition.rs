@@ -12,10 +12,9 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     packing::{Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Plan},
     transformer,
 };
-use furiosa_opt_kernels::ops::{
-    attention::flash,
-    index::{gather::RowStorage, packed::Span},
-};
+use furiosa_opt_kernels::ops::functional::attention::flash;
+use furiosa_opt_kernels::ops::functional::attention::packed::Span;
+use furiosa_opt_kernels::ops::functional::embedding::gather::RowStorage;
 use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;

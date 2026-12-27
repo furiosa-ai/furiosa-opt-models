@@ -3,8 +3,8 @@
 use super::blocks::Block;
 use super::{AdaptiveRms, rows};
 use crate::Module;
-use crate::ops::functional::index::packed::{Rows, SpanPlan, Table};
-use crate::ops::functional::pointwise::gated;
+use crate::ops::functional::attention::packed::{Rows, SpanPlan, Table};
+use crate::ops::functional::normalization::adaptive::gated;
 use crate::tensor::live::Live;
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
@@ -166,7 +166,7 @@ fn clear_guards<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::functional::index::packed::Group;
+    use crate::ops::functional::attention::packed::Group;
     use crate::tensor::Weight;
     use crate::tensor::axis;
     use crate::tensor::parallel::Chip;
@@ -174,9 +174,9 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
 
     type SpanPlan<R, const EDGE: usize> =
-        crate::ops::functional::index::packed::SpanPlan<R, EDGE, { [1, 5, 0] }>;
+        crate::ops::functional::attention::packed::SpanPlan<R, EDGE, { [1, 5, 0] }>;
     type SpanInputs<R, C, const EDGE: usize> =
-        crate::ops::functional::index::packed::live::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
+        crate::ops::functional::attention::packed::live::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;
 
     const EPSILON: usize = (1e-5f32).to_bits() as usize;
 

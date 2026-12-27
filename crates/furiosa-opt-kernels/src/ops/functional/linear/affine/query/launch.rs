@@ -6,7 +6,7 @@ use super::Tile;
 use super::group::TilePair;
 use crate::Module;
 use crate::module::Begin;
-use crate::modules::generic::Either;
+use crate::module::Either;
 use crate::ops::functional::linear::Affine;
 use crate::ops::functional::normalization::span::{Owned, Span};
 use crate::tensor::live::{Live, Spill};

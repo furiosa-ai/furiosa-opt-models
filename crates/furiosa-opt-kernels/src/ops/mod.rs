@@ -6,9 +6,3 @@
 
 pub mod functional;
 pub mod primitives;
-
-// The paths `furiosa-opt-models` imports.
-pub use functional::{
-    attention, collective, convolution, embedding, index, linear, normalization, pointwise,
-    reduction, rotary, swiglu,
-};

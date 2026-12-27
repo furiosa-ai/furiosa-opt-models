@@ -7,8 +7,8 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::input::{
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{StageChain, WaveformHead};
 use furiosa_opt_kernels::models::diffusion::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use furiosa_opt_kernels::modules::generic::Named;
-use furiosa_opt_kernels::ops::convolution::Coefficients;
-use furiosa_opt_kernels::ops::convolution::input::{Latent, Lifted};
+use furiosa_opt_kernels::ops::functional::convolution::Coefficients;
+use furiosa_opt_kernels::ops::functional::convolution::input::{Latent, Lifted};
 use furiosa_opt_std::prelude::*;
 
 use super::super::{HostReader, Target, load_host, ready_vec};

@@ -1,7 +1,7 @@
 //! Compressed attention retains one latent vector and a rotary key per cached token.
 
 use crate::Module;
-use crate::ops::functional::index::table::Logical;
+use crate::ops::functional::attention::table::Logical;
 use crate::tensor::axis::Single;
 use crate::tensor::cache::Block;
 use crate::tensor::{live::Live, parallel::Chip};

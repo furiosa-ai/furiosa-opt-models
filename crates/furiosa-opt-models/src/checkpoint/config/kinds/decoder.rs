@@ -441,7 +441,7 @@ pub(crate) mod mistral {
         LAYERS, NORM_EPSILON, Quantized, SCORE_SCALE, Sizes,
     };
     use furiosa_opt_kernels::models::decoder::{Attention, Envelope, Query, Shape};
-    use furiosa_opt_kernels::ops::rotary::PairFrequencies;
+    use furiosa_opt_kernels::ops::functional::rotary::PairFrequencies;
     use furiosa_opt_kernels::tensor::{axis::Single, parallel::Parallel};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
@@ -669,7 +669,7 @@ pub(crate) mod mixtral {
         catalog::Geometry,
         mixtral::{ExpertCount, Selected, Size},
     };
-    use furiosa_opt_kernels::ops::attention::gqa::Cache;
+    use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -798,7 +798,7 @@ pub(crate) mod olmoe {
         catalog::Geometry,
         olmoe::{ExpertCount, Selected, Size},
     };
-    use furiosa_opt_kernels::ops::attention::gqa::Cache;
+    use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -944,7 +944,7 @@ pub(crate) mod qwen3_moe {
         catalog::Geometry,
         qwen3_moe::{EXPERTS, ExpertCount, Selected, Size},
     };
-    use furiosa_opt_kernels::ops::attention::gqa::Cache;
+    use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -1365,8 +1365,8 @@ pub(crate) mod gemma4 {
     use furiosa_opt_kernels::models::decoder::gemma4::{FULL, ORDER, Quantized, SLIDING, Sizes};
     use furiosa_opt_kernels::models::decoder::{Attention, Shape};
     use furiosa_opt_kernels::modules::generic::Branch;
-    use furiosa_opt_kernels::ops::attention::gqa::Cache;
-    use furiosa_opt_kernels::ops::rotary::PairFrequencies;
+    use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
+    use furiosa_opt_kernels::ops::functional::rotary::PairFrequencies;
     use furiosa_opt_std::prelude::{AxisName, bf16};
     use serde::Deserialize;
     use std::{io, marker::PhantomData, num::NonZeroUsize};
@@ -1614,7 +1614,7 @@ pub(crate) mod bamba {
         nine_billion::{Groups, Head, Heads, Intermediate, Kernel, Rotated, State},
     };
     use furiosa_opt_kernels::models::decoder::catalog::{Chunks, Geometry};
-    use furiosa_opt_kernels::ops::attention::gqa;
+    use furiosa_opt_kernels::ops::functional::attention::gqa;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use serde_json::Value;

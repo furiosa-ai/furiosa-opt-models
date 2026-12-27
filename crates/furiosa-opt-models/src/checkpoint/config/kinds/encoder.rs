@@ -2,7 +2,7 @@
 
 pub(crate) mod bert {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::ops::pointwise::activation::Activation;
+    use furiosa_opt_kernels::ops::functional::activation::Activation;
     use serde::{Deserialize, de::IgnoredAny};
     use std::{collections::BTreeMap, io, num::NonZeroUsize};
 
@@ -227,7 +227,7 @@ pub(crate) mod bge_m3 {
 
 pub(crate) mod clip {
     use crate::checkpoint::config::{self, Family};
-    use furiosa_opt_kernels::ops::pointwise::activation::Activation;
+    use furiosa_opt_kernels::ops::functional::activation::Activation;
     use serde::Deserialize;
     use std::{io, num::NonZeroUsize};
 

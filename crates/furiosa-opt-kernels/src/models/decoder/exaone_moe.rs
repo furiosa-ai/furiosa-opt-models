@@ -8,10 +8,13 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
+use crate::ops::functional::activation::SwiGlu;
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::activation::elementwise::cast::Convert;
 use crate::ops::functional::linear::dot::rows::{FillRows, ProjectRows, RowRegister};
 use crate::ops::functional::linear::restore::Restore;
-use crate::ops::functional::pointwise::{SwiGlu, add::Add, cast::Convert};
-use crate::ops::functional::transfer::{Cross4, Peer, Swap4, Transfer};
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::contramap::{Cross4, Peer, Swap4};
 use crate::ops::primitives::method::{Direct, Main, Sub, Target, Tdma};
 use crate::tensor::parallel::{Parallel, Parallelism};
 
@@ -79,23 +82,23 @@ type WideDm = Dm<f32, ClDown, SumSlice, SumElem>;
 
 fn restore_up(device: &mut Device, weight: &Up) -> UpWeight {
     let codes =
-        Transfer::<Dm<f4e2m1, ClUp, UpSlice, UpElem>, Tdma>::new().forward(device, &weight.codes);
-    let scales = Transfer::<Dm<f8e4m3, ClUp, UpSlice, UpBlocks>, Tdma>::new()
+        Contramap::<Dm<f4e2m1, ClUp, UpSlice, UpElem>, Tdma>::new().forward(device, &weight.codes);
+    let scales = Contramap::<Dm<f8e4m3, ClUp, UpSlice, UpBlocks>, Tdma>::new()
         .forward(device, &weight.scales);
     let factor =
-        Transfer::<Dm<f32, ClUp, UpSlice, m![1 # 8]>, Tdma>::new().forward(device, &weight.factor);
-    let factor = Transfer::<UpFactor, Direct<Sub>>::new().forward(device, &factor);
+        Contramap::<Dm<f32, ClUp, UpSlice, m![1 # 8]>, Tdma>::new().forward(device, &weight.factor);
+    let factor = Contramap::<UpFactor, Direct<Sub>>::new().forward(device, &factor);
     Restore::<UpWeight>::new().forward(device, ((codes.view(), scales.view()), &factor))
 }
 
 fn restore_down(device: &mut Device, weight: &Down) -> DownWeight {
-    let codes = Transfer::<Dm<f4e2m1, ClDown, DownSlice, DownElem>, Tdma>::new()
+    let codes = Contramap::<Dm<f4e2m1, ClDown, DownSlice, DownElem>, Tdma>::new()
         .forward(device, &weight.codes);
-    let scales = Transfer::<Dm<f8e4m3, ClDown, DownSlice, DownBlocks>, Tdma>::new()
+    let scales = Contramap::<Dm<f8e4m3, ClDown, DownSlice, DownBlocks>, Tdma>::new()
         .forward(device, &weight.scales);
-    let factor = Transfer::<Dm<f32, ClDown, DownSlice, m![1 # 8]>, Tdma>::new()
+    let factor = Contramap::<Dm<f32, ClDown, DownSlice, m![1 # 8]>, Tdma>::new()
         .forward(device, &weight.factor);
-    let factor = Transfer::<DownFactor, Direct<Sub>>::new().forward(device, &factor);
+    let factor = Contramap::<DownFactor, Direct<Sub>>::new().forward(device, &factor);
     Restore::<DownWeight>::new().forward(device, ((codes.view(), scales.view()), &factor))
 }
 
@@ -124,21 +127,21 @@ pub fn feed_forward(
     let mut inter = InterHbm::new();
     let mut output = RowsHbm::new();
     for tile in 0..TILES {
-        let act = Transfer::<UpAct, Tdma>::new().forward(device, (rows, tile));
+        let act = Contramap::<UpAct, Tdma>::new().forward(device, (rows, tile));
         let register = FillRows::<UpRegister>::new().forward(device, act.view());
         let (mut gate, mut up) = (InterDm::new(), InterDm::new());
         ProjectRows::<72>::new().forward(device, (&register, &gate_weight, gate.view_mut()));
         ProjectRows::<72>::new().forward(device, (&register, &up_weight, up.view_mut()));
         let gated =
             Target::<SwiGlu, InterDm, Direct<Main>>::default().forward(device, (&gate, &up));
-        inter = Transfer::<InterHbm, Tdma>::new().forward(device, (inter, tile, &gated));
-        let act = Transfer::<DownAct, Tdma>::new().forward(device, (&inter, tile));
+        inter = Contramap::<InterHbm, Tdma>::new().forward(device, (inter, tile, &gated));
+        let act = Contramap::<DownAct, Tdma>::new().forward(device, (&inter, tile));
         let register = FillRows::<DownRegister>::new().forward(device, act.view());
         let mut shard = SumDm::new();
         ProjectRows::<96>::new().forward(device, (&register, &down_weight, shard.view_mut()));
-        let base = Transfer::<SumDm, Tdma>::new().forward(device, (residual, tile));
+        let base = Contramap::<SumDm, Tdma>::new().forward(device, (residual, tile));
         let sum = reduce(device, &shard, &base);
-        output = Transfer::<RowsHbm, Tdma>::new().forward(device, (output, tile, &sum));
+        output = Contramap::<RowsHbm, Tdma>::new().forward(device, (output, tile, &sum));
     }
     output
 }

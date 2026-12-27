@@ -6,7 +6,7 @@ use super::{
     Source, Weight,
 };
 use crate::Module;
-use crate::ops::functional::collective::{Owners, Pieces, TileRows, Tiled};
+use crate::ops::functional::linear::collective::{Owners, Pieces, TileRows, Tiled};
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::live::{BlockPrefix, Live};

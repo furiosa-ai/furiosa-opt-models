@@ -8,26 +8,20 @@ pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::attention;
 use crate::modules::generic::{Branch, Interleave};
 use crate::modules::{feedforward::glu::Glu, language, transformer};
+use crate::ops::functional::activation::Silu;
+use crate::ops::functional::activation::elementwise::add::Add;
+use crate::ops::functional::activation::elementwise::cast::Convert;
+use crate::ops::functional::activation::elementwise::multiply::{Multiply, RowScale};
 use crate::ops::functional::attention::Attention;
-use crate::ops::functional::index::gather::RowStorage;
-use crate::ops::functional::pointwise::cast::Convert;
-use crate::ops::functional::{
-    attention::full,
-    embedding::Lookup,
-    index::{
-        scatter::Scatter,
-        table::{KeyValue, Read, Selection},
-    },
-    linear::Affine,
-    normalization::Rms,
-    pointwise::{
-        activation::Silu,
-        add::Add,
-        gated,
-        multiply::{Multiply, RowScale},
-    },
-    rotary,
-};
+use crate::ops::functional::attention::full;
+use crate::ops::functional::attention::table::{KeyValue, Read, Selection};
+use crate::ops::functional::embedding::Lookup;
+use crate::ops::functional::embedding::gather::RowStorage;
+use crate::ops::functional::embedding::scatter::Scatter;
+use crate::ops::functional::linear::Affine;
+use crate::ops::functional::normalization::Rms;
+use crate::ops::functional::normalization::adaptive::gated;
+use crate::ops::functional::rotary;
 use std::marker::PhantomData;
 
 /// Catalog composition specialized to the checkpoint's text and vision sizes.
