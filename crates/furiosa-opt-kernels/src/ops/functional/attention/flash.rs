@@ -14,8 +14,7 @@
 //!   first half takes that half alone, 32 keys a slice.
 
 use crate::ops::functional::attention::Attention;
-use crate::ops::primitives::method::SLICES;
-use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, SLICES, Sub};
 use crate::ops::primitives::{Contramap, Turn, ZipWith};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar;

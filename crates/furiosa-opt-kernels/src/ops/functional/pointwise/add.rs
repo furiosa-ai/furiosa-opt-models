@@ -369,7 +369,7 @@ where
         let output = ZipWith::<
             DmTensor<i32, Chips, Cluster, Slice, Elements<Elem>>,
             Interleave<m![{ Elements<Elem> } / 8]>,
-        >::on(Unit::default(), |pair, ()| pair.zip_add())
+        >::words(Unit::default(), |pair, ()| pair.zip_add())
         .forward(device, (lhs, rhs, ()));
         // SAFETY: inverse of the local flattening above.
         unsafe { output.reshape() }

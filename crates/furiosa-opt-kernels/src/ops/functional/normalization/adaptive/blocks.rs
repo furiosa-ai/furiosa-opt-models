@@ -322,7 +322,8 @@ where
                             let weight = B::<T, A, V>::new().forward(&mut *device, weight);
                             let scale: Feature<R<T, A, V>, Width, Chips> =
                                 scale.to_dm(&mut device.tdma);
-                            Map::<Operand<R<T, A, V>, Width, Chips>, Features<Width>>::from_main(
+                            Map::<Operand<R<T, A, V>, Width, Chips>, Features<Width>>::on(
+                                Main,
                                 |x| x.narrow().add(1.0_f32).mul(&weight).widen(),
                             )
                             .forward(&mut *device, scale.view())
@@ -410,7 +411,7 @@ where
                             let (weight, scale) = (weight.view(), Block::<R>::row(scale, index));
                             let weight = Block::<R>::new().forward(&mut *device, weight);
                             let scale: Feature<R, Width, Chips> = scale.to_dm(&mut device.tdma);
-                            Map::<Operand<R, Width, Chips>, Features<Width>>::from_main(|x| {
+                            Map::<Operand<R, Width, Chips>, Features<Width>>::on(Main, |x| {
                                 x.narrow().add(1.0_f32).mul(&weight).widen()
                             })
                             .forward(&mut *device, scale.view())

@@ -1,12 +1,16 @@
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::stage::{Narrow, Tag, Widen};
 use furiosa_opt_std::prelude::*;
 
-use super::{Float, Lanes, Tags, Words, lanes, words};
+use super::Float;
+use super::float::Stored;
+use super::method::{Main, Sub, TensorUnit};
+use super::pass::{
+    Alone, Call, Destination, Eights, Fetching, Fours, OfEights, OfFours, Order, Own, Plain, Sink,
+    Stages, read, run,
+};
 use crate::Module;
-use crate::ops::primitives::method::{Sub, TensorUnit};
-use crate::tensor::map::ConstMapping;
+use crate::tensor::mapping::Packet;
 
 /// A function of every value of a tensor, in one pass of `Unit` that ends in `Dst`. An I32
 /// destination maps an I32 tensor, and any other an FP32 stream of its input.
@@ -14,256 +18,373 @@ use crate::tensor::map::ConstMapping;
 /// `Map::<Dst>::on(Sub, |x| x.rsqrt())`
 ///
 /// It reads the source in the order of `Dst`'s elements, or in the [`Packets`](super::Packets) of
-/// `Order`.
-pub struct Map<Dst, Order = (), Unit = (), F = ()>(
-    pub(super) Unit,
-    pub(super) F,
-    pub(super) PhantomData<fn() -> (Dst, Order)>,
-);
+/// `Order`, eight lanes wide.
+pub struct Map<Dst, Order = (), Unit = (), F = ()>(Unit, F, PhantomData<fn() -> (Dst, Order)>);
 
-impl<Out: Float, Chip: M, Cluster: M, Slice: M, Elem: ConstMapping>
+/// The order `Order` of a pass that only converts its values.
+pub struct Converted<Order>(PhantomData<Order>);
+
+/// The stage function of a pass that keeps the comparisons every value passes.
+pub struct Compared<D: VeScalar>([Cmp<D>; 4]);
+
+impl<Out: Float, Chip: M, Cluster: M, Slice: M, Elem: M>
     Map<DmTensor<Out, Chip, Cluster, Slice, Elem>>
 {
     pub const fn on<const T: Tu, Unit, F, Stage, Stashed>(
         unit: Unit,
         f: F,
-    ) -> Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, (), Unit, F>
+    ) -> Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, Own<Elem>, Unit, Fours<F, Alone>>
     where
         Unit: TensorUnit<Context = TuContext<T>>,
-        F: for<'l> Fn(
-            Lanes<'l, T, Narrow, Chip, Cluster, Slice, m![{ Elem } / 4], m![{ Elem } % 4]>,
-        ) -> Lanes<
-            'l,
-            T,
-            Stage,
-            Chip,
-            Cluster,
-            Slice,
-            m![{ Elem } / 4],
-            m![{ Elem } % 4],
-            f32,
-            Stashed,
-        >,
+        F: OfFours<T, Chip, Cluster, Slice, Elem, Stage, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        Map(unit, f, PhantomData)
+        Map(unit, Fours(f, PhantomData), PhantomData)
     }
 }
 
-impl<'a, const T: Tu, In, Out, Chip, Cluster, Slice, Source, Elem, Unit, F, Stage, Stashed>
-    Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
-    for Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, (), Unit, F>
-where
-    In: Float,
-    Out: Float,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Elem: ConstMapping,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Lanes<'l, T, Narrow, Chip, Cluster, Slice, m![{ Elem } / 4], m![{ Elem } % 4]>,
-    ) -> Lanes<
-        'l,
-        T,
-        Stage,
-        Chip,
-        Cluster,
-        Slice,
-        m![{ Elem } / 4],
-        m![{ Elem } % 4],
-        f32,
-        Stashed,
-    >,
-    Stage: stage::Stage + stage::CanTransitionTo<Widen>,
-    Stashed: StashState,
-{
-    type Output = DmTensor<Out, Chip, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-    ) -> Self::Output {
-        let input = lanes::<_, _, _, _, _, _, Elem>(Unit::context(device), input);
-        Out::commit(
-            (self.1)(input)
-                .0
-                .vector_widen_concat::<m![{ Elem } / 8], m![{ Elem } % 8]>()
-                .vector_final(),
-        )
-    }
-}
-
-/// The pass that fills registers.
-impl<Chip: M, Cluster: M, Slice: M, Elem: ConstMapping>
-    Map<VrfTensor<f32, Chip, Cluster, Slice, Elem>>
-{
+impl<Chip: M, Cluster: M, Slice: M, Elem: M> Map<VrfTensor<f32, Chip, Cluster, Slice, Elem>> {
     pub const fn on<F, Stage, Stashed>(
         unit: Sub,
         f: F,
-    ) -> Map<VrfTensor<f32, Chip, Cluster, Slice, Elem>, (), Sub, F>
+    ) -> Map<VrfTensor<f32, Chip, Cluster, Slice, Elem>, Own<Elem>, Sub, Fours<F, Alone>>
     where
-        F: for<'l> Fn(
-            Lanes<'l, { Tu::Sub }, Narrow, Chip, Cluster, Slice, m![{ Elem } / 4], m![{ Elem } % 4]>,
-        ) -> Lanes<
-            'l,
-            { Tu::Sub },
-            Stage,
-            Chip,
-            Cluster,
-            Slice,
-            m![{ Elem } / 4],
-            m![{ Elem } % 4],
-            f32,
-            Stashed,
-        >,
+        F: OfFours<{ Tu::Sub }, Chip, Cluster, Slice, Elem, Stage, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        Map(unit, f, PhantomData)
-    }
-}
-
-impl<'a, In, Chip, Cluster, Slice, Source, Elem, F, Stage, Stashed>
-    Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
-    for Map<VrfTensor<f32, Chip, Cluster, Slice, Elem>, (), Sub, F>
-where
-    In: Float,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Elem: ConstMapping,
-    F: for<'l> Fn(
-        Lanes<'l, { Tu::Sub }, Narrow, Chip, Cluster, Slice, m![{ Elem } / 4], m![{ Elem } % 4]>,
-    ) -> Lanes<
-        'l,
-        { Tu::Sub },
-        Stage,
-        Chip,
-        Cluster,
-        Slice,
-        m![{ Elem } / 4],
-        m![{ Elem } % 4],
-        f32,
-        Stashed,
-    >,
-    Stage: stage::Stage + stage::CanTransitionTo<Widen>,
-    Stashed: StashState,
-{
-    type Output = VrfTensor<f32, Chip, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-    ) -> Self::Output {
-        let input = lanes::<_, _, _, _, _, _, Elem>(Sub::context(device), input);
-        (self.1)(input)
-            .0
-            .vector_widen_concat::<m![{ Elem } / 8], m![{ Elem } % 8]>()
-            .vector_final()
-            .to_vrf()
+        Map(unit, Fours(f, PhantomData), PhantomData)
     }
 }
 
 impl<Chip: M, Cluster: M, Slice: M, Elem: M> Map<DmTensor<i32, Chip, Cluster, Slice, Elem>> {
+    /// `f` of the I32 stream, eight lanes wide.
     pub const fn on<const T: Tu, Unit, F, Stage, Stashed>(
         unit: Unit,
         f: F,
-    ) -> Map<DmTensor<i32, Chip, Cluster, Slice, Elem>, (), Unit, (Tags, F)>
+    ) -> Map<DmTensor<i32, Chip, Cluster, Slice, Elem>, Plain<Elem>, Unit, Eights<F, Alone, i32>>
     where
         Unit: TensorUnit<Context = TuContext<T>>,
-        F: for<'l> Fn(
-            Words<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8]>,
-        ) -> Words<
-            'l,
-            T,
-            Stage,
-            Chip,
-            Cluster,
-            Slice,
-            m![{ Elem } / 8],
-            m![{ Elem } % 8],
-            Stashed,
-        >,
+        F: OfEights<
+                T,
+                Chip,
+                Cluster,
+                Slice,
+                m![{ Elem } / 8],
+                m![{ Elem } % 8],
+                i32,
+                i32,
+                Stage,
+                Stashed,
+            >,
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        Map(unit, (None, f), PhantomData)
+        Map(unit, Eights::new(None, f), PhantomData)
     }
 
     /// As [`on`](Self::on), each value tagged by the four `comparisons` it passes, for
-    /// [`select`](Words::select) and guarded operands.
+    /// [`select`](super::Lanes::select) and guarded operands.
     pub const fn tagged<const T: Tu, Unit, F, Stage, Stashed>(
         unit: Unit,
         comparisons: [Cmp<i32>; 4],
         f: F,
-    ) -> Map<DmTensor<i32, Chip, Cluster, Slice, Elem>, (), Unit, (Tags, F)>
+    ) -> Map<DmTensor<i32, Chip, Cluster, Slice, Elem>, Plain<Elem>, Unit, Eights<F, Alone, i32>>
     where
         Unit: TensorUnit<Context = TuContext<T>>,
-        F: for<'l> Fn(
-            Words<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8]>,
-        ) -> Words<
-            'l,
-            T,
-            Stage,
-            Chip,
-            Cluster,
-            Slice,
-            m![{ Elem } / 8],
-            m![{ Elem } % 8],
-            Stashed,
-        >,
+        F: OfEights<
+                T,
+                Chip,
+                Cluster,
+                Slice,
+                m![{ Elem } / 8],
+                m![{ Elem } % 8],
+                i32,
+                i32,
+                Stage,
+                Stashed,
+            >,
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        Map(unit, (Some(comparisons), f), PhantomData)
+        Map(unit, Eights::new(Some(comparisons), f), PhantomData)
     }
 }
 
-impl<'a, const T: Tu, Chip, Cluster, Slice, Source, Elem, Unit, F, Stage, Stashed>
-    Module<DmTensorView<'a, i32, Chip, Cluster, Slice, Source>>
-    for Map<DmTensor<i32, Chip, Cluster, Slice, Elem>, (), Unit, (Tags, F)>
+impl<Out: MaterializableScalar, Chip: M, Cluster: M, Slice: M, Elem: M>
+    Map<DmTensor<Out, Chip, Cluster, Slice, Elem>>
+{
+    /// Each value rounded to the destination's type, past no other stage.
+    pub const fn cast<Unit: TensorUnit>(
+        unit: Unit,
+    ) -> Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, Converted<Plain<Elem>>, Unit> {
+        Map(unit, (), PhantomData)
+    }
+}
+
+impl<Chip: M, Cluster: M, Slice: M, Elem: M> Map<VrfTensor<i4, Chip, Cluster, Slice, Elem>> {
+    /// The tags of every value under four `comparisons`, for [`Bare::tagged`](super::Bare::tagged),
+    /// in a pass of `Main`.
+    pub const fn tags<D: VeScalar>(
+        comparisons: [Cmp<D>; 4],
+    ) -> Map<VrfTensor<i4, Chip, Cluster, Slice, Elem>, (), Main, Compared<D>> {
+        Map(Main, Compared(comparisons), PhantomData)
+    }
+}
+
+/// The passes in a named order. A destination of registers takes `Sub`, or `Main`, which hands its
+/// result to them.
+impl<Dst: Destination, O: Order> Map<Dst, O> {
+    /// `f` of a stream of what the lanes of `Dst` hold.
+    pub const fn on<const T: Tu, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> Map<Dst, O, Unit, Eights<F, Alone, Dst::Lane>>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: OfEights<
+                T,
+                Dst::Chip,
+                Dst::Cluster,
+                Dst::Slice,
+                O::Time,
+                O::Packet,
+                Dst::Lane,
+                Dst::Lane,
+                Stage,
+                Stashed,
+            >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Map(unit, Eights::new(None, f), PhantomData)
+    }
+
+    /// `f` of an FP32 stream of the source, for an I32 destination.
+    pub const fn floats<const T: Tu, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> Map<Dst, O, Unit, Eights<F, Alone, f32>>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: OfEights<
+                T,
+                Dst::Chip,
+                Dst::Cluster,
+                Dst::Slice,
+                O::Time,
+                O::Packet,
+                f32,
+                Dst::Lane,
+                Stage,
+                Stashed,
+            >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Map(unit, Eights::new(None, f), PhantomData)
+    }
+
+    /// `f` of an I32 source, for an FP32 destination.
+    pub const fn words<const T: Tu, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> Map<Dst, O, Unit, Eights<F, Alone, i32>>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: OfEights<
+                T,
+                Dst::Chip,
+                Dst::Cluster,
+                Dst::Slice,
+                O::Time,
+                O::Packet,
+                i32,
+                Dst::Lane,
+                Stage,
+                Stashed,
+            >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Map(unit, Eights::new(None, f), PhantomData)
+    }
+
+    /// `f` of a stream whose values are tagged by the four `comparisons` they pass, for
+    /// [`select`](super::Lanes::select) and guarded operands.
+    pub const fn tagged<const T: Tu, In: VeScalar, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        comparisons: [Cmp<In>; 4],
+        f: F,
+    ) -> Map<Dst, O, Unit, Eights<F, Alone, In>>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: OfEights<
+                T,
+                Dst::Chip,
+                Dst::Cluster,
+                Dst::Slice,
+                O::Time,
+                O::Packet,
+                In,
+                Dst::Lane,
+                Stage,
+                Stashed,
+            >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Map(unit, Eights::new(Some(comparisons), f), PhantomData)
+    }
+}
+
+impl<Out: MaterializableScalar, Chip: M, Cluster: M, Slice: M, Elem: M, O: Order>
+    Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, O>
+{
+    /// Each value rounded to the destination's type, past no other stage.
+    pub const fn cast<Unit: TensorUnit>(
+        unit: Unit,
+    ) -> Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, Converted<O>, Unit> {
+        Map(unit, (), PhantomData)
+    }
+}
+
+impl<'a, const T: Tu, Args, S, In, Out, Chip, Cluster, Slice, Source, Elem, O, Unit, F> Module<Args>
+    for Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, O, Unit, F>
 where
+    Args: Call<Alone, Inputs = DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Sink = S>,
+    S: Sink<T, Out, Chip, Cluster, Slice, Elem>,
+    In: MaterializableScalar + FetchCast<F::As>,
+    Out: Stored,
     Chip: M,
     Cluster: M,
     Slice: M,
     Source: M,
     Elem: M,
+    O: Order + Fetching<In>,
     Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Words<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8]>,
-    ) -> Words<
-        'l,
-        T,
-        Stage,
-        Chip,
-        Cluster,
-        Slice,
-        m![{ Elem } / 8],
-        m![{ Elem } % 8],
-        Stashed,
-    >,
-    Stage: stage::Stage,
-    Stashed: StashState,
+    F: Stages<T, Chip, Cluster, Slice, O, Out::Lane, ()>,
 {
-    type Output = DmTensor<i32, Chip, Cluster, Slice, Elem>;
+    type Output = S::Output;
+
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let (input, sink) = args.split();
+        run::<T, O, _, _, _, _, _, _, _, _, Elem, _>(
+            Unit::context(device),
+            &self.1,
+            input,
+            (),
+            sink,
+        )
+    }
+}
+
+impl<'a, In, D, Chip, Cluster, Slice, Source, Elem, O, F>
+    Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
+    for Map<VrfTensor<D, Chip, Cluster, Slice, Elem>, O, Sub, F>
+where
+    In: MaterializableScalar + FetchCast<F::As>,
+    D: VeScalar,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Elem: M,
+    O: Fetching<In>,
+    F: Stages<{ Tu::Sub }, Chip, Cluster, Slice, O, D, ()>,
+{
+    type Output = VrfTensor<D, Chip, Cluster, Slice, Elem>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: DmTensorView<'a, i32, Chip, Cluster, Slice, Source>,
+        input: DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
     ) -> Self::Output {
-        let (tags, f) = &self.1;
-        let input = words::<_, _, _, _, _, Elem>(Unit::context(device), input, *tags);
-        f(input)
-            .0
-            .vector_final()
-            .commit_trim::<m![{ Elem } % 8]>()
-            .commit()
+        let stream = read::<_, O, _, _, _, _, _, _>(&mut device.sub, input);
+        self.1.run(stream, ()).to_vrf()
+    }
+}
+
+impl<'a, In, D, Chip, Cluster, Slice, Source, Elem, O, F>
+    Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
+    for Map<VrfTensor<D, Chip, Cluster, Slice, Elem>, O, Main, F>
+where
+    In: MaterializableScalar + FetchCast<F::As>,
+    D: VeScalar,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Elem: M,
+    O: Fetching<In>,
+    F: Stages<{ Tu::Main }, Chip, Cluster, Slice, O, D, ()>,
+{
+    type Output = VrfTensor<D, Chip, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+    ) -> Self::Output {
+        let stream = read::<_, O, _, _, _, _, _, _>(&mut device.main, input);
+        self.1.run(stream, ()).to_vrf(&mut device.sub)
+    }
+}
+
+impl<'a, In, D, Chip, Cluster, Slice, Source, Elem>
+    Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
+    for Map<VrfTensor<i4, Chip, Cluster, Slice, Elem>, (), Main, Compared<D>>
+where
+    In: MaterializableScalar + FetchCast<D>,
+    D: VeScalar + Copy,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Elem: M,
+{
+    type Output = VrfTensor<i4, Chip, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+    ) -> Self::Output {
+        read::<_, Plain<Elem>, _, _, _, _, _, _>(&mut device.main, input)
+            .vector_intra_slice_tag(TagMode::Comparison(self.1.0))
+            .vector_log(&mut device.sub)
+    }
+}
+
+impl<'a, const T: Tu, Args, S, In, Out, Chip, Cluster, Slice, Source, Elem, O, Unit> Module<Args>
+    for Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, Converted<O>, Unit>
+where
+    Args: Call<Alone, Inputs = DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Sink = S>,
+    S: Sink<T, Out, Chip, Cluster, Slice, Elem>,
+    In: MaterializableScalar + FetchCast<f32>,
+    Out: MaterializableScalar,
+    f32: CastEngineCast<Out>,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Elem: M,
+    O: Fetching<In>,
+    Unit: TensorUnit<Context = TuContext<T>>,
+{
+    type Output = S::Output;
+
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let (input, sink) = args.split();
+        sink.store(
+            Unit::context(device)
+                .begin(input)
+                .fetch::<O::FetchTime, O::Fetch>()
+                .fetch_cast::<f32>()
+                .collect::<O::Time, O::Packet>()
+                .cast::<Out, m![{ O::Packet } # ({ Symbol<Packet<Out>> })]>()
+                .commit_trim::<O::Kept>(),
+        )
     }
 }

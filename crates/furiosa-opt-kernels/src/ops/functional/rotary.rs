@@ -283,7 +283,7 @@ impl<Slice: M, Count: M, Group: M, Row: AxisName, Input: M, Output: M>
         ZipWith::<
             DmTensor<bf16, Chip, Cluster, Slice, Output>,
             Unzip<Half, m![{ Count }, { Group }, OutputHalf], m![Row / 16], 16, Symbol<OutputHalf>>,
-        >::eights(Main, |halves| {
+        >::eights(Main, |halves, ()| {
             halves
                 .narrow()
                 .mul(low, ())
@@ -1729,7 +1729,7 @@ impl<Head: AxisName, Chips: M, Width: AxisName, Q: M>
                 16,
                 Symbol<OutputHalf>,
             >,
-        >::eights(Main, |halves| {
+        >::eights(Main, |halves, ()| {
             halves
                 .narrow()
                 .mul(low, ())
@@ -2014,7 +2014,7 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chip: M> Rotary<Head, Rotated
                 m![1, 1, OutputHalf, {Symbol<Row<Rotated>>}],
             >,
             Unzip<Half, m![OutputHalf], m![{Symbol<Row<Rotated>>} / 16], 16>,
-        >::eights(Main, |halves| halves.narrow().zip_add().widen())
+        >::eights(Main, |halves, ()| halves.narrow().zip_add().widen())
         .forward(&mut *device, (products.view(), output.view_mut()));
         let output: DmTensor<
             Out,
@@ -3620,7 +3620,7 @@ fn rotate_intra<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: Axi
                 16,
                 Symbol<OutputHalf>,
             >,
-        >::eights(Main, |halves| {
+        >::eights(Main, |halves, ()| {
             halves
                 .narrow()
                 .mul(&low, ())
@@ -3782,7 +3782,7 @@ where
                 16,
                 Symbol<OutputHalf>,
             >,
-        >::eights(Unit::default(), |halves| {
+        >::eights(Unit::default(), |halves, ()| {
             halves
                 .narrow()
                 .mul(&low, ())

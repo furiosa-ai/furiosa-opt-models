@@ -13,7 +13,7 @@ use super::rounded::Rounded;
 use crate::Module;
 
 /// `Lane` by `Groups` rows of `In % Chunk` inputs, input quads outermost.
-pub type RowRegister<X, C, S, Lane, Groups, In, Chunk> = TrfTensor<
+pub(crate) type RowRegister<X, C, S, Lane, Groups, In, Chunk> = TrfTensor<
     bf16,
     X,
     C,
@@ -24,10 +24,10 @@ pub type RowRegister<X, C, S, Lane, Groups, In, Chunk> = TrfTensor<
 
 /// Loads a [`RowRegister`] from rows in any order of the same slices.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct FillRows<Register>(PhantomData<fn() -> Register>);
+pub(crate) struct FillRows<Register>(PhantomData<fn() -> Register>);
 
 impl<Register> FillRows<Register> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(PhantomData)
     }
 }
@@ -61,10 +61,10 @@ impl<'a, X: M, C: M, S: M, E: M, Lane: M, Groups: M, In: AxisName, Chunk: Count>
 /// Projects a [`RowRegister`] into `Kept` outputs a slice of `DstS` for each of its eight rows.
 /// A bias, held over the count of input groups that sum, joins their partials before the rounding.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct ProjectRows<const KEPT: usize>;
+pub(crate) struct ProjectRows<const KEPT: usize>;
 
 impl<const KEPT: usize> ProjectRows<KEPT> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self
     }
 }

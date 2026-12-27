@@ -131,7 +131,7 @@ impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
         (lhs, rhs): (&'a DmTensor<i32, X, C, S, E>, &'b DmTensor<i32, X, C, S, E>),
     ) -> Self::Output {
         const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-        ZipWith::<Self::Output, Interleave<m![{ E } / 8]>>::on(Main, |pair, ()| pair.zip_sub())
+        ZipWith::<Self::Output, Interleave<m![{ E } / 8]>>::words(Main, |pair, ()| pair.zip_sub())
             .forward(device, (lhs.view(), rhs.view(), ()))
     }
 }

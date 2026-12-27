@@ -127,7 +127,7 @@ impl<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName>
             ZipWith::<
                 DmTensor<bf16, Chips, C, S, Place<T, H, Head>>,
                 Unzip<Half, m![T % 4, { H }, Turned], m![Head % 64 / 16], 16, Symbol<Turned>>,
-            >::eights(Main, |halves| {
+            >::eights(Main, |halves, ()| {
                 halves
                     .narrow()
                     .mul(&low, ())

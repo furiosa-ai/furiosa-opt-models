@@ -2,7 +2,7 @@ use super::*;
 use crate::ops::functional::vector::SMALLEST;
 use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{
-    Along, Contramap, Dense, Everywhere, Finite, Fold, Map, Monoid, Ordered, Packets,
+    Along, Contramap, Dense, Everywhere, Finite, Fold, Map, Monoid, Ordered, Packets, Routed,
 };
 use core::marker::PhantomData;
 
@@ -276,7 +276,7 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
         };
         Contramap::<
             Lanes<Hidden, Intermediate, Rows>,
-            Ordered<
+            Routed<
                 Packets<
                     m![Rows % 8, Rows % 16 / 8, Hidden % 128 / 32, Rows / (Rows / 8)],
                     m![Hidden % 32],

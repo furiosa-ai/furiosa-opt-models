@@ -22,7 +22,6 @@ use furiosa_opt_std::prelude::*;
 use crate::tensor::map::{ConstMap, ConstMapping};
 
 pub use contramap::{Contramap, Prefix, Ring, Turn, at, at_mut};
-pub use eights::Eights;
 pub use flat_map::FlatMap;
 pub(crate) use float::Finite;
 pub use float::Float;
@@ -30,20 +29,19 @@ pub use fold::{
     Across, Along, Dense, Dot, Down, Each, Everywhere, Fold, Monoid, Parts, SliceReduce, Slices,
 };
 pub use map::Map;
-pub use packets::{InOrder, Ordered, Packets};
+pub use pass::{InOrder, Ordered, Packets, Routed};
 pub use scan::{Cumsum, Scan};
-pub use stream::{Lanes, Pairs, Words};
+pub use stream::{Bare, Lanes, Pairs, Words};
 pub(crate) use zip_with::Term;
 pub use zip_with::{Interleave, Unzip, ZipWith};
 
 pub(crate) mod contramap;
-mod eights;
 mod flat_map;
 mod float;
 pub(crate) mod fold;
 mod map;
 pub mod method;
-mod packets;
+mod pass;
 mod scan;
 mod stream;
 mod zip_with;

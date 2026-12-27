@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Contramap, check_vrf};
 use crate::Module;
-use crate::ops::primitives::method::{Main, Sub, Switch};
+use crate::ops::primitives::method::{Sub, Switch};
 use crate::tensor::map::{ConstMapping, SizeOf};
 use crate::tensor::mapping::Packet;
 
@@ -51,42 +51,6 @@ where
     Dst: M,
 {
     type Aligned = Pair<SL::Aligned, SR::Aligned>;
-}
-
-impl<D, Chips, SrcCluster, DstCluster, SrcSlice, SrcElem, DstSlice, DstElem>
-    Module<&DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>>
-    for Contramap<DmTensor<D, Chips, DstCluster, DstSlice, DstElem>, Switch<Main>>
-where
-    D: MaterializableScalar,
-    Chips: M,
-    SrcCluster: M,
-    DstCluster: M,
-    SrcSlice: ConstMapping + AlignSlice<DstSlice> + 'static,
-    SrcElem: ConstMapping + 'static,
-    DstSlice: ConstMapping + 'static,
-    DstElem: ConstMapping + 'static,
-{
-    type Output = DmTensor<D, Chips, DstCluster, DstSlice, DstElem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>,
-    ) -> Self::Output {
-        const {
-            assert!(
-                SrcCluster::SIZE == DstCluster::SIZE,
-                "Switch Dm -> Dm cluster count must match"
-            );
-        }
-        // SAFETY: equivalent physical cluster count; preserves per-cluster data ownership.
-        let view = unsafe {
-            input
-                .view()
-                .reshape::<Chips, DstCluster, SrcSlice, SrcElem>()
-        };
-        switch_dm(&mut device.main, view)
-    }
 }
 
 impl<D, Chips, SrcCluster, DstCluster, SrcSlice, SrcElem, DstSlice, DstElem>

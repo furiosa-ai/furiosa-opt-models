@@ -5,20 +5,18 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub use collective::{
-    AllGather, AllToAll, ChipPermutation, ChipShard, ClusterSwap, Cross4, Peer, SlicePrefix, Swap2,
-    Swap4, TileWindow,
+    AllGather, AllToAll, ChipPermutation, ChipShard, ClusterSwap, Cross4, Peer, Swap2, Swap4,
+    TileWindow,
 };
 pub use halves::{Halves, LandHalves, SendHalves, SplitHalves};
 pub use place::{LandTile, LoadTile, StageTile, StoreTile};
-pub use quantize::QuantCodes;
 pub use reorder::{Ring, Turn};
 pub use route::{AlignSlice, Route, route, switch_config};
 pub use tile::{InnerTile, LeadingAxis};
 pub use view::{Prefix, at, at_mut};
 
 use crate::Module;
-use crate::ops::primitives::method::SLICES;
-use crate::ops::primitives::method::{Tdma, TransferMethod};
+use crate::ops::primitives::method::{SLICES, Tdma, TransferMethod};
 use crate::tensor::memory::StackedTensor;
 use crate::tensor::quant::scaled::{ScaleFormat, Scaled};
 
@@ -27,8 +25,8 @@ use register::check_vrf;
 mod chunk;
 mod collective;
 mod halves;
+mod ordered;
 mod place;
-mod quantize;
 mod register;
 mod reorder;
 pub mod route;
@@ -59,23 +57,6 @@ where
 
     fn forward(&self, device: &mut Device, sources: [Source; N]) -> Self::Output {
         sources.map(|source| Contramap::<Dst, Method>::new().forward(device, source))
-    }
-}
-
-impl<'a, 'b, SrcC, SrcS, DstC, DstS, F, Method> Module<(&'a SrcC, &'b SrcS)>
-    for Contramap<Scaled<DstC, DstS, F>, Method>
-where
-    F: ScaleFormat,
-    Method: TransferMethod,
-    Contramap<DstC, Method>: Module<&'a SrcC, Output = DstC>,
-    Contramap<DstS, Method>: Module<&'b SrcS, Output = DstS>,
-{
-    type Output = Scaled<DstC, DstS, F>;
-
-    fn forward(&self, device: &mut Device, (codes, scales): (&'a SrcC, &'b SrcS)) -> Self::Output {
-        let codes = Contramap::<DstC, Method>::new().forward(device, codes);
-        let scales = Contramap::<DstS, Method>::new().forward(device, scales);
-        Scaled::new(codes, scales)
     }
 }
 

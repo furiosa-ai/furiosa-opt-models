@@ -8,7 +8,7 @@ use crate::ops::functional::normalization::{Chunk, RowMajor, Spread};
 use crate::ops::functional::reduction::Selected;
 use crate::ops::functional::transfer::InnerTile;
 use crate::ops::primitives::method::{Main, Target, Tdma};
-use crate::ops::primitives::{Contramap, Map, Ordered, Packets};
+use crate::ops::primitives::{Contramap, Map, Packets, Routed};
 use crate::tensor::axis::{self, Lanes, Single, Tile};
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
 use crate::tensor::live::{BlockPrefix, Live};
@@ -74,10 +74,10 @@ impl Store {
             slice0: 1,
         };
         if const { <Chunk<Width> as AxisName>::SIZE == 16 } {
-            return Contramap::<Stored<Chips, Width, Rows>, Ordered<Whole<Rows, Width>>>::new()
+            return Contramap::<Stored<Chips, Width, Rows>, Routed<Whole<Rows, Width>>>::new()
                 .forward(device, (input.view(), route));
         }
-        Contramap::<Stored<Chips, Width, Rows>, Ordered<Parts<Rows, Width>>>::new()
+        Contramap::<Stored<Chips, Width, Rows>, Routed<Parts<Rows, Width>>>::new()
             .forward(device, (input.view(), route))
     }
 }

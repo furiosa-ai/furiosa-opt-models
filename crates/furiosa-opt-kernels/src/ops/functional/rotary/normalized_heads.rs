@@ -107,7 +107,7 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
         let output = ZipWith::<
             DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Rotated<N, Head>>,
             Unzip<Half, m![{ Local<N> }, OutputHalf], m![{ HalfWidth<Head> } / 16], 16>,
-        >::eights(Main, |halves| halves.narrow().zip_add().widen())
+        >::eights(Main, |halves, ()| halves.narrow().zip_add().widen())
         .forward(&mut *device, products.view());
         // SAFETY: the two output halves have the same in-slice order as a full head.
         let output =

@@ -311,7 +311,7 @@ where
             let (weight, scale) = (norm.weight.tensor().view(), Self::table_row(scale, index));
             let weight = self.forward(&mut *device, weight);
             let scale: Part<bf16, W, X, E, ROWS, SLICES> = scale.to_dm(&mut device.tdma);
-            Map::<Operand<W, X, E, ROWS, SLICES>, Eights<W, E>>::from_main(|x| {
+            Map::<Operand<W, X, E, ROWS, SLICES>, Eights<W, E>>::on(Main, |x| {
                 x.narrow().add(1.0_f32).mul(&weight).widen()
             })
             .forward(&mut *device, scale.view())
@@ -375,7 +375,7 @@ impl<W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
             &mut Part<bf16, W, X, E, ROWS, SLICES>,
         ),
     ) {
-        let scaled = Map::<Operand<W, X, E, ROWS, SLICES>, Eights<W, E>>::from_main(|x| {
+        let scaled = Map::<Operand<W, X, E, ROWS, SLICES>, Eights<W, E>>::on(Main, |x| {
             x.narrow().mul(gate).widen()
         })
         .forward(&mut *device, branch.view());

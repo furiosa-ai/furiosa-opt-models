@@ -3,8 +3,7 @@
 
 use crate::Module;
 pub(crate) use crate::ops::primitives::Float;
-use crate::ops::primitives::method::SLICES;
-use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, SLICES, Sub};
 use crate::ops::primitives::{Contramap, ZipWith};
 pub(crate) use crate::tensor::mapping::Flat;
 pub use accumulate::AccumulateTile;

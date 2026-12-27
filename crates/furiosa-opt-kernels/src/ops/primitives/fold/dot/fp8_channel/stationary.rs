@@ -11,8 +11,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Contract, FP8_BYTES};
 use crate::Module;
-use crate::ops::primitives::method::TRF;
-use crate::ops::primitives::method::{Main, Switch};
+use crate::ops::primitives::method::{Main, Switch, TRF};
 use crate::tensor::map::{ConstMapping, SizeOf};
 
 /// All inputs of a slice's rows: a ring's slices hold `Low` of them each.
@@ -121,10 +120,10 @@ where
 
 /// Sums of codes as values, each times its row's and its output's scale, in place `slot`.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct Descale<Dst>(PhantomData<fn() -> Dst>);
+pub(crate) struct Descale<Dst>(PhantomData<fn() -> Dst>);
 
 impl<Dst> Descale<Dst> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(PhantomData)
     }
 }

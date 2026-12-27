@@ -14,65 +14,6 @@ pub struct InnerTile<const COUNT: usize>(pub usize);
 
 impl<'a, D, Chips, Rows, ColTile, ColElem, Cluster, Slice, Elem>
     Module<(
-        HbmTensor<D, Chips, Pair<Symbol<Rows>, Pair<ColTile, ColElem>>>,
-        (usize, usize),
-        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-    )> for Contramap<HbmTensor<D, Chips, Pair<Symbol<Rows>, Pair<ColTile, ColElem>>>, Tdma>
-where
-    D: MaterializableScalar,
-    Chips: M,
-    Rows: AxisName,
-    ColTile: ConstMapping + 'static,
-    ColElem: ConstMapping + 'static,
-    Cluster: ConstMapping + 'static,
-    Slice: ConstMapping + 'static,
-    Elem: LeadingAxis + ConstMapping + 'static,
-{
-    type Output = HbmTensor<D, Chips, Pair<Symbol<Rows>, Pair<ColTile, ColElem>>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (mut dst, (row_tile, col_tile), src): (
-            HbmTensor<D, Chips, Pair<Symbol<Rows>, Pair<ColTile, ColElem>>>,
-            (usize, usize),
-            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-        ),
-    ) -> Self::Output {
-        type Column<T, E> = Pair<T, E>;
-        type Rest<R, C, S, E, T, I> = TileRows<R, C, S, E, Column<T, I>>;
-        let row = row_tile
-            % const { Tiles::<Rows, Cluster, Slice, Elem, Column<ColTile, ColElem>>::SIZE };
-        let column = col_tile % ColTile::SIZE;
-        // SAFETY: the tiles' rows are HBM's in order.
-        let rows = unsafe {
-            dst.view_mut().reshape::<Chips, m![
-                { Tiles<Rows, Cluster, Slice, Elem, Column<ColTile, ColElem>> },
-                { Rest<Rows, Cluster, Slice, Elem, ColTile, ColElem> },
-                { ColTile },
-                { ColElem }
-            ]>()
-        };
-        let place = rows
-            .tile::<Tiles<Rows, Cluster, Slice, Elem, Column<ColTile, ColElem>>, 1, m![
-                { WriteTile<Rows, Cluster, Slice, Elem, Column<ColTile, ColElem>> },
-                { Rest<Rows, Cluster, Slice, Elem, ColTile, ColElem> },
-                { ColTile },
-                { ColElem }
-            ]>(row)
-            .tile::<ColTile, 1, m![
-                { WriteTile<Rows, Cluster, Slice, Elem, Column<ColTile, ColElem>> },
-                { Rest<Rows, Cluster, Slice, Elem, ColTile, ColElem> },
-                { ColTile } = 1 #{!} ({ Symbol<SizeOf<ColTile>> }),
-                { ColElem }
-            ]>(column);
-        src.view().to_hbm_view(&mut device.tdma, place);
-        dst
-    }
-}
-
-impl<'a, D, Chips, Rows, ColTile, ColElem, Cluster, Slice, Elem>
-    Module<(
         &'a HbmTensor<D, Chips, Pair<Symbol<Rows>, Pair<ColTile, ColElem>>>,
         (usize, usize),
     )> for Contramap<DmTensor<D, Chips, Cluster, Slice, Elem>, Tdma>
@@ -123,67 +64,6 @@ where
                 { ColTile } = 1 # ({ Symbol<SizeOf<ColTile>> }),
                 { ColElem }
             ]>(column)
-            .to_dm(&mut device.tdma)
-    }
-}
-
-impl<'a, D, Chips, ClA, ClB, Outer, Rows, Inner, Cluster, Slice, Elem>
-    Module<(
-        &'a HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>,
-        (usize, usize),
-    )> for Contramap<DmTensor<D, Chips, Cluster, Slice, Elem>, Tdma>
-where
-    D: MaterializableScalar,
-    Chips: M,
-    ClA: ConstMapping + 'static,
-    ClB: Count + 'static,
-    Outer: ConstMapping + 'static,
-    Rows: AxisName,
-    Inner: ConstMapping + 'static,
-    Cluster: ConstMapping + 'static,
-    Slice: ConstMapping + 'static,
-    Elem: LeadingAxis + ConstMapping + 'static,
-{
-    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (src, (outer_idx, row_tile)): (
-            &'a HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>,
-            (usize, usize),
-        ),
-    ) -> Self::Output {
-        type Known<A, B, O, I> = Pair<Stride<A, B>, Pair<O, I>>;
-        type Rest<R, C, S, E, A, B, O, I> = TileRows<R, C, S, E, Known<A, B, O, I>>;
-        check_dm_bounds::<Cluster, Slice>();
-        let outer = outer_idx % Outer::SIZE;
-        let row = row_tile
-            % const { Tiles::<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>>::SIZE };
-        // SAFETY: the tiles' rows are HBM's in order.
-        let rows = unsafe {
-            src.view().reshape::<Chips, m![
-                { Stride<ClA, ClB> },
-                { Outer },
-                { Tiles<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>> },
-                { Rest<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> },
-                { Inner }
-            ]>()
-        };
-        rows.tile::<Outer, 1, m![
-            { Stride<ClA, ClB> },
-            { Outer } = 1 # ({ Symbol<SizeOf<Outer>> }),
-            { Tiles<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>> },
-            { Rest<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> },
-            { Inner }
-        ]>(outer)
-            .tile::<Tiles<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>>, 1, m![
-                { Stride<ClA, ClB> },
-                { Outer } = 1 # ({ Symbol<SizeOf<Outer>> }),
-                { ReadTile<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>> },
-                { Rest<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> },
-                { Inner }
-            ]>(row)
             .to_dm(&mut device.tdma)
     }
 }

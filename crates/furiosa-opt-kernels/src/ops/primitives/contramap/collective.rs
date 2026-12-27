@@ -15,7 +15,6 @@ pub use shard::ChipShard;
 
 mod hbm;
 mod outer;
-mod partial;
 mod peer;
 mod shard;
 
@@ -57,10 +56,6 @@ impl TransferMethod for AllToAll<Pdma> {}
 /// Runtime-offset fixed-length row window `[offset..offset + LEN]` for looped HBM collectives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TileWindow<const LEN: usize>(pub usize);
-
-/// Compile-time row slice `[OFF, OFF + LEN)` for sliced HBM collectives.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
-pub struct SlicePrefix<const OFF: usize, const LEN: usize>;
 
 impl<D, Chips, Cluster, Slice, SrcElem, DstElem>
     Module<&DmTensor<D, Chips, Cluster, Slice, SrcElem>>

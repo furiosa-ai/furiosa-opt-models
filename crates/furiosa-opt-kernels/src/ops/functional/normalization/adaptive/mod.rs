@@ -208,7 +208,7 @@ where
         let weight = self.forward(&mut *device, &weight);
         let scale: Feature<bf16, Width, X> = scale.view().to_dm(&mut device.tdma);
         type Features<W> = Packets<m![W % 128 / 8], m![W % 8]>;
-        let gain = Map::<Operand<Width, X>, Features<Width>>::from_main(|x| {
+        let gain = Map::<Operand<Width, X>, Features<Width>>::on(Main, |x| {
             x.narrow().add(1.0_f32).widen()
         })
         .forward(&mut *device, scale.view());

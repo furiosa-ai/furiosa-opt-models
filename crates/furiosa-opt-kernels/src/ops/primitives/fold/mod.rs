@@ -1,7 +1,7 @@
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::stage::VeOrder::{InterFirst, IntraFirst};
-use furiosa_opt_std::prelude::stage::{Narrow, Tag, Way::Way4};
+use furiosa_opt_std::prelude::stage::{CanTransitionTo, IntraSliceReduce, Narrow, Tag, Way::Way4};
 use furiosa_opt_std::prelude::*;
 
 pub use along::{Along, Dense, Down, Everywhere, Slices};
@@ -12,6 +12,7 @@ mod along;
 pub(crate) mod dot;
 mod parts;
 
+use super::pass::Eight;
 use super::{Fetched, Float, Lanes, Words, lanes, words};
 use crate::Module;
 use crate::ops::primitives::method::{ContractMethod, TensorUnit};
@@ -75,6 +76,206 @@ impl Monoid {
             Self::Mean => panic!("an I32 mean is not exact"),
             Self::BitOr => panic!("masks fold under `Each`"),
         }
+    }
+}
+
+/// A scalar whose lanes the engine folds.
+pub trait Reduced: VeScalar {
+    /// Folds `Axis` within a slice, to `Rows` packets of `Lane`.
+    fn within<
+        'l,
+        const BY: Monoid,
+        const T: Tu,
+        Stage,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        Time: M,
+        Packet: M,
+        Stashed: StashState,
+        Axis: AxisName,
+        Rows: M,
+        Lane: M,
+    >(
+        stream: Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, Self, Stashed>,
+    ) -> Lanes<'l, T, IntraSliceReduce, Chip, Cluster, Slice, Rows, Lane, Self, Stashed>
+    where
+        Stage: stage::Stage + CanTransitionTo<IntraSliceReduce>;
+
+    /// Folds the slices that `To` does not tell apart, after a fold within each.
+    fn across<
+        'l,
+        const BY: Monoid,
+        const T: Tu,
+        Stage,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        To: M,
+        Time: M,
+        Packet: M,
+        Stashed: StashState,
+    >(
+        stream: Eight<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, Self, Stashed>,
+    ) -> VectorFinalTensor<'l, T, Self, Chip, Cluster, To, Time, Packet>
+    where
+        Stage: stage::IntraSliceStage + CanTransitionTo<stage::InterSliceReduce>;
+
+    /// [`across`](Self::across) as the only stage of a pass.
+    fn first_across<
+        'l,
+        const BY: Monoid,
+        const T: Tu,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        To: M,
+        Time: M,
+        Packet: M,
+    >(
+        stream: VectorInitTensor<'l, T, Self, Chip, Cluster, Slice, Time, Packet>,
+    ) -> VectorFinalTensor<'l, T, Self, Chip, Cluster, To, Time, Packet>;
+}
+
+impl Reduced for f32 {
+    fn within<
+        'l,
+        const BY: Monoid,
+        const T: Tu,
+        Stage,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        Time: M,
+        Packet: M,
+        Stashed: StashState,
+        Axis: AxisName,
+        Rows: M,
+        Lane: M,
+    >(
+        stream: Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, Self, Stashed>,
+    ) -> Lanes<'l, T, IntraSliceReduce, Chip, Cluster, Slice, Rows, Lane, Self, Stashed>
+    where
+        Stage: stage::Stage + CanTransitionTo<IntraSliceReduce>,
+    {
+        Lanes(
+            stream
+                .0
+                .vector_intra_slice_reduce::<Axis, Rows, Lane>(const { BY.within() }),
+        )
+    }
+
+    fn across<
+        'l,
+        const BY: Monoid,
+        const T: Tu,
+        Stage,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        To: M,
+        Time: M,
+        Packet: M,
+        Stashed: StashState,
+    >(
+        stream: Eight<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, Self, Stashed>,
+    ) -> VectorFinalTensor<'l, T, Self, Chip, Cluster, To, Time, Packet>
+    where
+        Stage: stage::IntraSliceStage + CanTransitionTo<stage::InterSliceReduce>,
+    {
+        stream
+            .0
+            .vector_inter_slice_reduce::<To, Time>(const { BY.across() })
+            .vector_final()
+    }
+
+    fn first_across<
+        'l,
+        const BY: Monoid,
+        const T: Tu,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        To: M,
+        Time: M,
+        Packet: M,
+    >(
+        stream: VectorInitTensor<'l, T, Self, Chip, Cluster, Slice, Time, Packet>,
+    ) -> VectorFinalTensor<'l, T, Self, Chip, Cluster, To, Time, Packet> {
+        stream
+            .vector_inter_slice_reduce::<To, Time>(const { BY.across() })
+            .vector_final()
+    }
+}
+
+impl Reduced for i32 {
+    fn within<
+        'l,
+        const BY: Monoid,
+        const T: Tu,
+        Stage,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        Time: M,
+        Packet: M,
+        Stashed: StashState,
+        Axis: AxisName,
+        Rows: M,
+        Lane: M,
+    >(
+        stream: Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, Self, Stashed>,
+    ) -> Lanes<'l, T, IntraSliceReduce, Chip, Cluster, Slice, Rows, Lane, Self, Stashed>
+    where
+        Stage: stage::Stage + CanTransitionTo<IntraSliceReduce>,
+    {
+        Lanes(
+            stream
+                .0
+                .vector_intra_slice_reduce::<Axis, Rows, Lane>(const { BY.words().0 }),
+        )
+    }
+
+    fn across<
+        'l,
+        const BY: Monoid,
+        const T: Tu,
+        Stage,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        To: M,
+        Time: M,
+        Packet: M,
+        Stashed: StashState,
+    >(
+        stream: Eight<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, Self, Stashed>,
+    ) -> VectorFinalTensor<'l, T, Self, Chip, Cluster, To, Time, Packet>
+    where
+        Stage: stage::IntraSliceStage + CanTransitionTo<stage::InterSliceReduce>,
+    {
+        stream
+            .0
+            .vector_inter_slice_reduce::<To, Time>(const { BY.words().1 })
+            .vector_final()
+    }
+
+    fn first_across<
+        'l,
+        const BY: Monoid,
+        const T: Tu,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        To: M,
+        Time: M,
+        Packet: M,
+    >(
+        stream: VectorInitTensor<'l, T, Self, Chip, Cluster, Slice, Time, Packet>,
+    ) -> VectorFinalTensor<'l, T, Self, Chip, Cluster, To, Time, Packet> {
+        stream
+            .vector_inter_slice_reduce::<To, Time>(const { BY.words().1 })
+            .vector_final()
     }
 }
 

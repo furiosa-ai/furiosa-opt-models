@@ -1,6 +1,6 @@
 use super::*;
 use crate::ops::primitives::method::{Main, Sub};
-use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, Prefix, ZipWith};
+use crate::ops::primitives::{Contramap, Interleave, Map, Packets, Prefix, Routed, ZipWith};
 
 /// Short contractions retain the eight normalization row owners but only their first
 /// eight local rows: a 64-row, 8 KiB operand rather than a 128-row, 16 KiB operand.
@@ -326,7 +326,7 @@ fn compact_lanes<H: AxisName, I: AxisName, R: AxisName>(
     };
     Contramap::<
         CompactLanes<H, I, R>,
-        Ordered<
+        Routed<
             Packets<m![R % 8, H % 128 / 32, R / (R / 8)], m![H % 32], m![H % 32], m![R % 8]>,
             Sub,
         >,

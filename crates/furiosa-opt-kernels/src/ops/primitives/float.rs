@@ -4,6 +4,8 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+use super::fold::Reduced;
+
 /// Scalars widened to FP32 for arithmetic and converted back at the window boundary.
 pub trait Float: MaterializableScalar + FetchCast<f32> {
     const ZERO: Self;
@@ -55,6 +57,86 @@ pub trait Float: MaterializableScalar + FetchCast<f32> {
     >
     where
         P: CanApplyCast + CanApplyTranspose;
+}
+
+/// A scalar that a pass ends in: a [`Float`], which it rounds its FP32 lanes to, or I32.
+pub trait Stored: MaterializableScalar {
+    /// What the lanes of the pass hold.
+    type Lane: VeScalar + Reduced;
+
+    /// The values `Kept` of every packet.
+    fn trim<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
+        stream: VectorFinalTensor<'l, T, Self::Lane, Chip, Cluster, Slice, Time, Packet>,
+    ) -> CommitTrimTensor<'l, { T }, Self, Chip, Cluster, Slice, Time, Kept>;
+
+    /// The first value of every packet, packed eight bytes together.
+    fn pack<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Rows: M>(
+        stream: VectorFinalTensor<'l, T, Self::Lane, Chip, Cluster, Slice, Rows, m![1 # 8]>,
+    ) -> CommitTrimTensor<
+        'l,
+        { T },
+        Self,
+        Chip,
+        Cluster,
+        Slice,
+        m![{ Rows } / ({ Symbol<Word<Self>> })],
+        m![{ Rows } % ({ Symbol<Word<Self>> })],
+    >;
+}
+
+impl<D: Float> Stored for D {
+    type Lane = f32;
+
+    fn trim<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
+        stream: VectorFinalTensor<'l, T, f32, Chip, Cluster, Slice, Time, Packet>,
+    ) -> CommitTrimTensor<'l, { T }, Self, Chip, Cluster, Slice, Time, Kept> {
+        <D as Float>::trim(stream)
+    }
+
+    fn pack<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Rows: M>(
+        stream: VectorFinalTensor<'l, T, f32, Chip, Cluster, Slice, Rows, m![1 # 8]>,
+    ) -> CommitTrimTensor<
+        'l,
+        { T },
+        Self,
+        Chip,
+        Cluster,
+        Slice,
+        m![{ Rows } / ({ Symbol<Word<Self>> })],
+        m![{ Rows } % ({ Symbol<Word<Self>> })],
+    > {
+        <D as Float>::pack(stream)
+    }
+}
+
+impl Stored for i32 {
+    type Lane = i32;
+
+    fn trim<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
+        stream: VectorFinalTensor<'l, T, i32, Chip, Cluster, Slice, Time, Packet>,
+    ) -> CommitTrimTensor<'l, { T }, Self, Chip, Cluster, Slice, Time, Kept> {
+        stream.commit_trim::<Kept>()
+    }
+
+    fn pack<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Rows: M>(
+        stream: VectorFinalTensor<'l, T, i32, Chip, Cluster, Slice, Rows, m![1 # 8]>,
+    ) -> CommitTrimTensor<
+        'l,
+        { T },
+        Self,
+        Chip,
+        Cluster,
+        Slice,
+        m![{ Rows } / ({ Symbol<Word<Self>> })],
+        m![{ Rows } % ({ Symbol<Word<Self>> })],
+    > {
+        stream
+            .transpose::<
+                m![{ Rows } / ({ Symbol<Word<Self>> })],
+                m![{ Rows } % ({ Symbol<Word<Self>> }) # 8],
+            >()
+            .commit_trim()
+    }
 }
 
 /// Values of `D` in eight bytes, the least that data memory writes at once.

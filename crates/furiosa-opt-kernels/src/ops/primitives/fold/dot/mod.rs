@@ -5,35 +5,25 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-pub use batched::{
-    layout_valid as batched_layout_valid, layout_valid_packed as batched_layout_valid_packed,
-};
-pub use fp8_channel::Descale;
-pub use layout::Packet;
-pub use native::{INTER_SLICE_VRF_MAX, vrf_reduce_fits};
+pub(crate) use fp8_channel::Descale;
 
-use crate::ops::primitives::method::ContractMethod;
-use crate::ops::primitives::method::{TRF, VRF};
+use crate::ops::primitives::method::{ContractMethod, TRF, VRF};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 
-mod batched;
-pub mod blocks;
+pub(crate) mod blocks;
 mod fp8_block;
 mod fp8_channel;
 mod fp8_tensor;
 mod layout;
 mod native;
 pub(crate) mod rounded;
-pub mod rows;
+pub(crate) mod rows;
 
 /// TRF ping-pong half-bank budget per slice (`32 KiB`).
-pub const TRF_HALF: usize = TRF / 2;
+pub(crate) const TRF_HALF: usize = TRF / 2;
 
 /// Hardware DPE temporal accumulator capacity in elements per slice (`8 * InnerTime * Po <= 1024`).
-pub const DPE_ACC_CAPACITY: usize = 1024;
-
-/// Maximum per-pass width keeping VE intra-slice reduce accumulators within `acc_max_size = 8`.
-pub const OUT_PASS_MAX: usize = 32;
+pub(crate) const DPE_ACC_CAPACITY: usize = 1024;
 
 /// VRF scale budget per contraction pass (`8 KiB - 1 KiB` register cache).
 pub(super) const VRF_SCALE_LIMIT: usize = VRF - 1024;

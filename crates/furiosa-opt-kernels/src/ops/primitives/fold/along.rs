@@ -4,15 +4,19 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::stage::Way::Way4;
 use furiosa_opt_std::prelude::stage::{
-    CanTransitionTo, IntraSliceReduce, Standalone, VeOrder::IntraFirst,
+    CanTransitionTo, InterSliceReduce, IntraSliceReduce, IntraSliceStage, Standalone, Tag,
+    VeOrder::IntraFirst,
 };
 use furiosa_opt_std::prelude::*;
 
-use super::{Fold, Monoid};
+use super::{Fold, Monoid, Reduced};
 use crate::Module;
+use crate::ops::primitives::Lanes;
+use crate::ops::primitives::float::Stored;
 use crate::ops::primitives::method::TensorUnit;
-use crate::ops::primitives::packets::{Packets, Read, Tags, Written, read};
-use crate::ops::primitives::{Float, Lanes, Prefix};
+use crate::ops::primitives::pass::{
+    Alone, Call, Destination, Eight, Eights, Fetching, OfEights, Order, Sink, Tags, read, tagging,
+};
 
 /// Axis `Axis` folded to one value for each of `Rows`, the lanes of a packet too.
 ///
@@ -47,12 +51,9 @@ pub struct Dense;
 /// apart combine theirs.
 pub struct Slices<Order>(PhantomData<fn() -> Order>);
 
-/// The stage function of a fold over slices.
-pub struct Before<F>(F);
-
 /// The stage functions of a fold: `f` before it, of a source read as `As`, and `g` after it, of
 /// folded values `Mid`.
-pub struct Stages<As: VeScalar, Mid, F, G> {
+pub struct Around<As: VeScalar, Mid, F, G> {
     tags: Tags<As>,
     f: F,
     g: G,
@@ -76,139 +77,183 @@ type Mapped<'l, const T: Tu, Stage, Chip, Cluster, Slice, Time, Lane, D, Stashed
     { Way4 },
 >;
 
-impl<
-    const BY: Monoid,
-    Out: Float,
+/// A stage function that a fold follows.
+pub trait Before<
+    const T: Tu,
     Chip: M,
     Cluster: M,
-    To: M,
-    Elem: M,
-    Axis,
+    Slice: M,
+    O: Order,
+    As,
     Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    RowPacket: M,
-    RowKept,
-    Reach,
->
-    Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            Reach,
-        >,
-    >
+    Lane: M,
+    Mid,
+    Stage,
+    Stashed,
+>:
+    for<'l> Fn(
+    Eight<'l, T, Tag, Chip, Cluster, Slice, O::Time, O::Packet, As>,
+) -> Mapped<'l, T, Stage, Chip, Cluster, Slice, Time, Lane, Mid, Stashed> where
+    As: VeScalar,
+    Mid: VeScalar,
+    Stage: stage::Stage,
+    Stashed: StashState,
 {
-    /// Folds an FP32 stream.
-    pub const fn on<
-        const T: Tu,
-        Slice: M,
-        Mid: VeScalar,
-        Unit,
-        F,
-        G,
-        First,
-        Last,
-        FourTime,
-        Four,
-        Stashed,
-    >(
-        unit: Unit,
+}
 
-        f: F,
-        g: G,
-    ) -> Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            Reach,
-        >,
-        Unit,
-        Stages<f32, Mid, F, G>,
-    >
+impl<
+    const T: Tu,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    O: Order,
+    As,
+    Time: M,
+    Lane: M,
+    Mid,
+    Stage,
+    Stashed,
+    F,
+> Before<T, Chip, Cluster, Slice, O, As, Time, Lane, Mid, Stage, Stashed> for F
+where
+    As: VeScalar,
+    Mid: VeScalar,
+    Stage: stage::Stage,
+    Stashed: StashState,
+    F: for<'l> Fn(
+        Eight<'l, T, Tag, Chip, Cluster, Slice, O::Time, O::Packet, As>,
+    ) -> Mapped<'l, T, Stage, Chip, Cluster, Slice, Time, Lane, Mid, Stashed>,
+{
+}
+
+/// A stage function that follows a fold.
+pub trait After<
+    const T: Tu,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Time: M,
+    Lane: M,
+    Mid,
+    Rows: M,
+    Packet: M,
+    D,
+    Stage,
+    Stashed,
+>:
+    for<'l> Fn(
+    Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, Time, Lane, Mid, Stashed>,
+) -> Eight<'l, T, Stage, Chip, Cluster, Slice, Rows, Packet, D, Stashed> where
+    Mid: VeScalar,
+    D: VeScalar,
+    Stage: stage::Stage,
+    Stashed: StashState,
+{
+}
+
+impl<
+    const T: Tu,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Time: M,
+    Lane: M,
+    Mid,
+    Rows: M,
+    Packet: M,
+    D,
+    Stage,
+    Stashed,
+    G,
+> After<T, Chip, Cluster, Slice, Time, Lane, Mid, Rows, Packet, D, Stage, Stashed> for G
+where
+    Mid: VeScalar,
+    D: VeScalar,
+    Stage: stage::Stage,
+    Stashed: StashState,
+    G: for<'l> Fn(
+        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, Time, Lane, Mid, Stashed>,
+    ) -> Eight<'l, T, Stage, Chip, Cluster, Slice, Rows, Packet, D, Stashed>,
+{
+}
+
+/// How far a fold reaches: from what each of `Slice` folded to what each of `To` holds.
+pub trait Reaches<const BY: Monoid, D: VeScalar, Slice: M, To: M, Last: stage::Stage> {
+    fn reach<'l, const T: Tu, Chip: M, Cluster: M, Rows: M, Packet: M, Stashed: StashState>(
+        stream: Eight<'l, T, Last, Chip, Cluster, Slice, Rows, Packet, D, Stashed>,
+    ) -> VectorFinalTensor<'l, T, D, Chip, Cluster, To, Rows, Packet>;
+}
+
+impl<const BY: Monoid, D: VeScalar, Slice: M, Last: stage::Stage> Reaches<BY, D, Slice, Slice, Last>
+    for ()
+{
+    fn reach<'l, const T: Tu, Chip: M, Cluster: M, Rows: M, Packet: M, Stashed: StashState>(
+        stream: Eight<'l, T, Last, Chip, Cluster, Slice, Rows, Packet, D, Stashed>,
+    ) -> VectorFinalTensor<'l, T, D, Chip, Cluster, Slice, Rows, Packet> {
+        stream.0.vector_final()
+    }
+}
+
+impl<const BY: Monoid, D: Reduced, Slice: M, To: M, Last> Reaches<BY, D, Slice, To, Last>
+    for Everywhere
+where
+    Last: IntraSliceStage + CanTransitionTo<InterSliceReduce>,
+{
+    fn reach<'l, const T: Tu, Chip: M, Cluster: M, Rows: M, Packet: M, Stashed: StashState>(
+        stream: Eight<'l, T, Last, Chip, Cluster, Slice, Rows, Packet, D, Stashed>,
+    ) -> VectorFinalTensor<'l, T, D, Chip, Cluster, To, Rows, Packet> {
+        D::across::<BY, _, _, _, _, _, To, _, _, _>(stream)
+    }
+}
+
+/// What a destination of `D` keeps of the `Packet` that every row of a fold leaves.
+pub trait Keeps<D: Stored, Packet: M> {
+    fn keep<'s, const T: Tu, Chip: M, Cluster: M, Slice: M, Rows: M, Elem: M, S>(
+        stream: VectorFinalTensor<'s, T, D::Lane, Chip, Cluster, Slice, Rows, Packet>,
+        sink: S,
+    ) -> S::Output
     where
-        Unit: TensorUnit<Context = TuContext<T>>,
-        F: for<'l> Fn(
-            Read<'l, T, Chip, Cluster, Slice, Time, Packet, f32>,
-        )
-            -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, Mid, Stashed>,
-        G: for<'l> Fn(
-            Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, Mid, Stashed>,
-        )
-            -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, f32, Stashed>,
-        First: stage::Stage,
-        Last: stage::Stage,
-        Stashed: StashState,
-        FourTime: M,
-        Four: M,
+        S: Sink<T, D, Chip, Cluster, Slice, Elem>;
+}
+
+impl<D: Stored, Packet: M, Kept: M> Keeps<D, Packet> for Kept {
+    fn keep<'s, const T: Tu, Chip: M, Cluster: M, Slice: M, Rows: M, Elem: M, S>(
+        stream: VectorFinalTensor<'s, T, D::Lane, Chip, Cluster, Slice, Rows, Packet>,
+        sink: S,
+    ) -> S::Output
+    where
+        S: Sink<T, D, Chip, Cluster, Slice, Elem>,
     {
-        Fold(
-            unit,
-            Stages {
-                tags: None,
-                f,
-                g,
-                mid: PhantomData,
-            },
-            PhantomData,
-        )
+        sink.store(D::trim::<_, _, _, _, _, _, Kept>(stream))
+    }
+}
+
+impl<D: Stored> Keeps<D, m![1 # 8]> for Dense {
+    fn keep<'s, const T: Tu, Chip: M, Cluster: M, Slice: M, Rows: M, Elem: M, S>(
+        stream: VectorFinalTensor<'s, T, D::Lane, Chip, Cluster, Slice, Rows, m![1 # 8]>,
+        sink: S,
+    ) -> S::Output
+    where
+        S: Sink<T, D, Chip, Cluster, Slice, Elem>,
+    {
+        sink.store(D::pack(stream))
     }
 }
 
 impl<
     const BY: Monoid,
-    Chip: M,
-    Cluster: M,
-    To: M,
-    Elem: M,
-    Axis,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
+    Dst: Destination,
+    Axis: AxisName,
+    O: Order,
     RowTime: M,
     RowLane: M,
     Rows: M,
     RowPacket: M,
     RowKept,
     Reach,
->
-    Fold<
-        BY,
-        DmTensor<i32, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            Reach,
-        >,
-    >
+> Fold<BY, Dst, Folded<Axis, O, RowTime, RowLane, Rows, RowPacket, RowKept, Reach>>
 {
-    /// Folds an I32 stream.
+    /// Folds a stream of what the lanes of `Dst` hold.
     pub const fn on<
         const T: Tu,
         Slice: M,
@@ -223,44 +268,53 @@ impl<
         Stashed,
     >(
         unit: Unit,
-
         f: F,
         g: G,
     ) -> Fold<
         BY,
-        DmTensor<i32, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            Reach,
-        >,
+        Dst,
+        Folded<Axis, O, RowTime, RowLane, Rows, RowPacket, RowKept, Reach>,
         Unit,
-        Stages<i32, Mid, F, G>,
+        Around<Dst::Lane, Mid, F, G>,
     >
     where
         Unit: TensorUnit<Context = TuContext<T>>,
-        F: for<'l> Fn(
-            Read<'l, T, Chip, Cluster, Slice, Time, Packet, i32>,
-        )
-            -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, Mid, Stashed>,
-        G: for<'l> Fn(
-            Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, Mid, Stashed>,
-        )
-            -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, i32, Stashed>,
+        F: Before<
+                T,
+                Dst::Chip,
+                Dst::Cluster,
+                Slice,
+                O,
+                Dst::Lane,
+                FourTime,
+                Four,
+                Mid,
+                First,
+                Stashed,
+            >,
+        G: After<
+                T,
+                Dst::Chip,
+                Dst::Cluster,
+                Slice,
+                RowTime,
+                RowLane,
+                Mid,
+                Rows,
+                RowPacket,
+                Dst::Lane,
+                Last,
+                Stashed,
+            >,
         First: stage::Stage,
         Last: stage::Stage,
-        Stashed: StashState,
         FourTime: M,
         Four: M,
+        Stashed: StashState,
     {
         Fold(
             unit,
-            Stages {
+            Around {
                 tags: None,
                 f,
                 g,
@@ -285,44 +339,41 @@ impl<
         Stashed,
     >(
         unit: Unit,
-
         f: F,
         g: G,
     ) -> Fold<
         BY,
-        DmTensor<i32, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            Reach,
-        >,
+        Dst,
+        Folded<Axis, O, RowTime, RowLane, Rows, RowPacket, RowKept, Reach>,
         Unit,
-        Stages<f32, Mid, F, G>,
+        Around<f32, Mid, F, G>,
     >
     where
         Unit: TensorUnit<Context = TuContext<T>>,
-        F: for<'l> Fn(
-            Read<'l, T, Chip, Cluster, Slice, Time, Packet, f32>,
-        )
-            -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, Mid, Stashed>,
-        G: for<'l> Fn(
-            Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, Mid, Stashed>,
-        )
-            -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, i32, Stashed>,
+        F: Before<T, Dst::Chip, Dst::Cluster, Slice, O, f32, FourTime, Four, Mid, First, Stashed>,
+        G: After<
+                T,
+                Dst::Chip,
+                Dst::Cluster,
+                Slice,
+                RowTime,
+                RowLane,
+                Mid,
+                Rows,
+                RowPacket,
+                Dst::Lane,
+                Last,
+                Stashed,
+            >,
         First: stage::Stage,
         Last: stage::Stage,
-        Stashed: StashState,
         FourTime: M,
         Four: M,
+        Stashed: StashState,
     {
         Fold(
             unit,
-            Stages {
+            Around {
                 tags: None,
                 f,
                 g,
@@ -335,8 +386,8 @@ impl<
     /// As [`on`](Self::on), each value tagged by the four `comparisons` it passes.
     pub const fn tagged<
         const T: Tu,
+        As: VeScalar,
         Slice: M,
-        In: VeScalar,
         Mid: VeScalar,
         Unit,
         F,
@@ -348,44 +399,42 @@ impl<
         Stashed,
     >(
         unit: Unit,
-        comparisons: [Cmp<In>; 4],
+        comparisons: [Cmp<As>; 4],
         f: F,
         g: G,
     ) -> Fold<
         BY,
-        DmTensor<i32, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            Reach,
-        >,
+        Dst,
+        Folded<Axis, O, RowTime, RowLane, Rows, RowPacket, RowKept, Reach>,
         Unit,
-        Stages<In, Mid, F, G>,
+        Around<As, Mid, F, G>,
     >
     where
         Unit: TensorUnit<Context = TuContext<T>>,
-        F: for<'l> Fn(
-            Read<'l, T, Chip, Cluster, Slice, Time, Packet, In>,
-        )
-            -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, Mid, Stashed>,
-        G: for<'l> Fn(
-            Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, Mid, Stashed>,
-        )
-            -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, i32, Stashed>,
+        F: Before<T, Dst::Chip, Dst::Cluster, Slice, O, As, FourTime, Four, Mid, First, Stashed>,
+        G: After<
+                T,
+                Dst::Chip,
+                Dst::Cluster,
+                Slice,
+                RowTime,
+                RowLane,
+                Mid,
+                Rows,
+                RowPacket,
+                Dst::Lane,
+                Last,
+                Stashed,
+            >,
         First: stage::Stage,
         Last: stage::Stage,
-        Stashed: StashState,
         FourTime: M,
         Four: M,
+        Stashed: StashState,
     {
         Fold(
             unit,
-            Stages {
+            Around {
                 tags: Some(comparisons),
                 f,
                 g,
@@ -398,550 +447,13 @@ impl<
 
 impl<
     'a,
-    'b,
-    const BY: Monoid,
     const T: Tu,
+    const BY: Monoid,
+    Args,
+    S,
     In,
     As,
-    Out,
-    Chip,
-    Cluster,
-    Slice,
-    Source,
-    Elem,
-    Axis,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    RowTime,
-    RowLane,
-    Rows,
-    RowPacket,
-    RowKept,
-    Unit,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Stashed,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, Out, Chip, Cluster, Slice, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, Slice, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            (),
-        >,
-        Unit,
-        Stages<As, f32, F, G>,
-    >
-where
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Out: Float,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    RowPacket: M,
-    RowKept: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, As>,
-    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, f32, Stashed>,
-    G: for<'l> Fn(
-        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, f32, Stashed>,
-    ) -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, f32, Stashed>,
-    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
-    Last: stage::Stage,
-    Stashed: StashState,
-    FourTime: M,
-    Four: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, Out, Chip, Cluster, Slice, Elem>,
-        ),
-    ) {
-        let Stages { tags, f, g, .. } = &self.1;
-        let input = read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(
-            Unit::context(device),
-            input,
-            *tags,
-        );
-        let folded = f(input)
-            .0
-            .vector_intra_slice_reduce::<Axis, RowTime, RowLane>(const { BY.within() });
-        let stream = g(Lanes(folded)).0.vector_final();
-        Out::trim::<_, _, _, _, _, _, _, RowKept>(stream).commit_view(place);
-    }
-}
-
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    As,
-    Chip,
-    Cluster,
-    Slice,
-    Source,
-    Elem,
-    Axis,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    RowTime,
-    RowLane,
-    Rows,
-    RowPacket,
-    RowKept,
-    Unit,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Stashed,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, i32, Chip, Cluster, Slice, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<i32, Chip, Cluster, Slice, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            (),
-        >,
-        Unit,
-        Stages<As, i32, F, G>,
-    >
-where
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    RowPacket: M,
-    RowKept: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, As>,
-    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, i32, Stashed>,
-    G: for<'l> Fn(
-        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, i32, Stashed>,
-    ) -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, i32, Stashed>,
-    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
-    Last: stage::Stage,
-    Stashed: StashState,
-    FourTime: M,
-    Four: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, i32, Chip, Cluster, Slice, Elem>,
-        ),
-    ) {
-        let Stages { tags, f, g, .. } = &self.1;
-        let input = read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(
-            Unit::context(device),
-            input,
-            *tags,
-        );
-        let folded = f(input)
-            .0
-            .vector_intra_slice_reduce::<Axis, RowTime, RowLane>(const { BY.words().0 });
-        let stream = g(Lanes(folded)).0.vector_final();
-        stream.commit_trim::<RowKept>().commit_view(place);
-    }
-}
-
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    As,
-    Out,
-    Chip,
-    Cluster,
-    Slice,
-    Source,
-    Elem,
-    Axis,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    RowTime,
-    RowLane,
-    Rows,
-    Unit,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Stashed,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, Out, Chip, Cluster, Slice, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, Slice, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            m![1 # 8],
-            Dense,
-            (),
-        >,
-        Unit,
-        Stages<As, f32, F, G>,
-    >
-where
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Out: Float,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, As>,
-    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, f32, Stashed>,
-    G: for<'l> Fn(
-        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, f32, Stashed>,
-    ) -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, m![1 # 8], f32, Stashed>,
-    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
-    Last: stage::Stage,
-    Stashed: StashState,
-    FourTime: M,
-    Four: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, Out, Chip, Cluster, Slice, Elem>,
-        ),
-    ) {
-        let Stages { tags, f, g, .. } = &self.1;
-        let input = read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(
-            Unit::context(device),
-            input,
-            *tags,
-        );
-        let folded = f(input)
-            .0
-            .vector_intra_slice_reduce::<Axis, RowTime, RowLane>(const { BY.within() });
-        let stream = g(Lanes(folded)).0.vector_final();
-        Out::pack(stream).commit_view(place);
-    }
-}
-
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    As,
-    Chip,
-    Cluster,
-    Slice,
-    Source,
-    Elem,
-    Axis,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    RowTime,
-    RowLane,
-    Rows,
-    Unit,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Stashed,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, i32, Chip, Cluster, Slice, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<i32, Chip, Cluster, Slice, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            m![1 # 8],
-            Dense,
-            (),
-        >,
-        Unit,
-        Stages<As, i32, F, G>,
-    >
-where
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, As>,
-    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, i32, Stashed>,
-    G: for<'l> Fn(
-        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, i32, Stashed>,
-    ) -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, m![1 # 8], i32, Stashed>,
-    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
-    Last: stage::Stage,
-    Stashed: StashState,
-    FourTime: M,
-    Four: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, i32, Chip, Cluster, Slice, Elem>,
-        ),
-    ) {
-        let Stages { tags, f, g, .. } = &self.1;
-        let input = read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(
-            Unit::context(device),
-            input,
-            *tags,
-        );
-        let folded = f(input)
-            .0
-            .vector_intra_slice_reduce::<Axis, RowTime, RowLane>(const { BY.words().0 });
-        let stream = g(Lanes(folded)).0.vector_final();
-        stream
-            .transpose::<m![{ Rows } / 2], m![{ Rows } % 2 # 8]>()
-            .commit_trim::<m![{ Rows } % 2]>()
-            .commit_view(place);
-    }
-}
-
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    As,
-    Chip,
-    Cluster,
-    Slice,
-    Source,
-    Elem,
-    Axis,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    RowTime,
-    RowLane,
-    Rows,
-    RowPacket,
-    RowKept,
-    Unit,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Stashed,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, i32, Chip, Cluster, Slice, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<i32, Chip, Cluster, Slice, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            (),
-        >,
-        Unit,
-        Stages<As, f32, F, G>,
-    >
-where
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    RowPacket: M,
-    RowKept: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, As>,
-    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, f32, Stashed>,
-    G: for<'l> Fn(
-        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, f32, Stashed>,
-    ) -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, i32, Stashed>,
-    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
-    Last: stage::Stage,
-    Stashed: StashState,
-    FourTime: M,
-    Four: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, i32, Chip, Cluster, Slice, Elem>,
-        ),
-    ) {
-        let Stages { tags, f, g, .. } = &self.1;
-        let input = read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(
-            Unit::context(device),
-            input,
-            *tags,
-        );
-        let folded = f(input)
-            .0
-            .vector_intra_slice_reduce::<Axis, RowTime, RowLane>(const { BY.within() });
-        let stream = g(Lanes(folded)).0.vector_final();
-        stream.commit_trim::<RowKept>().commit_view(place);
-    }
-}
-
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    As,
+    Mid,
     Out,
     Chip,
     Cluster,
@@ -950,990 +462,7 @@ impl<
     Source,
     Elem,
     Axis,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    RowTime,
-    RowLane,
-    Rows,
-    RowPacket,
-    RowKept,
-    Unit,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Stashed,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            Everywhere,
-        >,
-        Unit,
-        Stages<As, f32, F, G>,
-    >
-where
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Out: Float,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    RowPacket: M,
-    RowKept: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, As>,
-    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, f32, Stashed>,
-    G: for<'l> Fn(
-        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, f32, Stashed>,
-    ) -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, f32, Stashed>,
-    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
-    Last: stage::IntraSliceStage + CanTransitionTo<stage::InterSliceReduce>,
-    Stashed: StashState,
-    FourTime: M,
-    Four: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-        ),
-    ) {
-        let Stages { tags, f, g, .. } = &self.1;
-        let input = read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(
-            Unit::context(device),
-            input,
-            *tags,
-        );
-        let folded = f(input)
-            .0
-            .vector_intra_slice_reduce::<Axis, RowTime, RowLane>(const { BY.within() });
-        let stream = g(Lanes(folded))
-            .0
-            .vector_inter_slice_reduce::<To, Rows>(const { BY.across() })
-            .vector_final();
-        Out::trim::<_, _, _, _, _, _, _, RowKept>(stream).commit_view(place);
-    }
-}
-
-/// The first `Row`s of the rows, a number known at run time. The others keep their values.
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    As,
-    Out,
-    Chip,
-    Cluster,
-    Slice,
-    To,
-    Source,
-    Elem,
-    Axis,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    RowTime,
-    RowLane,
-    Rows,
-    RowPacket,
-    RowKept,
-    Unit,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Stashed,
-    Row,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-        Prefix<Row>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            Everywhere,
-        >,
-        Unit,
-        Stages<As, f32, F, G>,
-    >
-where
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Out: Float,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    RowPacket: M,
-    RowKept: M,
-    Row: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, As>,
-    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, f32, Stashed>,
-    G: for<'l> Fn(
-        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, f32, Stashed>,
-    ) -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, f32, Stashed>,
-    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
-    Last: stage::IntraSliceStage + CanTransitionTo<stage::InterSliceReduce>,
-    Stashed: StashState,
-    FourTime: M,
-    Four: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place, count): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-            Prefix<Row>,
-        ),
-    ) {
-        let Stages { tags, f, g, .. } = &self.1;
-        let input = read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(
-            Unit::context(device),
-            input,
-            *tags,
-        );
-        let folded = f(input)
-            .0
-            .vector_intra_slice_reduce::<Axis, RowTime, RowLane>(const { BY.within() });
-        let stream = g(Lanes(folded))
-            .0
-            .vector_inter_slice_reduce::<To, Rows>(const { BY.across() })
-            .vector_final();
-        Out::trim::<_, _, _, _, _, _, _, RowKept>(stream)
-            .commit_prefix::<Row, _, _>(place, count.0);
-    }
-}
-
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    As,
-    Chip,
-    Cluster,
-    Slice,
-    To,
-    Source,
-    Elem,
-    Axis,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    RowTime,
-    RowLane,
-    Rows,
-    RowPacket,
-    RowKept,
-    Unit,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Stashed,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, i32, Chip, Cluster, To, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<i32, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            RowPacket,
-            RowKept,
-            Everywhere,
-        >,
-        Unit,
-        Stages<As, i32, F, G>,
-    >
-where
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    RowPacket: M,
-    RowKept: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, As>,
-    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, i32, Stashed>,
-    G: for<'l> Fn(
-        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, i32, Stashed>,
-    ) -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, i32, Stashed>,
-    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
-    Last: stage::IntraSliceStage + CanTransitionTo<stage::InterSliceReduce>,
-    Stashed: StashState,
-    FourTime: M,
-    Four: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, i32, Chip, Cluster, To, Elem>,
-        ),
-    ) {
-        let Stages { tags, f, g, .. } = &self.1;
-        let input = read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(
-            Unit::context(device),
-            input,
-            *tags,
-        );
-        let folded = f(input)
-            .0
-            .vector_intra_slice_reduce::<Axis, RowTime, RowLane>(const { BY.words().0 });
-        let stream = g(Lanes(folded))
-            .0
-            .vector_inter_slice_reduce::<To, Rows>(const { BY.words().1 })
-            .vector_final();
-        stream.commit_trim::<RowKept>().commit_view(place);
-    }
-}
-
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    As,
-    Out,
-    Chip,
-    Cluster,
-    Slice,
-    To,
-    Source,
-    Elem,
-    Axis,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    RowTime,
-    RowLane,
-    Rows,
-    Unit,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Stashed,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            m![1 # 8],
-            Dense,
-            Everywhere,
-        >,
-        Unit,
-        Stages<As, f32, F, G>,
-    >
-where
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Out: Float,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, As>,
-    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, f32, Stashed>,
-    G: for<'l> Fn(
-        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, f32, Stashed>,
-    ) -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, m![1 # 8], f32, Stashed>,
-    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
-    Last: stage::IntraSliceStage + CanTransitionTo<stage::InterSliceReduce>,
-    Stashed: StashState,
-    FourTime: M,
-    Four: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-        ),
-    ) {
-        let Stages { tags, f, g, .. } = &self.1;
-        let input = read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(
-            Unit::context(device),
-            input,
-            *tags,
-        );
-        let folded = f(input)
-            .0
-            .vector_intra_slice_reduce::<Axis, RowTime, RowLane>(const { BY.within() });
-        let stream = g(Lanes(folded))
-            .0
-            .vector_inter_slice_reduce::<To, Rows>(const { BY.across() })
-            .vector_final();
-        Out::pack(stream).commit_view(place);
-    }
-}
-
-/// The first `Row`s of the packed rows, a number known at run time. The others keep their values.
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    As,
-    Out,
-    Chip,
-    Cluster,
-    Slice,
-    To,
-    Source,
-    Elem,
-    Axis,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    RowTime,
-    RowLane,
-    Rows,
-    Unit,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Stashed,
-    Row,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-        Prefix<Row>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            m![1 # 8],
-            Dense,
-            Everywhere,
-        >,
-        Unit,
-        Stages<As, f32, F, G>,
-    >
-where
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Out: Float,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    Row: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, As>,
-    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, f32, Stashed>,
-    G: for<'l> Fn(
-        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, f32, Stashed>,
-    ) -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, m![1 # 8], f32, Stashed>,
-    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
-    Last: stage::IntraSliceStage + CanTransitionTo<stage::InterSliceReduce>,
-    Stashed: StashState,
-    FourTime: M,
-    Four: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place, count): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-            Prefix<Row>,
-        ),
-    ) {
-        let Stages { tags, f, g, .. } = &self.1;
-        let input = read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(
-            Unit::context(device),
-            input,
-            *tags,
-        );
-        let folded = f(input)
-            .0
-            .vector_intra_slice_reduce::<Axis, RowTime, RowLane>(const { BY.within() });
-        let stream = g(Lanes(folded))
-            .0
-            .vector_inter_slice_reduce::<To, Rows>(const { BY.across() })
-            .vector_final();
-        Out::pack(stream).commit_prefix::<Row, _, _>(place, count.0);
-    }
-}
-
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    As,
-    Chip,
-    Cluster,
-    Slice,
-    To,
-    Source,
-    Elem,
-    Axis,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    RowTime,
-    RowLane,
-    Rows,
-    Unit,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Stashed,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, i32, Chip, Cluster, To, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<i32, Chip, Cluster, To, Elem>,
-        Folded<
-            Axis,
-            Packets<Time, Packet, Kept, FetchTime, Fetch>,
-            RowTime,
-            RowLane,
-            Rows,
-            m![1 # 8],
-            Dense,
-            Everywhere,
-        >,
-        Unit,
-        Stages<As, i32, F, G>,
-    >
-where
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    RowTime: M,
-    RowLane: M,
-    Rows: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, As>,
-    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, i32, Stashed>,
-    G: for<'l> Fn(
-        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, i32, Stashed>,
-    ) -> Written<'l, T, Last, Chip, Cluster, Slice, Rows, m![1 # 8], i32, Stashed>,
-    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
-    Last: stage::IntraSliceStage + CanTransitionTo<stage::InterSliceReduce>,
-    Stashed: StashState,
-    FourTime: M,
-    Four: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, i32, Chip, Cluster, To, Elem>,
-        ),
-    ) {
-        let Stages { tags, f, g, .. } = &self.1;
-        let input = read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(
-            Unit::context(device),
-            input,
-            *tags,
-        );
-        let folded = f(input)
-            .0
-            .vector_intra_slice_reduce::<Axis, RowTime, RowLane>(const { BY.words().0 });
-        let stream = g(Lanes(folded))
-            .0
-            .vector_inter_slice_reduce::<To, Rows>(const { BY.words().1 })
-            .vector_final();
-        stream
-            .transpose::<m![{ Rows } / 2], m![{ Rows } % 2 # 8]>()
-            .commit_trim::<m![{ Rows } % 2]>()
-            .commit_view(place);
-    }
-}
-
-impl<
-    const BY: Monoid,
-    Out: Float,
-    Chip: M,
-    Cluster: M,
-    To: M,
-    Elem: M,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
->
-    Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Slices<Packets<Time, Packet, Kept, FetchTime, Fetch>>,
-    >
-{
-    /// Folds `f` of the FP32 stream.
-    pub const fn on<const T: Tu, Slice: M, Unit, F, Stage, Stashed>(
-        unit: Unit,
-        f: F,
-    ) -> Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Slices<Packets<Time, Packet, Kept, FetchTime, Fetch>>,
-        Unit,
-        Before<F>,
-    >
-    where
-        Unit: TensorUnit<Context = TuContext<T>>,
-        F: for<'l> Fn(
-            Read<'l, T, Chip, Cluster, Slice, Time, Packet, f32>,
-        )
-            -> Written<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, Stashed>,
-        Stage: stage::Stage,
-        Stashed: StashState,
-    {
-        Fold(unit, Before(f), PhantomData)
-    }
-}
-
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    Out,
-    Chip,
-    Cluster,
-    Slice,
-    To,
-    Source,
-    Elem,
-    Time,
-    Packet,
-    Kept,
-    FetchTime,
-    Fetch,
-    Unit,
-    F,
-    Stage,
-    Stashed,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Slices<Packets<Time, Packet, Kept, FetchTime, Fetch>>,
-        Unit,
-        Before<F>,
-    >
-where
-    In: MaterializableScalar + FetchCast<f32>,
-    Out: Float,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Source: M,
-    Elem: M,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: for<'l> Fn(
-        Read<'l, T, Chip, Cluster, Slice, Time, Packet, f32>,
-    ) -> Written<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, Stashed>,
-    Stage: stage::IntraSliceStage + CanTransitionTo<stage::InterSliceReduce>,
-    Stashed: StashState,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-        ),
-    ) {
-        let input =
-            read::<_, _, _, _, _, _, _, _, _, FetchTime, Fetch>(Unit::context(device), input, None);
-        let stream = (self.1.0)(input)
-            .0
-            .vector_inter_slice_reduce::<To, Time>(const { BY.across() })
-            .vector_final();
-        Out::trim::<_, _, _, _, _, _, _, Kept>(stream).commit_view(place);
-    }
-}
-
-impl<const BY: Monoid, Dst, Order> Fold<BY, Dst, Slices<Order>> {
-    pub const fn new<Unit: TensorUnit>(unit: Unit) -> Fold<BY, Dst, Slices<Order>, Unit> {
-        Fold(unit, (), PhantomData)
-    }
-}
-
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    Out,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Source: M,
-    Elem: M,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    Unit,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Slices<Packets<Time, Packet, Kept, FetchTime, Fetch>>,
-        Unit,
-    >
-where
-    In: MaterializableScalar + FetchCast<f32>,
-    Out: Float,
-    Unit: TensorUnit<Context = TuContext<T>>,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-        ),
-    ) {
-        let stream = Unit::context(device)
-            .begin(input)
-            .fetch::<FetchTime, Fetch>()
-            .fetch_cast::<f32>()
-            .collect::<Time, Packet>()
-            .vector_init()
-            .vector_inter_slice_reduce::<To, Time>(const { BY.across() })
-            .vector_final();
-        Out::trim::<_, _, _, _, _, _, _, Kept>(stream).commit_view(place);
-    }
-}
-
-/// The first `Row`s of the order, a number known at run time. The others keep their values.
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    Out,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Source: M,
-    Elem: M,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    Unit,
-    Row: M,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-        Prefix<Row>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Slices<Packets<Time, Packet, Kept, FetchTime, Fetch>>,
-        Unit,
-    >
-where
-    In: MaterializableScalar + FetchCast<f32>,
-    Out: Float,
-    Unit: TensorUnit<Context = TuContext<T>>,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place, rows): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-            Prefix<Row>,
-        ),
-    ) {
-        let stream = Unit::context(device)
-            .begin(input)
-            .fetch::<FetchTime, Fetch>()
-            .fetch_cast::<f32>()
-            .collect::<Time, Packet>()
-            .vector_init()
-            .vector_inter_slice_reduce::<To, Time>(const { BY.across() })
-            .vector_final();
-        Out::trim::<_, _, _, _, _, _, _, Kept>(stream).commit_prefix::<Row, _, _>(place, rows.0);
-    }
-}
-
-impl<
-    'a,
-    'b,
-    const BY: Monoid,
-    const T: Tu,
-    In,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Source: M,
-    Elem: M,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FetchTime: M,
-    Fetch: M,
-    Unit,
->
-    Module<(
-        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-        DmTensorViewMut<'b, i32, Chip, Cluster, To, Elem>,
-    )>
-    for Fold<
-        BY,
-        DmTensor<i32, Chip, Cluster, To, Elem>,
-        Slices<Packets<Time, Packet, Kept, FetchTime, Fetch>>,
-        Unit,
-    >
-where
-    In: MaterializableScalar + FetchCast<i32>,
-    Unit: TensorUnit<Context = TuContext<T>>,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, place): (
-            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-            DmTensorViewMut<'b, i32, Chip, Cluster, To, Elem>,
-        ),
-    ) {
-        let stream = Unit::context(device)
-            .begin(input)
-            .fetch::<FetchTime, Fetch>()
-            .fetch_cast::<i32>()
-            .collect::<Time, Packet>()
-            .vector_init()
-            .vector_inter_slice_reduce::<To, Time>(const { BY.words().1 })
-            .vector_final();
-        stream.commit_trim::<Kept>().commit_view(place);
-    }
-}
-
-/// Into a tensor of its own.
-impl<
-    'a,
-    const BY: Monoid,
-    In,
-    Out,
-    Chip,
-    Cluster,
-    Slice,
-    To,
-    Source,
-    Elem,
-    Axis,
-    Order,
+    O,
     RowTime,
     RowLane,
     Rows,
@@ -1942,74 +471,217 @@ impl<
     Reach,
     Unit,
     F,
-> Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
+    G,
+    First,
+    Last,
+    FourTime,
+    Four,
+    Stashed,
+> Module<Args>
     for Fold<
         BY,
         DmTensor<Out, Chip, Cluster, To, Elem>,
-        Folded<Axis, Order, RowTime, RowLane, Rows, RowPacket, RowKept, Reach>,
+        Folded<Axis, O, RowTime, RowLane, Rows, RowPacket, RowKept, Reach>,
         Unit,
-        F,
+        Around<As, Mid, F, G>,
     >
 where
-    In: MaterializableScalar,
-    Out: MaterializableScalar,
+    Args: Call<Alone, Inputs = DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Sink = S>,
+    S: Sink<T, Out, Chip, Cluster, To, Elem>,
+    In: MaterializableScalar + FetchCast<As>,
+    As: VeScalar,
+    Mid: Reduced,
+    Out: Stored,
     Chip: M,
     Cluster: M,
     Slice: M,
     To: M,
     Source: M,
     Elem: M,
-    for<'b> Self: Module<
-            (
-                DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-                DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-            ),
-            Output = (),
-        >,
+    Axis: AxisName,
+    O: Fetching<In>,
+    RowTime: M,
+    RowLane: M,
+    Rows: M,
+    RowPacket: M,
+    RowKept: Keeps<Out, RowPacket>,
+    Reach: Reaches<BY, Out::Lane, Slice, To, Last>,
+    Unit: TensorUnit<Context = TuContext<T>>,
+    F: for<'l> Fn(
+        Eight<'l, T, Tag, Chip, Cluster, Slice, O::Time, O::Packet, As>,
+    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, Mid, Stashed>,
+    G: for<'l> Fn(
+        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, Mid, Stashed>,
+    )
+        -> Eight<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, Out::Lane, Stashed>,
+    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
+    Last: stage::Stage,
+    FourTime: M,
+    Four: M,
+    Stashed: StashState,
 {
-    type Output = DmTensor<Out, Chip, Cluster, To, Elem>;
+    type Output = S::Output;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-    ) -> Self::Output {
-        let mut output = DmTensor::new();
-        self.forward(device, (input, output.view_mut()));
-        output
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let (input, sink) = args.split();
+        let Around { tags, f, g, .. } = &self.1;
+        let input = read::<T, O, _, _, _, _, _, _>(Unit::context(device), input);
+        let mapped = f(Lanes(input.vector_intra_slice_tag(tagging(*tags))));
+        let folded = g(Mid::within::<
+            BY,
+            T,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            Axis,
+            RowTime,
+            RowLane,
+        >(mapped));
+        RowKept::keep::<_, _, _, _, _, Elem, _>(Reach::reach(folded), sink)
     }
 }
 
-/// Into a tensor of its own.
-impl<'a, const BY: Monoid, In, Out, Chip, Cluster, Slice, To, Source, Elem, Order, Unit, F>
-    Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
-    for Fold<BY, DmTensor<Out, Chip, Cluster, To, Elem>, Slices<Order>, Unit, F>
+impl<const BY: Monoid, Dst: Destination, O: Order> Fold<BY, Dst, Slices<O>> {
+    /// Folds the values as they are.
+    pub const fn new<Unit: TensorUnit>(unit: Unit) -> Fold<BY, Dst, Slices<O>, Unit> {
+        Fold(unit, (), PhantomData)
+    }
+
+    /// Folds `f` of a stream of what the lanes of `Dst` hold.
+    pub const fn on<const T: Tu, Slice: M, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> Fold<BY, Dst, Slices<O>, Unit, Eights<F, Alone, Dst::Lane>>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: OfEights<
+                T,
+                Dst::Chip,
+                Dst::Cluster,
+                Slice,
+                O::Time,
+                O::Packet,
+                Dst::Lane,
+                Dst::Lane,
+                Stage,
+                Stashed,
+            >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Fold(unit, Eights::new(None, f), PhantomData)
+    }
+}
+
+impl<
+    'a,
+    const T: Tu,
+    const BY: Monoid,
+    Args,
+    S,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    To,
+    Source,
+    Elem,
+    O,
+    Unit,
+    F,
+    Stage,
+    Stashed,
+> Module<Args>
+    for Fold<
+        BY,
+        DmTensor<Out, Chip, Cluster, To, Elem>,
+        Slices<O>,
+        Unit,
+        Eights<F, Alone, Out::Lane>,
+    >
 where
-    In: MaterializableScalar,
-    Out: MaterializableScalar,
+    Args: Call<Alone, Inputs = DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Sink = S>,
+    S: Sink<T, Out, Chip, Cluster, To, Elem>,
+    In: MaterializableScalar + FetchCast<Out::Lane>,
+    Out: Stored,
     Chip: M,
     Cluster: M,
     Slice: M,
     To: M,
     Source: M,
     Elem: M,
-    for<'b> Self: Module<
-            (
-                DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-                DmTensorViewMut<'b, Out, Chip, Cluster, To, Elem>,
-            ),
-            Output = (),
-        >,
+    O: Fetching<In>,
+    Unit: TensorUnit<Context = TuContext<T>>,
+    F: for<'l> Fn(
+        Eight<'l, T, Tag, Chip, Cluster, Slice, O::Time, O::Packet, Out::Lane>,
+    ) -> Eight<
+        'l,
+        T,
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        O::Time,
+        O::Packet,
+        Out::Lane,
+        Stashed,
+    >,
+    Stage: IntraSliceStage + CanTransitionTo<InterSliceReduce>,
+    Stashed: StashState,
 {
-    type Output = DmTensor<Out, Chip, Cluster, To, Elem>;
+    type Output = S::Output;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
-    ) -> Self::Output {
-        let mut output = DmTensor::new();
-        self.forward(device, (input, output.view_mut()));
-        output
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let (input, sink) = args.split();
+        let input = read::<T, O, _, _, _, _, _, _>(Unit::context(device), input);
+        let mapped = (self.1.f)(Lanes(input.vector_intra_slice_tag(TagMode::Zero)));
+        let folded = Out::Lane::across::<BY, T, _, _, _, _, To, _, _, _>(mapped);
+        sink.store(Out::trim::<_, _, _, _, _, _, O::Kept>(folded))
+    }
+}
+
+impl<
+    'a,
+    const T: Tu,
+    const BY: Monoid,
+    Args,
+    S,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    To,
+    Source,
+    Elem,
+    O,
+    Unit,
+> Module<Args> for Fold<BY, DmTensor<Out, Chip, Cluster, To, Elem>, Slices<O>, Unit>
+where
+    Args: Call<Alone, Inputs = DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Sink = S>,
+    S: Sink<T, Out, Chip, Cluster, To, Elem>,
+    In: MaterializableScalar + FetchCast<Out::Lane>,
+    Out: Stored,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Source: M,
+    Elem: M,
+    O: Fetching<In>,
+    Unit: TensorUnit<Context = TuContext<T>>,
+{
+    type Output = S::Output;
+
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let (input, sink) = args.split();
+        let stream = read::<T, O, _, Out::Lane, _, _, _, _>(Unit::context(device), input);
+        let folded = Out::Lane::first_across::<BY, T, _, _, _, To, _, _>(stream);
+        sink.store(Out::trim::<_, _, _, _, _, _, O::Kept>(folded))
     }
 }

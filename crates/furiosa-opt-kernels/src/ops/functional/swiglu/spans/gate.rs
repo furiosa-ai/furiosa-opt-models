@@ -1,7 +1,7 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::primitives::{Contramap, Ordered, Packets};
+use crate::ops::primitives::{Contramap, Packets, Routed};
 use core::marker::PhantomData;
 
 pub(crate) type Normalized<Hidden, Rows, Chip> =
@@ -43,7 +43,7 @@ impl<
             slice0: 1,
             time0: 1,
         };
-        Contramap::<Self::Output, Ordered<Order<Rows, Hidden>>>::new()
+        Contramap::<Self::Output, Routed<Order<Rows, Hidden>>>::new()
             .forward(context, (input, route))
     }
 }

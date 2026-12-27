@@ -13,10 +13,12 @@
 use furiosa_opt_std::prelude::stage::VeOrder::{self, IntraFirst};
 use furiosa_opt_std::prelude::stage::Way::{self, Way4, Way8};
 use furiosa_opt_std::prelude::stage::{
-    CanTransitionTo, Clip, Fp, FpDiv, FpToFxp, Fxp, FxpToFp, Logic, Narrow, Standalone, Widen,
+    CanTransitionTo, Clip, Fp, FpDiv, FpToFxp, Fxp, FxpToFp, Logic, Narrow, Standalone, Tag, Widen,
     Zipped,
 };
 use furiosa_opt_std::prelude::*;
+
+use super::pass::Eight;
 
 /// `Time` packets of `Packet` values of `D`, past stage `Stage` of the vector engine: FP32 four
 /// lanes wide, or I32 eight wide.
@@ -94,36 +96,80 @@ pub struct Pairs<
     const WAY: Way = { Way4 },
 >(pub(super) VectorTensorPair<'l, T, D, Stage, Chip, Cluster, Slice, Time, Packet, WAY>);
 
-/// FP32 [`Lanes`] past an operator of the float stage.
-type Floats<'l, const T: Tu, Chip, Cluster, Slice, Time, Packet, Stashed, const ORDER: VeOrder> =
-    Lanes<'l, T, Fp, Chip, Cluster, Slice, Time, Packet, f32, Stashed, Standalone, ORDER, { Way4 }>;
+/// `Time` packets of eight FP32 values, before the pass tags them.
+pub struct Bare<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M>(
+    pub(super) VectorInitTensor<'l, T, f32, Chip, Cluster, Slice, Time, Packet>,
+);
+
+/// What an operator takes beside a stream of `D` in `Shape`: a constant, a register tensor or
+/// [`Stash`].
+pub trait Operand<D: VeScalar, Shape: M, Stashed: StashState, const WAY: Way>:
+    IntoBranchedOperand<D, Shape> + StashTransition<Stashed, D, WAY>
+{
+}
+
+impl<D: VeScalar, Shape: M, Stashed: StashState, const WAY: Way, By> Operand<D, Shape, Stashed, WAY>
+    for By
+where
+    By: IntoBranchedOperand<D, Shape> + StashTransition<Stashed, D, WAY>,
+{
+}
+
+/// [`Lanes`] past an operator, four and eight wide.
+type Past4<'l, const T: Tu, Stage, X, C, S, Time, Packet, Stashed, const ORDER: VeOrder> =
+    Lanes<'l, T, Stage, X, C, S, Time, Packet, f32, Stashed, Standalone, ORDER, { Way4 }>;
+type Past8<'l, const T: Tu, Stage, X, C, S, Time, Packet, D, Stashed, const ORDER: VeOrder> =
+    Lanes<'l, T, Stage, X, C, S, Time, Packet, D, Stashed, Standalone, ORDER, { Way8 }>;
 
 /// The one stream that two of a [`Pairs`] join in.
-type Joined<'l, const T: Tu, Stage, Chip, Cluster, Slice, Time, Packet, D, const WAY: Way> =
-    Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, D, Fresh, Zipped, { IntraFirst }, WAY>;
+type Joined<'l, const T: Tu, Stage, X, C, S, Time, Packet, D, const WAY: Way> =
+    Lanes<'l, T, Stage, X, C, S, Time, Packet, D, Fresh, Zipped, { IntraFirst }, WAY>;
+
+/// The shape of a packet, which its operands have too.
+type Shape<X, C, S, Time, Packet> = VeTensorShape<X, C, S, Time, Packet>;
+
+impl<'l, const T: Tu, X: M, C: M, S: M, Time: M, Packet: M> Bare<'l, T, X, C, S, Time, Packet> {
+    /// The stream under no tag.
+    pub fn plain(self) -> Eight<'l, T, Tag, X, C, S, Time, Packet> {
+        Lanes(self.0.vector_intra_slice_tag(TagMode::Zero))
+    }
+
+    /// Each value tagged by the four `comparisons` it passes, for guarded operands.
+    pub fn compared(self, comparisons: [Cmp<f32>; 4]) -> Eight<'l, T, Tag, X, C, S, Time, Packet> {
+        Lanes(
+            self.0
+                .vector_intra_slice_tag(TagMode::Comparison(comparisons)),
+        )
+    }
+
+    /// Each value under the tag that `tags` holds at its place.
+    pub fn tagged<Element: M>(
+        self,
+        tags: &VrfTensor<i4, X, C, S, Element>,
+    ) -> Eight<'l, T, Tag, X, C, S, Time, Packet> {
+        Lanes(self.0.vector_tagged(tags))
+    }
+}
 
 /// The engine has two multipliers: a pass that multiplies twice takes `mul`, then `mul1`.
 impl<
     'l,
     const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Fp>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
+    Stage: stage::Stage,
+    X: M,
+    C: M,
+    S: M,
     Time: M,
     Packet: M,
     Stashed: StashState,
     Context: stage::VeTensorContext,
     const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, Stashed, Context, ORDER, { Way4 }>
+> Lanes<'l, T, Stage, X, C, S, Time, Packet, f32, Stashed, Context, ORDER, { Way4 }>
 {
-    pub fn mul<Operand>(
-        self,
-        operand: Operand,
-    ) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Operand::Next, ORDER>
+    pub fn mul<By>(self, operand: By) -> Past4<'l, T, Fp, X, C, S, Time, Packet, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, f32, { Way4 }>,
+        Stage: CanTransitionTo<Fp>,
+        By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way4 }>,
     {
         Lanes(
             self.0
@@ -132,13 +178,10 @@ impl<
     }
 
     /// [`mul`](Self::mul) on the second multiplier.
-    pub fn mul1<Operand>(
-        self,
-        operand: Operand,
-    ) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Operand::Next, ORDER>
+    pub fn mul1<By>(self, operand: By) -> Past4<'l, T, Fp, X, C, S, Time, Packet, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, f32, { Way4 }>,
+        Stage: CanTransitionTo<Fp>,
+        By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way4 }>,
     {
         Lanes(
             self.0
@@ -146,24 +189,18 @@ impl<
         )
     }
 
-    pub fn add<Operand>(
-        self,
-        operand: Operand,
-    ) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Operand::Next, ORDER>
+    pub fn add<By>(self, operand: By) -> Past4<'l, T, Fp, X, C, S, Time, Packet, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, f32, { Way4 }>,
+        Stage: CanTransitionTo<Fp>,
+        By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way4 }>,
     {
         Lanes(self.0.vector_fp_binary(FpBinaryOp::AddF, operand))
     }
 
-    pub fn sub<Operand>(
-        self,
-        operand: Operand,
-    ) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Operand::Next, ORDER>
+    pub fn sub<By>(self, operand: By) -> Past4<'l, T, Fp, X, C, S, Time, Packet, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, f32, { Way4 }>,
+        Stage: CanTransitionTo<Fp>,
+        By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way4 }>,
     {
         Lanes(self.0.vector_fp_binary(FpBinaryOp::SubF, operand))
     }
@@ -173,19 +210,21 @@ impl<
         self,
         factor: Factor,
         term: Term,
-    ) -> Floats<
+    ) -> Past4<
         'l,
         T,
-        Chip,
-        Cluster,
-        Slice,
+        Fp,
+        X,
+        C,
+        S,
         Time,
         Packet,
         <(Factor, Term) as StashTransition<Stashed, f32, { Way4 }>>::Next,
         ORDER,
     >
     where
-        (Factor, Term): IntoTernaryOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
+        Stage: CanTransitionTo<Fp>,
+        (Factor, Term): IntoTernaryOperand<f32, Shape<X, C, S, Time, Packet>>
             + StashTransition<Stashed, f32, { Way4 }>,
     {
         Lanes(self.0.vector_fp_ternary(FpTernaryOp::FmaF, (factor, term)))
@@ -196,19 +235,21 @@ impl<
         self,
         term: Term,
         scale: f32,
-    ) -> Floats<
+    ) -> Past4<
         'l,
         T,
-        Chip,
-        Cluster,
-        Slice,
+        Fp,
+        X,
+        C,
+        S,
         Time,
         Packet,
         <(Term, f32) as StashTransition<Stashed, f32, { Way4 }>>::Next,
         ORDER,
     >
     where
-        (Term, f32): IntoTernaryOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
+        Stage: CanTransitionTo<Fp>,
+        (Term, f32): IntoTernaryOperand<f32, Shape<X, C, S, Time, Packet>>
             + StashTransition<Stashed, f32, { Way4 }>,
     {
         Lanes(self.0.vector_fp_ternary_with_mode(
@@ -218,58 +259,69 @@ impl<
         ))
     }
 
-    pub fn exp(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Stashed, ORDER> {
-        self.unary(FpUnaryOp::Exp)
+    pub fn exp(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_unary(FpUnaryOp::Exp))
     }
 
     /// `e` to the minus `self`.
-    pub fn neg_exp(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Stashed, ORDER> {
-        self.unary(FpUnaryOp::NegExp)
+    pub fn neg_exp(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_unary(FpUnaryOp::NegExp))
     }
 
-    pub fn ln(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Stashed, ORDER> {
-        self.unary(FpUnaryOp::Log)
+    pub fn ln(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_unary(FpUnaryOp::Log))
     }
 
-    pub fn sqrt(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Stashed, ORDER> {
-        self.unary(FpUnaryOp::Sqrt)
+    pub fn sqrt(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_unary(FpUnaryOp::Sqrt))
     }
 
-    pub fn sin(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Stashed, ORDER> {
-        self.unary(FpUnaryOp::Sin)
+    pub fn sin(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_unary(FpUnaryOp::Sin))
     }
 
     /// The Gauss error function.
-    pub fn erf(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Stashed, ORDER> {
-        self.unary(FpUnaryOp::Erf)
+    pub fn erf(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_unary(FpUnaryOp::Erf))
     }
 
-    pub fn sigmoid(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Stashed, ORDER> {
-        self.unary(FpUnaryOp::Sigmoid)
+    pub fn sigmoid(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_unary(FpUnaryOp::Sigmoid))
     }
 
-    pub fn tanh(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Stashed, ORDER> {
-        self.unary(FpUnaryOp::Tanh)
+    pub fn tanh(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_unary(FpUnaryOp::Tanh))
     }
 
     /// `1 / sqrt(self)`, on the divider.
-    pub fn rsqrt(
-        self,
-    ) -> Lanes<
-        'l,
-        T,
-        FpDiv,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        f32,
-        Stashed,
-        Standalone,
-        ORDER,
-        { Way4 },
-    > {
+    pub fn rsqrt(self) -> Past4<'l, T, FpDiv, X, C, S, Time, Packet, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
         Lanes(
             self.0
                 .vector_fp_unary(FpUnaryOp::Sqrt)
@@ -277,75 +329,25 @@ impl<
         )
     }
 
-    fn unary(
+    pub fn div<By>(
         self,
-        op: FpUnaryOp,
-    ) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Stashed, ORDER> {
-        Lanes(self.0.vector_fp_unary(op))
-    }
-}
-
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<FpDiv>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: stage::VeTensorContext,
-    const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, Stashed, Context, ORDER, { Way4 }>
-{
-    pub fn div<Operand>(
-        self,
-        operand: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        FpDiv,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        f32,
-        Operand::Next,
-        Context,
-        ORDER,
-        { Way4 },
-    >
+        operand: By,
+    ) -> Lanes<'l, T, FpDiv, X, C, S, Time, Packet, f32, By::Next, Context, ORDER, { Way4 }>
     where
-        Operand: IntoBranchedOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, f32, { Way4 }>,
+        Stage: CanTransitionTo<FpDiv>,
+        By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way4 }>,
     {
         Lanes(self.0.vector_fp_div(operand))
     }
 
     /// `operand / self`.
-    pub fn rdiv<Operand>(
+    pub fn rdiv<By>(
         self,
-        operand: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        FpDiv,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        f32,
-        Operand::Next,
-        Context,
-        ORDER,
-        { Way4 },
-    >
+        operand: By,
+    ) -> Lanes<'l, T, FpDiv, X, C, S, Time, Packet, f32, By::Next, Context, ORDER, { Way4 }>
     where
-        Operand: IntoBranchedOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, f32, { Way4 }>,
+        Stage: CanTransitionTo<FpDiv>,
+        By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way4 }>,
     {
         Lanes(
             self.0
@@ -358,16 +360,19 @@ impl<
 impl<
     'l,
     const T: Tu,
-    Stage: stage::Stashable + CanTransitionTo<Fp>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
+    Stage: stage::Stage,
+    X: M,
+    C: M,
+    S: M,
     Time: M,
     Packet: M,
     const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, Fresh, Standalone, ORDER, { Way4 }>
+> Lanes<'l, T, Stage, X, C, S, Time, Packet, f32, Fresh, Standalone, ORDER, { Way4 }>
 {
-    pub fn square(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Spent, ORDER> {
+    pub fn square(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Spent, ORDER>
+    where
+        Stage: CanTransitionTo<Fp> + stage::Stashable,
+    {
         Lanes(
             self.0
                 .vector_stash()
@@ -376,7 +381,10 @@ impl<
     }
 
     /// The absolute value, on the units of the arithmetic: the root of the square.
-    pub fn magnitude(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Fresh, ORDER> {
+    pub fn magnitude(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Fresh, ORDER>
+    where
+        Stage: CanTransitionTo<Fp> + stage::Stashable,
+    {
         Lanes(
             self.0
                 .vector_fp_binary_with_mode(
@@ -389,7 +397,10 @@ impl<
     }
 
     /// `self * sigmoid(self)`.
-    pub fn silu(self) -> Floats<'l, T, Chip, Cluster, Slice, Time, Packet, Spent, ORDER> {
+    pub fn silu(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Spent, ORDER>
+    where
+        Stage: CanTransitionTo<Fp> + stage::Stashable,
+    {
         Lanes(
             self.0
                 .vector_stash()
@@ -403,72 +414,165 @@ impl<
     }
 }
 
-/// Bits, before any arithmetic on the values.
+/// Bits, then bounds and a last sum, after any other arithmetic.
 impl<
     'l,
     const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Logic>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
+    Stage: stage::Stage,
+    X: M,
+    C: M,
+    S: M,
     Time: M,
     Packet: M,
     Stashed: StashState,
     Context: stage::VeTensorContext,
-> Words<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, Stashed, Context>
+    const ORDER: VeOrder,
+> Lanes<'l, T, Stage, X, C, S, Time, Packet, f32, Stashed, Context, ORDER, { Way8 }>
 {
-    pub fn and<Operand>(
+    pub fn and<By>(
         self,
-        operand: Operand,
-    ) -> Words<'l, T, Logic, Chip, Cluster, Slice, Time, Packet, Operand::Next>
+        operand: By,
+    ) -> Past8<'l, T, Logic, X, C, S, Time, Packet, f32, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
+        Stage: CanTransitionTo<Logic>,
+        By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_logic(LogicBinaryOpF32::BitAnd, operand))
+    }
+
+    pub fn abs(self) -> Past8<'l, T, Logic, X, C, S, Time, Packet, f32, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Logic>,
+    {
+        Lanes(self.0.vector_logic(
+            LogicBinaryOpF32::BitAnd,
+            const { f32::from_bits(i32::MAX as u32) },
+        ))
+    }
+
+    pub fn max<By>(
+        self,
+        operand: By,
+    ) -> Past8<'l, T, Clip, X, C, S, Time, Packet, f32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Clip>,
+        By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_clip(ClipBinaryOpF32::Max, operand))
+    }
+
+    pub fn min<By>(
+        self,
+        operand: By,
+    ) -> Past8<'l, T, Clip, X, C, S, Time, Packet, f32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Clip>,
+        By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_clip(ClipBinaryOpF32::Min, operand))
+    }
+
+    /// A sum after the arithmetic, whose own adder may be taken.
+    pub fn plus<By>(
+        self,
+        operand: By,
+    ) -> Past8<'l, T, Clip, X, C, S, Time, Packet, f32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Clip>,
+        By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_clip(ClipBinaryOpF32::Add, operand))
+    }
+
+    /// Fixed point with `integer` bits before the point, saturated. An integer has 31.
+    pub fn to_fixed(
+        self,
+        integer: u32,
+    ) -> Past8<'l, T, FpToFxp, X, C, S, Time, Packet, i32, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<FpToFxp>,
+    {
+        Lanes(self.0.vector_fp_to_fxp(integer))
+    }
+
+    /// The bits of every value. It takes no operator.
+    pub fn bits(
+        self,
+    ) -> Lanes<'l, T, Stage, X, C, S, Time, Packet, i32, Stashed, Context, ORDER, { Way8 }> {
+        Lanes(self.0.vector_reinterpret())
+    }
+}
+
+/// The place of an I32's sign bit.
+const SIGN: i32 = 31;
+
+/// Bits, then sums and comparisons, then bounds.
+impl<
+    'l,
+    const T: Tu,
+    Stage: stage::Stage,
+    X: M,
+    C: M,
+    S: M,
+    Time: M,
+    Packet: M,
+    Stashed: StashState,
+    Context: stage::VeTensorContext,
+    const ORDER: VeOrder,
+> Lanes<'l, T, Stage, X, C, S, Time, Packet, i32, Stashed, Context, ORDER, { Way8 }>
+{
+    pub fn and<By>(
+        self,
+        operand: By,
+    ) -> Past8<'l, T, Logic, X, C, S, Time, Packet, i32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Logic>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
     {
         Lanes(self.0.vector_logic(LogicBinaryOpI32::BitAnd, operand))
     }
 
-    pub fn or<Operand>(
+    pub fn or<By>(
         self,
-        operand: Operand,
-    ) -> Words<'l, T, Logic, Chip, Cluster, Slice, Time, Packet, Operand::Next>
+        operand: By,
+    ) -> Past8<'l, T, Logic, X, C, S, Time, Packet, i32, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
+        Stage: CanTransitionTo<Logic>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
     {
         Lanes(self.0.vector_logic(LogicBinaryOpI32::BitOr, operand))
     }
 
-    pub fn xor<Operand>(
+    pub fn xor<By>(
         self,
-        operand: Operand,
-    ) -> Words<'l, T, Logic, Chip, Cluster, Slice, Time, Packet, Operand::Next>
+        operand: By,
+    ) -> Past8<'l, T, Logic, X, C, S, Time, Packet, i32, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
+        Stage: CanTransitionTo<Logic>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
     {
         Lanes(self.0.vector_logic(LogicBinaryOpI32::BitXor, operand))
     }
 
-    pub fn shl<Operand>(
+    pub fn shl<By>(
         self,
-        bits: Operand,
-    ) -> Words<'l, T, Logic, Chip, Cluster, Slice, Time, Packet, Operand::Next>
+        bits: By,
+    ) -> Past8<'l, T, Logic, X, C, S, Time, Packet, i32, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
+        Stage: CanTransitionTo<Logic>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
     {
         Lanes(self.0.vector_logic(LogicBinaryOpI32::LeftShift, bits))
     }
 
     /// Shifts zeros in from the top.
-    pub fn shr<Operand>(
+    pub fn shr<By>(
         self,
-        bits: Operand,
-    ) -> Words<'l, T, Logic, Chip, Cluster, Slice, Time, Packet, Operand::Next>
+        bits: By,
+    ) -> Past8<'l, T, Logic, X, C, S, Time, Packet, i32, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
+        Stage: CanTransitionTo<Logic>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
     {
         Lanes(self.0.vector_logic(LogicBinaryOpI32::LogicRightShift, bits))
     }
@@ -478,71 +582,132 @@ impl<
         self,
         guard: TagGuard,
         value: i32,
-    ) -> Words<'l, T, Logic, Chip, Cluster, Slice, Time, Packet, Stashed> {
+    ) -> Past8<'l, T, Logic, X, C, S, Time, Packet, i32, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Logic>,
+    {
         Lanes(self.0.vector_logic_with_mode(
             LogicBinaryOpI32::BitAnd,
             BinaryArgMode::Mode11,
             Branched::imm(guard, value),
         ))
     }
-}
 
-/// Sums and comparisons. They wrap, so a comparison holds for values less than 2^31 apart.
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Fxp>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: stage::VeTensorContext,
-> Words<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, Stashed, Context>
-{
-    pub fn add<Operand>(
+    /// Wraps, as [`sub`](Self::sub) and the comparisons do: they hold for values less than 2^31 apart.
+    pub fn add<By>(
         self,
-        operand: Operand,
-    ) -> Words<'l, T, Fxp, Chip, Cluster, Slice, Time, Packet, Operand::Next>
+        operand: By,
+    ) -> Past8<'l, T, Fxp, X, C, S, Time, Packet, i32, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
+        Stage: CanTransitionTo<Fxp>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
     {
         Lanes(self.0.vector_fxp(FxpBinaryOp::AddFxp, operand))
     }
 
-    pub fn sub<Operand>(
+    /// The sum, held at the bounds of an I32.
+    pub fn add_sat<By>(
         self,
-        operand: Operand,
-    ) -> Words<'l, T, Fxp, Chip, Cluster, Slice, Time, Packet, Operand::Next>
+        operand: By,
+    ) -> Past8<'l, T, Fxp, X, C, S, Time, Packet, i32, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
+        Stage: CanTransitionTo<Fxp>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_fxp(FxpBinaryOp::AddFxpSat, operand))
+    }
+
+    pub fn sub<By>(
+        self,
+        operand: By,
+    ) -> Past8<'l, T, Fxp, X, C, S, Time, Packet, i32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Fxp>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
     {
         Lanes(self.0.vector_fxp(FxpBinaryOp::SubFxp, operand))
     }
 
-    pub fn mul<Operand>(
+    /// A difference that stops at the ends of I32.
+    pub fn sub_sat<By>(
         self,
-        operand: Operand,
-    ) -> Words<'l, T, Fxp, Chip, Cluster, Slice, Time, Packet, Operand::Next>
+        operand: By,
+    ) -> Past8<'l, T, Fxp, X, C, S, Time, Packet, i32, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
+        Stage: CanTransitionTo<Fxp>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_fxp(FxpBinaryOp::SubFxpSat, operand))
+    }
+
+    /// `operand - self`.
+    pub fn rsub<By>(
+        self,
+        operand: By,
+    ) -> Past8<'l, T, Fxp, X, C, S, Time, Packet, i32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Fxp>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(
+            self.0
+                .vector_fxp_with_mode(FxpBinaryOp::SubFxp, BinaryArgMode::Mode10, operand),
+        )
+    }
+
+    pub fn mul<By>(
+        self,
+        operand: By,
+    ) -> Past8<'l, T, Fxp, X, C, S, Time, Packet, i32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Fxp>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
     {
         Lanes(self.0.vector_fxp(FxpBinaryOp::MulInt, operand))
     }
 
-    /// One where the stream is less than `operand`, and zero elsewhere.
-    pub fn lt<Operand>(
-        self,
-        operand: Operand,
-    ) -> Words<'l, T, Fxp, Chip, Cluster, Slice, Time, Packet, Operand::Next>
+    /// Shifts copies of the sign in from the top.
+    pub fn sar<By>(self, bits: By) -> Past8<'l, T, Fxp, X, C, S, Time, Packet, i32, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
-        Operand::Next: StashState,
+        Stage: CanTransitionTo<Fxp>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_fxp(FxpBinaryOp::ArithRightShift, bits))
+    }
+
+    /// [`shl`](Self::shl) on the unit of the sums.
+    pub fn shl1<By>(
+        self,
+        bits: By,
+    ) -> Past8<'l, T, Fxp, X, C, S, Time, Packet, i32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Fxp>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_fxp(FxpBinaryOp::LeftShift, bits))
+    }
+
+    /// [`shr`](Self::shr) on the unit of the sums.
+    pub fn shr1<By>(
+        self,
+        bits: By,
+    ) -> Past8<'l, T, Fxp, X, C, S, Time, Packet, i32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Fxp>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_fxp(FxpBinaryOp::LogicRightShift, bits))
+    }
+
+    /// One where the stream is less than `operand`, and zero elsewhere.
+    pub fn lt<By>(
+        self,
+        operand: By,
+    ) -> Past8<'l, T, Fxp, X, C, S, Time, Packet, i32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Fxp>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+        By::Next: StashState,
     {
         Lanes(
             self.0
@@ -550,34 +715,17 @@ impl<
                 .vector_fxp(FxpBinaryOp::LogicRightShift, SIGN),
         )
     }
-}
 
-/// The place of an I32's sign bit.
-const SIGN: i32 = 31;
-
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Logic>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: stage::VeTensorContext,
-> Words<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, Stashed, Context>
-{
     /// One where the stream equals `operand`, and zero elsewhere. Both have the same sign, as
     /// indices and counts do.
-    pub fn eq<Operand>(
+    pub fn eq<By>(
         self,
-        operand: Operand,
-    ) -> Words<'l, T, Fxp, Chip, Cluster, Slice, Time, Packet, Operand::Next>
+        operand: By,
+    ) -> Past8<'l, T, Fxp, X, C, S, Time, Packet, i32, By::Next, ORDER>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
-        Operand::Next: StashState,
+        Stage: CanTransitionTo<Logic>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+        By::Next: StashState,
     {
         // Values of one sign differ in a nonnegative number of bits, and only zero wraps below zero.
         Lanes(
@@ -587,99 +735,57 @@ impl<
                 .vector_fxp(FxpBinaryOp::LogicRightShift, SIGN),
         )
     }
-}
 
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Fp>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-> Pairs<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, { Way4 }>
-{
-    pub fn mul(
+    pub fn max<By>(
         self,
-        first: impl IntoGroupOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-        second: impl IntoGroupOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-    ) -> Pairs<'l, T, Fp, Chip, Cluster, Slice, Time, Packet> {
-        Pairs(
-            self.0
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), first, second),
-        )
+        operand: By,
+    ) -> Past8<'l, T, Clip, X, C, S, Time, Packet, i32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Clip>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_clip(ClipBinaryOpI32::Max, operand))
     }
 
-    /// [`mul`](Self::mul) on the second multiplier.
-    pub fn mul1(
+    pub fn min<By>(
         self,
-        first: impl IntoGroupOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-        second: impl IntoGroupOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-    ) -> Pairs<'l, T, Fp, Chip, Cluster, Slice, Time, Packet> {
-        Pairs(
-            self.0
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), first, second),
-        )
+        operand: By,
+    ) -> Past8<'l, T, Clip, X, C, S, Time, Packet, i32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Clip>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_clip(ClipBinaryOpI32::Min, operand))
     }
 
-    pub fn zip_add(self) -> Joined<'l, T, Fp, Chip, Cluster, Slice, Time, Packet, f32, { Way4 }> {
-        Lanes(self.0.vector_fp_zip(FpBinaryOp::AddF))
-    }
-
-    /// The first stream less the second.
-    pub fn zip_sub(self) -> Joined<'l, T, Fp, Chip, Cluster, Slice, Time, Packet, f32, { Way4 }> {
-        Lanes(self.0.vector_fp_zip(FpBinaryOp::SubF))
-    }
-
-    /// The first stream over the second.
-    pub fn zip_div(self) -> Joined<'l, T, Fp, Chip, Cluster, Slice, Time, Packet, f32, { Way4 }> {
-        Lanes(self.0.vector_fp_zip(FpBinaryOp::DivF))
-    }
-
-    /// The logarithm of the first stream.
-    pub fn ln_first(self) -> Pairs<'l, T, Fp, Chip, Cluster, Slice, Time, Packet> {
-        Pairs(self.0.vector_fp_unary(FpUnaryOp::Log, true, false))
-    }
-
-    /// The cosine of the first stream.
-    pub fn cos_first(self) -> Pairs<'l, T, Fp, Chip, Cluster, Slice, Time, Packet> {
-        Pairs(self.0.vector_fp_unary(FpUnaryOp::Cos, true, false))
-    }
-
-    pub fn zip_mul(self) -> Joined<'l, T, Fp, Chip, Cluster, Slice, Time, Packet, f32, { Way4 }> {
-        Lanes(self.0.vector_fp_zip(FpBinaryOp::MulF(FpMulAlu::Mul0)))
-    }
-}
-
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Logic> + CanTransitionTo<Fxp>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-> Pairs<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }>
-{
-    pub fn zip_and(
+    /// A sum after the arithmetic, whose own adder may be taken.
+    pub fn plus<By>(
         self,
-    ) -> Joined<'l, T, Logic, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }> {
-        Lanes(self.0.vector_logic_zip(LogicBinaryOpI32::BitAnd))
+        operand: By,
+    ) -> Past8<'l, T, Clip, X, C, S, Time, Packet, i32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Clip>,
+        By: Operand<i32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_clip(ClipBinaryOpI32::AddFxp, operand))
     }
 
-    pub fn zip_or(self) -> Joined<'l, T, Logic, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }> {
-        Lanes(self.0.vector_logic_zip(LogicBinaryOpI32::BitOr))
+    /// Fixed point with `integer` bits before the point, as FP32. An integer has 31.
+    pub fn from_fixed(
+        self,
+        integer: u32,
+    ) -> Past8<'l, T, FxpToFp, X, C, S, Time, Packet, f32, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<FxpToFp>,
+    {
+        Lanes(self.0.vector_fxp_to_fp(integer))
     }
 
-    pub fn zip_add(self) -> Joined<'l, T, Fxp, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }> {
-        Lanes(self.0.vector_fxp_zip(FxpBinaryOp::AddFxp))
-    }
-
-    /// The first stream less the second.
-    pub fn zip_sub(self) -> Joined<'l, T, Fxp, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }> {
-        Lanes(self.0.vector_fxp_zip(FxpBinaryOp::SubFxp))
+    /// The values that the bits spell. It takes no operator.
+    pub fn floats(
+        self,
+    ) -> Lanes<'l, T, Stage, X, C, S, Time, Packet, f32, Stashed, Context, ORDER, { Way8 }> {
+        Lanes(self.0.vector_reinterpret())
     }
 }
 
@@ -688,15 +794,15 @@ impl<
     'l,
     const T: Tu,
     Stage: stage::Stage + CanTransitionTo<Narrow>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
+    X: M,
+    C: M,
+    S: M,
     Time: M,
     Packet: M,
     D: VeScalar,
     Stashed: StashState,
     const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, D, Stashed, Standalone, ORDER, { Way8 }>
+> Lanes<'l, T, Stage, X, C, S, Time, Packet, D, Stashed, Standalone, ORDER, { Way8 }>
 {
     /// Every packet in two halves, one after the other.
     pub fn narrow(
@@ -705,9 +811,9 @@ impl<
         'l,
         T,
         Narrow,
-        Chip,
-        Cluster,
-        Slice,
+        X,
+        C,
+        S,
         m![{ Time }, { Packet } / 4],
         m![{ Packet } % 4],
         D,
@@ -726,9 +832,9 @@ impl<
         'l,
         T,
         Narrow,
-        Chip,
-        Cluster,
-        Slice,
+        X,
+        C,
+        S,
         Time,
         m![{ Packet } % 4],
         D,
@@ -745,9 +851,9 @@ impl<
     'l,
     const T: Tu,
     Stage: stage::Stage + CanTransitionTo<Widen>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
+    X: M,
+    C: M,
+    S: M,
     Time: M,
     Packet: M,
     D: VeScalar,
@@ -759,9 +865,9 @@ impl<
         'l,
         T,
         Stage,
-        Chip,
-        Cluster,
-        Slice,
+        X,
+        C,
+        S,
         m![{ Time }, { Packet } / 4],
         m![{ Packet } % 4],
         D,
@@ -774,8 +880,7 @@ impl<
     /// Undoes [`narrow`](Self::narrow).
     pub fn widen(
         self,
-    ) -> Lanes<'l, T, Widen, Chip, Cluster, Slice, Time, Packet, D, Stashed, Context, ORDER, { Way8 }>
-    {
+    ) -> Lanes<'l, T, Widen, X, C, S, Time, Packet, D, Stashed, Context, ORDER, { Way8 }> {
         Lanes(self.0.vector_widen_concat())
     }
 }
@@ -784,37 +889,21 @@ impl<
     'l,
     const T: Tu,
     Stage: stage::Stage + CanTransitionTo<Widen>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
+    X: M,
+    C: M,
+    S: M,
     Time: M,
     Packet: M,
     D: VeScalar,
     Stashed: StashState,
     Context: stage::VeTensorContext,
     const ORDER: VeOrder,
->
-    Lanes<
-        'l,
-        T,
-        Stage,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        m![{ Packet } % 4],
-        D,
-        Stashed,
-        Context,
-        ORDER,
-        { Way4 },
-    >
+> Lanes<'l, T, Stage, X, C, S, Time, m![{ Packet } % 4], D, Stashed, Context, ORDER, { Way4 }>
 {
     /// Undoes [`first`](Self::first).
     pub fn pad(
         self,
-    ) -> Lanes<'l, T, Widen, Chip, Cluster, Slice, Time, Packet, D, Stashed, Context, ORDER, { Way8 }>
-    {
+    ) -> Lanes<'l, T, Widen, X, C, S, Time, Packet, D, Stashed, Context, ORDER, { Way8 }> {
         Lanes(self.0.vector_widen_pad())
     }
 }
@@ -823,15 +912,15 @@ impl<
     'l,
     const T: Tu,
     Stage: stage::Stashable,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
+    X: M,
+    C: M,
+    S: M,
     Time: M,
     Packet: M,
     D: VeScalar,
     const ORDER: VeOrder,
     const WAY: Way,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, D, Fresh, Standalone, ORDER, WAY>
+> Lanes<'l, T, Stage, X, C, S, Time, Packet, D, Fresh, Standalone, ORDER, WAY>
 {
     /// Keeps the stream as the operand [`Stash`] of one later operator.
     pub fn stash(
@@ -840,13 +929,13 @@ impl<
         'l,
         T,
         Stage,
-        Chip,
-        Cluster,
-        Slice,
+        X,
+        C,
+        S,
         Time,
         Packet,
         D,
-        Occupied<D, VeTensorShape<Chip, Cluster, Slice, Time, Packet>, WAY>,
+        Occupied<D, VeTensorShape<X, C, S, Time, Packet>, WAY>,
         Standalone,
         ORDER,
         WAY,
@@ -855,519 +944,213 @@ impl<
     }
 }
 
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: stage::VeTensorContext,
-    const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, Stashed, Context, ORDER, { Way8 }>
+impl<'l, const T: Tu, Stage: stage::Stage, X: M, C: M, S: M, Time: M, Packet: M>
+    Pairs<'l, T, Stage, X, C, S, Time, Packet, f32, { Way4 }>
 {
-    /// The bits of every value. It takes no operator.
-    pub fn bits(
+    pub fn mul(
         self,
-    ) -> Lanes<
-        'l,
-        T,
-        Stage,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        i32,
-        Stashed,
-        Context,
-        ORDER,
-        { Way8 },
-    > {
-        Lanes(self.0.vector_reinterpret())
-    }
-}
-
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: stage::VeTensorContext,
-    const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, i32, Stashed, Context, ORDER, { Way8 }>
-{
-    /// The values that the bits spell. It takes no operator.
-    pub fn floats(
-        self,
-    ) -> Lanes<
-        'l,
-        T,
-        Stage,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        f32,
-        Stashed,
-        Context,
-        ORDER,
-        { Way8 },
-    > {
-        Lanes(self.0.vector_reinterpret())
-    }
-}
-
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<FxpToFp>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: stage::VeTensorContext,
-    const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, i32, Stashed, Context, ORDER, { Way8 }>
-{
-    /// Fixed point with `integer` bits before the point, as FP32. An integer has 31.
-    pub fn from_fixed(
-        self,
-        integer: u32,
-    ) -> Lanes<
-        'l,
-        T,
-        FxpToFp,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        f32,
-        Stashed,
-        Standalone,
-        ORDER,
-        { Way8 },
-    > {
-        Lanes(self.0.vector_fxp_to_fp(integer))
-    }
-}
-
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<FpToFxp>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: stage::VeTensorContext,
-    const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, Stashed, Context, ORDER, { Way8 }>
-{
-    /// Fixed point with `integer` bits before the point, saturated. An integer has 31.
-    pub fn to_fixed(
-        self,
-        integer: u32,
-    ) -> Lanes<
-        'l,
-        T,
-        FpToFxp,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        i32,
-        Stashed,
-        Standalone,
-        ORDER,
-        { Way8 },
-    > {
-        Lanes(self.0.vector_fp_to_fxp(integer))
-    }
-}
-
-/// Bounds and a last sum, after any other arithmetic.
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Clip>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: stage::VeTensorContext,
-    const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, Stashed, Context, ORDER, { Way8 }>
-{
-    pub fn max<Operand>(
-        self,
-        operand: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        Clip,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        f32,
-        Operand::Next,
-        Standalone,
-        ORDER,
-        { Way8 },
-    >
+        first: impl IntoGroupOperand<f32, Shape<X, C, S, Time, Packet>>,
+        second: impl IntoGroupOperand<f32, Shape<X, C, S, Time, Packet>>,
+    ) -> Pairs<'l, T, Fp, X, C, S, Time, Packet, f32, { Way4 }>
     where
-        Operand: IntoBranchedOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, f32, { Way8 }>,
+        Stage: CanTransitionTo<Fp>,
     {
-        Lanes(self.0.vector_clip(ClipBinaryOpF32::Max, operand))
-    }
-
-    pub fn min<Operand>(
-        self,
-        operand: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        Clip,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        f32,
-        Operand::Next,
-        Standalone,
-        ORDER,
-        { Way8 },
-    >
-    where
-        Operand: IntoBranchedOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, f32, { Way8 }>,
-    {
-        Lanes(self.0.vector_clip(ClipBinaryOpF32::Min, operand))
-    }
-
-    /// A sum after the arithmetic, whose own adder may be taken.
-    pub fn plus<Operand>(
-        self,
-        operand: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        Clip,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        f32,
-        Operand::Next,
-        Standalone,
-        ORDER,
-        { Way8 },
-    >
-    where
-        Operand: IntoBranchedOperand<f32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, f32, { Way8 }>,
-    {
-        Lanes(self.0.vector_clip(ClipBinaryOpF32::Add, operand))
-    }
-}
-
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Logic>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: stage::VeTensorContext,
-    const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, Stashed, Context, ORDER, { Way8 }>
-{
-    pub fn abs(
-        self,
-    ) -> Lanes<
-        'l,
-        T,
-        Logic,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        f32,
-        Stashed,
-        Standalone,
-        ORDER,
-        { Way8 },
-    > {
-        Lanes(self.0.vector_logic(
-            LogicBinaryOpF32::BitAnd,
-            const { f32::from_bits(i32::MAX as u32) },
-        ))
-    }
-}
-
-/// Bounds and a last sum, after any other arithmetic.
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Clip>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: stage::VeTensorContext,
-    const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, i32, Stashed, Context, ORDER, { Way8 }>
-{
-    pub fn max<Operand>(
-        self,
-        operand: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        Clip,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        i32,
-        Operand::Next,
-        Standalone,
-        ORDER,
-        { Way8 },
-    >
-    where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
-    {
-        Lanes(self.0.vector_clip(ClipBinaryOpI32::Max, operand))
-    }
-
-    pub fn min<Operand>(
-        self,
-        operand: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        Clip,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        i32,
-        Operand::Next,
-        Standalone,
-        ORDER,
-        { Way8 },
-    >
-    where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
-    {
-        Lanes(self.0.vector_clip(ClipBinaryOpI32::Min, operand))
-    }
-
-    /// A sum after the arithmetic, whose own adder may be taken.
-    pub fn plus<Operand>(
-        self,
-        operand: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        Clip,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        i32,
-        Operand::Next,
-        Standalone,
-        ORDER,
-        { Way8 },
-    >
-    where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
-    {
-        Lanes(self.0.vector_clip(ClipBinaryOpI32::AddFxp, operand))
-    }
-}
-
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Fxp>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: stage::VeTensorContext,
-    const ORDER: VeOrder,
-> Lanes<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, i32, Stashed, Context, ORDER, { Way8 }>
-{
-    /// The sum, held at the bounds of an I32.
-    pub fn add_sat<Operand>(
-        self,
-        operand: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        Fxp,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        i32,
-        Operand::Next,
-        Standalone,
-        ORDER,
-        { Way8 },
-    >
-    where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
-    {
-        Lanes(self.0.vector_fxp(FxpBinaryOp::AddFxpSat, operand))
-    }
-
-    /// `operand - self`.
-    pub fn rsub<Operand>(
-        self,
-        operand: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        Fxp,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        i32,
-        Operand::Next,
-        Standalone,
-        ORDER,
-        { Way8 },
-    >
-    where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
-    {
-        Lanes(
+        Pairs(
             self.0
-                .vector_fxp_with_mode(FxpBinaryOp::SubFxp, BinaryArgMode::Mode10, operand),
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), first, second),
         )
     }
 
-    /// Shifts copies of the sign in from the top.
-    pub fn sar<Operand>(
+    /// [`mul`](Self::mul) on the second multiplier.
+    pub fn mul1(
         self,
-        bits: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        Fxp,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        i32,
-        Operand::Next,
-        Standalone,
-        ORDER,
-        { Way8 },
-    >
+        first: impl IntoGroupOperand<f32, Shape<X, C, S, Time, Packet>>,
+        second: impl IntoGroupOperand<f32, Shape<X, C, S, Time, Packet>>,
+    ) -> Pairs<'l, T, Fp, X, C, S, Time, Packet, f32, { Way4 }>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
+        Stage: CanTransitionTo<Fp>,
     {
-        Lanes(self.0.vector_fxp(FxpBinaryOp::ArithRightShift, bits))
+        Pairs(
+            self.0
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), first, second),
+        )
     }
 
-    /// [`shl`](Self::shl) on the unit of the sums.
-    pub fn shl1<Operand>(
-        self,
-        bits: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        Fxp,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        i32,
-        Operand::Next,
-        Standalone,
-        ORDER,
-        { Way8 },
-    >
+    /// The logarithm of the first stream.
+    pub fn ln_first(self) -> Pairs<'l, T, Fp, X, C, S, Time, Packet, f32, { Way4 }>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
+        Stage: CanTransitionTo<Fp>,
     {
-        Lanes(self.0.vector_fxp(FxpBinaryOp::LeftShift, bits))
+        Pairs(self.0.vector_fp_unary(FpUnaryOp::Log, true, false))
     }
 
-    /// [`shr`](Self::shr) on the unit of the sums.
-    pub fn shr1<Operand>(
-        self,
-        bits: Operand,
-    ) -> Lanes<
-        'l,
-        T,
-        Fxp,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        i32,
-        Operand::Next,
-        Standalone,
-        ORDER,
-        { Way8 },
-    >
+    /// The cosine of the first stream.
+    pub fn cos_first(self) -> Pairs<'l, T, Fp, X, C, S, Time, Packet, f32, { Way4 }>
     where
-        Operand: IntoBranchedOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>
-            + StashTransition<Stashed, i32, { Way8 }>,
+        Stage: CanTransitionTo<Fp>,
     {
-        Lanes(self.0.vector_fxp(FxpBinaryOp::LogicRightShift, bits))
+        Pairs(self.0.vector_fp_unary(FpUnaryOp::Cos, true, false))
+    }
+
+    pub fn zip_add(self) -> Joined<'l, T, Fp, X, C, S, Time, Packet, f32, { Way4 }>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_zip(FpBinaryOp::AddF))
+    }
+
+    /// The first stream less the second.
+    pub fn zip_sub(self) -> Joined<'l, T, Fp, X, C, S, Time, Packet, f32, { Way4 }>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_zip(FpBinaryOp::SubF))
+    }
+
+    pub fn zip_mul(self) -> Joined<'l, T, Fp, X, C, S, Time, Packet, f32, { Way4 }>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_zip(FpBinaryOp::MulF(FpMulAlu::Mul0)))
+    }
+
+    /// The first stream over the second.
+    pub fn zip_div(self) -> Joined<'l, T, Fp, X, C, S, Time, Packet, f32, { Way4 }>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_zip(FpBinaryOp::DivF))
+    }
+}
+
+impl<'l, const T: Tu, Stage: stage::Stage, X: M, C: M, S: M, Time: M, Packet: M>
+    Pairs<'l, T, Stage, X, C, S, Time, Packet, f32, { Way8 }>
+{
+    /// The sum on the last unit, eight lanes wide: faster than one after [`narrow`](Self::narrow).
+    pub fn zip_add(self) -> Joined<'l, T, Clip, X, C, S, Time, Packet, f32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Clip>,
+    {
+        Lanes(self.0.vector_clip_zip(ClipBinaryOpF32::Add))
+    }
+
+    /// The larger of the two.
+    pub fn zip_max(self) -> Joined<'l, T, Clip, X, C, S, Time, Packet, f32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Clip>,
+    {
+        Lanes(self.0.vector_clip_zip(ClipBinaryOpF32::Max))
+    }
+
+    pub fn zip_and(self) -> Joined<'l, T, Logic, X, C, S, Time, Packet, f32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Logic>,
+    {
+        Lanes(self.0.vector_logic_zip(LogicBinaryOpF32::BitAnd))
+    }
+
+    pub fn zip_or(self) -> Joined<'l, T, Logic, X, C, S, Time, Packet, f32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Logic>,
+    {
+        Lanes(self.0.vector_logic_zip(LogicBinaryOpF32::BitOr))
+    }
+
+    /// [`bits`](Lanes::bits) of both.
+    pub fn bits(self) -> Pairs<'l, T, Stage, X, C, S, Time, Packet, i32, { Way8 }> {
+        Pairs(self.0.vector_reinterpret())
+    }
+}
+
+impl<'l, const T: Tu, Stage: stage::Stage, X: M, C: M, S: M, Time: M, Packet: M>
+    Pairs<'l, T, Stage, X, C, S, Time, Packet, i32, { Way8 }>
+{
+    pub fn add(
+        self,
+        first: impl IntoGroupOperand<i32, Shape<X, C, S, Time, Packet>>,
+        second: impl IntoGroupOperand<i32, Shape<X, C, S, Time, Packet>>,
+    ) -> Pairs<'l, T, Fxp, X, C, S, Time, Packet, i32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Fxp>,
+    {
+        Pairs(self.0.vector_fxp(FxpBinaryOp::AddFxp, first, second))
+    }
+
+    /// The upper half of the product: that of two fractions in fixed point.
+    pub fn mul_fixed(
+        self,
+        first: impl IntoGroupOperand<i32, Shape<X, C, S, Time, Packet>>,
+        second: impl IntoGroupOperand<i32, Shape<X, C, S, Time, Packet>>,
+    ) -> Pairs<'l, T, Fxp, X, C, S, Time, Packet, i32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Fxp>,
+    {
+        Pairs(self.0.vector_fxp(FxpBinaryOp::MulFxp, first, second))
+    }
+
+    pub fn shl1(
+        self,
+        first: impl IntoGroupOperand<i32, Shape<X, C, S, Time, Packet>>,
+        second: impl IntoGroupOperand<i32, Shape<X, C, S, Time, Packet>>,
+    ) -> Pairs<'l, T, Fxp, X, C, S, Time, Packet, i32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Fxp>,
+    {
+        Pairs(self.0.vector_fxp(FxpBinaryOp::LeftShift, first, second))
+    }
+
+    pub fn shr1(
+        self,
+        first: impl IntoGroupOperand<i32, Shape<X, C, S, Time, Packet>>,
+        second: impl IntoGroupOperand<i32, Shape<X, C, S, Time, Packet>>,
+    ) -> Pairs<'l, T, Fxp, X, C, S, Time, Packet, i32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Fxp>,
+    {
+        Pairs(
+            self.0
+                .vector_fxp(FxpBinaryOp::LogicRightShift, first, second),
+        )
+    }
+
+    /// [`from_fixed`](Lanes::from_fixed) of both.
+    pub fn from_fixed(
+        self,
+        integer: u32,
+    ) -> Pairs<'l, T, FxpToFp, X, C, S, Time, Packet, f32, { Way8 }>
+    where
+        Stage: CanTransitionTo<FxpToFp>,
+    {
+        Pairs(self.0.vector_fxp_to_fp(integer))
+    }
+
+    pub fn zip_and(self) -> Joined<'l, T, Logic, X, C, S, Time, Packet, i32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Logic>,
+    {
+        Lanes(self.0.vector_logic_zip(LogicBinaryOpI32::BitAnd))
+    }
+
+    pub fn zip_or(self) -> Joined<'l, T, Logic, X, C, S, Time, Packet, i32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Logic>,
+    {
+        Lanes(self.0.vector_logic_zip(LogicBinaryOpI32::BitOr))
+    }
+
+    pub fn zip_add(self) -> Joined<'l, T, Fxp, X, C, S, Time, Packet, i32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Fxp>,
+    {
+        Lanes(self.0.vector_fxp_zip(FxpBinaryOp::AddFxp))
+    }
+
+    /// The first stream less the second.
+    pub fn zip_sub(self) -> Joined<'l, T, Fxp, X, C, S, Time, Packet, i32, { Way8 }>
+    where
+        Stage: CanTransitionTo<Fxp>,
+    {
+        Lanes(self.0.vector_fxp_zip(FxpBinaryOp::SubFxp))
     }
 }
 
@@ -1375,127 +1158,18 @@ impl<
     'l,
     const T: Tu,
     Stage: stage::Stage + CanTransitionTo<Narrow>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
+    X: M,
+    C: M,
+    S: M,
     Time: M,
     Packet: M,
     D: VeScalar,
-> Pairs<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, D, { Way8 }>
+> Pairs<'l, T, Stage, X, C, S, Time, Packet, D, { Way8 }>
 {
     /// [`narrow`](Lanes::narrow) of both.
     pub fn narrow(
         self,
-    ) -> Pairs<
-        'l,
-        T,
-        Narrow,
-        Chip,
-        Cluster,
-        Slice,
-        m![{ Time }, { Packet } / 4],
-        m![{ Packet } % 4],
-        D,
-    > {
+    ) -> Pairs<'l, T, Narrow, X, C, S, m![{ Time }, { Packet } / 4], m![{ Packet } % 4], D> {
         Pairs(self.0.vector_narrow_split())
-    }
-}
-
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Clip>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-> Pairs<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, { Way8 }>
-{
-    /// The sum on the last unit, eight lanes wide: faster than one after [`narrow`](Self::narrow).
-    pub fn zip_add(self) -> Joined<'l, T, Clip, Chip, Cluster, Slice, Time, Packet, f32, { Way8 }> {
-        Lanes(self.0.vector_clip_zip(ClipBinaryOpF32::Add))
-    }
-
-    /// The larger of the two.
-    pub fn zip_max(self) -> Joined<'l, T, Clip, Chip, Cluster, Slice, Time, Packet, f32, { Way8 }> {
-        Lanes(self.0.vector_clip_zip(ClipBinaryOpF32::Max))
-    }
-}
-
-impl<'l, const T: Tu, Stage: stage::Stage, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M>
-    Pairs<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, f32, { Way8 }>
-{
-    /// [`bits`](Lanes::bits) of both.
-    pub fn bits(self) -> Pairs<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }> {
-        Pairs(self.0.vector_reinterpret())
-    }
-}
-
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<Fxp>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-> Pairs<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }>
-{
-    /// The upper half of the product: that of two fractions in fixed point.
-    pub fn mul_fixed(
-        self,
-        first: impl IntoGroupOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-        second: impl IntoGroupOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-    ) -> Pairs<'l, T, Fxp, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }> {
-        Pairs(self.0.vector_fxp(FxpBinaryOp::MulFxp, first, second))
-    }
-
-    pub fn add(
-        self,
-        first: impl IntoGroupOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-        second: impl IntoGroupOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-    ) -> Pairs<'l, T, Fxp, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }> {
-        Pairs(self.0.vector_fxp(FxpBinaryOp::AddFxp, first, second))
-    }
-
-    pub fn shl1(
-        self,
-        first: impl IntoGroupOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-        second: impl IntoGroupOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-    ) -> Pairs<'l, T, Fxp, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }> {
-        Pairs(self.0.vector_fxp(FxpBinaryOp::LeftShift, first, second))
-    }
-
-    pub fn shr1(
-        self,
-        first: impl IntoGroupOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-        second: impl IntoGroupOperand<i32, VeTensorShape<Chip, Cluster, Slice, Time, Packet>>,
-    ) -> Pairs<'l, T, Fxp, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }> {
-        Pairs(
-            self.0
-                .vector_fxp(FxpBinaryOp::LogicRightShift, first, second),
-        )
-    }
-}
-
-impl<
-    'l,
-    const T: Tu,
-    Stage: stage::Stage + CanTransitionTo<FxpToFp>,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
-> Pairs<'l, T, Stage, Chip, Cluster, Slice, Time, Packet, i32, { Way8 }>
-{
-    /// [`from_fixed`](Lanes::from_fixed) of both.
-    pub fn from_fixed(
-        self,
-        integer: u32,
-    ) -> Pairs<'l, T, FxpToFp, Chip, Cluster, Slice, Time, Packet, f32, { Way8 }> {
-        Pairs(self.0.vector_fxp_to_fp(integer))
     }
 }

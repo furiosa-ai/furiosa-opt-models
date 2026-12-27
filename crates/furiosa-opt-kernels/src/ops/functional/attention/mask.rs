@@ -124,7 +124,7 @@ fn bit_and<X: M, C: M, S: M, Lead: M + 'static, Q: AxisName, K: AxisName>(
     a: DmTensorView<'_, i32, X, C, S, m![{ Lead }, Q, K]>,
     b: DmTensorView<'_, i32, X, C, S, m![{ Lead }, Q, K]>,
 ) -> DmTensor<i32, X, C, S, m![{ Lead }, Q, K]> {
-    ZipWith::<DmTensor<i32, _, _, _, _>, Interleave<m![{ Lead }, Q, K / 8]>>::on(
+    ZipWith::<DmTensor<i32, _, _, _, _>, Interleave<m![{ Lead }, Q, K / 8]>>::words(
         Main,
         |pair, ()| pair.zip_and(),
     )
@@ -160,7 +160,7 @@ fn causal_nd<
     let diff = ZipWith::<
         DmTensor<i32, _, _, _, m![{ Lead }, Q, K]>,
         Interleave<m![{ Lead }, Q, K / 8]>,
-    >::on(Main, |pair, ()| pair.zip_sub())
+    >::words(Main, |pair, ()| pair.zip_sub())
     .forward(device, (q_bc.view(), k_bc.view(), ()));
     let q_ok = mask_where(device, q_bc.view(), Cmp::Less(0i32), BIT0_ZERO, -1i32);
     let k_ok = mask_where(device, k_bc.view(), Cmp::Less(0i32), BIT0_ZERO, -1i32);

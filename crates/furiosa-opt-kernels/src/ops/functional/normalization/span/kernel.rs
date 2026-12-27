@@ -40,7 +40,7 @@ pub(crate) fn normalize<const LEN: usize, C: M, P: M, T: M, E: M>(
         VrfTensor<f32, Chip, C, P, m![{ T } = { LEN }, 1 # 8]>;
     type Square<T, const LEN: usize> =
         Packets<Window<T, LEN>, m![1 # 8], m![1 # 8], Window<T, LEN>, m![1 # 2]>;
-    let inverse = Map::<Register<C, P, T, LEN>, Square<T, LEN>>::from_main(|square| {
+    let inverse = Map::<Register<C, P, T, LEN>, Square<T, LEN>>::on(Main, |square| {
         square.first().rsqrt().pad()
     })
     .forward(

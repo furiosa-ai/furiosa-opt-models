@@ -12,7 +12,7 @@ use crate::tensor::{
 };
 
 /// Scalar repeated over the eight cells of a vector packet in both clusters and 256 slices.
-pub type Packet<D = i32, Chips = Chip> = DmTensor<D, Chips, Cluster, Slices, m![1 # 8]>;
+pub(crate) type Packet<D = i32, Chips = Chip> = DmTensor<D, Chips, Cluster, Slices, m![1 # 8]>;
 
 /// Copy the one I32 element a view selects into a scalar of its own.
 pub(crate) fn read<Chips: M, E: M>(
