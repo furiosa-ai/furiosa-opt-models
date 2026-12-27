@@ -1,7 +1,9 @@
 //! Elementwise magnitude, preserving the source precision and physical layout.
 
-use super::{Float, Rows, Segment, Width, Window};
+use super::{Elements, Float, Rows, Window};
 use crate::Module;
+use crate::ops::method::Main;
+use crate::ops::primitives::{InOrder, Map};
 use furiosa_opt_std::prelude::*;
 
 /// Elementwise magnitude: clear each element's sign bit in FP32 and retain its element type.
@@ -30,20 +32,8 @@ fn magnitude<D: Float, S: M + 'static, Chips: M>(
     device: &mut Device,
     input: &Rows<D, S, Chips>,
 ) -> Rows<f32, S, Chips> {
-    device
-        .main
-        .begin(input.view())
-        .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_reinterpret::<i32>()
-        .vector_logic(LogicBinaryOpI32::BitAnd, i32::MAX)
-        .vector_reinterpret::<f32>()
-        .vector_final()
-        .commit_trim::<m![{ Width<S> } % 8]>()
-        .commit()
+    Map::<Rows<f32, S, Chips>, InOrder<D, Elements<S>>>::on(Main, |x| x.abs())
+        .forward(device, input.view())
 }
 
 #[cfg(test)]

@@ -6,15 +6,13 @@ use furiosa_opt_std::prelude::stage::Way::Way4;
 use furiosa_opt_std::prelude::*;
 
 use super::super::{
-    Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows,
+    Chunk, Cluster, FeatureSlices, Lines, Operand, Spread, Tile, TilePart, TileParts, TileRows,
 };
-use super::{
-    RmsNorm,
-    gain::Learned,
-    pass::{Lanes, Root, Scale, Squares},
-};
+use super::{RmsNorm, gain::Learned, share};
 use crate::Module;
 use crate::ops::functional::scalar;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Packets};
 use crate::tensor::{axis::Single, form::Weight};
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
@@ -37,13 +35,8 @@ where
 /// The FP32 vectors of the features the scaling pass keeps in its registers: the weight.
 const VECTORS: usize = 1;
 
-/// How a slice's part of a row moves through a norm's passes.
-type TileLanes<W> = Lanes<
-    m![{ TilePart<W, VECTORS> } / 8],
-    m![W % 8],
-    m![{ TilePart<W, VECTORS> } / 8, W % 8 / 4 % 2],
-    m![W % 4],
->;
+/// A slice's part of a row.
+type Eights<W> = Packets<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>;
 
 /// Rows of `D` normalized by their RMS and the learned weight, rounded once to BF16, a tile at a
 /// time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
@@ -90,45 +83,44 @@ where
         };
         let weight: Tile<bf16, R, Width, VECTORS, Chips> =
             self.weight.tensor().view().to_dm(&mut device.tdma);
-        let weight = device
-            .sub
-            .begin(weight.view())
-            .fetch::<m![{ TilePart<Width, VECTORS> } / 16], m![Width % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
-            .to_vrf::<TilePart<Width, VECTORS>>();
+        let weight = Contramap::<Operand<f32, R, Width, VECTORS, Chips>, Direct<Sub>>::new()
+            .forward(&mut *device, weight.view());
         let normalize =
             |device: &mut Device,
              rows: &Tile<D, R, Width, VECTORS, Chips>,
              normalized: &mut Tile<bf16, R, Width, VECTORS, Chips>| {
-                let mean: DmTensor<
-                f32,
-                Chips,
-                m![R % ({ Symbol<TileRows<Width, VECTORS>> }) / ({ Symbol<Lines<Width, VECTORS>> })],
-                m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
-                m![1 # 8],
-            > = Squares::<
-                TileLanes<Width>,
-                Width,
-                m![1],
-                m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
-                EPSILON,
-            >::of(&mut device.main, rows.view())
-            .vector_inter_slice_reduce::<
-                m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
-                m![1],
-            >(InterSliceReduceOpF32::Add)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+                let mean = Fold::<
+                    { Monoid::Sum },
+                    DmTensor<
+                        f32,
+                        Chips,
+                        m![R % ({ Symbol<TileRows<Width, VECTORS>> }) / ({ Symbol<Lines<Width, VECTORS>> })],
+                        m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+                        m![1 # 8],
+                    >,
+                    Along<Width, Eights<Width>, m![1], m![1 # 8], Everywhere>,
+                >::on(
+                    Main,
+                    |x| x.narrow().square(),
+                    |sum| {
+                        sum.div(const { Width::SIZE as f32 })
+                            .pad()
+                            .plus(const { share::<EPSILON>(TileParts::<Width, VECTORS>::SIZE) })
+                    },
+                )
+                .forward(&mut *device, rows.view());
                 // SAFETY: every slice of a row holds the same statistic.
                 let mean: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> =
                     unsafe { mean.reshape() };
-                let inverse =
-                    Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
-                        .to_vrf::<m![1 # 8]>();
-                Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
-                    .commit_view(normalized.view_mut());
+                let inverse = Map::<
+                    Operand<f32, R, Width, VECTORS, Chips, m![1 # 8]>,
+                    Packets<m![1], m![1 # 8]>,
+                >::on(Sub, |square| square.first().rsqrt().pad())
+                .forward(&mut *device, mean.view());
+                Map::<Tile<bf16, R, Width, VECTORS, Chips>, Eights<Width>>::on(Main, |x| {
+                    x.narrow().mul(&inverse).mul1(&weight).widen()
+                })
+                .forward(device, (rows.view(), normalized.view_mut()));
             };
         let (mut first, mut second): (
             Tile<D, R, Width, VECTORS, Chips>,
@@ -161,29 +153,22 @@ where
 
 type Reduced = m![256];
 
-/// Each row's features in a feature slice, eight at a time.
-type Time<Width, Rows> = m![{ Rows }, Width % ({ Symbol<Chunk<Width>> }) / 8];
-
-/// [`Time`] narrowed to four lanes.
-type Narrow<Width, Rows> = m![{ Rows }, Width % ({ Symbol<Chunk<Width>> }) / 8, Width % 8 / 4 % 2];
-
-/// How a [`Spread`]'s rows move through a norm's passes.
-type SpreadLanes<Width, Rows> =
-    Lanes<Time<Width, Rows>, m![Width % 8], Narrow<Width, Rows>, m![Width % 4]>;
-
-/// The feature slices a row spans, whose sums the norm reduces.
-type Parts<Width> = m![Width / ({ Symbol<Chunk<Width>> })];
+/// A feature slice's part of every row, eight features at a time.
+type RowEights<Width, Rows> =
+    Packets<m![Rows, Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>;
 
 /// Per-feature FP32 operands of the normalized rows' pass.
 pub(in super::super) type Features<Width, Chips> =
     VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Width % ({ Symbol<Chunk<Width>> })]>;
 
-/// The stream shapes a gain multiplies in: each row's features four lanes at a time, split or
-/// trimmed.
-type Normalized<Width, Rows, Chips> =
-    VeTensorShape<Chips, Cluster, FeatureSlices<Width>, Narrow<Width, Rows>, m![Width % 4]>;
-type Trimmed<Width, Rows, Chips> =
-    VeTensorShape<Chips, Cluster, FeatureSlices<Width>, Time<Width, Rows>, m![Width % 4]>;
+/// The packets a gain multiplies in: each row's features four at a time.
+type Normalized<Width, Rows, Chips> = VeTensorShape<
+    Chips,
+    Cluster,
+    FeatureSlices<Width>,
+    m![(Rows, Width % ({ Symbol<Chunk<Width>> }) / 8), Width % 8 / 4],
+    m![Width % 8 % 4],
+>;
 
 /// `input * gain / sqrt(mean(input²) + epsilon)` per row with FP32 statistics and one BF16
 /// rounding; epsilon joins the whole row's mean square once, as a device operand.
@@ -194,30 +179,33 @@ pub(in super::super) fn normalize<Width: AxisName, Rows: AxisName, Chips: M, Gai
     gain: Gain,
 ) -> Spread<Width, Rows, Chips>
 where
-    Gain: IntoBranchedOperand<f32, Normalized<Width, m![Rows], Chips>>
-        + IntoBranchedOperand<f32, Trimmed<Width, m![Rows], Chips>>
-        + StashTransition<Fresh, f32, { Way4 }, Next = Fresh>,
+    Gain: IntoBranchedOperand<f32, Normalized<Width, Rows, Chips>>
+        + StashTransition<Fresh, f32, { Way4 }, Next = Fresh>
+        + Copy,
 {
     let epsilon: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]> =
         epsilon.to_dm(&mut device.tdma);
     let epsilon = scalar::register(device, &epsilon);
-    let variance: DmTensor<f32, Chips, Cluster, Reduced, m![Rows, 1 # 8]> =
-        Squares::<SpreadLanes<Width, m![Rows]>, Width, m![Rows], Parts<Width>, 0>::of(
-            &mut device.main,
-            input.view(),
-        )
-        .vector_inter_slice_reduce::<Reduced, m![Rows]>(InterSliceReduceOpF32::Add)
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit();
+    let variance = Fold::<
+        { Monoid::Sum },
+        DmTensor<f32, Chips, Cluster, Reduced, m![Rows, 1 # 8]>,
+        Along<Width, RowEights<Width, Rows>, m![Rows], m![1 # 8], Everywhere>,
+    >::on(
+        Main,
+        |x| x.narrow().square(),
+        |sum| sum.div(const { Width::SIZE as f32 }).pad(),
+    )
+    .forward(&mut *device, input.view());
     // Every slice holds the same row scalar; each row keeps its original address.
     let variance: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]> =
         unsafe { variance.reshape() };
-    let inverse: VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]> =
-        Root::<m![Rows], m![1 # 8]>::of(&mut device.sub, variance.view(), |square| {
-            square.vector_fp_binary(FpBinaryOp::AddF, &epsilon)
-        })
-        .to_vrf();
-    Scale::<SpreadLanes<Width, m![Rows]>>::of(&mut device.main, input.view(), &inverse, gain)
-        .commit()
+    let inverse = Map::<
+        VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]>,
+        Packets<m![Rows], m![1 # 8]>,
+    >::on(Sub, |square| square.first().add(&epsilon).rsqrt().pad())
+    .forward(&mut *device, variance.view());
+    Map::<Spread<Width, Rows, Chips>, RowEights<Width, Rows>>::on(Main, |x| {
+        x.narrow().mul(&inverse).mul1(gain).widen()
+    })
+    .forward(device, input.view())
 }

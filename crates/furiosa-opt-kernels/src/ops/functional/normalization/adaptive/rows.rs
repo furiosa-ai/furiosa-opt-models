@@ -16,7 +16,9 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::functional::index::packed::{Group, Rows, Table};
-use crate::ops::functional::normalization::{Lanes, Root, Squares};
+use crate::ops::functional::normalization::rms_norm::share;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Packets};
 use crate::specialize::diffusion::{Run, Spread};
 
 /// A strip of `2 * ROWS` rows: `ROWS` rows a cluster, `SLICES` slices a row, each `E` features
@@ -65,13 +67,8 @@ type Operand<W, X, E, const ROWS: usize, const SLICES: usize> =
     VrfTensor<f32, X, Half<E, ROWS, SLICES>, Slices<W, E, ROWS, SLICES>, m![W % ({ Symbol<E> })]>;
 type RowOperand<W, X, E, const ROWS: usize, const SLICES: usize> =
     VrfTensor<f32, X, Half<E, ROWS, SLICES>, Slices<W, E, ROWS, SLICES>, m![1 # 8]>;
-/// How a slice's run of a row's features moves through a norm's statistic pass.
-type Quarters<W, E> = Lanes<
-    m![W % ({ Symbol<E> }) / 8],
-    m![W % 8],
-    m![W % ({ Symbol<E> }) / 8, W % 8 / 4 % 2],
-    m![W % 4],
->;
+/// A slice's run of a row's features, eight at a time.
+type Eights<W, E> = Packets<m![W % ({ Symbol<E> }) / 8], m![W % 8]>;
 
 impl<E, const ROWS: usize, const SLICES: usize> Lines<E, ROWS, SLICES> {
     pub(crate) const fn new() -> Self {
@@ -185,13 +182,7 @@ impl<W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
         vector: HbmTensorView<'_, bf16, X, m![W]>,
     ) -> Self::Output {
         let in_dm: Part<bf16, W, X, E, ROWS, SLICES> = vector.to_dm(&mut device.tdma);
-        device
-            .sub
-            .begin(in_dm.view())
-            .fetch::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-            .to_vrf()
+        Contramap::<Self::Output, Direct<Sub>>::new().forward(device, in_dm.view())
     }
 }
 impl<
@@ -218,22 +209,26 @@ impl<
             &super::AdaptiveRms<W, EPSILON, X, G>,
         ),
     ) -> Self::Output {
-        let variance: DmTensor<
-            f32,
-            X,
-            Half<E, ROWS, SLICES>,
-            m![{ Symbol<Self> } % { ROWS }, { Broadcast<SLICES> }],
-            m![1 # 8],
-        > = Squares::<Quarters<W, E>, W, m![1], m![W / ({ Symbol<E> })], EPSILON>::of(
-            &mut device.main,
-            part.view(),
+        let variance = Fold::<
+            { Monoid::Sum },
+            DmTensor<
+                f32,
+                X,
+                Half<E, ROWS, SLICES>,
+                m![{ Symbol<Self> } % { ROWS }, { Broadcast<SLICES> }],
+                m![1 # 8],
+            >,
+            Along<W, Eights<W, E>, m![1], m![1 # 8], Everywhere>,
+        >::on(
+            Main,
+            |x| x.narrow().square(),
+            |sum| {
+                sum.div(const { W::SIZE as f32 })
+                    .pad()
+                    .plus(const { share::<EPSILON>(<m![W / ({ Symbol<E> })] as M>::SIZE) })
+            },
         )
-        .vector_inter_slice_reduce::<m![{ Symbol<Self> } % { ROWS }, { Broadcast<SLICES> }], m![1]>(
-            InterSliceReduceOpF32::Add,
-        )
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit();
+        .forward(&mut *device, part.view());
         // SAFETY: every slice of a group holds its row's statistic; each row keeps its address.
         let variance: DmTensor<
             f32,
@@ -242,7 +237,10 @@ impl<
             Slices<W, E, ROWS, SLICES>,
             m![1 # 8],
         > = unsafe { variance.reshape() };
-        Root::<m![1], m![1 # 8]>::of(&mut device.sub, variance.view(), |square| square).to_vrf()
+        Map::<Self::Output, Packets<m![1], m![1 # 8]>>::on(Sub, |square| {
+            square.first().rsqrt().pad()
+        })
+        .forward(device, variance.view())
     }
 }
 impl<W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
@@ -271,23 +269,10 @@ impl<W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
             &mut Part<bf16, W, X, E, ROWS, SLICES>,
         ),
     ) {
-        device
-            .main
-            .begin(part.view())
-            .fetch::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![W % ({ Symbol<E> }) / 8, W % 8 / 4 % 2], m![W % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
-            .vector_fp_binary(FpBinaryOp::AddF, shift)
-            .vector_widen_concat::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-            .vector_final()
-            .cast::<bf16, m![W % 8 # 16]>()
-            .commit_trim::<m![W % 8]>()
-            .commit_view(output.view_mut());
+        Map::<Part<bf16, W, X, E, ROWS, SLICES>, Eights<W, E>>::on(Main, |x| {
+            x.narrow().mul(inverse).mul1(gain).add(shift).widen()
+        })
+        .forward(device, (part.view(), output.view_mut()));
     }
 }
 
@@ -328,20 +313,10 @@ where
             let (weight, scale) = (norm.weight.tensor().view(), Self::table_row(scale, index));
             let weight = self.forward(&mut *device, weight);
             let scale: Part<bf16, W, X, E, ROWS, SLICES> = scale.to_dm(&mut device.tdma);
-            device
-                .main
-                .begin(scale.view())
-                .fetch::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![W % ({ Symbol<E> }) / 8, W % 8 / 4 % 2], m![W % 4]>()
-                .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
-                .vector_widen_concat::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-                .vector_final()
-                .to_vrf(&mut device.sub)
+            Map::<Operand<W, X, E, ROWS, SLICES>, Eights<W, E>>::from_main(|x| {
+                x.narrow().add(1.0_f32).mul(&weight).widen()
+            })
+            .forward(&mut *device, scale.view())
         };
         let shift = self.forward(&mut *device, Self::table_row(shift, index));
         let last = first + tiles - 1;
@@ -402,32 +377,12 @@ impl<W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
             &mut Part<bf16, W, X, E, ROWS, SLICES>,
         ),
     ) {
-        let scaled: Operand<W, X, E, ROWS, SLICES> = device
-            .main
-            .begin(branch.view())
-            .fetch::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![W % ({ Symbol<E> }) / 8, W % 8 / 4 % 2], m![W % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gate)
-            .vector_widen_concat::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-            .vector_final()
-            .to_vrf(&mut device.sub);
-        device
-            .main
-            .begin(input.view())
-            .fetch::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![W % ({ Symbol<E> }) / 8], m![W % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Add, &scaled)
-            .vector_final()
-            .cast::<bf16, m![W % 8 # 16]>()
-            .commit_trim::<m![W % 8]>()
-            .commit_view(output.view_mut());
+        let scaled = Map::<Operand<W, X, E, ROWS, SLICES>, Eights<W, E>>::from_main(|x| {
+            x.narrow().mul(gate).widen()
+        })
+        .forward(&mut *device, branch.view());
+        Map::<Part<bf16, W, X, E, ROWS, SLICES>, Eights<W, E>>::on(Main, |x| x.plus(&scaled))
+            .forward(device, (input.view(), output.view_mut()));
     }
 }
 

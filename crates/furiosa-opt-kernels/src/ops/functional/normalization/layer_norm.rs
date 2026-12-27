@@ -1,7 +1,9 @@
 //! `(x - mean(x)) / sqrt(var(x) + epsilon) * w + b` per row.
 
-use super::{Lines, Tile, TilePart, TileParts, TileRows};
+use super::{Lines, Operand, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Packets};
 use furiosa_opt_std::prelude::*;
 
 /// FP32 bits of the epsilon a [`LayerNorm`] adds when its type names none, `torch.nn.LayerNorm`'s.
@@ -80,13 +82,8 @@ where
         };
         let feature = |device: &mut Device, vector: &HbmTensor<bf16, Chips, m![W]>| {
             let in_dm: Tile<bf16, R, W, VECTORS, Chips> = vector.view().to_dm(&mut device.tdma);
-            device
-                .sub
-                .begin(in_dm.view())
-                .fetch::<m![{ TilePart<W, VECTORS> } / 16], m![W % 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                .to_vrf::<TilePart<W, VECTORS>>()
+            Contramap::<Operand<f32, R, W, VECTORS, Chips>, Direct<Sub>>::new()
+                .forward(device, in_dm.view())
         };
         let (weight, bias) = (feature(device, self.weight), feature(device, self.bias));
         let epsilon: Tile<f32, R, W, VECTORS, Chips, m![1 # 8]> = self
@@ -94,12 +91,9 @@ where
             .view()
             .pad::<m![1 # 8]>()
             .to_dm(&mut device.tdma);
-        let epsilon = device
-            .sub
-            .begin(epsilon.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .to_vrf::<m![1 # 8]>();
+        type Statistics<R, W, Chips> = Operand<f32, R, W, VECTORS, Chips, m![1 # 8]>;
+        let epsilon = Contramap::<Statistics<R, W, Chips>, Direct<Sub>>::new()
+            .forward(&mut *device, epsilon.view());
         let to_dm = |device: &mut Device, at: usize, tile: &mut Tile<D, R, W, VECTORS, Chips>| {
             input
                 .view()
@@ -124,6 +118,8 @@ where
             m![R % ({ Symbol<Lines<W, VECTORS>> }), { Symbol<TileParts<W, VECTORS>> }],
             m![1 # 8],
         >;
+        type Eights<W> = Packets<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>;
+        type Total<W> = Along<W, Eights<W>, m![1], m![1 # 8], Everywhere>;
         let standardize =
             |device: &mut Device,
              rows: &Tile<D, R, W, VECTORS, Chips>,
@@ -133,87 +129,36 @@ where
                     |sums: Statistic<R, W, Chips>| -> Tile<f32, R, W, VECTORS, Chips, m![1 # 8]> {
                         unsafe { sums.reshape() }
                     };
-                let total: Statistic<R, W, Chips> = device
-                .main
-                .begin(rows.view())
-                .fetch::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![{ TilePart<W, VECTORS> } / 8, W % 8 / 4 % 2], m![W % 4]>()
-                .vector_intra_slice_reduce::<W, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-                .vector_fp_div(const { W::SIZE as f32 })
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_inter_slice_reduce::<
-                    m![R % ({ Symbol<Lines<W, VECTORS>> }), { Symbol<TileParts<W, VECTORS>> }],
-                    m![1],
-                >(InterSliceReduceOpF32::Add)
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
+                let total = Fold::<{ Monoid::Sum }, Statistic<R, W, Chips>, Total<W>>::on(
+                    Main,
+                    |x| x.narrow(),
+                    |sum| sum.div(const { W::SIZE as f32 }).pad(),
+                )
+                .forward(&mut *device, rows.view());
                 let total = agree(total);
-                let mean = device
-                    .sub
-                    .begin(total.view())
-                    .fetch::<m![1], m![1 # 8]>()
-                    .collect::<m![1], m![1 # 8]>()
-                    .to_vrf::<m![1 # 8]>();
-                let spread: Statistic<R, W, Chips> = device
-                .main
-                .begin(rows.view())
-                .fetch::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![{ TilePart<W, VECTORS> } / 8, W % 8 / 4 % 2], m![W % 4]>()
-                .vector_fp_binary(FpBinaryOp::SubF, &mean)
-                .vector_stash()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-                .vector_intra_slice_reduce::<W, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-                .vector_fp_div(const { W::SIZE as f32 })
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_inter_slice_reduce::<
-                    m![R % ({ Symbol<Lines<W, VECTORS>> }), { Symbol<TileParts<W, VECTORS>> }],
-                    m![1],
-                >(InterSliceReduceOpF32::Add)
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
+                let mean = Contramap::<Statistics<R, W, Chips>, Direct<Sub>>::new()
+                    .forward(&mut *device, total.view());
+                let spread = Fold::<{ Monoid::Sum }, Statistic<R, W, Chips>, Total<W>>::on(
+                    Main,
+                    |x| x.narrow().sub(&mean).square(),
+                    |sum| sum.div(const { W::SIZE as f32 }).pad(),
+                )
+                .forward(&mut *device, rows.view());
                 let spread = agree(spread);
-                let inverse = device
-                    .sub
-                    .begin(spread.view())
-                    .fetch::<m![1], m![1 # 8]>()
-                    .collect::<m![1], m![1 # 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_trim::<m![1 # 4]>()
-                    .vector_fp_binary(FpBinaryOp::AddF, &epsilon)
-                    .vector_fp_unary(FpUnaryOp::Sqrt)
-                    .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
-                    .vector_widen_pad::<m![1 # 8]>()
-                    .vector_final()
-                    .to_vrf::<m![1 # 8]>();
-                device
-                    .main
-                    .begin(rows.view())
-                    .fetch::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                    .fetch_cast::<f32>()
-                    .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![{ TilePart<W, VECTORS> } / 8, W % 8 / 4 % 2], m![W % 4]>()
-                    .vector_fp_binary(FpBinaryOp::SubF, &mean)
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &weight)
-                    .vector_widen_concat::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                    .vector_clip(ClipBinaryOpF32::Add, &bias)
-                    .vector_final()
-                    .cast::<bf16, m![W % 8 # 16]>()
-                    .commit_trim::<m![W % 8]>()
-                    .commit_view(normalized.view_mut());
+                let inverse =
+                    Map::<Statistics<R, W, Chips>, Packets<m![1], m![1 # 8]>>::on(Sub, |x| {
+                        x.first().add(&epsilon).rsqrt().pad()
+                    })
+                    .forward(&mut *device, spread.view());
+                Map::<Tile<bf16, R, W, VECTORS, Chips>, Eights<W>>::on(Main, |x| {
+                    x.narrow()
+                        .sub(&mean)
+                        .mul(&inverse)
+                        .mul1(&weight)
+                        .widen()
+                        .plus(&bias)
+                })
+                .forward(device, (rows.view(), normalized.view_mut()));
             };
         let (mut first, mut second): (
             Tile<D, R, W, VECTORS, Chips>,

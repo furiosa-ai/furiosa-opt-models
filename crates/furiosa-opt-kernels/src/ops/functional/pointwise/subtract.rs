@@ -1,11 +1,11 @@
 //! Elementwise differences, computed in FP32 and rounded once to the source element type.
 
-use super::add::Term;
-use super::arithmetic::{fp_dm, fp_vrf, widen};
+use super::arithmetic::{Op, held, streamed, widen};
 use super::sum::Windowed;
-use super::{Float, Registers, Rows, Segment, Width};
+use super::{Float, Registers, Rows};
 use crate::Module;
-use crate::ops::method::{Direct, Main, Target};
+use crate::ops::method::{Direct, Main, Sub, Target};
+use crate::ops::primitives::{Contramap, Interleave, ZipWith};
 use furiosa_opt_std::prelude::*;
 
 /// `left - right` in the operands' common layout and precision.
@@ -39,27 +39,10 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&(Rows<D, S, Chips>, Rows<D, S, 
         device: &mut Device,
         (left, right): &(Rows<D, S, Chips>, Rows<D, S, Chips>),
     ) -> Self::Output {
-        let right: Registers<S, Chips> = device
-            .sub
-            .begin(right.view())
-            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .to_vrf();
-        let difference: Rows<f32, S, Chips> = device
-            .main
-            .begin(left.view())
-            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, &right)
-            .vector_widen_concat::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_final()
-            .commit_trim::<m![{ Width<S> } % 8]>()
-            .commit();
+        let right = Contramap::<Registers<S, Chips>, Direct<Sub>>::new()
+            .forward(&mut *device, right.view());
+        let difference = ZipWith::<Rows<f32, S, Chips>>::on(Main, |x, y| x.sub(y))
+            .forward(&mut *device, (left.view(), &right));
         D::narrow(device, difference)
     }
 }
@@ -75,7 +58,7 @@ impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static>
         device: &mut Device,
         (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>),
     ) -> Self::Output {
-        fp_dm(&mut device.main, lhs, rhs, FpBinaryOp::SubF)
+        streamed::<{ Op::Subtract }, _, Main, _, _, _, _, _, _>(device, lhs, rhs)
     }
 }
 
@@ -95,8 +78,8 @@ impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
             &'b DmTensor<f32, X, C, S, E>,
         ),
     ) -> Self::Output {
-        let wide = widen(&mut device.main, lhs);
-        fp_dm(&mut device.main, &wide, rhs, FpBinaryOp::SubF)
+        let wide = widen::<_, Main, _, _, _, _>(&mut *device, lhs);
+        streamed::<{ Op::Subtract }, _, Main, _, _, _, _, _, _>(device, &wide, rhs)
     }
 }
 
@@ -116,8 +99,8 @@ impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
             &'b DmTensor<bf16, X, C, S, E>,
         ),
     ) -> Self::Output {
-        let wide = widen(&mut device.main, rhs);
-        fp_dm(&mut device.main, lhs, &wide, FpBinaryOp::SubF)
+        let wide = widen::<_, Main, _, _, _, _>(&mut *device, rhs);
+        streamed::<{ Op::Subtract }, _, Main, _, _, _, _, _, _>(device, lhs, &wide)
     }
 }
 
@@ -132,7 +115,7 @@ impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static, Y: M>
         device: &mut Device,
         (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>),
     ) -> Self::Output {
-        fp_vrf(&mut device.main, lhs, rhs, FpBinaryOp::SubF)
+        held::<{ Op::Subtract }, _, Main, _, _, _, _, _, _>(device, lhs, rhs)
     }
 }
 
@@ -148,17 +131,8 @@ impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
         (lhs, rhs): (&'a DmTensor<i32, X, C, S, E>, &'b DmTensor<i32, X, C, S, E>),
     ) -> Self::Output {
         const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-        device
-            .main
-            .begin_interleaved::<Term, _, _, _, _, _>(lhs.view(), rhs.view())
-            .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
-            .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Term, m![{ E } / 8]>()
-            .vector_fxp_zip(FxpBinaryOp::SubFxp)
-            .vector_final()
-            .commit_trim::<m![{ E } % 8]>()
-            .commit()
+        ZipWith::<Self::Output, Interleave<m![{ E } / 8]>>::on(Main, |pair, ()| pair.zip_sub())
+            .forward(device, (lhs.view(), rhs.view(), ()))
     }
 }
 
@@ -179,17 +153,7 @@ impl<'a, 'b, X: M, C: M, S: M, E: M + 'static, Y: M>
         ),
     ) -> Self::Output {
         const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-        device
-            .main
-            .begin(lhs.view())
-            .fetch::<m![{ E } / 8], m![{ E } % 8]>()
-            .collect::<m![{ E } / 8], m![{ E } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxp, rhs)
-            .vector_final()
-            .commit_trim::<m![{ E } % 8]>()
-            .commit()
+        ZipWith::<Self::Output>::on(Main, |x, held| x.sub(held)).forward(device, (lhs.view(), rhs))
     }
 }
 

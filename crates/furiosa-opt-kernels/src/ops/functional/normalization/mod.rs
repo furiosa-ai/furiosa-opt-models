@@ -1,6 +1,7 @@
 //! Per-row normalization with learned feature scales and FP32 statistics: the rows' operand
 //! types, beside one file per norm.
 
+pub(crate) use super::vector::norm::{Lanes, Root, Scale, Squares};
 pub use adaptive::{AdaptiveRms, FinalNorm, Shift};
 pub use gain::{Centered, Epsilon};
 pub use group_norm::GroupNorm;
@@ -10,7 +11,6 @@ pub use normalize::Normalize;
 pub use rms_norm::{
     EPSILON, InDm, IntraGain, Learned, Rms, RmsNorm, Scaled, SliceReduce, UnitRmsNorm,
 };
-pub(crate) use rms_norm::{Lanes, Root, Scale, Squares};
 pub use rows::PerRow;
 pub use standardize::Standardize;
 
@@ -156,3 +156,12 @@ pub(crate) mod tests {
         output
     }
 }
+
+/// A [`Tile`]'s values in the registers of its slices.
+pub(crate) type Operand<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = VrfTensor<
+    D,
+    Chips,
+    m![R % ({ Symbol<TileRows<W, V>> }) / ({ Symbol<Lines<W, V>> })],
+    m![R % ({ Symbol<Lines<W, V>> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
+    E,
+>;

@@ -1,11 +1,9 @@
 //! torch's `softplus` with its default beta and threshold: `log(1 + exp(x))`, and `x` above 20.
 
-use super::activation::unary_fp;
-use super::add::Term;
-use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
+use super::{Elements, Flat, Float, Registers, Rows, Window};
 use crate::Module;
-use crate::ops::functional::vector::Zip;
-use crate::ops::method::{Direct, Main, Target};
+use crate::ops::method::{Direct, Main, Sub, Target};
+use crate::ops::primitives::{Contramap, InOrder, Interleave, Map, ZipWith};
 use furiosa_opt_std::prelude::*;
 
 /// Above it torch's `softplus` returns its argument.
@@ -26,45 +24,17 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sof
     /// exceeds `x` exactly where `x` is at most the threshold.
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
         Window::<S>::map(device, input, |device, input| {
-            let source: Registers<S, Chips> = device
-                .sub
-                .begin(input.view())
-                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .to_vrf();
-            let held: Rows<f32, S, Chips> = device
-                .main
-                .begin(input.view())
-                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_clip(ClipBinaryOpF32::Min, THRESHOLD)
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit();
-            let grown: Rows<f32, S, Chips> = Window::<S>::stream(&mut device.main, &held)
-                .vector_fp_unary(FpUnaryOp::Exp)
-                .vector_fp_binary(FpBinaryOp::AddF, 1_f32)
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit();
-            Window::<S>::stream(&mut device.main, &grown)
-                .vector_fp_unary(FpUnaryOp::Log)
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_clip(ClipBinaryOpF32::Max, &source)
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit()
+            let source = Contramap::<Registers<S, Chips>, Direct<Sub>>::new()
+                .forward(&mut *device, input.view());
+            let held =
+                Map::<Rows<f32, S, Chips>, InOrder<D, Elements<S>>>::on(Main, |x| x.min(THRESHOLD))
+                    .forward(&mut *device, input.view());
+            let grown = Map::<Rows<f32, S, Chips>>::on(Main, |x| x.exp().add(1_f32))
+                .forward(&mut *device, held.view());
+            Map::<Rows<f32, S, Chips>, InOrder<f32, Elements<S>>>::on(Main, |x| {
+                x.narrow().ln().widen().max(&source)
+            })
+            .forward(device, grown.view())
         })
     }
 }
@@ -75,119 +45,51 @@ impl<'a, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<f32, X, C, S, E>>
     type Output = DmTensor<f32, X, C, S, E>;
 
     fn forward(&self, device: &mut Device, input: &'a DmTensor<f32, X, C, S, E>) -> Self::Output {
-        const {
-            assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
-        }
+        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
         type FlatE<E> = m![{ Symbol<Flat<E>> }];
+        type Values<X, C, S, E> = DmTensor<f32, X, C, S, FlatE<E>>;
+        type Eights<E> = InOrder<f32, FlatE<E>>;
+        type Pair<E> = Interleave<m![{ FlatE<E> } / 8]>;
         // SAFETY: flattening preserves slice ownership and contiguous element order.
         let x = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
-        let main = &mut device.main;
-        let bounded: DmTensor<f32, X, C, S, FlatE<E>> = main
-            .begin(x.clone())
-            .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Min, THRESHOLD)
-            .vector_final()
-            .commit_trim::<m![{ FlatE<E> } % 8]>()
-            .commit();
-        let exp_b = unary_fp(main, &bounded, FpUnaryOp::Exp);
-        let sum = fp_scalar(main, exp_b.view(), FpBinaryOp::AddF, 1.0f32);
-        let sum_m1 = fp_scalar(main, sum.view(), FpBinaryOp::SubF, 1.0f32);
-        let err = fp_zip(main, sum_m1.view(), exp_b.view(), FpBinaryOp::SubF);
-        let corr = fp_zip(main, err.view(), sum.view(), FpBinaryOp::DivF);
-        let sp_b: DmTensor<f32, X, C, S, FlatE<E>> = main
-            .begin_interleaved::<Term, _, _, _, _, _>(sum.view(), corr.view())
-            .fetch::<m![{ FlatE<E> } / 8, Term], m![{ FlatE<E> } % 8]>()
-            .collect::<m![{ FlatE<E> } / 8, Term], m![{ FlatE<E> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Term, m![{ FlatE<E> } / 8]>()
-            .vector_narrow_split::<m![{ FlatE<E> } / 4], m![{ FlatE<E> } % 4]>()
-            .vector_fp_unary(FpUnaryOp::Log, true, false)
-            .vector_fp_zip(FpBinaryOp::SubF)
-            .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .vector_final()
-            .commit_trim::<m![{ FlatE<E> } % 8]>()
-            .commit();
-        let above = gt_mask(main, x.clone(), BIT0_ONE);
-        let below = gt_mask(main, x.clone(), BIT0_ZERO);
-        let hi = bit_zip(main, x, above.view(), LogicBinaryOpF32::BitAnd);
-        let lo = bit_zip(main, sp_b.view(), below.view(), LogicBinaryOpF32::BitAnd);
-        let out = bit_zip(main, hi.view(), lo.view(), LogicBinaryOpF32::BitOr);
+        let bounded = Map::<Values<X, C, S, E>, Eights<E>>::on(Main, |x| x.min(THRESHOLD))
+            .forward(&mut *device, x.clone());
+        let exp =
+            Map::<Values<X, C, S, E>>::on(Main, |x| x.exp()).forward(&mut *device, bounded.view());
+        // What `1 + exp` rounds away comes back as the first term of the logarithm around it.
+        let sum = Map::<Values<X, C, S, E>>::on(Main, |x| x.add(1.0_f32))
+            .forward(&mut *device, exp.view());
+        let kept = Map::<Values<X, C, S, E>>::on(Main, |x| x.sub(1.0_f32))
+            .forward(&mut *device, sum.view());
+        let error = ZipWith::<Values<X, C, S, E>, Pair<E>>::on(Main, |pair, ()| pair.zip_sub())
+            .forward(&mut *device, (kept.view(), exp.view(), ()));
+        let correction =
+            ZipWith::<Values<X, C, S, E>, Pair<E>>::on(Main, |pair, ()| pair.zip_div())
+                .forward(&mut *device, (error.view(), sum.view(), ()));
+        let softened =
+            ZipWith::<Values<X, C, S, E>, Pair<E>>::on(Main, |pair, ()| pair.ln_first().zip_sub())
+                .forward(&mut *device, (sum.view(), correction.view(), ()));
+        // All bits of the values that `guard` admits, and none of the others.
+        let mask = |device: &mut Device, guard: TagGuard| -> Values<X, C, S, E> {
+            Map::<Values<X, C, S, E>, Eights<E>>::tagged(Main, [Cmp::Greater(THRESHOLD); 4], |x| {
+                x.bits().and(0).or(Branched::imm(guard, -1)).floats()
+            })
+            .forward(device, x.clone())
+        };
+        let above = mask(&mut *device, BIT0_ONE);
+        let below = mask(&mut *device, BIT0_ZERO);
+        let masked = ZipWith::<Values<X, C, S, E>, Pair<E>>::eights(Main, |pair, ()| {
+            pair.bits().zip_and().floats()
+        });
+        let high = masked.forward(&mut *device, (x.clone(), above.view(), ()));
+        let low = masked.forward(&mut *device, (softened.view(), below.view(), ()));
+        let output = ZipWith::<Values<X, C, S, E>, Pair<E>>::eights(Main, |pair, ()| {
+            pair.bits().zip_or().floats()
+        })
+        .forward(device, (high.view(), low.view(), ()));
         // SAFETY: inverse of the local flattening above.
-        unsafe { out.reshape() }
+        unsafe { output.reshape() }
     }
-}
-
-fn fp_scalar<X: M, C: M, S: M, E: M>(
-    main: &mut TuContext<{ Tu::Main }>,
-    src: DmTensorView<'_, f32, X, C, S, E>,
-    op: FpBinaryOp,
-    imm: f32,
-) -> DmTensor<f32, X, C, S, E> {
-    main.begin(src)
-        .fetch::<m![{ E } / 8], m![{ E } % 8]>()
-        .collect::<m![{ E } / 8], m![{ E } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ E } / 4], m![{ E } % 4]>()
-        .vector_fp_binary(op, imm)
-        .vector_widen_concat::<m![{ E } / 8], m![{ E } % 8]>()
-        .vector_final()
-        .commit_trim::<m![{ E } % 8]>()
-        .commit()
-}
-
-fn fp_zip<X: M, C: M, S: M, E: M>(
-    main: &mut TuContext<{ Tu::Main }>,
-    a: DmTensorView<'_, f32, X, C, S, E>,
-    b: DmTensorView<'_, f32, X, C, S, E>,
-    op: FpBinaryOp,
-) -> DmTensor<f32, X, C, S, E> {
-    main.begin_interleaved::<Term, _, _, _, _, _>(a, b)
-        .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
-        .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
-        .vector_init()
-        .vector_zip::<Term, m![{ E } / 8], m![{ E } / 4], m![{ E } % 4]>(op)
-        .vector_final()
-        .commit_trim::<m![{ E } % 8]>()
-        .commit()
-}
-
-fn bit_zip<X: M, C: M, S: M, E: M>(
-    main: &mut TuContext<{ Tu::Main }>,
-    a: DmTensorView<'_, f32, X, C, S, E>,
-    b: DmTensorView<'_, f32, X, C, S, E>,
-    op: LogicBinaryOpF32,
-) -> DmTensor<f32, X, C, S, E> {
-    main.begin_interleaved::<Term, _, _, _, _, _>(a, b)
-        .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
-        .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Term, m![{ E } / 8]>()
-        .vector_logic_zip(op)
-        .vector_final()
-        .commit_trim::<m![{ E } % 8]>()
-        .commit()
-}
-
-fn gt_mask<X: M, C: M, S: M, E: M>(
-    main: &mut TuContext<{ Tu::Main }>,
-    src: DmTensorView<'_, f32, X, C, S, E>,
-    guard: TagGuard,
-) -> DmTensor<f32, X, C, S, E> {
-    let ones = f32::from_bits(0xffff_ffff);
-    main.begin(src)
-        .fetch::<m![{ E } / 8], m![{ E } % 8]>()
-        .collect::<m![{ E } / 8], m![{ E } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Greater(THRESHOLD); 4]))
-        .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0))
-        .vector_logic(LogicBinaryOpF32::BitOr, Branched::imm(guard, ones))
-        .vector_final()
-        .commit_trim::<m![{ E } % 8]>()
-        .commit()
 }
 
 #[cfg(test)]

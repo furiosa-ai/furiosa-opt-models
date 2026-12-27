@@ -1,7 +1,9 @@
 //! torch's `clamp`: every element held between two bounds fixed when the kernel compiles.
 
-use super::{Float, Segment, Width, Window};
+use super::{Elements, Float, Rows, Window};
 use crate::Module;
+use crate::ops::method::Main;
+use crate::ops::primitives::{InOrder, Map};
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -24,19 +26,10 @@ impl<D: Float, S: M + 'static, Chips: M, const LOWER: usize, const UPPER: usize>
     /// Each window raised to the lower bound, then lowered to the upper one, in one DM round trip.
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
         Window::<S>::map(device, input, |device, input| {
-            device
-                .main
-                .begin(input.view())
-                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_clip(ClipBinaryOpF32::Max, f32::from(F32::<LOWER>))
-                .vector_clip(ClipBinaryOpF32::Min, f32::from(F32::<UPPER>))
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit()
+            Map::<Rows<f32, S, Chips>, InOrder<D, Elements<S>>>::on(Main, |x| {
+                x.max(f32::from(F32::<LOWER>)).min(f32::from(F32::<UPPER>))
+            })
+            .forward(device, input.view())
         })
     }
 }

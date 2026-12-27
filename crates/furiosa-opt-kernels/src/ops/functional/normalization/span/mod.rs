@@ -1,9 +1,9 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::functional::normalization::{FeatureSlices, Offset, Part, Squares};
-use crate::ops::method::{Direct, Sub};
-use crate::ops::primitives::Contramap;
+use crate::ops::functional::normalization::{FeatureSlices, Offset, Part, rms_norm::share};
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Monoid, Prefix};
 use crate::specialize::normalization::{capacity, last};
 use crate::tensor::{axis::Rows, live::Live, parallel::Chip};
 
@@ -102,33 +102,60 @@ impl<Width: AxisName, const EPSILON: usize>
         let mut variance: DmTensor<f32, Chip, m![Span / (Span / 2)], m![256], m![{ Half }, 1 # 8]> =
             DmTensor::new();
         if short_decode {
-            Squares::<kernel::Rows<Few, Offset<Width>>, Width, Few, Part<Width>, EPSILON>::of(
-                &mut context.main,
-                rows.value()
-                    .view()
-                    .tile::<Half, FEW, m![{ Half } = { FEW } # ({ Half } / 1), { Offset<Width> }]>(
-                        0,
-                    )
-                    .unpad::<m![{ Few }, { Offset<Width> }]>(),
+            Fold::<
+                { Monoid::Sum },
+                DmTensor<
+                    f32,
+                    Chip,
+                    m![Span / (Span / 2)],
+                    m![256],
+                    m![{ kernel::Place<Half, FEW> }, 1 # 8],
+                >,
+                Along<Width, kernel::Eights<Few, Offset<Width>>, Few, m![1 # 2], Everywhere>,
+            >::on(
+                Main,
+                |x| x.narrow().square(),
+                |sum| {
+                    sum.div(const { Width::SIZE as f32 })
+                        .pad()
+                        .plus(const { share::<EPSILON>(<Part<Width> as M>::SIZE) })
+                },
             )
-            .vector_inter_slice_reduce::<m![256], Few>(InterSliceReduceOpF32::Add)
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit_prefix::<Few, _, _>(
-                variance.view_mut().tile::<Half, FEW, m![
-                    { Half } = { FEW } #{!} ({ Half } / 1), 1 # 8
-                ]>(0),
-                reach,
+            .forward(
+                &mut *context,
+                (
+                    rows.value()
+                        .view()
+                        .tile::<Half, FEW, m![{ kernel::Window<Half, FEW> }, { Offset<Width> }]>(0)
+                        .unpad::<m![{ Few }, { Offset<Width> }]>(),
+                    variance
+                        .view_mut()
+                        .tile::<Half, FEW, m![{ kernel::Place<Half, FEW> }, 1 # 8]>(0),
+                    Prefix::<Few>::new(reach),
+                ),
             );
         } else {
-            Squares::<kernel::Rows<Half, Offset<Width>>, Width, Half, Part<Width>, EPSILON>::of(
-                &mut context.main,
-                rows.value().view(),
+            Fold::<
+                { Monoid::Sum },
+                DmTensor<f32, Chip, m![Span / (Span / 2)], m![256], m![{ Half }, 1 # 8]>,
+                Along<Width, kernel::Eights<Half, Offset<Width>>, Half, m![1 # 2], Everywhere>,
+            >::on(
+                Main,
+                |x| x.narrow().square(),
+                |sum| {
+                    sum.div(const { Width::SIZE as f32 })
+                        .pad()
+                        .plus(const { share::<EPSILON>(<Part<Width> as M>::SIZE) })
+                },
             )
-            .vector_inter_slice_reduce::<m![256], Half>(InterSliceReduceOpF32::Add)
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit_prefix::<Half, _, _>(variance.view_mut(), reach);
+            .forward(
+                &mut *context,
+                (
+                    rows.value().view(),
+                    variance.view_mut(),
+                    Prefix::<Half>::new(reach),
+                ),
+            );
         }
         // SAFETY: the reduction broadcasts each scalar to the original feature partitions.
         let variance: DmTensor<
@@ -141,13 +168,7 @@ impl<Width: AxisName, const EPSILON: usize>
         let input = (rows.value(), &variance, &gain);
         let mut output = Owned::<Width, Span>::new();
         if short_decode {
-            kernel::normalized::<FEW, _, _, _, _>(context, input, 0)
-                .commit_prefix::<m![{ Half } = { FEW }], _, _>(
-                    output.view_mut().tile::<Half, FEW, m![
-                        { Half } = { FEW } #{!} ({ Half } / 1), { Offset<Width> }
-                    ]>(0),
-                    reach,
-                );
+            kernel::normalize::<FEW, _, _, _, _>(context, input, &mut output, 0, reach);
         } else {
             tiles::<Width, CAPACITY, LAST>(context, input, &mut output, reach);
         }
@@ -170,22 +191,10 @@ fn tiles<Width: AxisName, const CAPACITY: usize, const LAST: usize>(
     #[unroll]
     for tile in 0..const { (Half::SIZE - LAST) / CAPACITY } {
         let start = tile * CAPACITY;
-        kernel::normalized::<CAPACITY, _, _, _, _>(context, input, start)
-            .commit_prefix::<m![{ Half } = { CAPACITY }], _, _>(
-                output.view_mut().tile::<Half, CAPACITY, m![
-                    { Half } = { CAPACITY } #{!} ({ Half } / 1), { Offset<Width> }
-                ]>(start),
-                reach - start,
-            );
+        kernel::normalize::<CAPACITY, _, _, _, _>(context, input, output, start, reach - start);
     }
     let start = Half::SIZE - LAST;
-    kernel::normalized::<LAST, _, _, _, _>(context, input, start)
-        .commit_prefix::<m![{ Half } = { LAST }], _, _>(
-            output.view_mut().tile::<Half, LAST, m![
-                { Half } = { LAST } #{!} ({ Half } / 1), { Offset<Width> }
-            ]>(start),
-            reach - start,
-        );
+    kernel::normalize::<LAST, _, _, _, _>(context, input, output, start, reach - start);
 }
 
 /// Rows of each cluster's half of `Rows` that the first `rows` rows fill: `rows` capped at the

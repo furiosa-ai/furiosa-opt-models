@@ -34,12 +34,7 @@ impl<
         device: &mut Device,
         rows: &'a Parts<D, X, C, S, Rows, Width, Part>,
     ) -> Self::Output {
-        by_part::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _>(
-            device,
-            |device| &mut device.main,
-            rows,
-            &self.weight,
-        )
+        by_part::<_, Main, EPSILON, _, _, _, _, _, _, _>(device, rows, &self.weight)
     }
 }
 
@@ -57,12 +52,7 @@ impl<
     type Output = Wholes<X, C, S, Rows, Width>;
 
     fn forward(&self, device: &mut Device, rows: &'a Wholes<X, C, S, Rows, Width>) -> Self::Output {
-        whole::<{ Tu::Main }, EPSILON, _, _, _, _, _>(
-            device,
-            |device| &mut device.main,
-            rows,
-            &self.weight,
-        )
+        whole::<_, Main, EPSILON, _, _, _, _, _>(device, rows, &self.weight)
     }
 }
 
@@ -195,12 +185,7 @@ impl<
         }
         // SAFETY: as many clusters, each holding the gain its own rows take.
         let gain = unsafe { gain.view().reshape::<X, C, S, m![Width % ({ Part })]>() };
-        by_part::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _>(
-            device,
-            |device| &mut device.sub,
-            rows,
-            &gain,
-        )
+        by_part::<_, Sub, EPSILON, _, _, _, _, _, _, _>(device, rows, &gain)
     }
 }
 
@@ -240,6 +225,6 @@ impl<'a, Width: AxisName, const EPSILON: usize, X: M, C: M, S: M, Rows: M + 'sta
             &'a DmTensor<bf16, X, C, S, m![Width]>,
         ),
     ) -> Self::Output {
-        whole::<{ Tu::Sub }, EPSILON, _, _, _, _, _>(device, |device| &mut device.sub, rows, gain)
+        whole::<_, Sub, EPSILON, _, _, _, _, _>(device, rows, gain)
     }
 }

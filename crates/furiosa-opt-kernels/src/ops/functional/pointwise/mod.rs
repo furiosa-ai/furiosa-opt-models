@@ -1,7 +1,9 @@
 //! Elementwise functions over bounded device-memory windows: FP32 arithmetic, rounded once to the
 //! source element type.
 
-use crate::ops::functional::normalization::Chunk;
+use crate::Module;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, ZipWith};
 use crate::specialize::pointwise;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -132,34 +134,6 @@ impl<S: M + 'static> Window<S> {
         unsafe { result.reshape() }
     }
 
-    /// Each window's values in FP32, and the same values narrowed to four lanes, as the stream a
-    /// formula computes in.
-    fn stream<'l, D: Float, Chips: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
-        input: &'l Rows<D, S, Chips>,
-    ) -> VectorNarrowTensor<
-        'l,
-        { Tu::Main },
-        f32,
-        Chips,
-        m![1 # 2],
-        Slices<S>,
-        m![{ Width<S> } % ({ Segment<S> }) / 4],
-        m![{ Width<S> } % 4],
-        Fresh,
-        { stage::VeOrder::IntraFirst },
-    > {
-        main.begin(input.view())
-            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
-    }
-}
-
-impl<S: M + 'static> Window<S> {
     pub(in crate::ops) fn combine<D: Float, const MULTIPLY: bool, Chips: M>(
         device: &mut Device,
         lhs: &HbmTensor<D, Chips, S>,
@@ -173,34 +147,12 @@ impl<S: M + 'static> Window<S> {
             let rhs: Rows<D, S, Chips> = unsafe { rhs.view().reshape::<Chips, m![{ Width<S> }]>() }
                 .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index)
                 .to_dm(&mut device.tdma);
-            let rhs: Registers<S, Chips> = device
-                .sub
-                .begin(rhs.view())
-                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .to_vrf();
-            let output: Rows<f32, S, Chips> = device
-            .main
-            .begin(lhs.view())
-            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
-            .vector_fp_binary(
-                if MULTIPLY {
-                    FpBinaryOp::MulF(FpMulAlu::Mul0)
-                } else {
-                    FpBinaryOp::AddF
-                },
-                &rhs,
-            )
-            .vector_widen_concat::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_final()
-            .commit_trim::<m![{ Width<S> } % 8]>()
-            .commit();
+            let rhs = Contramap::<Registers<S, Chips>, Direct<Sub>>::new()
+                .forward(&mut *device, rhs.view());
+            let output = ZipWith::<Rows<f32, S, Chips>>::on(Main, |x, y| {
+                if MULTIPLY { x.mul(y) } else { x.add(y) }
+            })
+            .forward(&mut *device, (lhs.view(), &rhs));
             D::narrow(device, output).view().to_hbm_view(
                 &mut device.tdma,
                 result
@@ -212,10 +164,6 @@ impl<S: M + 'static> Window<S> {
         unsafe { result.reshape() }
     }
 }
-
-/// One feature-slice tile of every row: its time and packet axes.
-pub(super) type SpreadTime<W, R> = m![R, W % ({ Symbol<Chunk<W>> }) / 8];
-pub(super) type SpreadPacket<W> = m![W % 8];
 
 #[cfg(test)]
 mod tests {

@@ -2,17 +2,18 @@
 
 use core::marker::PhantomData;
 
-use super::arithmetic::{fp_dm, fp_vrf, widen};
+use super::arithmetic::{Op, held, streamed, widen};
 pub(crate) use crate::ops::primitives::Term;
 
-use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
+use super::{Flat, Float, Registers, Rows, Window};
 use crate::Module;
 use crate::ops::functional::normalization::span::{self, Owned};
 use crate::ops::functional::normalization::{
-    Chunk, Cluster, Element, FeatureSlices, Offset, Spread, Tile, TilePart, TileRows,
+    Cluster, Element, FeatureSlices, Offset, Operand, Spread, Tile, TileRows,
 };
 use crate::ops::functional::pointwise::gated;
-use crate::ops::method::{Direct, Main, Sub, Target};
+use crate::ops::method::{Direct, Main, Sub, Target, TensorUnit};
+use crate::ops::primitives::{Contramap, InOrder, Interleave, Map, Prefix, ZipWith};
 use crate::tensor::{axis::Single, live::Live};
 use furiosa_opt_std::prelude::*;
 
@@ -38,6 +39,8 @@ impl<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M> Module<()>
     }
 }
 
+type Elements<E> = m![{ Symbol<Flat<E>> }];
+
 /// Elementwise sum of two tensors in the same layout.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Add;
@@ -60,7 +63,7 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, E: M + 'static>
             DmTensorView<'b, f32, Chips, Cluster, Slice, E>,
         ),
     ) -> Self::Output {
-        add_views(&mut device.main, left, right)
+        Target::<Add, Self::Output>::default().forward(device, (left, right))
     }
 }
 
@@ -73,27 +76,10 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&(Rows<D, S, Chips>, Rows<D, S, 
         device: &mut Device,
         (left, right): &(Rows<D, S, Chips>, Rows<D, S, Chips>),
     ) -> Self::Output {
-        let right: Registers<S, Chips> = device
-            .sub
-            .begin(right.view())
-            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .to_vrf();
-        let sum: Rows<f32, S, Chips> = device
-            .main
-            .begin(left.view())
-            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, &right)
-            .vector_widen_concat::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_final()
-            .commit_trim::<m![{ Width<S> } % 8]>()
-            .commit();
+        let right = Contramap::<Registers<S, Chips>, Direct<Sub>>::new()
+            .forward(&mut *device, right.view());
+        let sum = ZipWith::<Rows<f32, S, Chips>>::on(Main, |x, y| x.add(y))
+            .forward(&mut *device, (left.view(), &right));
         D::narrow(device, sum)
     }
 }
@@ -131,27 +117,12 @@ impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
             &'y Spread<Hidden, Rows, Chips>,
         ),
     ) -> Self::Output {
-        let rhs: VrfTensor<f32, Chips, Cluster, FeatureSlices<Hidden>, Element<Hidden, Rows>> =
-            device
-                .sub
-                .begin(rhs.view())
-                .fetch::<m![Rows, Hidden % ({ Symbol<Chunk<Hidden>> }) / 8], m![Hidden % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![Rows, Hidden % ({ Symbol<Chunk<Hidden>> }) / 8], m![Hidden % 8]>()
-                .to_vrf();
-        device
-            .main
-            .begin(lhs.view())
-            .fetch::<m![Rows, Hidden % ({ Symbol<Chunk<Hidden>> }) / 8], m![Hidden % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Rows, Hidden % ({ Symbol<Chunk<Hidden>> }) / 8], m![Hidden % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Add, &rhs)
-            .vector_final()
-            .cast::<bf16, m![Hidden % 8 # 16]>()
-            .commit_trim::<m![Hidden % 8]>()
-            .commit()
+        type Operand<Hidden, Rows, Chips> =
+            VrfTensor<f32, Chips, Cluster, FeatureSlices<Hidden>, Element<Hidden, Rows>>;
+        let rhs = Contramap::<Operand<Hidden, Rows, Chips>, Direct<Sub>>::new()
+            .forward(&mut *device, rhs.view());
+        Map::<Self::Output, InOrder<bf16, Element<Hidden, Rows>>>::on(Main, |x| x.plus(&rhs))
+            .forward(device, lhs.view())
     }
 }
 
@@ -171,7 +142,7 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
             &'b DmTensor<i32, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        add_ints(&mut device.main, lhs, rhs)
+        Target::<Add, Self::Output>::default().forward(device, (lhs, rhs))
     }
 }
 
@@ -191,55 +162,49 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
             &'b VrfTensor<i32, Chips, Cluster, Slice, Y>,
         ),
     ) -> Self::Output {
-        add_int_vrf(&mut device.main, lhs, rhs)
+        Target::<Add, Self::Output>::default().forward(device, (lhs, rhs))
     }
 }
 
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, E: M + 'static>
+impl<'a, 'b, const T: Tu, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Unit>
     Module<(
-        DmTensorView<'a, f32, Chips, Cluster, Slice, E>,
-        DmTensorView<'b, f32, Chips, Cluster, Slice, E>,
-    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, E>, Direct<Main>>
+        DmTensorView<'a, f32, Chips, Cluster, Slice, Elem>,
+        DmTensorView<'b, f32, Chips, Cluster, Slice, Elem>,
+    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
-    type Output = DmTensor<f32, Chips, Cluster, Slice, E>;
+    type Output = DmTensor<f32, Chips, Cluster, Slice, Elem>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (left, right): (
-            DmTensorView<'a, f32, Chips, Cluster, Slice, E>,
-            DmTensorView<'b, f32, Chips, Cluster, Slice, E>,
+        (lhs, rhs): (
+            DmTensorView<'a, f32, Chips, Cluster, Slice, Elem>,
+            DmTensorView<'b, f32, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        add_views(&mut device.main, left, right)
+        // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
+        let lhs = unsafe { lhs.reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
+        // SAFETY: as above.
+        let rhs = unsafe { rhs.reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
+        let output = ZipWith::<
+            DmTensor<f32, Chips, Cluster, Slice, Elements<Elem>>,
+            Interleave<m![{ Elements<Elem> } / 8]>,
+        >::eights(Unit::default(), |pair, ()| pair.zip_add())
+        .forward(device, (lhs, rhs, ()));
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     }
 }
 
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, E: M + 'static>
-    Module<(
-        DmTensorView<'a, f32, Chips, Cluster, Slice, E>,
-        DmTensorView<'b, f32, Chips, Cluster, Slice, E>,
-    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, E>, Direct<Sub>>
-{
-    type Output = DmTensor<f32, Chips, Cluster, Slice, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (left, right): (
-            DmTensorView<'a, f32, Chips, Cluster, Slice, E>,
-            DmTensorView<'b, f32, Chips, Cluster, Slice, E>,
-        ),
-    ) -> Self::Output {
-        add_views(&mut device.sub, left, right)
-    }
-}
-
-impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
+impl<'a, 'b, const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Unit>
     Module<(
         &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
         &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
-    )> for Target<Add, DmTensor<D, Chips, Cluster, Slice, Elem>, Direct<Main>>
+    )> for Target<Add, DmTensor<D, Chips, Cluster, Slice, Elem>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
 
@@ -251,35 +216,39 @@ impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
             &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        add_floats(&mut device.main, lhs, rhs)
+        const {
+            assert!(
+                Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
+                "Add requires a positive multiple of 8 elements per slice"
+            );
+        }
+        // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
+        let lhs = unsafe {
+            lhs.view()
+                .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
+        };
+        // SAFETY: as above.
+        let rhs = unsafe {
+            rhs.view()
+                .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
+        };
+        let output = ZipWith::<
+            DmTensor<D, Chips, Cluster, Slice, Elements<Elem>>,
+            Interleave<m![{ Elements<Elem> } / 8]>,
+        >::eights(Unit::default(), |pair, ()| pair.zip_add())
+        .forward(device, (lhs, rhs, ()));
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     }
 }
 
-impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
-    Module<(
-        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-        &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
-    )> for Target<Add, DmTensor<D, Chips, Cluster, Slice, Elem>, Direct<Sub>>
-{
-    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-            &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
-        ),
-    ) -> Self::Output {
-        add_floats(&mut device.sub, lhs, rhs)
-    }
-}
-
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
+impl<'a, 'b, const T: Tu, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Unit>
     Module<(
         &'a DmTensor<bf16, Chips, Cluster, Slice, Elem>,
         &'b DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Main>>
+    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<f32, Chips, Cluster, Slice, Elem>;
 
@@ -291,35 +260,17 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
             &'b DmTensor<bf16, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        fp_dm(&mut device.main, lhs, rhs, FpBinaryOp::AddF)
+        streamed::<{ Op::Add }, T, Unit, _, _, _, _, _, _>(device, lhs, rhs)
     }
 }
 
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
-    Module<(
-        &'a DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-        &'b DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Sub>>
-{
-    type Output = DmTensor<f32, Chips, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            &'a DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-            &'b DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-        ),
-    ) -> Self::Output {
-        fp_dm(&mut device.sub, lhs, rhs, FpBinaryOp::AddF)
-    }
-}
-
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
+impl<'a, 'b, const T: Tu, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Unit>
     Module<(
         &'a DmTensor<bf16, Chips, Cluster, Slice, Elem>,
         &'b DmTensor<f32, Chips, Cluster, Slice, Elem>,
-    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Main>>
+    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<f32, Chips, Cluster, Slice, Elem>;
 
@@ -331,37 +282,18 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
             &'b DmTensor<f32, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        let wide = widen(&mut device.main, lhs);
-        fp_dm(&mut device.main, &wide, rhs, FpBinaryOp::AddF)
+        let lhs = widen::<T, Unit, _, _, _, _>(&mut *device, lhs);
+        streamed::<{ Op::Add }, T, Unit, _, _, _, _, _, _>(device, &lhs, rhs)
     }
 }
 
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
-    Module<(
-        &'a DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-        &'b DmTensor<f32, Chips, Cluster, Slice, Elem>,
-    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Sub>>
-{
-    type Output = DmTensor<f32, Chips, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            &'a DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-            &'b DmTensor<f32, Chips, Cluster, Slice, Elem>,
-        ),
-    ) -> Self::Output {
-        let wide = widen(&mut device.sub, lhs);
-        fp_dm(&mut device.sub, &wide, rhs, FpBinaryOp::AddF)
-    }
-}
-
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
+impl<'a, 'b, const T: Tu, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Unit>
     Module<(
         &'a DmTensor<f32, Chips, Cluster, Slice, Elem>,
         &'b DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Main>>
+    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<f32, Chips, Cluster, Slice, Elem>;
 
@@ -373,37 +305,18 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
             &'b DmTensor<bf16, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        let wide = widen(&mut device.main, rhs);
-        fp_dm(&mut device.main, lhs, &wide, FpBinaryOp::AddF)
+        let rhs = widen::<T, Unit, _, _, _, _>(&mut *device, rhs);
+        streamed::<{ Op::Add }, T, Unit, _, _, _, _, _, _>(device, lhs, &rhs)
     }
 }
 
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
-    Module<(
-        &'a DmTensor<f32, Chips, Cluster, Slice, Elem>,
-        &'b DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Sub>>
-{
-    type Output = DmTensor<f32, Chips, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            &'a DmTensor<f32, Chips, Cluster, Slice, Elem>,
-            &'b DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-        ),
-    ) -> Self::Output {
-        let wide = widen(&mut device.sub, rhs);
-        fp_dm(&mut device.sub, lhs, &wide, FpBinaryOp::AddF)
-    }
-}
-
-impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
+impl<'a, 'b, const T: Tu, D: Float, Y: M, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Unit>
     Module<(
         &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
         &'b VrfTensor<f32, Chips, Cluster, Slice, Y>,
-    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Main>>
+    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<f32, Chips, Cluster, Slice, Elem>;
 
@@ -415,35 +328,17 @@ impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
             &'b VrfTensor<f32, Chips, Cluster, Slice, Y>,
         ),
     ) -> Self::Output {
-        fp_vrf(&mut device.main, lhs, rhs, FpBinaryOp::AddF)
+        held::<{ Op::Add }, T, Unit, _, _, _, _, _, _>(device, lhs, rhs)
     }
 }
 
-impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
-    Module<(
-        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-        &'b VrfTensor<f32, Chips, Cluster, Slice, Y>,
-    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Sub>>
-{
-    type Output = DmTensor<f32, Chips, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-            &'b VrfTensor<f32, Chips, Cluster, Slice, Y>,
-        ),
-    ) -> Self::Output {
-        fp_vrf(&mut device.sub, lhs, rhs, FpBinaryOp::AddF)
-    }
-}
-
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
+impl<'a, 'b, const T: Tu, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Unit>
     Module<(
         &'a DmTensor<i32, Chips, Cluster, Slice, Elem>,
         &'b DmTensor<i32, Chips, Cluster, Slice, Elem>,
-    )> for Target<Add, DmTensor<i32, Chips, Cluster, Slice, Elem>, Direct<Main>>
+    )> for Target<Add, DmTensor<i32, Chips, Cluster, Slice, Elem>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<i32, Chips, Cluster, Slice, Elem>;
 
@@ -455,35 +350,39 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
             &'b DmTensor<i32, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        add_ints(&mut device.main, lhs, rhs)
+        const {
+            assert!(
+                Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
+                "Add requires a positive multiple of 8 elements per slice"
+            );
+        }
+        // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
+        let lhs = unsafe {
+            lhs.view()
+                .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
+        };
+        // SAFETY: as above.
+        let rhs = unsafe {
+            rhs.view()
+                .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
+        };
+        let output = ZipWith::<
+            DmTensor<i32, Chips, Cluster, Slice, Elements<Elem>>,
+            Interleave<m![{ Elements<Elem> } / 8]>,
+        >::on(Unit::default(), |pair, ()| pair.zip_add())
+        .forward(device, (lhs, rhs, ()));
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     }
 }
 
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
-    Module<(
-        &'a DmTensor<i32, Chips, Cluster, Slice, Elem>,
-        &'b DmTensor<i32, Chips, Cluster, Slice, Elem>,
-    )> for Target<Add, DmTensor<i32, Chips, Cluster, Slice, Elem>, Direct<Sub>>
-{
-    type Output = DmTensor<i32, Chips, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            &'a DmTensor<i32, Chips, Cluster, Slice, Elem>,
-            &'b DmTensor<i32, Chips, Cluster, Slice, Elem>,
-        ),
-    ) -> Self::Output {
-        add_ints(&mut device.sub, lhs, rhs)
-    }
-}
-
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
+impl<'a, 'b, const T: Tu, Y: M, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Unit>
     Module<(
         &'a DmTensor<i32, Chips, Cluster, Slice, Elem>,
         &'b VrfTensor<i32, Chips, Cluster, Slice, Y>,
-    )> for Target<Add, DmTensor<i32, Chips, Cluster, Slice, Elem>, Direct<Main>>
+    )> for Target<Add, DmTensor<i32, Chips, Cluster, Slice, Elem>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<i32, Chips, Cluster, Slice, Elem>;
 
@@ -495,27 +394,24 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
             &'b VrfTensor<i32, Chips, Cluster, Slice, Y>,
         ),
     ) -> Self::Output {
-        add_int_vrf(&mut device.main, lhs, rhs)
-    }
-}
-
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
-    Module<(
-        &'a DmTensor<i32, Chips, Cluster, Slice, Elem>,
-        &'b VrfTensor<i32, Chips, Cluster, Slice, Y>,
-    )> for Target<Add, DmTensor<i32, Chips, Cluster, Slice, Elem>, Direct<Sub>>
-{
-    type Output = DmTensor<i32, Chips, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            &'a DmTensor<i32, Chips, Cluster, Slice, Elem>,
-            &'b VrfTensor<i32, Chips, Cluster, Slice, Y>,
-        ),
-    ) -> Self::Output {
-        add_int_vrf(&mut device.sub, lhs, rhs)
+        const {
+            assert!(
+                Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
+                "Add requires a positive multiple of 8 elements per slice"
+            );
+        }
+        // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
+        let lhs = unsafe {
+            lhs.view()
+                .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
+        };
+        let output = ZipWith::<DmTensor<i32, Chips, Cluster, Slice, Elements<Elem>>>::on(
+            Unit::default(),
+            |x, held| x.add(held),
+        )
+        .forward(device, (lhs, rhs));
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     }
 }
 
@@ -543,22 +439,10 @@ impl<'a, 'b, 'c, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
                 "3-operand Add requires a positive multiple of 8 elements per slice"
             );
         }
-        device
-            .main
-            .begin_interleaved::<Term, _, _, _, _, _>(lhs.view(), rhs.view())
-            .fetch::<m![{ Elem } / 8, Term], m![{ Elem } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Elem } / 8, Term], m![{ Elem } % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Term, m![{ Elem } / 8]>()
-            .vector_narrow_split::<m![{ Elem } / 4], m![{ Elem } % 4]>()
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<m![{ Elem } / 8], m![{ Elem } % 8]>()
-            .vector_clip(ClipBinaryOpF32::Add, third)
-            .vector_final()
-            .cast::<bf16, m![{ Elem } % 8 # 16]>()
-            .commit_trim::<m![{ Elem } % 8]>()
-            .commit()
+        ZipWith::<Self::Output, Interleave<m![{ Elem } / 8]>>::eights(Main, |pair, third| {
+            pair.narrow().zip_add().widen().plus(third)
+        })
+        .forward(device, (lhs.view(), rhs.view(), third))
     }
 }
 
@@ -603,17 +487,21 @@ impl<Width: AxisName, Rows: AxisName, R: AxisName, Chips: M + 'static>
     ) -> Self::Output {
         let reach = span::reach::<Rows>(lhs.rows());
         let mut sum = Owned::<Width, Rows, Chips>::new();
-        Add::of::<
-            m![Rows % (Rows / 2) / 8],
-            m![Rows % 8, { Offset<Width> } / 8],
-            m![Width % 8],
-            Term,
-            _,
-            _,
-            _,
-            _,
-        >(context, (lhs.value(), rhs.value()))
-        .commit_prefix::<m![Rows % (Rows / 2) / 8], _, _>(sum.view_mut(), reach.div_ceil(8));
+        type Groups<Rows> = m![Rows % (Rows / 2) / 8];
+        ZipWith::<
+            Owned<Width, Rows, Chips>,
+            Interleave<Groups<Rows>, m![Rows % 8, { Offset<Width> } / 8]>,
+        >::eights(Main, |pair, ()| pair.zip_add())
+        .forward(
+            context,
+            (
+                lhs.value().view(),
+                rhs.value().view(),
+                (),
+                sum.view_mut(),
+                Prefix::<Groups<Rows>>::new(reach.div_ceil(8)),
+            ),
+        );
         lhs.with(sum)
     }
 }
@@ -654,12 +542,9 @@ impl<W: AxisName, R: AxisName, Chips: M>
         // SAFETY: a single row is its features.
         let in_dm: Tile<f32, R, W, VECTORS, Chips> =
             unsafe { gate.view().reshape::<Chips, m![W]>() }.to_dm(&mut device.tdma);
-        let gate = device
-            .sub
-            .begin(in_dm.view())
-            .fetch::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-            .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-            .to_vrf::<TilePart<W, VECTORS>>();
+        type Held<R, W, Chips> = Operand<f32, R, W, VECTORS, Chips>;
+        let gate =
+            Contramap::<Held<R, W, Chips>, Direct<Sub>>::new().forward(&mut *device, in_dm.view());
         let input_tile = |at| {
             input
                 .view()
@@ -691,27 +576,12 @@ impl<W: AxisName, R: AxisName, Chips: M>
             &Tile<bf16, R, W, VECTORS, Chips>,
         ),
                    sum: &mut Tile<f32, R, W, VECTORS, Chips>| {
-            let held = device
-                .sub
-                .begin(rows.view())
-                .fetch::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                .to_vrf::<TilePart<W, VECTORS>>();
-            device
-                .main
-                .begin(update.view())
-                .fetch::<m![{ TilePart<W, VECTORS> } / 16], m![W % 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![{ TilePart<W, VECTORS> } / 8, W % 8 / 4 % 2], m![W % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &gate)
-                .vector_fp_binary(FpBinaryOp::AddF, &held)
-                .vector_widen_concat::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                .vector_final()
-                .commit_trim::<m![W % 8]>()
-                .commit_view(sum.view_mut());
+            let held = Contramap::<Held<R, W, Chips>, Direct<Sub>>::new()
+                .forward(&mut *device, rows.view());
+            ZipWith::<Tile<f32, R, W, VECTORS, Chips>>::on(Main, |x, (gate, held)| {
+                x.mul(gate).add(held)
+            })
+            .forward(device, (update.view(), (&gate, &held), sum.view_mut()));
         };
         let mut first: Tile<f32, R, W, VECTORS, Chips> = DmTensor::new();
         let (mut update, mut next): (
@@ -750,201 +620,6 @@ impl<W: AxisName, R: AxisName, Chips: M>
         }
         output
     }
-}
-
-impl Add {
-    /// Sum two DM views in FP32 without rounding or allocating. `Fetched` includes the
-    /// two-term `Inputs` axis; `Time` omits it. The caller commits or rounds the stream,
-    /// retaining its layout and any live-row prefix.
-    pub(crate) fn stream<
-        'l,
-        D: MaterializableScalar + FetchCast<f32>,
-        Fetched: M,
-        Time: M,
-        Packet: M,
-        Inputs: AxisName,
-        Chip: M,
-        Cluster: M,
-        Slice: M,
-        Element: M,
-    >(
-        device: &'l mut Device,
-        (left, right): (
-            DmTensorView<'l, D, Chip, Cluster, Slice, Element>,
-            DmTensorView<'l, D, Chip, Cluster, Slice, Element>,
-        ),
-    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chip, Cluster, Slice, Time, Packet> {
-        device
-            .main
-            .begin_interleaved::<Inputs, _, _, _, _, _>(left, right)
-            .fetch::<Fetched, Packet>()
-            .fetch_cast::<f32>()
-            .collect::<Fetched, Packet>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Inputs, Time>()
-            .vector_clip_zip(ClipBinaryOpF32::Add)
-            .vector_final()
-    }
-
-    /// `left + right` in FP32, rounded once to BF16, the terms read interleaved along `Inputs` in
-    /// `Time` packets of `Run` runs of `Packet` values: the stream a caller commits.
-    pub(crate) fn of<
-        'l,
-        Time: M,
-        Run: M,
-        Packet: M,
-        Inputs: AxisName,
-        Chip: M,
-        Cluster: M,
-        Slice: M,
-        Element: M,
-    >(
-        device: &'l mut Device,
-        (left, right): (
-            &'l DmTensor<bf16, Chip, Cluster, Slice, Element>,
-            &'l DmTensor<bf16, Chip, Cluster, Slice, Element>,
-        ),
-    ) -> CommitTrimTensor<'l, { Tu::Main }, bf16, Chip, Cluster, Slice, m![{ Time }, { Run }], Packet>
-    {
-        Self::stream::<
-            bf16,
-            m![{ Time }, Inputs, { Run }],
-            m![{ Time }, { Run }],
-            Packet,
-            Inputs,
-            _,
-            _,
-            _,
-            _,
-        >(device, (left.view(), right.view()))
-        .cast::<bf16, m![{ Packet } # 16]>()
-        .commit_trim::<Packet>()
-    }
-}
-
-fn add_views<const T: Tu, Chips: M, Cluster: M, Slice: M, E: M + 'static>(
-    tu: &mut TuContext<T>,
-    left: DmTensorView<'_, f32, Chips, Cluster, Slice, E>,
-    right: DmTensorView<'_, f32, Chips, Cluster, Slice, E>,
-) -> DmTensor<f32, Chips, Cluster, Slice, E> {
-    type Elements<E> = m![{ Symbol<Flat<E>> }];
-    // SAFETY: preserve cluster/slice ownership and contiguous local element order.
-    let left = unsafe { left.reshape::<Chips, Cluster, Slice, Elements<E>>() };
-    let right = unsafe { right.reshape::<Chips, Cluster, Slice, Elements<E>>() };
-    let output: DmTensor<f32, Chips, Cluster, Slice, Elements<E>> = tu
-        .begin_interleaved::<Term, _, _, _, _, _>(left, right)
-        .fetch::<m![{ Elements<E> } / 8, Term], m![{ Elements<E> } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ Elements<E> } / 8, Term], m![{ Elements<E> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Term, m![{ Elements<E> } / 8]>()
-        .vector_clip_zip(ClipBinaryOpF32::Add)
-        .vector_final()
-        .commit_trim::<m![{ Elements<E> } % 8]>()
-        .commit();
-    // SAFETY: inverse of the local flattening above.
-    unsafe { output.reshape() }
-}
-
-fn add_floats<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
-    tu: &mut TuContext<T>,
-    lhs: &DmTensor<D, Chips, Cluster, Slice, Elem>,
-    rhs: &DmTensor<D, Chips, Cluster, Slice, Elem>,
-) -> DmTensor<D, Chips, Cluster, Slice, Elem> {
-    const {
-        assert!(
-            Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
-            "Add requires a positive multiple of 8 elements per slice"
-        );
-    }
-    type Elements<E> = m![{ Symbol<Flat<E>> }];
-    // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
-    let left = unsafe {
-        lhs.view()
-            .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
-    };
-    let right = unsafe {
-        rhs.view()
-            .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
-    };
-    let stream = tu
-        .begin_interleaved::<Term, _, _, _, _, _>(left, right)
-        .fetch::<m![{ Elements<Elem> } / 8, Term], m![{ Elements<Elem> } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ Elements<Elem> } / 8, Term], m![{ Elements<Elem> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Term, m![{ Elements<Elem> } / 8]>()
-        .vector_clip_zip(ClipBinaryOpF32::Add)
-        .vector_final();
-    let output: DmTensor<D, Chips, Cluster, Slice, Elements<Elem>> = D::commit(stream);
-    // SAFETY: inverse of the local flattening above.
-    unsafe { output.reshape() }
-}
-
-fn add_ints<const T: Tu, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
-    tu: &mut TuContext<T>,
-    lhs: &DmTensor<i32, Chips, Cluster, Slice, Elem>,
-    rhs: &DmTensor<i32, Chips, Cluster, Slice, Elem>,
-) -> DmTensor<i32, Chips, Cluster, Slice, Elem> {
-    const {
-        assert!(
-            Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
-            "Add requires a positive multiple of 8 elements per slice"
-        );
-    }
-    type Elements<E> = m![{ Symbol<Flat<E>> }];
-    // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
-    let left = unsafe {
-        lhs.view()
-            .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
-    };
-    let right = unsafe {
-        rhs.view()
-            .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
-    };
-    let output: DmTensor<i32, Chips, Cluster, Slice, Elements<Elem>> = tu
-        .begin_interleaved::<Term, _, _, _, _, _>(left, right)
-        .fetch::<m![{ Elements<Elem> } / 8, Term], m![{ Elements<Elem> } % 8]>()
-        .collect::<m![{ Elements<Elem> } / 8, Term], m![{ Elements<Elem> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Term, m![{ Elements<Elem> } / 8]>()
-        .vector_fxp_zip(FxpBinaryOp::AddFxp)
-        .vector_final()
-        .commit_trim::<m![{ Elements<Elem> } % 8]>()
-        .commit();
-    // SAFETY: inverse of the local flattening above.
-    unsafe { output.reshape() }
-}
-
-fn add_int_vrf<const T: Tu, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>(
-    tu: &mut TuContext<T>,
-    lhs: &DmTensor<i32, Chips, Cluster, Slice, Elem>,
-    rhs: &VrfTensor<i32, Chips, Cluster, Slice, Y>,
-) -> DmTensor<i32, Chips, Cluster, Slice, Elem> {
-    const {
-        assert!(
-            Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
-            "Add requires a positive multiple of 8 elements per slice"
-        );
-    }
-    type Elements<E> = m![{ Symbol<Flat<E>> }];
-    // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
-    let left = unsafe {
-        lhs.view()
-            .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
-    };
-    let output: DmTensor<i32, Chips, Cluster, Slice, Elements<Elem>> = tu
-        .begin(left)
-        .fetch::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
-        .collect::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_fxp(FxpBinaryOp::AddFxp, rhs)
-        .vector_final()
-        .commit_trim::<m![{ Elements<Elem> } % 8]>()
-        .commit();
-    // SAFETY: inverse of the local flattening above.
-    unsafe { output.reshape() }
 }
 
 #[cfg(test)]

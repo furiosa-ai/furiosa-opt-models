@@ -4,14 +4,13 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::{Root, SliceReduce};
+use super::SliceReduce;
 use crate::Module;
+use crate::ops::method::{Main, Sub};
+use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Ordered, Packets};
 
 /// A row's statistic in each slice that holds a part of the row.
 type Statistic<R> = m![{ R }, 1 # 8];
-type Lanes<W> = m![W % 8];
-type Packets<W, R, P> = m![{ R }, W % ({ P }) / 8];
-type Halves<W, R, P> = m![{ Packets<W, R, P> }, W % 8 / 4 % 2];
 
 /// `bf16((x - mean) / sqrt(var + eps) * gain + shift)` over `Width`, FP32 inside and rounded once;
 /// `EPS` holds epsilon's FP32 bits.
@@ -48,72 +47,50 @@ where
         ),
     ) -> Self::Output {
         const { S::NO_COPIES };
-        let mean: DmTensor<f32, X, C, S::Reduced, Statistic<R>> = device
-            .main
-            .begin(rows.view())
-            .fetch::<Packets<Width, R, Part>, Lanes<Width>>()
-            .fetch_cast::<f32>()
-            .collect::<Packets<Width, R, Part>, Lanes<Width>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Halves<Width, R, Part>, m![Width % 4]>()
-            .vector_intra_slice_reduce::<Width, R, m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_fp_div(const { Width::SIZE as f32 })
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_inter_slice_reduce::<S::Reduced, R>(InterSliceReduceOpF32::Add)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        type Order<W, R, P> = Packets<m![{ R }, W % ({ P }) / 8], m![W % 8]>;
+        type Total<W, R, P> = Along<W, Order<W, R, P>, R, m![1 # 8], Everywhere>;
+        type Register<X, C, S, R> = VrfTensor<f32, X, C, S, Statistic<R>>;
+        let mean = Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, X, C, S::Reduced, Statistic<R>>,
+            Total<Width, R, Part>,
+        >::on(
+            Main,
+            |x| x.narrow(),
+            |sum| sum.div(const { Width::SIZE as f32 }).pad(),
+        )
+        .forward(&mut *device, rows.view());
         // SAFETY: every slice of a row's run holds a copy of the row's mean.
         let mean: DmTensor<f32, X, C, S, Statistic<R>> = unsafe { mean.reshape() };
-        let mean: VrfTensor<f32, X, C, S, Statistic<R>> = device
-            .sub
-            .begin(mean.view())
-            .fetch::<R, m![1 # 8]>()
-            .collect::<R, m![1 # 8]>()
-            .to_vrf();
-        let variance: DmTensor<f32, X, C, S::Reduced, Statistic<R>> = device
-            .main
-            .begin(rows.view())
-            .fetch::<Packets<Width, R, Part>, Lanes<Width>>()
-            .fetch_cast::<f32>()
-            .collect::<Packets<Width, R, Part>, Lanes<Width>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Halves<Width, R, Part>, m![Width % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, &mean)
-            .vector_stash()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-            .vector_intra_slice_reduce::<Width, R, m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_fp_div(const { Width::SIZE as f32 })
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_inter_slice_reduce::<S::Reduced, R>(InterSliceReduceOpF32::Add)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let mean = Contramap::<Register<X, C, S, R>, Ordered<Packets<R, m![1 # 8]>, Sub>>::new()
+            .forward(&mut *device, mean.view());
+        let variance = Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, X, C, S::Reduced, Statistic<R>>,
+            Total<Width, R, Part>,
+        >::on(
+            Main,
+            |x| x.narrow().sub(&mean).square(),
+            |sum| sum.div(const { Width::SIZE as f32 }).pad(),
+        )
+        .forward(&mut *device, rows.view());
         // SAFETY: every slice of a row's run holds a copy of the row's variance.
         let variance: DmTensor<f32, X, C, S, Statistic<R>> = unsafe { variance.reshape() };
-        let inverse = Root::<R, m![1 # 8]>::of(&mut device.sub, variance.view(), |square| {
-            square.vector_fp_binary(FpBinaryOp::AddF, const { f32::from_bits(EPS as u32) })
+        let inverse = Map::<Register<X, C, S, R>, Packets<R, m![1 # 8]>>::on(Sub, |x| {
+            x.first()
+                .add(const { f32::from_bits(EPS as u32) })
+                .rsqrt()
+                .pad()
         })
-        .to_vrf::<Statistic<R>>();
-        device
-            .main
-            .begin(rows.view())
-            .fetch::<Packets<Width, R, Part>, Lanes<Width>>()
-            .fetch_cast::<f32>()
-            .collect::<Packets<Width, R, Part>, Lanes<Width>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Halves<Width, R, Part>, m![Width % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, &mean)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
-            .vector_widen_concat::<Packets<Width, R, Part>, Lanes<Width>>()
-            .vector_clip(ClipBinaryOpF32::Add, shift)
-            .vector_final()
-            .cast::<bf16, m![Width % 8 # 16]>()
-            .commit_trim::<Lanes<Width>>()
-            .commit()
+        .forward(&mut *device, variance.view());
+        Map::<Self::Output, Order<Width, R, Part>>::on(Main, |x| {
+            x.narrow()
+                .sub(&mean)
+                .mul(&inverse)
+                .mul1(gain)
+                .widen()
+                .plus(shift)
+        })
+        .forward(device, rows.view())
     }
 }

@@ -1,11 +1,11 @@
 //! Activation functions: each one function of one element.
 
-use super::{Flat, Float, Registers, Rows, Segment, SpreadPacket, SpreadTime, Width, Window};
+use super::{Flat, Float, Registers, Rows, Window};
 use crate::Module;
 use crate::ops::functional::index::packed::Timestep;
-use crate::ops::functional::normalization::{Chunk, Spread};
-use crate::ops::functional::vector::Silu as _;
-use crate::ops::method::{Direct, Main, Sub, Target};
+use crate::ops::functional::normalization::Spread;
+use crate::ops::method::{Direct, Main, Sub, Target, TensorUnit};
+use crate::ops::primitives::{Contramap, InOrder, Map, ZipWith};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
@@ -24,6 +24,8 @@ pub enum Activation {
     QuickGelu,
 }
 
+type FlatE<E> = m![{ Symbol<Flat<E>> }];
+
 /// max(x, 0) on a single-chip tensor or arbitrary DM layout.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Relu;
@@ -40,27 +42,28 @@ impl<'a, D: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C
     type Output = DmTensor<D, X, C, S, E>;
 
     fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
-        relu_fp(&mut device.main, input)
+        Target::<Relu, Self::Output>::default().forward(device, input)
     }
 }
 
-impl<'a, D: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C, S, E>>
-    for Target<Relu, DmTensor<Out, X, C, S, E>, Direct<Main>>
+impl<'a, const T: Tu, D: Float, Out: Float, X: M, C: M, S: M, E: M + 'static, Unit>
+    Module<&'a DmTensor<D, X, C, S, E>> for Target<Relu, DmTensor<Out, X, C, S, E>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<Out, X, C, S, E>;
 
     fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
-        relu_fp(&mut device.main, input)
-    }
-}
-
-impl<'a, D: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C, S, E>>
-    for Target<Relu, DmTensor<Out, X, C, S, E>, Direct<Sub>>
-{
-    type Output = DmTensor<Out, X, C, S, E>;
-
-    fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
-        relu_fp(&mut device.sub, input)
+        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
+        // SAFETY: flattening preserves slice ownership and contiguous element order.
+        let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
+        let output = Map::<DmTensor<Out, X, C, S, FlatE<E>>, InOrder<D, FlatE<E>>>::on(
+            Unit::default(),
+            |x| x.max(0.0_f32),
+        )
+        .forward(device, flat);
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     }
 }
 
@@ -74,22 +77,8 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
     /// Each window's `x * sigmoid(1.702 x)` in FP32, `x` held in the stash.
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
         Window::<S>::map(device, input, |device, input| {
-            Window::<S>::stream(&mut device.main, &input)
-                .vector_stash()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.702_f32)
-                .vector_fp_unary(FpUnaryOp::Sigmoid)
-                .vector_fp_binary_with_mode(
-                    FpBinaryOp::MulF(FpMulAlu::Mul1),
-                    BinaryArgMode::Mode10,
-                    Stash,
-                )
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit()
+            Map::<Rows<f32, S, Chips>>::on(Main, |x| x.stash().mul(1.702_f32).sigmoid().mul1(Stash))
+                .forward(device, input.view())
         })
     }
 }
@@ -105,47 +94,14 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
     /// function, then its product with `x`.
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
         Window::<S>::map(device, input, |device, input| {
-            let source: Registers<S, Chips> = device
-                .sub
-                .begin(input.view())
-                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .to_vrf();
-            let erf: Rows<f32, S, Chips> = Window::<S>::stream(&mut device.main, &input)
-                .vector_fp_binary(
-                    FpBinaryOp::MulF(FpMulAlu::Mul0),
-                    core::f32::consts::FRAC_1_SQRT_2,
-                )
-                .vector_fp_unary(FpUnaryOp::Erf)
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit();
-            device
-                .main
-                .begin(erf.view())
-                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 4],
-                    m![{ Width<S> } % 4],
-                >()
-                .vector_fp_binary(FpBinaryOp::AddF, 1_f32)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.5_f32)
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit()
+            let source = Contramap::<Registers<S, Chips>, Direct<Sub>>::new()
+                .forward(&mut *device, input.view());
+            let erf = Map::<Rows<f32, S, Chips>>::on(Main, |x| {
+                x.mul(core::f32::consts::FRAC_1_SQRT_2).erf()
+            })
+            .forward(&mut *device, input.view());
+            ZipWith::<Rows<f32, S, Chips>>::on(Main, |erf, x| erf.add(1_f32).mul(x).mul1(0.5_f32))
+                .forward(device, (erf.view(), &source))
         })
     }
 }
@@ -178,65 +134,23 @@ impl<'a, D: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTe
                 "NewGelu keeps a slice's inputs in one register"
             );
         }
-        type Time<E> = m![{ Symbol<Flat<E>> } / 8];
-        type Lane<E> = m![{ Symbol<Flat<E>> } % 8];
-        type Half<E> = m![{ Symbol<Flat<E>> } / 4];
-        type Quad<E> = m![{ Symbol<Flat<E>> } % 4];
-        type Values<X, C, S, E> = DmTensor<f32, X, C, S, m![{ Symbol<Flat<E>> }]>;
+        type Values<D, X, C, S, E> = DmTensor<D, X, C, S, FlatE<E>>;
         // SAFETY: flattening preserves slice ownership and contiguous element order.
-        let input = unsafe { input.view().reshape::<X, C, S, m![{ Symbol<Flat<E>> }]>() };
-        let source: VrfTensor<f32, X, C, S, m![{ Symbol<Flat<E>> }]> = device
-            .sub
-            .begin(input.clone())
-            .fetch::<Time<E>, Lane<E>>()
-            .fetch_cast::<f32>()
-            .collect::<Time<E>, Lane<E>>()
-            .to_vrf();
-        let square: Values<X, C, S, E> = device
-            .main
-            .begin(input)
-            .fetch::<Time<E>, Lane<E>>()
-            .fetch_cast::<f32>()
-            .collect::<Time<E>, Lane<E>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Half<E>, Quad<E>>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.044715_f32)
-            .vector_fp_binary(FpBinaryOp::AddF, 1_f32)
-            .vector_widen_concat::<Time<E>, Lane<E>>()
-            .vector_final()
-            .commit_trim::<Lane<E>>()
-            .commit();
-        let tanh: Values<X, C, S, E> = device
-            .main
-            .begin(square.view())
-            .fetch::<Time<E>, Lane<E>>()
-            .collect::<Time<E>, Lane<E>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Half<E>, Quad<E>>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.79788456_f32)
-            .vector_fp_unary(FpUnaryOp::Tanh)
-            .vector_widen_concat::<Time<E>, Lane<E>>()
-            .vector_final()
-            .commit_trim::<Lane<E>>()
-            .commit();
-        let product = device
-            .main
-            .begin(tanh.view())
-            .fetch::<Time<E>, Lane<E>>()
-            .collect::<Time<E>, Lane<E>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Half<E>, Quad<E>>()
-            .vector_fp_binary(FpBinaryOp::AddF, 1_f32)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &source)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.5_f32)
-            .vector_widen_concat::<Time<E>, Lane<E>>()
-            .vector_final();
-        let output: DmTensor<Out, X, C, S, m![{ Symbol<Flat<E>> }]> = Out::commit(product);
+        let input = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
+        let source = Contramap::<VrfTensor<f32, X, C, S, FlatE<E>>, Direct<Sub>>::new()
+            .forward(&mut *device, input.clone());
+        let square = ZipWith::<Values<f32, X, C, S, E>>::on(Main, |x, source| {
+            x.mul(source).mul1(0.044715_f32).add(1_f32)
+        })
+        .forward(&mut *device, (input, &source));
+        let tanh = ZipWith::<Values<f32, X, C, S, E>>::on(Main, |x, source| {
+            x.mul(source).mul1(0.79788456_f32).tanh()
+        })
+        .forward(&mut *device, (square.view(), &source));
+        let output = ZipWith::<Values<Out, X, C, S, E>>::on(Main, |x, source| {
+            x.add(1_f32).mul(source).mul1(0.5_f32)
+        })
+        .forward(device, (tanh.view(), &source));
         // SAFETY: inverse of the local flattening above.
         unsafe { output.reshape() }
     }
@@ -252,15 +166,7 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sil
     /// Each window's `x * sigmoid(x)` in FP32, `x` held in the stash.
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
         Window::<S>::map(device, input, |device, input| {
-            Window::<S>::stream(&mut device.main, &input)
-                .vector_silu()
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit()
+            Map::<Rows<f32, S, Chips>>::on(Main, |x| x.silu()).forward(device, input.view())
         })
     }
 }
@@ -274,15 +180,7 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sig
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
         Window::<S>::map(device, input, |device, input| {
-            Window::<S>::stream(&mut device.main, &input)
-                .vector_fp_unary(FpUnaryOp::Sigmoid)
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit()
+            Map::<Rows<f32, S, Chips>>::on(Main, |x| x.sigmoid()).forward(device, input.view())
         })
     }
 }
@@ -297,28 +195,13 @@ impl<'a, D: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C
     type Output = DmTensor<f32, X, C, S, E>;
 
     fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
-        const {
-            assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
-        }
-        type FlatE<E> = m![{ Symbol<Flat<E>> }];
+        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
         // SAFETY: flattening preserves slice ownership and contiguous element order.
         let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
-        let out: DmTensor<f32, X, C, S, FlatE<E>> = device
-            .main
-            .begin(flat)
-            .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ FlatE<E> } / 4], m![{ FlatE<E> } % 4]>()
-            .vector_silu()
-            .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .vector_final()
-            .commit_trim::<m![{ FlatE<E> } % 8]>()
-            .commit();
+        let output =
+            Map::<DmTensor<f32, X, C, S, FlatE<E>>>::on(Main, |x| x.silu()).forward(device, flat);
         // SAFETY: inverse of the local flattening above.
-        unsafe { out.reshape() }
+        unsafe { output.reshape() }
     }
 }
 
@@ -328,7 +211,13 @@ impl<'a, D: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C
     type Output = DmTensor<f32, X, C, S, E>;
 
     fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
-        unary_fp(&mut device.main, input, FpUnaryOp::Sigmoid)
+        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
+        // SAFETY: flattening preserves slice ownership and contiguous element order.
+        let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
+        let output = Map::<DmTensor<f32, X, C, S, FlatE<E>>>::on(Main, |x| x.sigmoid())
+            .forward(device, flat);
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     }
 }
 
@@ -338,7 +227,13 @@ impl<'a, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<f32, X, C, S, E>>
     type Output = DmTensor<f32, X, C, S, E>;
 
     fn forward(&self, device: &mut Device, input: &'a DmTensor<f32, X, C, S, E>) -> Self::Output {
-        unary_fp(&mut device.main, input, FpUnaryOp::Exp)
+        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
+        // SAFETY: flattening preserves slice ownership and contiguous element order.
+        let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
+        let output =
+            Map::<DmTensor<f32, X, C, S, FlatE<E>>>::on(Main, |x| x.exp()).forward(device, flat);
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     }
 }
 
@@ -351,15 +246,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
         Window::<S>::map(device, input, |device, input| {
-            Window::<S>::stream(&mut device.main, &input)
-                .vector_fp_unary(FpUnaryOp::Tanh)
-                .vector_widen_concat::<
-                    m![{ Width<S> } % ({ Segment<S> }) / 8],
-                    m![{ Width<S> } % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit()
+            Map::<Rows<f32, S, Chips>>::on(Main, |x| x.tanh()).forward(device, input.view())
         })
     }
 }
@@ -376,21 +263,8 @@ impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Module<&'x Live<Spread<W,
         device: &mut Device,
         input: &'x Live<Spread<W, R, Chips>, R>,
     ) -> Self::Output {
-        let value = device
-            .main
-            .begin(input.value().view())
-            .fetch::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .fetch_cast::<f32>()
-            .collect::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R, W % ({ Symbol<Chunk<W>> }) / 4], m![W % 4]>()
-            .vector_silu()
-            .vector_widen_concat::<SpreadTime<W, R>, SpreadPacket<W>>()
-            .vector_final()
-            .cast::<bf16, m![W % 8 # 16]>()
-            .commit_trim::<m![W % 8]>()
-            .commit();
+        let value = Map::<Spread<W, R, Chips>>::on(Main, |x| x.silu())
+            .forward(device, input.value().view());
         input.with(value)
     }
 }
@@ -406,87 +280,8 @@ impl<In: AxisName, Chips: M> Module<HbmTensorView<'_, f32, Chips, m![Timestep, I
     ) -> Self::Output {
         let in_dm: DmTensor<f32, Chips, m![2], m![1 # 256], m![Timestep, In]> =
             time.to_dm(&mut device.tdma);
-        device
-            .main
-            .begin(in_dm.view())
-            .fetch::<m![Timestep, In / 8], m![In % 8]>()
-            .collect::<m![Timestep, In / 8], m![In % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Timestep, In / 8, In % 8 / 4 % 2], m![In % 4]>()
-            .vector_silu()
-            .vector_widen_concat::<m![Timestep, In / 8], m![In % 8]>()
-            .vector_final()
-            .cast::<bf16, m![In % 8 # 16]>()
-            .commit_trim::<m![In % 8]>()
-            .commit()
+        Map::<Self::Output>::on(Main, |x| x.silu()).forward(device, in_dm.view())
     }
-}
-
-fn relu_fp<const T: Tu, D: Float, Out: Float, X: M, C: M, S: M, E: M + 'static>(
-    tu: &mut TuContext<T>,
-    input: &DmTensor<D, X, C, S, E>,
-) -> DmTensor<Out, X, C, S, E> {
-    const {
-        assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
-    }
-    type FlatE<E> = m![{ Symbol<Flat<E>> }];
-    // SAFETY: flattening preserves slice ownership and contiguous element order.
-    let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
-    let out: DmTensor<Out, X, C, S, FlatE<E>> = if const { D::BITS == 16 && E::SIZE.is_multiple_of(16) }
-    {
-        Out::commit(
-            tu.begin(flat)
-                .fetch::<m![{ FlatE<E> } / 16], m![{ FlatE<E> } % 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_clip(ClipBinaryOpF32::Max, 0.0_f32)
-                .vector_final(),
-        )
-    } else {
-        Out::commit(
-            tu.begin(flat)
-                .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_clip(ClipBinaryOpF32::Max, 0.0_f32)
-                .vector_final(),
-        )
-    };
-    // SAFETY: inverse of the local flattening above.
-    unsafe { out.reshape() }
-}
-
-pub(super) fn unary_fp<D: Float, X: M, C: M, S: M, E: M + 'static>(
-    main: &mut TuContext<{ Tu::Main }>,
-    input: &DmTensor<D, X, C, S, E>,
-    op: FpUnaryOp,
-) -> DmTensor<f32, X, C, S, E> {
-    const {
-        assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
-    }
-    type FlatE<E> = m![{ Symbol<Flat<E>> }];
-    // SAFETY: flattening preserves slice ownership and contiguous element order.
-    let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
-    let out: DmTensor<f32, X, C, S, FlatE<E>> = main
-        .begin(flat)
-        .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ FlatE<E> } / 4], m![{ FlatE<E> } % 4]>()
-        .vector_fp_unary(op)
-        .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-        .vector_final()
-        .commit_trim::<m![{ FlatE<E> } % 8]>()
-        .commit();
-    // SAFETY: inverse of the local flattening above.
-    unsafe { out.reshape() }
 }
 
 #[cfg(test)]

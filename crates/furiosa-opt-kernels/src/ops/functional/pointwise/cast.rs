@@ -1,6 +1,9 @@
 //! Convert tensor elements while preserving their logical row and feature axes.
 
+use super::{Flat, Float};
 use crate::Module;
+use crate::ops::method::Main;
+use crate::ops::primitives::{Map, Packets};
 use crate::tensor::mapping;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -66,117 +69,29 @@ impl<Chips: M, K: M, S: M, E: M + 'static> Module<DmTensor<bf16, Chips, K, S, E>
     }
 }
 
-trait CastIn: MaterializableScalar + FetchCast<f32> {
-    const ALIGN: usize;
+/// How the flattened elements move: fetched as wide as `D` packs them.
+type Order<D, E> = Packets<
+    m![{ Symbol<Flat<E>> } / 8],
+    m![{ Symbol<Flat<E>> } % 8],
+    m![{ Symbol<Flat<E>> } % 8],
+    m![{ Symbol<Flat<E>> } / ({ Symbol<mapping::Packet<D>> })],
+    m![{ Symbol<Flat<E>> } % ({ Symbol<mapping::Packet<D>> })],
+>;
 
-    fn fetch_f32<'l, X: M, C: M, S: M, E: M + 'static>(
-        main: &'l mut TuContext<{ Tu::Main }>,
-        input: DmTensorView<'l, Self, X, C, S, m![{ Symbol<super::Flat<E>> }]>,
-    ) -> VectorInitTensor<
-        'l,
-        { Tu::Main },
-        f32,
-        X,
-        C,
-        S,
-        m![{ Symbol<super::Flat<E>> } / 8],
-        m![{ Symbol<super::Flat<E>> } % 8],
-    > {
-        main.begin(input)
-            .fetch::<m![{ Symbol<super::Flat<E>> } / 8], m![{ Symbol<super::Flat<E>> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Symbol<super::Flat<E>> } / 8], m![{ Symbol<super::Flat<E>> } % 8]>()
-            .vector_init()
-    }
-}
-
-impl CastIn for bf16 {
-    const ALIGN: usize = 8;
-}
-
-impl CastIn for f32 {
-    const ALIGN: usize = 8;
-}
-
-impl CastIn for f8e4m3 {
-    const ALIGN: usize = 32;
-
-    fn fetch_f32<'l, X: M, C: M, S: M, E: M + 'static>(
-        main: &'l mut TuContext<{ Tu::Main }>,
-        input: DmTensorView<'l, Self, X, C, S, m![{ Symbol<super::Flat<E>> }]>,
-    ) -> VectorInitTensor<
-        'l,
-        { Tu::Main },
-        f32,
-        X,
-        C,
-        S,
-        m![{ Symbol<super::Flat<E>> } / 8],
-        m![{ Symbol<super::Flat<E>> } % 8],
-    > {
-        main.begin(input)
-            .fetch::<m![{ Symbol<super::Flat<E>> } / 32], m![{ Symbol<super::Flat<E>> } % 32]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Symbol<super::Flat<E>> } / 8], m![{ Symbol<super::Flat<E>> } % 8]>()
-            .vector_init()
-    }
-}
-
-trait CastOut: MaterializableScalar {
-    fn commit_f32<'l, X: M, C: M, S: M, Time: M, Packet: M, Output: M>(
-        stream: VectorFinalTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
-    ) -> DmTensor<Self, X, C, S, Output>;
-}
-
-impl CastOut for f32 {
-    fn commit_f32<'l, X: M, C: M, S: M, Time: M, Packet: M, Output: M>(
-        stream: VectorFinalTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
-    ) -> DmTensor<Self, X, C, S, Output> {
-        stream.commit_trim::<Packet>().commit()
-    }
-}
-
-impl CastOut for bf16 {
-    fn commit_f32<'l, X: M, C: M, S: M, Time: M, Packet: M, Output: M>(
-        stream: VectorFinalTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
-    ) -> DmTensor<Self, X, C, S, Output> {
-        stream
-            .cast::<bf16, m![{ Packet } # 16]>()
-            .commit_trim::<Packet>()
-            .commit()
-    }
-}
-
-impl CastOut for f8e4m3 {
-    fn commit_f32<'l, X: M, C: M, S: M, Time: M, Packet: M, Output: M>(
-        stream: VectorFinalTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
-    ) -> DmTensor<Self, X, C, S, Output> {
-        stream
-            .cast::<f8e4m3, m![{ Packet } # 32]>()
-            .commit_trim::<Packet>()
-            .commit()
-    }
-}
-
-impl<'a, In: CastIn, Out: CastOut, X: M, C: M, S: M, E: M + 'static>
+impl<'a, In: Float, Out: Float, X: M, C: M, S: M, E: M + 'static>
     Module<&'a DmTensor<In, X, C, S, E>> for Convert<Out>
 {
     type Output = DmTensor<Out, X, C, S, E>;
 
     fn forward(&self, device: &mut Device, input: &'a DmTensor<In, X, C, S, E>) -> Self::Output {
-        const {
-            assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(In::ALIGN));
-        }
-        type FlatE<E> = m![{ Symbol<super::Flat<E>> }];
+        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
         // SAFETY: flattening preserves slice ownership and contiguous element order.
-        let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
-        let out: DmTensor<Out, X, C, S, FlatE<E>> = Out::commit_f32(
-            In::fetch_f32::<X, C, S, E>(&mut device.main, flat)
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_final(),
-        );
+        let input = unsafe { input.view().reshape::<X, C, S, m![{ Symbol<Flat<E>> }]>() };
+        let output =
+            Map::<DmTensor<Out, X, C, S, m![{ Symbol<Flat<E>> }]>, Order<In, E>>::on(Main, |x| x)
+                .forward(device, input);
         // SAFETY: inverse of the local flattening above.
-        unsafe { out.reshape() }
+        unsafe { output.reshape() }
     }
 }
 
@@ -189,19 +104,11 @@ where
     Out: MaterializableScalar,
     f32: CastEngineCast<Out>,
 {
-    type Width<E> = Symbol<super::Flat<E>>;
-    type Packet<D> = Symbol<mapping::Packet<D>>;
     // SAFETY: flatten the physical element order within each unchanged DM slice.
-    let input = unsafe { input.reshape::<Chips, K, S, m![{ Width<E> }]>() };
-    let output: DmTensor<Out, Chips, K, S, m![{ Width<E> }]> = device
-        .main
-        .begin(input.view())
-        .fetch::<m![{ Width<E> } / ({ Packet<In> })], m![{ Width<E> } % ({ Packet<In> })]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ Width<E> } / 8], m![{ Width<E> } % 8]>()
-        .cast::<Out, m![{ Width<E> } % 8 # ({ Packet<Out> })]>()
-        .commit_trim::<m![{ Width<E> } % 8]>()
-        .commit();
+    let input = unsafe { input.reshape::<Chips, K, S, m![{ Symbol<Flat<E>> }]>() };
+    let output =
+        Map::<DmTensor<Out, Chips, K, S, m![{ Symbol<Flat<E>> }]>, Order<In, E>>::cast(Main)
+            .forward(device, input.view());
     // SAFETY: conversion preserves each element's physical position; restore its labels.
     unsafe { output.reshape() }
 }

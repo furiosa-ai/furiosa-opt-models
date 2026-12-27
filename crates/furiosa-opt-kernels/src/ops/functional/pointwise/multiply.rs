@@ -1,14 +1,12 @@
 //! Elementwise products: of two tensors, of a tensor and a scalar, and of rows and per-row scalars.
 
-use super::arithmetic::{fp_dm, fp_vrf, widen};
-use super::{
-    Batch, BatchMut, Extent, Float, Rows, Segment, Slices, SpreadPacket, SpreadTime, Width, Window,
-};
+use super::arithmetic::{Op, held, streamed, widen};
+use super::{Batch, BatchMut, Extent, Float, Rows, Slices, Width, Window};
 use crate::Module;
 use crate::ops::functional::normalization::{Chunk, Spread};
 use crate::ops::functional::scalar;
-use crate::ops::functional::vector::Zip;
 use crate::ops::method::{Direct, Main, Target};
+use crate::ops::primitives::{Interleave, ZipWith};
 use crate::tensor::{axis::Single, live::Live};
 use furiosa_opt_std::prelude::*;
 use std::num::NonZeroUsize;
@@ -54,7 +52,7 @@ impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static>
         device: &mut Device,
         (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>),
     ) -> Self::Output {
-        fp_dm(&mut device.main, lhs, rhs, FpBinaryOp::MulF(FpMulAlu::Mul0))
+        streamed::<{ Op::Multiply }, _, Main, _, _, _, _, _, _>(device, lhs, rhs)
     }
 }
 
@@ -74,13 +72,8 @@ impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
             &'b DmTensor<f32, X, C, S, E>,
         ),
     ) -> Self::Output {
-        let wide = widen(&mut device.main, lhs);
-        fp_dm(
-            &mut device.main,
-            &wide,
-            rhs,
-            FpBinaryOp::MulF(FpMulAlu::Mul0),
-        )
+        let wide = widen::<_, Main, _, _, _, _>(&mut *device, lhs);
+        streamed::<{ Op::Multiply }, _, Main, _, _, _, _, _, _>(device, &wide, rhs)
     }
 }
 
@@ -100,13 +93,8 @@ impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
             &'b DmTensor<bf16, X, C, S, E>,
         ),
     ) -> Self::Output {
-        let wide = widen(&mut device.main, rhs);
-        fp_dm(
-            &mut device.main,
-            lhs,
-            &wide,
-            FpBinaryOp::MulF(FpMulAlu::Mul0),
-        )
+        let wide = widen::<_, Main, _, _, _, _>(&mut *device, rhs);
+        streamed::<{ Op::Multiply }, _, Main, _, _, _, _, _, _>(device, lhs, &wide)
     }
 }
 
@@ -121,7 +109,7 @@ impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static, Y: M>
         device: &mut Device,
         (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>),
     ) -> Self::Output {
-        fp_vrf(&mut device.main, lhs, rhs, FpBinaryOp::MulF(FpMulAlu::Mul0))
+        held::<{ Op::Multiply }, _, Main, _, _, _, _, _, _>(device, lhs, rhs)
     }
 }
 
@@ -219,20 +207,8 @@ impl<F: M, Chips: M + 'static> Scale<HbmTensor<f32, Chips, F>> {
             let scale: DmTensor<f32, Chips, m![1 # 2], Slices<S>, m![1 # 8]> =
                 factor.to_dm(&mut device.tdma);
             let scale = scalar::register(device, &scale);
-            let output: Rows<f32, S, Chips> = device
-            .main
-            .begin(input.view())
-            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale)
-            .vector_widen_concat::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_final()
-            .commit_trim::<m![{ Width<S> } % 8]>()
-            .commit();
+            let output = ZipWith::<Rows<f32, S, Chips>>::on(Main, |x, scale| x.mul(scale))
+                .forward(&mut *device, (input.view(), &scale));
             D::narrow(device, output).view().to_hbm_view(
                 &mut device.tdma,
                 result
@@ -244,9 +220,6 @@ impl<F: M, Chips: M + 'static> Scale<HbmTensor<f32, Chips, F>> {
         unsafe { result.reshape() }
     }
 }
-
-// The two factors of a product, read interleaved.
-axes![Factors = 2];
 
 /// The FP32 elementwise product of one launch's rows in feature slices, rounded once to BF16, both
 /// factors streamed interleaved so no row count fills the registers; it keeps their live rows.
@@ -266,24 +239,11 @@ impl<'x, 'y, W: AxisName, R: AxisName, Chips: M + 'static>
             &'y Live<Spread<W, R, Chips>, R>,
         ),
     ) -> Self::Output {
-        type Time<W, R> = m![R, Factors, W % ({ Symbol<Chunk<W>> }) / 8];
-        let value = device
-            .main
-            .begin_interleaved::<Factors, _, _, _, _, _>(left.value().view(), right.value().view())
-            .fetch::<Time<W, R>, SpreadPacket<W>>()
-            .fetch_cast::<f32>()
-            .collect::<Time<W, R>, SpreadPacket<W>>()
-            .vector_init()
-            .vector_zip::<
-                Factors,
-                SpreadTime<W, R>,
-                m![R, W % ({ Symbol<Chunk<W>> }) / 4],
-                m![W % 4],
-            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
-            .vector_final()
-            .cast::<bf16, m![W % 8 # 16]>()
-            .commit_trim::<m![W % 8]>()
-            .commit();
+        let value = ZipWith::<
+            Spread<W, R, Chips>,
+            Interleave<m![R], m![W % ({ Symbol<Chunk<W>> }) / 8]>,
+        >::on(Main, |pair, ()| pair.zip_mul())
+        .forward(device, (left.value().view(), right.value().view(), ()));
         left.with(value)
     }
 }

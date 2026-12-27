@@ -1,6 +1,8 @@
 //! Gains of an RMS norm whose epsilon is data: a learned offset from one, or none.
 
 use super::{Chunk, Cluster, FeatureSlices, Rms, Spread, rms_norm};
+use crate::ops::method::Sub;
+use crate::ops::primitives::Map;
 use crate::{Module, tensor::axis::Single};
 use furiosa_opt_std::prelude::*;
 
@@ -37,22 +39,8 @@ impl<Width: AxisName, Chips: M> Gain<Width, Chips> for Centered<HbmTensor<bf16, 
             m![Width % ({ Symbol<Chunk<Width>> })],
         > = self.0.to_dm(&mut device.tdma);
         // The FP32 gain `1 + offset` of every feature, formed before any rounding.
-        let gain: rms_norm::Features<Width, Chips> = device
-            .sub
-            .begin(offset.view())
-            .fetch::<m![Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![Width % ({ Symbol<Chunk<Width>> }) / 8, Width % 8 / 4 % 2],
-                m![Width % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::AddF, 1.0_f32)
-            .vector_widen_concat::<m![Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>()
-            .vector_final()
-            .to_vrf();
+        let gain = Map::<rms_norm::Features<Width, Chips>>::on(Sub, |x| x.add(1.0_f32))
+            .forward(&mut *device, offset.view());
         rms_norm::normalize(device, input, epsilon, &gain)
     }
 }

@@ -9,17 +9,20 @@ use crate::tensor::form::Weight;
 
 pub use crate::ops::primitives::SliceReduce;
 pub use gain::{InDm, IntraGain, Learned};
-pub(crate) use pass::{Lanes, Root, Scale, Squares};
 pub(super) use spread::{Features, normalize};
 
 mod gain;
 mod kernel;
-mod pass;
 mod rows;
 mod spread;
 
 /// FP32 bits of the epsilon an [`RmsNorm`] adds when its type names none.
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
+
+/// The epsilon of `EPSILON`'s FP32 bits, split over the `slices` whose mean squares then add up.
+pub(super) const fn share<const EPSILON: usize>(slices: usize) -> f32 {
+    f32::from_bits(EPSILON as u32) / slices as f32
+}
 
 /// BF16 rows times learned weights, divided by sqrt(mean(x²) + epsilon).
 /// EPSILON stores the FP32 bit pattern in a usize const parameter.

@@ -7,7 +7,11 @@ use furiosa_opt_std::prelude::*;
 use crate::Module;
 use crate::ops::functional::pointwise::Flat;
 use crate::ops::method::{Direct, Main};
+use crate::ops::primitives::{Along, Dense, Everywhere, Fold, Map, Monoid, Packets, Slices};
 use crate::tensor::map::ConstMapping;
+
+/// Each of `Lead`'s parts `K` of an axis.
+type Parts<Lead, K> = Packets<m![{ Lead }, { K } / 8], m![{ K } % 8]>;
 
 /// Sum of squares over axis `A` in FP32 without dividing by width or adding epsilon.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
@@ -44,25 +48,13 @@ impl<'a, A: AxisName, X: M, C: M, S: M> Module<&'a DmTensor<bf16, X, C, S, Symbo
         device: &mut Device,
         input: &'a DmTensor<bf16, X, C, S, Symbol<A>>,
     ) -> Self::Output {
-        const {
-            assert!(A::SIZE > 0 && A::SIZE.is_multiple_of(8));
-        }
-        device
-            .main
-            .begin(input.view())
-            .fetch::<m![A / 8], m![A % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![A / 8], m![A % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![A / 4], m![A % 4]>()
-            .vector_stash()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-            .vector_intra_slice_reduce::<A, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit()
+        const { assert!(A::SIZE > 0 && A::SIZE.is_multiple_of(8)) };
+        Fold::<{ Monoid::Sum }, Self::Output, Along<A, Packets<m![A / 8], m![A % 8]>, m![1]>>::on(
+            Main,
+            |x| x.narrow().square(),
+            |sum| sum.pad(),
+        )
+        .forward(device, input.view())
     }
 }
 
@@ -77,7 +69,13 @@ impl<'a, A: AxisName, X: M, C: M, S: M, Lead: M>
         device: &mut Device,
         input: &'a DmTensor<bf16, X, C, S, Pair<Lead, Symbol<A>>>,
     ) -> Self::Output {
-        square_pair::<A, _, _, _, _, _>(&mut device.main, input)
+        const { assert!(A::SIZE > 0 && A::SIZE.is_multiple_of(8)) };
+        Fold::<{ Monoid::Sum }, Self::Output, Along<A, Parts<Lead, Symbol<A>>, Lead>>::on(
+            Main,
+            |x| x.narrow().square(),
+            |sum| sum.pad(),
+        )
+        .forward(device, input.view())
     }
 }
 
@@ -92,7 +90,25 @@ impl<'a, A: AxisName, P: Count, X: M, C: M, SrcS: ConstMapping, DstS: ConstMappi
         device: &mut Device,
         input: &'a DmTensor<bf16, X, C, SrcS, Pair<Lead, Modulo<Symbol<A>, P>>>,
     ) -> Self::Output {
-        square_pair_reduce::<A, _, _, _, _, _, _>(&mut device.main, input)
+        const { assert!(P::SIZE > 0 && P::SIZE.is_multiple_of(8)) };
+        type Order<Lead, A, P> = Parts<Lead, Modulo<Symbol<A>, P>>;
+        if const { SrcS::MAP.eq(DstS::MAP) } {
+            let sums = Fold::<
+                { Monoid::Sum },
+                DmTensor<f32, X, C, SrcS, m![{ Lead }, 1 # 8]>,
+                Along<A, Order<Lead, A, P>, Lead>,
+            >::on(Main, |x| x.narrow().square(), |sum| sum.pad())
+            .forward(device, input.view());
+            // SAFETY: SrcS and DstS are verified identical above.
+            unsafe { sums.reshape() }
+        } else {
+            Fold::<
+                { Monoid::Sum },
+                Self::Output,
+                Along<A, Order<Lead, A, P>, Lead, m![1 # 8], Everywhere>,
+            >::on(Main, |x| x.narrow().square(), |sum| sum.pad())
+            .forward(device, input.view())
+        }
     }
 }
 
@@ -107,7 +123,16 @@ impl<'a, A: AxisName, X: M, C: M, S: M, Lead: M>
         device: &mut Device,
         input: &'a DmTensor<bf16, X, C, S, Pair<Lead, Symbol<A>>>,
     ) -> Self::Output {
-        square_compact::<A, _, _, _, _, _>(&mut device.main, input)
+        const {
+            assert!(A::SIZE > 0 && A::SIZE.is_multiple_of(8));
+            assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(8));
+        }
+        Fold::<{ Monoid::Sum }, Self::Output, Along<A, Parts<Lead, Symbol<A>>, Lead, Dense>>::on(
+            Main,
+            |x| x.narrow().square(),
+            |sum| sum.pad(),
+        )
+        .forward(device, input.view())
     }
 }
 
@@ -122,7 +147,16 @@ impl<'a, A: AxisName, P: Count, X: M, C: M, S: M, Lead: M>
         device: &mut Device,
         input: &'a DmTensor<bf16, X, C, S, Pair<Lead, Modulo<Symbol<A>, P>>>,
     ) -> Self::Output {
-        square_compact::<A, _, _, _, _, _>(&mut device.main, input)
+        const {
+            assert!(P::SIZE > 0 && P::SIZE.is_multiple_of(8));
+            assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(8));
+        }
+        Fold::<
+            { Monoid::Sum },
+            Self::Output,
+            Along<A, Parts<Lead, Modulo<Symbol<A>, P>>, Lead, Dense>,
+        >::on(Main, |x| x.narrow().square(), |sum| sum.pad())
+        .forward(device, input.view())
     }
 }
 
@@ -142,22 +176,9 @@ impl<'a, const DIVISOR: usize, const EPS: usize, X: M, C: M, S: M, E: M + 'stati
         let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
         let inv_div = const { 1.0_f32 / (DIVISOR as f32) };
         let eps = const { f32::from_bits(EPS as u32) };
-        let out: DmTensor<f32, X, C, S, FlatE<E>> = device
-            .main
-            .begin(flat)
-            .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ FlatE<E> } / 4], m![{ FlatE<E> } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inv_div)
-            .vector_fp_binary(FpBinaryOp::AddF, eps)
-            .vector_fp_unary(FpUnaryOp::Sqrt)
-            .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
-            .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .vector_final()
-            .commit_trim::<m![{ FlatE<E> } % 8]>()
-            .commit();
+        let out =
+            Map::<DmTensor<f32, X, C, S, FlatE<E>>>::on(Main, |x| x.mul(inv_div).add(eps).rsqrt())
+                .forward(device, flat);
         // SAFETY: inverse of the local flattening above.
         unsafe { out.reshape() }
     }
@@ -199,123 +220,22 @@ impl<
         let flat = unsafe { input.view().reshape::<X, C, SrcS, FlatE<E>>() };
         let inv_div = const { 1.0_f32 / (DIVISOR as f32) };
         let eps = const { f32::from_bits(EPS as u32) };
-        let widened = device
-            .main
-            .begin(flat)
-            .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ FlatE<E> } / 4], m![{ FlatE<E> } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inv_div)
-            .vector_fp_binary(FpBinaryOp::AddF, eps)
-            .vector_fp_unary(FpUnaryOp::Sqrt)
-            .vector_fp_div_with_mode(BinaryArgMode::Mode10, scale)
-            .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>();
+        type Eights<E> = Packets<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>;
         let out: DmTensor<f32, X, C, DstS, FlatE<E>> = if const { SrcS::MAP.eq(DstS::MAP) } {
-            let same: DmTensor<f32, X, C, SrcS, FlatE<E>> = widened
-                .vector_final()
-                .commit_trim::<m![{ FlatE<E> } % 8]>()
-                .commit();
+            let same = Map::<DmTensor<f32, X, C, SrcS, FlatE<E>>, Eights<E>>::on(Main, |x| {
+                x.narrow().mul(inv_div).add(eps).sqrt().rdiv(scale).widen()
+            })
+            .forward(device, flat);
             // SAFETY: SrcS and DstS are verified identical above.
             unsafe { same.reshape() }
         } else {
-            widened
-                .vector_inter_slice_reduce::<DstS, m![{ FlatE<E> } / 8]>(InterSliceReduceOpF32::Add)
-                .vector_final()
-                .commit_trim::<m![{ FlatE<E> } % 8]>()
-                .commit()
+            Fold::<{ Monoid::Sum }, DmTensor<f32, X, C, DstS, FlatE<E>>, Slices<Eights<E>>>::on(
+                Main,
+                |x| x.narrow().mul(inv_div).add(eps).sqrt().rdiv(scale).widen(),
+            )
+            .forward(device, flat)
         };
         // SAFETY: inverse of the local flattening above.
         unsafe { out.reshape() }
     }
-}
-
-fn square_pair<A: AxisName, X: M, C: M, S: M, Lead: M, K: M>(
-    main: &mut TuContext<{ Tu::Main }>,
-    input: &DmTensor<bf16, X, C, S, Pair<Lead, K>>,
-) -> DmTensor<f32, X, C, S, m![{ Lead }, 1 # 8]> {
-    const {
-        assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
-    }
-    main.begin(input.view())
-        .fetch::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Lead }, { K } / 4], m![{ K } % 4]>()
-        .vector_stash()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-        .vector_intra_slice_reduce::<A, Lead, m![1 # 4]>(IntraSliceReduceOpF32::Add)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit()
-}
-
-fn square_pair_reduce<
-    A: AxisName,
-    X: M,
-    C: M,
-    SrcS: ConstMapping,
-    DstS: ConstMapping,
-    Lead: M,
-    K: M,
->(
-    main: &mut TuContext<{ Tu::Main }>,
-    input: &DmTensor<bf16, X, C, SrcS, Pair<Lead, K>>,
-) -> DmTensor<f32, X, C, DstS, m![{ Lead }, 1 # 8]> {
-    const {
-        assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
-    }
-    let widened = main
-        .begin(input.view())
-        .fetch::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Lead }, { K } / 4], m![{ K } % 4]>()
-        .vector_stash()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-        .vector_intra_slice_reduce::<A, Lead, m![1 # 4]>(IntraSliceReduceOpF32::Add)
-        .vector_widen_pad::<m![1 # 8]>();
-    if const { SrcS::MAP.eq(DstS::MAP) } {
-        let same: DmTensor<f32, X, C, SrcS, m![{ Lead }, 1 # 8]> =
-            widened.vector_final().commit_trim::<m![1 # 8]>().commit();
-        // SAFETY: SrcS and DstS are verified identical above.
-        unsafe { same.reshape() }
-    } else {
-        widened
-            .vector_inter_slice_reduce::<DstS, Lead>(InterSliceReduceOpF32::Add)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit()
-    }
-}
-
-fn square_compact<A: AxisName, X: M, C: M, S: M, Lead: M, K: M>(
-    main: &mut TuContext<{ Tu::Main }>,
-    input: &DmTensor<bf16, X, C, S, Pair<Lead, K>>,
-) -> DmTensor<f32, X, C, S, Lead> {
-    const {
-        assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
-        assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(8));
-    }
-    main.begin(input.view())
-        .fetch::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Lead }, { K } / 4], m![{ K } % 4]>()
-        .vector_stash()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-        .vector_intra_slice_reduce::<A, Lead, m![1 # 4]>(IntraSliceReduceOpF32::Add)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .transpose::<m![{ Lead } / 2], m![{ Lead } % 2 # 8]>()
-        .commit_trim::<m![{ Lead } % 2]>()
-        .commit()
 }

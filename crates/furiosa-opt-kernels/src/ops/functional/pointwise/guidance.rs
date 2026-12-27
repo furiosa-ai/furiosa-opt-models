@@ -4,6 +4,8 @@
 use super::{Flat, Part, Window};
 use crate::Module;
 use crate::ops::functional::scalar;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, ZipWith};
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Borrow, marker::PhantomData};
 
@@ -82,54 +84,17 @@ impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
                     ]>(index)
                     .to_dm(&mut device.tdma)
                 });
-            let unconditional: Registers<Sample> = device
-                .sub
-                .begin(unconditional.view())
-                .fetch::<m![{Width<Sample>} % ({Segment<Sample>}) / 8], m![{Width<Sample>} % 8]>()
-                .collect::<m![{Width<Sample>} % ({Segment<Sample>}) / 8], m![{Width<Sample>} % 8]>()
-                .to_vrf();
+            let unconditional = Contramap::<Registers<Sample>, Direct<Sub>>::new()
+                .forward(&mut *device, unconditional.view());
             let scale: DmTensor<f32, m![1], m![1 # 2], Slices<Sample>, m![1 # 8]> =
                 scale.borrow().to_dm(&mut device.tdma);
             let scale = scalar::register(device, &scale);
-            let output: Rows<Sample> = device
-                .main
-                .begin(conditional.view())
-                .fetch::<m![{Width<Sample>} % ({Segment<Sample>}) / 8], m![{Width<Sample>} % 8]>()
-                .collect::<m![{Width<Sample>} % ({Segment<Sample>}) / 8], m![{Width<Sample>} % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<
-                    m![{Width<Sample>} % ({Segment<Sample>}) / 4],
-                    m![{Width<Sample>} % 4],
-                >()
-                .vector_fp_binary(FpBinaryOp::SubF, &unconditional)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale)
-                .vector_widen_concat::<
-                    m![{Width<Sample>} % ({Segment<Sample>}) / 8],
-                    m![{Width<Sample>} % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{Width<Sample>} % 8]>()
-                .commit();
-            let output: Rows<Sample> = device
-                .main
-                .begin(output.view())
-                .fetch::<m![{Width<Sample>} % ({Segment<Sample>}) / 8], m![{Width<Sample>} % 8]>()
-                .collect::<m![{Width<Sample>} % ({Segment<Sample>}) / 8], m![{Width<Sample>} % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<
-                    m![{Width<Sample>} % ({Segment<Sample>}) / 4],
-                    m![{Width<Sample>} % 4],
-                >()
-                .vector_fp_binary(FpBinaryOp::AddF, &unconditional)
-                .vector_widen_concat::<
-                    m![{Width<Sample>} % ({Segment<Sample>}) / 8],
-                    m![{Width<Sample>} % 8],
-                >()
-                .vector_final()
-                .commit_trim::<m![{Width<Sample>} % 8]>()
-                .commit();
+            let output = ZipWith::<Rows<Sample>>::on(Main, |x, (unconditional, scale)| {
+                x.sub(unconditional).mul(scale)
+            })
+            .forward(&mut *device, (conditional.view(), (&unconditional, &scale)));
+            let output = ZipWith::<Rows<Sample>>::on(Main, |x, unconditional| x.add(unconditional))
+                .forward(&mut *device, (output.view(), &unconditional));
             output.view().to_hbm_view(
                 &mut device.tdma,
                 result

@@ -1,7 +1,9 @@
 //! Per-chip FP32 sums of a pointwise module's results, with its element-type rounding preserved.
 
-use super::{Extent, Flat, Float, Rows, Segment, Width, Window};
+use super::{Elements, Extent, Flat, Float, Rows, Width, Window};
 use crate::Module;
+use crate::ops::method::Main;
+use crate::ops::primitives::{Along, Everywhere, Fold, InOrder, Monoid, Packets};
 use furiosa_opt_std::prelude::*;
 
 /// Sum every element produced by `F`, independently on each chip.
@@ -152,21 +154,12 @@ pub(super) trait Windowed<S: M + 'static, G: M + 'static = S>: Sized {
         for index in 0..active {
             let tiles = self.land(device, index);
             let tile = formula(&mut *device, &tiles);
-            let sum: LocalTotal<Chips> = device
-                .main
-                .begin(tile.view())
-                .fetch::<m![{ Width<G> } % ({ Segment<G> }) / 8], m![{ Width<G> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Width<G> } % ({ Segment<G> }) / 8], m![{ Width<G> } % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![{ Width<G> } % ({ Segment<G> }) / 4], m![{ Width<G> } % 4]>()
-                .vector_intra_slice_reduce::<Flat<G>, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_inter_slice_reduce::<m![1 # 256], m![1]>(InterSliceReduceOpF32::Add)
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
+            let sum = Fold::<
+                { Monoid::Sum },
+                LocalTotal<Chips>,
+                Along<Flat<G>, InOrder<D, Elements<G>>, m![1], m![1 # 8], Everywhere>,
+            >::on(Main, |x| x.narrow(), |sum| sum.pad())
+            .forward(&mut *device, tile.view());
             sum.view().to_hbm_view(
                 &mut device.tdma,
                 sums.view_mut().tile::<Index<S, G>, 1, m![
@@ -182,19 +175,12 @@ pub(super) trait Windowed<S: M + 'static, G: M + 'static = S>: Sized {
             m![1 # 256],
             m![{ Width<S> } / ({ Extent<G> }), 1 # 8],
         > = sums.to_dm(&mut device.tdma);
-        let total: LocalTotal<Chips> = device
-            .main
-            .begin(sums.view())
-            .fetch::<Index<S, G>, m![1 # 8]>()
-            .collect::<Index<S, G>, m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_intra_slice_reduce::<Flat<S>, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let total = Fold::<
+            { Monoid::Sum },
+            LocalTotal<Chips>,
+            Along<Flat<S>, Packets<Index<S, G>, m![1 # 8]>, m![1]>,
+        >::on(Main, |x| x.first(), |sum| sum.pad())
+        .forward(&mut *device, sums.view());
         total.to_hbm(&mut device.tdma)
     }
 }

@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::method::{Direct, Sub};
-use crate::ops::primitives::Contramap;
+use crate::ops::primitives::{Contramap, Ordered, Packets};
 
 use super::super::{Chunk, Cluster, FeatureSlices};
 use crate::tensor::form::Weight;
@@ -65,13 +65,10 @@ impl<Width: AxisName, Chips: M, C: M, S: M> IntraGain<Width, Chips, C, S>
     for DmTensor<bf16, Chips, C, S, m![Width]>
 {
     fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width]> {
-        device
-            .sub
-            .begin(self.view())
-            .fetch::<m![Width / 16], m![Width % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Width / 8], m![Width % 8]>()
-            .to_vrf()
+        type Eights<Width> =
+            Packets<m![Width / 8], m![Width % 8], m![Width % 8], m![Width / 16], m![Width % 16]>;
+        Contramap::<VrfTensor<_, _, _, _, _>, Ordered<Eights<Width>, Sub>>::new()
+            .forward(device, self.view())
     }
 }
 

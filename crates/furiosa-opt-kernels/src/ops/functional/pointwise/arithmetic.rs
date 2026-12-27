@@ -2,14 +2,15 @@
 //! DM/VRF `Divide` and shared binary FP32 kernels.
 
 use super::Float;
-use super::add::{Add, Term};
+use super::add::Add;
 use super::prefix::windows;
 use super::subtract::Subtract;
 use super::sum::Windowed;
 use crate::Module;
-use crate::ops::functional::vector::Zip;
-use crate::ops::method::{Direct, Main, Sub, Target};
-use crate::ops::primitives::innermost_divisible;
+use crate::ops::method::{Direct, Target, TensorUnit};
+use crate::ops::primitives::{
+    Contramap, Interleave, Map, Ordered, Packets, ZipWith, innermost_divisible,
+};
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::map::ConstMapping;
 use furiosa_opt_std::prelude::*;
@@ -18,9 +19,11 @@ use furiosa_opt_std::prelude::*;
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Divide;
 
-impl<'a, 'b, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static>
+impl<'a, 'b, const T: Tu, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static, Unit>
     Module<(&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>)>
-    for Target<Divide, DmTensor<DstD, X, C, S, E>, Direct<Main>>
+    for Target<Divide, DmTensor<DstD, X, C, S, E>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<DstD, X, C, S, E>;
 
@@ -29,28 +32,15 @@ impl<'a, 'b, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static>
         device: &mut Device,
         (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>),
     ) -> Self::Output {
-        fp_dm_as(&mut device.main, lhs, rhs, FpBinaryOp::DivF)
+        streamed::<{ Op::Divide }, T, Unit, _, _, _, _, _, _>(device, lhs, rhs)
     }
 }
 
-impl<'a, 'b, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static>
-    Module<(&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>)>
-    for Target<Divide, DmTensor<DstD, X, C, S, E>, Direct<Sub>>
-{
-    type Output = DmTensor<DstD, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>),
-    ) -> Self::Output {
-        fp_dm_as(&mut device.sub, lhs, rhs, FpBinaryOp::DivF)
-    }
-}
-
-impl<'a, 'b, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static, Y: M>
+impl<'a, 'b, const T: Tu, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static, Y: M, Unit>
     Module<(&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>)>
-    for Target<Divide, DmTensor<DstD, X, C, S, E>, Direct<Main>>
+    for Target<Divide, DmTensor<DstD, X, C, S, E>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<DstD, X, C, S, E>;
 
@@ -59,28 +49,19 @@ impl<'a, 'b, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static, Y: M>
         device: &mut Device,
         (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>),
     ) -> Self::Output {
-        div_vrf(&mut device.main, lhs.view(), rhs)
+        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
+        Map::<Self::Output, Packets<m![{ E } / 8], m![{ E } % 8]>>::on(Unit::default(), |x| {
+            x.narrow().div(rhs).widen()
+        })
+        .forward(device, lhs.view())
     }
 }
 
-impl<'a, 'b, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static, Y: M>
-    Module<(&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>)>
-    for Target<Divide, DmTensor<DstD, X, C, S, E>, Direct<Sub>>
-{
-    type Output = DmTensor<DstD, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>),
-    ) -> Self::Output {
-        div_vrf(&mut device.sub, lhs.view(), rhs)
-    }
-}
-
+/// The padding of a row's columns is not read.
 impl<
     'a,
     'b,
+    const T: Tu,
     D: Float,
     DstD: Float,
     X: M,
@@ -91,11 +72,14 @@ impl<
     Pad: Count + 'static,
     const KIND: PaddingKind,
     Y: M,
+    Unit,
 >
     Module<(
         DmTensorView<'a, D, X, C, S, Pair<RowE, Padding<ColE, Pad, KIND>>>,
         &'b VrfTensor<f32, X, C, S, Y>,
-    )> for Target<Divide, DmTensor<DstD, X, C, S, Pair<RowE, ColE>>, Direct<Main>>
+    )> for Target<Divide, DmTensor<DstD, X, C, S, Pair<RowE, ColE>>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<DstD, X, C, S, Pair<RowE, ColE>>;
 
@@ -107,40 +91,12 @@ impl<
             &'b VrfTensor<f32, X, C, S, Y>,
         ),
     ) -> Self::Output {
-        div_padded_vrf(&mut device.main, lhs, rhs)
-    }
-}
-
-impl<
-    'a,
-    'b,
-    D: Float,
-    DstD: Float,
-    X: M,
-    C: M,
-    S: M,
-    RowE: M + 'static,
-    ColE: M + 'static,
-    Pad: Count + 'static,
-    const KIND: PaddingKind,
-    Y: M,
->
-    Module<(
-        DmTensorView<'a, D, X, C, S, Pair<RowE, Padding<ColE, Pad, KIND>>>,
-        &'b VrfTensor<f32, X, C, S, Y>,
-    )> for Target<Divide, DmTensor<DstD, X, C, S, Pair<RowE, ColE>>, Direct<Sub>>
-{
-    type Output = DmTensor<DstD, X, C, S, Pair<RowE, ColE>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            DmTensorView<'a, D, X, C, S, Pair<RowE, Padding<ColE, Pad, KIND>>>,
-            &'b VrfTensor<f32, X, C, S, Y>,
-        ),
-    ) -> Self::Output {
-        div_padded_vrf(&mut device.sub, lhs, rhs)
+        const { assert!(ColE::SIZE > 0 && ColE::SIZE.is_multiple_of(8)) };
+        Map::<Self::Output, Packets<m![{ RowE }, { ColE } / 8], m![{ ColE } % 8]>>::on(
+            Unit::default(),
+            |x| x.narrow().div(rhs).widen(),
+        )
+        .forward(device, lhs)
     }
 }
 
@@ -166,16 +122,21 @@ impl<'a, 'b, 'c, D: Float, X: M, C: M, S: M, E: ConstMapping + 'static, Y: M>
             &'c DmTensor<D, X, C, S, E>,
         ),
     ) -> Self::Output {
-        scale_add(&mut device.main, a, scale, b)
+        Target::<Self, Self::Output>::default().forward(device, (a, scale, b))
     }
 }
 
-impl<'a, 'b, 'c, InD: Float, DstD: Float, X: M, C: M, S: M, E: ConstMapping + 'static, Y: M>
+impl<'a, 'b, 'c, const T: Tu, InD, DstD, X: M, C: M, S: M, E, Y: M, Unit>
     Module<(
         &'a DmTensor<InD, X, C, S, E>,
         &'b VrfTensor<f32, X, C, S, Y>,
         &'c DmTensor<InD, X, C, S, E>,
-    )> for Target<ScaleAdd, DmTensor<DstD, X, C, S, E>, Direct<Main>>
+    )> for Target<ScaleAdd, DmTensor<DstD, X, C, S, E>, Direct<Unit>>
+where
+    InD: Float,
+    DstD: Float,
+    E: ConstMapping + 'static,
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = DmTensor<DstD, X, C, S, E>;
 
@@ -188,29 +149,26 @@ impl<'a, 'b, 'c, InD: Float, DstD: Float, X: M, C: M, S: M, E: ConstMapping + 's
             &'c DmTensor<InD, X, C, S, E>,
         ),
     ) -> Self::Output {
-        scale_add(&mut device.main, a, scale, b)
-    }
-}
-
-impl<'a, 'b, 'c, InD: Float, DstD: Float, X: M, C: M, S: M, E: ConstMapping + 'static, Y: M>
-    Module<(
-        &'a DmTensor<InD, X, C, S, E>,
-        &'b VrfTensor<f32, X, C, S, Y>,
-        &'c DmTensor<InD, X, C, S, E>,
-    )> for Target<ScaleAdd, DmTensor<DstD, X, C, S, E>, Direct<Sub>>
-{
-    type Output = DmTensor<DstD, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (a, scale, b): (
-            &'a DmTensor<InD, X, C, S, E>,
-            &'b VrfTensor<f32, X, C, S, Y>,
-            &'c DmTensor<InD, X, C, S, E>,
-        ),
-    ) -> Self::Output {
-        scale_add(&mut device.sub, a, scale, b)
+        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
+        let (unit, terms) = (Unit::default(), (a.view(), b.view(), scale));
+        if const { InD::BITS == 16 && innermost_divisible(E::MAP, 64) } {
+            ZipWith::<Self::Output, Interleave<m![{ E } / 64], m![{ E } % 64 / 16], 16>>::on(
+                unit,
+                |pair, scale| pair.mul(scale, ()).zip_add(),
+            )
+            .forward(device, terms)
+        } else if const { InD::BITS == 16 && innermost_divisible(E::MAP, 16) } {
+            ZipWith::<Self::Output, Interleave<m![{ E } / 16], m![1], 16>>::on(
+                unit,
+                |pair, scale| pair.mul(scale, ()).zip_add(),
+            )
+            .forward(device, terms)
+        } else {
+            ZipWith::<Self::Output, Interleave<m![{ E } / 8]>>::on(unit, |pair, scale| {
+                pair.mul(scale, ()).zip_add()
+            })
+            .forward(device, terms)
+        }
     }
 }
 
@@ -256,177 +214,102 @@ impl<D: super::Float, R: AxisName, W: AxisName, C: M, B: AxisName>
     }
 }
 
-pub(super) fn fp_dm<const T: Tu, D: Float, X: M, C: M, S: M, E: M + 'static>(
-    tu: &mut TuContext<T>,
-    lhs: &DmTensor<D, X, C, S, E>,
-    rhs: &DmTensor<D, X, C, S, E>,
-    op: FpBinaryOp,
-) -> DmTensor<f32, X, C, S, E> {
-    fp_dm_as(tu, lhs, rhs, op)
+/// An operator of two FP32 values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, core::marker::ConstParamTy)]
+pub(super) enum Op {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
 }
 
-fn fp_dm_as<const T: Tu, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static>(
-    tu: &mut TuContext<T>,
-    lhs: &DmTensor<D, X, C, S, E>,
-    rhs: &DmTensor<D, X, C, S, E>,
-    op: FpBinaryOp,
-) -> DmTensor<DstD, X, C, S, E> {
-    const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-    let stream = tu
-        .begin_interleaved::<Term, _, _, _, _, _>(lhs.view(), rhs.view())
-        .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
-        .vector_init()
-        .vector_zip::<Term, m![{ E } / 8], m![{ E } / 4], m![{ E } % 4]>(op)
-        .vector_final();
-    DstD::commit(stream)
-}
-
-fn div_vrf<const T: Tu, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static, Y: M>(
-    tu: &mut TuContext<T>,
-    lhs: DmTensorView<'_, D, X, C, S, E>,
-    rhs: &VrfTensor<f32, X, C, S, Y>,
-) -> DmTensor<DstD, X, C, S, E> {
-    const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-    let stream = tu
-        .begin(lhs)
-        .fetch::<m![{ E } / 8], m![{ E } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ E } / 8], m![{ E } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ E } / 4], m![{ E } % 4]>()
-        .vector_fp_div(rhs)
-        .vector_widen_concat::<m![{ E } / 8], m![{ E } % 8]>()
-        .vector_final();
-    DstD::commit(stream)
-}
-
-fn div_padded_vrf<
+/// `OP` of two tensors that both stream from data memory.
+pub(super) fn streamed<
+    const OP: Op,
     const T: Tu,
+    Unit,
     D: Float,
     DstD: Float,
     X: M,
     C: M,
     S: M,
-    RowE: M + 'static,
-    ColE: M + 'static,
-    Pad: Count + 'static,
-    const KIND: PaddingKind,
-    Y: M,
+    E: M + 'static,
 >(
-    tu: &mut TuContext<T>,
-    lhs: DmTensorView<'_, D, X, C, S, Pair<RowE, Padding<ColE, Pad, KIND>>>,
-    rhs: &VrfTensor<f32, X, C, S, Y>,
-) -> DmTensor<DstD, X, C, S, Pair<RowE, ColE>> {
-    const { assert!(ColE::SIZE > 0 && ColE::SIZE.is_multiple_of(8)) };
-    let stream = tu
-        .begin(lhs)
-        .fetch::<m![{ RowE }, { ColE } / 8], m![{ ColE } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ RowE }, { ColE } / 8], m![{ ColE } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ RowE }, { ColE } / 4], m![{ ColE } % 4]>()
-        .vector_fp_div(rhs)
-        .vector_widen_concat::<m![{ RowE }, { ColE } / 8], m![{ ColE } % 8]>()
-        .vector_final();
-    DstD::commit(stream)
-}
-
-pub(super) fn widen<const T: Tu, X: M, C: M, S: M, E: M + 'static>(
-    tu: &mut TuContext<T>,
-    src: &DmTensor<bf16, X, C, S, E>,
-) -> DmTensor<f32, X, C, S, E> {
-    tu.begin(src.view())
-        .fetch::<m![{ E } / 8], m![{ E } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ E } / 8], m![{ E } % 8]>()
-        .commit_trim::<m![{ E } % 8]>()
-        .commit()
-}
-
-pub(super) fn fp_vrf<const T: Tu, D: Float, X: M, C: M, S: M, E: M + 'static, Y: M>(
-    tu: &mut TuContext<T>,
+    device: &mut Device,
     lhs: &DmTensor<D, X, C, S, E>,
-    rhs: &VrfTensor<f32, X, C, S, Y>,
-    op: FpBinaryOp,
-) -> DmTensor<f32, X, C, S, E> {
+    rhs: &DmTensor<D, X, C, S, E>,
+) -> DmTensor<DstD, X, C, S, E>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
+{
     const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-    tu.begin(lhs.view())
-        .fetch::<m![{ E } / 8], m![{ E } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ E } / 8], m![{ E } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ E } / 4], m![{ E } % 4]>()
-        .vector_fp_binary(op, rhs)
-        .vector_widen_concat::<m![{ E } / 8], m![{ E } % 8]>()
-        .vector_final()
-        .commit_trim::<m![{ E } % 8]>()
-        .commit()
+    ZipWith::<DmTensor<DstD, X, C, S, E>, Interleave<m![{ E } / 8]>>::eights(
+        Unit::default(),
+        |pair, ()| {
+            let pair = pair.narrow();
+            match OP {
+                Op::Add => pair.zip_add(),
+                Op::Subtract => pair.zip_sub(),
+                Op::Multiply => pair.zip_mul(),
+                Op::Divide => pair.zip_div(),
+            }
+            .widen()
+        },
+    )
+    .forward(device, (lhs.view(), rhs.view(), ()))
 }
 
-fn scale_add<
+/// `OP` of a tensor in data memory and one in registers.
+pub(super) fn held<
+    const OP: Op,
     const T: Tu,
-    InD: Float,
-    DstD: Float,
+    Unit,
+    D: Float,
     X: M,
     C: M,
     S: M,
-    E: ConstMapping + 'static,
+    E: M + 'static,
     Y: M,
 >(
-    tu: &mut TuContext<T>,
-    a: &DmTensor<InD, X, C, S, E>,
-    scale: &VrfTensor<f32, X, C, S, Y>,
-    b: &DmTensor<InD, X, C, S, E>,
-) -> DmTensor<DstD, X, C, S, E> {
+    device: &mut Device,
+    lhs: &DmTensor<D, X, C, S, E>,
+    rhs: &VrfTensor<f32, X, C, S, Y>,
+) -> DmTensor<f32, X, C, S, E>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
+{
     const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-    if const { InD::BITS == 16 && innermost_divisible(E::MAP, 64) } {
-        let stream = tu
-            .begin_interleaved::<Term, _, _, _, _, _>(a.view(), b.view())
-            .fetch::<m![{ E } / 64, Term, { E } % 64 / 16], m![{ E } % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ E } / 64, Term, { E } % 64 / 8], m![{ E } % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Term, m![{ E } / 64, { E } % 64 / 8]>()
-            .vector_narrow_split::<m![{ E } / 64, { E } % 64 / 4], m![{ E } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale, ())
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<m![{ E } / 64, { E } % 64 / 8], m![{ E } % 8]>()
-            .vector_final();
-        DstD::commit(stream)
-    } else if const { InD::BITS == 16 && innermost_divisible(E::MAP, 16) } {
-        let stream = tu
-            .begin_interleaved::<Term, _, _, _, _, _>(a.view(), b.view())
-            .fetch::<m![{ E } / 16, Term], m![{ E } % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ E } / 16, Term, { E } % 16 / 8], m![{ E } % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Term, m![{ E } / 16, { E } % 16 / 8]>()
-            .vector_narrow_split::<m![{ E } / 16, { E } % 16 / 4], m![{ E } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale, ())
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<m![{ E } / 16, { E } % 16 / 8], m![{ E } % 8]>()
-            .vector_final();
-        DstD::commit(stream)
-    } else {
-        let stream = tu
-            .begin_interleaved::<Term, _, _, _, _, _>(a.view(), b.view())
-            .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Term, m![{ E } / 8]>()
-            .vector_narrow_split::<m![{ E } / 4], m![{ E } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale, ())
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<m![{ E } / 8], m![{ E } % 8]>()
-            .vector_final();
-        DstD::commit(stream)
-    }
+    const {
+        assert!(
+            !matches!(OP, Op::Divide),
+            "`Divide` divides by registers itself"
+        )
+    };
+    Map::<DmTensor<f32, X, C, S, E>, Packets<m![{ E } / 8], m![{ E } % 8]>>::on(
+        Unit::default(),
+        |x| {
+            let x = x.narrow();
+            match OP {
+                Op::Add => x.add(rhs),
+                Op::Subtract => x.sub(rhs),
+                Op::Multiply | Op::Divide => x.mul(rhs),
+            }
+            .widen()
+        },
+    )
+    .forward(device, lhs.view())
+}
+
+/// `src` in FP32, past no stage of the vector engine.
+pub(super) fn widen<const T: Tu, Unit, X: M, C: M, S: M, E: M>(
+    device: &mut Device,
+    src: &DmTensor<bf16, X, C, S, E>,
+) -> DmTensor<f32, X, C, S, E>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
+{
+    Contramap::<_, Ordered<Packets<m![{ E } / 8], m![{ E } % 8]>, Unit>>::new()
+        .forward(device, src.view())
 }
 
 #[cfg(test)]

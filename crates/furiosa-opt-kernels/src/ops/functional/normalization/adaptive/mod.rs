@@ -6,7 +6,9 @@
 
 use crate::Module;
 use crate::ops::functional::index::packed::{Packed, Rows, Table};
-use crate::ops::functional::normalization::{Lanes, Root, Scale, Squares};
+use crate::ops::functional::normalization::rms_norm::share;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Packets};
 use crate::tensor::form::Weight;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -36,13 +38,8 @@ pub(crate) type Tile<D, W, X = m![1]> = DmTensor<D, X, Half, Slices<W>, m![Strip
 pub(crate) type Feature<D, W, X = m![1]> = DmTensor<D, X, Half, Slices<W>, m![W % 128]>;
 pub(crate) type Operand<W, X = m![1]> = VrfTensor<f32, X, Half, Slices<W>, m![W % 128]>;
 type RowOperand<W, X = m![1]> = VrfTensor<f32, X, Half, Slices<W>, m![Strip % 8, 1 # 8]>;
-/// How a tile's rows move through a norm's passes.
-type StripLanes<W> = Lanes<
-    m![Strip % 8, W % 128 / 8],
-    m![W % 8],
-    m![Strip % 8, W % 128 / 8, W % 8 / 4 % 2],
-    m![W % 4],
->;
+/// A slice's rows of a tile, eight features at a time.
+type Eights<W> = Packets<m![Strip % 8, W % 128 / 8], m![W % 8]>;
 
 impl<R: AxisName> Strips<R> {
     pub(crate) const fn new() -> Self {
@@ -81,13 +78,7 @@ impl<Width: AxisName, const EPSILON: usize, X: M, T> Module<&Feature<bf16, Width
     type Output = Operand<Width, X>;
 
     fn forward(&self, device: &mut Device, in_dm: &Feature<bf16, Width, X>) -> Self::Output {
-        device
-            .sub
-            .begin(in_dm.view())
-            .fetch::<m![Width % 128 / 8], m![Width % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Width % 128 / 8], m![Width % 8]>()
-            .to_vrf()
+        Contramap::<Self::Output, Direct<Sub>>::new().forward(device, in_dm.view())
     }
 }
 
@@ -179,19 +170,11 @@ where
         let weight: Feature<bf16, Width, X> = self.weight.tensor().view().to_dm(&mut device.tdma);
         let weight = self.forward(&mut *device, &weight);
         let scale: Feature<bf16, Width, X> = scale.view().to_dm(&mut device.tdma);
-        let gain: Operand<Width, X> = device
-            .main
-            .begin(scale.view())
-            .fetch::<m![Width % 128 / 8], m![Width % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Width % 128 / 8], m![Width % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Width % 128 / 8, Width % 8 / 4 % 2], m![Width % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
-            .vector_widen_concat::<m![Width % 128 / 8], m![Width % 8]>()
-            .vector_final()
-            .to_vrf(&mut device.sub);
+        type Features<W> = Packets<m![W % 128 / 8], m![W % 8]>;
+        let gain = Map::<Operand<Width, X>, Features<Width>>::from_main(|x| {
+            x.narrow().add(1.0_f32).widen()
+        })
+        .forward(&mut *device, scale.view());
         let shift: Feature<bf16, Width, X> = shift.view().to_dm(&mut device.tdma);
         let shift = self.forward(&mut *device, &shift);
         let mut output = HbmTensor::new();
@@ -205,53 +188,36 @@ where
                     .to_dm(&mut device.tdma)
             };
             let inverse: RowOperand<Width, X> = {
-                let variance: DmTensor<f32, X, Half, m![Strip % 32 / 8, 64], m![Strip % 8, 1 # 8]> =
-                    Squares::<
-                        StripLanes<Width>,
-                        Width,
-                        m![Strip % 8],
-                        m![Width / 128],
-                        EPSILON,
-                    >::of(
-                        &mut device.main,
-                        rows.view(),
-                    )
-                    .vector_inter_slice_reduce::<m![Strip % 32 / 8, 64], m![Strip % 8]>(
-                        InterSliceReduceOpF32::Add,
-                    )
-                    .vector_final()
-                    .commit_trim::<m![1 # 8]>()
-                    .commit();
+                let variance = Fold::<
+                    { Monoid::Sum },
+                    DmTensor<f32, X, Half, m![Strip % 32 / 8, 64], m![Strip % 8, 1 # 8]>,
+                    Along<Width, Eights<Width>, m![Strip % 8], m![1 # 8], Everywhere>,
+                >::on(
+                    Main,
+                    |x| x.narrow().square(),
+                    |sum| {
+                        sum.div(const { Width::SIZE as f32 })
+                            .pad()
+                            .plus(const { share::<EPSILON>(<m![Width / 128] as M>::SIZE) })
+                    },
+                )
+                .forward(&mut *device, rows.view());
                 // SAFETY: every slice holds the same row statistic; each row keeps its address.
                 let variance: DmTensor<f32, X, Half, Slices<Width>, m![Strip % 8, 1 # 8]> =
                     unsafe { variance.reshape() };
-                Root::<m![Strip % 8], m![1 # 8]>::of(&mut device.sub, variance.view(), |square| {
-                    square
+                Map::<RowOperand<Width, X>, Packets<m![Strip % 8], m![1 # 8]>>::on(Sub, |square| {
+                    square.first().rsqrt().pad()
                 })
-                .to_vrf()
+                .forward(&mut *device, variance.view())
             };
-            let normalized: Tile<bf16, Width, X> =
-                Scale::<StripLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
-                    .commit();
-            let modulated: Tile<bf16, Width, X> = device
-                .main
-                .begin(normalized.view())
-                .fetch::<m![Strip % 8, Width % 128 / 8], m![Width % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![Strip % 8, Width % 128 / 8], m![Width % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<
-                    m![Strip % 8, Width % 128 / 8, Width % 8 / 4 % 2],
-                    m![Width % 4],
-                >()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &gain)
-                .vector_fp_binary(FpBinaryOp::AddF, &shift)
-                .vector_widen_concat::<m![Strip % 8, Width % 128 / 8], m![Width % 8]>()
-                .vector_final()
-                .cast::<bf16, m![Width % 8 # 16]>()
-                .commit_trim::<m![Width % 8]>()
-                .commit();
+            let normalized = Map::<Tile<bf16, Width, X>, Eights<Width>>::on(Main, |x| {
+                x.narrow().mul(&inverse).mul1(&weight).widen()
+            })
+            .forward(&mut *device, rows.view());
+            let modulated = Map::<Tile<bf16, Width, X>, Eights<Width>>::on(Main, |x| {
+                x.narrow().mul(&gain).add(&shift).widen()
+            })
+            .forward(&mut *device, normalized.view());
             Strips::<R>::new().forward(&mut *device, (&modulated, &mut output, tile));
         }
         output
