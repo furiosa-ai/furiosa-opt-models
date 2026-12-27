@@ -16,6 +16,7 @@ from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import (
     CONTRACTS,
     Refused,
+    RefusedRequest,
     adapters,
     decoder_options,
     encoder_options,
@@ -225,11 +226,11 @@ class FuriosaPlatform(Platform):
         from furiosa_opt_vllm.generation import greedy
 
         if isinstance(params, SamplingParams) and not greedy(params):
-            raise Refused(
+            raise RefusedRequest(
                 "sampling_params", "serves only greedy decoding, without logprobs or logit changes"
             )
         if processed_inputs["type"] == "embeds":
-            raise Refused("prompt_embeds", "takes token IDs, not prompt embeddings")
+            raise RefusedRequest("prompt_embeds", "takes token IDs, not prompt embeddings")
 
 
 def recurrent_state(model: ModelConfig, cache: CacheConfig) -> None:

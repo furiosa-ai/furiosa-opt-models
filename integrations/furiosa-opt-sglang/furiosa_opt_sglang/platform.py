@@ -105,6 +105,34 @@ class Requested(Served):
     decode_attention_backend: Literal["torch_native"] | None = Field(
         description="runs attention in the engine; omit --decode-attention-backend"
     )
+    model_impl: Literal["auto", "sglang"] = Field(
+        description="runs the engine's model implementation; omit --model-impl"
+    )
+    cpu_offload_gb: Unset = Field(
+        description="keeps every weight on the device; omit --cpu-offload-gb"
+    )
+    offload_group_size: Literal[-1] = Field(
+        description="keeps every weight on the device; omit --offload-group-size"
+    )
+    kt_weight_path: Unset = Field(
+        description="runs every expert in the engine; omit --kt-weight-path"
+    )
+    modelopt_quant: Unset = Field(
+        description="quantizes no checkpoint at load; omit --modelopt-quant"
+    )
+    enable_fp32_lm_head: Unset = Field(
+        description="runs the head in the engine; omit --enable-fp32-lm-head"
+    )
+    enable_torch_compile: Unset = Field(
+        description="runs a model compiled ahead of time; omit --enable-torch-compile"
+    )
+    enable_two_batch_overlap: Unset = Field(
+        description="runs one batch at a time; omit --enable-two-batch-overlap"
+    )
+    enable_pdmux: Unset = Field(
+        description="does not multiplex prefill and decode streams; omit --enable-pdmux"
+    )
+    uno_lora_path: Unset = Field(description="serves no draft adapter; omit --uno-lora-path")
 
 
 LORA: Final = "serves no LoRA adapter; omit --enable-lora and --lora-paths"
@@ -544,7 +572,10 @@ class Platform(SRTPlatform):
             _ = Recurrent.parse(server_args)
         if resolved.enable_hierarchical_cache:
             _ = Hierarchical.parse(server_args)
-        server_args.page_size = 1 if state else 16
+        page_size = 1 if state else 16
+        if raw.get("page_size") not in (None, page_size):
+            raise Refused("page_size", f"caches {page_size}-token pages for this model")
+        server_args.page_size = page_size
         # A generation step returns before the device ends it; recurrent state, embeddings and
         # verified drafts are read back within the step, so overlapping only delays their results.
         server_args.disable_overlap_schedule = (
