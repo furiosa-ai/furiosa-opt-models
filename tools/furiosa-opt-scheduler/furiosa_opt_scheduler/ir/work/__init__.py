@@ -92,6 +92,9 @@ class Ve:
     axes: tuple[str, ...] = field(default=(), compare=False)
     commit_bytes: int = 0
     fetch_bytes: int = 0
+    interleaved_owner: bool = False
+    run: int | None = None
+    scale_lines: int | None = 0
 
     @property
     def engine(self) -> Engine:

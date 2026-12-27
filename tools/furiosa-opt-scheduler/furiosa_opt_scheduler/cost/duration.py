@@ -60,14 +60,26 @@ class Pricing:
         ve, tol = chip.cluster.pe.tu.ve, chip.clock_tolerance
         passes = max(1, (item.vrf_slots + ve.vrf_slots - 1) // ve.vrf_slots)
         inter = ve.inter_slice_overhead.interval if item.inter_slice else Interval.ZERO
+        oh = ve.reduction_latency * passes + inter
+        sl_ops = item.slice_ops or math.ceil(item.ops / chip.slices)
+        packets = (sl_ops + ve.ways - 1) // ve.ways
+        core = Rate(chip.core_clock, tol, chip.core_clock)
+        if item.run is not None:
+            period = ve.period(item.run, item.scale_lines) if item.scale_lines is not None else None
+            if period and item.unit is work.ComputeUnit.MAIN and not packets % item.run:
+                return (packets // item.run * period) / core + oh
+        elif item.inter_slice:
+            cycles = 2 if item.interleaved_owner else 4
+            return packets * (8 if item.unit is work.ComputeUnit.SUB else cycles) / core + oh
+        elif item.unit is work.ComputeUnit.MAIN and item.dtype in (Scalar.BF16, Scalar.F32):
+            return packets * 4 / core + oh
         if item.slice_ops is None and item.sfu_ops == 0 and item.reduce_stages == 0:
             peak = chip.slices * ve.ways_for(item.dtype.bits) * clk
             return item.ops / Rate(peak, tol, peak) + ve.reduction_latency * passes + inter
-        sl_ops = item.slice_ops if item.slice_ops is not None else max(1, item.ops // chip.slices)
         sr, sf = ve.ways_for(item.dtype.bits) * clk, ve.sfu_ops_per_cycle * clk
         rr = ve.reduce_ops_per_cycle * clk
         stages = max(1, item.linear_stages)
-        comp, oh = (sl_ops * stages) / Rate(sr, tol, sr), ve.reduction_latency * passes + inter
+        comp = (sl_ops * stages) / Rate(sr, tol, sr)
         if item.sfu_ops > 0:
             comp = comp.max((sl_ops * item.sfu_ops) / Rate(sf, 0.05, sf))
             oh = oh + ve.sfu_overhead * item.sfu_ops
@@ -209,7 +221,9 @@ class Pricing:
                 sram = chip.cluster.pe.sram
                 compute = self.ve(item)
                 sub = item.unit is work.ComputeUnit.SUB
-                if item.fetch_bytes:
+                if item.fetch_bytes and not (
+                    item.inter_slice and item.interleaved_owner and not sub
+                ):
                     packet = chip.cluster.switch.packet_bytes
                     volume = ((item.fetch_bytes + packet - 1) // packet) * packet
                     rate = (sram.sub_fetch if sub else sram.main_fetch) * chip.core_clock

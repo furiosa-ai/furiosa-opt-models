@@ -128,6 +128,12 @@ class Ve:
         """Returns per-slice SIMD lane count for element bit-width `elem_bits`."""
         return self.fp_ways if elem_bits >= 32 else self.ways
 
+    @staticmethod
+    def period(run: int, scale_lines: int) -> int | None:
+        if run < 1 or run == 3 or scale_lines < 0 or run + scale_lines > 32:
+            return None
+        return 20 if run == 1 else 26 if run == 2 else 8 * run + 4
+
 
 @dataclass(frozen=True, slots=True)
 class Te:
