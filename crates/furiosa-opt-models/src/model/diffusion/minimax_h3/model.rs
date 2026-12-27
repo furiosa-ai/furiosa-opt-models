@@ -2,12 +2,12 @@
 //!
 //! Tokenization, schedules, solver steps and media packaging belong to the framework. This
 //! adapter delegates encoding, denoising and decoding to the core. Component views must retain
-//! an `Arc<Pipeline>` and use this same owner.
+//! an `Arc<Model>` and use this same owner.
 
-use super::{audio, cache, denoiser, layout::Layout, pipeline, text, video, weights};
-use crate::Error;
+use super::{audio, cache, components, denoiser, layout::Layout, text, video, weights};
 use crate::checkpoint::View;
 use crate::model::diffusion::block_on;
+use crate::{Dtype, Error, Tensor, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::{Chips, Condition, Latent, Patch, Width},
     packing::{Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality},
@@ -15,7 +15,6 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_std::prelude::*;
 use std::{
-    fmt,
     sync::{Arc, PoisonError},
     thread::{self, ThreadId},
 };
@@ -23,8 +22,8 @@ use tokio::sync::{Mutex, MutexGuard};
 
 impl weights::Prepared {
     /// Prime component entries and measure their allocations before sizing the encoder.
-    /// The caller has checked `device` with [`Pipeline::check_placement`].
-    pub(crate) fn place(self, device: &mut Device) -> Result<Arc<Pipeline>, Error> {
+    /// The caller has checked `device` with [`Model::check_placement`].
+    pub(crate) fn place(self, device: &mut Device) -> Result<Arc<Model>, Error> {
         // Allocate staging before device placement so a page-lock refusal leaves no placed
         // core behind. It remains the same storage for every component call's lifetime.
         let state = State {
@@ -40,7 +39,7 @@ impl weights::Prepared {
                 beside: 0,
             },
         )?;
-        Ok(Arc::new(Pipeline {
+        Ok(Arc::new(Model {
             core,
             state: Mutex::new(state),
             decision: Decision::default(),
@@ -49,20 +48,14 @@ impl weights::Prepared {
 }
 
 /// Framework component facade retaining the complete four-chip core.
-pub(crate) struct Pipeline {
+pub(crate) struct Model {
     core: Core,
     // A cache reset borrows no device, so this lock orders it against the running step.
     state: Mutex<State>,
     decision: Decision,
 }
 
-impl fmt::Debug for Pipeline {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Pipeline").finish_non_exhaustive()
-    }
-}
-
-impl Pipeline {
+impl Model {
     /// The size, as the hub spells it.
     pub(crate) const SIZE: &'static str = "FL2VA";
 
@@ -174,21 +167,29 @@ impl Pipeline {
             denoiser::Audio::<AudioRows>::try_from(audio_rows)
                 .map_err(Error::device("pipeline"))?,
         )?;
+        let video = layout.gather::<VideoRows>(
+            video.values()?,
+            Modality::Video,
+            Patch::SIZE,
+            &input.video_mask,
+        )?;
+        let audio = layout.gather::<AudioRows>(
+            audio.values()?,
+            Modality::Audio,
+            Latent::SIZE,
+            &input.audio_mask,
+        )?;
         let output = Output {
-            video: layout.gather::<VideoRows>(
-                video.values()?,
-                Modality::Video,
-                Patch::SIZE,
-                &input.video_mask,
+            video: host_tensor(
+                f32::to_buf(&video),
+                &[layout.selected_video().len(), Patch::SIZE],
+                Dtype::F32,
             )?,
-            video_shape: [layout.selected_video().len(), Patch::SIZE],
-            audio: layout.gather::<AudioRows>(
-                audio.values()?,
-                Modality::Audio,
-                Latent::SIZE,
-                &input.audio_mask,
+            audio: host_tensor(
+                f32::to_buf(&audio),
+                &[layout.rows(Modality::Audio).len(), Latent::SIZE],
+                Dtype::F32,
             )?,
-            audio_shape: [layout.rows(Modality::Audio).len(), Latent::SIZE],
         };
         memo.cache = cache;
         Ok(output)
@@ -199,38 +200,35 @@ impl Pipeline {
         &self,
         device: &mut Device,
         tokens: &[i32],
-    ) -> Result<Vec<bf16>, Error> {
+    ) -> Result<Tensor<host::Dram>, Error> {
         self.reset_cache().await?;
-        self.core.encode(device, tokens).await
+        let rows = self.core.encode(device, tokens).await?;
+        host_tensor(rows, &[tokens.len(), Condition::SIZE], Dtype::Bf16)
     }
 
     /// Shape and frame-count refusals precede the first group's upload.
     pub(crate) async fn decode_video(
         &self,
         device: &mut Device,
-        shape: &[usize],
-        values: Vec<f32>,
+        latents: &Tensor<host::Dram>,
         frame_num: Option<usize>,
         process_image: bool,
-    ) -> Result<Decoded<5>, Error> {
-        let input = video::Input::new(shape, values, frame_num, process_image)?;
+    ) -> Result<Tensor<host::Dram>, Error> {
+        let input = video::Input::new(latents, frame_num, process_image)?;
         let shape = input.output_shape();
-        let values = self.core.video().decode(device, input).await?;
-        Ok(Decoded { values, shape })
+        let frames = self.core.video().decode(device, input).await?;
+        host_tensor(frames, &shape, Dtype::F32)
     }
 
     /// Checks waveform latents before any upload or decoder launch.
     pub(crate) async fn decode_audio(
         &self,
         device: &mut Device,
-        shape: &[usize],
-        values: &[f32],
-    ) -> Result<Decoded<3>, Error> {
-        let latents = audio::Latents::new(shape, values)?;
-        Ok(Decoded {
-            values: self.core.audio().decode(device, latents).await?,
-            shape: audio::OUTPUT_SHAPE,
-        })
+        latents: &Tensor<host::Dram>,
+    ) -> Result<Tensor<host::Dram>, Error> {
+        let latents = audio::Latents::new(latents)?;
+        let samples = self.core.audio().decode(device, latents).await?;
+        host_tensor(f32::to_buf(&samples), &audio::OUTPUT_SHAPE, Dtype::F32)
     }
 
     /// Release retained cache rows at a new generation boundary, keeping prepared prompt data.
@@ -249,7 +247,7 @@ impl Pipeline {
     }
 }
 
-/// The policy runs synchronously while `Pipeline::state` is held. Keep its thread separately
+/// The policy runs synchronously while `Model::state` is held. Keep its thread separately
 /// so checking reentry never waits for that state. A caller on another thread still queues on
 /// the ordinary async mutex. Clear the owner on success, error or unwind.
 #[derive(Default)]
@@ -329,20 +327,11 @@ pub struct Input {
     pub audio_mask: Vec<bool>,
 }
 
-/// Completed FP32 velocities in exactly the framework's selected order and shapes.
-#[derive(Clone, Debug, PartialEq)]
+/// Completed FP32 velocities `[rows, width]` in exactly the framework's selected order.
+#[derive(Clone, Debug)]
 pub struct Output {
-    pub video: Vec<f32>,
-    pub video_shape: [usize; 2],
-    pub audio: Vec<f32>,
-    pub audio_shape: [usize; 2],
-}
-
-/// Completed decoder values with the component's explicit output shape.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Decoded<const N: usize> {
-    pub values: Vec<f32>,
-    pub shape: [usize; N],
+    pub video: Tensor<host::Dram>,
+    pub audio: Tensor<host::Dram>,
 }
 
 // One compiled profile; runtime valid counts and geometry still belong to the generic core.
@@ -352,8 +341,14 @@ type KeySpans = Rows<20>;
 type TextRows = Rows<512>;
 type AudioRows = Rows<128>;
 type VideoRows = Rows<9344>;
-type Core =
-    pipeline::Pipeline<{ DEFAULT_MAX_TEXT }, JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
+type Core = components::Components<
+    { DEFAULT_MAX_TEXT },
+    JointRows,
+    KeySpans,
+    TextRows,
+    AudioRows,
+    VideoRows,
+>;
 type Request = denoiser::State<JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
 
 /// All host contracts are checked before preparation can upload even the prompt. The core
@@ -523,6 +518,12 @@ fn upload_times(device: &mut Device, times: [f32; 2]) -> Result<denoiser::Times,
     )
     .map_err(Error::device("pipeline"))?;
     Ok(target)
+}
+
+/// The host tensor that takes little-endian `bytes` without a copy.
+fn host_tensor(bytes: Vec<u8>, shape: &[usize], dtype: Dtype) -> Result<Tensor<host::Dram>, Error> {
+    let buffer = crate::HostBuffer::new(HostBuffer::from_vec(bytes));
+    Tensor::<host::Dram>::new(buffer, shape.to_vec(), dtype)
 }
 
 fn invalid(message: impl Into<String>) -> Error {

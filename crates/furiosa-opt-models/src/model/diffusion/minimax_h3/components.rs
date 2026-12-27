@@ -17,7 +17,7 @@ use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 
 /// HBM denoiser and decoder weights beside the partly streamed encoder.
-pub(super) struct Pipeline<const N: usize, R, K, T: AxisName, A, V> {
+pub(super) struct Components<const N: usize, R, K, T: AxisName, A, V> {
     inputs: Inputs,
     envelope: Envelope<R, K>,
     encoder: text::Encoder,
@@ -34,7 +34,7 @@ impl<
     T: AxisName + Send + Sync,
     A: AxisName + Send + Sync,
     V: AxisName + Send + Sync,
-> Pipeline<N, R, K, T, A, V>
+> Components<N, R, K, T, A, V>
 {
     /// Uploads prepared weights to `device`, primes entries, measures call workspaces, and sizes
     /// the text encoder prefix.
@@ -128,12 +128,13 @@ impl<
         &self.audio
     }
 
-    /// Encodes formatted prompt tokens into contiguous rows of `Condition::SIZE` values each.
+    /// Encodes formatted prompt tokens into the bytes of contiguous BF16 rows of `Condition::SIZE`
+    /// values each.
     pub(super) async fn encode(
         &self,
         device: &mut Device,
         tokens: &[i32],
-    ) -> Result<Vec<bf16>, Error> {
+    ) -> Result<Vec<u8>, Error> {
         let rows = self.encoder.encode(device, tokens).await?;
         let bytes_per_row = Condition::SIZE * std::mem::size_of::<bf16>();
         let mut bytes = vec![0_u8; rows.len() * bytes_per_row];
@@ -146,10 +147,7 @@ impl<
             .into_iter()
             .zip(bytes.chunks_exact_mut(bytes_per_row));
         block_on(device.pdma.to_host(copies).into_future()).map_err(Error::device("pipeline"))?;
-        Ok(bytes
-            .chunks_exact(2)
-            .map(|word| bf16::from_bits(u16::from_le_bytes([word[0], word[1]])))
-            .collect())
+        Ok(bytes)
     }
 
     /// Conditions one checked plan on the framework's contiguous BF16 prompt rows, without

@@ -35,6 +35,7 @@ mod checkpoint;
 mod classifier;
 mod decoder;
 pub(super) mod diffusion;
+mod diffusion_metadata;
 mod encoder;
 
 pub(crate) use checkpoint::Checkpoint;

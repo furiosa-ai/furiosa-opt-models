@@ -105,9 +105,9 @@ impl Stitch {
         Ok(())
     }
 
-    /// Require all 49 groups, then move contiguous FP32 `[1,3,frames,768,1344]` values out.
-    /// The vector's order is channel, frame, row, column; there is no full-output copy.
-    pub(super) fn finish(self) -> Result<Vec<f32>, Error> {
+    /// Require all 49 groups, then move the bytes of FP32 `[1,3,frames,768,1344]` values out.
+    /// Their order is channel, frame, row, column; there is no full-output copy.
+    pub(super) fn finish(self) -> Result<Vec<u8>, Error> {
         if self.accepted != GROUPS {
             return Err(Error::InvalidInput(format!(
                 "video stitch requires {GROUPS} groups, accepted {}",
@@ -127,7 +127,7 @@ struct Pixels {
 impl Pixels {
     fn tile() -> Result<Self, Error> {
         Ok(Self {
-            values: zeroed_floats(TILE_SHAPE.iter().product())?,
+            values: zeroed(TILE_SHAPE.iter().product())?,
             shape: TILE_SHAPE,
         })
     }
@@ -197,7 +197,8 @@ struct Video {
     clips: usize,
     pushed: usize,
     frames: usize,
-    values: Vec<f32>,
+    /// FP32 values as bytes, so the finished video moves into a host buffer without a copy.
+    values: Vec<u8>,
     fading: Vec<f32>,
     shape: [usize; 4],
 }
@@ -208,8 +209,8 @@ impl Video {
         let height = tiling.tops[tiling.tops.len() - 1] + side;
         let width = tiling.lefts[tiling.lefts.len() - 1] + side;
         let plane = height * width;
-        let values = zeroed_floats(channels * frames * plane)?;
-        let fading = zeroed_floats(channels * tiling.fade.len() * plane)?;
+        let values = zeroed(channels * frames * plane * size_of::<f32>())?;
+        let fading = zeroed(channels * tiling.fade.len() * plane)?;
         Ok(Self {
             tiling,
             clips,
@@ -230,8 +231,10 @@ impl Video {
         let first = self.pushed * kept.len();
         let last = self.pushed + 1 == self.clips;
         let before = &self.fading;
+        // The system allocator aligns every block to at least an FP32 value.
+        let values = bytemuck::cast_slice_mut::<u8, f32>(&mut self.values);
         std::thread::scope(|scope| {
-            for (index, output) in self.values.chunks_exact_mut(plane).enumerate() {
+            for (index, output) in values.chunks_exact_mut(plane).enumerate() {
                 let (channel, frame) = (index / self.frames, index % self.frames + skipped);
                 let Some(offset) = frame.checked_sub(first) else {
                     continue;
@@ -275,10 +278,9 @@ impl Video {
     }
 }
 
-fn zeroed_floats(length: usize) -> Result<Vec<f32>, Error> {
-    bytemuck::allocation::try_zeroed_vec(length).map_err(|()| {
-        Error::OutOfMemory(format!("the host cannot hold {length} FP32 video values"))
-    })
+fn zeroed<T: bytemuck::Zeroable>(length: usize) -> Result<Vec<T>, Error> {
+    bytemuck::allocation::try_zeroed_vec(length)
+        .map_err(|()| Error::OutOfMemory(format!("the host cannot hold {length} video elements")))
 }
 
 #[cfg(test)]
@@ -332,7 +334,7 @@ mod tests {
         let mut video = Video::new(tiling, 1, 1, [1, 1, 4, 4]).unwrap();
         video.push(&grid);
         assert_eq!(
-            video.values,
+            *bytemuck::cast_slice::<u8, f32>(&video.values),
             [
                 // Output row 0.
                 0.,
@@ -400,7 +402,10 @@ mod tests {
             let mut video = Video::new(tiling(), 2, frames, [1, 4, 1, 1]).unwrap();
             video.push(&clip([1., 2., 3., 4.]));
             video.push(&clip([10., 20., 30., 40.]));
-            assert_eq!(video.values, expected[expected.len() - frames..]);
+            assert_eq!(
+                *bytemuck::cast_slice::<u8, f32>(&video.values),
+                expected[expected.len() - frames..]
+            );
         }
         for frames in [0, OUTPUT_SHAPE[2] + 1] {
             let error = FrameCount::try_from(frames).err().unwrap();

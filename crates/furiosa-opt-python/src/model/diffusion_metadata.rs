@@ -1,55 +1,55 @@
 //! Validate framework denoising metadata and normalize it to the engine's input contract.
 
-use crate::Error;
+use furiosa_opt_models::Error;
 use std::collections::HashSet;
 
 /// Framework-independent metadata needed to form one H3 denoising request.
 #[derive(Clone, Debug, PartialEq)]
-pub struct FrameworkMetadata {
-    pub sequence: usize,
-    pub text_rows: Vec<usize>,
-    pub audio_rows: Vec<usize>,
-    pub video_rows: Vec<usize>,
-    pub selected_video: Vec<usize>,
-    pub bounds: Vec<usize>,
-    pub max_seqlen_q: usize,
-    pub requests: usize,
-    pub refiner_bounds: Vec<usize>,
-    pub refiner_max_seqlen_q: usize,
-    pub unique_timesteps: Vec<f32>,
-    pub inverse_indices: Vec<usize>,
-    pub token_tags: Vec<i64>,
-    pub video_update_mask: Vec<bool>,
-    pub audio_update_mask: Option<Vec<bool>>,
-    pub skip_mask_out_condition: bool,
-    pub video_layout: Option<VideoLayout>,
-    pub has_rope_table: bool,
+pub(super) struct FrameworkMetadata {
+    pub(super) sequence: usize,
+    pub(super) text_rows: Vec<usize>,
+    pub(super) audio_rows: Vec<usize>,
+    pub(super) video_rows: Vec<usize>,
+    pub(super) selected_video: Vec<usize>,
+    pub(super) bounds: Vec<usize>,
+    pub(super) max_seqlen_q: usize,
+    pub(super) requests: usize,
+    pub(super) refiner_bounds: Vec<usize>,
+    pub(super) refiner_max_seqlen_q: usize,
+    pub(super) unique_timesteps: Vec<f32>,
+    pub(super) inverse_indices: Vec<usize>,
+    pub(super) token_tags: Vec<i64>,
+    pub(super) video_update_mask: Vec<bool>,
+    pub(super) audio_update_mask: Option<Vec<bool>>,
+    pub(super) skip_mask_out_condition: bool,
+    pub(super) video_layout: Option<VideoLayout>,
+    pub(super) has_rope_table: bool,
 }
 
 /// The framework's optional compact video layout after extracting its Python container fields.
 #[derive(Clone, Debug, PartialEq)]
-pub struct VideoLayout {
-    pub grid: Vec<usize>,
-    pub start: usize,
-    pub spans: usize,
+pub(super) struct VideoLayout {
+    pub(super) grid: Vec<usize>,
+    pub(super) start: usize,
+    pub(super) spans: usize,
 }
 
 /// Metadata checked and reduced to the fields consumed by the H3 engine input.
 #[derive(Clone, Debug, PartialEq)]
-pub struct NormalizedMetadata {
-    pub text_rows: Vec<usize>,
-    pub audio_rows: Vec<usize>,
-    pub video_rows: Vec<usize>,
-    pub selected_video: Vec<usize>,
-    pub bounds: Vec<usize>,
-    pub times: [f32; 2],
-    pub video_mask: Vec<bool>,
-    pub audio_mask: Vec<bool>,
+pub(super) struct NormalizedMetadata {
+    pub(super) text_rows: Vec<usize>,
+    pub(super) audio_rows: Vec<usize>,
+    pub(super) video_rows: Vec<usize>,
+    pub(super) selected_video: Vec<usize>,
+    pub(super) bounds: Vec<usize>,
+    pub(super) times: [f32; 2],
+    pub(super) video_mask: Vec<bool>,
+    pub(super) audio_mask: Vec<bool>,
 }
 
 impl FrameworkMetadata {
     /// Validate the single-request FL2VA contract and derive effective times and output masks.
-    pub fn normalize(self) -> Result<NormalizedMetadata, Error> {
+    pub(super) fn normalize(self) -> Result<NormalizedMetadata, Error> {
         if self.requests != 1 {
             return Err(invalid("transformer accepts one request per call"));
         }
@@ -189,7 +189,7 @@ fn invalid(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::FrameworkMetadata;
-    use crate::Error;
+    use furiosa_opt_models::Error;
 
     #[test]
     fn validates_bounds_and_selected_video_rows() {

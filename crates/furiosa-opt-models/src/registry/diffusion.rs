@@ -6,9 +6,9 @@ use crate::checkpoint::View;
 use crate::model::diffusion::minimax_h3;
 
 pub(super) const MINIMAX_H3: &[Implementation] = &[Implementation::diffusion(
-    minimax_h3::Pipeline::SIZE,
-    minimax_h3::Pipeline::match_checkpoint,
-    minimax_h3::Pipeline::CHIPS,
+    minimax_h3::Model::SIZE,
+    minimax_h3::Model::match_checkpoint,
+    minimax_h3::Model::CHIPS,
     |source| minimax_h3::Inputs::read(source).map(drop),
 )];
 

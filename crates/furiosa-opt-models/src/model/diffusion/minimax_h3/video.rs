@@ -12,7 +12,7 @@ use crate::Error;
 use crate::checkpoint::{borrow, download, host_to_hbm};
 use crate::model::diffusion::block_on;
 use crate::model::forward;
-use crate::tensor::{Staged, alias};
+use crate::tensor::{Dtype, Staged, Tensor, alias, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rows as TileRows,
 };
@@ -32,8 +32,7 @@ pub(super) struct Input {
 impl Input {
     /// Validate raw layout, payload and options before admission or device work.
     pub(super) fn new(
-        shape: &[usize],
-        values: Vec<f32>,
+        latents: &Tensor<host::Dram>,
         frame_num: Option<usize>,
         process_image: bool,
     ) -> Result<Self, Error> {
@@ -42,11 +41,15 @@ impl Input {
                 "decode_base requires float32 [1,24,37,48,84], frame_num in 1..=124 and process_image=False".into(),
             )
         };
-        if shape != video::tiling::LATENT_SHAPE || process_image {
+        if latents.dtype() != Dtype::F32
+            || latents.shape() != video::tiling::LATENT_SHAPE
+            || process_image
+        {
             return Err(invalid());
         }
         Ok(Self {
-            latents: video::tiling::Latents::new(values).map_err(|_| invalid())?,
+            latents: video::tiling::Latents::new(bytemuck::pod_collect_to_vec(latents.bytes()))
+                .map_err(|_| invalid())?,
             frames: FrameCount::try_from(frame_num.unwrap_or(video::tiling::OUTPUT_SHAPE[2]))
                 .map_err(|_| invalid())?,
         })
@@ -85,12 +88,9 @@ impl Decoder {
     }
 
     /// Decode every tile group through two reusable slots and stitch the checked frames. Each
-    /// group is submitted before its predecessor is downloaded, so the device stays busy.
-    pub(super) async fn decode(
-        &self,
-        device: &mut Device,
-        input: Input,
-    ) -> Result<Vec<f32>, Error> {
+    /// group is submitted before its predecessor is downloaded, so the device stays busy. Returns
+    /// the frames' FP32 values as bytes.
+    pub(super) async fn decode(&self, device: &mut Device, input: Input) -> Result<Vec<u8>, Error> {
         self.context
             .rotation
             .low
@@ -322,25 +322,30 @@ mod tests {
 
     #[test]
     fn validates_video_decode_options_before_device_work() {
-        let shape = video::tiling::LATENT_SHAPE;
-        let values = vec![0.0; shape.into_iter().product()];
+        let latents = |shape: [usize; 5], dtype: Dtype| {
+            let bytes = vec![0; shape.into_iter().product::<usize>() * dtype.size()];
+            Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), dtype)
+                .and_then(|latents| latents.to_host())
+                .unwrap()
+        };
+        let valid = latents(video::tiling::LATENT_SHAPE, Dtype::F32);
         for frames in [None, Some(1), Some(124)] {
-            let input = Input::new(&shape, values.clone(), frames, false).unwrap();
+            let input = Input::new(&valid, frames, false).unwrap();
             assert_eq!(
                 input.output_shape(),
                 [1, 3, frames.unwrap_or(124), 768, 1344]
             );
         }
-        for (shape, values, frames, process_image) in [
-            (&[1, 24, 37, 84, 48][..], &values[..], None, false),
-            (&shape, &values[..values.len() - 1], None, false),
-            (&shape, &values[..], Some(0), false),
-            (&shape, &values[..], Some(125), false),
-            (&shape, &values[..], None, true),
+        let transposed = latents([1, 24, 37, 84, 48], Dtype::F32);
+        let narrow = latents(video::tiling::LATENT_SHAPE, Dtype::Bf16);
+        for (latents, frames, process_image) in [
+            (&transposed, None, false),
+            (&narrow, None, false),
+            (&valid, Some(0), false),
+            (&valid, Some(125), false),
+            (&valid, None, true),
         ] {
-            let error = Input::new(shape, values.to_vec(), frames, process_image)
-                .err()
-                .unwrap();
+            let error = Input::new(latents, frames, process_image).err().unwrap();
             assert!(matches!(error, Error::InvalidInput(_)));
             assert_eq!(
                 error.to_string(),

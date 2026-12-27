@@ -1,7 +1,7 @@
 //! H3 checkpoint checks and refusals at the engine's decoder, encoder, and pipeline boundaries.
 
 use furiosa_opt_models::{
-    Audio, Checkpoint, Decoder, Diffusion, Error, Vision, decoder, encoder, host,
+    Audio, Checkpoint, Decoder, Diffusion, Error, Vision, decoder, diffusion, encoder, host,
 };
 use serde_json::json;
 
@@ -40,7 +40,8 @@ fn requires_component_documents() {
     }
 }
 
-/// A checkpoint with valid H3 component documents passes the four-chip pipeline check.
+/// A checkpoint with valid H3 component documents passes the four-chip pipeline check, and lends
+/// its component views before any weight is read.
 #[test]
 fn checks_valid_documents() {
     let root = tempfile::tempdir().unwrap();
@@ -174,4 +175,7 @@ fn checks_valid_documents() {
     let source = Checkpoint::from_dir(root.path()).unwrap();
     let diffusion = Diffusion::<host::Storage>::from_checkpoint(&source).unwrap();
     assert_eq!(diffusion.spec().chips, 4);
+    let _: diffusion::Text<host::Storage> = diffusion.text();
+    assert!(diffusion.experts().contains_key("default"));
+    assert!(diffusion.audio().is_some());
 }

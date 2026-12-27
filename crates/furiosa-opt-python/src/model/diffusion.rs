@@ -1,10 +1,11 @@
 //! Diffusion root and component views retaining one placed pipeline and device context.
 
 use super::Checkpoint;
+use super::diffusion_metadata::{FrameworkMetadata, VideoLayout};
 use crate::tensor::{Device, Tensor};
 use crate::{Error, Shared};
 use furiosa_opt_models::{self as root, Dtype, diffusion};
-use furiosa_opt_std::prelude::bf16;
+use furiosa_opt_std::prelude::{self, bf16};
 use numpy::IntoPyArray;
 use pyo3::PyClass;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
@@ -21,6 +22,8 @@ use std::{
     task::{Context, Poll, Wake, Waker},
     thread::{self, Thread, ThreadId},
 };
+
+type HostTensor = root::Tensor<root::host::Dram>;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(normalize_metadata, module)?)?;
@@ -52,7 +55,7 @@ fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<P
     }
 
     let layout = field!("video_layout", Option<(Vec<usize>, usize, usize)>);
-    let normalized = diffusion::FrameworkMetadata {
+    let normalized = FrameworkMetadata {
         sequence: field!("sequence", usize),
         text_rows: field!("text_rows", Vec<usize>),
         audio_rows: field!("audio_rows", Vec<usize>),
@@ -69,11 +72,7 @@ fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<P
         video_update_mask: field!("video_update_mask", Vec<bool>),
         audio_update_mask: field!("audio_update_mask", Option<Vec<bool>>),
         skip_mask_out_condition: field!("skip_mask_out_condition", bool),
-        video_layout: layout.map(|(grid, start, spans)| diffusion::VideoLayout {
-            grid,
-            start,
-            spans,
-        }),
+        video_layout: layout.map(|(grid, start, spans)| VideoLayout { grid, start, spans }),
         has_rope_table: field!("has_rope_table", bool),
     }
     .normalize()
@@ -591,8 +590,8 @@ impl StepOutput {
         self.0.consume(py, |(output, denoiser)| {
             let result = (|| {
                 Ok((
-                    fp32(py, output.video, &output.video_shape)?,
-                    fp32(py, output.audio, &output.audio_shape)?,
+                    numpy(py, output.video, "float32")?,
+                    numpy(py, output.audio, "float32")?,
                 ))
             })();
             if result.is_err() {
@@ -656,58 +655,42 @@ fn prepare_text(
         })
         .collect::<PyResult<Vec<_>>>()?;
     let text = slf.0.clone();
-    Ok(PreparedText {
-        tokens: tokens.len(),
-        call: slf.into_super().prepare(text, tokens)?,
-    })
+    Ok(PreparedText(slf.into_super().prepare(text, tokens)?))
 }
 
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct PreparedText {
-    call: Slot<Call<diffusion::Text, Vec<i32>>>,
-    tokens: usize,
-}
+pub(super) struct PreparedText(Slot<Call<diffusion::Text, Vec<i32>>>);
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PreparedText {
     fn forward(&self, py: Python<'_>) -> Result<Encoded, Error> {
-        Ok(Encoded {
-            rows: self.call.submit(py, |call| {
+        self.0
+            .submit(py, |call| {
                 let mut context = call.context.lock().unwrap_or_else(PoisonError::into_inner);
                 block_on(call.component.forward(&mut context.device, &call.input))
-            })?,
-            tokens: self.tokens,
-        })
+            })
+            .map(Encoded)
     }
 }
 
 /// Device encoder rows, before final normalization.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct Encoded {
-    rows: Slot<Vec<bf16>>,
-    tokens: usize,
-}
+pub(super) struct Encoded(Slot<HostTensor>);
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl Encoded {
     fn wait(&self, py: Python<'_>) -> Result<(), Error> {
-        self.rows.wait(py, |_| Ok(()))
+        self.0.wait(py, |_| Ok(()))
     }
 
     /// Consume into a uint16 NumPy tensor of BF16 bits, preserving every bit for the framework.
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.uint16]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        self.rows.consume(py, |rows| {
-            let bits: Vec<u16> = rows.into_iter().map(bf16::to_bits).collect();
-            Ok(bits
-                .into_pyarray(py)
-                .call_method1("reshape", ((self.tokens, -1),))?
-                .unbind())
-        })
+        self.0.consume(py, |rows| Ok(numpy(py, rows, "uint16")?))
     }
 }
 
@@ -726,13 +709,8 @@ impl VideoVae {
         frame_num: Option<usize>,
         process_image: bool,
     ) -> Result<PreparedVideo, Error> {
-        let py = slf.py();
-        let host = host(z)?;
-        let (_, shape, _) = host.as_host()?;
-        let shape = shape.to_vec();
-        let values = floats(py, &host)?;
         let video = slf.0.clone();
-        let input = (shape, values, frame_num, process_image);
+        let input = (latents(z)?, frame_num, process_image);
         Ok(PreparedVideo(slf.into_super().prepare(video, input)?))
     }
 }
@@ -746,20 +724,14 @@ pub(super) struct AudioVae(diffusion::AudioVae);
 #[pymethods]
 impl AudioVae {
     fn prepare(slf: PyRef<'_, Self>, z: &Bound<'_, PyAny>) -> Result<PreparedAudio, Error> {
-        let py = slf.py();
-        let host = host(z)?;
-        let (_, shape, _) = host.as_host()?;
-        let shape = shape.to_vec();
-        let values = floats(py, &host)?;
         let audio = slf.0.clone();
-        let input = (shape, values);
-        Ok(PreparedAudio(slf.into_super().prepare(audio, input)?))
+        Ok(PreparedAudio(slf.into_super().prepare(audio, latents(z)?)?))
     }
 }
 
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct PreparedAudio(Slot<Call<diffusion::AudioVae, (Vec<usize>, Vec<f32>)>>);
+pub(super) struct PreparedAudio(Slot<Call<diffusion::AudioVae, HostTensor>>);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -768,8 +740,7 @@ impl PreparedAudio {
         self.0
             .submit(py, |call| {
                 let mut context = call.context.lock().unwrap_or_else(PoisonError::into_inner);
-                let (shape, values) = &call.input;
-                block_on(call.component.forward(&mut context.device, shape, values))
+                block_on(call.component.forward(&mut context.device, &call.input))
             })
             .map(AudioOutput)
     }
@@ -778,7 +749,7 @@ impl PreparedAudio {
 /// Accepted device waveform; host conversion removes only the original per-channel padding.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct AudioOutput(Slot<diffusion::Decoded<3>>);
+pub(super) struct AudioOutput(Slot<HostTensor>);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -789,17 +760,14 @@ impl AudioOutput {
 
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.float32]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        self.0.consume(py, |decoded| {
-            fp32(py, decoded.values, &decoded.shape).map_err(Into::into)
-        })
+        self.0
+            .consume(py, |decoded| Ok(numpy(py, decoded, "float32")?))
     }
 }
 
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct PreparedVideo(
-    Slot<Call<diffusion::VideoVae, (Vec<usize>, Vec<f32>, Option<usize>, bool)>>,
-);
+pub(super) struct PreparedVideo(Slot<Call<diffusion::VideoVae, (HostTensor, Option<usize>, bool)>>);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -808,11 +776,10 @@ impl PreparedVideo {
         self.0
             .submit(py, |call| {
                 let mut context = call.context.lock().unwrap_or_else(PoisonError::into_inner);
-                let (shape, values, frame_num, process_image) = call.input;
+                let (latents, frame_num, process_image) = call.input;
                 block_on(call.component.forward(
                     &mut context.device,
-                    &shape,
-                    values,
+                    &latents,
                     frame_num,
                     process_image,
                 ))
@@ -824,7 +791,7 @@ impl PreparedVideo {
 /// Ongoing two-slot video decoding. Final frames require ordered CPU download and stitching.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
-pub(super) struct VideoDecoding(Slot<diffusion::Decoded<5>>);
+pub(super) struct VideoDecoding(Slot<HostTensor>);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -836,9 +803,8 @@ impl VideoDecoding {
 
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.float32]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        self.0.consume(py, |decoded| {
-            fp32(py, decoded.values, &decoded.shape).map_err(Into::into)
-        })
+        self.0
+            .consume(py, |decoded| Ok(numpy(py, decoded, "float32")?))
     }
 }
 
@@ -919,13 +885,20 @@ fn tensor_shape<const N: usize>(tensor: &Tensor, dtype: Dtype, name: &str) -> Py
         .map_err(|_| PyValueError::new_err(format!("{name} must have {N} dimensions")))
 }
 
-fn floats(py: Python<'_>, host: &Tensor) -> PyResult<Vec<f32>> {
-    let (_, _, dtype) = host.as_host()?;
+/// A copy of the float32 latents `value` holds, for a decoder call.
+fn latents(value: &Bound<'_, PyAny>) -> Result<HostTensor, Error> {
+    let host = host(value)?;
+    let (_, shape, dtype) = host.as_host()?;
     if dtype != Dtype::F32 {
-        return Err(PyValueError::new_err(
-            "decoder latents must be host float32",
-        ));
+        return Err(PyValueError::new_err("decoder latents must be host float32").into());
     }
+    let bytes = host.read_host_bytes(value.py())?;
+    let buffer = root::HostBuffer::new(prelude::HostBuffer::from_vec(bytes));
+    Ok(HostTensor::new(buffer, shape.to_vec(), dtype)?)
+}
+
+/// The values of `host`, which [`tensor_shape`] checked to be float32.
+fn floats(py: Python<'_>, host: &Tensor) -> PyResult<Vec<f32>> {
     Ok(host
         .read_host_bytes(py)?
         .chunks_exact(4)
@@ -933,10 +906,14 @@ fn floats(py: Python<'_>, host: &Tensor) -> PyResult<Vec<f32>> {
         .collect())
 }
 
-fn fp32(py: Python<'_>, values: Vec<f32>, shape: &[usize]) -> PyResult<Py<PyAny>> {
-    values
+/// The NumPy array of `dtype` that takes over the bytes of `tensor`.
+fn numpy(py: Python<'_>, tensor: HostTensor, dtype: &str) -> PyResult<Py<PyAny>> {
+    let shape = tensor.shape().to_vec();
+    let bytes = Vec::<u8>::from(Arc::unwrap_or_clone(tensor.into_buffer().into_arc()));
+    bytes
         .into_pyarray(py)
-        .call_method1("reshape", (shape.to_vec(),))
+        .call_method1("view", (dtype,))?
+        .call_method1("reshape", (shape,))
         .map(Bound::unbind)
 }
 

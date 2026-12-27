@@ -4,18 +4,17 @@ pub(crate) use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 
 mod audio;
 mod cache;
+mod components;
 mod condition;
 mod denoiser;
 mod flight;
 mod layout;
 mod memory;
-pub(crate) mod metadata;
-mod pipeline;
+pub(crate) mod model;
 mod request;
-pub(crate) mod serve;
-pub(crate) mod text;
+mod text;
 mod video;
-pub(crate) mod weights;
+mod weights;
 
-pub(crate) use serve::Pipeline;
+pub(crate) use model::Model;
 pub(crate) use weights::Prepared;

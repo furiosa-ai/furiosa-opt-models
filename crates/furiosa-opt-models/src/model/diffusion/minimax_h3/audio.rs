@@ -7,7 +7,7 @@ use super::flight::{self, Flight};
 use crate::Error;
 use crate::checkpoint::{borrow, download};
 use crate::model::diffusion::block_on;
-use crate::tensor::{Staged, alias};
+use crate::tensor::{Dtype, Staged, Tensor, alias, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, embeddings::Chips};
 use furiosa_opt_kernels::ops::convolution::{
     frames::{Stereo, Window},
@@ -47,7 +47,7 @@ impl Decoder {
     pub(super) async fn decode(
         &self,
         device: &mut Device,
-        latents: Latents<'_>,
+        latents: Latents,
     ) -> Result<Vec<f32>, Error> {
         // Complete the replicated upload while its host source is still owned. There is
         // no cancellation point between DMA submission and its completion.
@@ -107,20 +107,22 @@ impl Decoder {
     }
 }
 
-/// A checked architecture-layout view. Keeping construction separate from packing prevents a
+/// Checked architecture-layout values. Keeping construction separate from packing prevents a
 /// correctly sized payload with a different declared layout from reaching the compiled entry.
-pub(super) struct Latents<'a> {
-    values: &'a [f32],
+pub(super) struct Latents {
+    values: Vec<f32>,
 }
 
-impl<'a> Latents<'a> {
-    pub(super) fn new(shape: &[usize], values: &'a [f32]) -> Result<Self, Error> {
-        if shape != INPUT_SHAPE || values.len() != INPUT_SHAPE.into_iter().product::<usize>() {
+impl Latents {
+    pub(super) fn new(latents: &Tensor<host::Dram>) -> Result<Self, Error> {
+        if latents.dtype() != Dtype::F32 || latents.shape() != INPUT_SHAPE {
             return Err(Error::InvalidInput(
                 "audio decode requires contiguous float32 [2,32,207]".into(),
             ));
         }
-        Ok(Self { values })
+        Ok(Self {
+            values: bytemuck::pod_collect_to_vec(latents.bytes()),
+        })
     }
 
     fn pack(self) -> HostTensor<f32, m![Stereo, { Symbol<audio::Latent> }, Channels]> {
@@ -165,7 +167,13 @@ mod tests {
         let values: Vec<f32> = (0..INPUT_SHAPE.into_iter().product::<usize>())
             .map(|index| index as f32)
             .collect();
-        let rows = Latents::new(&INPUT_SHAPE, &values)
+        let latents = |bytes: Vec<u8>, shape: [usize; 3], dtype: Dtype| {
+            let latents = Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), dtype)
+                .and_then(|latents| latents.to_host())
+                .unwrap();
+            Latents::new(&latents)
+        };
+        let rows = latents(f32::to_buf(&values), INPUT_SHAPE, Dtype::F32)
             .unwrap()
             .pack()
             .into_vec();
@@ -173,16 +181,17 @@ mod tests {
             [0, 1, 32, 6624, 6656, 6657].map(|index| rows[index]),
             [0., 207., 1., 0., 6624., 6831.]
         );
-        for shape in [[2, 32, 208], [2, 207, 32]] {
+        for (shape, dtype) in [
+            ([2, 32, 208], Dtype::F32),
+            ([2, 207, 32], Dtype::F32),
+            (INPUT_SHAPE, Dtype::Bf16),
+        ] {
+            let bytes = vec![0; shape.into_iter().product::<usize>() * dtype.size()];
             assert!(matches!(
-                Latents::new(&shape, &values),
+                latents(bytes, shape, dtype),
                 Err(Error::InvalidInput(_))
             ));
         }
-        assert!(matches!(
-            Latents::new(&INPUT_SHAPE, &values[..values.len() - 1]),
-            Err(Error::InvalidInput(_))
-        ));
     }
 }
 

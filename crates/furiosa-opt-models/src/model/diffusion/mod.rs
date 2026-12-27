@@ -1,15 +1,16 @@
 //! A diffusion pipeline root and the components that run on its device.
 //!
 //! - [`Diffusion`] places a checkpoint's text encoder, denoiser and decoders together, as they
-//!   share one memory budget, and lends each as a component view.
-//! - A component's `forward` borrows the device until its values are in host memory.
+//!   share one memory budget, and lends each as a component view in its own memory.
+//! - A component's `forward` borrows the device until its values are a [`Tensor`] in
+//!   [`host::Dram`].
 //! - Schedules, solver steps and media packaging stay in the framework.
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::registry::{self, Implementation};
-use crate::{device, host};
-use furiosa_opt_std::prelude::{Device, Placement, bf16};
+use crate::{Tensor, device, host};
+use furiosa_opt_std::prelude::{Device, Placement};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -18,9 +19,7 @@ use std::sync::Arc;
 pub(crate) mod minimax_h3;
 mod work;
 
-#[doc(hidden)]
-pub use minimax_h3::metadata::{FrameworkMetadata, NormalizedMetadata, VideoLayout};
-pub use minimax_h3::serve::{Decoded, Input as StepInput, Output as StepOutput};
+pub use minimax_h3::model::{Input as StepInput, Output as StepOutput};
 pub(crate) use work::{Completion, block_on};
 
 /// Topology, concurrency, and optional noise-schedule boundary of a diffusion pipeline.
@@ -33,27 +32,66 @@ pub struct Spec {
     pub boundary: Option<f32>,
 }
 
+#[derive(Clone)]
 enum Backing {
     Storage {
-        checkpoint: Checkpoint,
-        inputs: minimax_h3::Inputs,
+        checkpoint: Arc<Checkpoint>,
+        inputs: Arc<minimax_h3::Inputs>,
     },
-    Host(minimax_h3::Prepared),
-    Hbm(Arc<minimax_h3::Pipeline>),
+    Host(Arc<minimax_h3::Prepared>),
+    Device(Arc<minimax_h3::Model>),
+}
+
+/// The pipeline in memory `M` that a root and its component views share.
+struct Shared<M> {
+    backing: Backing,
+    _memory: PhantomData<M>,
+}
+
+impl<M> Shared<M> {
+    fn new(backing: Backing) -> Self {
+        Self {
+            backing,
+            _memory: PhantomData,
+        }
+    }
+}
+
+impl<M> Clone for Shared<M> {
+    fn clone(&self) -> Self {
+        Self::new(self.backing.clone())
+    }
+}
+
+impl<M> fmt::Debug for Shared<M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Shared")
+            .field("memory", &self._memory)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Shared<device::Dram> {
+    fn model(&self) -> &minimax_h3::Model {
+        let Backing::Device(model) = &self.backing else {
+            unreachable!("device memory holds a placed model")
+        };
+        model
+    }
 }
 
 /// Diffusion pipeline root in memory `M`.
 pub struct Diffusion<M = device::Dram> {
     spec: Spec,
-    backing: Backing,
-    _memory: PhantomData<M>,
+    shared: Shared<M>,
 }
 
 impl<M> fmt::Debug for Diffusion<M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Diffusion")
-            .field("memory", &self._memory)
+            .field("memory", &self.shared._memory)
             .field("spec", &self.spec)
             .finish_non_exhaustive()
     }
@@ -65,9 +103,29 @@ impl<M> Diffusion<M> {
         &self.spec
     }
 
+    /// Text encoder view retaining this pipeline.
+    pub fn text(&self) -> Text<M> {
+        Text(self.shared.clone())
+    }
+
+    /// Named denoiser expert views retaining this pipeline.
+    pub fn experts(&self) -> BTreeMap<String, Denoiser<M>> {
+        BTreeMap::from([("default".to_owned(), Denoiser(self.shared.clone()))])
+    }
+
+    /// Video VAE decoder view retaining this pipeline.
+    pub fn video(&self) -> VideoVae<M> {
+        VideoVae(self.shared.clone())
+    }
+
+    /// Optional audio VAE decoder view retaining this pipeline.
+    pub fn audio(&self) -> Option<AudioVae<M>> {
+        Some(AudioVae(self.shared.clone()))
+    }
+
     /// Validate whether `placement` satisfies this pipeline's device topology.
     fn check_placement(&self, placement: &Placement) -> Result<(), Error> {
-        minimax_h3::Pipeline::check_placement(placement)
+        minimax_h3::Model::check_placement(placement)
     }
 
     /// Place `prepared` on `device`, releasing each component's handle once it is uploaded.
@@ -76,11 +134,14 @@ impl<M> Diffusion<M> {
         prepared: minimax_h3::Prepared,
         device: &mut Device,
     ) -> Result<Diffusion<device::Dram>, Error> {
-        Ok(Diffusion {
+        Ok(self.with_backing(Backing::Device(prepared.place(device)?)))
+    }
+
+    fn with_backing<N>(&self, backing: Backing) -> Diffusion<N> {
+        Diffusion {
             spec: self.spec,
-            backing: Backing::Hbm(prepared.place(device)?),
-            _memory: PhantomData,
-        })
+            shared: Shared::new(backing),
+        }
     }
 }
 
@@ -100,21 +161,16 @@ impl Diffusion<host::Storage> {
                 max_num_seqs: 1,
                 boundary: None,
             },
-            backing: Backing::Storage {
-                checkpoint: checkpoint.clone(),
-                inputs,
-            },
-            _memory: PhantomData,
+            shared: Shared::new(Backing::Storage {
+                checkpoint: Arc::new(checkpoint.clone()),
+                inputs: Arc::new(inputs),
+            }),
         })
     }
 
     /// Load and validate all pipeline weights into host memory without opening a device.
     pub fn to_host(&self) -> Result<Diffusion<host::Dram>, Error> {
-        Ok(Diffusion {
-            spec: self.spec,
-            backing: Backing::Host(self.prepare()?),
-            _memory: PhantomData,
-        })
+        Ok(self.with_backing(Backing::Host(Arc::new(self.prepare()?))))
     }
 
     /// Validate placement, load weights into host memory, and place the pipeline on `device`.
@@ -124,10 +180,10 @@ impl Diffusion<host::Storage> {
     }
 
     fn prepare(&self) -> Result<minimax_h3::Prepared, Error> {
-        let Backing::Storage { checkpoint, inputs } = &self.backing else {
+        let Backing::Storage { checkpoint, inputs } = &self.shared.backing else {
             unreachable!("Storage holds a checkpoint and checked documents")
         };
-        minimax_h3::Prepared::from_inputs(checkpoint.view(), inputs.clone())
+        minimax_h3::Prepared::from_inputs(checkpoint.view(), minimax_h3::Inputs::clone(inputs))
     }
 }
 
@@ -135,56 +191,26 @@ impl Diffusion<host::Dram> {
     /// Validate placement and upload this pipeline's host-staged weights onto `device`.
     pub fn to_device(&self, device: &mut Device) -> Result<Diffusion<device::Dram>, Error> {
         self.check_placement(device.placement())?;
-        let Backing::Host(prepared) = &self.backing else {
-            unreachable!("Host holds prepared host weights")
+        let Backing::Host(prepared) = &self.shared.backing else {
+            unreachable!("host memory holds prepared weights")
         };
-        self.place(prepared.clone(), device)
+        self.place(minimax_h3::Prepared::clone(prepared), device)
     }
 }
 
 impl Diffusion<device::Dram> {
     /// Download this pipeline's weights from `device` into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Diffusion<host::Dram>, Error> {
-        Ok(Diffusion {
-            spec: self.spec,
-            backing: Backing::Host(self.pipeline().to_host(device)?),
-            _memory: PhantomData,
-        })
-    }
-
-    /// Text encoder view retaining this pipeline.
-    pub fn text(&self) -> Text {
-        Text(Arc::clone(self.pipeline()))
-    }
-
-    /// Named denoiser expert views retaining this pipeline.
-    pub fn experts(&self) -> BTreeMap<String, Denoiser> {
-        BTreeMap::from([("default".to_owned(), Denoiser(Arc::clone(self.pipeline())))])
-    }
-
-    /// Video VAE decoder view retaining this pipeline.
-    pub fn video(&self) -> VideoVae {
-        VideoVae(Arc::clone(self.pipeline()))
-    }
-
-    /// Optional audio VAE decoder view retaining this pipeline.
-    pub fn audio(&self) -> Option<AudioVae> {
-        Some(AudioVae(Arc::clone(self.pipeline())))
-    }
-
-    fn pipeline(&self) -> &Arc<minimax_h3::Pipeline> {
-        let Backing::Hbm(pipeline) = &self.backing else {
-            unreachable!("Hbm holds a placed pipeline")
-        };
-        pipeline
+        let prepared = self.shared.model().to_host(device)?;
+        Ok(self.with_backing(Backing::Host(Arc::new(prepared))))
     }
 }
 
-/// Denoiser expert component view retaining the placed pipeline.
+/// Denoiser expert component view in memory `M`, retaining its pipeline.
 #[derive(Clone, Debug)]
-pub struct Denoiser(Arc<minimax_h3::Pipeline>);
+pub struct Denoiser<M = device::Dram>(Shared<M>);
 
-impl Denoiser {
+impl Denoiser<device::Dram> {
     /// Evaluate one denoising step on `device`, computing every block and retaining no rows.
     pub async fn forward(
         &self,
@@ -192,6 +218,7 @@ impl Denoiser {
         input: StepInput,
     ) -> Result<StepOutput, Error> {
         self.0
+            .model()
             .denoise(
                 device,
                 input,
@@ -214,62 +241,65 @@ impl Denoiser {
     where
         F: FnMut(Option<(f32, f32)>) -> Result<bool, Error> + Send,
     {
-        self.0.denoise(device, input, Some(decide)).await
+        self.0.model().denoise(device, input, Some(decide)).await
     }
 
     /// Discard the rows retained by [`Self::forward_cached`] before a new generation, once a
     /// running step ends. Refused inside that step's `decide`, which would wait for itself.
     pub async fn reset_cache(&self) -> Result<(), Error> {
-        self.0.reset_cache().await
+        self.0.model().reset_cache().await
     }
 }
 
-/// Text encoder component view retaining the placed pipeline.
+/// Text encoder component view in memory `M`, retaining its pipeline.
 #[derive(Clone, Debug)]
-pub struct Text(Arc<minimax_h3::Pipeline>);
+pub struct Text<M = device::Dram>(Shared<M>);
 
-impl Text {
-    /// Encode formatted prompt `tokens` on `device` into contiguous rows of equal width, one for
-    /// each token in order. This discards the rows a cached denoising step retained.
-    pub async fn forward(&self, device: &mut Device, tokens: &[i32]) -> Result<Vec<bf16>, Error> {
-        self.0.encode(device, tokens).await
-    }
-}
-
-/// Video VAE decoder component view retaining the placed pipeline.
-#[derive(Clone, Debug)]
-pub struct VideoVae(Arc<minimax_h3::Pipeline>);
-
-impl VideoVae {
-    /// Decode latent `values` of `shape` on `device` into channel-first frames, keeping the first
-    /// `frame_num` frames when given.
+impl Text<device::Dram> {
+    /// Encode formatted prompt `tokens` on `device` into BF16 rows `[tokens, width]`, one for each
+    /// token in order. This discards the rows a cached denoising step retained.
     pub async fn forward(
         &self,
         device: &mut Device,
-        shape: &[usize],
-        values: Vec<f32>,
+        tokens: &[i32],
+    ) -> Result<Tensor<host::Dram>, Error> {
+        self.0.model().encode(device, tokens).await
+    }
+}
+
+/// Video VAE decoder component view in memory `M`, retaining its pipeline.
+#[derive(Clone, Debug)]
+pub struct VideoVae<M = device::Dram>(Shared<M>);
+
+impl VideoVae<device::Dram> {
+    /// Decode FP32 `latents` on `device` into channel-first FP32 frames
+    /// `[batch, channel, frame, row, column]`, keeping the last `frame_num` frames when given.
+    pub async fn forward(
+        &self,
+        device: &mut Device,
+        latents: &Tensor<host::Dram>,
         frame_num: Option<usize>,
         process_image: bool,
-    ) -> Result<Decoded<5>, Error> {
+    ) -> Result<Tensor<host::Dram>, Error> {
         self.0
-            .decode_video(device, shape, values, frame_num, process_image)
+            .model()
+            .decode_video(device, latents, frame_num, process_image)
             .await
     }
 }
 
-/// Audio VAE decoder component view retaining the placed pipeline.
+/// Audio VAE decoder component view in memory `M`, retaining its pipeline.
 #[derive(Clone, Debug)]
-pub struct AudioVae(Arc<minimax_h3::Pipeline>);
+pub struct AudioVae<M = device::Dram>(Shared<M>);
 
-impl AudioVae {
-    /// Decode latent `values` of `shape` on `device` into waveform samples for each channel.
+impl AudioVae<device::Dram> {
+    /// Decode FP32 `latents` on `device` into FP32 waveform samples for each audio channel.
     pub async fn forward(
         &self,
         device: &mut Device,
-        shape: &[usize],
-        values: &[f32],
-    ) -> Result<Decoded<3>, Error> {
-        self.0.decode_audio(device, shape, values).await
+        latents: &Tensor<host::Dram>,
+    ) -> Result<Tensor<host::Dram>, Error> {
+        self.0.model().decode_audio(device, latents).await
     }
 }
 
@@ -295,6 +325,8 @@ mod tests {
         assert_handle_traits::<Diffusion<device::Dram>>();
         assert_handle_traits::<Denoiser>();
         assert_handle_traits::<Text>();
+        assert_handle_traits::<Text<host::Storage>>();
+        assert_handle_traits::<Text<host::Dram>>();
         assert_handle_traits::<VideoVae>();
         assert_handle_traits::<AudioVae>();
         assert_data_traits::<Spec>();
