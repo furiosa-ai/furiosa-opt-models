@@ -58,6 +58,13 @@ def test_cache_limit() -> None:
     assert ve.period(3, 0) is None
 
 
+def test_vector_clock() -> None:
+    item = Ve("exp", 8192, 1, SUB, dtype=Scalar.F32, slice_ops=8192, sfu_ops=1)
+    chip = PRICE.machine.chip
+    service = 8192 / chip.cluster.pe.tu.ve.sfu_ops_per_cycle / (1 - chip.clock_tolerance)
+    assert PRICE.ve(item).upper.microseconds == pytest.approx(0.22 + service / 1000)
+
+
 def test_interleaved_fetch() -> None:
     run = {"Symbol": {"symbol": "X", "size": 7}}
     operand = {"Symbol": {"symbol": "Operand", "size": 2}}

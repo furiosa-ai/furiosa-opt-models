@@ -258,7 +258,6 @@ class Switch:
     packet_bytes: int = 32
     cross_pe_remap_rate: Rate = field(default_factory=lambda: Rate(0.38e12, 0.05))
     single_slice_fanout_rate: Rate = field(default_factory=lambda: Rate(70e9, 0.05))
-    fanout_bank_contention: float = 0.5
     hop_latency: Overhead = field(
         default_factory=lambda: Overhead(Duration(0.00404), Duration(0.0005))
     )

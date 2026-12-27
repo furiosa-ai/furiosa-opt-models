@@ -86,10 +86,10 @@ class Pricing:
         stages = max(1, item.linear_stages)
         comp = (sl_ops * stages) / Rate(sr, tol, sr)
         if item.sfu_ops > 0:
-            comp = comp.max((sl_ops * item.sfu_ops) / Rate(sf, 0.05, sf))
+            comp = comp.max((sl_ops * item.sfu_ops) / Rate(sf, tol, sf))
             oh = oh + ve.sfu_overhead * item.sfu_ops
         if item.reduce_stages > 0:
-            comp = comp.max((sl_ops * item.reduce_stages) / Rate(rr, 0.05, rr))
+            comp = comp.max((sl_ops * item.reduce_stages) / Rate(rr, tol, rr))
             oh = oh + ve.local_reduce_overhead * item.reduce_stages
         return comp + oh
 
@@ -131,10 +131,8 @@ class Pricing:
         volume = item.bytes_count * self.pad(max(1, item.burst), hbm.write_sector)
         sync = chip.dma.sync.interval if item.cross_cluster else Interval.ZERO
         oh = chip.dma.launch.interval + sync
-        bank_pen = 1.0 + switch.fanout_bank_contention * max(0.0, math.log2(item.fanout) - 2.0)
         if single_fanout or (source_slices == 1 and item.bytes_count > max(1, item.burst)):
-            rate = switch.single_slice_fanout_rate * (1.0 / bank_pen)
-            return volume / rate + oh
+            return volume / switch.single_slice_fanout_rate + oh
         cross_pe = item.cross_pe and not item.cross_cluster
         base_rate = switch.cross_pe_remap_rate if cross_pe else switch.rate
         lim = 0.5 if item.cross_cluster else 1.0
@@ -143,12 +141,12 @@ class Pricing:
             if cross_pe:
                 all_pes = max(1, chip.clusters * chip.cluster.pes)
                 egress = min(1.0, (max(1, item.active_pes) * chip.clusters) / all_pes)
-                scale = min(scale, egress) / bank_pen
+                scale = min(scale, egress)
             elif item.cross_cluster:
                 per_cl = max(1.0, item.fanout / max(1, chip.clusters))
-                scale = min(scale, 1.0 / per_cl) / bank_pen
+                scale = min(scale, 1.0 / per_cl)
             else:
-                scale = min(scale, 1.0 / item.fanout) / bank_pen
+                scale = min(scale, 1.0 / item.fanout)
         return volume / (base_rate * scale) + oh
 
     def switch(self, item: work.Switch) -> Interval:
