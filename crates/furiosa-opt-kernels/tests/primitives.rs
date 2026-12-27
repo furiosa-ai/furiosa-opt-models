@@ -4,10 +4,9 @@
 #![register_tool(furiosa_opt)]
 
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::ops::primitives::method::{Direct, Main, Sub, Tdma};
 use furiosa_opt_kernels::ops::primitives::{
-    Across, Along, Contramap, Dense, Down, Each, FlatMap, Fold, Interleave, Map, Monoid, Packets,
-    Prefix, Scan, Slices, Unzip, ZipWith,
+    Across, Along, Contramap, Dense, Direct, Down, Each, FlatMap, Fold, Interleave, Main, Map,
+    Monoid, Packets, Prefix, Scan, Slices, Sub, Tdma, Unzip, ZipWith,
 };
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
@@ -567,9 +566,9 @@ async fn scans_a_runtime_number_of_steps() {
 mod eights {
     use super::{Chip, Clusters, Dm, Hbm, load, open};
     use furiosa_opt_kernels::Module;
-    use furiosa_opt_kernels::ops::primitives::method::{Direct, Main, Sub, Tdma};
     use furiosa_opt_kernels::ops::primitives::{
-        Contramap, Fold, Interleave, Map, Monoid, Parts, Ring, Turn, ZipWith,
+        Contramap, Direct, Fold, Interleave, Main, Map, Monoid, Parts, Ring, Sub, Tdma, Turn,
+        ZipWith,
     };
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

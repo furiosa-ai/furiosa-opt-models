@@ -30,6 +30,7 @@ pub use fold::{
     Across, Along, Dense, Dot, Down, Each, Everywhere, Fold, Monoid, Parts, SliceReduce, Slices,
 };
 pub use map::Map;
+pub use method::{Direct, Main, Pdma, Sub, Switch, Tdma};
 pub use pass::{InOrder, Ordered, Packets, Routed};
 pub use scan::{Cumsum, Scan};
 pub use stream::{Bare, Lanes, Pairs, Words};
