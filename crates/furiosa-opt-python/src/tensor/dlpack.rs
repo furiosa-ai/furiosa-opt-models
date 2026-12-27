@@ -200,7 +200,7 @@ impl Exchange for Versioned {
 
 /// The strides, in elements, of a C-contiguous tensor of `shape`.
 fn contiguous(shape: &[usize]) -> Vec<i64> {
-    let mut strides = vec![1; shape.len()];
+    let mut strides = vec![1_i64; shape.len()];
     for axis in (1..shape.len()).rev() {
         strides[axis - 1] = strides[axis].saturating_mul(shape[axis].max(1) as i64);
     }
