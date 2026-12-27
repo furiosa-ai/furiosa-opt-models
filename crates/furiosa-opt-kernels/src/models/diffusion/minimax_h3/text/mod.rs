@@ -13,7 +13,7 @@ use crate::models::decoder::{self, attention::Geometry, form::ShardedAffine};
 use crate::models::vision_language::qwen3_vl;
 use crate::modules::generic::{Layers, Rolled};
 use crate::modules::{attention, language::Backbone, transformer};
-use crate::ops::{
+use crate::ops::functional::{
     attention::gqa::causal::Causal,
     embedding,
     linear::Blocked,
@@ -167,9 +167,10 @@ pub(crate) type Head = <Language as Geometry>::Head;
 pub(crate) type KvHeads = <Language as Geometry>::KvHeads;
 
 pub type Queries = decoder::attention::qwen3::QueryHeads<Language>;
-pub type KvWidth = crate::ops::attention::geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;
+pub type KvWidth =
+    crate::ops::functional::attention::geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;
 
 axes![Vocabulary = 151936];
 pub const LAYERS: usize = 50;
 const EPSILON: usize = <Language as Geometry>::EPSILON;
-const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
+const SCALE: usize = crate::ops::functional::attention::geometry::scale(Head::SIZE);

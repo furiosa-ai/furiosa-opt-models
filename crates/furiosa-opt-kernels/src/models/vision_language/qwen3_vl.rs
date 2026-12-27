@@ -6,9 +6,9 @@
 
 use crate::models::decoder::attention::{Geometry, Head, KvHeads, PaddedVocabulary};
 use crate::modules::{attention, language, multimodal, transformer};
-use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
-use crate::ops::normalization::RmsNorm;
-use crate::ops::swiglu;
+use crate::ops::functional::attention::geometry::{self, QueryGroups, QueryWidth};
+use crate::ops::functional::normalization::RmsNorm;
+use crate::ops::functional::swiglu;
 use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;

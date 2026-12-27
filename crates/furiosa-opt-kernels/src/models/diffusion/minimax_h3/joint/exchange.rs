@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::modules::parallel::Exchanged;
-use crate::ops::collective::{Exchange, Pieces};
+use crate::ops::functional::collective::{Exchange, Pieces};
 use crate::tensor::axis::Rows;
 use crate::tensor::live::{BlockPrefix, Extents, Live, PrefixPlan};
 use crate::tensor::parallel::{Parallel, Parallelism as Placement, Part, Shard};

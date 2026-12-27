@@ -14,9 +14,9 @@ use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::recurrent::Gate;
 use crate::modules::recurrent::{Convolution, Projection};
 use crate::modules::{language, recurrent, residual};
-use crate::ops::attention::geometry;
-use crate::ops::normalization::RmsNorm;
-use crate::ops::{
+use crate::ops::functional::attention::geometry;
+use crate::ops::functional::normalization::RmsNorm;
+use crate::ops::functional::{
     embedding::Lookup,
     linear::Affine,
     normalization::Rms,

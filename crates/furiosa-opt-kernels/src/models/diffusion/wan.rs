@@ -7,11 +7,11 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::linear::contract::rows::{FillRows, ProjectRows, RowRegister};
+use crate::ops::functional::linear::contract::rows::{FillRows, ProjectRows, RowRegister};
+use crate::ops::functional::normalization::Standardize;
+use crate::ops::functional::pointwise::{activation::NewGelu, arithmetic::ScaleAdd};
+use crate::ops::functional::transfer::Transfer;
 use crate::ops::method::{Direct, Main, Sub, Target, Tdma};
-use crate::ops::normalization::Standardize;
-use crate::ops::pointwise::{activation::NewGelu, arithmetic::ScaleAdd};
-use crate::ops::transfer::Transfer;
 use crate::tensor::parallel::Chip;
 
 axes![

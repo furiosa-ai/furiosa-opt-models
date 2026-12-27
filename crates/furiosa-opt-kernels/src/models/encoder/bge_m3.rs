@@ -3,7 +3,7 @@ use super::bert;
 use crate::{
     Module,
     modules::language,
-    ops::{
+    ops::functional::{
         index::gather::Gather,
         linear::Affine,
         normalization::Normalize,

@@ -13,6 +13,15 @@ use crate::Module;
 pub(crate) type BroadcastClusters = m![1 # 2];
 pub(crate) type BroadcastSlices = m![1 # 256];
 
+/// Flattened logical element count, independent of the input's named axes.
+#[derive(Clone, Debug)]
+pub(crate) struct Flat<S>(PhantomData<S>);
+
+impl<S: M + 'static> AxisName for Flat<S> {
+    const NAME: Ident = Ident::new("Flat");
+    const SIZE: usize = S::SIZE;
+}
+
 /// Packet-padded rows retain the logical lane count for short batches.
 pub type Packets<R> = m![R / ({ Symbol<Lanes<R>> }), R % ({ Symbol<Lanes<R>> }) # 8];
 

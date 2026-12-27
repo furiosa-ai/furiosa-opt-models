@@ -5,15 +5,15 @@ pub mod nemo;
 use crate::models::decoder::attention::{Qwen2ForCausalLM, Qwen2Layer};
 use crate::models::decoder::{self, Attention, Envelope, Forms, Query, Shape, form};
 use crate::modules::{attention, language};
-use crate::ops::attention::gqa::Read;
-use crate::ops::embedding::Embedding;
-use crate::ops::index::scatter::Scatter;
-use crate::ops::index::table::Offset;
-use crate::ops::pointwise::activation::Silu;
-use crate::ops::pointwise::add::Add;
-use crate::ops::rotary::Rotation;
-use crate::ops::swiglu;
-use crate::ops::{attention::geometry, normalization::RmsNorm};
+use crate::ops::functional::attention::gqa::Read;
+use crate::ops::functional::embedding::Embedding;
+use crate::ops::functional::index::scatter::Scatter;
+use crate::ops::functional::index::table::Offset;
+use crate::ops::functional::pointwise::activation::Silu;
+use crate::ops::functional::pointwise::add::Add;
+use crate::ops::functional::rotary::Rotation;
+use crate::ops::functional::swiglu;
+use crate::ops::functional::{attention::geometry, normalization::RmsNorm};
 use crate::tensor::cache::Blocks;
 use crate::tensor::{
     axis::Single,

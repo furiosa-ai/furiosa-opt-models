@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use furiosa_opt_kernels::models::decoder::attention::qwen3::fp8::{
     Capacity, DEPTH, Hidden, HiddenHbm, Windows, layers as stack_layers,
 };
-use furiosa_opt_kernels::ops::attention::full::paged::chunks;
+use furiosa_opt_kernels::ops::functional::attention::full::paged::chunks;
 use furiosa_opt_std::prelude::*;
 
 use checkpoint::Checkpoint;

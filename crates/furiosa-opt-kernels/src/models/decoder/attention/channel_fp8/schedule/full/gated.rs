@@ -14,14 +14,16 @@ use super::super::{map::*, tiled::pair::MiddleHbm, whole::tile::*};
 use super::wave::*;
 use crate::Module;
 use crate::ops::{
-    linear::{
-        contract::{Contract, Descale},
-        scale::{Encode, Magnitude, Scale},
+    functional::{
+        linear::{
+            contract::{Contract, Descale},
+            scale::{Encode, Magnitude, Scale},
+        },
+        pointwise::SwiGlu,
+        reduction::Max,
+        transfer::{ClusterSwap, Transfer},
     },
     method::{Direct, Main, Sub, Switch, Target},
-    pointwise::SwiGlu,
-    reduction::Max,
-    transfer::{ClusterSwap, Transfer},
 };
 use crate::tensor::{
     memory::{Hbm, Layered},

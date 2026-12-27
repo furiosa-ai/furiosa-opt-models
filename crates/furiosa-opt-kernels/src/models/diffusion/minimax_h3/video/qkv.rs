@@ -5,7 +5,7 @@ use core::borrow::Borrow;
 use super::{AttentionWidth, Chips, HeadWidth, Hidden, Major, Normalized};
 use crate::Module;
 use crate::modules::attention;
-use crate::ops::linear::PerHead;
+use crate::ops::functional::linear::PerHead;
 use crate::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 

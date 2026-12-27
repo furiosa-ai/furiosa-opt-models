@@ -1,7 +1,7 @@
 //! Select the caller's pooling row, then apply the optional text projection.
 use super::Rows;
 use crate::Module;
-use crate::ops::index::{
+use crate::ops::functional::index::{
     gather::{Gather, RowStorage},
     table::Offset,
 };

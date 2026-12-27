@@ -8,8 +8,8 @@ use crate::modules::vision::Class;
 use crate::modules::vision::Patch;
 use crate::modules::vision::{Captured, GatedPosition, Mask, Merge, Pad, Positions, Rows};
 use crate::modules::{attention, feedforward, residual::Scaled, transformer};
-use crate::ops::image::Grid;
-use crate::ops::{
+use crate::ops::functional::image::Grid;
+use crate::ops::functional::{
     index::sequence::Sum,
     linear::Affine,
     normalization::LayerNorm,
@@ -142,7 +142,7 @@ pub type Layer = transformer::PreNorm<Attention, Mlp, Norm, Add>;
 
 type Attention = attention::Full<
     attention::Positioned<attention::Projection<Linear<VisionWidth, VisionWidth, 0>>, Unpositioned>,
-    crate::ops::attention::Attention<PhantomData<VisionHeads>, Scalar>,
+    crate::ops::functional::attention::Attention<PhantomData<VisionHeads>, Scalar>,
     Linear<VisionWidth, VisionWidth, 0>,
 >;
 

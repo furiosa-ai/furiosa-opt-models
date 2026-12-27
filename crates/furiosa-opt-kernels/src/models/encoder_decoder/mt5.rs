@@ -5,8 +5,8 @@
 //!   its decoder's rows are never scaled before it.
 
 use super::t5::{FORMS, Geometry, Heads};
-use crate::ops::attention::geometry::{self, QueryWidth};
-use crate::ops::swiglu;
+use crate::ops::functional::attention::geometry::{self, QueryWidth};
+use crate::ops::functional::swiglu;
 use furiosa_opt_std::prelude::*;
 
 /// A published mT5 checkpoint size, by its hub spelling: `"small"` is google/mt5-small.

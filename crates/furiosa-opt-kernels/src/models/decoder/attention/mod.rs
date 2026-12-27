@@ -359,7 +359,7 @@ axes![PaddedVocabulary = 152064];
 
 /// Qwen3-8B: hidden 4096, q 4096, kv 1024, intermediate 12288.
 pub mod extra_large {
-    use crate::ops::{attention::geometry, swiglu};
+    use crate::ops::functional::{attention::geometry, swiglu};
 
     pub type Hidden = geometry::Hidden<4096>;
     pub type Intermediate = swiglu::Intermediate<12288>;

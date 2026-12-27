@@ -11,12 +11,14 @@ use super::{Rows8, map::*};
 use crate::Module;
 use crate::models::decoder::attention::Head;
 use crate::ops::{
-    attention::full::paged,
-    index::{gather::Gather, scatter::Scatter},
+    functional::{
+        attention::full::paged,
+        index::{gather::Gather, scatter::Scatter},
+        reduction::Sum,
+        rotary::Rotary,
+        transfer::{ClusterSwap, Transfer},
+    },
     method::Sub,
-    reduction::Sum,
-    rotary::Rotary,
-    transfer::{ClusterSwap, Transfer},
 };
 use crate::tensor::{
     cache::Layer as Slot,

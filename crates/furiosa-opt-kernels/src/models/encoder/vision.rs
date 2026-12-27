@@ -4,8 +4,8 @@ use crate::models::Scalar;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language, residual::Residual, transformer, vision};
 use crate::ops;
-use crate::ops::image::{self, Grid, Image};
-use crate::ops::{
+use crate::ops::functional::image::{self, Grid, Image};
+use crate::ops::functional::{
     index::{
         gather::Gather,
         sequence::{Concat, Sum},
@@ -152,7 +152,7 @@ pub type Layer<W, I, H, A> = transformer::PreNorm<Attention<W, H>, Mlp<W, I, A>,
 
 type Attention<W, H> = attention::Full<
     attention::Projection<Linear<W, W>>,
-    ops::attention::Attention<PhantomData<H>, Scalar>,
+    ops::functional::attention::Attention<PhantomData<H>, Scalar>,
     Linear<W, W>,
 >;
 
@@ -221,7 +221,7 @@ pub type SiglipHead<D, I, A> = vision::Pool<
     Linear<D, D>,
     Linear<D, D>,
     Linear<D, D>,
-    ops::attention::Attention<PhantomData<A>, Scalar>,
+    ops::functional::attention::Attention<PhantomData<A>, Scalar>,
     Linear<D, D>,
     Residual<Norm<D>, Mlp<D, I, NewGelu>, Add>,
 >;

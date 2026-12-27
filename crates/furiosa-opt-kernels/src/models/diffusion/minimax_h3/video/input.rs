@@ -12,7 +12,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::linear::{Affine, Unrounded};
+use crate::ops::functional::linear::{Affine, Unrounded};
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 

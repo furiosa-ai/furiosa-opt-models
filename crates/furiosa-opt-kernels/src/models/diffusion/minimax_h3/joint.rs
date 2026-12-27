@@ -12,10 +12,10 @@ use crate::Module;
 use crate::Named;
 use crate::modules::attention::Full;
 use crate::modules::parallel::Exchanged;
-use crate::ops::attention::{Attention, flash, full::PackKeys};
-use crate::ops::collective::Pieces;
-use crate::ops::linear::Linear;
-use crate::ops::rotary::{Rotary, Rotation};
+use crate::ops::functional::attention::{Attention, flash, full::PackKeys};
+use crate::ops::functional::collective::Pieces;
+use crate::ops::functional::linear::Linear;
+use crate::ops::functional::rotary::{Rotary, Rotation};
 use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::axis::Rows;
 use crate::tensor::form::grouped::{Grouped, Layout};
@@ -73,17 +73,18 @@ where
         const {
             // Packed projection initializes only joined work. Both following tiled consumers
             // must end on that boundary, rather than read an uninitialized allocation suffix.
-            assert!(
-                (PARTS * ROW_BLOCK).is_multiple_of(
-                    crate::ops::attention::full::heads::Block::<
-                        Joined<R>,
-                        Part<A, PARTS>,
-                        flash::Head,
-                    >::SIZE
-                )
-            );
             assert!((PARTS * ROW_BLOCK).is_multiple_of(
-                crate::ops::attention::full::heads::tiles::Strip::<Part<A, PARTS>, flash::Head>::SIZE
+                crate::ops::functional::attention::full::heads::Block::<
+                    Joined<R>,
+                    Part<A, PARTS>,
+                    flash::Head,
+                >::SIZE
+            ));
+            assert!((PARTS * ROW_BLOCK).is_multiple_of(
+                crate::ops::functional::attention::full::heads::tiles::Strip::<
+                    Part<A, PARTS>,
+                    flash::Head,
+                >::SIZE
             ));
         }
         let projected = self.qkv.forward(device, &prefix.with(input.value()));

@@ -5,7 +5,7 @@ use crate::models::Scalar;
 use crate::{
     models::diffusion::autoencoder,
     modules::diffusion::{self, ddim},
-    ops::{
+    ops::functional::{
         convolution::Double,
         pointwise::{guidance, multiply::Scale, rescale::Denormalize},
     },

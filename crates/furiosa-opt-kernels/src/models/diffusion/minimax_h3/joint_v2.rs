@@ -1,5 +1,5 @@
 //! Four-chip joint block with exact online-softmax attention, over the primitives of
-//! [`algebra`](crate::ops::algebra).
+//! [`primitives`](crate::ops::primitives).
 //!
 //! - Hidden rows lie in HBM as groups of 16 rows by parts of 168 features, so a slice's run of a
 //!   tile is 21 whole 256-byte bursts. `local_rows` is a multiple of 256.
@@ -18,13 +18,18 @@ use furiosa_opt_std::prelude::*;
 use super::packing::{AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS};
 use crate::Module;
 use crate::ops::{
-    algebra::{Across, Contramap, Dot, Fold, Map, Monoid, Turns, ZipWith, at, at_mut, main, sub},
-    index::packed::Timestep,
-    linear::contract::rows::{ProjectRows, RowRegister},
+    functional::{
+        index::packed::Timestep,
+        pointwise::{Zero, activation::Silu},
+        vector::Silu as _,
+    },
     method::{Direct, Main, Pdma, Sub, Switch, Tdma},
-    pointwise::{Zero, activation::Silu},
-    transfer::{AllGather, AllToAll, InnerTile, TileWindow},
-    vector::Silu as _,
+    primitives::{
+        Across, Contramap, Dot, Fold, Map, Monoid, Turns, ZipWith, at, at_mut,
+        contract::rows::{ProjectRows, RowRegister},
+        contramap::{AllGather, AllToAll, InnerTile, TileWindow},
+        main, sub,
+    },
 };
 use crate::tensor::{map::ConstMapping, mapping::name_copies};
 
@@ -57,7 +62,7 @@ pub const HIDDEN_BYTES: usize = LocalCap::SIZE * Width::SIZE * size_of::<bf16>()
 pub mod mapping {
     use furiosa_opt_std::prelude::*;
 
-    use crate::ops::linear::contract::rows::RowRegister;
+    use crate::ops::primitives::contract::rows::RowRegister;
 
     axes![
         ChipAxis = 4,

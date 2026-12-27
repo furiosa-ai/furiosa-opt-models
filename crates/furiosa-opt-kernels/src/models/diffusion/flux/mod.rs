@@ -8,9 +8,9 @@ use crate::models::Scalar;
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::{attention, diffusion, feedforward};
-use crate::ops::attention::Attention;
-use crate::ops::image::{self, Rows};
-use crate::ops::{
+use crate::ops::functional::attention::Attention;
+use crate::ops::functional::image::{self, Rows};
+use crate::ops::functional::{
     attention::full,
     index::sequence,
     linear::Coefficients,

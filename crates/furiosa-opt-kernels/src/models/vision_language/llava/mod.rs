@@ -11,16 +11,16 @@
 use crate::Module;
 use crate::modules::attention;
 use crate::modules::{language as text, multimodal};
-use crate::ops::attention::gqa::Read;
-use crate::ops::embedding;
-use crate::ops::index::{gather::Gather, table::Offset};
-use crate::ops::rotary::Rotation;
+use crate::ops::functional::attention::gqa::Read;
+use crate::ops::functional::embedding;
+use crate::ops::functional::index::{gather::Gather, table::Offset};
+use crate::ops::functional::rotary::Rotation;
 use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
 
 use crate::models::decoder::attention::Geometry;
-use crate::ops::attention::geometry::QueryGroups;
-use crate::ops::normalization::RmsNorm;
+use crate::ops::functional::attention::geometry::QueryGroups;
+use crate::ops::functional::normalization::RmsNorm;
 use crate::tensor::cache::Blocks;
 use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;

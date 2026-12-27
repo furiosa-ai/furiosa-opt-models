@@ -4,7 +4,7 @@ use super::language::Hidden;
 use crate::Module;
 use crate::models::encoder::vision;
 use crate::modules::{feedforward::Mlp, language::SelectRow};
-use crate::ops::{
+use crate::ops::functional::{
     index::gather::Gather,
     linear::Affine,
     pointwise::{activation::Gelu, cast::Convert as Cast},

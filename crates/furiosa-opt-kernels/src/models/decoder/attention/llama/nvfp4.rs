@@ -26,12 +26,12 @@ use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
-use crate::ops::attention::full;
-use crate::ops::index::{gather::Gather, scatter::Scatter};
-use crate::ops::linear::nvfp4::tiled;
-use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
-use crate::ops::rotary::Rotary;
-use crate::ops::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
+use crate::ops::functional::attention::full;
+use crate::ops::functional::index::{gather::Gather, scatter::Scatter};
+use crate::ops::functional::linear::nvfp4::tiled;
+use crate::ops::functional::pointwise::{activation::Silu, multiply::Multiply};
+use crate::ops::functional::rotary::Rotary;
+use crate::ops::functional::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
 use crate::tensor::{
     form::{BlockScaled, Weight, nvfp4::W4A16},
     memory::{Hbm, Layered, Memory, StackedMemory},

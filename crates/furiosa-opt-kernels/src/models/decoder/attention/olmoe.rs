@@ -14,15 +14,15 @@ use crate::models::decoder::attention::{
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::{attention, feedforward};
-use crate::ops::attention::Attention;
-use crate::ops::embedding::Embedding;
-use crate::ops::index::scatter::Scatter;
-use crate::ops::pointwise::activation::Silu;
-use crate::ops::pointwise::add::Add;
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::rotary::Rotary;
-use crate::ops::swiglu;
-use crate::ops::{
+use crate::ops::functional::attention::Attention;
+use crate::ops::functional::embedding::Embedding;
+use crate::ops::functional::index::scatter::Scatter;
+use crate::ops::functional::pointwise::activation::Silu;
+use crate::ops::functional::pointwise::add::Add;
+use crate::ops::functional::pointwise::multiply::Multiply;
+use crate::ops::functional::rotary::Rotary;
+use crate::ops::functional::swiglu;
+use crate::ops::functional::{
     attention::geometry,
     linear::{Affine, Experts},
     normalization::RmsNorm,

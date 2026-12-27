@@ -10,8 +10,8 @@
 use super::Placement;
 use crate::Named;
 use crate::modules::diffusion;
-use crate::ops::linear::{Linear, modulation, split};
-use crate::ops::normalization::adaptive;
+use crate::ops::functional::linear::{Linear, modulation, split};
+use crate::ops::functional::normalization::adaptive;
 use crate::tensor::form::split::{Sides, Stacked};
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Parallelism;

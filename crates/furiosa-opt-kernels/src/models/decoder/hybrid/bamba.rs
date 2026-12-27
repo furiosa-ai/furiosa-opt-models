@@ -16,18 +16,20 @@ use crate::modules::recurrent::GateFirst;
 use crate::modules::{feedforward::glu::Glu, language, transformer};
 use crate::ops::{
     self,
-    attention::geometry::{QueryGroups, QueryWidth},
-    embedding::Lookup,
-    index::{
-        gather::{Gather, RowStorage},
-        scatter::Scatter,
-        table::KeyValue,
+    functional::{
+        attention::geometry::{QueryGroups, QueryWidth},
+        embedding::Lookup,
+        index::{
+            gather::{Gather, RowStorage},
+            scatter::Scatter,
+            table::KeyValue,
+        },
+        linear::Affine,
+        normalization::{Rms, RmsNorm},
+        pointwise::{activation::Silu, add::Add, multiply::Multiply},
+        recurrent::Length,
+        rotary::prefix,
     },
-    linear::Affine,
-    normalization::{Rms, RmsNorm},
-    pointwise::{activation::Silu, add::Add, multiply::Multiply},
-    recurrent::Length,
-    rotary::prefix,
 };
 use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
@@ -105,7 +107,7 @@ pub type Attention = attention::Cached<
     prefix::Rotary<AttentionHead, Rotated>,
     Scatter,
     Gather,
-    ops::attention::Attention<PhantomData<AttentionHeads>, Scalar>,
+    ops::functional::attention::Attention<PhantomData<AttentionHeads>, Scalar>,
     Linear<Width, Width>,
 >;
 

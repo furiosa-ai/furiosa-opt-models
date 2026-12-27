@@ -12,11 +12,11 @@ use crate::Module;
 use crate::models::encoder::Unpositioned;
 pub use crate::models::{Ids, Scalar};
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
-use crate::ops::attention::Attention;
-use crate::ops::attention::geometry;
-pub use crate::ops::attention::geometry::Vocabulary;
-use crate::ops::swiglu;
-use crate::ops::{
+use crate::ops::functional::attention::Attention;
+use crate::ops::functional::attention::geometry;
+pub use crate::ops::functional::attention::geometry::Vocabulary;
+use crate::ops::functional::swiglu;
+use crate::ops::functional::{
     convolution::{Bias, Convolution, Temporal, Transpose},
     embedding::Lookup,
     index::{gather::Gather, scatter::Scatter},

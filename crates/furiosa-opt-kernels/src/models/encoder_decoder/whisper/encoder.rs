@@ -2,7 +2,7 @@
 
 use super::{Ids, Rows};
 use crate::Module;
-use crate::ops::convolution::Half;
+use crate::ops::functional::convolution::Half;
 use furiosa_opt_std::prelude::*;
 
 /// Spectrogram embedding, unmasked transformer layers, and final normalization.

@@ -4,8 +4,8 @@
 use core::marker::PhantomData;
 
 use crate::Module;
-use crate::ops::linear::Affine;
-use crate::ops::recurrent::{Length, Rows};
+use crate::ops::functional::linear::Affine;
+use crate::ops::functional::recurrent::{Length, Rows};
 use furiosa_opt_std::prelude::*;
 
 /// Per-layer state: the convolution window and the recurrent scan's accumulated state.

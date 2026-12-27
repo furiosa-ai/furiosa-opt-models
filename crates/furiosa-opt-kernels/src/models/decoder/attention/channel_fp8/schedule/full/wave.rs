@@ -7,7 +7,7 @@ use super::super::super::{Capacity, Hidden};
 use super::super::{map::*, whole::tile::*};
 use crate::Module;
 use crate::ops::{
-    linear::scale::Quantize,
+    functional::linear::scale::Quantize,
     method::{Direct, Sub, Target},
 };
 use crate::tensor::{parallel::Chip, scaled::Fp8Channel};

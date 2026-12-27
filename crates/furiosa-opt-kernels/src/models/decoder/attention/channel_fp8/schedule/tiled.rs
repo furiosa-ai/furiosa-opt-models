@@ -10,7 +10,10 @@ use super::super::{ClO, DEPTH, HiddenHbm, Launch, Stack};
 use super::{map::*, whole::tile::*};
 use crate::Module;
 use crate::models::decoder::attention::Head;
-use crate::ops::{index::scatter::Scatter, method::Main, rotary::Rotary};
+use crate::ops::{
+    functional::{index::scatter::Scatter, rotary::Rotary},
+    method::Main,
+};
 
 /// A row's factor beside every cluster's outputs, or beside the cluster's own.
 type ByHead<S> = RowFactors<ClRep, S, R>;

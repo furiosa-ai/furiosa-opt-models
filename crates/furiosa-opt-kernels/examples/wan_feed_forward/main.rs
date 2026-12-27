@@ -12,7 +12,7 @@ use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::diffusion::wan::{
     Expanded, FeedForward, Hidden, RowsHbm, StepHbm, Tokens, Vectors, feed_forward,
 };
-use furiosa_opt_kernels::ops::linear::restore::Restore;
+use furiosa_opt_kernels::ops::functional::linear::restore::Restore;
 use furiosa_opt_std::prelude::*;
 
 type Failure = Box<dyn std::error::Error>;

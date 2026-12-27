@@ -5,13 +5,13 @@ use super::packing::{
     TEXT_STRIP,
 };
 use super::{embeddings::Chips, joint_v2, positions::Positions};
-use crate::ops::attention::{
+use crate::ops::functional::attention::{
     flash,
     full::{PackInputs, PackPlan},
 };
-use crate::ops::collective::Pieces;
-use crate::ops::index::packed::{RowInputs, RowPlan, SpanPlan, live::SpanInputs};
-use crate::ops::rotary::Rotation;
+use crate::ops::functional::collective::Pieces;
+use crate::ops::functional::index::packed::{RowInputs, RowPlan, SpanPlan, live::SpanInputs};
+use crate::ops::functional::rotary::Rotation;
 use crate::tensor::{
     axis::Rows,
     live::{BlockPrefix, ExtentRange, PrefixInputs, PrefixPlan},
@@ -380,12 +380,12 @@ mod device_tests {
     use super::super::packing::{Modality, tests::RequestRows};
     use super::{BlockInputs, BlockPlan, Capacity, Chips, Rows};
     use crate::Module;
-    use crate::ops::attention::{flash, full};
-    use crate::ops::collective::Pieces;
-    use crate::ops::index::packed::{Group, Rows as PackedRows, Table};
-    use crate::ops::normalization::AdaptiveRms;
-    use crate::ops::pointwise::SwiGlu;
-    use crate::ops::swiglu::{GateUp, Intermediate};
+    use crate::ops::functional::attention::{flash, full};
+    use crate::ops::functional::collective::Pieces;
+    use crate::ops::functional::index::packed::{Group, Rows as PackedRows, Table};
+    use crate::ops::functional::normalization::AdaptiveRms;
+    use crate::ops::functional::pointwise::SwiGlu;
+    use crate::ops::functional::swiglu::{GateUp, Intermediate};
     use crate::tensor::form::Weight;
     use crate::tests::DEVICE;
     use flash::{Duo, Head, Span};

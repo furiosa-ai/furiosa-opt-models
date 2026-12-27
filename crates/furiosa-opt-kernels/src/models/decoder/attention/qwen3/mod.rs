@@ -21,17 +21,17 @@ use crate::models::decoder::{Form, SliceForm, launch};
 use crate::modules::attention::{self, NormalizedQkv};
 use crate::modules::language::{self, Greedy};
 use crate::modules::transformer;
-use crate::ops::attention::full::{self, head::Replicated, paged};
-use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth, scale};
-use crate::ops::embedding::Embedding;
-use crate::ops::index::gather::Gather;
-use crate::ops::index::scatter::Scatter;
-use crate::ops::linear::Affine;
-use crate::ops::normalization::{RmsNorm, span::Tiled};
-use crate::ops::pointwise::add::Add;
-use crate::ops::reduction::Argmax;
-use crate::ops::rotary::Rotary;
-use crate::ops::swiglu;
+use crate::ops::functional::attention::full::{self, head::Replicated, paged};
+use crate::ops::functional::attention::geometry::{self, QueryGroups, QueryWidth, scale};
+use crate::ops::functional::embedding::Embedding;
+use crate::ops::functional::index::gather::Gather;
+use crate::ops::functional::index::scatter::Scatter;
+use crate::ops::functional::linear::Affine;
+use crate::ops::functional::normalization::{RmsNorm, span::Tiled};
+use crate::ops::functional::pointwise::add::Add;
+use crate::ops::functional::reduction::Argmax;
+use crate::ops::functional::rotary::Rotary;
+use crate::ops::functional::swiglu;
 use crate::specialize::attention::Decode;
 use crate::tensor::axis::{self, Limit};
 use crate::tensor::form::Weight;
@@ -541,7 +541,7 @@ pub(crate) const fn tiles<S: Geometry + Decode + 'static>() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::index::table::FIELDS;
+    use crate::ops::functional::index::table::FIELDS;
 
     /// A call of a size's rows, each attending its whole compiled context, plans within the tiles
     /// the size's launch work is compiled for, under either tiling.

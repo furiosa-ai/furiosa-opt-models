@@ -8,7 +8,7 @@ use crate::models::diffusion::minimax_h3::{
     joint, transformer,
 };
 use crate::modules::attention;
-use crate::ops::{
+use crate::ops::functional::{
     attention::flash,
     index::{
         gather::{Gather, RowStorage},

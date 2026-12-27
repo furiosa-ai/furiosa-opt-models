@@ -13,9 +13,9 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::convolution::frames::{Frames, Window, Zero};
-use crate::ops::convolution::input::Lifted;
-use crate::ops::convolution::{Bias, Coefficients, Convolution, Produced};
+use crate::ops::functional::convolution::frames::{Frames, Window, Zero};
+use crate::ops::functional::convolution::input::Lifted;
+use crate::ops::functional::convolution::{Bias, Coefficients, Convolution, Produced};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;

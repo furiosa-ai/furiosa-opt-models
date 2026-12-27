@@ -11,16 +11,18 @@ use super::super::{
 use crate::Module;
 use crate::models::decoder::attention::Head;
 use crate::ops::{
-    attention,
-    linear::{
-        contract::Contract,
-        scale::{Encode, Magnitude, Quantize, Scale},
+    functional::{
+        attention,
+        linear::{
+            contract::Contract,
+            scale::{Encode, Magnitude, Quantize, Scale},
+        },
+        normalization::RmsNorm,
+        pointwise::{SwiGlu, add::Add},
+        reduction::Max,
+        transfer::{ClusterSwap, Transfer},
     },
     method::{Direct, Main, Sub, Switch, Target, Tdma},
-    normalization::RmsNorm,
-    pointwise::{SwiGlu, add::Add},
-    reduction::Max,
-    transfer::{ClusterSwap, Transfer},
 };
 use crate::tensor::{
     parallel::Chip,

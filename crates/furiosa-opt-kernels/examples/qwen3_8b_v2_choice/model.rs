@@ -11,7 +11,7 @@ use furiosa_opt_kernels::modules::{
     feedforward::glu::Glu,
     transformer::PreNorm,
 };
-use furiosa_opt_kernels::ops::{
+use furiosa_opt_kernels::ops::functional::{
     attention::{
         self,
         full::paged::{self, Plan, Tiling, chunks},

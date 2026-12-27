@@ -9,10 +9,10 @@ pub use crate::models::Scalar;
 use crate::modules::gaussian::{self, Sample};
 use crate::modules::{self, convolution, residual};
 use crate::modules::{attention::Full, language};
-use crate::ops::attention;
-use crate::ops::gaussian::Mode;
-pub use crate::ops::gaussian::Moments;
-use crate::ops::{
+use crate::ops::functional::attention;
+use crate::ops::functional::gaussian::Mode;
+pub use crate::ops::functional::gaussian::Moments;
+use crate::ops::functional::{
     convolution::{Bias, Convolution, Flatten, Restore, Spatial, Upsample},
     linear::Coefficients,
     normalization::GroupNorm,

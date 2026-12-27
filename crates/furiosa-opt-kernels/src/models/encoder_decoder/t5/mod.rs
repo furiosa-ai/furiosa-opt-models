@@ -15,11 +15,11 @@ pub use crate::models::{Ids, Scalar};
 use crate::modules::attention::relative;
 use crate::modules::multimodal;
 use crate::modules::{attention, feedforward, feedforward::glu::Glu, transformer};
-use crate::ops::attention::Attention;
-pub use crate::ops::attention::geometry::Heads;
-use crate::ops::attention::geometry::{self, QueryWidth};
-use crate::ops::swiglu;
-use crate::ops::{
+use crate::ops::functional::attention::Attention;
+pub use crate::ops::functional::attention::geometry::Heads;
+use crate::ops::functional::attention::geometry::{self, QueryWidth};
+use crate::ops::functional::swiglu;
+use crate::ops::functional::{
     embedding::Lookup,
     index::scatter::Store,
     linear::Coefficients,

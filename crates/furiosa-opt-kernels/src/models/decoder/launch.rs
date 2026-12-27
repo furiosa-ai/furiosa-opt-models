@@ -16,17 +16,17 @@ use crate::models::decoder::attention::{
 use crate::modules::attention::{self, key_value};
 use crate::modules::language::{self, Selected};
 use crate::modules::lora::{self, Rank};
-use crate::ops::attention::full::paged;
-use crate::ops::attention::gqa::Cache;
-use crate::ops::embedding;
-use crate::ops::linear::affine::Columns;
-use crate::ops::linear::query::matrix::Width;
-use crate::ops::normalization::Blocked;
-use crate::ops::rotary::{
+use crate::ops::functional::attention::full::paged;
+use crate::ops::functional::attention::gqa::Cache;
+use crate::ops::functional::embedding;
+use crate::ops::functional::linear::affine::Columns;
+use crate::ops::functional::linear::query::matrix::Width;
+use crate::ops::functional::normalization::Blocked;
+use crate::ops::functional::rotary::{
     self, SplitHalf,
     group::{self, TableIn},
 };
-use crate::ops::swiglu::GateUp;
+use crate::ops::functional::swiglu::GateUp;
 use crate::specialize::attention::Decode;
 use crate::tensor::cache::Blocks;
 use crate::tensor::memory::{Hbm, Memory};

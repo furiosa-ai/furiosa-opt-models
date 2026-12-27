@@ -2,10 +2,10 @@
 
 use super::{InDm, Tree};
 use crate::Module;
-use crate::ops::index::scatter::Store;
-use crate::ops::normalization::span::{Selection, Span};
-use crate::ops::normalization::{Blocked, Spread};
-use crate::ops::reduction;
+use crate::ops::functional::index::scatter::Store;
+use crate::ops::functional::normalization::span::{Selection, Span};
+use crate::ops::functional::normalization::{Blocked, Spread};
+use crate::ops::functional::reduction;
 use crate::tensor::live::{Fill, Live, OnTile, Spill};
 use crate::tensor::scalar::Value;
 use crate::tensor::{axis::Rows, parallel::Chip};
@@ -134,9 +134,9 @@ impl<'a, Capacity: AxisName, R: AxisName>
 mod tests {
     use super::super::Greedy;
     use super::*;
-    use crate::ops::linear::Affine;
-    use crate::ops::normalization::tests::blocked;
-    use crate::ops::reduction::Argmax;
+    use crate::ops::functional::linear::Affine;
+    use crate::ops::functional::normalization::tests::blocked;
+    use crate::ops::functional::reduction::Argmax;
 
     use crate::tests::DEVICE;
 

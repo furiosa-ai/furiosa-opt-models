@@ -5,7 +5,7 @@
 //! runtime work stride. This descriptor specifies addresses, not a kernel or exchange dispatch.
 //! Padding has no semantic position. Consumers must initialize computed padding before reading it.
 
-use crate::ops::index::packed::{RowPlan, SpanPlan};
+use crate::ops::functional::index::packed::{RowPlan, SpanPlan};
 use crate::tensor::{axis::Rows, live::BlockPrefix};
 use furiosa_opt_std::prelude::AxisName;
 use std::{io, ops::Range};
@@ -465,7 +465,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::ops::attention::full::PackPlan;
+    use crate::ops::functional::attention::full::PackPlan;
     use crate::tensor::axis;
     use std::collections::BTreeSet;
 
@@ -806,8 +806,8 @@ mod device_tests {
         Capacity,
         tests::{RequestRows, key_plan},
     };
-    use crate::ops::attention::full::pack::tests::run;
-    use crate::ops::index::packed::{
+    use crate::ops::functional::attention::full::pack::tests::run;
+    use crate::ops::functional::index::packed::{
         RowPlan,
         row_tests::{Case, cases},
     };

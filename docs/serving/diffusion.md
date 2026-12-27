@@ -144,7 +144,7 @@ To run the four-chip attention and exchange case, make four free chips available
 
 ```bash
 cargo furiosa-opt test -p furiosa-opt-kernels --release --lib \
-  ops::collective::prefix::tests::attention::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
+  ops::functional::collective::prefix::tests::attention::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
   -- --exact --test-threads 1
 ```
 

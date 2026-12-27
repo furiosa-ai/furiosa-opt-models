@@ -3,8 +3,8 @@ use super::{NormalizedEncoder, Unpositioned};
 use crate::Module;
 pub use crate::models::{Ids, Scalar};
 use crate::modules::{attention, feedforward, language, transformer};
-use crate::ops::attention::Attention;
-use crate::ops::{
+use crate::ops::functional::attention::Attention;
+use crate::ops::functional::{
     embedding::Lookup,
     linear::Coefficients,
     normalization::LayerNorm,

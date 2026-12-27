@@ -7,9 +7,9 @@
 //! - Every op is generic over the chips its tensors lie on, each chip routing its own rows.
 
 use crate::Module;
-use crate::ops::collective::AllReduce;
-use crate::ops::linear::experts::{Indices, Rows};
-use crate::ops::normalization::{Chunk, FeatureSlices};
+use crate::ops::functional::collective::AllReduce;
+use crate::ops::functional::linear::experts::{Indices, Rows};
+use crate::ops::functional::normalization::{Chunk, FeatureSlices};
 use crate::tensor::mapping::{BroadcastClusters as Cluster, Rows as Layout};
 use crate::tensor::parallel::{Chip, Parallel, Parallelism};
 use crate::tensor::scalar;
@@ -427,14 +427,14 @@ fn fold<R: AxisName, K: AxisName, W: AxisName, C: M>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::normalization::tests::random;
+    use crate::ops::functional::normalization::tests::random;
     use crate::tensor::axis::SixtyFour;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
     use crate::modules::feedforward::ExpertMlp;
-    use crate::ops::linear::experts::Experts as Bank;
-    use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
+    use crate::ops::functional::linear::experts::Experts as Bank;
+    use crate::ops::functional::pointwise::{activation::Silu, multiply::Multiply};
 
     axes![Experts = 128, Selected = 8, Hidden = 2048];
 

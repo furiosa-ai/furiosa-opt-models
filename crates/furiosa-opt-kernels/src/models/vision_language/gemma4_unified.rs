@@ -16,10 +16,10 @@ use furiosa_opt_std::prelude::*;
 
 use super::media::{self, Coordinate};
 use crate::Module;
-use crate::ops::embedding::Factorized;
-use crate::ops::linear::{Affine, Linear};
-use crate::ops::normalization::{LayerNorm, UnitRmsNorm};
-use crate::ops::pointwise::add::Add;
+use crate::ops::functional::embedding::Factorized;
+use crate::ops::functional::linear::{Affine, Linear};
+use crate::ops::functional::normalization::{LayerNorm, UnitRmsNorm};
+use crate::ops::functional::pointwise::add::Add;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 

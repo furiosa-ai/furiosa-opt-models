@@ -3,14 +3,14 @@
 pub use readout::Selected;
 
 use crate::Module;
-use crate::ops::index::gather::{self, Rows};
-use crate::ops::index::scatter::Store;
-use crate::ops::linear::affine::{self};
-use crate::ops::linear::stream::{Columns, ToDm};
-use crate::ops::linear::{Affine, Biased};
-use crate::ops::normalization::span::Span;
-use crate::ops::normalization::{Blocked, Spread};
-use crate::ops::reduction::{self, Argmax};
+use crate::ops::functional::index::gather::{self, Rows};
+use crate::ops::functional::index::scatter::Store;
+use crate::ops::functional::linear::affine::{self};
+use crate::ops::functional::linear::stream::{Columns, ToDm};
+use crate::ops::functional::linear::{Affine, Biased};
+use crate::ops::functional::normalization::span::Span;
+use crate::ops::functional::normalization::{Blocked, Spread};
+use crate::ops::functional::reduction::{self, Argmax};
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::{axis::Tile, parallel::Chip};
@@ -407,7 +407,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::attention::geometry::Hidden as Width;
+    use crate::ops::functional::attention::geometry::Hidden as Width;
     use crate::tensor::axis::{Eight, Rows};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

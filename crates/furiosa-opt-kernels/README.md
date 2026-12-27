@@ -16,7 +16,9 @@ Parameters belong to a module, and each call supplies operands and writable stat
 src/
   lib.rs          Crate root; the Module traits and generic combinators are imported from it
   module.rs       Module trait and its device-call aliases
-  ops/            Numerical operations and tensor layouts
+  ops/            Numerical operations
+    primitives/   The six device commands an operation is written in
+    functional/   Operations over them, such as attention
   modules/        Reusable function structures
     generic/      General composition and layer containers
   models/         Model definitions, weight trees, and device entries

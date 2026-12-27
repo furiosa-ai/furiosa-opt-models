@@ -17,7 +17,7 @@ use crate::models::decoder::{
     attention::{Head, KvHeads},
     form, launch,
 };
-use crate::ops::linear::nvfp4::tiled;
+use crate::ops::functional::linear::nvfp4::tiled;
 use crate::tensor::{
     form::nvfp4::W4A16,
     memory::{Depth, Hbm, Layered, StackedTensor},
@@ -173,7 +173,7 @@ fn factor<C: M, S: M>(
 /// More rows than one group: a weight tile restores to BF16 once for all of them.
 pub mod many {
     use super::*;
-    use crate::ops::linear::restore::Restore;
+    use crate::ops::functional::linear::restore::Restore;
 
     /// The BF16 values of a weight tile, each `code * block scale * tensor scale` rounded once.
     #[inline]
@@ -199,7 +199,7 @@ pub mod many {
 /// One group of rows: its partials take the block scales, which costs less than restoring.
 pub mod few {
     use super::*;
-    use crate::ops::linear::contract::blocks::ContractBlocks;
+    use crate::ops::functional::linear::contract::blocks::ContractBlocks;
 
     #[inline]
     pub fn ready<C: M, S: M, E: M, B: M>(

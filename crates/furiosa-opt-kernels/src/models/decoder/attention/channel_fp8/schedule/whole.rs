@@ -7,7 +7,10 @@ use super::super::{ClDown, ClO, DEPTH, HiddenHbm, Launch, Stack};
 use super::map::*;
 use crate::Module;
 use crate::models::decoder::attention::Head;
-use crate::ops::{index::scatter::Scatter, method::Sub, rotary::Rotary};
+use crate::ops::{
+    functional::{index::scatter::Scatter, rotary::Rotary},
+    method::Sub,
+};
 use tile::*;
 
 /// What a tile of 128 rows needs beside the shared [`map`](super::map), a slice holding 256

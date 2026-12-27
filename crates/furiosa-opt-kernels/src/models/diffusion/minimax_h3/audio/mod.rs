@@ -17,12 +17,12 @@ use crate::Module;
 use crate::Named;
 use crate::models::diffusion::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use crate::modules::convolution::AntiAliased;
-use crate::ops::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
-use crate::ops::convolution::input::Lift;
-use crate::ops::convolution::output::{Lag, Lane, Term, Waveform};
-use crate::ops::convolution::residual::{Mean, Sum};
-use crate::ops::convolution::transpose::{self, Half, Phased, Quad, Three, Upsampled};
-use crate::ops::convolution::{self, Convolution, Produced, Reach, Split};
+use crate::ops::functional::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
+use crate::ops::functional::convolution::input::Lift;
+use crate::ops::functional::convolution::output::{Lag, Lane, Term, Waveform};
+use crate::ops::functional::convolution::residual::{Mean, Sum};
+use crate::ops::functional::convolution::transpose::{self, Half, Phased, Quad, Three, Upsampled};
+use crate::ops::functional::convolution::{self, Convolution, Produced, Reach, Split};
 use crate::tensor::memory::{Hbm, Memory};
 
 // The folded input's output axis must also name the first stage's input axis.
@@ -221,7 +221,7 @@ pub type Head<C = Chips, X = Hbm> = WaveformHead<
 >;
 
 /// Stereo latent rows, 207 live out of 208 allocated rows per channel.
-pub type Input<C = Chips> = crate::ops::convolution::input::Rows<Latent, C>;
+pub type Input<C = Chips> = crate::ops::functional::convolution::input::Rows<Latent, C>;
 
 /// Stereo waveform, 165,600 live samples per channel in a 166,400-sample envelope.
 /// Consumers trim each channel to `Samples::SAMPLES`, rather than concatenate padding as audio.

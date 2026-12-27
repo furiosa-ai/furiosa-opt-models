@@ -14,14 +14,14 @@ use crate::models::decoder::attention::{
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::{attention, feedforward};
-use crate::ops::attention::Attention;
-use crate::ops::embedding;
-use crate::ops::index::scatter::Scatter;
-use crate::ops::pointwise::activation::Silu;
-use crate::ops::pointwise::add;
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::rotary::Rotary;
-use crate::ops::{
+use crate::ops::functional::attention::Attention;
+use crate::ops::functional::embedding;
+use crate::ops::functional::index::scatter::Scatter;
+use crate::ops::functional::pointwise::activation::Silu;
+use crate::ops::functional::pointwise::add;
+use crate::ops::functional::pointwise::multiply::Multiply;
+use crate::ops::functional::rotary::Rotary;
+use crate::ops::functional::{
     attention::geometry,
     linear::{Affine, Experts},
     normalization::RmsNorm,
@@ -159,7 +159,7 @@ impl<const N: usize> AxisName for Queries<N> {
     const SIZE: usize = N;
 }
 
-pub type Vocabulary = crate::ops::attention::geometry::Vocabulary<151936>;
+pub type Vocabulary = crate::ops::functional::attention::geometry::Vocabulary<151936>;
 
 #[derive(Clone, Debug)]
 pub struct ExpertCount<const N: usize = EXPERTS>;

@@ -21,7 +21,7 @@ use crate::models::decoder::{
     form::Affine,
     launch,
 };
-use crate::ops::{
+use crate::ops::functional::{
     attention::full::head::{Scale, Stored},
     normalization::RmsNorm,
 };

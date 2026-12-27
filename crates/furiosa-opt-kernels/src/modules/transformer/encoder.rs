@@ -1,7 +1,7 @@
 //! An encoder stack that copies selected layer inputs out as features before its final norm.
 
 use crate::Module;
-use crate::ops::index::scatter::Store;
+use crate::ops::functional::index::scatter::Store;
 use furiosa_opt_std::prelude::{
     Broadcast, Device, DeviceSend, HbmTensor, M, MaterializableScalar, m, unroll,
 };

@@ -1,7 +1,7 @@
 //! A diagonal Gaussian over moments of channels [mean, log-variance]: its mode, or a sample from
 //! noise the caller supplies.
 use crate::Module;
-use crate::ops::gaussian::{Input, Latent};
+use crate::ops::functional::gaussian::{Input, Latent};
 use furiosa_opt_std::prelude::*;
 
 /// A diagonal Gaussian: its mode without a noise operand, a sample with one.

@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 use super::super::{ClO, DEPTH, HiddenHbm, Launch, Stack};
 use super::{map::*, tiled::pair, whole::tile::*};
 use crate::Module;
-use crate::ops::{index::scatter::Scatter, method::Main};
+use crate::ops::{functional::index::scatter::Scatter, method::Main};
 
 mod gated;
 mod heads;

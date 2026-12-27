@@ -1,36 +1,15 @@
-//! Numerical operations and their device layouts.
+//! Numerical operations and their device layouts, in two layers.
+//!
+//! - [`primitives`] are single device commands, and the only place that names the vector engine's
+//!   operators and a Tensor Unit's pipeline.
+//! - [`functional`] composes them into the functions of a model, such as attention.
 
-#![deny(clippy::arbitrary_source_item_ordering)]
-
-// Execution methods.
+pub mod functional;
 pub mod method;
+pub mod primitives;
 
-// The primitives ops are written in.
-pub mod algebra;
-
-// Elementwise functions.
-pub mod pointwise;
-pub(crate) mod vector;
-
-// Projection and normalization.
-pub mod linear;
-pub mod normalization;
-pub mod swiglu;
-
-// Attention and sequence mixing.
-pub mod attention;
-pub mod recurrent;
-pub mod rotary;
-
-// Indexing and communication.
-pub mod collective;
-/// Rows selected or stored by index, and words copied between device buffers.
-pub mod index;
-pub mod reduction;
-pub mod transfer;
-
-// Image and embedding functions.
-pub mod convolution;
-pub mod embedding;
-pub mod gaussian;
-pub mod image;
+// The paths `furiosa-opt-models` imports.
+pub use functional::{
+    attention, collective, convolution, embedding, index, linear, normalization, pointwise,
+    reduction, rotary, swiglu,
+};

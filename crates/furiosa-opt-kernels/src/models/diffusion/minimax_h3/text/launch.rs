@@ -4,7 +4,7 @@ use super::super::packing::DEFAULT_MAX_TEXT;
 use super::{self as text, Head};
 use crate::Module;
 use crate::modules::attention;
-use crate::ops::{
+use crate::ops::functional::{
     attention::gqa::causal,
     embedding::Ids,
     index::{
@@ -95,7 +95,7 @@ impl Module<(HiddenChunk, &Tokens)> for Layer<'_, '_> {
     }
 }
 
-pub(super) type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
+pub(super) type KeyPanel = crate::ops::functional::attention::full::paged::chunks::Cache;
 
 type PanelCount = Count<ChunkRows, KeyPanel>;
 type Panels = m![PanelCount];

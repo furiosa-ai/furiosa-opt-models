@@ -2,7 +2,7 @@
 
 use super::{Chips, HeadWidth, LIVE, Rows, TOKENS};
 use crate::modules::attention;
-use crate::ops::attention::{flash::Span, single};
+use crate::ops::functional::attention::{flash::Span, single};
 use furiosa_opt_std::prelude::*;
 use half::f16;
 

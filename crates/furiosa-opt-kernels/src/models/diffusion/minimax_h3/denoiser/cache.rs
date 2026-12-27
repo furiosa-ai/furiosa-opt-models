@@ -8,7 +8,7 @@ use super::super::{request, transformer};
 use super::launch::EmbeddedTime;
 use crate::Module;
 use crate::models::diffusion::minimax_h3::embeddings::{Chips, Time, Width};
-use crate::ops::{
+use crate::ops::functional::{
     index::{packed::Table, scatter::Store},
     pointwise::{abs::Abs, add::Add as AddRows, subtract::Subtract as SubtractRows, sum::Sum},
 };
@@ -116,8 +116,8 @@ where
 
 /// Only lane zero of each FP32 eight-lane total is defined, independently on each chip.
 pub type Totals = (
-    crate::ops::pointwise::sum::Total<Chips>,
-    crate::ops::pointwise::sum::Total<Chips>,
+    crate::ops::functional::pointwise::sum::Total<Chips>,
+    crate::ops::functional::pointwise::sum::Total<Chips>,
 );
 type Magnitudes = (Sum<AbsDiff>, Sum<Abs>);
 pub type Operands<'a, R> = (&'a Hidden<R>, &'a Hidden<R>);

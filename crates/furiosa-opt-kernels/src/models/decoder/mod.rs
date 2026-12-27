@@ -13,11 +13,11 @@ use crate::modules::feedforward::glu::Glu;
 use crate::modules::language::Greedy;
 use crate::modules::parallel::RowParallel;
 use crate::ops;
-use crate::ops::collective::AllGather;
-use crate::ops::linear::{self, fp8};
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::pointwise::multiply::{QueryScale, Temperature};
-use crate::ops::rotary;
+use crate::ops::functional::collective::AllGather;
+use crate::ops::functional::linear::{self, fp8};
+use crate::ops::functional::pointwise::multiply::Multiply;
+use crate::ops::functional::pointwise::multiply::{QueryScale, Temperature};
+use crate::ops::functional::rotary;
 use crate::specialize::attention::Strategy;
 use crate::tensor::axis;
 use crate::tensor::mapping::Reshape;
@@ -415,8 +415,8 @@ pub mod form {
     use super::{
         Form, Layered, Memory, PhantomData, Projection, SliceForm, StackedMemory, fp8, linear,
     };
-    use crate::ops::linear::{output, query};
-    use crate::ops::swiglu;
+    use crate::ops::functional::linear::{output, query};
+    use crate::ops::functional::swiglu;
     use crate::tensor;
     use crate::tensor::form::fp8::{Block, Cancelled, Rows, Scales};
     use crate::tensor::form::nvfp4::{self, Early, Late, Summed, W4A4, W4A16};
@@ -1084,7 +1084,7 @@ pub type Position<A, D = bf16, Chips = Chip> =
 
 /// Grouped-query attention of group `A` over each chip's heads of placement `P`, its scores
 /// multiplied by `SCALE` (FP32 bits), over the windows of history a call pages.
-pub type Attend<A, const SCALE: usize, P = Parallel<1>> = ops::attention::Attention<
+pub type Attend<A, const SCALE: usize, P = Parallel<1>> = ops::functional::attention::Attention<
     PhantomData<(
         <P as Placement>::Local<<A as Attention>::Heads>,
         <A as Attention>::Groups,

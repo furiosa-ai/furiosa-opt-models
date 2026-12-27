@@ -16,9 +16,11 @@ use super::wave::*;
 use crate::Module;
 use crate::models::decoder::attention::Head;
 use crate::ops::{
-    linear::contract::{Contract, Descale},
+    functional::{
+        linear::contract::{Contract, Descale},
+        rotary::Rotary,
+    },
     method::{Direct, Main, Sub, Switch, Target},
-    rotary::Rotary,
 };
 use crate::tensor::{
     memory::{Hbm, Layered},

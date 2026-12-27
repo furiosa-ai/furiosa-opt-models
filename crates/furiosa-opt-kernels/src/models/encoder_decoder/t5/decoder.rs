@@ -6,7 +6,7 @@ use crate::models::encoder::Unpositioned;
 use crate::modules::attention::relative;
 use crate::modules::{attention, language, transformer};
 use crate::ops;
-use crate::ops::{
+use crate::ops::functional::{
     index::{gather::Gather, scatter::Scatter},
     pointwise::{add::Add, multiply::Scale},
 };
@@ -106,7 +106,7 @@ type Attention<Width, KvWidth, Heads> = attention::Cached<
     Unpositioned,
     Scatter,
     Gather,
-    ops::attention::Attention<PhantomData<Heads>, Scalar>,
+    ops::functional::attention::Attention<PhantomData<Heads>, Scalar>,
     Linear<KvWidth, Width>,
 >;
 
@@ -115,7 +115,7 @@ type CrossAttention<Width, KvWidth, Heads> = attention::Cross<
     KeyValueProjection<Width, KvWidth>,
     Scatter,
     Gather,
-    ops::attention::Attention<PhantomData<Heads>, Scalar>,
+    ops::functional::attention::Attention<PhantomData<Heads>, Scalar>,
     Linear<KvWidth, Width>,
 >;
 

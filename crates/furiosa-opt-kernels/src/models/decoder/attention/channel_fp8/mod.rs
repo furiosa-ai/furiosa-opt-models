@@ -27,7 +27,7 @@ use crate::models::decoder::{
     launch,
 };
 use crate::modules::{attention::Projection, feedforward::glu::Glu, language};
-use crate::ops::{
+use crate::ops::functional::{
     attention::full,
     embedding::Embedding,
     index::{gather::Gather, scatter::Scatter},

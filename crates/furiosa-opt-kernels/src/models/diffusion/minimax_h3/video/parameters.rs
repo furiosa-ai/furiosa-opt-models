@@ -5,9 +5,9 @@ use core::marker::PhantomData;
 
 use super::{EPSILON, Hidden};
 use crate::Module;
-use crate::ops::linear::{self, Unrounded};
-use crate::ops::normalization::LayerNorm;
-use crate::ops::pointwise::gated;
+use crate::ops::functional::linear::{self, Unrounded};
+use crate::ops::functional::normalization::LayerNorm;
+use crate::ops::functional::pointwise::gated;
 use crate::tensor::axis::Single;
 use crate::tensor::form::rounded::Bf16Rounded;
 use furiosa_opt_std::prelude::*;

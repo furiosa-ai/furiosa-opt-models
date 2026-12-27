@@ -3,7 +3,7 @@ use super::{clip, vision};
 use crate::Module;
 use crate::modules::contrastive::{DotProduct, Factor};
 use crate::modules::language::{FeatureHead, Readout, SelectRow};
-use crate::ops::{
+use crate::ops::functional::{
     index::{gather::Gather, table::Offset},
     linear::Coefficients,
     normalization::Normalize,

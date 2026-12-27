@@ -13,9 +13,9 @@ use crate::models::decoder::recurrent::Geometry;
 use crate::modules::recurrent::{Channels, Convolution, History, Projected, Projection};
 use crate::modules::recurrent::{GateFirst, RmsNormGated};
 use crate::modules::{language, recurrent, residual};
-use crate::ops::attention::geometry;
-use crate::ops::normalization::RmsNorm;
-use crate::ops::{
+use crate::ops::functional::attention::geometry;
+use crate::ops::functional::normalization::RmsNorm;
+use crate::ops::functional::{
     embedding::Lookup,
     linear::Affine,
     normalization::Rms,

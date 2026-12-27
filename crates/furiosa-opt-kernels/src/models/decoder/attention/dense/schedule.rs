@@ -32,13 +32,15 @@ use super::{
 use crate::Module;
 use crate::models::decoder::attention::{Head, KvHeads};
 use crate::ops::{
-    attention::{self, full::paged},
-    index::{gather::Gather, scatter::Scatter},
+    functional::{
+        attention::{self, full::paged},
+        index::{gather::Gather, scatter::Scatter},
+        normalization::RmsNorm,
+        pointwise::{Convert, SwiGlu, add::Add},
+        rotary::Rotary,
+        transfer::Transfer,
+    },
     method::{Direct, Sub, Target, Tdma},
-    normalization::RmsNorm,
-    pointwise::{Convert, SwiGlu, add::Add},
-    rotary::Rotary,
-    transfer::Transfer,
 };
 use crate::tensor::{cache::Layer as Slot, parallel::Chip, scalar::F32};
 

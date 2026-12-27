@@ -25,10 +25,10 @@ use furiosa_opt_kernels::models::decoder::attention::mistral::{
         HalfRows, Layers, LocalKvHeads, MaxRows, PLAN, RotRows, SlotTable, StepPlan, Wide,
     },
 };
-use furiosa_opt_kernels::ops::attention::full::paged::{
+use furiosa_opt_kernels::ops::functional::attention::full::paged::{
     CausalChunkMasks, CausalChunkPages, Items, Plan, ReachRows, Tiling, Waves, WideTime128,
 };
-use furiosa_opt_kernels::ops::rotary::Rotation;
+use furiosa_opt_kernels::ops::functional::rotary::Rotation;
 use furiosa_opt_kernels::tensor::cache::{Block, KeyValue};
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::scalar::Value;

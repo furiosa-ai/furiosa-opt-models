@@ -11,15 +11,17 @@ use crate::models::decoder::{
 };
 use crate::modules::language::{Backbone, Normalized, Selected};
 use crate::ops::{
-    attention::{full::paged, geometry},
-    embedding,
-    method::Tdma,
-    normalization::{Blocked, Offset, Part, RmsNorm},
-    rotary::{
-        self, Rotation,
-        group::{InputHalf, OutputHalf},
+    functional::{
+        attention::{full::paged, geometry},
+        embedding,
+        normalization::{Blocked, Offset, Part, RmsNorm},
+        rotary::{
+            self, Rotation,
+            group::{InputHalf, OutputHalf},
+        },
+        transfer::Transfer,
     },
-    transfer::Transfer,
+    method::Tdma,
 };
 use crate::specialize::attention::Decode;
 use crate::tensor::{
@@ -114,7 +116,7 @@ fn split_rotary(
     live: Live<(), Capacity>,
 ) -> (RotHbm, RotHbm) {
     type Half = rotary::Row<Head>;
-    type Tile = crate::ops::linear::query::Tile;
+    type Tile = crate::ops::functional::linear::query::Tile;
     type StageDm =
         DmTensor<bf16, Chip, m![Tile / 64], m![Tile % 64, OutputHalf, Half / 32], m![Half % 32]>;
     type HalvesHbm = HbmTensor<bf16, Chip, m![Slots, Tile, OutputHalf, Half]>;

@@ -1,8 +1,8 @@
 //! Patch embeddings and learned-query pooling shared by vision encoders, and the positions,
 //! padding and masks of an image cut into tiles; tile validity is caller metadata.
 use crate::Module;
-use crate::ops::image::{self, Grid, Image};
-use crate::ops::index::sequence::Sum;
+use crate::ops::functional::image::{self, Grid, Image};
+use crate::ops::functional::index::sequence::Sum;
 use crate::tensor::axis::Single;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

@@ -3,13 +3,13 @@ use super::{AXES, Head, Width};
 use crate::Module;
 use crate::models::Scalar;
 use crate::models::diffusion::flux::FluxPipeline;
-use crate::ops::index::sequence::Sum;
-use crate::ops::index::table::Offset;
-use crate::ops::rotary::Axial;
+use crate::ops::functional::index::sequence::Sum;
+use crate::ops::functional::index::table::Offset;
+use crate::ops::functional::rotary::Axial;
 use crate::{
     models::{diffusion::autoencoder, encoder::clip, encoder_decoder::t5},
     modules::diffusion::{self, flow_match},
-    ops::{
+    ops::functional::{
         convolution::Double,
         image::{ChannelFirst, Grid, Image, Pack, Rows, Unpatch, Vector},
         pointwise::{

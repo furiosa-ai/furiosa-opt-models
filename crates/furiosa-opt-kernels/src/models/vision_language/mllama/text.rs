@@ -8,10 +8,10 @@ pub use crate::models::{Ids, Scalar};
 use crate::modules::attention;
 use crate::modules::generic::{Branch, Interleave};
 use crate::modules::{feedforward::glu::Glu, language, transformer};
-use crate::ops::attention::Attention;
-use crate::ops::index::gather::RowStorage;
-use crate::ops::pointwise::cast::Convert;
-use crate::ops::{
+use crate::ops::functional::attention::Attention;
+use crate::ops::functional::index::gather::RowStorage;
+use crate::ops::functional::pointwise::cast::Convert;
+use crate::ops::functional::{
     attention::full,
     embedding::Lookup,
     index::{

@@ -39,11 +39,11 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::Module;
-    use crate::ops::attention::geometry::Hidden;
-    use crate::ops::linear::{Affine, Groups};
-    use crate::ops::normalization::Spread;
-    use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
-    use crate::ops::swiglu::Intermediate;
+    use crate::ops::functional::attention::geometry::Hidden;
+    use crate::ops::functional::linear::{Affine, Groups};
+    use crate::ops::functional::normalization::Spread;
+    use crate::ops::functional::pointwise::{activation::Silu, multiply::Multiply};
+    use crate::ops::functional::swiglu::Intermediate;
     use crate::tensor::axis::{Lanes, Rows, Sixteen};
     use crate::tensor::live::{Live, tests::count};
     use crate::tensor::{parallel::Chip, scalar::Value};

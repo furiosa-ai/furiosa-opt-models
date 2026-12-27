@@ -7,23 +7,25 @@ use super::{
     Vocabulary,
 };
 use crate::Module;
-use crate::ops::attention::full::paged::causal::{
+use crate::ops::functional::attention::full::paged::causal::{
     self, CausalChunkPages, LandPositions, LoadHeads, ShareHeads, resident, streamed,
 };
 use crate::ops::{
-    attention::full::paged::{
-        Items, ItemsShape, LayerPool, PagedItems, ReadItemsShape, Records, Waves, WideTime128,
+    functional::{
+        attention::full::paged::{
+            Items, ItemsShape, LayerPool, PagedItems, ReadItemsShape, Records, Waves, WideTime128,
+        },
+        index::scatter::Scatter,
+        linear::{contract::Contract, scale::Encode},
+        normalization::moments::{InvNorm, SquareSum},
+        pointwise::{AccumulateTile, SwiGlu, add::Add},
+        rotary::turn::{LoadFirstTurns, LoadTurns, StoreCluster, StoreQueries, Turn},
+        transfer::{
+            AllGather, ChipShard, Halves, InnerTile, LandHalves, LandTile, LeadingAxis, LoadTile,
+            Peer, SendHalves, SplitHalves, StageTile, StoreTile, Swap2, Transfer,
+        },
     },
-    index::scatter::Scatter,
-    linear::{contract::Contract, scale::Encode},
     method::{Direct, Main, Sub, Target, Tdma},
-    normalization::moments::{InvNorm, SquareSum},
-    pointwise::{AccumulateTile, SwiGlu, add::Add},
-    rotary::turn::{LoadFirstTurns, LoadTurns, StoreCluster, StoreQueries, Turn},
-    transfer::{
-        AllGather, ChipShard, Halves, InnerTile, LandHalves, LandTile, LeadingAxis, LoadTile, Peer,
-        SendHalves, SplitHalves, StageTile, StoreTile, Swap2, Transfer,
-    },
 };
 use crate::tensor::{
     cache::{Blocks, Layer},
@@ -500,7 +502,7 @@ fn run_tile_layer<'c, 'i, 'p, T: TileSpec, const L: usize>(
     pages: &'p AttnPages,
 ) -> (NormDmT<bf16, T>, NormDmT<f8e4m3, T>, CachePool<'c>)
 where
-    T::RowElem: crate::ops::rotary::RowAxis,
+    T::RowElem: crate::ops::functional::rotary::RowAxis,
 {
     let qkv_w_hbm = stack.qkv_codes.layer(l);
     let qkv_sc_hbm = stack.qkv_scale.layer(l);
@@ -639,7 +641,7 @@ fn run_tile<'c, 'i, 'p, T: TileSpec, const L: usize>(
     pages: &'p AttnPages,
 ) -> (HalfRows, CachePool<'c>)
 where
-    T::RowElem: crate::ops::rotary::RowAxis,
+    T::RowElem: crate::ops::functional::rotary::RowAxis,
 {
     let history = pages
         .history

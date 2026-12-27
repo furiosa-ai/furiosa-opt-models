@@ -7,15 +7,17 @@ use crate::models::Scalar;
 use crate::modules::diffusion::{AdaptiveNorm, SplitGates, SplitModulation};
 use crate::modules::vision::{Patch, SinCos};
 use crate::modules::{attention, diffusion, feedforward, language};
-use crate::ops::image::{Grid, Image, Unpatch, Vector};
+use crate::ops::functional::image::{Grid, Image, Unpatch, Vector};
 use crate::ops::{
     self,
-    embedding::Lookup,
-    linear::Coefficients,
-    pointwise::{
-        activation::{NewGelu, Silu},
-        add::Add,
-        gated,
+    functional::{
+        embedding::Lookup,
+        linear::Coefficients,
+        pointwise::{
+            activation::{NewGelu, Silu},
+            add::Add,
+            gated,
+        },
     },
 };
 use furiosa_opt_std::prelude::*;
@@ -143,7 +145,7 @@ pub type Linear<In, Out> = Coefficients<f32, In, Out, 1>;
 
 type Attention = attention::Full<
     attention::Projection<Linear<Hidden, Hidden>>,
-    ops::attention::Attention<PhantomData<Heads>, Scalar>,
+    ops::functional::attention::Attention<PhantomData<Heads>, Scalar>,
     Linear<Hidden, Hidden>,
 >;
 

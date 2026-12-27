@@ -20,9 +20,8 @@ use furiosa_opt_std::prelude::*;
 use crate::models::decoder::{attention::Head, form::BlockScaled};
 use crate::modules::attention::NormalizedQkv;
 use crate::ops::{
+    functional::{normalization::RmsNorm, transfer::Transfer},
     method::{Direct, Sub, Target, Tdma},
-    normalization::RmsNorm,
-    transfer::Transfer,
 };
 use crate::tensor::{
     memory::{Hbm, Layered},

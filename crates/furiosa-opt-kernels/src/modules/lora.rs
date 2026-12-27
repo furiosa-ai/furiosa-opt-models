@@ -19,8 +19,8 @@ use std::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::ops::linear::Affine;
-use crate::ops::pointwise::{add::Add, multiply::Multiply};
+use crate::ops::functional::linear::Affine;
+use crate::ops::functional::pointwise::{add::Add, multiply::Multiply};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 

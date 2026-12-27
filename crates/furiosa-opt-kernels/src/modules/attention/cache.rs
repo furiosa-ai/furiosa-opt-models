@@ -9,8 +9,8 @@
 use super::{Attention, Context, History, Paged, Positioned};
 
 use crate::Module;
-use crate::ops::attention::full::paged;
-use crate::ops::index::scatter;
+use crate::ops::functional::attention::full::paged;
+use crate::ops::functional::index::scatter;
 use crate::tensor::cache::{Blocks, Layer};
 use crate::tensor::live::{Live, Spill};
 use crate::tensor::parallel::Chip;

@@ -4,10 +4,10 @@
 use super::Context;
 use crate::Module;
 use crate::modules::language::Selected;
-use crate::ops::index::table::{self, Derive, Extents, Fields, Logical};
-use crate::ops::linear::query::Tile;
-use crate::ops::rotary::{self, SplitHalf, group};
-use crate::ops::{
+use crate::ops::functional::index::table::{self, Derive, Extents, Fields, Logical};
+use crate::ops::functional::linear::query::Tile;
+use crate::ops::functional::rotary::{self, SplitHalf, group};
+use crate::ops::functional::{
     attention::{
         full::paged,
         gqa::{Cache, Pages},
@@ -116,7 +116,7 @@ where
             group::Gather {
                 positions: &operands.batch.positions,
                 coefficients: &mut rotation.frequency,
-                live: live.count::<crate::ops::linear::query::Tile>(),
+                live: live.count::<crate::ops::functional::linear::query::Tile>(),
             },
         );
         (
