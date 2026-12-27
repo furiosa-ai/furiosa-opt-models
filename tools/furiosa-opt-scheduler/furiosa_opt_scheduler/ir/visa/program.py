@@ -1,9 +1,4 @@
-"""Choice-preserving `VisaProgram` tree parsed directly from `--dump-visa` JSON.
-
-- A scalar load scoped `choice:<name>` names a choice; the branch it selects keeps both arms.
-- Views resolve to the tensors whose storage they share, so commands and phis name only roots.
-- Scalar and tensor ids are separate namespaces; uses, defs, and phis hold tensor ids only.
-"""
+"""Parse both choice arms and resolve views to their storage roots."""
 
 from __future__ import annotations
 
@@ -33,6 +28,7 @@ from .program_tree import (
     rooted,
     rooted_phis,
 )
+from .tu import Registers
 
 __all__ = [
     "Phi", "ProgBranch", "ProgCmd", "ProgFor", "ProgStmt", "VisaProgram",
@@ -63,6 +59,7 @@ class Parser:
     roots: Roots = field(default_factory=dict)
     declarations: dict[int, vs.RawDecl] = field(default_factory=dict)
     views: Views = field(default_factory=Views)
+    registers: Registers = field(default_factory=Registers)
     choice_vars: dict[int, str] = field(default_factory=dict)
     choices: dict[str, None] = field(default_factory=dict)
     next_id: int = 0
@@ -142,6 +139,7 @@ class Parser:
             self.scalars.setdefault(var, self.params[src])
 
     def create(self, cmd: ProgCmd, var: int | None, alloc: work.Allocation | None) -> ProgCmd:
+        self.registers.record(var, alloc)
         in_dm = alloc is not None and alloc.memory is work.MemorySpace.DM
         size = alloc.allocated if alloc is not None and in_dm else 0
         return replace(cmd, defs=() if var is None else (var,), dm_bytes=size)
@@ -171,7 +169,8 @@ class Parser:
             return Ok(())
         if not items.value:
             return Err(f"{tag} at statement {cmd.stmt_id} lowers to no work")
-        cmd = replace(cmd, items=items.value, uses=rooted(self.roots, op.read_vars(tag)))
+        uses = rooted(self.roots, op.read_vars(tag))
+        cmd = replace(cmd, items=self.registers.bind(items.value, uses), uses=uses)
         if tag is vs.VisaOpKind.DMA_GATHER:
             if isinstance(gather := bind_gather(self, cmd, op), Err):
                 return gather

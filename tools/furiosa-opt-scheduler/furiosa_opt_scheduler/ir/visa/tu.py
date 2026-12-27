@@ -2,13 +2,34 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field, replace
+from math import prod
+
 from ...machine import Chip
 from .. import work as wk
-from ..mapping import Scalar
+from ..mapping import Scalar, to_factors
 from .broadcast import parse_broadcast
 from .schema import RawTensorOp, RawVisaShape, VisaAxisLevel, VisaBroadcast, VisaRegion
 
-__all__ = ["lower_tu", "shape_axes"]
+__all__ = ["Registers", "lower_tu", "shape_axes"]
+
+
+@dataclass(slots=True)
+class Registers:
+    lines: dict[int, int] = field(default_factory=dict)
+
+    def record(self, var: int | None, alloc: wk.Allocation | None) -> None:
+        if var is not None and alloc and alloc.memory is wk.MemorySpace.VRF:
+            self.lines[var] = (alloc.slice_allocated + 31) // 32
+
+    def bind(self, items: tuple[wk.Item, ...], uses: tuple[int, ...]) -> tuple[wk.Item, ...]:
+        lines = [self.lines[n] for n in uses if n in self.lines]
+        return tuple(
+            replace(item, scale_lines=sum(lines))
+            if isinstance(item, wk.Ve) and item.run and item.vrf_slots == len(lines)
+            else item
+            for item in items
+        )
 
 
 def shape_axes(*shapes: RawVisaShape | None) -> tuple[str, ...]:
@@ -64,6 +85,8 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
         act_sl = c_sh.slice_counts()[0] if has_p and c_sh is not None else 0
         fused = sw[0] if len(sw) == 1 and sw[0].unit is unit else None
         chip = Chip()
+        fetch = fsrc.fs_output_shape if fsrc else None
+        reads = fetch.mappings.get(VisaAxisLevel.IN_SLICE) if fetch else None
         dpe = wk.Dpe(
             origin,
             elems_of(c_sh),
@@ -75,9 +98,9 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
             fetch=fused,
             uses_ve=bool(va and (va.vau is not None or va.is_inter_slice())),
             output=parse_dtype(args.output_element_type) if args.output_element_type else None,
-            fetch_bytes=bytes_of(fsrc.sram_input_shape, fsrc.sram_input_element_type)[1]
-            if fsrc
-            else bytes_of(args.sram_input_shape, args.sram_input_element_type)[1],
+            fetch_bytes=reads.active_size() * chip.cluster.switch.packet_bytes
+            if fused and reads
+            else 0,
             commit_bytes=bytes_of(args.output_shape, args.output_element_type)[1]
             if args.output_shape and args.output_shape.region in (VisaRegion.SRAM, VisaRegion.DM)
             else 0,
@@ -101,6 +124,30 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
         v_tot, v_sl, sfu_n, red_n, lin_n = (
             va.vau.profile() if va.vau is not None else (0, 0, 0, 0, 1)
         )
+        run = None
+        packets = None
+        alternate = False
+        if fsrc and fsrc.fs_output_shape and shape:
+            mapping = fsrc.fs_output_shape.mappings
+            order = mapping.get(VisaAxisLevel.IN_SLICE)
+            factors = (to_factors(order, order.axis_sizes()) or ()) if order else ()
+            access = mapping.get(VisaAxisLevel.ACCESS)
+            if fsrc.interleave_label and va.vau and va.vau.split_layer == "Buffering":
+                packets = (shape.elements()[1] + 7) // 8
+                run = next(
+                    (
+                        prod(x.extent for x in factors[i + 1 :])
+                        for i, f in enumerate(factors)
+                        if f.axis == fsrc.interleave_label
+                    ),
+                    0,
+                )
+            elif va.is_inter_slice() and va.execution_order == "VruFirst":
+                width = access.active_size() if access and unit is wk.ComputeUnit.SUB else 8
+                packets = (shape.elements()[1] + width - 1) // width
+                if args.output_shape and factors:
+                    owners = args.output_shape.mappings.get(VisaAxisLevel.PARTITIONING)
+                    alternate = bool(owners and factors[-1].axis in owners.axes())
         ve: tuple[wk.Item, ...] = (
             wk.Ve(
                 origin,
@@ -113,9 +160,14 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                 sfu_ops=sfu_n,
                 reduce_stages=red_n,
                 linear_stages=lin_n,
+                run=run,
+                packets=packets,
+                route_first=va.execution_order != "VauFirst",
+                scale_lines=None if run and vrf_slots else 0,
+                interleaved_owner=alternate,
                 axes=shape_axes(sig_sh, args.output_shape),
                 fetch_bytes=(
-                    shape.byte_size(elem_type)[1]
+                    shape.byte_size(elem_type)[1] * (2 if run is not None else 1)
                     if shape and shape.region in (VisaRegion.SRAM, VisaRegion.DM) and not sw
                     else 0
                 ),

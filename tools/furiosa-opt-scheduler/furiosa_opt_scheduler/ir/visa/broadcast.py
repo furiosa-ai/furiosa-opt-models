@@ -265,6 +265,7 @@ class RawVeSignature(InputModel):
 
 
 class RawVeArgs(InputModel):
+    execution_order: str = ""
     signature: RawVeSignature | None = None
     vau: RawVauArgs | None = None
     vru: RawVruArgs | None = None

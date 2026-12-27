@@ -110,6 +110,8 @@ class RawVisaShape(InputModel):
 
 
 class RawFetchArgs(InputModel):
+    fs_output_shape: RawVisaShape | None = None
+    interleave_label: str | None = None
     sram_input_shape: RawVisaShape | None = None
     sram_input_element_type: str = ""
     broadcast_kind: VisaBroadcastField = VisaBroadcast.DIRECT

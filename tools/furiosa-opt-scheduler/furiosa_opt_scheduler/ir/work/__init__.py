@@ -95,6 +95,8 @@ class Ve:
     interleaved_owner: bool = False
     run: int | None = None
     scale_lines: int | None = 0
+    packets: int | None = None
+    route_first: bool = True
 
     @property
     def engine(self) -> Engine:

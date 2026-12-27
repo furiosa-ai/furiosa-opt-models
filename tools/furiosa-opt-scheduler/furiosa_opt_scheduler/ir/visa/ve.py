@@ -169,6 +169,7 @@ class RawVauArgs(InputModel):
 
     input_shape: RawVauShape | None = None
     input_element_type: str = ""
+    split_layer: str | None = None
     fp_div: RawVauOp | None = None
     float_cluster: tuple[RawVauOp, ...] = ()
     clip_cluster: tuple[RawVauOp, ...] = ()

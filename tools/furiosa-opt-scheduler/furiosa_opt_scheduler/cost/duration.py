@@ -62,16 +62,21 @@ class Pricing:
         inter = ve.inter_slice_overhead.interval if item.inter_slice else Interval.ZERO
         oh = ve.reduction_latency * passes + inter
         sl_ops = item.slice_ops or math.ceil(item.ops / chip.slices)
-        packets = (sl_ops + ve.ways - 1) // ve.ways
+        packets = item.packets or (sl_ops + ve.ways - 1) // ve.ways
         core = Rate(chip.core_clock, tol, chip.core_clock)
         if item.run is not None:
             period = ve.period(item.run, item.scale_lines) if item.scale_lines is not None else None
-            if period and item.unit is work.ComputeUnit.MAIN and not packets % item.run:
+            if period and not packets % item.run:
                 return (packets // item.run * period) / core + oh
-        elif item.inter_slice:
+        elif item.inter_slice and item.route_first:
             cycles = 2 if item.interleaved_owner else 4
             return packets * (8 if item.unit is work.ComputeUnit.SUB else cycles) / core + oh
-        elif item.unit is work.ComputeUnit.MAIN and item.dtype in (Scalar.BF16, Scalar.F32):
+        elif (
+            item.unit is work.ComputeUnit.MAIN
+            and item.dtype in (Scalar.BF16, Scalar.F32)
+            and item.linear_stages == 1
+            and item.sfu_ops <= 1
+        ):
             return packets * 4 / core + oh
         if item.slice_ops is None and item.sfu_ops == 0 and item.reduce_stages == 0:
             peak = chip.slices * ve.ways_for(item.dtype.bits) * clk
