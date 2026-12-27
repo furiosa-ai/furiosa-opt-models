@@ -7,6 +7,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::axis::Lanes;
 use super::live::BlockPrefix;
+use super::map::ConstMapping;
 use crate::Module;
 
 pub(crate) type BroadcastClusters = m![1 # 2];
@@ -43,7 +44,29 @@ impl<R: AxisName> Rows<R> {
     ) -> DmTensorView<'a, D, m![1], Chips, S, Self::Elements<I>> {
         rows.tile::<Self::Groups, 1, Self::Elements<I>>(at)
     }
+}
 
+/// Names the copies of a broadcast: a slice then stands for any index of an axis its values do not
+/// depend on. Moves nothing.
+pub fn name_copies<D: Scalar, X: M, C, S, E, C2, S2>(
+    copies: DmTensor<D, X, C, S, E>,
+) -> DmTensor<D, X, C2, S2, E>
+where
+    C: ConstMapping,
+    S: ConstMapping,
+    E: ConstMapping,
+    C2: ConstMapping,
+    S2: ConstMapping,
+{
+    const {
+        assert!(
+            C::MAP.names_copies(C2::MAP, S::MAP.concat(E::MAP))
+                && S::MAP.names_copies(S2::MAP, C::MAP.concat(E::MAP)),
+            "only the copies of a broadcast take a new name"
+        );
+    }
+    // SAFETY: the assertion leaves every named digit in place and names only equal copies.
+    unsafe { copies.reshape() }
 }
 
 /// Generic DM copy into the mapping selected by the consumer; unlike embedding Reorder,

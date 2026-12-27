@@ -218,6 +218,39 @@ impl ConstMap {
         true
     }
 
+    /// Whether `dst` is `self` with copies named by axes that no value of `held` depends on.
+    pub const fn names_copies(self, dst: Self, held: Self) -> bool {
+        let (mut at, mut copies) = (0, 1);
+        let mut i = 0;
+        while i < dst.len {
+            let name = dst.atoms[i];
+            i += 1;
+            if copies == 1 {
+                if at == self.len {
+                    return false;
+                }
+                let atom = self.atoms[at];
+                at += 1;
+                if atom.eq(name) {
+                    continue;
+                }
+                if !atom.axis.is_empty() || atom.padded {
+                    return false;
+                }
+                copies = atom.extent;
+            }
+            if name.padded
+                || !copies.is_multiple_of(name.extent)
+                || !held.disjoint_atom(name)
+                || !self.disjoint_atom(name)
+            {
+                return false;
+            }
+            copies /= name.extent;
+        }
+        copies == 1 && at == self.len
+    }
+
     /// True when no named axis digit in `self` overlaps any named digit in `other`.
     pub const fn disjoint(self, other: Self) -> bool {
         let mut i = 0;
@@ -769,6 +802,30 @@ mod tests {
         assert_eq!(inner.size(), 16);
         assert!(outer.concat(inner).eq(<m![Rows, Width]>::MAP));
         assert!(<m![Rows, Width]>::MAP.try_split_tail(7).is_none());
+    }
+
+    /// Copies take any names their values do not depend on; named digits keep their place.
+    #[test]
+    fn copies_take_only_independent_names() {
+        let named =
+            |copies: ConstMap, dst: ConstMap, held: ConstMap| copies.names_copies(dst, held);
+        let (none, inner) = (ConstMap::unit(), <m![Width % 32]>::MAP);
+        let copies = <m![8, Width / 32]>::MAP;
+        assert!(named(copies, <m![Rows / 8, Width / 32]>::MAP, inner));
+        assert!(named(
+            copies,
+            <m![Rows / 32, Rows % 4, Width / 32]>::MAP,
+            inner
+        ));
+        assert!(!named(
+            copies,
+            <m![Rows / 8, Width / 32]>::MAP,
+            <m![Rows % 16]>::MAP
+        ));
+        assert!(!named(copies, <m![Width % 64 / 8, Width / 32]>::MAP, none));
+        assert!(!named(copies, <m![Width / 32, Rows / 8]>::MAP, none));
+        assert!(!named(copies, <m![Rows / 16, Width / 32]>::MAP, none));
+        assert!(!named(<m![8 # 16]>::MAP, <m![Rows / 4]>::MAP, none));
     }
 
     /// Reduction and ordering predicates distinguish valid axis reductions and row-major layouts.
