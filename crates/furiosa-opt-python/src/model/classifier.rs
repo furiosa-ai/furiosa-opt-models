@@ -3,7 +3,7 @@
 use super::decoder::decoder_options;
 use super::{Adapter, Checkpoint, ClassifierModel, ModelMemory};
 use crate::Error;
-use crate::decoder::{self, Batch, Cache, Spec};
+use crate::decoder::{self, Batch, Cache, ClassifierSpec};
 use crate::tensor::{Device, Element, Tensor};
 use furiosa_opt_models as models;
 use pyo3::prelude::*;
@@ -30,7 +30,7 @@ impl Classifier {
         clippy::too_many_arguments,
         reason = "Each decoder option has its own Python keyword."
     )]
-    #[staticmethod]
+    #[new]
     #[gen_stub(override_return_type(type_repr = "Classifier[host.Storage]"))]
     #[pyo3(signature = (
         checkpoint,
@@ -43,7 +43,7 @@ impl Classifier {
         quantization=None,
         adapters=false,
     ))]
-    fn from_checkpoint(
+    fn new(
         checkpoint: Checkpoint,
         chips: Option<usize>,
         kv_cache: Option<Element>,
@@ -62,21 +62,14 @@ impl Classifier {
             quantization,
             adapters,
         )?;
-        let model =
-            models::Classifier::<models::host::Storage>::from_checkpoint(&checkpoint.0, options)?;
+        let model = models::Classifier::<models::host::Storage>::new(&checkpoint.0, options)?;
         Ok(Self(ModelMemory::stored(model)))
     }
 
-    /// Capabilities and compiled limits of this sequence classifier.
+    /// Capabilities, compiled limits and labels of this sequence classifier.
     #[getter]
-    fn spec(&self, py: Python<'_>) -> Spec {
-        with_model!(self.0, py, model => Spec(model.spec().clone()))
-    }
-
-    /// Labels each kept row is scored on.
-    #[getter]
-    fn num_labels(&self, py: Python<'_>) -> usize {
-        with_model!(self.0, py, model => model.num_labels())
+    fn spec(&self, py: Python<'_>) -> ClassifierSpec {
+        with_model!(self.0, py, model => ClassifierSpec(model.spec().clone()))
     }
 
     /// Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as

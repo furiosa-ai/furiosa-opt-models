@@ -19,8 +19,7 @@ const QWEN3_8B_FP8: Published = Published::new(
 #[test]
 fn qwen3_8b_loads_strictly() {
     let checkpoint = QWEN3_8B.declared();
-    let model =
-        CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new()).unwrap();
+    let model = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new()).unwrap();
     assert_eq!(
         (model.spec().size, model.spec().precision),
         ("8B", Dtype::Bf16)
@@ -32,13 +31,12 @@ fn qwen3_8b_loads_strictly() {
 #[test]
 fn one_line_serves_each_precision() {
     let (bf16, fp8) = (QWEN3_8B.checkpoint(), QWEN3_8B_FP8.checkpoint());
-    let model = CausalLM::<host::Storage>::from_checkpoint(&bf16, decoder::Options::new()).unwrap();
+    let model = CausalLM::<host::Storage>::new(&bf16, decoder::Options::new()).unwrap();
     assert_eq!(
         (model.spec().size, model.spec().precision),
         ("8B", Dtype::Bf16)
     );
-    let quantized =
-        CausalLM::<host::Storage>::from_checkpoint(&fp8, decoder::Options::new()).unwrap();
+    let quantized = CausalLM::<host::Storage>::new(&fp8, decoder::Options::new()).unwrap();
     assert_eq!(
         (quantized.spec().size, quantized.spec().precision),
         ("8B", Dtype::F8E4M3)

@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 
 class Options(TypedDict, total=False):
-    """Keyword options for `from_checkpoint` of a decoder root."""
+    """Keyword options of a decoder root."""
 
     chips: int
     kv_cache: str
@@ -118,7 +118,7 @@ def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) ->
 
     overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
     try:
-        _ = root(model_config).from_checkpoint(
+        _ = root(model_config)(
             configured(model_config.model_path, model_config.revision, overrides), **loads
         )
     except (NotImplementedError, ValueError) as error:
@@ -196,7 +196,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
         quantization=cast("str | None", settings.quantization),
     )
     try:
-        model = root(model_config).from_checkpoint(checkpoint.mapped(), **loads)
+        model = root(model_config)(checkpoint.mapped(), **loads)
     except (NotImplementedError, ValueError) as error:
         raise Refused("model_path", str(error)) from None
     window = model.spec.limits.window

@@ -32,14 +32,14 @@ macro_rules! with_model {
 }
 
 mod adapter;
-mod checkpoint;
+pub(super) mod checkpoint;
 mod classifier;
 mod decoder;
 pub(super) mod diffusion;
 mod encoder;
 
 pub(crate) use adapter::Adapter;
-pub(crate) use checkpoint::{_checkpoint_from_dir, Checkpoint};
+pub(crate) use checkpoint::Checkpoint;
 pub(crate) use classifier::Classifier;
 pub(crate) use decoder::{CausalLM, Decoder};
 pub(crate) use diffusion::Diffusion;
@@ -438,8 +438,7 @@ mod tests {
         });
     }
 
-    /// `from_checkpoint` of each root opens the checkpoints of its own output alone and describes
-    /// them in `spec`; loaded layers are a range of consecutive ones, and a root in `host.Storage`
+    /// Each root opens the checkpoints of its own output alone and describes them in `spec`; loaded layers are a range of consecutive ones, and a root in `host.Storage`
     /// refuses every call that needs weights with `TypeError`.
     #[test]
     fn opens_each_root_in_storage() {
@@ -489,7 +488,7 @@ def refuses(call, error, reason=None):
     else:
         raise AssertionError(reason or error)
 def checkpoint(architecture):
-    return Checkpoint({**qwen3, 'architectures': [architecture]})
+    return Checkpoint({'config.json': {**qwen3, 'architectures': [architecture]}})
 roots = {
     Decoder: (checkpoint('Qwen3Model'), 'decoder'),
     CausalLM: (checkpoint('Qwen3ForCausalLM'), 'causal language model'),
@@ -498,26 +497,29 @@ roots = {
 unloaded = '{} is in host.Storage; load it with to_host() or to_device(device) first'
 opened = {}
 for root, (source, kind) in roots.items():
-    opened[root] = model = root.from_checkpoint(source)
-    assert model.spec.architecture == source.config['architectures'][0]
+    opened[root] = model = root(source)
+    assert model.spec.architecture == source.configs['config.json']['architectures'][0]
     refuses(lambda: model.replace({}), TypeError, unloaded.format(kind))
     refuses(lambda: model.overwrite({}), TypeError, unloaded.format(kind))
     refuses(lambda: model(None, None, None), TypeError)
     for other, (source, _) in roots.items():
         if other is not root:
-            refuses(lambda: root.from_checkpoint(source), NotImplementedError)
-assert opened[Classifier].num_labels == 2
+            refuses(lambda: root(source), NotImplementedError)
+labelled = opened[Classifier].spec
+assert labelled.num_labels == 2 and labelled == Classifier(roots[Classifier][0]).spec
+assert repr(labelled).startswith(\"ClassifierSpec(architecture='Qwen3ForSequenceClassification', \")
+assert repr(labelled).endswith(', num_labels=2)'), labelled
 causal = roots[CausalLM][0]
 for layers in (range(0, 4, 2), range(-1, 2), range(0, -1)):
     reason = 'layers are a range of consecutive layers'
-    refuses(lambda: CausalLM.from_checkpoint(causal, layers=layers), ValueError, reason)
+    refuses(lambda: CausalLM(causal, layers=layers), ValueError, reason)
 refuses(
-    lambda: CausalLM.from_checkpoint(causal, layers=range(2, 4)),
+    lambda: CausalLM(causal, layers=range(2, 4)),
     NotImplementedError,
     'layers: unsupported, every implementation loads whole',
 )
 spec = opened[CausalLM].spec
-assert spec == CausalLM.from_checkpoint(causal).spec != opened[Decoder].spec
+assert spec == CausalLM(causal).spec != opened[Decoder].spec
 limits, cache = spec.limits, spec.limits.cache
 assert repr(cache) == f'CacheSpec(pools={cache.pools}, groups={cache.groups})', cache
 assert repr(spec).startswith(\"Spec(architecture='Qwen3ForCausalLM', \"), spec
@@ -525,10 +527,11 @@ assert repr(limits) in repr(spec), spec
 assert cache.blocks(0) == 0 and 0 < cache.blocks(2**30) <= cache.capacity
 assert cache.blocks(cache.block_bytes) == 1 and cache.blocks(cache.block_bytes - 1) == 0
 assert limits.adapters > 0 and opened[Classifier].spec.limits.adapters == 0
-adapter = opened[CausalLM].adapter(Checkpoint({'peft_type': 'LORA', 'r': 8}))
+adapter = opened[CausalLM].adapter(Checkpoint({'adapter_config.json': {'peft_type': 'LORA', 'r': 8}}))
 assert type(adapter) is Adapter
-refuses(lambda: opened[CausalLM].adapter(Checkpoint({'peft_type': 'LOHA'})), ValueError)
-media = Checkpoint({
+for refused in ({'adapter_config.json': {'peft_type': 'LOHA'}}, {'config.json': {'r': 8}}):
+    refuses(lambda: opened[CausalLM].adapter(Checkpoint(refused)), ValueError)
+media = Checkpoint({'config.json': {
     'model_type': 'gemma4_unified',
     'text_config': {'hidden_size': 3840},
     'vision_config': {
@@ -540,14 +543,23 @@ media = Checkpoint({
     },
     'audio_config': {'audio_embed_dim': 640, 'rms_norm_eps': 1e-6},
     'architectures': ['Gemma4UnifiedForConditionalGeneration'],
-})
+}})
 for root, width in ((Vision, 6912), (Audio, 640)):
-    model = root.from_checkpoint(media)
+    model = root(media)
     assert repr(model.spec) == f'Spec(chips=1, input={width}, output=3840)', model.spec
-    assert model.spec == root.from_checkpoint(media).spec
+    assert model.spec == root(media).spec
     refuses(lambda: model(None, []), TypeError)
     refuses(lambda: model.replace({}), TypeError)
     refuses(lambda: model.overwrite({}), TypeError)
+pipeline = Checkpoint({'model_index.json': {'_class_name': 'MiniMaxH3Pipeline'}})
+refuses(lambda: Diffusion(pipeline, chips=0), ValueError)
+refuses(lambda: Diffusion(pipeline, chips=1), NotImplementedError)
+refuses(lambda: Diffusion(pipeline, architecture='Unknown'), ValueError)
+refuses(
+    lambda: Diffusion(pipeline, chips=4, architecture='MiniMaxH3Pipeline'),
+    ValueError,
+    'missing from the checkpoint: model_index.json:transformer',
+)
 ";
             py.run(code, Some(&scope), None).unwrap();
         });

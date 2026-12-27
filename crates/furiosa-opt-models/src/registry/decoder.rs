@@ -335,7 +335,7 @@ pub(super) mod tests {
     fn chooses_the_one_implementation_that_serves_the_config() {
         let source = |size: &str| -> Checkpoint {
             Checkpoint {
-                config: json!({ "size": size }),
+                configs: [("config.json".into(), json!({ "size": size }))].into(),
                 ..Default::default()
             }
         };
@@ -429,7 +429,7 @@ pub(super) mod tests {
             let stored = Tensor::from_bytes(vec![0; 2], vec![1], Dtype::Bf16).unwrap();
             let tensors = names.iter().map(|&name| (name.to_owned(), stored.clone()));
             let source = Checkpoint {
-                config,
+                configs: [("config.json".into(), config)].into(),
                 tensors: tensors.collect(),
             };
             base::<qwen3::Size<"0.6B">, form::Affine>(source.view())
@@ -497,7 +497,7 @@ pub(super) mod tests {
         )
         .unwrap();
         let source = Checkpoint {
-            config,
+            configs: [("config.json".into(), config)].into(),
             ..Default::default()
         };
         assert_eq!(llama_nvfp4(source.view()).unwrap(), "");

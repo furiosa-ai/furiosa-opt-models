@@ -30,7 +30,7 @@ fn config() -> Value {
 }
 fn source(config: Value) -> Checkpoint {
     Checkpoint {
-        config,
+        configs: [("config.json".into(), config)].into(),
         ..Default::default()
     }
 }
@@ -38,8 +38,7 @@ fn source(config: Value) -> Checkpoint {
 #[test]
 fn selects_nvfp4_with_bf16_cache_from_config_alone() {
     let source = source(config());
-    let selected =
-        CausalLM::<host::Storage>::from_checkpoint(&source, decoder::Options::new()).unwrap();
+    let selected = CausalLM::<host::Storage>::new(&source, decoder::Options::new()).unwrap();
     let spec = selected.spec();
     assert_eq!(
         (spec.architecture, spec.size, spec.chips),
@@ -63,7 +62,7 @@ fn refuses_unsupported_cache_and_adapter_choices() {
             "the LlamaForCausalLM 8B implementation takes no adapter",
         ),
     ] {
-        match CausalLM::<host::Storage>::from_checkpoint(&source, options)
+        match CausalLM::<host::Storage>::new(&source, options)
             .err()
             .expect("unsupported load choice")
         {
@@ -80,7 +79,7 @@ fn incompatible_nvfp4_does_not_fall_back_to_bf16() {
     // One invalid geometry pins registry selection; the model parser owns field coverage.
     let mut document = config();
     document["intermediate_size"] = json!(12288);
-    match CausalLM::<host::Storage>::from_checkpoint(&source(document), decoder::Options::new())
+    match CausalLM::<host::Storage>::new(&source(document), decoder::Options::new())
         .err()
         .expect("no compatible implementation")
     {

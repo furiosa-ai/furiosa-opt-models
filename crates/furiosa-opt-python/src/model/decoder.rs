@@ -31,7 +31,7 @@ impl Decoder {
         clippy::too_many_arguments,
         reason = "Each decoder option has its own Python keyword."
     )]
-    #[staticmethod]
+    #[new]
     #[gen_stub(override_return_type(type_repr = "Decoder[host.Storage]"))]
     #[pyo3(signature = (
         checkpoint,
@@ -44,7 +44,7 @@ impl Decoder {
         quantization=None,
         adapters=false,
     ))]
-    fn from_checkpoint(
+    fn new(
         checkpoint: Checkpoint,
         chips: Option<usize>,
         kv_cache: Option<Element>,
@@ -63,8 +63,7 @@ impl Decoder {
             quantization,
             adapters,
         )?;
-        let model =
-            models::Decoder::<models::host::Storage>::from_checkpoint(&checkpoint.0, options)?;
+        let model = models::Decoder::<models::host::Storage>::new(&checkpoint.0, options)?;
         Ok(Self(ModelMemory::stored(model)))
     }
 
@@ -207,7 +206,7 @@ impl CausalLM {
         clippy::too_many_arguments,
         reason = "Each decoder option has its own Python keyword."
     )]
-    #[staticmethod]
+    #[new]
     #[gen_stub(override_return_type(type_repr = "CausalLM[host.Storage]"))]
     #[pyo3(signature = (
         checkpoint,
@@ -220,7 +219,7 @@ impl CausalLM {
         quantization=None,
         adapters=false,
     ))]
-    fn from_checkpoint(
+    fn new(
         checkpoint: Checkpoint,
         chips: Option<usize>,
         kv_cache: Option<Element>,
@@ -239,8 +238,7 @@ impl CausalLM {
             quantization,
             adapters,
         )?;
-        let model =
-            models::CausalLM::<models::host::Storage>::from_checkpoint(&checkpoint.0, options)?;
+        let model = models::CausalLM::<models::host::Storage>::new(&checkpoint.0, options)?;
         Ok(Self(ModelMemory::stored(model)))
     }
 

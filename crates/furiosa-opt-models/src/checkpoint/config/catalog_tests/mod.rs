@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::Family;
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint;
 
 mod autoencoder;
 mod bamba;
@@ -68,10 +68,8 @@ impl Published {
             written.write_all(&self.fetch(&home)).unwrap();
             written.persist(&cached).unwrap();
         }
-        // The cached folder may hold safetensors cut to their headers, which `from_dir` refuses.
-        let folder = tempfile::tempdir().unwrap();
-        std::fs::copy(cached, folder.path().join("config.json")).unwrap();
-        Checkpoint::from_dir(folder.path()).unwrap().config
+        let mut configs = checkpoint::configs(cached.parent().unwrap()).unwrap();
+        configs.remove("config.json").unwrap()
     }
 
     /// The bytes of the folder's config on the hub, read with the token stored in `home`, if any.

@@ -9,19 +9,23 @@ use serde_json::json;
 #[test]
 fn refuses_h3_checkpoint() {
     let source = Checkpoint {
-        config: json!({"_class_name": "MiniMaxH3Pipeline"}),
+        configs: [(
+            "model_index.json".into(),
+            json!({"_class_name": "MiniMaxH3Pipeline"}),
+        )]
+        .into(),
         ..Default::default()
     };
     assert!(matches!(
-        Decoder::<host::Storage>::from_checkpoint(&source, decoder::Options::new()),
+        Decoder::<host::Storage>::new(&source, decoder::Options::new()),
         Err(Error::Unsupported { name, .. }) if name == "pipeline"
     ));
     assert!(matches!(
-        Vision::<host::Storage>::from_checkpoint(&source, encoder::Options::new()),
+        Vision::<host::Storage>::new(&source, encoder::Options::new()),
         Err(Error::Unsupported { name, .. }) if name == "encoder"
     ));
     assert!(matches!(
-        Audio::<host::Storage>::from_checkpoint(&source, encoder::Options::new()),
+        Audio::<host::Storage>::new(&source, encoder::Options::new()),
         Err(Error::Unsupported { name, .. }) if name == "encoder"
     ));
 }
@@ -30,11 +34,15 @@ fn refuses_h3_checkpoint() {
 #[test]
 fn requires_component_documents() {
     let source = Checkpoint {
-        config: json!({"_class_name": "MiniMaxH3Pipeline"}),
+        configs: [(
+            "model_index.json".into(),
+            json!({"_class_name": "MiniMaxH3Pipeline"}),
+        )]
+        .into(),
         ..Default::default()
     };
-    match Diffusion::<host::Storage>::from_checkpoint(&source) {
-        Err(Error::Missing(names)) => assert_eq!(names, ["model_index.json"]),
+    match Diffusion::<host::Storage>::new(&source, diffusion::Options::new()) {
+        Err(Error::Missing(names)) => assert_eq!(names, ["model_index.json:transformer"]),
         Err(other) => panic!("expected missing component index, got {other:?}"),
         Ok(_) => panic!("expected missing component index, got Ok"),
     }
@@ -172,8 +180,8 @@ fn checks_valid_documents() {
         }),
     );
 
-    let source = Checkpoint::from_dir(root.path()).unwrap();
-    let diffusion = Diffusion::<host::Storage>::from_checkpoint(&source).unwrap();
+    let source = Checkpoint::open(root.path()).unwrap();
+    let diffusion = Diffusion::<host::Storage>::new(&source, diffusion::Options::new()).unwrap();
     assert_eq!(diffusion.spec().chips, 4);
     let _: diffusion::Text<host::Storage> = diffusion.text();
     assert!(diffusion.experts().contains_key("default"));

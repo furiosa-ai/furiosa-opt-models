@@ -28,7 +28,7 @@ fn source(mutate: impl FnOnce(&mut Value)) -> Checkpoint {
     });
     mutate(&mut config);
     Checkpoint {
-        config,
+        configs: [("config.json".into(), config)].into(),
         ..Default::default()
     }
 }
@@ -36,8 +36,7 @@ fn source(mutate: impl FnOnce(&mut Value)) -> Checkpoint {
 #[test]
 fn selects_native_fp8_with_bf16_cache() {
     let source = source(|_| {});
-    let chosen =
-        CausalLM::<host::Storage>::from_checkpoint(&source, decoder::Options::new()).unwrap();
+    let chosen = CausalLM::<host::Storage>::new(&source, decoder::Options::new()).unwrap();
     let spec = chosen.spec();
     assert_eq!(
         (spec.architecture, spec.size, spec.chips),
@@ -52,7 +51,7 @@ fn selects_native_fp8_with_bf16_cache() {
 #[test]
 fn a_different_geometry_does_not_select_the_native_fp8_kernel() {
     let source = source(|config| config["intermediate_size"] = json!(12288));
-    let error = CausalLM::<host::Storage>::from_checkpoint(&source, decoder::Options::new())
+    let error = CausalLM::<host::Storage>::new(&source, decoder::Options::new())
         .err()
         .expect("wrong geometry");
     assert!(

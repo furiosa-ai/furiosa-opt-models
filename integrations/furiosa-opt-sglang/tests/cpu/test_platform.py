@@ -592,7 +592,7 @@ def test_refuses_extension() -> None:
     ).to_dict()
     config["rope_parameters"] = {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1000000.0}
     with pytest.raises(ValueError, match=r'rope_type "dynamic"'):
-        _ = engine.CausalLM.from_checkpoint(engine.Checkpoint(config, {}))
+        _ = engine.CausalLM(engine.Checkpoint({"config.json": config}, {}))
 
 
 AWQ = {"quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 128}}

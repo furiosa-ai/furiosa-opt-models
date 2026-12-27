@@ -7,12 +7,12 @@
 //! - `Device(placement)` opens chips. Nothing else holds the device: every transfer and call on it
 //!   takes it as its first argument, and refuses memory of another device with `ValueError`. Any
 //!   thread may use it; its transfers and calls run one at a time.
-//! - `from_checkpoint` of a model root validates a checkpoint without a device; `to_host()` stages
-//!   its weights in host memory, and `to_device(device)` loads them onto a device.
+//! - A model root, called on a checkpoint, validates it without a device; `to_host()` stages its
+//!   weights in host memory, and `to_device(device)` loads them onto a device.
 //! - The submodule `decoder` holds the batches and cache a decoder's calls take; `encoder` the
 //!   images and clips `Vision` and `Audio` take; `diffusion` the component views of a `Diffusion`
-//!   pipeline.
-//! - `Checkpoint` is a dataclass of the Python package; a root reads its `config` and `tensors`.
+//!   pipeline; `checkpoint` the functions that read a directory's documents and tensors.
+//! - `Checkpoint` is a dataclass of the Python package; a root reads its `configs` and `tensors`.
 //! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what
 //!   the models crate does not serve, `RuntimeError` for a device failure and `OSError` for a
 //!   file that cannot be read.
@@ -45,11 +45,6 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<model::Diffusion>()?;
     module.add_class::<model::Vision>()?;
     module.add_class::<model::Audio>()?;
-    // The package's `Checkpoint` calls it; set as an attribute, it stays out of `__all__`.
-    module.setattr(
-        "_checkpoint_from_dir",
-        wrap_pyfunction!(model::_checkpoint_from_dir, module)?,
-    )?;
     // Memory
     module.add_class::<tensor::Placement>()?;
     module.add_class::<tensor::Device>()?;
@@ -66,6 +61,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         .map_or(native, |(package, _)| package);
     add_submodule(module, package, "host", memory::host::register)?;
     add_submodule(module, package, "device", memory::device::register)?;
+    add_submodule(module, package, "checkpoint", model::checkpoint::register)?;
     add_submodule(module, package, "decoder", decoder::register)?;
     add_submodule(module, package, "encoder", encoder::register)?;
     // The wheel ships a Python package `diffusion`, which a child of the same name would hide.

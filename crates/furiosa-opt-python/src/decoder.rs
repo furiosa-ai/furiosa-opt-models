@@ -41,6 +41,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Mask>()?;
     module.add_class::<Keep>()?;
     module.add_class::<Spec>()?;
+    module.add_class::<ClassifierSpec>()?;
     module.add_class::<Tiling>()?;
     module.add_class::<Limits>()?;
     module.add_class::<CacheSpec>()?;
@@ -792,7 +793,7 @@ pub(super) enum Tiling {
     Fixed,
 }
 
-/// Capabilities and compiled limits of a `Decoder`, a `CausalLM` or a `Classifier`.
+/// Capabilities and compiled limits of a `Decoder` or a `CausalLM`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, eq, module = "engine.decoder")]
 #[derive(PartialEq)]
@@ -860,6 +861,85 @@ impl Spec {
             self.kv_cache().name()?,
             self.0.chips,
             self.limits().__repr__()
+        ))
+    }
+}
+
+/// Capabilities and compiled limits of a `Classifier`, and its labels.
+#[gen_stub_pyclass]
+#[pyclass(frozen, eq, module = "engine.decoder")]
+#[derive(PartialEq)]
+pub(super) struct ClassifierSpec(pub(super) decoder::ClassifierSpec);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl ClassifierSpec {
+    /// The upstream architecture name the model implements.
+    #[getter]
+    fn architecture(&self) -> &'static str {
+        self.0.architecture
+    }
+
+    /// The checkpoint's size, as the hub spells it, such as `0.6B`.
+    #[getter]
+    fn size(&self) -> &'static str {
+        self.0.size
+    }
+
+    /// The dtype of the projection weights.
+    #[getter]
+    fn precision(&self) -> Element {
+        Element(self.0.precision)
+    }
+
+    /// The dtype the cache stores keys and values in.
+    #[getter]
+    fn kv_cache(&self) -> Element {
+        Element(self.0.kv_cache)
+    }
+
+    /// The chips the model runs on.
+    #[getter]
+    fn chips(&self) -> usize {
+        self.0.chips
+    }
+
+    /// How a call tiles the attention of its rows.
+    #[getter]
+    fn tiling(&self) -> Tiling {
+        match self.0.tiling {
+            decoder::Tiling::Adaptive => Tiling::Adaptive,
+            decoder::Tiling::Fixed => Tiling::Fixed,
+        }
+    }
+
+    /// What one call may hold.
+    #[getter]
+    fn limits(&self) -> Limits {
+        Limits(self.0.limits.clone())
+    }
+
+    /// Labels each kept row is scored on.
+    #[getter]
+    fn num_labels(&self) -> usize {
+        self.0.num_labels
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        let tiling = match self.0.tiling {
+            decoder::Tiling::Adaptive => "Tiling.ADAPTIVE",
+            decoder::Tiling::Fixed => "Tiling.FIXED",
+        };
+        Ok(format!(
+            "ClassifierSpec(architecture='{}', size='{}', precision='{}', kv_cache='{}', chips={}, \
+             tiling={tiling}, limits={}, num_labels={})",
+            self.0.architecture,
+            self.0.size,
+            self.precision().name()?,
+            self.kv_cache().name()?,
+            self.0.chips,
+            self.limits().__repr__(),
+            self.0.num_labels
         ))
     }
 }

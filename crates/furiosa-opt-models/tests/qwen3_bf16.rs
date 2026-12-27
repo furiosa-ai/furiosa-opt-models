@@ -157,7 +157,7 @@ fn snapshot((repo, revision): (&str, &str), include: &[&str]) -> PathBuf {
 
 /// The checkpoint of hub `repo` at `revision`, weights included.
 fn checkpoint(hub: (&str, &str)) -> Checkpoint {
-    Checkpoint::from_dir(snapshot(hub, &["*.json", "*.safetensors"])).unwrap()
+    Checkpoint::open(snapshot(hub, &["*.json", "*.safetensors"])).unwrap()
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -173,7 +173,7 @@ fn device() -> Device {
 
 /// The decoder `checkpoint` selects loaded onto `device`.
 fn causal(checkpoint: &Checkpoint, device: &mut Device) -> CausalLM<device::Dram> {
-    CausalLM::<host::Storage>::from_checkpoint(checkpoint, decoder::Options::new())
+    CausalLM::<host::Storage>::new(checkpoint, decoder::Options::new())
         .unwrap()
         .to_device(device)
         .unwrap()
@@ -310,7 +310,7 @@ fn a_call_of_requests_returns_each_alone() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
     let options = decoder::Options::new().architecture("Qwen3Model");
-    let body = Decoder::<host::Storage>::from_checkpoint(&checkpoint, options)
+    let body = Decoder::<host::Storage>::new(&checkpoint, options)
         .unwrap()
         .to_device(&mut device)
         .unwrap();
@@ -425,8 +425,7 @@ fn dropping_a_model_frees_its_load() {
 fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
-    let stored =
-        CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new()).unwrap();
+    let stored = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new()).unwrap();
     runtime().block_on(async {
         let model = stored.to_device(&mut device).unwrap();
         let cache = Cache::new(&mut device, &model.spec().limits.cache, CACHED).unwrap();
@@ -451,7 +450,7 @@ fn qwen3_model_returns_the_body_rows() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
     let options = decoder::Options::new().architecture("Qwen3Model");
-    let stored = Decoder::<host::Storage>::from_checkpoint(&checkpoint, options).unwrap();
+    let stored = Decoder::<host::Storage>::new(&checkpoint, options).unwrap();
     let base = stored.to_device(&mut device).unwrap();
     let staged = stored.to_host().unwrap().to_device(&mut device).unwrap();
     runtime().block_on(async {
@@ -539,7 +538,7 @@ fn reranker(directory: &Path) -> Checkpoint {
     // The link, not the snapshot's file, gives way to the overridden config.
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, config.to_string()).unwrap();
-    Checkpoint::from_dir(overridden.path()).unwrap()
+    Checkpoint::open(overridden.path()).unwrap()
 }
 
 // # Scores
@@ -553,15 +552,15 @@ macro_rules! scores {
             let directory = snapshot(($scorer.repo, $scorer.revision), &["*.json", "*.safetensors"]);
             let checkpoint = match $scorer.reranker {
                 true => reranker(&directory),
-                false => Checkpoint::from_dir(directory).unwrap(),
+                false => Checkpoint::open(directory).unwrap(),
             };
             let mut device = device();
             let options = decoder::Options::new();
-            let model = Classifier::<host::Storage>::from_checkpoint(&checkpoint, options)
+            let model = Classifier::<host::Storage>::new(&checkpoint, options)
                 .unwrap()
                 .to_device(&mut device)
                 .unwrap();
-            assert_eq!(model.num_labels(), 1);
+            assert_eq!(model.spec().num_labels, 1);
             let score = runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.spec().limits.cache, CACHED).unwrap();
                 let mut last = [0; 4];
@@ -606,7 +605,7 @@ macro_rules! embeds {
             let checkpoint = checkpoint(($embedder.repo, $embedder.revision));
             let mut device = device();
             let options = decoder::Options::new().architecture("Qwen3Model");
-            let model = Decoder::<host::Storage>::from_checkpoint(&checkpoint, options)
+            let model = Decoder::<host::Storage>::new(&checkpoint, options)
                 .unwrap()
                 .to_device(&mut device)
                 .unwrap();
@@ -661,7 +660,7 @@ fn batch_invariant_rows_keep_their_bits() {
     let options = decoder::Options::new()
         .architecture("Qwen3Model")
         .batch_invariant();
-    let model = Decoder::<host::Storage>::from_checkpoint(&checkpoint, options)
+    let model = Decoder::<host::Storage>::new(&checkpoint, options)
         .unwrap()
         .to_device(&mut device)
         .unwrap();
@@ -750,10 +749,9 @@ fn refusals_read_no_weight() {
     )
     .unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
-    let checkpoint = Checkpoint::from_dir(directory.path()).unwrap();
+    let checkpoint = Checkpoint::open(directory.path()).unwrap();
 
-    let selected =
-        CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new()).unwrap();
+    let selected = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new()).unwrap();
     let spec = selected.spec();
     assert_eq!(
         (spec.architecture, spec.size, spec.chips),
@@ -769,18 +767,17 @@ fn refusals_read_no_weight() {
         Err(Error::Unsupported { name, reason }) => ("unsupported", name, reason),
         other => panic!("{other:?} is no refusal of a choice"),
     };
-    let open = |options: decoder::Options| {
-        CausalLM::<host::Storage>::from_checkpoint(&checkpoint, options).map(drop)
-    };
+    let open =
+        |options: decoder::Options| CausalLM::<host::Storage>::new(&checkpoint, options).map(drop);
     let named = |name: &str| open(decoder::Options::new().architecture(name));
     let edited = |edit: fn(&mut serde_json::Value)| {
         let mut edited: serde_json::Value = serde_json::from_slice(&config).unwrap();
         edit(&mut edited);
         let checkpoint = Checkpoint {
-            config: edited,
+            configs: [("config.json".into(), edited)].into(),
             ..Default::default()
         };
-        CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new()).map(drop)
+        CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new()).map(drop)
     };
     // Every implementation of the name refuses the checkpoint, the BF16 sizes, the block-FP8
     // Qwen3-8B line, which refuses the BF16 checkpoint by its quantization before its width, and

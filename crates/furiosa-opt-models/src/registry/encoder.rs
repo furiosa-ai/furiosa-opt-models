@@ -101,15 +101,19 @@ mod tests {
     fn reads_a_config_of_its_widths() {
         let config = |hidden: usize| -> Checkpoint {
             Checkpoint {
-                config: json!({
-                    "model_type": "gemma4_unified",
-                    "text_config": {"hidden_size": hidden},
-                    "vision_config": {
-                        "mm_embed_dim": 3840, "mm_posemb_size": 1120, "patch_size": 16,
-                        "pooling_kernel_size": 3, "rms_norm_eps": 1e-6,
-                    },
-                    "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
-                }),
+                configs: [(
+                    "config.json".into(),
+                    json!({
+                        "model_type": "gemma4_unified",
+                        "text_config": {"hidden_size": hidden},
+                        "vision_config": {
+                            "mm_embed_dim": 3840, "mm_posemb_size": 1120, "patch_size": 16,
+                            "pooling_kernel_size": 3, "rms_norm_eps": 1e-6,
+                        },
+                        "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
+                    }),
+                )]
+                .into(),
                 ..Default::default()
             }
         };

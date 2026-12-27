@@ -66,14 +66,14 @@ impl<Input, M> Encoder<Input, M> {
 
 impl Encoder<Image, host::Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
-    pub fn from_checkpoint(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
+    pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(checkpoint, options, "vision", Implementation::serve_vision)
     }
 }
 
 impl Encoder<Clip, host::Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
-    pub fn from_checkpoint(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
+    pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(checkpoint, options, "audio", Implementation::serve_audio)
     }
 }
@@ -332,19 +332,23 @@ mod tests {
         assert_handle_traits::<Clip>();
 
         let checkpoint = Checkpoint {
-            config: json!({
-                "model_type": "gemma4_unified",
-                "text_config": {"hidden_size": 3840},
-                "vision_config": {
-                    "mm_embed_dim": 3840,
-                    "mm_posemb_size": 1120,
-                    "patch_size": 16,
-                    "pooling_kernel_size": 3,
-                    "rms_norm_eps": 1e-6,
-                },
-                "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
-                "architectures": ["Gemma4UnifiedForConditionalGeneration"],
-            }),
+            configs: [(
+                "config.json".into(),
+                json!({
+                    "model_type": "gemma4_unified",
+                    "text_config": {"hidden_size": 3840},
+                    "vision_config": {
+                        "mm_embed_dim": 3840,
+                        "mm_posemb_size": 1120,
+                        "patch_size": 16,
+                        "pooling_kernel_size": 3,
+                        "rms_norm_eps": 1e-6,
+                    },
+                    "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
+                    "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+                }),
+            )]
+            .into(),
             ..Default::default()
         };
 
@@ -359,24 +363,24 @@ mod tests {
             output: 3840,
         };
         assert_eq!(
-            *Vision::<host::Storage>::from_checkpoint(&checkpoint, Options::new())
+            *Vision::<host::Storage>::new(&checkpoint, Options::new())
                 .unwrap()
                 .spec(),
             vision_spec
         );
         assert_eq!(
-            *Audio::<host::Storage>::from_checkpoint(&checkpoint, Options::new())
+            *Audio::<host::Storage>::new(&checkpoint, Options::new())
                 .unwrap()
                 .spec(),
             audio_spec
         );
 
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(&checkpoint, Options::new().chips(0)),
+            Vision::<host::Storage>::new(&checkpoint, Options::new().chips(0)),
             Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
         ));
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(
+            Vision::<host::Storage>::new(
                 &checkpoint,
                 Options::new().architecture("UnknownEncoder")
             ),
@@ -385,31 +389,31 @@ mod tests {
         let two_chips = Options::new().chips(2);
         let qwen = Options::new().architecture("Qwen3ForCausalLM");
         let missing_arch = Checkpoint {
-            config: json!({}),
+            configs: [("config.json".into(), json!({}))].into(),
             ..Default::default()
         };
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(&checkpoint, two_chips.clone()),
+            Vision::<host::Storage>::new(&checkpoint, two_chips.clone()),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            Audio::<host::Storage>::from_checkpoint(&checkpoint, two_chips),
+            Audio::<host::Storage>::new(&checkpoint, two_chips),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(&checkpoint, qwen.clone()),
+            Vision::<host::Storage>::new(&checkpoint, qwen.clone()),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
-            Audio::<host::Storage>::from_checkpoint(&checkpoint, qwen),
+            Audio::<host::Storage>::new(&checkpoint, qwen),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
-            Vision::<host::Storage>::from_checkpoint(&missing_arch, Options::new()),
+            Vision::<host::Storage>::new(&missing_arch, Options::new()),
             Err(Error::InvalidData { .. })
         ));
         assert!(matches!(
-            Audio::<host::Storage>::from_checkpoint(&missing_arch, Options::new()),
+            Audio::<host::Storage>::new(&missing_arch, Options::new()),
             Err(Error::InvalidData { .. })
         ));
     }

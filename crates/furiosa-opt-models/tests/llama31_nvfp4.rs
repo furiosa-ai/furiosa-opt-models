@@ -38,8 +38,9 @@ fn checkpoint() -> Checkpoint {
         .expect("hf downloads the pinned checkpoint");
     assert!(output.status.success());
     let path = String::from_utf8(output.stdout).unwrap();
-    let mut checkpoint = Checkpoint::from_dir(path.trim()).unwrap();
-    let declared = &mut checkpoint.config["quantization_config"];
+    let mut checkpoint = Checkpoint::open(path.trim()).unwrap();
+    let config = checkpoint.configs.get_mut("config.json").unwrap();
+    let declared = &mut config["quantization_config"];
     declared["quant_algo"] = "W4A16_NVFP4".into();
     declared["config_groups"]["group_0"]["input_activations"] = serde_json::Value::Null;
     checkpoint
@@ -82,7 +83,7 @@ async fn tokens(device: &mut Device, buffer: Tensor) -> Vec<i32> {
 #[test]
 fn continues_the_prompt_with_w4a16_tokens() {
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = CausalLM::<host::Storage>::from_checkpoint(&checkpoint(), decoder::Options::new())
+    let model = CausalLM::<host::Storage>::new(&checkpoint(), decoder::Options::new())
         .unwrap()
         .to_device(&mut device)
         .unwrap();
@@ -131,13 +132,11 @@ fn continues_the_prompt_with_w4a16_tokens() {
 fn batch_invariant_tokens_keep_their_bits() {
     let checkpoint = checkpoint();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = CausalLM::<host::Storage>::from_checkpoint(
-        &checkpoint,
-        decoder::Options::new().batch_invariant(),
-    )
-    .unwrap()
-    .to_device(&mut device)
-    .unwrap();
+    let model =
+        CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new().batch_invariant())
+            .unwrap()
+            .to_device(&mut device)
+            .unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

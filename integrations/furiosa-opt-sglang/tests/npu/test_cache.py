@@ -41,7 +41,7 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     config = AutoConfig.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))
     location = Location(directory, None)
-    model = engine.CausalLM.from_checkpoint(location.mapped())
+    model = engine.CausalLM(location.mapped())
     decoder = Decoder.load(model, location, device, config.vocab_size)
     heads, head = config.num_key_value_heads, config.head_dim
     block, layers = decoder.pool.block, len(decoder.layers)
@@ -80,7 +80,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     tokenizer = AutoTokenizer.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))
     location = Location(directory, None)
-    model = engine.Decoder.from_checkpoint(location.mapped(), architecture="Qwen3Model")
+    model = engine.Decoder(location.mapped(), architecture="Qwen3Model")
     decoder = Decoder.load(
         model, location, device, config.vocab_size, options={"architecture": "Qwen3Model"}
     )

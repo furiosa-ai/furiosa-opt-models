@@ -46,7 +46,7 @@ fn snapshot(include: &[&str]) -> PathBuf {
 }
 
 fn checkpoint() -> Checkpoint {
-    Checkpoint::from_dir(snapshot(&["*.json", "*.safetensors"])).unwrap()
+    Checkpoint::open(snapshot(&["*.json", "*.safetensors"])).unwrap()
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -99,7 +99,7 @@ fn continues_the_prompt_quantized_at_load() {
     let checkpoint = checkpoint();
     let mut device = device();
     for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-        let model = CausalLM::<host::Storage>::from_checkpoint(
+        let model = CausalLM::<host::Storage>::new(
             &checkpoint,
             decoder::Options::new().quantization(quantization),
         )
@@ -134,24 +134,25 @@ fn selects_the_line_of_the_quantization_from_the_config() {
         let mut config = config.clone();
         config["quantization_config"] = declared;
         Checkpoint {
-            config,
+            configs: [("config.json".into(), config)].into(),
             ..Default::default()
         }
     };
     let online = |quantization| decoder::Options::new().quantization(quantization);
     let precision = |options: decoder::Options, checkpoint: &Checkpoint| {
-        let selected = CausalLM::<host::Storage>::from_checkpoint(checkpoint, options).unwrap();
+        let selected = CausalLM::<host::Storage>::new(checkpoint, options).unwrap();
         (selected.spec().size, selected.spec().precision)
     };
-    let refusal = |options: decoder::Options, checkpoint: &Checkpoint| {
-        match CausalLM::<host::Storage>::from_checkpoint(checkpoint, options) {
+    let refusal =
+        |options: decoder::Options, checkpoint: &Checkpoint| match CausalLM::<host::Storage>::new(
+            checkpoint, options,
+        ) {
             Err(Error::InvalidData { name, .. }) => name,
             other => panic!("{:?} is not `InvalidData`", other.map(drop)),
-        }
-    };
+        };
     for stored in [
         Checkpoint {
-            config: config.clone(),
+            configs: [("config.json".into(), config.clone())].into(),
             ..Default::default()
         },
         declaring(serde_json::Value::Null),

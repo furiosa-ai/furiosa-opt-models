@@ -14,6 +14,7 @@ __all__ = [
     "Batch",
     "Cache",
     "CacheSpec",
+    "ClassifierSpec",
     "EmbeddingOverride",
     "Group",
     "History",
@@ -137,6 +138,54 @@ class CacheSpec:
         r"""
         Blocks whose layers fit `bytes_per_chip` together, `capacity` at most.
         """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClassifierSpec:
+    r"""
+    Capabilities and compiled limits of a `Classifier`, and its labels.
+    """
+    @property
+    def architecture(self) -> builtins.str:
+        r"""
+        The upstream architecture name the model implements.
+        """
+    @property
+    def size(self) -> builtins.str:
+        r"""
+        The checkpoint's size, as the hub spells it, such as `0.6B`.
+        """
+    @property
+    def precision(self) -> builtins.str:
+        r"""
+        The dtype of the projection weights.
+        """
+    @property
+    def kv_cache(self) -> builtins.str:
+        r"""
+        The dtype the cache stores keys and values in.
+        """
+    @property
+    def chips(self) -> builtins.int:
+        r"""
+        The chips the model runs on.
+        """
+    @property
+    def tiling(self) -> Tiling:
+        r"""
+        How a call tiles the attention of its rows.
+        """
+    @property
+    def limits(self) -> Limits:
+        r"""
+        What one call may hold.
+        """
+    @property
+    def num_labels(self) -> builtins.int:
+        r"""
+        Labels each kept row is scored on.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
@@ -512,7 +561,7 @@ class Slot:
 @typing.final
 class Spec:
     r"""
-    Capabilities and compiled limits of a `Decoder`, a `CausalLM` or a `Classifier`.
+    Capabilities and compiled limits of a `Decoder` or a `CausalLM`.
     """
     @property
     def architecture(self) -> builtins.str:

@@ -48,18 +48,18 @@ RELEASED: Final = "SGLang's memory saver released the device memory this call re
 
 @dataclass(frozen=True, slots=True)
 class Location:
-    """A checkpoint's local directory and the config it loads under, which every map of it keeps,
-    as SGLang keeps the config it resolved at startup; None is the directory's own."""
+    """A checkpoint's local directory and the `config.json` it loads under, which every map of it
+    keeps, as SGLang keeps the config it resolved at startup; None is the directory's own."""
 
     directory: str
     config: dict[str, JsonValue] | None
 
     def mapped(self) -> engine.Checkpoint:
         """The checkpoint's tensors, mapped from its files as they are now."""
-        checkpoint = engine.Checkpoint.from_dir(self.directory)
-        if self.config is None:
-            return checkpoint
-        return engine.Checkpoint(self.config, checkpoint.tensors)
+        checkpoint = engine.Checkpoint.open(self.directory)
+        if self.config is not None:
+            checkpoint.configs["config.json"] = self.config
+        return checkpoint
 
 
 def admit(ids: Sequence[int], vocabulary: int) -> None:
@@ -146,7 +146,7 @@ class Decoder:
                 raise NotImplementedError("the plugin pages only one full-history attention group")
         resolved: Options = {} if options is None else options
         copy = checkpoint.mapped().read() if backup else None
-        source = model if copy is None else type(model).from_checkpoint(copy, **resolved)
+        source = model if copy is None else type(model)(copy, **resolved)
         loaded = source.to_device(device)
         return cls(
             model, loaded, resolved, copy, checkpoint, device, vocabulary, pool, group.layers
@@ -160,7 +160,7 @@ class Decoder:
     @property
     def num_labels(self) -> int | None:
         """The labels a sequence classifier scores each kept row on, or None for another root."""
-        return self.model.num_labels if isinstance(self.model, engine.Classifier) else None
+        return self.model.spec.num_labels if isinstance(self.model, engine.Classifier) else None
 
     def blocks(self, memory: int, *others: Decoder) -> int:
         """Cache blocks that `memory` bytes a chip hold for this decoder and `others`, which number

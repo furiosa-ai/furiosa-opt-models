@@ -10,8 +10,8 @@ from huggingface_hub import snapshot_download
 
 import furiosa_opt_models
 
-checkpoint = furiosa_opt_models.Checkpoint.from_dir(snapshot_download("Qwen/Qwen3-0.6B"))
-stored = furiosa_opt_models.CausalLM.from_checkpoint(checkpoint)  # (1)!
+checkpoint = furiosa_opt_models.Checkpoint.open(snapshot_download("Qwen/Qwen3-0.6B"))
+stored = furiosa_opt_models.CausalLM(checkpoint)  # (1)!
 device = furiosa_opt_models.Device(furiosa_opt_models.Placement([0], range(8)))  # (2)!
 model = stored.to_device(device)  # (3)!
 ```
@@ -20,7 +20,8 @@ model = stored.to_device(device)  # (3)!
 2. Opens chip 0 and its PEs 0 to 7.
 3. Loads the weights into the device's HBM and returns a `CausalLM[device.Dram]`.
 
-`Checkpoint` is a dataclass of a `config` and named `tensors`, so a caller can edit the config before it opens a model, or build `Checkpoint(config, tensors)` itself.
+`Checkpoint` is a dataclass of `configs`, each JSON document by its file's path in the checkpoint, and named `tensors`, so a caller can edit `checkpoint.configs["config.json"]` before it opens a model, or build `Checkpoint(configs, tensors)` itself.
+`Checkpoint.open(directory)` composes `checkpoint.configs(directory)`, which opens no weight file, with `checkpoint.tensors(directory)`: a root opens on the configs alone, so a caller can check a model before it downloads the weights.
 
 The root names what a call returns of each row it keeps, and refuses a checkpoint that serves another:
 
@@ -28,7 +29,7 @@ The root names what a call returns of each row it keeps, and refuses a checkpoin
 | --- | --- | --- |
 | `CausalLM` | `Qwen3ForCausalLM`, `LlamaForCausalLM` | Greedy token IDs |
 | `Decoder` | A base model, such as `architecture="Qwen3Model"` on a causal checkpoint | Hidden values |
-| `Classifier` | `Qwen3ForSequenceClassification` | Scores, whose leading `num_labels` columns are the labels |
+| `Classifier` | `Qwen3ForSequenceClassification` | Scores, whose leading `spec.num_labels` columns are the labels |
 
 `model.spec` holds what the root serves: one call takes at most `spec.limits.rows` rows, and a request reaches at most `spec.limits.window` positions.
 It is the same before the weights load, so a caller can allocate a large contiguous `Cache(stored.spec.limits.cache, device, blocks)` on clean HBM before calling `stored.to_device(device)`.
@@ -36,7 +37,7 @@ It is the same before the weights load, so a caller can allocate a large contigu
 No model, tensor or buffer keeps its `Device`: every call and transfer takes the device, and the caller keeps it for as long as anything lies on it.
 Dropping `model` frees its device memory while `stored` stays reusable for later loads.
 
-All six roots (`CausalLM`, `Decoder`, `Classifier`, `Vision`, `Audio` and `Diffusion`) share `from_checkpoint`, `to_host` and `to_device`.
+All six roots (`CausalLM`, `Decoder`, `Classifier`, `Vision`, `Audio` and `Diffusion`) share a constructor over a checkpoint and options, `spec`, `to_host` and `to_device`.
 
 ## Run a prompt
 
@@ -100,7 +101,7 @@ submitted.wait()
 A model in host memory or on the device takes new tensors by their checkpoint names, from a checkpoint or from host memory:
 
 ```python
-delta = furiosa_opt_models.Checkpoint.from_dir("/path/to/delta")
+delta = furiosa_opt_models.Checkpoint.open("/path/to/delta")
 updated = model.replace(device, delta.tensors)  # (1)!
 ```
 
@@ -110,16 +111,11 @@ A model in `host.Dram` runs no device copy, so its `replace(updates)` and `overw
 
 ## Run sequences with LoRA adapters
 
-A model whose projections take LoRA adapters runs `spec.limits.adapters` distinct ones a call, and any other model has zero there; `CausalLM.from_checkpoint(checkpoint, adapters=True)` refuses such a model from its config.
+A model whose projections take LoRA adapters runs `spec.limits.adapters` distinct ones a call, and any other model has zero there; `CausalLM(checkpoint, adapters=True)` refuses such a model from its config.
 `model.adapter(checkpoint)` validates a PEFT checkpoint against the model, `to_device` loads it, and each `Sequence` binds its own adapter:
 
 ```python
-import json
-from pathlib import Path
-
-directory = Path("/path/to/adapter")
-lora = furiosa_opt_models.Checkpoint.from_dir(directory)
-lora.config = json.loads((directory / "adapter_config.json").read_text())
+lora = furiosa_opt_models.Checkpoint.open("/path/to/adapter")
 adapter = model.adapter(lora).to_device(device)  # (1)!
 sequence = furiosa_opt_models.decoder.Sequence(
     3,
@@ -130,7 +126,7 @@ batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(pr
 token = model.forward(device, cache, batch)
 ```
 
-1. The directory holds `adapter_model.safetensors`, whose config is its `adapter_config.json`; an adapter of a rank above `decoder.RANK`, or of a module other than an attention or MLP projection, raises before any factor reaches the device.
+1. The directory holds `adapter_model.safetensors` and its `adapter_config.json`; an adapter of a rank above `decoder.RANK`, or of a module other than an attention or MLP projection, raises before any factor reaches the device.
 2. The sequence runs with `adapter`; one with `adapter=None` runs the base model alone.
 
 A batch holds at most `decoder.SLOTS` distinct adapters, and each costs its updates on every row of the call.
@@ -138,7 +134,7 @@ An adapter never changes: a call reads it where it lies, so binding it on a sequ
 
 ## Errors and limits
 
-`from_checkpoint` raises `ValueError` for a config that no listed model serves and `NotImplementedError` for an architecture or option the model list refuses, or a checkpoint another root serves, before any weight is read.
+A root raises `ValueError` for a config that no listed model serves and `NotImplementedError` for an architecture or option the model list refuses, or a checkpoint another root serves, before any weight is read.
 `forward` raises `TypeError` on a model outside `device.Dram`, `ValueError` for a batch that breaks a rule of the call, such as exceeding `decoder.SLOTS` distinct adapters, or for a model, cache or tensor on another device, and `NotImplementedError` for a batch that asks for what the model does not serve, before anything reaches the device.
 A launch that fails on the device raises `RuntimeError` from `forward`, or later from `wait()` or `to_host(device)` of a tensor it writes.
 Then restart the process, load the model and replay each sequence's tokens into a new cache.

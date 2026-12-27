@@ -67,16 +67,30 @@ pub(crate) struct Diffusion(
 #[gen_stub_pymethods]
 #[pymethods]
 impl Diffusion {
-    /// Validate `checkpoint`'s diffusion pipeline architecture and component documents, reading no
-    /// weights and opening no device.
+    /// Select and validate a diffusion pipeline from `checkpoint`'s component documents and options,
+    /// reading no weights and opening no device.
     ///
     /// Raises:
-    ///     ValueError: The checkpoint names no diffusion pipeline or a document is malformed.
-    ///     NotImplementedError: The registry refuses the pipeline architecture.
-    #[staticmethod]
+    ///     ValueError: The checkpoint names no listed architecture, a document is missing or
+    ///         malformed, or an option value is invalid.
+    ///     NotImplementedError: The registry refuses the architecture, it is no diffusion pipeline,
+    ///         or a requested option is unsupported.
+    #[new]
     #[gen_stub(override_return_type(type_repr = "Diffusion[host.Storage]"))]
-    fn from_checkpoint(checkpoint: Checkpoint) -> Result<Self, Error> {
-        let model = root::Diffusion::<root::host::Storage>::from_checkpoint(&checkpoint.0)?;
+    #[pyo3(signature = (checkpoint, *, chips=None, architecture=None))]
+    fn new(
+        checkpoint: Checkpoint,
+        chips: Option<usize>,
+        architecture: Option<String>,
+    ) -> Result<Self, Error> {
+        let mut options = diffusion::Options::new();
+        if let Some(chips) = chips {
+            options = options.chips(chips);
+        }
+        if let Some(architecture) = architecture {
+            options = options.architecture(architecture);
+        }
+        let model = root::Diffusion::<root::host::Storage>::new(&checkpoint.0, options)?;
         Ok(Self(Tier::Storage(model)))
     }
 

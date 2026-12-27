@@ -128,9 +128,9 @@ def test_encoder_embeds_each_item_as_transformers_does(
         of `clips` from another, read before the device objects drop."""
 
         def run() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-            checkpoint = engine.Checkpoint.from_dir(directory)
-            vision_storage = engine.Vision.from_checkpoint(checkpoint)
-            audio_storage = engine.Audio.from_checkpoint(checkpoint)
+            checkpoint = engine.Checkpoint.open(directory)
+            vision_storage = engine.Vision(checkpoint)
+            audio_storage = engine.Audio(checkpoint)
             device = engine.Device(engine.Placement.visible([0], range(8)))
             vision_encoder = vision_storage.to_device(device)
             audio_encoder = audio_storage.to_device(device)

@@ -22,7 +22,7 @@ mod batch;
 pub mod cache;
 mod kinds;
 
-pub use crate::checkpoint::Quantization;
+pub use crate::checkpoint::quantization::Quantization;
 pub use adapters::{Adapter, SLOTS};
 pub use cache::{Cache, Group, Kind, Pool};
 pub use furiosa_opt_kernels::models::decoder::{RANK, Tiling};
@@ -98,7 +98,7 @@ pub(crate) enum Output {
     Scores,
 }
 
-/// Capabilities and compiled limits of a [`Decoder`], a [`CausalLM`] or a [`Classifier`].
+/// Capabilities and compiled limits of a [`Decoder`] or a [`CausalLM`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -109,6 +109,21 @@ pub struct Spec {
     pub chips: usize,
     pub tiling: Tiling,
     pub limits: Limits,
+}
+
+/// Capabilities and compiled limits of a [`Classifier`]: those of a [`Spec`], and its labels.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassifierSpec {
+    pub architecture: &'static str,
+    pub size: &'static str,
+    pub precision: Dtype,
+    pub kv_cache: Dtype,
+    pub chips: usize,
+    pub tiling: Tiling,
+    pub limits: Limits,
+    /// Labels each kept row is scored on.
+    pub num_labels: usize,
 }
 
 /// Embeddings, BF16 `[count, hidden]`, that `count` appended rows from `offset` take instead of
@@ -506,85 +521,107 @@ fn score_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usize)>
     Ok(None)
 }
 
-/// The label count a root holds: `usize` for one with a score head, `()` for any other.
-trait Labels: Copy {
-    /// The count that `source`, whose weights lie under `scope`, gives.
-    fn read(source: View<'_>, scope: &str) -> Result<Self, Error>;
-
-    /// The count once `updates` replaced weights: this one unless they hold a score head.
-    fn replaced(self, updates: View<'_>, scope: &str) -> Result<Self, Error>;
-}
-
-impl Labels for () {
-    fn read(_: View<'_>, _: &str) -> Result<Self, Error> {
-        Ok(())
-    }
-
-    fn replaced(self, _: View<'_>, _: &str) -> Result<Self, Error> {
-        Ok(())
-    }
-}
-
-impl Labels for usize {
-    fn read(source: View<'_>, scope: &str) -> Result<Self, Error> {
-        let config = source.config();
-        let (name, count) = match explicit_labels(source, scope)? {
-            Some(found) => found,
-            None => match config.get("num_labels") {
+/// The label count of a score head: the rows its tokens or weights select, else the one `source`'s
+/// config declares.
+fn labels(source: View<'_>, scope: &str) -> Result<usize, Error> {
+    let config = source.config();
+    let (name, count) = match explicit_labels(source, scope)? {
+        Some(found) => found,
+        None => match config.get("num_labels") {
+            Some(value) if !value.is_null() => {
+                let count = value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| Error::InvalidData {
+                        name: "config.json:num_labels".into(),
+                        reason: format!("{value} is no label count"),
+                    })?;
+                ("config.json:num_labels".into(), count)
+            }
+            _ => match config.get("id2label") {
                 Some(value) if !value.is_null() => {
-                    let count = value
-                        .as_u64()
-                        .and_then(|n| usize::try_from(n).ok())
-                        .ok_or_else(|| Error::InvalidData {
-                            name: "config.json:num_labels".into(),
-                            reason: format!("{value} is no label count"),
-                        })?;
-                    ("config.json:num_labels".into(), count)
+                    let count = value.as_object().map(serde_json::Map::len).ok_or_else(|| {
+                        Error::InvalidData {
+                            name: "config.json:id2label".into(),
+                            reason: format!("{value} is no label map"),
+                        }
+                    })?;
+                    ("config.json:id2label".into(), count)
                 }
-                _ => match config.get("id2label") {
-                    Some(value) if !value.is_null() => {
-                        let count =
-                            value.as_object().map(serde_json::Map::len).ok_or_else(|| {
-                                Error::InvalidData {
-                                    name: "config.json:id2label".into(),
-                                    reason: format!("{value} is no label map"),
-                                }
-                            })?;
-                        ("config.json:id2label".into(), count)
-                    }
-                    _ => ("config.json:num_labels".into(), 2),
-                },
+                _ => ("config.json:num_labels".into(), 2),
             },
-        };
-        checked_labels(&name, count)
+        },
+    };
+    checked_labels(&name, count)
+}
+
+/// What a root describes itself by: [`Spec`], or [`ClassifierSpec`] for one with a score head.
+trait Describe: Clone {
+    /// The description of the model `spec` that `source`, whose weights lie under `scope`, holds.
+    fn describe(spec: Spec, source: View<'_>, scope: &str) -> Result<Self, Error>;
+
+    /// The description once `updates` replaced weights: this one unless they hold a score head.
+    fn replaced(&self, updates: View<'_>, scope: &str) -> Result<Self, Error>;
+}
+
+impl Describe for Spec {
+    fn describe(spec: Spec, _: View<'_>, _: &str) -> Result<Self, Error> {
+        Ok(spec)
     }
 
-    fn replaced(self, updates: View<'_>, scope: &str) -> Result<Self, Error> {
-        match score_labels(updates, scope)? {
-            Some((name, count)) => checked_labels(&name, count),
-            None => Ok(self),
-        }
+    fn replaced(&self, _: View<'_>, _: &str) -> Result<Self, Error> {
+        Ok(self.clone())
+    }
+}
+
+impl Describe for ClassifierSpec {
+    fn describe(spec: Spec, source: View<'_>, scope: &str) -> Result<Self, Error> {
+        let Spec {
+            architecture,
+            size,
+            precision,
+            kv_cache,
+            chips,
+            tiling,
+            limits,
+        } = spec;
+        Ok(Self {
+            architecture,
+            size,
+            precision,
+            kv_cache,
+            chips,
+            tiling,
+            limits,
+            num_labels: labels(source, scope)?,
+        })
+    }
+
+    fn replaced(&self, updates: View<'_>, scope: &str) -> Result<Self, Error> {
+        let num_labels = match score_labels(updates, scope)? {
+            Some((name, count)) => checked_labels(&name, count)?,
+            None => self.num_labels,
+        };
+        Ok(Self {
+            num_labels,
+            ..self.clone()
+        })
     }
 }
 
 /// The implementation that serves a checkpoint, its weights in memory `M`. Each public root wraps
 /// one whose calls return that root's [`Output`].
-struct Served<M, L> {
+struct Served<M, S> {
     scope: &'static str,
-    spec: Spec,
-    labels: L,
+    spec: S,
     backend: Box<dyn ErasedDecoder>,
     _memory: PhantomData<M>,
 }
 
-impl<L: Labels> Served<host::Storage, L> {
+impl<S: Describe> Served<host::Storage, S> {
     /// The implementation `checkpoint`'s config and `options` select, refused unless its calls
     /// return `expected`; reads no weights and requires no device.
-    fn from_checkpoint(
-        checkpoint: &Checkpoint,
-        options: Options,
-        expected: Output,
-    ) -> Result<Self, Error> {
+    fn new(checkpoint: &Checkpoint, options: Options, expected: Output) -> Result<Self, Error> {
         let asked = options.chips.map(registry::non_zero_chips).transpose()?;
         let named = options
             .architecture
@@ -641,7 +678,6 @@ impl<L: Labels> Served<host::Storage, L> {
                     reason: format!("checkpoint does not serve {served}"),
                 });
             }
-            let labels = L::read(source, scope)?;
             let spec = Spec {
                 architecture,
                 size: implementation.size(),
@@ -653,71 +689,69 @@ impl<L: Labels> Served<host::Storage, L> {
             };
             Ok(Self {
                 scope,
-                spec,
-                labels,
+                spec: S::describe(spec, source, scope)?,
                 backend,
                 _memory: PhantomData,
             })
         })
     }
 
-    fn to_host(&self) -> Result<Served<host::Dram, L>, Error> {
+    fn to_host(&self) -> Result<Served<host::Dram, S>, Error> {
         Ok(self.with_backend(self.backend.to_host(None)?))
     }
 
-    fn to_device(&self, device: &mut Device) -> Result<Served<device::Dram, L>, Error> {
+    fn to_device(&self, device: &mut Device) -> Result<Served<device::Dram, S>, Error> {
         Ok(self.with_backend(self.backend.to_device(device)?))
     }
 }
 
-impl<M, L: Labels> Served<M, L> {
-    fn with_backend<N>(&self, backend: Box<dyn ErasedDecoder>) -> Served<N, L> {
+impl<M, S: Describe> Served<M, S> {
+    fn with_backend<N>(&self, backend: Box<dyn ErasedDecoder>) -> Served<N, S> {
         Served {
             scope: self.scope,
             spec: self.spec.clone(),
-            labels: self.labels,
             backend,
             _memory: PhantomData,
         }
     }
 }
 
-impl<L: Labels> Served<host::Dram, L> {
-    fn to_device(&self, device: &mut Device) -> Result<Served<device::Dram, L>, Error> {
+impl<S: Describe> Served<host::Dram, S> {
+    fn to_device(&self, device: &mut Device) -> Result<Served<device::Dram, S>, Error> {
         Ok(self.with_backend(self.backend.to_device(device)?))
     }
 
     fn replace(&self, updates: View<'_>) -> Result<Self, Error> {
-        let labels = self.labels.replaced(updates, self.scope)?;
+        let spec = self.spec.replaced(updates, self.scope)?;
         let mut next = self.with_backend(self.backend.replace(None, updates)?);
-        next.labels = labels;
+        next.spec = spec;
         Ok(next)
     }
 
     fn overwrite(&mut self, updates: View<'_>) -> Result<(), Error> {
-        let labels = self.labels.replaced(updates, self.scope)?;
+        let spec = self.spec.replaced(updates, self.scope)?;
         self.backend.overwrite(None, updates)?;
-        self.labels = labels;
+        self.spec = spec;
         Ok(())
     }
 }
 
-impl<L: Labels> Served<device::Dram, L> {
-    fn to_host(&self, device: &mut Device) -> Result<Served<host::Dram, L>, Error> {
+impl<S: Describe> Served<device::Dram, S> {
+    fn to_host(&self, device: &mut Device) -> Result<Served<host::Dram, S>, Error> {
         Ok(self.with_backend(self.backend.to_host(Some(device))?))
     }
 
     fn replace(&self, device: &mut Device, updates: View<'_>) -> Result<Self, Error> {
-        let labels = self.labels.replaced(updates, self.scope)?;
+        let spec = self.spec.replaced(updates, self.scope)?;
         let mut next = self.with_backend(self.backend.replace(Some(device), updates)?);
-        next.labels = labels;
+        next.spec = spec;
         Ok(next)
     }
 
     fn overwrite(&mut self, device: &mut Device, updates: View<'_>) -> Result<(), Error> {
-        let labels = self.labels.replaced(updates, self.scope)?;
+        let spec = self.spec.replaced(updates, self.scope)?;
         self.backend.overwrite(Some(device), updates)?;
-        self.labels = labels;
+        self.spec = spec;
         Ok(())
     }
 }
@@ -946,7 +980,7 @@ where
     const ADAPTERS: usize = SLOTS;
 
     fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
-        Adapter::<host::Storage>::from_checkpoint::<decoder::Adapter<S, Hbm>>(checkpoint)
+        Adapter::<host::Storage>::stored::<decoder::Adapter<S, Hbm>>(checkpoint)
     }
 
     fn states<'t>(
@@ -1229,28 +1263,31 @@ mod tests {
     #[test]
     fn constructs_stateless_decoder_without_a_device() {
         let checkpoint = Checkpoint {
-            config: serde_json::json!({
-                "architectures": ["Qwen3ForCausalLM"],
-                "hidden_size": 1024,
-                "intermediate_size": 3072,
-                "num_hidden_layers": 28,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 8,
-                "head_dim": 128,
-                "vocab_size": 151936,
-                "rms_norm_eps": 1e-6,
-                "max_position_embeddings": 40960,
-                "rope_scaling": null,
-                "rope_theta": 1000000,
-                "tie_word_embeddings": true,
-                "use_sliding_window": false,
-                "attention_bias": false,
-            }),
+            configs: [(
+                "config.json".into(),
+                serde_json::json!({
+                    "architectures": ["Qwen3ForCausalLM"],
+                    "hidden_size": 1024,
+                    "intermediate_size": 3072,
+                    "num_hidden_layers": 28,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "vocab_size": 151936,
+                    "rms_norm_eps": 1e-6,
+                    "max_position_embeddings": 40960,
+                    "rope_scaling": null,
+                    "rope_theta": 1000000,
+                    "tie_word_embeddings": true,
+                    "use_sliding_window": false,
+                    "attention_bias": false,
+                }),
+            )]
+            .into(),
             ..Default::default()
         };
 
-        let decoder =
-            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new()).unwrap();
+        let decoder = CausalLM::<host::Storage>::new(&checkpoint, Options::new()).unwrap();
         assert_eq!(decoder.spec().architecture, "Qwen3ForCausalLM");
         assert_eq!(decoder.spec().size, "0.6B");
         assert_eq!(decoder.spec().precision, Dtype::Bf16);
@@ -1261,12 +1298,16 @@ mod tests {
         assert_eq!(decoder.spec().limits.cache.groups[0].layers, 0..28);
 
         let peft = Checkpoint {
-            config: serde_json::json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8}),
+            configs: [(
+                "adapter_config.json".into(),
+                serde_json::json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8}),
+            )]
+            .into(),
             ..Default::default()
         };
         assert!(decoder.adapter(&peft).is_ok());
 
-        let quantized = CausalLM::<host::Storage>::from_checkpoint(
+        let quantized = CausalLM::<host::Storage>::new(
             &checkpoint,
             Options::new()
                 .quantization(Quantization::Fp8PerTensor)
@@ -1282,26 +1323,26 @@ mod tests {
         ));
 
         assert!(matches!(
-            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new().chips(0)),
+            CausalLM::<host::Storage>::new(&checkpoint, Options::new().chips(0)),
             Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
         ));
         assert!(matches!(
-            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new().chips(2)),
+            CausalLM::<host::Storage>::new(&checkpoint, Options::new().chips(2)),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            CausalLM::<host::Storage>::from_checkpoint(
+            CausalLM::<host::Storage>::new(
                 &checkpoint,
                 Options::new().kv_cache(Dtype::F8E4M3)
             ),
             Err(Error::Unsupported { name, .. }) if name == "kv_cache"
         ));
         assert!(matches!(
-            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new().layers(0..4)),
+            CausalLM::<host::Storage>::new(&checkpoint, Options::new().layers(0..4)),
             Err(Error::Unsupported { name, .. }) if name == "layers"
         ));
         assert!(matches!(
-            CausalLM::<host::Storage>::from_checkpoint(
+            CausalLM::<host::Storage>::new(
                 &checkpoint,
                 Options::new()
                     .quantization(Quantization::Fp8PerChannel)
@@ -1315,34 +1356,37 @@ mod tests {
     #[test]
     fn reports_decoder_spec() {
         let checkpoint = Checkpoint {
-            config: serde_json::json!({
-                "architectures": ["Qwen3ForCausalLM"],
-                "hidden_size": 1024,
-                "intermediate_size": 3072,
-                "num_hidden_layers": 28,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 8,
-                "head_dim": 128,
-                "vocab_size": 151936,
-                "rms_norm_eps": 1e-6,
-                "max_position_embeddings": 40960,
-                "rope_scaling": null,
-                "rope_theta": 1000000,
-                "tie_word_embeddings": true,
-                "use_sliding_window": false,
-                "attention_bias": false,
-            }),
+            configs: [(
+                "config.json".into(),
+                serde_json::json!({
+                    "architectures": ["Qwen3ForCausalLM"],
+                    "hidden_size": 1024,
+                    "intermediate_size": 3072,
+                    "num_hidden_layers": 28,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "vocab_size": 151936,
+                    "rms_norm_eps": 1e-6,
+                    "max_position_embeddings": 40960,
+                    "rope_scaling": null,
+                    "rope_theta": 1000000,
+                    "tie_word_embeddings": true,
+                    "use_sliding_window": false,
+                    "attention_bias": false,
+                }),
+            )]
+            .into(),
             ..Default::default()
         };
 
-        let decoder =
-            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new()).unwrap();
+        let decoder = CausalLM::<host::Storage>::new(&checkpoint, Options::new()).unwrap();
         let spec = decoder.spec();
         assert_eq!(spec.chips, 1);
         assert_eq!(spec.limits.adapters, SLOTS);
         assert!(spec.limits.prompt_slots.is_some());
 
-        let fixed = CausalLM::<host::Storage>::from_checkpoint(
+        let fixed = CausalLM::<host::Storage>::new(
             &checkpoint,
             Options::new()
                 .quantization(Quantization::Fp8PerTensor)
@@ -1402,9 +1446,9 @@ mod tests {
         }
 
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let mut decoder = Served::<device::Dram, usize> {
+        let mut decoder = Served::<device::Dram, ClassifierSpec> {
             scope: "",
-            spec: Spec {
+            spec: ClassifierSpec {
                 architecture: "Qwen3ForSequenceClassification",
                 size: "8B",
                 precision: Dtype::Bf16,
@@ -1412,8 +1456,8 @@ mod tests {
                 chips: 1,
                 tiling: Tiling::Adaptive,
                 limits: Untouched.limits(),
+                num_labels: 2,
             },
-            labels: 2,
             backend: Box::new(Untouched),
             _memory: PhantomData,
         };
@@ -1424,7 +1468,7 @@ mod tests {
             decoder.overwrite(&mut device, View::from_tensors(&updates)),
             Err(Error::Unsupported { name, .. }) if name == "score.weight"
         ));
-        assert_eq!(decoder.labels, 2);
+        assert_eq!(decoder.spec.num_labels, 2);
     }
 
     axes![Width = 8];

@@ -214,7 +214,7 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
         selected.append(loads)
         return causal_model()
 
-    monkeypatch.setattr(engine, "CausalLM", SimpleNamespace(from_checkpoint=select))
+    monkeypatch.setattr(engine, "CausalLM", select)
     opened_devices: list[engine.Device] = []
     opened_placements: list[engine.Placement] = []
 

@@ -146,9 +146,7 @@ impl Peft {
         std::fs::write(file, safetensors::serialize(views, &None).unwrap()).unwrap();
         let config = directory.join("adapter_config.json");
         std::fs::write(config, self.config.to_string()).unwrap();
-        let mut saved = Checkpoint::from_dir(directory).unwrap();
-        saved.config = self.config.clone();
-        saved
+        Checkpoint::open(directory).unwrap()
     }
 
     /// `base` with this adapter merged into its weights: `W + scale * B A` of each adapted module
@@ -196,7 +194,7 @@ fn base(checkpoint: &Checkpoint, device: &mut Device) -> Decoder<device::Dram> {
     let options = decoder::Options::new()
         .architecture("Qwen3Model")
         .adapters();
-    Decoder::<host::Storage>::from_checkpoint(checkpoint, options)
+    Decoder::<host::Storage>::new(checkpoint, options)
         .unwrap()
         .to_device(device)
         .unwrap()
@@ -257,7 +255,7 @@ fn distance(left: &[f32], right: &[f32]) -> f32 {
 #[test]
 fn adapted_rows_match_merged_weights() {
     let directory = snapshot("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"]);
-    let checkpoint = Checkpoint::from_dir(directory).unwrap();
+    let checkpoint = Checkpoint::open(directory).unwrap();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
     let every = MODULES.map(|(path, ..)| path.split_once('.').unwrap().1);
     let pefts = [
@@ -327,15 +325,15 @@ fn adapted_rows_match_merged_weights() {
 #[test]
 fn loads_for_adapters_only_lines_that_take_them() {
     let config = |model: &str, revision: &str| {
-        Checkpoint::from_dir(snapshot(model, revision, &["config.json"])).unwrap()
+        Checkpoint::open(snapshot(model, revision, &["config.json"])).unwrap()
     };
-    let small = CausalLM::<host::Storage>::from_checkpoint(
+    let small = CausalLM::<host::Storage>::new(
         &config("Qwen/Qwen3-0.6B", REVISION),
         decoder::Options::new().adapters(),
     )
     .unwrap();
     assert_eq!(small.spec().size, "0.6B");
-    match CausalLM::<host::Storage>::from_checkpoint(
+    match CausalLM::<host::Storage>::new(
         &config("furiosa-ai/Qwen3-8B-FP8", BLOCK_SCALED),
         decoder::Options::new().adapters(),
     ) {

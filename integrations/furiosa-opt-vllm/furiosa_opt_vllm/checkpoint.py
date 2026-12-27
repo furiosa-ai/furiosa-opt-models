@@ -35,7 +35,7 @@ def checkout(model: str, revision: str | None, download_dir: str | None) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Location:
-    """A checkpoint's local directory and the config it loads under, which every map of it
+    """A checkpoint's local directory and the `config.json` it loads under, which every map of it
     keeps, as vLLM keeps the config it resolved at startup."""
 
     directory: str
@@ -43,7 +43,9 @@ class Location:
 
     def mapped(self) -> engine.Checkpoint:
         """The checkpoint's tensors, mapped from its files as they are now."""
-        return engine.Checkpoint(self.config, engine.Checkpoint.from_dir(self.directory).tensors)
+        checkpoint = engine.Checkpoint.open(self.directory)
+        checkpoint.configs["config.json"] = self.config
+        return checkpoint
 
 
 def configured(model: ModelConfig, download_dir: str | None) -> engine.Checkpoint:
@@ -57,14 +59,15 @@ def configured(model: ModelConfig, download_dir: str | None) -> engine.Checkpoin
             )
         )
     config = json.loads(path.read_bytes()) | overrides(model)
-    return engine.Checkpoint(config, {})
+    return engine.Checkpoint({"config.json": config}, {})
 
 
 def located(model: ModelConfig, download_dir: str | None) -> Location:
     """Where the checkpoint of `model` is, in its directory or downloaded into `download_dir`,
     under its own config with the user's Hugging Face overrides."""
     directory = checkout(model.model, model.revision, download_dir)
-    return Location(directory, engine.Checkpoint.from_dir(directory).config | overrides(model))
+    config = json.loads((Path(directory) / "config.json").read_bytes())
+    return Location(directory, config | overrides(model))
 
 
 def overrides(model: ModelConfig) -> dict[str, object]:

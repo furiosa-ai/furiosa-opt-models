@@ -7,8 +7,8 @@
 - `quantization` parses vLLM's quantization options into the quantization a load gives a BF16
   checkpoint, which the platform and the runner both parse too.
 - `decoder_options` and `encoder_options` build the keyword options of the engine's decoder and
-  media encoder roots' `from_checkpoint` from vLLM's config, so the engine alone decides which
-  chips, cache dtypes, models and LoRA adapters load.
+  media encoder roots from vLLM's config, so the engine alone decides which chips, cache dtypes,
+  models and LoRA adapters load.
 - `verify_checkpoint` refuses a checkpoint the engine cannot load, before the engine core starts,
   whose startup error vLLM reports without its reason; `adapters` refuses LoRA settings past the
   adapter terms the engine compiles.
@@ -44,7 +44,7 @@ Quantization: TypeAlias = Literal["fp8_per_tensor"]
 
 
 class DecoderOptions(TypedDict, total=False):
-    """Keyword options of `from_checkpoint` of the engine's decoder roots."""
+    """Keyword options of the engine's decoder roots."""
 
     chips: int
     kv_cache: str
@@ -56,7 +56,7 @@ class DecoderOptions(TypedDict, total=False):
 
 
 class EncoderOptions(TypedDict, total=False):
-    """Keyword options of `engine.Vision.from_checkpoint` and `engine.Audio.from_checkpoint`."""
+    """Keyword options of `engine.Vision` and `engine.Audio`."""
 
     chips: int
     architecture: str
@@ -628,7 +628,7 @@ class Draft:
             settings.draft_model_config,
             load,
             "speculative_config.model",
-            lambda ckpt: engine.CausalLM.from_checkpoint(ckpt, **loads),
+            lambda ckpt: engine.CausalLM(ckpt, **loads),
         )
         return cls(
             settings.draft_model_config,

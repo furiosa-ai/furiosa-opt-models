@@ -157,7 +157,7 @@ def forward(
                 hidden = output
             case engine.CausalLM():
                 read = Sampled(output)
-            case engine.Classifier(num_labels=labels):
+            case engine.Classifier(spec=engine.decoder.ClassifierSpec(num_labels=labels)):
                 scores = torch.as_tensor(output.to_host(model.device).numpy())
                 read = Scored(scores[:, :labels])
             case _:

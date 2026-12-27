@@ -27,7 +27,7 @@ def configured(
     if not path.parent.is_dir():
         path = Path(huggingface_hub.hf_hub_download(directory, "config.json", revision=revision))
     config = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
-    return engine.Checkpoint(config | dict(overrides), {})
+    return engine.Checkpoint({"config.json": config | dict(overrides)}, {})
 
 
 def checkout(directory: str, revision: str | None) -> str:

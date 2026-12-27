@@ -6,10 +6,14 @@ For a walkthrough, see [Using furiosa-opt-models from Python](../serving/python.
 
 ## Load a checkpoint
 
-`Checkpoint.from_dir` maps a directory's config and tensors without reading weights.
-Each model root's `from_checkpoint` validates its choices against a `Checkpoint` without a device and returns the root in `host.Storage`; `to_host()` then stages its weights in `host.Dram`, or `to_device(device)` loads them into `device.Dram`.
+`Checkpoint.open` reads a directory's JSON documents with `checkpoint.configs` and maps its tensors with `checkpoint.tensors`, without reading weights.
+Each model root, called on a `Checkpoint`, validates its choices against it without a device and returns the root in `host.Storage`; `to_host()` then stages its weights in `host.Dram`, or `to_device(device)` loads them into `device.Dram`.
 
 ::: furiosa_opt_models.Checkpoint
+
+::: furiosa_opt_models.checkpoint.configs
+
+::: furiosa_opt_models.checkpoint.tensors
 
 ::: furiosa_opt_models.host.Storage
 
@@ -51,6 +55,8 @@ The root names what a call returns of each kept row: `CausalLM` its greedy token
 ::: furiosa_opt_models.Classifier
 
 ::: furiosa_opt_models.decoder.Spec
+
+::: furiosa_opt_models.decoder.ClassifierSpec
 
 ::: furiosa_opt_models.decoder.Limits
 

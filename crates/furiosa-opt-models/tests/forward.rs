@@ -48,9 +48,9 @@ forward! {
 /// One call of each case the workloads reach on the decoder that the checkpoint of hub `repo` at
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
-    let checkpoint = Checkpoint::from_dir(snapshot((repo, revision))).unwrap();
+    let checkpoint = Checkpoint::open(snapshot((repo, revision))).unwrap();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new())
+    let model = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new())
         .unwrap()
         .to_device(&mut device)
         .unwrap();

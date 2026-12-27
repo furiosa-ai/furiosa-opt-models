@@ -61,14 +61,9 @@ impl Model {
 
     pub(crate) const CHIPS: usize = Chips::SIZE;
 
-    /// Checks that this pipeline serves `source` and returns the prefix its tensors are read under.
-    pub(crate) fn match_checkpoint(source: View<'_>) -> Result<&'static str, Error> {
-        if source.config()["_class_name"].as_str() != Some("MiniMaxH3Pipeline") {
-            return Err(Error::InvalidData {
-                name: "config.json:_class_name".into(),
-                reason: "expected MiniMaxH3Pipeline".into(),
-            });
-        }
+    /// The prefix this pipeline reads the tensors of any checkpoint of its architecture under; its
+    /// documents are checked once it is chosen.
+    pub(crate) fn match_checkpoint(_: View<'_>) -> Result<&'static str, Error> {
         Ok("")
     }
 

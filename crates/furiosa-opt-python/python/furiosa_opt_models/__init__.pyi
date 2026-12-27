@@ -12,7 +12,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import decoder, device, diffusion, encoder, host
+from . import checkpoint, decoder, device, diffusion, encoder, host
 
 __all__ = [
     "Adapter",
@@ -30,6 +30,7 @@ __all__ = [
     "Submitted",
     "Tensor",
     "Vision",
+    "checkpoint",
     "decoder",
     "device",
     "diffusion",
@@ -86,8 +87,8 @@ class Audio(typing.Generic[_M]):
         r"""
         Topology and input and output widths of this audio encoder.
         """
-    @staticmethod
-    def from_checkpoint(
+    def __new__(
+        cls,
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
@@ -201,8 +202,8 @@ class CausalLM(typing.Generic[_M]):
         r"""
         Capabilities and compiled limits of this causal language model.
         """
-    @staticmethod
-    def from_checkpoint(
+    def __new__(
+        cls,
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
@@ -325,20 +326,21 @@ class CausalLM(typing.Generic[_M]):
 @dataclasses.dataclass
 class Checkpoint:
     r"""
-    The config and stored tensors of one model or pipeline, as plain data.
+    The configs and stored tensors of one model or pipeline, as plain data: each JSON document by
+    its file's path in the checkpoint, such as `config.json`, and each tensor by name.
     """
 
-    config: dict[str, typing.Any]
+    configs: dict[str, typing.Any]
     tensors: dict[str, Tensor[host.Storage]]
     @classmethod
-    def from_dir(cls, path: builtins.str | os.PathLike | pathlib.Path) -> Checkpoint:
+    def open(cls, directory: builtins.str | os.PathLike | pathlib.Path) -> Checkpoint:
         r"""
-        The checkpoint of a model's or a pipeline's directory `path`, its tensors mapped; a model
-        without `config.json` has an empty config.
+        The checkpoint of a model's or a pipeline's `directory`: its `checkpoint.configs` and
+        `checkpoint.tensors`.
 
         Raises:
             ValueError: A file is malformed, or two files hold one tensor.
-            OSError: A file cannot be read.
+            OSError: The directory or a file cannot be read.
         """
     def read(self) -> Checkpoint:
         r"""
@@ -354,17 +356,12 @@ class Classifier(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
-    def spec(self) -> decoder.Spec:
+    def spec(self) -> decoder.ClassifierSpec:
         r"""
-        Capabilities and compiled limits of this sequence classifier.
+        Capabilities, compiled limits and labels of this sequence classifier.
         """
-    @property
-    def num_labels(self) -> builtins.int:
-        r"""
-        Labels each kept row is scored on.
-        """
-    @staticmethod
-    def from_checkpoint(
+    def __new__(
+        cls,
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
@@ -495,8 +492,8 @@ class Decoder(typing.Generic[_M]):
         r"""
         Capabilities and compiled limits of this decoder.
         """
-    @staticmethod
-    def from_checkpoint(
+    def __new__(
+        cls,
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,
@@ -696,15 +693,22 @@ class Diffusion(typing.Generic[_M]):
         r"""
         Topology, concurrency, and noise-schedule boundary of this diffusion pipeline.
         """
-    @staticmethod
-    def from_checkpoint(checkpoint: Checkpoint) -> Diffusion[host.Storage]:
+    def __new__(
+        cls,
+        checkpoint: Checkpoint,
+        *,
+        chips: builtins.int | None = None,
+        architecture: builtins.str | None = None,
+    ) -> Diffusion[host.Storage]:
         r"""
-        Validate `checkpoint`'s diffusion pipeline architecture and component documents, reading no
-        weights and opening no device.
+        Select and validate a diffusion pipeline from `checkpoint`'s component documents and options,
+        reading no weights and opening no device.
 
         Raises:
-            ValueError: The checkpoint names no diffusion pipeline or a document is malformed.
-            NotImplementedError: The registry refuses the pipeline architecture.
+            ValueError: The checkpoint names no listed architecture, a document is missing or
+                malformed, or an option value is invalid.
+            NotImplementedError: The registry refuses the architecture, it is no diffusion pipeline,
+                or a requested option is unsupported.
         """
     @typing.overload
     def to_host(self: Diffusion[host.Storage], device: None = None) -> Diffusion[host.Dram]: ...
@@ -1108,8 +1112,8 @@ class Vision(typing.Generic[_M]):
         r"""
         Topology and input and output widths of this vision encoder.
         """
-    @staticmethod
-    def from_checkpoint(
+    def __new__(
+        cls,
         checkpoint: Checkpoint,
         *,
         chips: builtins.int | None = None,

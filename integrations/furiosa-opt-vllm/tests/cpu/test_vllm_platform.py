@@ -881,9 +881,9 @@ def test_refuses_kernels(served: Path) -> None:
     def unbuilt(architecture: str) -> bool:
         # Given only the name, the engine refuses an architecture without kernels as unimplemented
         # and asks one with a checkpoint loader for its fields.
-        checkpoint = engine.Checkpoint({"architectures": [architecture]}, {})
+        checkpoint = engine.Checkpoint({"config.json": {"architectures": [architecture]}}, {})
         try:
-            _ = engine.CausalLM.from_checkpoint(checkpoint)
+            _ = engine.CausalLM(checkpoint)
         except NotImplementedError:
             return True
         except ValueError:

@@ -22,6 +22,37 @@ mod work;
 pub use minimax_h3::model::{Input as StepInput, Output as StepOutput};
 pub(crate) use work::{Completion, block_on};
 
+/// Choices for opening a [`Diffusion`] pipeline.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    chips: Option<usize>,
+    architecture: Option<String>,
+}
+
+impl Options {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Run onto `chips` chips instead of the one count the selected pipeline allows; opening
+    /// refuses zero.
+    pub fn chips(self, chips: usize) -> Self {
+        Self {
+            chips: Some(chips),
+            ..self
+        }
+    }
+
+    /// Select the architecture `name` instead of the one the checkpoint's `model_index.json`
+    /// names; opening refuses a name the registry does not serve.
+    pub fn architecture(self, name: impl Into<String>) -> Self {
+        Self {
+            architecture: Some(name.into()),
+            ..self
+        }
+    }
+}
+
 /// Topology, concurrency, and optional noise-schedule boundary of a diffusion pipeline.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -146,18 +177,31 @@ impl<M> Diffusion<M> {
 }
 
 impl Diffusion<host::Storage> {
-    /// Validate `checkpoint`'s diffusion pipeline architecture and component documents without
-    /// opening a device.
-    pub fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, Error> {
+    /// Validate `checkpoint`'s diffusion pipeline architecture and component documents and
+    /// `options` without opening a device.
+    pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
+        let asked = options.chips.map(registry::non_zero_chips).transpose()?;
+        let named = options
+            .architecture
+            .as_deref()
+            .map(registry::listed_architecture)
+            .transpose()?;
         let source = checkpoint.view();
-        let (architecture, implementations) = registry::resolve_architecture(source, None)?;
+        let (architecture, implementations) = registry::resolve_architecture(source, named)?;
         let implementation =
             Implementation::choose_diffusion(architecture, implementations, source)?;
+        let chips = implementation.chips();
+        if asked.is_some_and(|asked| asked.get() != chips) {
+            return Err(Error::Unsupported {
+                name: "chips".into(),
+                reason: format!("the {architecture} pipeline runs on {chips} chips"),
+            });
+        }
         implementation.check(source)?;
         let inputs = minimax_h3::Inputs::read(source)?;
         Ok(Self {
             spec: Spec {
-                chips: implementation.chips(),
+                chips,
                 max_num_seqs: 1,
                 boundary: None,
             },
@@ -305,7 +349,7 @@ impl AudioVae<device::Dram> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioVae, Denoiser, Diffusion, Spec, Text, VideoVae};
+    use super::{AudioVae, Denoiser, Diffusion, Options, Spec, Text, VideoVae};
     use crate::Error;
     use crate::checkpoint::Checkpoint;
     use crate::{device, host};
@@ -316,8 +360,8 @@ mod tests {
 
     fn assert_data_traits<T: Clone + Debug + Send + Sync>() {}
 
-    /// `Diffusion::from_checkpoint` refuses non-diffusion, unknown, and unimplemented checkpoints
-    /// without opening a device, and diffusion types satisfy `Debug + Send + Sync`.
+    /// `Diffusion::new` refuses non-diffusion, unknown, and unimplemented checkpoints without
+    /// opening a device, and diffusion types satisfy `Debug + Send + Sync`.
     #[test]
     fn rejects_non_diffusion() {
         assert_handle_traits::<Diffusion<host::Storage>>();
@@ -342,39 +386,87 @@ mod tests {
         assert_eq!(copy, spec);
 
         let decoder = Checkpoint {
-            config: json!({"architectures": ["Qwen3ForCausalLM"]}),
+            configs: [(
+                "config.json".into(),
+                json!({"architectures": ["Qwen3ForCausalLM"]}),
+            )]
+            .into(),
             ..Default::default()
         };
         assert!(matches!(
-            Diffusion::<host::Storage>::from_checkpoint(&decoder),
+            Diffusion::<host::Storage>::new(&decoder, Options::new()),
             Err(Error::Unsupported { name, .. }) if name == "pipeline"
         ));
 
         let unimplemented = Checkpoint {
-            config: json!({"_class_name": "FluxPipeline"}),
+            configs: [(
+                "model_index.json".into(),
+                json!({"_class_name": "FluxPipeline"}),
+            )]
+            .into(),
             ..Default::default()
         };
         assert!(matches!(
-            Diffusion::<host::Storage>::from_checkpoint(&unimplemented),
+            Diffusion::<host::Storage>::new(&unimplemented, Options::new()),
             Err(Error::Unsupported { name, .. }) if name == "FluxPipeline"
         ));
 
         let missing = Checkpoint {
-            config: json!({}),
+            configs: [("config.json".into(), json!({}))].into(),
             ..Default::default()
         };
         assert!(matches!(
-            Diffusion::<host::Storage>::from_checkpoint(&missing),
+            Diffusion::<host::Storage>::new(&missing, Options::new()),
             Err(Error::InvalidData { name, .. }) if name == "config.json:architectures"
         ));
 
         let unknown = Checkpoint {
-            config: json!({"_class_name": "UnknownDiffusionPipeline"}),
+            configs: [(
+                "model_index.json".into(),
+                json!({"_class_name": "UnknownDiffusionPipeline"}),
+            )]
+            .into(),
             ..Default::default()
         };
         assert!(matches!(
-            Diffusion::<host::Storage>::from_checkpoint(&unknown),
+            Diffusion::<host::Storage>::new(&unknown, Options::new()),
             Err(Error::InvalidData { name, .. }) if name == "UnknownDiffusionPipeline"
+        ));
+    }
+
+    /// Opening refuses zero chips and an unlisted architecture as invalid input, another chip count
+    /// as unsupported, and serves the architecture the options name whatever the index names.
+    #[test]
+    fn checks_options_before_documents() {
+        let index = |index: serde_json::Value| Checkpoint {
+            configs: [("model_index.json".into(), index)].into(),
+            ..Default::default()
+        };
+        let pipeline = index(json!({"_class_name": "MiniMaxH3Pipeline"}));
+        let open = |options| Diffusion::<host::Storage>::new(&pipeline, options).map(drop);
+        for refused in [
+            Options::new().chips(0),
+            Options::new().architecture("UnknownDiffusionPipeline"),
+        ] {
+            assert!(matches!(open(refused), Err(Error::InvalidInput(_))));
+        }
+        assert!(matches!(
+            open(Options::new().chips(1)),
+            Err(Error::Unsupported { name, .. }) if name == "chips"
+        ));
+        assert!(matches!(
+            open(Options::new().architecture("Qwen3ForCausalLM")),
+            Err(Error::Unsupported { name, .. }) if name == "pipeline"
+        ));
+        let unnamed = index(json!({}));
+        assert!(matches!(
+            Diffusion::<host::Storage>::new(&unnamed, Options::new()),
+            Err(Error::InvalidData { name, .. }) if name == "model_index.json:_class_name"
+        ));
+        let named = Options::new().chips(4).architecture("MiniMaxH3Pipeline");
+        assert!(matches!(
+            Diffusion::<host::Storage>::new(&unnamed, named),
+            Err(Error::Missing(names)) if names == ["model_index.json:transformer"]
         ));
     }
 }

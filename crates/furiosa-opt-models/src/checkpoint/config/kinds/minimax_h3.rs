@@ -16,11 +16,14 @@ use furiosa_opt_kernels::ops::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::path::{Component as PathComponent, Path, PathBuf};
+use std::path::{Component as PathComponent, Path};
 use std::{io, num::NonZeroUsize};
 
 const REFINER_DEPTH: usize = 2;
 const FREQUENCIES: usize = 16;
+
+/// The pipeline's own document, which declares its components.
+const INDEX: &str = "model_index.json";
 
 type TextLanguage = qwen3_vl::Size<"32B">;
 type TextKvHeads = <TextLanguage as Geometry>::KvHeads;
@@ -91,7 +94,7 @@ impl<const CHANNELS: usize> TryFrom<StatisticsHf> for Statistics<CHANNELS> {
     }
 }
 
-/// Checked pipeline settings from the actual merged pipeline document.
+/// Checked pipeline settings from the pipeline index.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Config {
     shifts: Shifts,
@@ -103,11 +106,9 @@ impl Config {
     }
 }
 
-/// The pipeline index fields retained by the public checkpoint's merged configuration.
+/// The settings a pipeline index holds beside its component declarations.
 #[derive(Deserialize)]
 pub(crate) struct PipelineHf {
-    #[serde(rename = "_class_name")]
-    class: Literal<"MiniMaxH3Pipeline">,
     #[serde(rename = "_minimax_h3")]
     h3: Section,
     scheduler: Option<Value>,
@@ -131,11 +132,7 @@ impl TryFrom<PipelineHf> for Config {
     type Error = io::Error;
 
     fn try_from(raw: PipelineHf) -> io::Result<Self> {
-        let PipelineHf {
-            class: Literal,
-            h3,
-            scheduler,
-        } = raw;
+        let PipelineHf { h3, scheduler } = raw;
         let Section {
             _schema_version: _,
             partition: Literal,
@@ -482,7 +479,7 @@ impl Family for Audio {
     }
 }
 
-/// The actual audio `metadata.json` document; it is not merged into wrapper configuration.
+/// The `metadata.json` document beside the audio weights.
 #[derive(Deserialize)]
 struct AudioMetadataHf {
     metadata: MetadataHf,
@@ -583,50 +580,29 @@ fn unsupported(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message.into())
 }
 
-/// A component's physical folder and weight prefix in the public checkpoint.
-/// Both are relative to the checkpoint root, including a wrapper's optional `source_path`.
+/// A component's folder and weight prefix in the checkpoint, both from the checkpoint root and with
+/// the wrapper's `source_path`, if any, under the folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Component {
-    directory: PathBuf,
-    weights: PathBuf,
+    /// The folder of the wrapper's documents.
+    folder: String,
+    /// The folder of the weights and the documents beside them.
+    weights: String,
     prefix: String,
-    source: Option<String>,
 }
 
 impl Component {
-    pub(crate) fn directory(&self) -> &Path {
-        &self.directory
-    }
-    #[cfg(test)]
-    fn weights_directory(&self) -> &Path {
-        &self.weights
-    }
     pub(crate) fn tensor_prefix(&self) -> &str {
         &self.prefix
     }
 
-    fn wrapper<'a>(&self, merged: &'a Value) -> &'a Value {
-        // Construction checked that this single component folder has an object configuration.
-        &merged[self
-            .directory
-            .to_str()
-            .expect("constructed from a JSON string")]
-    }
-
-    fn config_name(&self) -> String {
-        format!("config.json:{}", self.directory.display())
-    }
-
-    fn source_config<'a>(&self, merged: &'a Value) -> Result<&'a Value, Error> {
-        let wrapper = self.wrapper(merged);
-        match &self.source {
-            None => Ok(wrapper),
-            Some(name) => object_at(wrapper, name, &format!("{}.{}", self.config_name(), name)),
-        }
+    /// The document that configures the wrapper.
+    pub(crate) fn config_name(&self) -> String {
+        format!("{}/config.json", self.folder)
     }
 }
 
-/// Required component paths resolved from original index declarations and merged wrapper configs.
+/// Required component paths resolved from the index declarations and the wrapper configs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Layout {
     transformer: Component,
@@ -649,21 +625,14 @@ impl Layout {
         &self.audio_vae
     }
 
-    fn resolve(merged: &Value, index: &Value) -> Result<Self, Error> {
-        let DeclaredIndex { class: Literal } = parse::<DeclaredIndex>(index, "model_index.json")?;
+    fn resolve(source: View<'_>) -> Result<Self, Error> {
         Ok(Self {
-            transformer: component(merged, index, "transformer", "MiniMaxH3DiTModel")?,
-            text_encoder: component(merged, index, "text_encoder", "MiniMaxH3Qwen3VLHFEncoder")?,
-            video_vae: component(merged, index, "video_vae", "MiniMaxH3VideoVAE")?,
-            audio_vae: component(merged, index, "audio_vae", "MiniMaxH3AudioVAE")?,
+            transformer: component(source, "transformer", "MiniMaxH3DiTModel")?,
+            text_encoder: component(source, "text_encoder", "MiniMaxH3Qwen3VLHFEncoder")?,
+            video_vae: component(source, "video_vae", "MiniMaxH3VideoVAE")?,
+            audio_vae: component(source, "audio_vae", "MiniMaxH3AudioVAE")?,
         })
     }
-}
-
-#[derive(Deserialize)]
-struct DeclaredIndex {
-    #[serde(rename = "_class_name")]
-    class: Literal<"MiniMaxH3Pipeline">,
 }
 
 /// Checked inputs for one full four-chip pipeline, retaining no checkpoint tensors or JSON borrows.
@@ -680,33 +649,34 @@ pub(crate) struct Inputs {
 }
 
 impl Inputs {
-    /// Read the original index and the metadata beside the audio weights, which a checkpoint's
-    /// config keeps under `_model_index` and, at the weights' path, `_metadata`.
+    /// Check the pipeline index, each component's `config.json`, and the documents beside the video
+    /// and audio weights.
     pub(crate) fn read(source: View<'_>) -> Result<Self, Error> {
-        let config = source.config();
-        let missing = |name: &Path| Error::Missing(vec![name.to_string_lossy().into_owned()]);
-        let index = config
-            .get("_model_index")
-            .ok_or_else(|| missing(Path::new("model_index.json")))?;
-        let prepared = prepare(config, index)?;
-        let weights = &prepared.layout.audio_vae.weights;
-        let metadata = weights
-            .iter()
-            .try_fold(config, |value, folder| value.get(folder.to_str()?))
-            .and_then(|folder| folder.get("_metadata"))
-            .ok_or_else(|| missing(&weights.join("metadata.json")))?;
-        prepared.finish(metadata)
-    }
-
-    /// Check explicit borrowed documents without reading files or inventing merged sidecar keys.
-    /// `merged` is the public checkpoint's config, `index` the original model_index.json, and
-    /// `audio_metadata` the document beside the resolved audio weights. Values are owned on return.
-    pub(crate) fn from_documents(
-        merged: &Value,
-        index: &Value,
-        audio_metadata: &Value,
-    ) -> Result<Self, Error> {
-        prepare(merged, index)?.finish(audio_metadata)
+        let layout = Layout::resolve(source)?;
+        let config = family(source, INDEX)?;
+        let transformer = family(source, &layout.transformer.config_name())?;
+        let text_encoder = family(source, &layout.text_encoder.config_name())?;
+        let video = family(source, &layout.video_vae.config_name())?;
+        let audio = family(source, &layout.audio_vae.config_name())?;
+        let checked = |name: String, check: fn(&Value) -> io::Result<()>| {
+            check(object(source, &name)?).map_err(|error| located(&name, error))
+        };
+        checked(
+            format!("{}/config.json", layout.video_vae.weights),
+            check_video_source,
+        )?;
+        checked(
+            format!("{}/metadata.json", layout.audio_vae.weights),
+            check_audio_metadata,
+        )?;
+        Ok(Self {
+            config,
+            transformer,
+            text_encoder,
+            video,
+            audio,
+            layout,
+        })
     }
 
     pub(crate) fn config(&self) -> &Config {
@@ -729,69 +699,9 @@ impl Inputs {
     }
 }
 
-struct Prepared {
-    config: Config,
-    transformer: Transformer,
-    text_encoder: TextEncoder,
-    video: Video,
-    audio: Audio,
-    layout: Layout,
-}
-
-impl Prepared {
-    fn finish(self, metadata: &Value) -> Result<Inputs, Error> {
-        let document = self.layout.audio_vae.weights.join("metadata.json");
-        check_audio_metadata(metadata)
-            .map_err(|error| located(&document.to_string_lossy(), error))?;
-        Ok(Inputs {
-            config: self.config,
-            transformer: self.transformer,
-            text_encoder: self.text_encoder,
-            video: self.video,
-            audio: self.audio,
-            layout: self.layout,
-        })
-    }
-}
-
-fn prepare(merged: &Value, index: &Value) -> Result<Prepared, Error> {
-    let layout = Layout::resolve(merged, index)?;
-    let config = family(merged, "config.json")?;
-    let transformer = family(
-        layout.transformer.wrapper(merged),
-        &layout.transformer.config_name(),
-    )?;
-    let text_encoder = family(
-        layout.text_encoder.wrapper(merged),
-        &layout.text_encoder.config_name(),
-    )?;
-    let video = family(
-        layout.video_vae.wrapper(merged),
-        &layout.video_vae.config_name(),
-    )?;
-    let source_name = match &layout.video_vae.source {
-        Some(source) => format!("{}.{}", layout.video_vae.config_name(), source),
-        None => layout.video_vae.config_name(),
-    };
-    check_video_source(layout.video_vae.source_config(merged)?)
-        .map_err(|error| located(&source_name, error))?;
-    let audio = family(
-        layout.audio_vae.wrapper(merged),
-        &layout.audio_vae.config_name(),
-    )?;
-    Ok(Prepared {
-        config,
-        transformer,
-        text_encoder,
-        video,
-        audio,
-        layout,
-    })
-}
-
-fn component(merged: &Value, index: &Value, name: &str, class: &str) -> Result<Component, Error> {
-    let key = format!("model_index.json:{name}");
-    let value = index
+fn component(source: View<'_>, name: &str, class: &str) -> Result<Component, Error> {
+    let key = format!("{INDEX}:{name}");
+    let value = object(source, INDEX)?
         .get(name)
         .filter(|v| !v.is_null())
         .ok_or_else(|| Error::Missing(vec![key.clone()]))?;
@@ -821,31 +731,28 @@ fn component(merged: &Value, index: &Value, name: &str, class: &str) -> Result<C
         }
     };
     single_entry(folder, &key)?;
-    let config_name = format!("config.json:{folder}");
-    let wrapper = object_at(merged, folder, &config_name)?;
-    let source = wrapper
+    let config_name = format!("{folder}/config.json");
+    let subfolder = object(source, &config_name)?
         .get("source_path")
         .map(|value| {
-            let name = format!("{config_name}.source_path");
+            let name = format!("{config_name}:source_path");
             let entry = value
                 .as_str()
                 .ok_or_else(|| invalid_load(&name, "expected one filename"))?;
             single_entry(entry, &name)?;
-            Ok::<_, Error>(entry.to_owned())
+            Ok::<_, Error>(entry)
         })
         .transpose()?;
-    let directory = PathBuf::from(folder);
-    let weights = source
-        .as_ref()
-        .map_or_else(|| directory.clone(), |source| directory.join(source));
-    let prefix = source
-        .as_ref()
-        .map_or_else(|| folder.to_owned(), |source| format!("{folder}.{source}"));
+    let nested = |separator: &str| {
+        subfolder.map_or_else(
+            || folder.to_owned(),
+            |subfolder| format!("{folder}{separator}{subfolder}"),
+        )
+    };
     Ok(Component {
-        directory,
-        weights,
-        prefix,
-        source,
+        folder: folder.to_owned(),
+        weights: nested("/"),
+        prefix: nested("."),
     })
 }
 
@@ -865,22 +772,19 @@ fn single_entry(entry: &str, name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn object_at<'a>(parent: &'a Value, key: &str, name: &str) -> Result<&'a Value, Error> {
-    let value = parent
-        .get(key)
+/// The document `name` of `source`, refused unless it is an object.
+fn object<'a>(source: View<'a>, name: &str) -> Result<&'a Value, Error> {
+    let document = source
+        .document(name)
         .ok_or_else(|| Error::Missing(vec![name.to_owned()]))?;
-    if !value.is_object() {
+    if !document.is_object() {
         return Err(invalid_load(name, "expected a configuration object"));
     }
-    Ok(value)
+    Ok(document)
 }
 
-fn family<T: Family>(document: &Value, name: &str) -> Result<T, Error> {
-    T::parse(document).map_err(|error| located(name, error))
-}
-
-fn parse<T: serde::de::DeserializeOwned>(document: &Value, name: &str) -> Result<T, Error> {
-    schema::parse(document).map_err(|error| located(name, error))
+fn family<T: Family>(source: View<'_>, name: &str) -> Result<T, Error> {
+    T::parse(object(source, name)?).map_err(|error| located(name, error))
 }
 
 fn located(name: &str, error: io::Error) -> Error {
@@ -907,7 +811,7 @@ mod tests {
     use serde_json::json;
 
     /// Synthetic configuration values only: no weights, outputs or captured latent statistics.
-    fn documents() -> (Value, Value, Value) {
+    fn documents() -> Checkpoint {
         let index = json!({
             "_class_name": "MiniMaxH3Pipeline",
             "_minimax_h3": {"schema_version": 1, "partition": "fl2va",
@@ -918,8 +822,7 @@ mod tests {
             "video_vae": ["diffusers", "MiniMaxH3VideoVAE"],
             "audio_vae": ["diffusers", "MiniMaxH3AudioVAE"],
         });
-        let mut merged = index.clone();
-        merged["transformer"] = json!({
+        let transformer = json!({
             "hidden_size": 5376, "num_layers": 50, "token_refiner_num_layers": 2,
             "num_attention_heads": 56, "attention_head_dim": 128, "ffn_hidden_size": 14336,
             "latents_dim": 24, "audio_latents_dim": 32, "patch_size": [1, 2, 2], "text_dim": 5120,
@@ -927,28 +830,57 @@ mod tests {
             "adaln_out_features": 96768, "final_adaln_out_features": 10752, "rope_inv_freq_len": 16,
             "norm_eps": 1e-5, "qk_norm_eps": 1e-5, "final_norm_eps": 1e-5,
         });
-        merged["text_encoder"] = json!({"text_config": {
+        let text_encoder = json!({"text_config": {
             "hidden_size": 5120, "num_attention_heads": 64, "num_key_value_heads": 8,
             "head_dim": 128, "intermediate_size": 25600, "num_hidden_layers": 64,
             "rope_theta": 5e6, "rms_norm_eps": 1e-6, "vocab_size": 151936,
             "max_position_embeddings": 4096,
             "rope_scaling": {"mrope_interleaved": true, "rope_type": "default", "mrope_section": [24, 20, 20]},
         }});
-        merged["video_vae"] = json!({
+        let video_vae = json!({
             "source_path": "source", "latent_channels": 24, "vae_tile_size": 256,
             "vae_tile_overlap_min": 64, "vae_clip_length": 17,
             "latents_mean": vec![0.; 24], "latents_std": vec![1.; 24],
-            "source": {"use_vit_decoder": true, "embed_dim": 24, "vae_ratio": 16, "vae_ratio_t": 4,
-                "pixel_norm_type": "imagenet", "vit_decoder_kwargs": {
-                    "dim_head": 64, "heads": 32, "num_layers": 36, "rope_theta": 100., "rope_dim_ratio": 0.75,
-                    "norm_type": "rms_norm", "qk_norm_type": "rms_norm", "qk_norm_affine": false,
-                    "norm_affine": true, "ffn_use_gated": true, "ffn_activation_fn": "silu"}},
         });
-        merged["audio_vae"] = json!({"latent_channels": 32, "sample_rate": 32000, "output_channel": 2,
+        let video_source = json!({
+            "use_vit_decoder": true, "embed_dim": 24, "vae_ratio": 16, "vae_ratio_t": 4,
+            "pixel_norm_type": "imagenet", "vit_decoder_kwargs": {
+                "dim_head": 64, "heads": 32, "num_layers": 36, "rope_theta": 100., "rope_dim_ratio": 0.75,
+                "norm_type": "rms_norm", "qk_norm_type": "rms_norm", "qk_norm_affine": false,
+                "norm_affine": true, "ffn_use_gated": true, "ffn_activation_fn": "silu"},
+        });
+        let audio_vae = json!({"latent_channels": 32, "sample_rate": 32000, "output_channel": 2,
             "latents_mean": vec![0.; 32], "latents_std": vec![1.; 32]});
         let metadata = json!({"metadata": {"kwargs": {"decoder_type": "bigvgan", "decoder_dim": 1024,
             "decoder_rates": [5, 5, 2, 2, 2, 2, 2], "vae_latent_channels": 32, "latent_dim": 2048}}});
-        (merged, index, metadata)
+        let configs = [
+            ("model_index.json", index),
+            ("transformer/config.json", transformer),
+            ("text_encoder/config.json", text_encoder),
+            ("video_vae/config.json", video_vae),
+            ("video_vae/source/config.json", video_source),
+            ("audio_vae/config.json", audio_vae),
+            ("audio_vae/metadata.json", metadata),
+        ];
+        Checkpoint {
+            configs: configs
+                .map(|(name, document)| (name.to_owned(), document))
+                .into(),
+            ..Default::default()
+        }
+    }
+
+    /// The inputs of `documents` after `edit` changed its document `name`.
+    fn edited(name: &str, edit: impl FnOnce(&mut Value)) -> Result<Inputs, Error> {
+        let mut checkpoint = documents();
+        edit(checkpoint.configs.get_mut(name).unwrap());
+        Inputs::read(checkpoint.view())
+    }
+
+    /// Moves the document `from` of `checkpoint` to `to`.
+    fn rename(checkpoint: &mut Checkpoint, from: &str, to: &str) {
+        let document = checkpoint.configs.remove(from).unwrap();
+        checkpoint.configs.insert(to.into(), document);
     }
 
     fn refuses<T: Family>(document: &Value, kind: io::ErrorKind, field: &str) {
@@ -974,19 +906,14 @@ mod tests {
 
     #[test]
     fn checks_pipeline_partition_scheduler_and_positive_finite_shifts() {
-        let (merged, _, _) = documents();
-        let checked = Config::parse(&merged).unwrap();
+        let documents = documents().configs;
+        let index = &documents[INDEX];
+        let checked = Config::parse(index).unwrap();
         assert_eq!(
             (checked.shifts().video(), checked.shifts().audio()),
             (2., 1.)
         );
         for (path, value, kind, field) in [
-            (
-                "/_class_name",
-                json!("Other"),
-                io::ErrorKind::Unsupported,
-                "_class_name",
-            ),
             (
                 "/_minimax_h3/partition",
                 json!("other"),
@@ -1024,7 +951,7 @@ mod tests {
                 "video",
             ),
         ] {
-            let mut document = merged.clone();
+            let mut document = index.clone();
             *document.pointer_mut(path).unwrap() = value;
             refuses::<Config>(&document, kind, field);
         }
@@ -1032,8 +959,8 @@ mod tests {
 
     #[test]
     fn checks_every_transformer_extent_and_epsilon_before_loading() {
-        let (merged, _, _) = documents();
-        let source = &merged["transformer"];
+        let documents = documents().configs;
+        let source = &documents["transformer/config.json"];
         assert_eq!(Transformer::parse(source).unwrap().rope_theta(), 10_000.);
         for key in [
             "hidden_size",
@@ -1086,9 +1013,10 @@ mod tests {
 
     #[test]
     fn checks_text_geometry_depth_and_interleaved_default_rotation() {
-        let (merged, _, _) = documents();
-        let source = &merged["text_encoder"]["text_config"];
-        let checked = TextEncoder::parse(&merged["text_encoder"]).unwrap();
+        let documents = documents().configs;
+        let nested = &documents["text_encoder/config.json"];
+        let source = &nested["text_config"];
+        let checked = TextEncoder::parse(nested).unwrap();
         assert_eq!(checked.checkpoint_layers(), 64);
         assert_eq!(checked.positions().unwrap().get(), 4096);
         for key in [
@@ -1163,7 +1091,7 @@ mod tests {
             document[field] = value;
             refuses::<TextEncoder>(&document, io::ErrorKind::Unsupported, field);
         }
-        for mut document in [source.clone(), merged["text_encoder"].clone()] {
+        for mut document in [source.clone(), nested.clone()] {
             document["quantization_config"] = json!({"quant_method": "other"});
             refuses::<TextEncoder>(&document, io::ErrorKind::Unsupported, "quantization_config");
         }
@@ -1171,8 +1099,8 @@ mod tests {
 
     #[test]
     fn checks_video_wrapper_and_source_geometry_independently() {
-        let (merged, _, _) = documents();
-        let wrapper = &merged["video_vae"];
+        let documents = documents().configs;
+        let wrapper = &documents["video_vae/config.json"];
         Video::parse(wrapper).unwrap();
         for key in [
             "latent_channels",
@@ -1184,7 +1112,7 @@ mod tests {
             document[key] = json!(1);
             refuses::<Video>(&document, io::ErrorKind::Unsupported, key);
         }
-        let source = &wrapper["source"];
+        let source = &documents["video_vae/source/config.json"];
         check_video_source(source).unwrap();
         for (path, value) in [
             ("/use_vit_decoder", json!(false)),
@@ -1216,11 +1144,13 @@ mod tests {
 
     #[test]
     fn checks_audio_wrapper_and_separate_decoder_metadata() {
-        let (merged, _, metadata) = documents();
-        Audio::parse(&merged["audio_vae"]).unwrap();
-        check_audio_metadata(&metadata).unwrap();
+        let documents = documents().configs;
+        let wrapper = &documents["audio_vae/config.json"];
+        let metadata = &documents["audio_vae/metadata.json"];
+        Audio::parse(wrapper).unwrap();
+        check_audio_metadata(metadata).unwrap();
         for key in ["latent_channels", "sample_rate", "output_channel"] {
-            let mut document = merged["audio_vae"].clone();
+            let mut document = wrapper.clone();
             document[key] = json!(1);
             refuses::<Audio>(&document, io::ErrorKind::Unsupported, key);
         }
@@ -1243,8 +1173,8 @@ mod tests {
 
     #[test]
     fn latent_statistics_have_fixed_extents_and_checked_numeric_values() {
-        let (merged, _, _) = documents();
-        let source = &merged["video_vae"];
+        let documents = documents().configs;
+        let source = &documents["video_vae/config.json"];
         let checked = Video::parse(source).unwrap();
         assert_eq!(checked.statistics().mean(), &[0.; 24]);
         assert_eq!(checked.statistics().std(), &[1.; 24]);
@@ -1266,7 +1196,7 @@ mod tests {
             document[key][2] = value;
             refuses::<Video>(&document, io::ErrorKind::InvalidData, key);
         }
-        let mut document = merged["audio_vae"].clone();
+        let mut document = documents["audio_vae/config.json"].clone();
         document["latents_std"] = json!(vec![1.; 31]);
         refuses::<Audio>(&document, io::ErrorKind::InvalidData, "latents_std");
         document = source.clone();
@@ -1279,20 +1209,13 @@ mod tests {
 
     #[test]
     fn owns_checked_values_and_preserves_physical_prefixes() {
-        let (mut merged, index, metadata) = documents();
-        let inputs = Inputs::from_documents(&merged, &index, &metadata).unwrap();
+        let inputs = Inputs::read(documents().view()).unwrap();
         let layout = inputs.layout();
         assert_eq!(layout.transformer().tensor_prefix(), "transformer");
         assert_eq!(layout.text_encoder().tensor_prefix(), "text_encoder");
-        assert_eq!(layout.video_vae().directory(), Path::new("video_vae"));
-        assert_eq!(
-            layout.video_vae().weights_directory(),
-            Path::new("video_vae/source")
-        );
+        assert_eq!(layout.video_vae().config_name(), "video_vae/config.json");
         assert_eq!(layout.video_vae().tensor_prefix(), "video_vae.source");
         assert_eq!(layout.audio_vae().tensor_prefix(), "audio_vae");
-        merged["video_vae"]["latents_mean"][0] = json!(123.);
-        drop((merged, index, metadata));
         assert_eq!(inputs.video().statistics().mean()[0], 0.);
         assert_eq!(inputs.audio().statistics().std(), &[1.; 32]);
         assert_eq!(inputs.text_encoder().checkpoint_layers(), 64);
@@ -1300,99 +1223,108 @@ mod tests {
     }
 
     #[test]
-    fn requires_the_full_pipeline_text_declaration() {
-        let (merged, index, metadata) = documents();
+    fn requires_every_declaration_and_document() {
         for value in [None, Some(Value::Null), Some(json!([null, null]))] {
-            let mut document = index.clone();
-            match value {
+            let error = edited(INDEX, |index| match value {
                 None => {
-                    document.as_object_mut().unwrap().remove("text_encoder");
+                    index.as_object_mut().unwrap().remove("text_encoder");
                 }
-                Some(value) => document["text_encoder"] = value,
-            }
-            let error = Inputs::from_documents(&merged, &document, &metadata).unwrap_err();
+                Some(value) => index["text_encoder"] = value,
+            })
+            .unwrap_err();
             assert!(matches!(error, Error::Missing(_)));
             assert_eq!(error_name(error), "model_index.json:text_encoder");
         }
-        let mut document = merged;
-        document.as_object_mut().unwrap().remove("text_encoder");
-        assert_eq!(
-            error_name(Inputs::from_documents(&document, &index, &metadata).unwrap_err()),
-            "config.json:text_encoder"
-        );
+        for name in documents().configs.keys() {
+            let mut checkpoint = documents();
+            checkpoint.configs.remove(name);
+            let error = Inputs::read(checkpoint.view()).unwrap_err();
+            assert!(matches!(error, Error::Missing(_)));
+            assert_eq!(&error_name(error), name);
+        }
     }
 
     #[test]
-    fn validates_classes_in_the_original_index_and_locates_errors() {
-        let (merged, index, metadata) = documents();
+    fn validates_component_classes_and_locates_errors() {
         for component in ["transformer", "text_encoder", "video_vae", "audio_vae"] {
-            let mut document = index.clone();
-            document[component][1] = json!("OtherClass");
-            let error = Inputs::from_documents(&merged, &document, &metadata).unwrap_err();
+            let error = edited(INDEX, |index| index[component][1] = json!("OtherClass"));
+            let error = error.unwrap_err();
             assert!(matches!(error, Error::InvalidData { .. }));
             assert_eq!(error_name(error), format!("model_index.json:{component}"));
         }
-        let mut document = merged.clone();
-        document["transformer"]["num_layers"] = json!(1);
-        let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
-        assert!(matches!(error, Error::Unsupported { .. }));
-        assert_eq!(error_name(error), "config.json:transformer");
-        let mut document = merged.clone();
-        document["text_encoder"]["text_config"]["num_hidden_layers"] = json!(49);
-        let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
-        assert!(matches!(&error, Error::Unsupported { reason, .. }
-            if reason.contains("num_hidden_layers") && reason.contains("found 49")));
-        assert_eq!(error_name(error), "config.json:text_encoder");
-        let mut document = merged.clone();
-        document["video_vae"]["source"]["vit_decoder_kwargs"]["heads"] = json!(1);
-        let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
-        assert!(matches!(&error, Error::Unsupported { reason, .. } if reason.contains("heads")));
-        assert_eq!(error_name(error), "config.json:video_vae.source");
-        let mut document = metadata.clone();
-        document["metadata"]["kwargs"]["decoder_dim"] = json!(1);
-        let error = Inputs::from_documents(&merged, &index, &document).unwrap_err();
-        assert!(matches!(&error, Error::Unsupported { reason, .. }
-            if reason.contains("decoder_dim")));
-        assert_eq!(error_name(error), "audio_vae/metadata.json");
-        let mut document = merged;
-        document["video_vae"]
-            .as_object_mut()
-            .unwrap()
-            .remove("source");
-        let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
-        assert!(matches!(error, Error::Missing(_)));
-        assert_eq!(error_name(error), "config.json:video_vae.source");
+        for (name, path, value, field) in [
+            ("transformer/config.json", "/num_layers", 1, "num_layers"),
+            (
+                "text_encoder/config.json",
+                "/text_config/num_hidden_layers",
+                49,
+                "num_hidden_layers",
+            ),
+            (
+                "video_vae/source/config.json",
+                "/vit_decoder_kwargs/heads",
+                1,
+                "heads",
+            ),
+            (
+                "audio_vae/metadata.json",
+                "/metadata/kwargs/decoder_dim",
+                1,
+                "decoder_dim",
+            ),
+        ] {
+            let error = edited(name, |document| {
+                *document.pointer_mut(path).unwrap() = json!(value);
+            })
+            .unwrap_err();
+            assert!(
+                matches!(&error, Error::Unsupported { reason, .. } if reason.contains(field)),
+                "{error}"
+            );
+            assert_eq!(error_name(error), name);
+        }
     }
 
     #[test]
     fn resolves_modular_folders_and_sources_without_renaming_tensors() {
-        let (mut merged, mut index, metadata) = documents();
-        index["video_vae"] = json!(["diffusers", "MiniMaxH3VideoVAE", {"subfolder": "video"}]);
-        let mut video = merged.as_object_mut().unwrap().remove("video_vae").unwrap();
-        let source = video.as_object_mut().unwrap().remove("source").unwrap();
-        video["source_path"] = json!("weights");
-        video["weights"] = source;
-        merged["video"] = video;
-        merged["audio_vae"]["source_path"] = json!("weights");
-        let inputs = Inputs::from_documents(&merged, &index, &metadata).unwrap();
-        assert_eq!(
-            inputs.layout().video_vae().weights_directory(),
-            Path::new("video/weights")
-        );
+        let mut checkpoint = documents();
+        for (from, to) in [
+            ("video_vae/config.json", "video/config.json"),
+            ("video_vae/source/config.json", "video/weights/config.json"),
+            ("audio_vae/metadata.json", "audio_vae/weights/metadata.json"),
+        ] {
+            rename(&mut checkpoint, from, to);
+        }
+        for (name, key, value) in [
+            (
+                INDEX,
+                "video_vae",
+                json!(["diffusers", "MiniMaxH3VideoVAE", {"subfolder": "video"}]),
+            ),
+            ("video/config.json", "source_path", json!("weights")),
+            ("audio_vae/config.json", "source_path", json!("weights")),
+        ] {
+            checkpoint.configs.get_mut(name).unwrap()[key] = value;
+        }
+        let inputs = Inputs::read(checkpoint.view()).unwrap();
         assert_eq!(inputs.layout().video_vae().tensor_prefix(), "video.weights");
         assert_eq!(
             inputs.layout().audio_vae().tensor_prefix(),
             "audio_vae.weights"
         );
-        // A synthetic key in merged config cannot replace the separately supplied metadata.
-        merged["audio_vae"]["metadata"] = metadata;
-        let error = Inputs::from_documents(&merged, &index, &json!({})).unwrap_err();
+        // Metadata beside the wrapper does not stand in for the one beside the weights.
+        rename(
+            &mut checkpoint,
+            "audio_vae/weights/metadata.json",
+            "audio_vae/metadata.json",
+        );
+        let error = Inputs::read(checkpoint.view()).unwrap_err();
+        assert!(matches!(error, Error::Missing(_)));
         assert_eq!(error_name(error), "audio_vae/weights/metadata.json");
     }
 
     #[test]
     fn refuses_expanded_paths_and_malformed_component_declarations() {
-        let (merged, index, metadata) = documents();
         for path in [
             "",
             ".",
@@ -1405,24 +1337,19 @@ mod tests {
             "./a",
         ] {
             for component in ["video_vae", "audio_vae"] {
-                let mut document = merged.clone();
-                document[component]["source_path"] = json!(path);
-                let error = Inputs::from_documents(&document, &index, &metadata).unwrap_err();
+                let name = format!("{component}/config.json");
+                let error = edited(&name, |config| config["source_path"] = json!(path));
+                let error = error.unwrap_err();
                 assert!(
                     matches!(error, Error::InvalidData { .. }),
                     "{path}: {error}"
                 );
-                assert_eq!(
-                    error_name(error),
-                    format!("config.json:{component}.source_path")
-                );
+                assert_eq!(error_name(error), format!("{name}:source_path"));
             }
-            let mut document = index.clone();
-            document["video_vae"] = json!(["lib", "MiniMaxH3VideoVAE", {"subfolder": path}]);
-            assert_eq!(
-                error_name(Inputs::from_documents(&merged, &document, &metadata).unwrap_err()),
-                "model_index.json:video_vae"
-            );
+            let error = edited(INDEX, |index| {
+                index["video_vae"] = json!(["lib", "MiniMaxH3VideoVAE", {"subfolder": path}]);
+            });
+            assert_eq!(error_name(error.unwrap_err()), "model_index.json:video_vae");
         }
         for declaration in [
             json!({}),
@@ -1431,65 +1358,16 @@ mod tests {
             json!(["lib", "MiniMaxH3VideoVAE", {}]),
             json!(["lib", "MiniMaxH3VideoVAE", {"subfolder": "video_vae"}, "extra"]),
         ] {
-            let mut document = index.clone();
-            document["video_vae"] = declaration;
-            assert_eq!(
-                error_name(Inputs::from_documents(&merged, &document, &metadata).unwrap_err()),
-                "model_index.json:video_vae"
-            );
+            let error = edited(INDEX, |index| index["video_vae"] = declaration);
+            assert_eq!(error_name(error.unwrap_err()), "model_index.json:video_vae");
         }
         for value in [Value::Null, json!(1)] {
-            let mut document = merged.clone();
-            document["audio_vae"]["source_path"] = value;
+            let name = "audio_vae/config.json";
+            let error = edited(name, |config| config["source_path"] = value);
             assert_eq!(
-                error_name(Inputs::from_documents(&document, &index, &metadata).unwrap_err()),
-                "config.json:audio_vae.source_path"
+                error_name(error.unwrap_err()),
+                "audio_vae/config.json:source_path"
             );
         }
-    }
-
-    #[test]
-    fn reads_original_index_and_metadata_beside_weights_through_checkpoint() {
-        fn write(root: &Path, name: &str, value: &Value) {
-            let path = root.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
-        }
-        let root = tempfile::tempdir().unwrap();
-        let (mut merged, index, metadata) = documents();
-        merged["audio_vae"]["source_path"] = json!("weights");
-        write(root.path(), "model_index.json", &index);
-        for component in ["transformer", "text_encoder", "audio_vae"] {
-            write(
-                root.path(),
-                &format!("{component}/config.json"),
-                &merged[component],
-            );
-        }
-        let mut video = merged["video_vae"].clone();
-        let source = video.as_object_mut().unwrap().remove("source").unwrap();
-        write(root.path(), "video_vae/config.json", &video);
-        write(root.path(), "video_vae/source/config.json", &source);
-        write(
-            root.path(),
-            "audio_vae/metadata.json",
-            &json!({"deliberately": "wrong location"}),
-        );
-        write(root.path(), "audio_vae/weights/metadata.json", &metadata);
-        let mut checkpoint = Checkpoint::from_dir(root.path()).unwrap();
-        let expected = Inputs::from_documents(&checkpoint.config, &index, &metadata).unwrap();
-        let inputs = Inputs::read(checkpoint.view()).unwrap();
-        assert_eq!(inputs, expected);
-        assert_eq!(inputs.audio().statistics().std(), &[1.; 32]);
-        let mut lacking = checkpoint.clone();
-        let weights = lacking.config["audio_vae"]["weights"].as_object_mut();
-        assert!(weights.unwrap().remove("_metadata").is_some());
-        let error = Inputs::read(lacking.view()).unwrap_err();
-        assert!(matches!(error, Error::Missing(_)));
-        assert_eq!(error_name(error), "audio_vae/weights/metadata.json");
-        // An edit of the config's settings leaves the declarations of disk's index.
-        checkpoint.config["_minimax_h3"]["sigma_shift_scales"]["audio"] = json!(3.);
-        let inputs = Inputs::read(checkpoint.view()).unwrap();
-        assert_eq!(inputs.config().shifts().audio(), 3.);
     }
 }

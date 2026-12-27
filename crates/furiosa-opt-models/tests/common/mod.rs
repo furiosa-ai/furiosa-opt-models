@@ -17,7 +17,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, decoder, host};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, checkpoint, decoder, host};
 use safetensors::tensor::Metadata;
 use serde_json::Value;
 
@@ -52,9 +52,10 @@ impl Published {
     /// The folder's checkpoint of its config alone, holding no tensor: what a choice of model reads.
     pub fn checkpoint(&self) -> Checkpoint {
         let path = self.cached("config.json", || self.get("config.json", None));
-        let folder = tempfile::tempdir().unwrap();
-        std::fs::copy(path, folder.path().join("config.json")).unwrap();
-        Checkpoint::from_dir(folder.path()).unwrap()
+        Checkpoint {
+            configs: checkpoint::configs(path.parent().unwrap()).unwrap(),
+            ..Default::default()
+        }
     }
 
     /// The folder's checkpoint with zeros for values: its config, and the name, dtype and shape of
@@ -193,9 +194,7 @@ impl Published {
 /// The size of the implementation a load of `checkpoint` chooses under `architecture`.
 pub fn size(architecture: &str, checkpoint: &Checkpoint) -> Result<&'static str, Error> {
     let options = decoder::Options::new().architecture(architecture);
-    Ok(
-        CausalLM::<host::Storage>::from_checkpoint(checkpoint, options)?
-            .spec()
-            .size,
-    )
+    Ok(CausalLM::<host::Storage>::new(checkpoint, options)?
+        .spec()
+        .size)
 }

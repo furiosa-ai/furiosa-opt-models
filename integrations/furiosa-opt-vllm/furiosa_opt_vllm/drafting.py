@@ -121,7 +121,7 @@ class Drafter:
         # The config alone selects the `host.Storage` model, so a draft model whose cache cannot
         # follow the target's is refused before a device opens or a weight is read.
         try:
-            model = engine.CausalLM.from_checkpoint(mapped, **loads)
+            model = engine.CausalLM(mapped, **loads)
             validate_draft_decoder(target.model, model, draft.max_model_len)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_config.model", str(error)) from None

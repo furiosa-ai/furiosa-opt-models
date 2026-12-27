@@ -1,7 +1,7 @@
 //! The decoder family's public roots, one for each [`Output`] a call returns: [`Decoder`] hidden
 //! values, [`CausalLM`] token IDs and [`Classifier`] scores.
 
-use super::{Adapter, Batch, Cache, Options, Output, Served, Spec};
+use super::{Adapter, Batch, Cache, ClassifierSpec, Options, Output, Served, Spec};
 use crate::Error;
 use crate::checkpoint::{Checkpoint, View};
 use crate::{HostMemory, Tensor, device, host};
@@ -9,12 +9,12 @@ use furiosa_opt_std::prelude::Device;
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// Declares a root over [`Served`] that holds `$labels` as its label count and whose calls return
-/// `$output`: `$rows` of the kept rows.
+/// Declares a root over [`Served`] that `$spec` describes and whose calls return `$output`: `$rows`
+/// of the kept rows.
 macro_rules! root {
-    ($(#[$doc:meta])* $name:ident, $labels:ty, $output:expr, $rows:literal) => {
+    ($(#[$doc:meta])* $name:ident, $spec:ty, $output:expr, $rows:literal) => {
         $(#[$doc])*
-        pub struct $name<M = device::Dram>(Served<M, $labels>);
+        pub struct $name<M = device::Dram>(Served<M, $spec>);
 
         impl<M> fmt::Debug for $name<M> {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -28,7 +28,7 @@ macro_rules! root {
 
         impl<M> $name<M> {
             /// Capabilities and compiled limits of this model.
-            pub fn spec(&self) -> &Spec {
+            pub fn spec(&self) -> &$spec {
                 &self.0.spec
             }
 
@@ -45,11 +45,11 @@ macro_rules! root {
         impl $name<host::Storage> {
             /// Select and validate an implementation from `checkpoint`'s config and `options`,
             /// reading no weights and opening no device; refuses a checkpoint of another root.
-            pub fn from_checkpoint(
+            pub fn new(
                 checkpoint: &Checkpoint,
                 options: Options,
             ) -> Result<Self, Error> {
-                Served::from_checkpoint(checkpoint, options, $output).map(Self)
+                Served::new(checkpoint, options, $output).map(Self)
             }
 
             /// Stage this model's weights from its checkpoint into host memory.
@@ -134,24 +134,17 @@ macro_rules! root {
 
 root! {
     /// Base model root in memory `M`, whose calls return hidden values.
-    Decoder, (), Output::Hidden, "the hidden values"
+    Decoder, Spec, Output::Hidden, "the hidden values"
 }
 
 root! {
     /// Causal language model root in memory `M`, whose calls return greedy token IDs.
-    CausalLM, (), Output::Tokens, "the token IDs"
+    CausalLM, Spec, Output::Tokens, "the token IDs"
 }
 
 root! {
     /// Sequence classifier root in memory `M`, whose calls return scores.
-    Classifier, usize, Output::Scores, "the scores"
-}
-
-impl<M> Classifier<M> {
-    /// Labels each kept row is scored on.
-    pub fn num_labels(&self) -> usize {
-        self.0.labels
-    }
+    Classifier, ClassifierSpec, Output::Scores, "the scores"
 }
 
 #[cfg(test)]
@@ -212,22 +205,20 @@ mod tests {
             ("Qwen3ForSequenceClassification", Output::Scores),
         ] {
             let checkpoint = Checkpoint {
-                config: qwen3_config(architecture),
+                configs: [("config.json".into(), qwen3_config(architecture))].into(),
                 ..Default::default()
             };
-            let spec = |root: &str| {
+            let select = |root: &str| {
                 let options = Options::new();
                 match root {
-                    "hidden states" => {
-                        Decoder::<host::Storage>::from_checkpoint(&checkpoint, options)
-                            .map(|model| model.spec().clone())
-                    }
+                    "hidden states" => Decoder::<host::Storage>::new(&checkpoint, options)
+                        .map(|model| model.spec().architecture),
                     "a causal language model" => {
-                        CausalLM::<host::Storage>::from_checkpoint(&checkpoint, options)
-                            .map(|model| model.spec().clone())
+                        CausalLM::<host::Storage>::new(&checkpoint, options)
+                            .map(|model| model.spec().architecture)
                     }
-                    _ => Classifier::<host::Storage>::from_checkpoint(&checkpoint, options)
-                        .map(|model| model.spec().clone()),
+                    _ => Classifier::<host::Storage>::new(&checkpoint, options)
+                        .map(|model| model.spec().architecture),
                 }
             };
             for (root, served) in [
@@ -235,9 +226,9 @@ mod tests {
                 ("a causal language model", Output::Tokens),
                 ("a sequence classifier", Output::Scores),
             ] {
-                match spec(root) {
-                    Ok(spec) => {
-                        assert_eq!(spec.architecture, architecture);
+                match select(root) {
+                    Ok(selected) => {
+                        assert_eq!(selected, architecture);
                         assert_eq!(output, served);
                     }
                     Err(Error::Unsupported { name, reason }) => {
@@ -251,13 +242,13 @@ mod tests {
         }
     }
 
-    /// `Classifier::from_checkpoint` resolves `num_labels` from `classifier_from_token`, the shape
+    /// `Classifier::new` resolves `num_labels` from `classifier_from_token`, the shape
     /// of `score.weight`, `num_labels`, or `id2label`, refusing out-of-range counts.
     #[test]
     fn resolves_classifier_labels() {
         let open = |config: Value, score_shape: Option<&[usize]>| {
             let mut checkpoint = Checkpoint {
-                config,
+                configs: [("config.json".into(), config)].into(),
                 ..Default::default()
             };
             if let Some(shape) = score_shape {
@@ -265,29 +256,35 @@ mod tests {
                 let score = Tensor::from_bytes(bytes, shape.to_vec(), Dtype::Bf16).unwrap();
                 checkpoint.tensors.insert("score.weight".into(), score);
             }
-            Classifier::<host::Storage>::from_checkpoint(&checkpoint, Options::new())
+            Classifier::<host::Storage>::new(&checkpoint, Options::new())
         };
 
         let mut reranker = qwen3_config("Qwen3ForSequenceClassification");
         reranker["classifier_from_token"] = json!(["no", "yes"]);
         reranker["is_original_qwen3_reranker"] = json!(true);
-        assert_eq!(open(reranker, None).unwrap().num_labels(), 1);
+        assert_eq!(open(reranker, None).unwrap().spec().num_labels, 1);
 
         let mut raw_tokens = qwen3_config("Qwen3ForSequenceClassification");
         raw_tokens["classifier_from_token"] = json!(["a", "b", "c"]);
-        assert_eq!(open(raw_tokens, None).unwrap().num_labels(), 3);
+        assert_eq!(open(raw_tokens, None).unwrap().spec().num_labels, 3);
 
         let mut tensor_wins = qwen3_config("Qwen3ForSequenceClassification");
         tensor_wins["num_labels"] = json!(9);
-        assert_eq!(open(tensor_wins, Some(&[5, 1024])).unwrap().num_labels(), 5);
+        assert_eq!(
+            open(tensor_wins, Some(&[5, 1024]))
+                .unwrap()
+                .spec()
+                .num_labels,
+            5
+        );
 
         let mut explicit = qwen3_config("Qwen3ForSequenceClassification");
         explicit["num_labels"] = json!(4);
-        assert_eq!(open(explicit, None).unwrap().num_labels(), 4);
+        assert_eq!(open(explicit, None).unwrap().spec().num_labels, 4);
 
         let mut mapped = qwen3_config("Qwen3ForSequenceClassification");
         mapped["id2label"] = json!({"0": "A", "1": "B", "2": "C"});
-        assert_eq!(open(mapped, None).unwrap().num_labels(), 3);
+        assert_eq!(open(mapped, None).unwrap().spec().num_labels, 3);
 
         let mut bad_method = qwen3_config("Qwen3ForSequenceClassification");
         bad_method["classifier_from_token"] = json!(["a", "b", "c"]);

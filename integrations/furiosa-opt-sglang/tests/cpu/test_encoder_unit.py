@@ -52,24 +52,18 @@ def test_encoder_load_uses_decoder_checkpoint_location(
             calls["device"] = self
 
     class Vision:
-        @classmethod
-        def from_checkpoint(cls, checkpoint_value: object) -> Vision:
-            instance = cls()
-            calls["vision"] = instance
+        def __init__(self, checkpoint_value: object) -> None:
+            calls["vision"] = self
             calls["vision_checkpoint"] = checkpoint_value
-            return instance
 
         def to_device(self, device: object) -> object:
             calls["vision_to_device"] = device
             return loaded_vision
 
     class Audio:
-        @classmethod
-        def from_checkpoint(cls, checkpoint_value: object) -> Audio:
-            instance = cls()
-            calls["audio"] = instance
+        def __init__(self, checkpoint_value: object) -> None:
+            calls["audio"] = self
             calls["audio_checkpoint"] = checkpoint_value
-            return instance
 
         def to_device(self, device: object) -> object:
             calls["audio_to_device"] = device

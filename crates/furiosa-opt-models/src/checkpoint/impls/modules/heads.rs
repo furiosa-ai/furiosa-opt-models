@@ -105,6 +105,19 @@ leaves! {
 
 // Classifier
 
+/// The document that gives a vocabulary's tokens their IDs.
+const TOKENIZER: &str = "tokenizer.json";
+
+/// The ID `tokenizer` gives `token`, an added token or one of its model's.
+fn token_id(tokenizer: &serde_json::Value, token: &str) -> Option<usize> {
+    let added = tokenizer["added_tokens"].as_array().into_iter().flatten();
+    added
+        .filter(|entry| entry["content"] == token)
+        .find_map(|entry| entry["id"].as_u64())
+        .or_else(|| tokenizer["model"]["vocab"][token].as_u64())
+        .and_then(|id| usize::try_from(id).ok())
+}
+
 fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>, Error> {
     let source = loader.source();
     let config = source.config();
@@ -134,27 +147,25 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
     let rows: Vec<Vec<f32>> = match tokens {
         None => (0..view.shape()[0]).map(row).collect(),
         Some(tokens) => {
-            let key = "config.json:classifier_token_ids";
-            loader.read(key);
-            let ids = config
-                .get("classifier_token_ids")
-                .ok_or_else(|| Error::Missing(vec![key.into()]))?;
-            let ids = ids
+            let key = "config.json:classifier_from_token";
+            let tokens = tokens
                 .as_array()
-                .filter(|ids| {
-                    tokens
-                        .as_array()
-                        .is_some_and(|tokens| tokens.len() == ids.len())
-                })
-                .ok_or_else(|| invalid(key, format!("{ids} is no ID for each of {tokens}")))?;
-            let rows = ids
+                .ok_or_else(|| invalid(key, format!("{tokens} is no list of tokens")))?;
+            let tokenizer = source
+                .document(TOKENIZER)
+                .ok_or_else(|| Error::Missing(vec![TOKENIZER.into()]))?;
+            let rows = tokens
                 .iter()
-                .map(|id| match (id.as_u64(), id.as_str()) {
-                    (Some(id), _) if id < view.shape()[0] as u64 => Ok(row(id as usize)),
-                    (Some(id), _) => Err(invalid(key, format!("{id} has no head row"))),
-                    // Reading a directory leaves the reason a token has no ID in its place.
-                    (None, Some(reason)) => Err(invalid(key, reason.into())),
-                    (None, None) => Err(invalid(key, format!("{id} is no token ID"))),
+                .map(|token| {
+                    let text = token
+                        .as_str()
+                        .ok_or_else(|| invalid(key, format!("{token} is no token")))?;
+                    let id = token_id(tokenizer, text)
+                        .ok_or_else(|| invalid(TOKENIZER, format!("holds no ID of {text:?}")))?;
+                    if id >= view.shape()[0] {
+                        return Err(invalid(key, format!("{text:?}, ID {id}, has no head row")));
+                    }
+                    Ok(row(id))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let original = config["is_original_qwen3_reranker"].as_bool() == Some(true);
@@ -629,4 +640,54 @@ leaves! {
 parameters! {
     Normalize => Self,
     [P] Reduce<P> => Self::default(),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Dtype, Tensor};
+    use serde_json::json;
+
+    /// A head read from vocabulary tokens takes their rows by the IDs `tokenizer.json` gives them,
+    /// an added token's first; a token it lacks is `InvalidData`, and its absence `Missing`.
+    #[test]
+    fn scores_with_the_rows_of_tokens() -> Result<(), Error> {
+        axes![Width = 2];
+        let read = |tokens: &[&str], tokenizer: Option<serde_json::Value>| {
+            let config = json!({"classifier_from_token": tokens, "tie_word_embeddings": true});
+            let values = (0..8u8).flat_map(|value| f32::from(value).to_le_bytes());
+            let table = Tensor::from_bytes(values.collect(), vec![4, 2], Dtype::F32)?;
+            let documents = [("config.json", Some(config)), (TOKENIZER, tokenizer)];
+            let checkpoint = Checkpoint {
+                configs: documents
+                    .into_iter()
+                    .filter_map(|(name, document)| Some((name.to_owned(), document?)))
+                    .collect(),
+                tensors: [("model.embed_tokens.weight".to_owned(), table)].into(),
+            };
+            classifier_rows::<Width>(&mut Loader::new(checkpoint.view()))
+        };
+        let tokenizer = json!({
+            "added_tokens": [{"id": 3, "content": "yes"}],
+            "model": {"vocab": {"no": 1, "yes": 2, "far": 4}},
+        });
+        let rows = read(&["no", "yes"], Some(tokenizer.clone()))?;
+        assert_eq!(rows, [[2., 3.], [6., 7.]]);
+        for (token, refused) in [
+            ("maybe", TOKENIZER),
+            ("far", "config.json:classifier_from_token"),
+        ] {
+            let error = read(&[token], Some(tokenizer.clone())).unwrap_err();
+            assert!(
+                matches!(&error, Error::InvalidData { name, .. } if name == refused),
+                "{token}: {error:?}"
+            );
+        }
+        let error = read(&["no"], None).unwrap_err();
+        assert!(
+            matches!(&error, Error::Missing(names) if names == &[TOKENIZER]),
+            "{error:?}"
+        );
+        Ok(())
+    }
 }

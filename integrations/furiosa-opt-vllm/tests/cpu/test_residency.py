@@ -26,13 +26,17 @@ class Loaded:
 
 
 class Model:
-    def __init__(self, *, fails: bool = False) -> None:
-        self.fails = fails
-        self.loads: list[Loaded] = []
+    """A fake stored root; opening one on a source gives the model its files carry."""
 
-    @staticmethod
-    def from_checkpoint(source: SimpleNamespace, **_options: object) -> Model:
-        return source.model
+    def __new__(cls, source: SimpleNamespace | None = None, **_options: object) -> Model:
+        return super().__new__(cls) if source is None else source.model
+
+    def __init__(
+        self, source: SimpleNamespace | None = None, *, fails: bool = False, **_options: object
+    ) -> None:
+        if source is None:
+            self.fails = fails
+            self.loads: list[Loaded] = []
 
     def to_device(self, _device: object) -> Loaded:
         if self.fails:

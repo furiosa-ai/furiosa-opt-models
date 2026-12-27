@@ -78,11 +78,16 @@ const UNSUPPORTED_FIELDS: [UnsupportedField; 15] = [
     UnsupportedField::new("kasa_config", "KaSA singular values"),
 ];
 
-impl TryFrom<&Value> for LoraConfig {
+impl TryFrom<&Checkpoint> for LoraConfig {
     type Error = Error;
 
-    fn try_from(config: &Value) -> Result<Self, Error> {
-        let name = |field: &str| format!("adapter_config.json:{field}");
+    fn try_from(checkpoint: &Checkpoint) -> Result<Self, Error> {
+        const CONFIG: &str = "adapter_config.json";
+        let config = checkpoint
+            .configs
+            .get(CONFIG)
+            .ok_or_else(|| Error::Missing(vec![CONFIG.into()]))?;
+        let name = |field: &str| format!("{CONFIG}:{field}");
         let invalid = |field: &str, reason: String| Error::InvalidData {
             name: name(field),
             reason,
@@ -135,7 +140,7 @@ impl TryFrom<&Value> for LoraConfig {
 }
 
 fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
-    let LoraConfig { rank, scale } = LoraConfig::try_from(&checkpoint.config)?;
+    let LoraConfig { rank, scale } = LoraConfig::try_from(checkpoint)?;
     let factor = |name: &str| {
         FACTORS.iter().enumerate().find_map(|(at, factor)| {
             let module = name.strip_suffix(factor)?.strip_suffix('.')?;
@@ -349,13 +354,13 @@ impl<M> Eq for Adapter<M> {}
 
 impl Adapter<host::Storage> {
     /// The adapter tree `T` that `checkpoint` holds, once its LoRA config is one the terms serve.
-    pub(super) fn from_checkpoint<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
+    pub(super) fn stored<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
     where
         T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
         T::In<Lazy>: Load,
         T::In<Staged>: Send + Sync + 'static,
     {
-        let _ = LoraConfig::try_from(&checkpoint.config)?;
+        let _ = LoraConfig::try_from(checkpoint)?;
         Ok(Self {
             backing: Arc::new(TypedAdapter::<T>(AdapterState::Storage(checkpoint.clone()))),
             _memory: PhantomData,
@@ -520,20 +525,28 @@ mod tests {
         assert_send_sync::<Adapter<device::Dram>>();
 
         let lora = |rank: usize| Checkpoint {
-            config: serde_json::json!({
-                "peft_type": "LORA",
-                "r": rank,
-                "lora_alpha": 8,
-            }),
+            configs: [(
+                "adapter_config.json".into(),
+                serde_json::json!({
+                    "peft_type": "LORA",
+                    "r": rank,
+                    "lora_alpha": 8,
+                }),
+            )]
+            .into(),
             ..Default::default()
         };
         let (valid, invalid) = (lora(4), lora(64));
         assert!(matches!(
-            Adapter::<host::Storage>::from_checkpoint::<MockTree>(&invalid),
+            Adapter::<host::Storage>::stored::<MockTree>(&Checkpoint::default()),
+            Err(Error::Missing(names)) if names == ["adapter_config.json"]
+        ));
+        assert!(matches!(
+            Adapter::<host::Storage>::stored::<MockTree>(&invalid),
             Err(Error::Unsupported { name, .. }) if name == "adapter_config.json:r"
         ));
 
-        let storage = Adapter::<host::Storage>::from_checkpoint::<MockTree>(&valid).unwrap();
+        let storage = Adapter::<host::Storage>::stored::<MockTree>(&valid).unwrap();
         assert_eq!(storage, storage.clone());
         let host = storage.to_host().unwrap();
         assert_eq!(host, host.clone());

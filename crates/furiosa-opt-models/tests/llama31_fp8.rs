@@ -38,13 +38,13 @@ fn checkpoint() -> Checkpoint {
         .output()
         .expect("hf downloads the pinned checkpoint");
     assert!(output.status.success());
-    Checkpoint::from_dir(String::from_utf8(output.stdout).unwrap().trim()).unwrap()
+    Checkpoint::open(String::from_utf8(output.stdout).unwrap().trim()).unwrap()
 }
 
 #[test]
 fn continues_the_prompt_with_token_dynamic_fp8() {
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = CausalLM::<host::Storage>::from_checkpoint(&checkpoint(), decoder::Options::new())
+    let model = CausalLM::<host::Storage>::new(&checkpoint(), decoder::Options::new())
         .unwrap()
         .to_device(&mut device)
         .unwrap();
