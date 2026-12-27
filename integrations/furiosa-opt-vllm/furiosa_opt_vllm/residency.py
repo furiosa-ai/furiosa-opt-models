@@ -14,12 +14,14 @@ loads or allocates it again.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, assert_never
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.admission import Refused
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.drafting import Drafter, Drafting
+from furiosa_opt_vllm.encoder import Encoder
+from furiosa_opt_vllm.fast_asr import FastAsrModel
 from furiosa_opt_vllm.runner import Storage, Weights
 from furiosa_opt_vllm.selection import Speculation
 
@@ -40,8 +42,10 @@ def decoder(runner: Runner) -> Decoder:
             return runner.model
         case None:
             raise RuntimeError("load_model must precede sleep mode")
-        case _:
+        case Encoder() | FastAsrModel():
             raise NotImplementedError("sleep mode moves the memory of a decoder only")
+        case _:
+            assert_never(runner.model)
 
 
 def drafter(runner: Runner) -> Drafter | None:

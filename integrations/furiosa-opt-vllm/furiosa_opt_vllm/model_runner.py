@@ -6,9 +6,10 @@ from typing import TYPE_CHECKING, assert_never, final
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
 
-from furiosa_opt_vllm import embedding, encoder, generation, load, paging, request
+from furiosa_opt_vllm import embedding, encoder, fast_asr, generation, load, paging, request
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.encoder import Encoder
+from furiosa_opt_vllm.fast_asr import FastAsrModel
 from furiosa_opt_vllm.generation import sequence
 from furiosa_opt_vllm.offload import RNGDOffloadingConnector
 from furiosa_opt_vllm.runner import Runner
@@ -56,6 +57,8 @@ class FuriosaModelRunner(Runner):
         request.update(self, scheduler_output)
         if isinstance(self.model, Encoder):
             return encoder.step(self.model, scheduler_output, self.requests)
+        if isinstance(self.model, FastAsrModel):
+            return fast_asr.step(self, self.model, scheduler_output)
         if not scheduler_output.num_scheduled_tokens:
             return self.kv_connector.no_forward(scheduler_output)
         self.kv_connector.pre_forward(scheduler_output)
