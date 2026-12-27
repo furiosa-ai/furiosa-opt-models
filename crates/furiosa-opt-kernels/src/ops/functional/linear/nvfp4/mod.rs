@@ -3,12 +3,12 @@
 //! experimental summed contract's row projects in [`summed`].
 
 use super::kernel::{Contraction, Tiling};
-use super::projection::{Block, Cluster, OneRow, Partials, Reduced, Slices};
+use super::projection::{Block, Cluster, OneRow, Reduced, Slices};
 use crate::{Module, ops::functional::scalar, tensor::parallel::Chip};
 use furiosa_opt_std::prelude::*;
 
-use crate::ops::method::{Direct, Sub};
-use crate::ops::primitives::Contramap;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Fold, Monoid, Parts};
 
 use super::quantize::{Group, Quantization};
 use crate::tensor::form::BlockScaled;
@@ -134,11 +134,11 @@ where
                     .commit_trim::<m![1 # 8]>()
                     .commit();
             let value: DmTensor<bf16, Chip, Cluster, Reduced<O>, Elements<O>> =
-                Partials::<O, Elements<O>>::rounded(
-                    Partials::<O, Elements<O>>::reduced(&mut device.main, partial.view())
-                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale),
+                Fold::<{ Monoid::Sum }, DmTensor<_, _, _, _, Elements<O>>, Parts>::on(
+                    Main,
+                    |x, scale| x.mul(scale),
                 )
-                .commit();
+                .forward(device, (partial.view(), &scale));
             value.view().to_dm_view(
                 &mut device.tdma,
                 output

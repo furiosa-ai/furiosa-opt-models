@@ -1,5 +1,7 @@
 //! NVFP4 coefficients restored to the BF16 values a contraction multiplies.
 
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -101,17 +103,13 @@ where
     let mut restored: DmTensor<bf16, X, C, S, m![{ Tile<E> }, { Values<E> }]> = DmTensor::new();
     #[unroll]
     for tile in 0..<Tile<E> as M>::SIZE {
-        let scales: VrfTensor<f32, X, C, S, Scales<E>> = device
-            .sub
-            .begin(
+        let scales: VrfTensor<f32, X, C, S, Scales<E>> =
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(
+                device,
                 scales
                     .clone()
                     .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Scales<E> }]>(tile),
-            )
-            .fetch::<m![{ Scales<E> } / 8], m![{ Scales<E> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Scales<E> } / 8], m![{ Scales<E> } % 8]>()
-            .to_vrf();
+            );
         device
             .main
             .begin(

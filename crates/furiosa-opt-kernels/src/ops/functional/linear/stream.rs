@@ -13,6 +13,8 @@ use crate::ops::functional::linear::kernel::{self, Unrounded};
 use crate::ops::functional::linear::{Affine, Groups};
 use crate::ops::functional::normalization::{self, FeatureSlices, Spread};
 use crate::ops::functional::reduction::Candidates;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::specialize::vocabulary;
 use crate::tensor::{axis::Tile, mapping::Rows as Layout, parallel::Chip};
 use core::marker::PhantomData;
@@ -343,19 +345,12 @@ fn biased<Hidden: AxisName, V: AxisName, Rows: AxisName, Count: M, T, Chips: M +
         Cluster<V>,
         Reduced<Hidden, V>,
         m![V % ({ PassRows<Hidden, V> })],
-    > = device
-        .sub
-        .begin(
-            bias.view()
+    > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, bias.view()
                 .tile::<
                     m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })],
                     1,
                     Column<Hidden, V>,
-                >(at),
-        )
-        .fetch::<m![V % ({ PassRows<Hidden, V> }) / 8], m![V % 8]>()
-        .collect::<m![V % ({ PassRows<Hidden, V> }) / 8], m![V % 8]>()
-        .to_vrf();
+                >(at));
     let sums = kernel::Contraction::<Hidden, V>::sums(device, weight, lanes)
         .vector_init()
         .vector_inter_slice_reduce::<
@@ -446,20 +441,7 @@ fn stage<
             ], m![Hidden % 16]>()
             .commit_trim::<m![Hidden % 16]>()
             .commit_view(staged.view_mut());
-        device
-            .sub
-            .begin(staged.view())
-            .fetch::<m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ C<Hidden> }) / 16
-            ], m![Hidden % 16]>()
-            .collect::<m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ C<Hidden> }) / 16
-            ], m![Hidden % 16]>()
-            .to_trf()
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, staged.view())
     } else {
         // Both physical clusters already hold every row; only the logical cluster axis changes.
         let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>() };

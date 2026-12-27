@@ -1,4 +1,7 @@
 use super::*;
+use crate::Module;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 
 /// The row scales, gathered into the slices that rescale the partial sums.
 pub(super) struct Gather<P>(pub(super) PhantomData<P>);
@@ -132,19 +135,9 @@ fn factors<
     VrfTensor<f32, Chip, Cluster<Q>, m![H / 16], m![R / (R / 4), R % (R / 4)]>,
     VrfTensor<f32, Chip, Cluster<Q>, m![H / 16], m![H % 16]>,
 ) {
-    let row: VrfTensor<f32, Chip, Cluster<Q>, m![H / 16], m![R / (R / 4), R % (R / 4)]> = context
-        .sub
-        .begin(scales.view())
-        .fetch::<m![R / (R / 4), R % (R / 4) / 8], m![R % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![R / (R / 4), R % (R / 4) / 8], m![R % 8]>()
-        .to_vrf();
-    let channel: VrfTensor<f32, Chip, Cluster<Q>, m![H / 16], m![H % 16]> = context
-        .sub
-        .begin(channels.view())
-        .fetch::<m![H % 16 / 8], m![H % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![H % 16 / 8], m![H % 8]>()
-        .to_vrf();
+    let row: VrfTensor<f32, Chip, Cluster<Q>, m![H / 16], m![R / (R / 4), R % (R / 4)]> =
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, scales.view());
+    let channel: VrfTensor<f32, Chip, Cluster<Q>, m![H / 16], m![H % 16]> =
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, channels.view());
     (row, channel)
 }

@@ -1,5 +1,6 @@
 //! Explicit quantization leaves (`Magnitude`, `Scale`, `Encode`) with format-pinned scale laws.
 
+use crate::ops::primitives::ZipWith;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -11,8 +12,7 @@ use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::scaled::{Fp8Channel, ScaleFormat};
 
 use pass::{
-    FetchWidth, MAGNITUDE, encode_bf16, encode_chunks, encode_f32, magnitude_compact, scale_amax,
-    scale_bf16,
+    MAGNITUDE, encode_bf16, encode_chunks, encode_f32, magnitude_compact, scale_amax, scale_bf16,
 };
 
 mod pass;
@@ -419,25 +419,10 @@ impl<
                 "3-operand Encode requires a reciprocal scale and 8-aligned Inner"
             );
         }
-        device
-            .main
-            .begin(input.view())
-            .fetch::<
-                m![{ Lead }, { Inner } / ({ Symbol<FetchWidth<Inner>> })],
-                m![{ Inner } % ({ Symbol<FetchWidth<Inner>> })],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Lead }, { Inner } / 4], m![{ Inner } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), s0)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), s1)
-            .vector_widen_concat::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
-            .vector_final()
-            .cast::<f8e4m3, m![{ Inner } % 8 # 32]>()
-            .commit_trim::<m![{ Inner } % 8]>()
-            .commit()
+        ZipWith::<DmTensor<f8e4m3, _, _, _, _>>::eights(Main, |x, (s0, s1)| {
+            x.plain().narrow().mul(s0).mul1(s1).widen()
+        })
+        .forward(device, (input.view(), (s0, s1)))
     }
 }
 

@@ -1,8 +1,11 @@
 //! The weight forms a contraction reads as BF16 tiles: each decodes its stored coefficients and
 //! scales into the BF16 values the contraction multiplies.
 
+use crate::Module;
 use crate::ops::functional::scalar;
 use crate::ops::functional::vector::{Restore, Scaled};
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use crate::specialize::contraction;
 use crate::tensor::form::nvfp4::{Early, Held, Scale, Scales, W4A16};
 use crate::tensor::form::{BlockScaled, sharded::Sharded};
@@ -113,14 +116,12 @@ where
                 .commit_trim::<m![In % 16]>()
                 .commit();
             let scale: VrfTensor<f32, m![1], T::Cluster, T::Slices, m![{ T::Restored }, 1 # 8]> =
-                device
-                    .sub
-                    .begin(scales.view().tile::<T::Restorations, 1, m![
+                Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(
+                    device,
+                    scales.view().tile::<T::Restorations, 1, m![
                         { Selected<T::Restorations> }, { T::Restored }, 1 # 8
-                    ]>(part))
-                    .fetch::<T::Restored, m![1 # 8]>()
-                    .collect::<T::Restored, m![1 # 8]>()
-                    .to_vrf();
+                    ]>(part),
+                );
             device
                 .main
                 .begin(decoded.view())

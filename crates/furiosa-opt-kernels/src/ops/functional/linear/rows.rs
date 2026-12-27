@@ -10,6 +10,8 @@
 //! - A bias adds `bias / parts` to every K group's partial sums before the reduction, so each
 //!   output still rounds once; FP32 outputs hold the reduced sums unrounded.
 
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use core::marker::PhantomData;
 
 use super::Matrix;
@@ -395,16 +397,8 @@ where
 
     fn forward(&self, device: &mut Device, (pass, rows, mut store): (usize, &'s S, Store)) {
         let fill = |device: &mut Device, in_dm: &InDm<I, O, R, Chips, SourceOrder>| {
-            device.sub.begin(in_dm.view())
-                .fetch::<
-                    m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32],
-                    m![{ B<R> } % 32 / 8, I % 4],
-                >()
-                .collect::<
-                    m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32],
-                    m![{ B<R> } % 32 / 8, I % 4],
-                >()
-                .to_trf()
+            Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+                .forward(device, in_dm.view())
         };
         let blocks = <Bs<R> as M>::SIZE;
         let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();

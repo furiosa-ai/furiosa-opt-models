@@ -6,11 +6,14 @@
 //! contraction is issued; the final tile's result is stored explicitly. The contraction
 //! is shared with ordinary row projections.
 
+use crate::Module;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use core::marker::PhantomData;
 
 use super::live::{Projection, Slab};
 use super::{
-    B, Blocked, Bs, Cluster, Hr, InDm, Ks, Lines, Np, Offset, Parts, Passes, Register, Result,
+    B, Blocked, Bs, Cluster, Hr, InDm, Lines, Np, Offset, Parts, Passes, Register, Result,
     Rounding, RowBlock, Rows, Sink, Source,
 };
 use crate::ops::functional::collective::{Owners, Pieces, TileRows, Tiled};
@@ -330,10 +333,7 @@ where
     Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
 {
     let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
-        device.sub.begin(landed.view())
-            .fetch::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .collect::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
-            .to_trf()
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, landed.view())
     };
     let last = Blocks::SIZE - 1;
     // Two results, so that a block contracts while the block before it is stored.

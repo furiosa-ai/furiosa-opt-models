@@ -1,4 +1,7 @@
 use super::*;
+use crate::Module;
+use crate::ops::method::{Direct, Sub};
+use crate::ops::primitives::Contramap;
 use core::marker::PhantomData;
 use std::borrow::Borrow;
 
@@ -35,12 +38,7 @@ impl<'a, Hidden: AxisName, Heads: AxisName, Head: AxisName, G: Group>
                 >,
                     m![Heads % (Heads / 8), Head]>()
             };
-            context
-                .sub
-                .begin(scale)
-                .fetch::<m![Heads % (Heads / 8), Head / 8], m![Head % 8]>()
-                .collect::<m![Heads % (Heads / 8), Head / 8], m![Head % 8]>()
-                .to_vrf()
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, scale)
         };
         Affine::new((&value.weight.0, head_scale(context, &value.weight.1)), ())
     }
@@ -57,13 +55,7 @@ where
         let (weight, head) = (self.weight.0.borrow(), &self.weight.1);
         let (lanes, rows, groups) = (input.lanes, input.rows, input.groups);
         let row: VrfTensor<f32, Chip, Cluster<Heads>, Reduced<G, Heads, G::Copies>, m![Tile % 8]> =
-            context
-                .sub
-                .begin(rows.view())
-                .fetch::<m![1], m![Tile % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![1], m![Tile % 8]>()
-                .to_vrf();
+            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, rows.view());
         let mut output: DmTensor<
             bf16,
             Chip,
