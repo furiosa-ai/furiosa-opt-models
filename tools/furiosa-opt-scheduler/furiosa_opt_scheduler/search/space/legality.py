@@ -242,7 +242,7 @@ class Limits:
                     and self.fits(p.dm)
                 )
             case MemorySpace.TRF:
-                return p.per_slice <= sram.trf // 2 and p.per_slice % 8 == 0
+                return p.per_slice <= sram.trf and p.per_slice % 8 == 0
             case MemorySpace.VRF:
                 return g.element.allocated(t.axes) % 4 == 0 and p.per_slice <= sram.vrf
             case MemorySpace.SPM:

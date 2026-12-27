@@ -3,16 +3,27 @@ import pytest
 from furiosa_opt_scheduler.cost.transfer_synth import Boundary
 from furiosa_opt_scheduler.ir import mapping as mp
 from furiosa_opt_scheduler.ir import work
-from furiosa_opt_scheduler.ir.plan import Layout, Method, Partition, PlanError, Tensor, Undecided
+from furiosa_opt_scheduler.ir.plan import (
+    Kind,
+    Layout,
+    Method,
+    Op,
+    Partition,
+    PlanError,
+    Tensor,
+    Undecided,
+)
 from furiosa_opt_scheduler.ir.work import MemorySpace
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.result import Ok
+from furiosa_opt_scheduler.search.space.choices import Choices
 from furiosa_opt_scheduler.search.space.legality import Limits
+from furiosa_opt_scheduler.search.space.pipeline import Pipeline
 
 
 @pytest.mark.parametrize(
     ("memory", "limit"),
-    [(MemorySpace.TRF, 32768), (MemorySpace.VRF, 8192), (MemorySpace.DM, 458752)],
+    [(MemorySpace.TRF, 65536), (MemorySpace.VRF, 8192), (MemorySpace.DM, 458752)],
 )
 def test_storage_boundary(memory: MemorySpace, limit: int) -> None:
     limits = Limits(Machine())
@@ -36,6 +47,38 @@ def test_storage_boundary(memory: MemorySpace, limit: int) -> None:
     assert limits.places(make(limit))[0].per_slice == limit
     with pytest.raises(PlanError):
         limits.places(make(limit + 8))
+
+
+@pytest.mark.parametrize("size", [32768, 32776, 65536])
+def test_trf_slots(size: int) -> None:
+    """Only concurrent copies of a register operand divide the slice capacity."""
+    limits = Limits(Machine())
+    x = Tensor[Undecided](
+        id="x",
+        axes={"k": size},
+        dtype=mp.Scalar.F8E4M3,
+        memory=MemorySpace.DM,
+        space=None,
+        partitions=(Partition(),),
+    )
+    reg = x.model_copy(update={"id": "r", "memory": MemorySpace.TRF})
+    fill = Op[Undecided](
+        id="fill",
+        kind=Kind.TRANSFER,
+        inputs=("x",),
+        outputs=("r",),
+        dtype=x.dtype,
+        reduce_axes=(),
+        method=Method.SUB,
+        sequence=None,
+    )
+    places = {t.id: limits.places(t) for t in (x, reg)}
+    candidates = Choices(limits, fill, 0).generate(places, storage=True)
+    assert {
+        row.op.buffers: memory.trf
+        for row in candidates
+        if (memory := Pipeline((row,), 2, limits).memory())
+    } == ({1: size, 2: 65536} if size == 32768 else {1: size})
 
 
 def test_shift_roundtrip() -> None:
