@@ -109,12 +109,16 @@ def simulate_fluid(
         launching: list[tuple[float, int]] = []
         finishing: list[tuple[float, int]] = []
         active: dict[int, float] = {}
-        charged: tuple[int, int] | None = None
+        main = sub = None
         cp_done, starts, ends = [0.0] * count, [0.0] * count, [0.0] * count
         t, cp_end, busy, done, total = 0.0, 0.0, 0, 0, 0.0
 
         def complete(idx: int, now: float) -> None:
-            nonlocal busy, done, total
+            nonlocal busy, done, total, main, sub
+            if idx == main:
+                main = None
+            if idx == sub:
+                sub = None
             busy &= ~profs[idx].locks
             ends[idx] = now
             if now > total:
@@ -150,6 +154,16 @@ def simulate_fluid(
                     _, idx = heapq.heappop(ready_m[mask])
                     starts[idx] = t
                     busy |= profs[idx].locks
+                    if events[idx].item.engine is Engine.MAIN:
+                        main = idx
+                    if profs[idx].sub_read:
+                        sub = idx
+                    if upper and idx in (main, sub) and main is not None and sub is not None:
+                        loss = profs[main].bank_cycles * 1e6 / machine.chip.core_clock
+                        if sub in active:
+                            active[sub] += loss
+                        else:
+                            body_t[sub] += loss
                     cp_end = t + hold_t[idx]
                     cp_done[idx] = cp_end
                     if body_t[idx] > 0.0:
@@ -171,11 +185,6 @@ def simulate_fluid(
             has_w = any(profs[i].is_write for i, _ in hbm_d)
             ceiling = caps.hbm_rw if has_r and has_w else caps.hbm_seq
             h_sc = caps.water_fill(hbm_d, ceiling * hbm_share)
-            main = next((i for i in active if events[i].item.engine is Engine.MAIN), None)
-            sub = next((i for i in active if profs[i].sub_read), None)
-            if upper and main is not None and sub is not None and charged != (main, sub):
-                charged = main, sub
-                active[sub] += profs[main].bank_cycles * 1e6 / machine.chip.core_clock
             dm_d = [(i, dm_r[i]) for i in active if dm_r[i] > 0.0 and (main is None or i != sub)]
             mapped = any(
                 isinstance(item := events[i].item, Dpe) and item.read_bytes is not None

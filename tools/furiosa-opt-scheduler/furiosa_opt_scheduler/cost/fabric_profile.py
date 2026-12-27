@@ -98,13 +98,21 @@ class ItemProfile:
             if owners:
                 mask &= ~ENG_BIT[Engine.TDMA]
             mask |= (owners or (1 << (chip.clusters * chip.cluster.pes)) - 1) << PE_SHIFT
+        sram = chip.cluster.pe.sram
         read = written = 0
         match item:
             case work.Dpe():
                 read = item.fetch_bytes or (item.fetch.slice_bytes if item.fetch else 0) or 0
                 if not read and item.read_bytes:
                     slices = item.active_slices or chip.slices
-                    read = (item.read_bytes + slices - 1) // slices
+                    dpe = tu.dpe
+                    cols = dpe.fp8_cols if item.dtype.bits <= 8 else dpe.bf16_cols
+                    width = slices * dpe.mac_rows * cols
+                    issue = (item.macs + width - 1) // width
+                    read = min(
+                        (item.read_bytes + slices - 1) // slices,
+                        issue * sram.slice_bw_bytes_per_cycle,
+                    )
                 written = item.commit_bytes
             case work.Ve():
                 read, written = item.fetch_bytes, item.commit_bytes
@@ -114,7 +122,6 @@ class ItemProfile:
                 read = item.slice_bytes or item.bytes_count // chip.slices
             case work.Link() | work.Hbm():
                 pass
-        sram = chip.cluster.pe.sram
         accesses = sum((n + sram.bank_bytes - 1) // sram.bank_bytes for n in (read, written))
         cycles = 2 * accesses / sram.banks if item.engine is Engine.MAIN else 0.0
         sub_read = read if item.engine is Engine.SUB else 0
