@@ -49,7 +49,7 @@ class Adapter(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @typing.overload
-    def to_host(self: Adapter[host.Storage]) -> Adapter[host.Dram]: ...
+    def to_host(self: Adapter[host.Storage], device: None = None) -> Adapter[host.Dram]: ...
     @typing.overload
     def to_host(self: Adapter[device.Dram], device: Device) -> Adapter[host.Dram]:
         r"""
@@ -104,7 +104,7 @@ class Audio(typing.Generic[_M]):
                 path, or a requested option is unsupported.
         """
     @typing.overload
-    def to_host(self: Audio[host.Storage]) -> Audio[host.Dram]: ...
+    def to_host(self: Audio[host.Storage], device: None = None) -> Audio[host.Dram]: ...
     @typing.overload
     def to_host(self: Audio[device.Dram], device: Device) -> Audio[host.Dram]:
         r"""
@@ -235,7 +235,7 @@ class CausalLM(typing.Generic[_M]):
                 `decoder.RANK`.
         """
     @typing.overload
-    def to_host(self: CausalLM[host.Storage]) -> CausalLM[host.Dram]: ...
+    def to_host(self: CausalLM[host.Storage], device: None = None) -> CausalLM[host.Dram]: ...
     @typing.overload
     def to_host(self: CausalLM[device.Dram], device: Device) -> CausalLM[host.Dram]:
         r"""
@@ -397,7 +397,7 @@ class Classifier(typing.Generic[_M]):
                 `decoder.RANK`.
         """
     @typing.overload
-    def to_host(self: Classifier[host.Storage]) -> Classifier[host.Dram]: ...
+    def to_host(self: Classifier[host.Storage], device: None = None) -> Classifier[host.Dram]: ...
     @typing.overload
     def to_host(self: Classifier[device.Dram], device: Device) -> Classifier[host.Dram]:
         r"""
@@ -528,7 +528,7 @@ class Decoder(typing.Generic[_M]):
                 update no term holds, such as DoRA, a bias or a rank past `decoder.RANK`.
         """
     @typing.overload
-    def to_host(self: Decoder[host.Storage]) -> Decoder[host.Dram]: ...
+    def to_host(self: Decoder[host.Storage], device: None = None) -> Decoder[host.Dram]: ...
     @typing.overload
     def to_host(self: Decoder[device.Dram], device: Device) -> Decoder[host.Dram]:
         r"""
@@ -695,7 +695,7 @@ class Diffusion(typing.Generic[_M]):
             NotImplementedError: The registry refuses the pipeline architecture.
         """
     @typing.overload
-    def to_host(self: Diffusion[host.Storage]) -> Diffusion[host.Dram]: ...
+    def to_host(self: Diffusion[host.Storage], device: None = None) -> Diffusion[host.Dram]: ...
     @typing.overload
     def to_host(self: Diffusion[device.Dram], device: Device) -> Diffusion[host.Dram]:
         r"""
@@ -957,7 +957,10 @@ class Tensor(typing.Generic[_M]):
         `host.Storage`, a `HostBuffer` in `host.Dram` and a `DramBuffer` in `device.Dram`.
         """
     def __new__(
-        cls, values: list[object] | tuple[object, ...] | float, *, dtype: builtins.str | None = None
+        cls,
+        values: list[object] | tuple[object, ...] | float,
+        *,
+        dtype: builtins.str | None = None,
     ) -> Tensor[host.Dram]:
         r"""
         Copy nested Python lists or tuples of numbers into a host tensor as `dtype`, by default
@@ -1035,7 +1038,9 @@ class Tensor(typing.Generic[_M]):
             RuntimeError: One of them failed.
         """
     @typing.overload
-    def to_host(self: Tensor[host.Storage]) -> Tensor[host.Dram]: ...
+    def to_host(
+        self: Tensor[host.Storage], device: None = None, out: None = None
+    ) -> Tensor[host.Dram]: ...
     @typing.overload
     def to_host(
         self: Tensor[device.Dram], device: Device, out: None = None
@@ -1123,7 +1128,7 @@ class Vision(typing.Generic[_M]):
                 path, or a requested option is unsupported.
         """
     @typing.overload
-    def to_host(self: Vision[host.Storage]) -> Vision[host.Dram]: ...
+    def to_host(self: Vision[host.Storage], device: None = None) -> Vision[host.Dram]: ...
     @typing.overload
     def to_host(self: Vision[device.Dram], device: Device) -> Vision[host.Dram]:
         r"""

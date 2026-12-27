@@ -98,7 +98,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 text = patch(
                     text,
                     "\n    def to_host(self, device: Device | None = None, out: Tensor[host.Dram] | None = None) -> Tensor[host.Dram] | Submitted:\n",
-                    "\n    @typing.overload\n    def to_host(self: Tensor[host.Storage]) -> Tensor[host.Dram]: ...\n    @typing.overload\n    def to_host(self: Tensor[device.Dram], device: Device, out: None = None) -> Tensor[host.Dram]: ...\n    @typing.overload\n    def to_host(self: Tensor[device.Dram], device: Device, out: Tensor[host.Dram]) -> Submitted:\n",
+                    "\n    @typing.overload\n    def to_host(self: Tensor[host.Storage], device: None = None, out: None = None) -> Tensor[host.Dram]: ...\n    @typing.overload\n    def to_host(self: Tensor[device.Dram], device: Device, out: None = None) -> Tensor[host.Dram]: ...\n    @typing.overload\n    def to_host(self: Tensor[device.Dram], device: Device, out: Tensor[host.Dram]) -> Submitted:\n",
                 );
                 text = patch(
                     text,
@@ -112,7 +112,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
                             "\n    def to_host(self, device: Device | None = None) -> {class}[host.Dram]:\n"
                         ),
                         &format!(
-                            "\n    @typing.overload\n    def to_host(self: {class}[host.Storage]) -> {class}[host.Dram]: ...\n    @typing.overload\n    def to_host(self: {class}[device.Dram], device: Device) -> {class}[host.Dram]:\n"
+                            "\n    @typing.overload\n    def to_host(self: {class}[host.Storage], device: None = None) -> {class}[host.Dram]: ...\n    @typing.overload\n    def to_host(self: {class}[device.Dram], device: Device) -> {class}[host.Dram]:\n"
                         ),
                     );
                 }
@@ -129,7 +129,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
                             patch(
                                 body,
                                 &format!(
-                                    "\n    def {method}(self, device: Device | None = None, updates: Updates | None = None) -> {any}:\n"
+                                    "\n    def {method}(self, *args: typing.Any, **kwargs: typing.Any) -> {any}:\n"
                                 ),
                                 &format!(
                                     "\n    @typing.overload\n    def {method}(self: {class}[host.Dram], updates: {UPDATES}) -> {host}: ...\n    @typing.overload\n    def {method}(self: {class}[device.Dram], device: Device, updates: {UPDATES}) -> {device}:\n"

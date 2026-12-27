@@ -7,7 +7,7 @@ use crate::tensor::{Device, Element, Tensor};
 use furiosa_opt_models as models;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyRange, PyRangeMethods};
+use pyo3::types::{PyDict, PyRange, PyRangeMethods, PyTuple};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::ops::Range;
 
@@ -124,15 +124,15 @@ impl Decoder {
     ///         `device.Dram` or missing with one.
     ///     ValueError: An update is malformed or incomplete.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (device=None, updates=None))]
+    #[pyo3(signature = (*args, **kwargs))]
     #[gen_stub(override_return_type(type_repr = "Decoder[_M]"))]
     fn replace(
         &self,
         py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Bound<'_, PyAny>>,
-        #[gen_stub(override_type(type_repr = "Updates | None"))] updates: Option<&Bound<'_, PyAny>>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
     ) -> Result<Self, Error> {
-        self.0.replace(py, device, updates).map(Self)
+        self.0.replace(py, args, kwargs).map(Self)
     }
 
     /// Overwrite this decoder's weights in place with the tensors of `updates`, by their checkpoint
@@ -143,14 +143,14 @@ impl Decoder {
     ///         `device.Dram` or missing with one.
     ///     ValueError: An update is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (device=None, updates=None))]
+    #[pyo3(signature = (*args, **kwargs))]
     fn overwrite(
         &self,
         py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Bound<'_, PyAny>>,
-        #[gen_stub(override_type(type_repr = "Updates | None"))] updates: Option<&Bound<'_, PyAny>>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
     ) -> Result<(), Error> {
-        self.0.overwrite(py, device, updates)
+        self.0.overwrite(py, args, kwargs)
     }
 
     /// Run `batch` on `cache`, returning the kept rows' hidden values, `[rows, hidden]` BF16 in
@@ -302,15 +302,15 @@ impl CausalLM {
     ///         one in `device.Dram` or missing with one.
     ///     ValueError: An update is malformed or incomplete.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (device=None, updates=None))]
+    #[pyo3(signature = (*args, **kwargs))]
     #[gen_stub(override_return_type(type_repr = "CausalLM[_M]"))]
     fn replace(
         &self,
         py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Bound<'_, PyAny>>,
-        #[gen_stub(override_type(type_repr = "Updates | None"))] updates: Option<&Bound<'_, PyAny>>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
     ) -> Result<Self, Error> {
-        self.0.replace(py, device, updates).map(Self)
+        self.0.replace(py, args, kwargs).map(Self)
     }
 
     /// Overwrite this causal language model's weights in place with the tensors of `updates`, by
@@ -321,14 +321,14 @@ impl CausalLM {
     ///         one in `device.Dram` or missing with one.
     ///     ValueError: An update is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (device=None, updates=None))]
+    #[pyo3(signature = (*args, **kwargs))]
     fn overwrite(
         &self,
         py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Bound<'_, PyAny>>,
-        #[gen_stub(override_type(type_repr = "Updates | None"))] updates: Option<&Bound<'_, PyAny>>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
     ) -> Result<(), Error> {
-        self.0.overwrite(py, device, updates)
+        self.0.overwrite(py, args, kwargs)
     }
 
     /// Run `batch` on `cache`, returning the kept rows' greedy token IDs, one-dimensional I32 in

@@ -10,7 +10,7 @@ use furiosa_opt_models as models;
 use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyTuple};
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, TryLockError};
 
@@ -69,20 +69,62 @@ fn named_tensors(
 
 /// The device and tensors of a `replace` or `overwrite`: `(device, updates)` for a root in
 /// `device.Dram`, and `(updates)` for one in `host.Dram`. Host values are copied.
-fn update_operands<'a>(
-    device: Option<&'a Bound<'_, PyAny>>,
-    updates: Option<&'a Bound<'_, PyAny>>,
-) -> PyResult<(Option<&'a Device>, Updates)> {
+fn update_operands<'py>(
+    args: &Bound<'py, PyTuple>,
+    kwargs: Option<&Bound<'py, PyDict>>,
+) -> PyResult<(Option<Bound<'py, Device>>, Updates)> {
+    let mut device: Option<Bound<'py, PyAny>> = None;
+    let mut updates: Option<Bound<'py, PyAny>> = None;
+    match args.len() {
+        0 => {}
+        1 => device = Some(args.get_item(0)?),
+        2 => {
+            device = Some(args.get_item(0)?);
+            updates = Some(args.get_item(1)?);
+        }
+        n => {
+            return Err(PyTypeError::new_err(format!(
+                "expected at most 2 positional arguments, got {n}"
+            )));
+        }
+    }
+    if let Some(kwargs) = kwargs {
+        for (key, value) in kwargs.iter() {
+            let name = key.extract::<String>()?;
+            match name.as_str() {
+                "device" => {
+                    if device.is_some() {
+                        return Err(PyTypeError::new_err(
+                            "got multiple values for argument 'device'",
+                        ));
+                    }
+                    device = Some(value);
+                }
+                "updates" => {
+                    if updates.is_some() {
+                        return Err(PyTypeError::new_err(
+                            "got multiple values for argument 'updates'",
+                        ));
+                    }
+                    updates = Some(value);
+                }
+                _ => {
+                    return Err(PyTypeError::new_err(format!(
+                        "unexpected keyword argument '{name}'"
+                    )));
+                }
+            }
+        }
+    }
+    let device = device.filter(|value| !value.is_none());
+    let updates = updates.filter(|value| !value.is_none());
     let (device, updates) = match (device, updates) {
-        (Some(updates), None) => (None, updates),
+        (Some(updates), None) if args.len() == 1 => (None, updates),
         (device, Some(updates)) => (device, updates),
-        (None, None) => return Err(PyTypeError::new_err("updates are required")),
+        (Some(_), None) | (None, None) => return Err(PyTypeError::new_err("updates are required")),
     };
-    let device = device
-        .map(|device| device.cast::<Device>())
-        .transpose()?
-        .map(|device| device.get());
-    let updates = named_tensors(updates, |tensor| tensor.to_storage(updates.py()))?;
+    let device = device.map(Bound::cast_into::<Device>).transpose()?;
+    let updates = named_tensors(&updates, |tensor| tensor.to_storage(updates.py()))?;
     Ok((device, updates))
 }
 
@@ -223,10 +265,11 @@ impl<T: Placed> ModelMemory<T> {
     fn replace(
         &self,
         py: Python<'_>,
-        device: Option<&Bound<'_, PyAny>>,
-        updates: Option<&Bound<'_, PyAny>>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
     ) -> Result<Self, Error> {
-        let (device, updates) = update_operands(device, updates)?;
+        let (device, updates) = update_operands(args, kwargs)?;
+        let device = device.as_ref().map(Bound::get);
         let tier = match &self.0 {
             Tier::Storage(_) => return Err(Self::unloaded()),
             Tier::Host(model) => {
@@ -250,10 +293,11 @@ impl<T: Placed> ModelMemory<T> {
     fn overwrite(
         &self,
         py: Python<'_>,
-        device: Option<&Bound<'_, PyAny>>,
-        updates: Option<&Bound<'_, PyAny>>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
     ) -> Result<(), Error> {
-        let (device, updates) = update_operands(device, updates)?;
+        let (device, updates) = update_operands(args, kwargs)?;
+        let device = device.as_ref().map(Bound::get);
         match &self.0 {
             Tier::Storage(_) => return Err(Self::unloaded()),
             Tier::Host(model) => {
@@ -355,13 +399,17 @@ mod tests {
         Python::attach(|py| {
             let scope = checkpoint::tests::scope(py);
             let eval = |code| py.eval(code, Some(&scope), None).unwrap();
+            let empty = PyTuple::empty(py);
             for code in [
                 c"{'w': Tensor.from_bytes('uint8', [2], b'ab')}",
                 c"{'w': Tensor([97, 98], dtype='uint8')}",
             ] {
                 let named = eval(code);
-                for (first, second) in [(Some(&named), None), (None, Some(&named))] {
-                    let (device, updates) = update_operands(first, second).unwrap();
+                let positional = PyTuple::new(py, [&named]).unwrap();
+                let keyword = PyDict::new(py);
+                keyword.set_item("updates", &named).unwrap();
+                for (args, kwargs) in [(&positional, None), (&empty, Some(&keyword))] {
+                    let (device, updates) = update_operands(args, kwargs).unwrap();
                     assert!(device.is_none());
                     assert_eq!(updates.len(), 1, "{code:?}");
                     let tensor = &updates["w"];
@@ -376,16 +424,16 @@ mod tests {
                 c"Checkpoint({}, {'w': Tensor([1])})",
             ] {
                 let refused = eval(refused);
-                for (first, second) in [
-                    (Some(&refused), None),
-                    (None, Some(&refused)),
-                    (Some(&refused), Some(&named)),
-                ] {
-                    let error = update_operands(first, second).err().unwrap();
+                let one = PyTuple::new(py, [&refused]).unwrap();
+                let two = PyTuple::new(py, [&refused, &named]).unwrap();
+                let keyword = PyDict::new(py);
+                keyword.set_item("updates", &refused).unwrap();
+                for (args, kwargs) in [(&one, None), (&empty, Some(&keyword)), (&two, None)] {
+                    let error = update_operands(args, kwargs).err().unwrap();
                     assert!(error.is_instance_of::<PyTypeError>(py), "{refused:?}");
                 }
             }
-            let error = update_operands(None, None).err().unwrap();
+            let error = update_operands(&empty, None).err().unwrap();
             assert_eq!(error.value(py).to_string(), "updates are required");
         });
     }

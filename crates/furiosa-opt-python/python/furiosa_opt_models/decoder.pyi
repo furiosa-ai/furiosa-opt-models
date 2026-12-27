@@ -58,7 +58,11 @@ class Batch:
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __new__(
-        cls, input: Input, sequences: typing.Sequence[Sequence], *, position: Position | None = None
+        cls,
+        input: Input,
+        sequences: typing.Sequence[Sequence],
+        *,
+        position: Position | None = None,
     ) -> Batch:
         r"""
         Build a flat batch from `input`, per-sequence `sequences`, and optional `position`.
@@ -486,7 +490,10 @@ class Slot:
         """
     @staticmethod
     def recurrent(
-        id: builtins.int, *, restore: builtins.int | None = None, save: builtins.int | None = None
+        id: builtins.int,
+        *,
+        restore: builtins.int | None = None,
+        save: builtins.int | None = None,
     ) -> Slot:
         r"""
         Recurrent state slot `id`, with optional `restore` and `save` snapshot IDs.
