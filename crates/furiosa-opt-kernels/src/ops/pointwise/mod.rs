@@ -11,11 +11,9 @@ pub use activation::{Exp, Relu, Sigmoid, Silu};
 pub use add::{Add, Zero};
 pub use arithmetic::{Divide, ScaleAdd};
 pub use cast::Convert;
-pub use modulate::Modulate;
 pub use multiply::Multiply;
 pub use softplus::Softplus;
 pub use subtract::Subtract;
-pub use transpose::Transpose2d;
 
 pub mod abs;
 pub mod accumulate;
@@ -26,14 +24,12 @@ pub mod cast;
 pub mod clamp;
 pub mod gated;
 pub mod guidance;
-pub mod modulate;
 pub mod multiply;
 mod prefix;
 pub mod rescale;
 pub mod softplus;
 pub mod subtract;
 pub mod sum;
-pub mod transpose;
 
 /// `silu(gate) * up` of rows packed as their gate features followed by their up features.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
