@@ -1,124 +1,140 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, field
-from multiprocessing import get_context
-from os import cpu_count
-from typing import NamedTuple, TypeVar
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
+from functools import reduce
+from operator import or_
+from typing import NamedTuple
 
-from ...cost.fabric_profile import BIT_SWITCH, ENG_BIT
 from ...ir.plan import Kind, Layout
-from ...ir.work import Engine, MemorySpace
-from ...optimization.csp.modulo import Infeasible, schedule
-from ...structures.cycle import Clock, Cycle
-from .resources import Candidate
+from ...ir.work import MemorySpace as Mem
+from ...optimization.csp.joint_modulo import Alternative, Joint, Task
+from ...optimization.csp.launch import Launch
+from .legality import Placement
+from .period import Scheduled, cycle_of, dependencies
+from .pipeline import Pipeline
+from .resources import Candidate, Demand
 
-__all__ = ["Frontier", "Binding"]
+__all__ = ["Frontier", "Binding", "Rows"]
 Rows = tuple[Candidate, ...]
-T = TypeVar("T")
-U = TypeVar("U")
 
 
 class Binding(NamedTuple):
-    memory: MemorySpace
+    memory: Mem
     space: Layout
 
 
-class Ready(NamedTuple):
-    main: int = 0
-    sub: int = 0
-    tdma: int = 0
-    pdma: int = 0
-    switch: int = 0
+class Storage(NamedTuple):
+    dm: int
+    local: int
+    trf: int
+    vrf: int
 
-
-ENGINES = Ready(
-    ENG_BIT[Engine.MAIN],
-    ENG_BIT[Engine.SUB],
-    ENG_BIT[Engine.TDMA],
-    ENG_BIT[Engine.PDMA],
-    BIT_SWITCH,
-)
-
-
-class Prefix(NamedTuple):
-    live: dict[str, Binding]
-    rows: Rows
-    engine_ready: Ready
-    peak_dm: int
-    completion: dict[str, int]
-
-    def extend(self, row: Candidate, future: Counter[str]) -> Prefix | None:
-        live = self.live.copy()
-        for p in (*row.inputs, *row.outputs):
-            binding = Binding(p.memory, p.space)
-            if live.setdefault(p.tensor.id, binding) != binding:
-                return None
-        ready = self.engine_ready
-        end = max(self.completion.get(n, 0) for n in row.op.inputs)
-        for command in row.commands:
-            used = [i for i, bit in enumerate(ENGINES) if command.locks & bit]
-            end = max([end, *(ready[i] for i in used)]) + command.ps
-            ready = Ready(*(end if i in used else t for i, t in enumerate(ready)))
-        done = self.completion | dict.fromkeys(row.op.outputs, end)
-        allocated = sum(p.dm for p in row.outputs if row.op.kind != Kind.VIEW)
-        allocated += sum(p.dm for p in row.inputs if p.tensor.id not in self.live)
-        peak = self.peak_dm + allocated
-        return Prefix(
-            {n: b for n, b in live.items() if future[n]}, (*self.rows, row), ready, peak, done
+    @classmethod
+    def of(cls, places: list[Placement]) -> Storage:
+        return cls(
+            sum(p.dm for p in places),
+            *(
+                sum(p.per_slice for p in places if p.memory == space)
+                for space in (Mem.DM, Mem.TRF, Mem.VRF)
+            ),
         )
 
 
 @dataclass(slots=True)
 class Frontier:
     counts: Counter[str] = field(default_factory=Counter)
-    clocks: dict[str, Clock | None] = field(default_factory=dict)
-
-    pool: ProcessPoolExecutor | None = field(default=None, init=False, repr=False)
-
-    def evaluate(self, fn: Callable[[T], U], batch: Sequence[T]) -> Iterator[U]:
-        if len(batch) >= 64 and not self.pool:
-            self.pool = ProcessPoolExecutor(
-                max_workers=min(16, cpu_count() or 1), mp_context=get_context("forkserver")
-            )
-        if self.pool and len(batch) >= 8:
-            return self.pool.map(fn, batch, chunksize=8)
-        return map(fn, batch)
-
-    @staticmethod
-    def decide(cycle: Cycle) -> Clock | None:
-        try:
-            return schedule(cycle, tick=500)
-        except Infeasible:
-            return None
-
-    def schedule(self, cycle: Cycle) -> Clock | None:
-        return next(self.solve(iter([cycle])))
-
-    def solve(self, cycles: Iterator[Cycle]) -> Iterator[Clock | None]:
-        entries = [(c.model_dump_json(), c) for c in cycles]
-        missing = {k: c for k, c in entries if k not in self.clocks}
-        results = self.evaluate(self.decide, list(missing.values()))
-        for key, result in zip(missing, results, strict=True):
-            self.clocks[key] = result
-            self.counts["cycles"] += 1
-            if result is None:
-                self.counts["infeasible"] += 1
-        for key, _ in entries:
-            yield self.clocks[key]
 
     def sequences(self, groups: list[Rows]) -> Iterator[Rows]:
-        future = Counter(n for g in groups for n in g[0].op.inputs)
-        states = [Prefix({}, (), Ready(), 0, {})]
+        labels: dict[str, dict[Binding, int]] = {}
+        tasks: list[Task] = []
         for group in groups:
-            future.subtract(group[0].op.inputs)
-            states = [
-                state for prefix in states for row in group if (state := prefix.extend(row, future))
-            ]
-            self.counts["states"] += len(states)
-        # Later trips can overlap dead producers, so clocks rank histories but never erase them.
-        states.sort(key=lambda s: (max(s.engine_ready), s.engine_ready, s.peak_dm))
-        for state in states:
-            yield state.rows
+            options: list[Alternative] = []
+            for row in group:
+                indices: dict[str, int] = {}
+                for p in (*row.inputs, *row.outputs):
+                    domain = labels.setdefault(p.tensor.id, {})
+                    indices[p.tensor.id] = domain.setdefault(
+                        Binding(p.memory, p.space), len(domain)
+                    )
+                options.append(Alternative(0, 0, indices))
+            tasks.append(Task(group[0].op.id, options, {}))
+        joint = Joint(tasks, ())
+        while result := joint.solve():
+            yield tuple(g[i] for g, i in zip(groups, result.choice, strict=True))
+            if not joint.exclude(result.choice):
+                break
+
+    def schedules(
+        self, base: Pipeline, groups: list[Rows], demand: Demand, ceiling: Callable[[], int] | None
+    ) -> Iterator[Scheduled]:
+        limits = base.limits
+        machine = limits.machine
+        sram = machine.chip.cluster.pe.sram
+        scratch = max(min(base.scratch(r) for r in group) for group in groups)
+        capacity = Storage(
+            limits.compiler.dm_limit(machine),
+            limits.compiler.slice_dm_limit(machine),
+            sram.trf - scratch,
+            sram.vrf_usable,
+        )
+        labels: dict[str, dict[Binding, int]] = {}
+        edges = dependencies(base) if base.trips > 1 else {}
+        owned = {n for row in base.rows for n in row.op.outputs}
+        producers: dict[str, str] = {}
+        tasks: list[Task] = []
+        for group in groups:
+            op = group[0].op
+            edge = edges.get(op.id)
+            options: list[Alternative] = []
+            for row in group:
+                indices: dict[str, int] = {}
+                for p in (*row.inputs, *row.outputs):
+                    name = p.tensor.id
+                    domain = labels.setdefault(name, {})
+                    indices[name] = domain.setdefault(Binding(p.memory, p.space), len(domain))
+                sizes = Storage.of(list(row.outputs) if op.kind != Kind.VIEW else [])
+                fixed = Storage.of([p for p in row.inputs if p.tensor.id not in owned])
+                repeat = demand.trips if op.phase == "body" else 1
+                service = demand.services.get(row.items, ())
+                options.append(
+                    Alternative(
+                        sum(s.ps for s in row.commands) if edge else 0,
+                        reduce(or_, (s.locks for s in row.commands), 0) if edge else 0,
+                        indices,
+                        sizes,
+                        fixed,
+                        tuple(int(v * repeat * demand.outer * 1e6) for v in service),
+                        sum(s.ps for s in row.commands) if op.phase == "before" else 0,
+                        sum(s.ps for s in row.commands) if op.phase == "after" else 0,
+                        (sum(s.lower for s in row.commands), sum(s.upper for s in row.commands)),
+                    )
+                )
+            owned.update(op.inputs)
+            tail = tuple(producers[n] for n in op.inputs if n in producers)
+            tasks.append(
+                Task(op.id, options, edge.deps if edge else {}, edge.previous if edge else (), tail)
+            )
+            if edge or (op.phase == "after" and group[0].items and tail):
+                producers.update(dict.fromkeys(op.outputs, op.id))
+            elif op.kind == Kind.VIEW and tail:
+                producers.update(dict.fromkeys(op.outputs, tail[0]))
+        launch = Launch(base.trips, demand.outer, demand.boundary) if edges else None
+        joint = Joint(tasks, capacity, launch=launch)
+        self.counts["models"] += 1
+        while result := joint.solve(ceiling() if ceiling else 1 << 60):
+            rows = tuple(g[i] for g, i in zip(groups, result.choice, strict=True))
+            pipe = replace(base, rows=rows)
+            if edges and (cycle := cycle_of(pipe)):
+                cycle.verify(result.clock)
+                self.counts["cycles"] += 1
+                pipe = replace(pipe, clock=result.clock)
+            if memory := pipe.memory():
+                yield Scheduled(pipe, memory)
+                if ceiling and result.lower_ps >= ceiling():
+                    self.counts["closed"] += 1
+                    return
+            if not joint.exclude(result.choice):
+                break
+            self.counts["cuts"] += 1

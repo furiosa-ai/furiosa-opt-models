@@ -10,6 +10,8 @@ from ...structures.cycle import Clock, Cycle, PlanError, Position
 from .separation import Unresolved, separate
 
 __all__ = [
+    "decide",
+    "TICK",
     "configure_solver",
     "bool_conjunction",
     "enforce_if",
@@ -18,9 +20,32 @@ __all__ = [
     "Infeasible",
 ]
 
+TICK = 500
+
 
 class Infeasible(PlanError):
     pass
+
+
+def decide(model: cp_model.CpModel, solver: cp_model.CpSolver, carried: bool) -> bool:
+    solver.parameters.search_branching = cp_model.FIXED_SEARCH
+    solver.parameters.cp_model_presolve = False
+    solver.parameters.num_workers = 1
+    solver.parameters.cp_model_probing_level = 0
+    solver.parameters.linearization_level = 0
+    solver.parameters.max_deterministic_time = 10 if carried else 0.02
+    status = solver.solve(model)
+    if status == cp_model.UNKNOWN:
+        solver.parameters.cp_model_presolve = True
+        solver.parameters.search_branching = cp_model.AUTOMATIC_SEARCH
+        solver.parameters.num_workers = 4
+        solver.parameters.max_deterministic_time = 10
+        status = solver.solve(model)
+    if status == cp_model.MODEL_INVALID:
+        raise PlanError(model.validate())
+    if status not in (cp_model.OPTIMAL, cp_model.INFEASIBLE):
+        raise Unresolved(f"joint period: {solver.status_name(status)}")
+    return status == cp_model.OPTIMAL
 
 
 class Enforceable(Protocol):
@@ -58,7 +83,9 @@ def bool_conjunction(
     return lit
 
 
-def schedule(cycle: Cycle, budget: float = 10, *, tick: int = 1) -> Clock:
+def schedule(
+    cycle: Cycle, budget: float = 10, *, tick: int = 1, period: int | None = None
+) -> Clock:
     if tick < 1:
         raise PlanError("expected a positive clock tick")
     jobs = {
@@ -68,8 +95,8 @@ def schedule(cycle: Cycle, budget: float = 10, *, tick: int = 1) -> Clock:
     rounded = Cycle(
         jobs=jobs, capacity=cycle.capacity, depth=cycle.depth, registers=cycle.registers
     )
-    lower = rounded.minimum
-    upper = sum(j.duration for j in jobs.values())
+    lower = period or rounded.minimum
+    upper = period or sum(j.duration for j in jobs.values())
     if lower > upper or any(sum(p.sizes.values()) > p.capacity for p in cycle.pools):
         raise Infeasible("infeasible periodic dependencies or storage")
     best: Clock | None = None

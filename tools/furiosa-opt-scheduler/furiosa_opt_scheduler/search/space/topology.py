@@ -25,6 +25,15 @@ class Region:
     identifiers: frozenset[str]
     layers: Repetition | None
 
+    @staticmethod
+    def members(order: Order, axis: str, updates: dict[str, str]) -> set[str]:
+        state = updates.keys() | set(updates.values())
+        return {
+            o.id
+            for o in order
+            if state.intersection((*o.inputs, *o.outputs)) or axis in o.reduce_axes
+        }
+
     @classmethod
     def cut(cls, graph: Graph, order: Order, limits: Limits, point: Factors) -> Region | None:
         source = graph.bind(point)
@@ -43,17 +52,12 @@ class Region:
         )
         carries: dict[str, dict[str, str]] = {}
         for axis, updates in graph.carries.items():
-            state = updates.keys() | set(updates.values())
-            members = {
-                o.id
-                for o in source.ops
-                if state.intersection((*o.inputs, *o.outputs)) or axis in o.reduce_axes
-            }
+            members = cls.members(source.ops, axis, updates)
             if names & members:
                 if not members <= names or carries:
                     return None
                 carries[axis] = updates
-        if not common and not carries and len(order) > 1:
+        if not common and not carries and not graph.layers and len(order) > 1:
             return None
         plan = Plan[Undecided](chips=source.chips, tensors=tuple(values.values()), ops=order)
         return cls(
@@ -71,7 +75,7 @@ class Region:
 
     def tiles(self, envelope: Factors, shard: str | None = None) -> Iterator[Loop[Undecided]]:
         if self.layers:
-            if not self.carries and self.common:
+            if not self.carries:
                 for loop in self.domain_tiles(envelope, shard, None):
                     if all(n == envelope[a] for a, n in loop.tile.items() if a != loop.axis):
                         yield loop.model_copy(update={"repeat": self.layers.count})

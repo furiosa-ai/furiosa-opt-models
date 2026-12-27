@@ -1,0 +1,111 @@
+from pathlib import Path
+
+from furiosa_opt_scheduler.ir.graph import Graph
+from furiosa_opt_scheduler.machine import Machine
+from furiosa_opt_scheduler.optimization.csp.joint_modulo import Alternative, Joint, Task
+from furiosa_opt_scheduler.optimization.csp.launch import Launch
+from furiosa_opt_scheduler.search.space.legality import Limits
+from furiosa_opt_scheduler.search.space.topology import Region
+from furiosa_opt_scheduler.search.synthesis import cuts
+
+
+def test_finite_launch() -> None:
+    """Two trips favor a shorter chain even when the independent engine takes longer."""
+    tasks = [
+        Task("a", [Alternative(2000, 1, {"x": 0}), Alternative(500, 1, {"x": 1})], {}),
+        Task("b", [Alternative(2000, 2, {})], {"a": 0}),
+        Task("c", [Alternative(2000, 4, {"x": 0}), Alternative(2500, 4, {"x": 1})], {}),
+    ]
+    result = Joint(tasks, (), launch=Launch(2)).solve()
+    assert result and result.choice == (1, 0, 1)
+    assert result.clock.ii == 2500 and result.lower_ps == 5000
+    assert Joint(tasks, (), launch=Launch(2)).solve(ceiling=5000) is None
+
+
+def test_group_cost() -> None:
+    """Drain pays each boundary per group; a pipeline overlaps adjacent boundaries."""
+    tasks = [
+        Task("load", [Alternative(0, 0, {}, before=400)], {}),
+        Task("body", [Alternative(500, 1, {})], {}),
+        Task("store", [Alternative(0, 0, {}, after=100)], {}, tail=("body",)),
+    ]
+    for launch, expected in [
+        (Launch(2, 2, "Drain"), 3000),
+        (Launch(2, 2, "Pipeline"), 2500),
+        (Launch(2, 2), 2500),
+    ]:
+        result = Joint(tasks, (), launch=launch).solve()
+        assert result and result.lower_ps == expected
+
+
+def test_tied_launches() -> None:
+    """Excluding equal-cost assignments preserves every remaining binding."""
+    choices = [Alternative(500, 1, {"x": i}) for i in range(12)]
+    joint = Joint([Task("body", choices, {})], (), launch=Launch(2, 2))
+    seen: set[int] = set()
+    while result := joint.solve():
+        seen.add(result.choice[0])
+        assert joint.exclude(result.choice)
+    assert seen == set(range(len(choices)))
+
+
+def test_endpoint_backlog() -> None:
+    """The slow endpoint queues behind the same lock while the fast one waits for release."""
+    task = Task("body", [Alternative(1000, 1, {}, endpoints=(800, 1200))], {})
+    result = Joint([task], (), launch=Launch(3)).solve()
+    assert result and result.lower_ps == (2800 + 3600) // 2
+
+
+def test_joint_period() -> None:
+    """Placement, live copies and shared locks constrain the best compatible engine pair."""
+    producer = Task(
+        "produce",
+        [
+            Alternative(500, 1, {"x": 0}, (5,)),
+            Alternative(1000, 1, {"x": 1}, (2,)),
+            Alternative(1500, 2, {"x": 1}, (2,)),
+        ],
+        {},
+    )
+    consumer = Task(
+        "consume",
+        [Alternative(500, 2, {"x": 0}), Alternative(1500, 1, {"x": 1})],
+        {"produce": 0},
+    )
+    problem = Joint([producer, consumer], (4,))
+    result = problem.solve()
+    assert result and result.choice == (2, 1)
+    assert result.clock.ii == 1500
+    assert result.clock.positions["produce"].slots == 2
+    assert problem.exclude(result.choice)
+    second = problem.solve()
+    assert second and second.clock.ii == 2500
+
+
+def test_layer_feedback() -> None:
+    """A renamed context axis permits a full layer, not an independent row tile."""
+    graph = Graph.model_validate_json(Path(__file__).with_name("qwen3_1layer.json").read_bytes())
+    region = Region.cut(graph, graph.bind({}).ops, Limits(Machine(chips=graph.chips)), {})
+    assert region and graph.layers
+    (loop,) = region.tiles(graph.extents)
+    assert loop.repeat == graph.layers.count
+    assert loop.tile[loop.axis] == graph.extents[loop.axis]
+
+
+def test_score_precision() -> None:
+    """The online block preserves FP32 scores and separate BF16 attention weights."""
+    graph = Graph.model_validate_json(Path(__file__).with_name("h3_block.json").read_bytes())
+    types = {t.id: t.dtype for t in graph.bind({}).tensors}
+    assert types["scores"].value == "f32"
+    assert types["Attention_weights"].value == "bf16"
+
+
+def test_indivisible_fold() -> None:
+    """No intermediate cut can split the operations sharing a carried reduction."""
+    graph = Graph.model_validate_json(Path(__file__).with_name("attention.json").read_bytes())
+    order = graph.bind({}).ops
+    assert cuts(graph, order) == [
+        frozenset(),
+        frozenset({order[0].id}),
+        frozenset(op.id for op in order),
+    ]

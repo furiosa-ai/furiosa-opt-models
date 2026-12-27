@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import reduce
+from operator import or_
 
 from ...cost.events import Event, EventGraph
 from ...ir import OpId, work
@@ -108,11 +110,18 @@ class Pipeline:
         events: list[Event] = []
         edges: list[tuple[int, int]] = []
         priority: list[int] = []
+        issues: dict[int, int] = {}
+        locks = [reduce(or_, (cmd.locks for cmd in r.commands), 0) for r in self.rows]
         writers: dict[str, tuple[int, ...]] = {}
         readers: dict[tuple[str, int], set[int]] = defaultdict(set)
         last: dict[str, tuple[str, int]] = {}
         count = len(self.rows)
-        periodic = self.clock and all(r.op.phase == "body" for r in self.rows)
+        prologue = sum(c.ps for r in self.rows if r.op.phase == "before" for c in r.commands)
+        origin = (
+            min((p.start(self.clock.ii) for p in self.clock.positions.values()), default=0)
+            if self.clock
+            else 0
+        )
         feedback = {n for row in self.rows for n in row.op.carry.values()}
         boundary: dict[int, dict[str, tuple[int, ...]]] = {}
         for step in range(groups * (self.trips + 2)):
@@ -139,8 +148,12 @@ class Pipeline:
                         last[dst] = last[src]
                     continue
                 seq = op.sequence
+                release = 0.0
                 if self.clock and op.id in self.clock.positions:
-                    rank = time * self.clock.ii + self.clock.positions[op.id].start(self.clock.ii)
+                    start = self.clock.positions[op.id].start(self.clock.ii)
+                    rank = prologue + time * self.clock.ii + start - origin
+                    release = rank / 1e6
+                    issues[len(events)] = i
                 elif isinstance(seq, mp.Shift):
                     assert isinstance(seq.axis, mp.At)
                     rank = (
@@ -176,7 +189,6 @@ class Pipeline:
                     coord = (("group", group), ("trip", trip))
                     if self.tiles > 1:
                         coord += (("layer", layer), ("tile", tile))
-                    release = rank / 1e6 if periodic else 0.0
                     events.append(Event(OpId(i), coord, item, (op.stage or op.id,), release))
                     priority.append(rank)
                     deps = {idx}
@@ -188,6 +200,19 @@ class Pipeline:
                     readers[last[name]].update(deps)
             if self.tiles > 1 and phase == "body":
                 boundary[tile] = {name: writers[name] for name in feedback}
+        # A delayed producer must keep its place even if a later trip is already ready.
+        tails: dict[int, int] = {}
+        for idx in sorted(issues, key=priority.__getitem__):
+            mask = locks[issues[idx]]
+            end = idx + len(self.rows[issues[idx]].items) - 1
+            prior: set[int] = set()
+            while mask:
+                bit = mask & -mask
+                if bit in tails:
+                    prior.add(tails[bit])
+                tails[bit] = end
+                mask ^= bit
+            edges.extend((src, idx) for src in prior)
         return EventGraph(tuple(events), tuple(edges), memory), tuple(priority)
 
 

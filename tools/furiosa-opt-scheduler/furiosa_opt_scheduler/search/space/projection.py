@@ -52,6 +52,8 @@ class Projection:
                 sizes[a] //= count
         chip = self.limits.machine.chip
         shared = [a for a in sizes if a in self.common and sizes[a] % chip.clusters == 0]
+        if loop.repeat > 1 and not self.common and sizes[loop.axis] % chip.clusters == 0:
+            shared = [loop.axis]
         for axis in [loop.cluster] if loop.cluster else shared or [""]:
             for reverse in (False, True):
                 yield from self.project(sizes, axis, reverse)
