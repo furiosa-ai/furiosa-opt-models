@@ -6,7 +6,6 @@ from collections import defaultdict
 from collections.abc import Iterable
 from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass, field, replace
-from graphlib import CycleError, TopologicalSorter
 from itertools import count
 
 from ..ir import OpId, work
@@ -178,6 +177,8 @@ class Unroller:
     sinks: set[int] = field(default_factory=set)
     fence: tuple[int, ...] = ()
     boundary: int = 0
+    issued: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    invalid: str | None = None
 
     def drain(self) -> None:
         self.fence = tuple(sorted(self.sinks))
@@ -200,13 +201,20 @@ class Unroller:
     def emit(self, cmd: ProgCmd, coord: Coord) -> None:
         """Appends the command's events after the writers it reads and the accesses it replaces."""
         now = next(self.clock)
-        read = [self.storage[s] for s in self.slots(cmd.uses)]
-        written = [self.storage[s] for s in self.slots(cmd.mutates)]
+        inputs, targets = self.slots(cmd.uses), self.slots(cmd.mutates)
+        read = [self.storage[s] for s in inputs]
+        written = [self.storage[s] for s in targets]
         before = dict.fromkeys(e for st in (*read, *written) for e in st.writers)
         before.update((e, None) for st in written for e in st.readers)
         start = len(self.events)
-        self.events.extend(Event(OpId(cmd.stmt_id), coord, item, cmd.scopes) for item in cmd.items)
-        made = tuple(range(start, len(self.events)))
+        made = tuple(range(start, start + len(cmd.items)))
+        if cmd.waits is not None:
+            before.clear()
+            for wait in cmd.waits:
+                if wait not in self.issued:
+                    self.invalid = f"statement {cmd.stmt_id}: unknown wait target {wait}"
+                before.update(dict.fromkeys(self.issued.get(wait, ())))
+        self.issued[cmd.stmt_id] = made
         if made:
             if self.fence and not any(e >= self.boundary for e in before):
                 before.update(dict.fromkeys(self.fence))
@@ -224,6 +232,11 @@ class Unroller:
         for v in cmd.defs:
             self.bound[v] = (slot := next(self.fresh),)
             self.storage[slot] = Storage(done, size=cmd.dm_bytes, born=now, last=now)
+        outputs = targets + self.slots(cmd.defs)
+        for item in cmd.items:
+            self.events.append(
+                Event(OpId(cmd.stmt_id), coord, item, cmd.scopes, 0, cmd, inputs, outputs)
+            )
 
     def walk(self, stmts: tuple[ProgStmt, ...], coord: Coord) -> None:
         for st in stmts:
@@ -247,16 +260,7 @@ class Unroller:
         return EventGraph(tuple(self.events), tuple(self.edges), work.Memory(dm=peak_load(lives)))
 
 
-def check_acyclic(graph: EventGraph) -> Result[EventGraph, str]:
-    """Returns `graph` unchanged, or an error when its edges contain a cycle."""
-    order = TopologicalSorter[int]()
-    for src, dst in graph.edges:
-        order.add(dst, src)
-    try:
-        order.prepare()
-    except CycleError:
-        return Err("cycle in EventGraph")
-    return Ok(graph)
+check_acyclic = EventGraph.check_acyclic
 
 
 def build_event_graph(
@@ -269,6 +273,6 @@ def build_event_graph(
         if isinstance(bound := bind_control(body, unroller.runtime), Err):
             return bound
         unroller.walk(bound.value, ())
-        return check_acyclic(unroller.graph())
+        return Err(unroller.invalid) if unroller.invalid else check_acyclic(unroller.graph())
 
     return resolve_program(prog, picks).bind(unroll)
