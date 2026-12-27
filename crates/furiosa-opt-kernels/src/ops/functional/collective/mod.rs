@@ -2,21 +2,15 @@
 //! reduction tree, every chip's part gathered onto every chip, or each chip's columns exchanged
 //! for another chip's rows.
 
-use std::marker::PhantomData;
-
+use crate::Module;
 use crate::ops::functional::pointwise::add::Add;
 use crate::ops::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Map, Ordered, Packets};
-use crate::specialize::collective;
-use crate::{
-    Module,
-    tensor::{
-        live::Live,
-        parallel::{Parallel, Part, Shard},
-    },
-};
+use crate::tensor::live::Live;
+use crate::tensor::parallel::{Parallel, Part, Shard};
 use furiosa_opt_std::prelude::*;
 pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};
+use std::marker::PhantomData;
 
 mod gather;
 pub mod packed;
@@ -79,7 +73,7 @@ impl<D: OutputScalar, W: AxisName, const N: usize> Module<HbmTensor<D, ChipMap<N
             .forward(&mut *device, input.view());
         let mut sum = input;
         #[unroll]
-        for round in 0..const { collective::rounds(N) } {
+        for round in 0..const { rounds(N) } {
             sum = self.reduce::<W>(device, sum, round);
         }
         D::narrow::<ChipMap<N>, W>(device, sum).to_hbm(&mut device.tdma)
@@ -117,7 +111,7 @@ impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
             >::new()
             .forward(&mut *device, tile.view());
             #[unroll]
-            for round in 0..const { collective::rounds(N) } {
+            for round in 0..const { rounds(N) } {
                 sum = self.reduce_rows::<T<R, W>, W>(device, sum, round);
             }
             // SAFETY: as for the input.
@@ -405,6 +399,15 @@ impl OutputScalar for bf16 {
         Map::<RowsLocal<Self, Chips, R, W>, RowColumns<R, W>>::cast(Main)
             .forward(device, input.view())
     }
+}
+
+/// Rounds of an all-reduce over `chips` chips, a power of two.
+pub(crate) const fn rounds(chips: usize) -> usize {
+    assert!(
+        chips.is_power_of_two(),
+        "a pairwise all-reduce pairs the chips bit by bit"
+    );
+    chips.ilog2() as usize
 }
 
 #[cfg(test)]

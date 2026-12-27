@@ -2,14 +2,13 @@
 //! values, bit for bit as the reference quantizer does.
 
 use crate::Module;
+use crate::ops::functional::pointwise::cast::Finite;
+use crate::ops::functional::vector;
 use crate::ops::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, ZipWith};
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::BitReq::{Ignore, One};
 use furiosa_opt_std::prelude::*;
-
-use crate::ops::functional::pointwise::cast::Finite;
-use crate::ops::functional::vector::Restore as _;
-use core::marker::PhantomData;
 
 // The 16 values one E4M3 scale covers, apart from the block they belong to.
 axes![Group = 16];
@@ -130,13 +129,16 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
         codes: DmTensorView<'l, f32, X, C, S, E>,
         scale: &VrfTensor<f32, X, C, S, Units>,
     ) -> CommitTrimTensor<'l, { Tu::Main }, bf16, X, C, S, Eighths, m![Group % 8]> {
-        main.begin(codes)
+        let stream = main
+            .begin(codes)
             .fetch::<Eighths, m![Group % 8]>()
             .collect::<Eighths, m![Group % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Fourths, m![Group % 4]>()
-            .vector_restore::<Eighths, m![Group % 8], _, _>(scale, |values| values)
+            .vector_narrow_split::<Fourths, m![Group % 4]>();
+        vector::restore::<Eighths, m![Group % 8], _, _, _, _, _, _, _, _>(stream, scale, |values| {
+            values
+        })
     }
 }
 

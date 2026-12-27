@@ -1,6 +1,5 @@
 //! Row grouping and explicit copies between device tensor mappings.
 
-use core::fmt;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -26,18 +25,21 @@ impl<S: M + 'static> AxisName for Flat<S> {
 pub type Packets<R> = m![R / ({ Symbol<Lanes<R>> }), R % ({ Symbol<Lanes<R>> }) # 8];
 
 /// Row groups and lane coordinates for projections sharing eight-lane vector packets.
-pub struct Rows<R>(PhantomData<R>);
+pub struct RowGroups<R>(PhantomData<R>);
+
+marker!([R] RowGroups<R>);
 
 /// One cluster for one lane group, both clusters when the rows span several groups.
-#[derive(Clone, Debug)]
 pub struct Clusters<R>(PhantomData<R>);
+
+marker!([R] Clusters<R>);
 
 impl<R: AxisName> AxisName for Clusters<R> {
     const NAME: Ident = Ident::new("Clusters");
     const SIZE: usize = if Lanes::<R>::SIZE < R::SIZE { 2 } else { 1 };
 }
 
-impl<R: AxisName> Rows<R> {
+impl<R: AxisName> RowGroups<R> {
     pub type Groups = m![R / ({ Symbol<Lanes<R>> })];
     pub type Lanes = m![R % ({ Symbol<Lanes<R>> })];
     pub type Spatial = m![R / ({ Symbol<Lanes<R>> }) % ({ Symbol<Clusters<R>> })];
@@ -82,11 +84,7 @@ where
 /// the destination cluster, slice and element mappings are all caller-selected.
 pub struct Reorder<C, S, E>(PhantomData<(C, S, E)>);
 
-impl<C, S, E> Default for Reorder<C, S, E> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
+marker!([C, S, E] Reorder<C, S, E>);
 
 impl<D: Scalar, Chip: M, InputCluster: M, InputSlices: M, InputElements: M, Chips: M, S: M, E: M>
     Module<DmTensor<D, Chip, InputCluster, InputSlices, InputElements>> for Reorder<Chips, S, E>
@@ -106,31 +104,13 @@ impl<D: Scalar, Chip: M, InputCluster: M, InputSlices: M, InputElements: M, Chip
 
 /// Reinterpret contiguous axes as Output: by value shares storage, by reference copies HBM.
 #[derive(DeviceSend)]
-pub struct Reshape<Output>(pub PhantomData<Output>);
+pub struct Reshape<Output>(PhantomData<Output>);
+
+marker!([Output] Reshape<Output>);
 
 impl<Output> Reshape<Output> {
     pub const fn new() -> Self {
         Self(PhantomData)
-    }
-}
-
-impl<Output> Clone for Reshape<Output> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Output> Copy for Reshape<Output> {}
-
-impl<Output> fmt::Debug for Reshape<Output> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Reshape")
-    }
-}
-
-impl<Output> Default for Reshape<Output> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -210,11 +190,7 @@ impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Module<&HbmTensor<D,
 #[derive(DeviceSend)]
 pub struct Relayout<Output>(PhantomData<Output>);
 
-impl<Output> Default for Relayout<Output> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
+marker!([Output] Relayout<Output>);
 
 impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Module<&HbmTensor<D, Chip, Input>>
     for Relayout<Output>
@@ -236,8 +212,17 @@ impl<D: Scalar> AxisName for Packet<D> {
 }
 
 /// Split each row's consecutive feature columns into two owned tensors.
+#[doc(hidden)]
 #[derive(DeviceSend)]
-pub struct Split<Left, Right>(pub PhantomData<(Left, Right)>);
+pub struct Split<Left, Right>(PhantomData<(Left, Right)>);
+
+marker!([Left, Right] Split<Left, Right>);
+
+impl<Left, Right> Split<Left, Right> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
 
 impl<
     D: Scalar,

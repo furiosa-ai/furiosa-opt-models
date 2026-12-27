@@ -3,7 +3,7 @@
 A model is a tree of modules that all implement one trait, `Module`.
 The tree also holds the model's weights, which load from a checkpoint by its field names.
 It runs on the device whole, or a tile of rows at a time.
-The worked example is Mistral NeMo ([`models/decoder/attention/mistral.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/attention/mistral.rs)); to add a model, see [Adding a model](add-model.md).
+The worked example is Mistral NeMo ([`models/decoder/mistral.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/mistral.rs)); to add a model, see [Adding a model](add-model.md).
 
 ## The `Module` contract
 
@@ -13,50 +13,58 @@ Every leaf and composite implements one trait, `Module<Args>`, and computes in o
 --8<-- "crates/furiosa-opt-kernels/src/module.rs:module"
 ```
 
-`self` holds weights and constants read from the checkpoint's config at load; `args` carries only what the call needs:
+`self` owns the weights and the constants read from the checkpoint's config at load.
+`args` carries only the operands the module uses:
 
-| Role in `args` | Holds | When present |
-| --- | --- | --- |
-| `input` | The data flowing through, and destinations the caller owns behind `&mut` | Every module |
-| `env` | Facts of the call that children read, such as positions, block tables and live rows | Composites that forward call context, as `(input, env)` or `(input, env, state)` |
-| `state` | What the call lends for writing, such as KV cache blocks or recurrent state | Stateful modules, as `(input, state)` or `(input, env, state)` |
+- A stateless op takes its single operand, as `Module<&X>` for a borrowed input, with no placeholder for context or state.
+- A module that reads call context takes it in a tuple beside its input, and a module that writes state takes a `&mut` state there. Only the modules that read context or write state name it, so no empty or unit placeholder is passed.
 
 - A module owns its weights, never its state, so one loaded tree serves any number of requests.
-- A stateless module takes only its input (`Module<Input>`), without empty env or unit state placeholders.
 - A composite's state is its children's states: `&mut (BodyState, HeadState)` for a pair of stateful children, `&mut [LayerState; N]` for `N` layers.
-- A composite that forwards call context passes `env` on as a generic `Env`, so only the module that reads a fact names its type.
 - The tree below one `#[device]` entry fuses into one kernel.
 
-## Four kinds of module
+## Design rationale
+
+The shape of the API follows from four choices.
+
+- **One device trait, no host trait.** Every device computation implements `Module<Args>`, so kernels, blocks, and whole models compose the same way.
+  Host serving has a different contract, with memory states, batches, and caches, so it stays outside this trait.
+- **Imperative `forward`, not point-free combinators.** A module's data flow is plain Rust, so a reader follows the operands and the weight tree stays free of execution wrappers and unit state tuples.
+- **Named structs, not closures.** A device weight tree must name each child, load it by its checkpoint name, and stack it across layers.
+  A closure cannot carry those names, and the compiler inlines a named tree into one kernel.
+- **Two-stage host loading.** A checkpoint first becomes a tree of validated leaf recipes with zero bytes loaded.
+  Validation and KV cache sizing then finish before any HBM is allocated, and only one leaf occupies host memory at a time.
+  The kernel crate depends on no checkpoint or serialization library.
+
+## Kinds of module
 
 | Kind | Location | Examples |
 |---|---|---|
 | Leaf operation | `ops/` | `Add`, `RmsNorm`, `Linear` |
-| Generic combinator | `modules/generic/`, re-exported at the crate root | `Layers`, `Interleave`, `Repeat` |
-| Relation | `modules/` | `Attention`, `Residual` |
-| Model definition | `models/` | `mistral::Model`, `qwen3::Catalog` |
+| Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Layers`, `Interleave` |
+| Model definition | `models/` | `mistral::Model`, `qwen3::CatalogBody` |
 
 - Only leaves touch hardware.
 - A leaf implements `Module<Args>` over only the operands it uses.
-- Combinators and relations hold no model constants; they take their children as type parameters.
+- Structural modules hold no model constants; they take their children as type parameters. Layer stacks such as `Layers` and `Interleave` live in `modules/generic/`.
 - A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon.
 
 A composite module gives each child its part of the input and threads the outputs forward; a mismatch fails to compile at that step.
-A relation is a composite whose children have named roles: [`Residual`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/residual/mod.rs) computes `x + branch(norm(x))` from a norm, a branch and an add:
+A structural module with named child roles is a composite, such as [`Residual`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/residual/mod.rs), which computes `x + branch(norm(x))` from a norm, a branch and an add:
 
 ```rust
-impl<X, Y, Z, O, Env, S, Norm, Branch, Add> Module<(X, Env, S)> for Residual<Norm, Branch, Add>
+impl<X, Y, Z, O, Norm, Branch, Add> Module<&X> for Residual<Norm, Branch, Add>
 where
     Norm: for<'x> Module<&'x X, Output = Y>,
-    Branch: for<'y> Module<(&'y Y, Env, S), Output = Z>,
+    Branch: for<'y> Module<&'y Y, Output = Z>,
     Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, (input, env, state): (X, Env, S)) -> O {
-        let normalized = self.0.forward(&mut *device, &input);
-        let branch = self.1.forward(&mut *device, (&normalized, env, state));
-        self.2.forward(device, (&input, &branch))
+    fn forward(&self, device: &mut Device, input: &X) -> O {
+        let normalized = self.0.forward(&mut *device, input);
+        let branch = self.1.forward(&mut *device, &normalized);
+        self.2.forward(device, (input, &branch))
     }
 }
 ```
@@ -67,8 +75,8 @@ A module has one impl for each argument type it takes, and the compiler picks th
 Nothing dispatches at run time.
 These choices are types or values:
 
-- **Weight form:** a type in [`tensor/form`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/form/mod.rs) that says how a weight is stored and restored to values, such as `BlockScaled` under the FP8 [`Block`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/form/fp8.rs) contract or NVFP4's [`Early` and `Late`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/form/nvfp4.rs).
-- **Strategy:** a value in [`specialize/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/specialize/mod.rs), such as a contraction's tiling, which the contraction looks up by its shape, or the `Strategy` that attention takes as a parameter.
+- **Weight form:** a type in [`tensor/quant`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quant/mod.rs) that says how a weight is stored and restored to values, such as `BlockScaled` under the FP8 [`Block`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quant/fp8.rs) contract or NVFP4's [`Early` and `Late`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quant/nvfp4.rs).
+- **Strategy:** a value defined beside its operation (such as a contraction's tiling in [`ops/linear/tiling.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/linear/tiling.rs), or the [`Strategy`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/attention/strategy.rs) that attention takes as a parameter).
 - **Cache:** `Scatter` has an impl for each cache it writes into, such as a layer's paged blocks.
 - **Placement:** a model alias takes `Parallel<N>`, tensor parallelism over `N` chips, as a type, so one alias yields the single-chip and the tensor-parallel model.
 - **Rows:** a launch compiles for an envelope of `R` rows, and [`Live<X, R>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) carries the rows a call fills. Leaves bound their loops by these live rows, so one envelope serves any row count up to `R`.
@@ -95,7 +103,7 @@ What fails the test goes elsewhere:
 NeMo stacks 40 pre-norm layers, normalizes, and projects to logits:
 
 ```rust
---8<-- "crates/furiosa-opt-kernels/src/models/decoder/attention/mistral.rs:composition"
+--8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
 ```
 
 `MistralForCausalLM` is the catalog's name for the upstream architecture: a template of generic modules, which NeMo's alias fills with sized leaves.
@@ -109,25 +117,27 @@ See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.co
 
 ## The device entry
 
-`module::entry::one` is the single-chip `#[device]` entry that runs a module on the arguments of its launch:
+`model::forward` is the one `#[device]` entry: it runs a module on the arguments of its launch, on the chips the module declares.
 
 ```rust
---8<-- "crates/furiosa-opt-models/src/module.rs:entry"
+--8<-- "crates/furiosa-opt-models/src/model/mod.rs:entry"
 ```
 
 Each launch compiles the entry for its module and argument types, so a model adds no entry of its own.
 
+- **A module launched on more than one chip sets `Module::TOPOLOGY`,** which defaults to one chip of eight processing elements. Only the launched root's value counts, and `&M` and `Named` pass their module's on.
 - **A tensor the module writes must arrive behind `&mut`.** `DeviceSend` binds a tensor behind `&` read-only.
 - **Work beyond the model is a module of the launched tree,** never a method of an argument. Qwen3's `rotary_emb`, which prepares the call's attention context, and the `Store` that moves its rows to HBM are modules of its tree.
 
 ## Weights and loading
 
 A model's weights are the leaves of its tree.
-`furiosa-opt-models` owns all checkpoint loading and memory transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) via a crate-internal `Load` trait (stage 1: `Checkpoint -> T<Storage>` or `T<Delta>`) and leaf-level `Tree` (stage 2: `Storage -> Host / Hbm`, `Host <-> Hbm`, `borrow`, `replace`, `overwrite`).
+`furiosa-opt-models` owns all checkpoint loading and memory transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) via a crate-internal `Load` trait (stage 1: `Checkpoint -> T<Lazy>` or `T<Delta>`) and leaf-level `Transfer` (stage 2: `Lazy -> Staged / Hbm`, `Staged <-> Hbm`, `borrow`, `replace`, `overwrite`).
+A tree in `Lazy`, `Staged` or `Hbm` is what a model root in `host::Storage`, `host::Dram` or `device::Dram` holds.
 
 - **The model and its weights are one type.** A tree is generic over its memory ([`memory.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/memory.rs)): `T<Hbm>` owns its leaves in HBM, and a call borrows it as `T<&Hbm>`, which kernels run on.
-- **Direct HBM loads keep nothing on host.** `Storage -> Hbm` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
-- **Fields carry the checkpoint's names.** `Named<"name", M>` names a generic child, as Qwen3's `Named<"embed_tokens", ..>` does ([`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/attention/qwen3/mod.rs)). Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/quantization.rs).
+- **Direct HBM loads keep nothing on host.** `Lazy -> Hbm` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
+- **Fields carry the checkpoint's names.** `Named<"name", M>` names a generic child, as Qwen3's `Named<"embed_tokens", ..>` does ([`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs)). Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/quantization.rs).
 - **Loads are strict.** A name the tree reads that the checkpoint lacks fails the load, and so does a checkpoint name that no field reads and no `ignore` prefix covers. A checkpoint that does not match the tree never loads in part.
 - **Tying is decided by type.** A size's geometry type fixes whether its head ties to its embedding, and the config must agree, so an untied fine-tune of a tied size is another size type. A tied leaf shares its target's HBM.
 - **Overwrites write in place; replacements share unchanged leaves.** [`checkpoint::overwrite`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) parses a partial delta into `T<Delta>` and writes present leaves in place, while `checkpoint::replace` builds a new tree that aliases untouched leaves zero-copy.
@@ -150,16 +160,16 @@ A layer shape is cut at its attention, and its weights' landings are placed, onl
 
 ## The model registry
 
-[The registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry.rs) names every upstream architecture once, under its model family, with the decoders its checkpoints load as, or none.
+[The registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) names every upstream architecture once, under its model family, with the decoders its checkpoints load as, or none.
 Of the decoders a name lists, the one whose size serves the checkpoint loads; choosing it reads the config and the tensor names, never a weight.
 A refused name fails as `Unsupported` and an unknown one as `InvalidData`, so an error tells a model the stack does not serve yet from a name that does not exist.
-Opening a `Decoder` returns one `Decoder<Storage>` handle whatever its model, so the registry is a plain table and dispatches nothing; what a model computes stays in its family's code.
+`Decoder::from_checkpoint` returns one `Decoder<host::Storage>` handle whatever its model, so the registry is a plain table and dispatches nothing; what a model computes stays in its family's code.
 
 ## On the host
 
-The engine runs a loaded tree directly with `launch(entry::one, (device, &module, args))` (or `entry::four` on four chips).
+`furiosa-opt-models` runs a loaded tree directly with `launch(forward, (device, &module, args))`, on the topology the module declares.
 Submitting that launch returns once the device accepts it, and its output stays a device tensor.
 A decoder's call is one launch of its root: Qwen3's causal model runs its base model's loops, then its greedy head on the rows its requests keep.
-[Architecture](../design/architecture.md#4-models-host-composition) states the engine's guarantees.
+[Architecture](../design/architecture.md#2-host-serving) states the guarantees of host serving.
 
 To write an operation that has no kernel yet, see [Writing a kernel](kernel.md).

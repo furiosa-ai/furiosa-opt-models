@@ -18,7 +18,7 @@ mod weights;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use furiosa_opt_kernels::models::decoder::attention::mistral::{
+use furiosa_opt_kernels::models::decoder::mistral::{
     Groups, Head, Hidden,
     nemo::{
         self, AttnBlocks, AttnPages, AttnWindows, CachePool, Chips, DEPTH, DecodeItems, HalfHidden,

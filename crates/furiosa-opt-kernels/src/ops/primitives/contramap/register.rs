@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 use super::Contramap;
 use crate::Module;
 use crate::ops::method::{Direct, Main, Sub};
-use crate::specialize::{TRF, VRF};
+use crate::ops::{TRF, VRF};
 use crate::tensor::map::ConstMapping;
 use crate::tensor::mapping::Packet;
 use crate::tensor::scaled::{ScaleFormat, Scaled};

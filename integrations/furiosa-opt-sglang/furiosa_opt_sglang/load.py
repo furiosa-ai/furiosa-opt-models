@@ -1,8 +1,8 @@
 """Translate framework load options into engine decoder options.
 
-- `options` builds the keyword options for `engine.Decoder.open` from SGLang's checkpoint, which
-  the platform checks at startup and the scheduler loads with, so the engine alone decides which
-  chips, cache dtypes and models load.
+- `root` picks the engine root whose calls return what SGLang reads, and `options` builds its
+  keyword options from SGLang's checkpoint, which the platform checks at startup and the scheduler
+  loads with, so the engine alone decides which chips, cache dtypes and models load.
 - `verify_checkpoint` refuses at startup, from its config alone, a target or draft checkpoint the
   engine does not load as SGLang reads it; `verify_draft` also the operator's quantization of a
   draft.
@@ -28,17 +28,30 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from transformers import PretrainedConfig
 
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.generation.model import Model
     from furiosa_opt_sglang.platform import Standalone
 
 
 class Options(TypedDict, total=False):
-    """Keyword options for `engine.Decoder.open`."""
+    """Keyword options for `from_checkpoint` of a decoder root."""
 
     chips: int
     kv_cache: str
     architecture: str
     batch_invariant: bool
+
+
+def root(
+    model_config: ModelConfig,
+) -> type[engine.CausalLM] | type[engine.Decoder] | type[engine.Classifier]:
+    """The engine root of `model_config`'s checkpoint: scores for a sequence classifier, greedy
+    tokens to generate with, or the hidden rows SGLang pools."""
+    import furiosa_opt_models as engine
+
+    if is_sequence_classifier(cast("PretrainedConfig", model_config.hf_config).architectures or []):
+        return engine.Classifier
+    return engine.CausalLM if model_config.is_generation else engine.Decoder
 
 
 def options(
@@ -101,12 +114,11 @@ def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) ->
     """Refuse under `option` the checkpoint of `model_config` if the engine cannot construct its
     decoder with `loads`, or would load as BF16 what SGLang found quantized. The config alone
     decides, so a refused checkpoint downloads no weight."""
-    import furiosa_opt_engine as engine
     from furiosa_opt_sglang.checkpoint import configured
 
     overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
     try:
-        _ = engine.Decoder.open(
+        _ = root(model_config).from_checkpoint(
             configured(model_config.model_path, model_config.revision, overrides), **loads
         )
     except (NotImplementedError, ValueError) as error:
@@ -150,7 +162,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     from sglang.srt.environ import envs
     from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import checkout, text
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 
@@ -184,22 +196,14 @@ def bind(model_config: ModelConfig, first: int) -> Model:
         quantization=cast("str | None", settings.quantization),
     )
     try:
-        model = engine.Decoder.open(checkpoint.mapped(), **loads)
+        model = root(model_config).from_checkpoint(checkpoint.mapped(), **loads)
     except (NotImplementedError, ValueError) as error:
         raise Refused("model_path", str(error)) from None
-    match model:
-        case engine.Decoder(window=window) if model_config.context_len > window:
-            raise Refused("context_length", f"requires context_length at most {window}")
-        case engine.Decoder(output=engine.decoder.Output.HIDDEN) if model_config.is_generation:
-            raise ValueError("the checkpoint has no output head")
-        case engine.Decoder(output=engine.decoder.Output.TOKENS) if not model_config.is_generation:
-            raise NotImplementedError(
-                "SGLang pools hidden rows, which the calls of a causal model do not return"
-            )
-        case engine.Decoder(output=engine.decoder.Output.SCORES) if model_config.is_generation:
-            raise NotImplementedError("a sequence score head requires SGLang's embedding runner")
-        case _:
-            pass
+    window = model.spec.limits.window
+    if model_config.context_len > window:
+        raise Refused("context_length", f"requires context_length at most {window}")
+    if isinstance(model, engine.Classifier) and model_config.is_generation:
+        raise NotImplementedError("a sequence score head requires SGLang's embedding runner")
     device = engine.Device(engine.Placement.visible(range(first, first + tensor), PES))
     # Only the memory saver releases the weights, so only it keeps the backup they resume from.
     backup = cast("bool", features.enable_memory_saver and features.enable_weights_cpu_backup)

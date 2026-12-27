@@ -1,15 +1,14 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for decoder root
-//! structs and config-derived rotary/paging tables.
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
+//! decoder root structs and config-derived rotary/paging tables.
 
 use std::f32::consts::FRAC_PI_2;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
-use furiosa_opt_kernels::models::decoder::attention::{
-    ForCausalLM, ForSequenceClassification, Geometry, LayerType, Model, llama, qwen3,
-};
+use furiosa_opt_kernels::models::decoder::catalog::{Geometry, Model};
 use furiosa_opt_kernels::models::decoder::{
-    GatheredLogits, HeadNorm, ProjectedHeads, Scaled, form, launch,
+    ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, Over, ProjectedHeads, Scaled,
+    Scheduled, form, llama, qwen3,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::ops::attention::gqa::Cache;
@@ -18,25 +17,24 @@ use furiosa_opt_kernels::ops::rotary::{
     self, Coefficients, Component, PairFrequencies, SplitHalf,
     group::{InputHalf, OutputHalf},
 };
-use furiosa_opt_kernels::tensor::form::nvfp4::W4A16;
 use furiosa_opt_kernels::tensor::mapping::Packets;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_kernels::tensor::parallel::Chip;
+use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 
+use crate::Error;
+use crate::checkpoint::config;
+use crate::checkpoint::config::scaling::Spectrum;
 use crate::checkpoint::quantization::nvfp4_scales;
-use crate::checkpoint::{
-    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
-};
-use crate::config;
-use crate::config::scaling::{Spectra, Spectrum};
-use crate::tensor::{Delta, Source, Storage};
+use crate::checkpoint::{Children, Load, Loader};
+use crate::tensor::{Delta, Lazy, Source};
 
 // ForCausalLM
 
 impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Head, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let targets: &[&str] = match G::TIED_EMBEDDINGS {
             true => &["model.embed_tokens"],
             false => &[],
@@ -57,601 +55,72 @@ impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Hea
                 })?;
                 children
                     .node(model.zip(lm_head))
-                    .map(|(model, lm_head)| Self {
-                        size: PhantomData,
-                        form: PhantomData,
-                        model,
-                        lm_head,
-                    })
+                    .map(|(model, lm_head)| Self::new(model, lm_head))
             })
         })
     }
 }
 
-impl<G: Geometry, Inner: Tree, Head: Tree, P> Tree for ForCausalLM<G, Inner, Head, P> {
-    type In<X: Memory> = ForCausalLM<G, Inner::In<X>, Head::In<X>, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let model = path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))?;
-        let lm_head = path.push("lm_head", |p| {
-            Head::map::<From, To, O>(&from.lm_head, op, p)
-        })?;
-        Ok(ForCausalLM {
-            size: PhantomData,
-            form: PhantomData,
-            model,
-            lm_head,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let model = path.push("model", |p| {
-            Inner::zip::<Base, Patch, Out, O>(&base.model, &patch.model, op, p)
-        })?;
-        let lm_head = path.push("lm_head", |p| {
-            Head::zip::<Base, Patch, Out, O>(&base.lm_head, &patch.lm_head, op, p)
-        })?;
-        Ok(ForCausalLM {
-            size: PhantomData,
-            form: PhantomData,
-            model,
-            lm_head,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("model", |p| {
-            Inner::overwrite::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
-        })?;
-        path.push("lm_head", |p| {
-            Head::overwrite::<Target, Patch, O>(&mut target.lm_head, &patch.lm_head, op, p)
-        })
-    }
+leaves! {
+    [Inner, Head; G: Geometry, P] ForCausalLM<G, Inner, Head, P>;
+    In<X> = ForCausalLM<G, Inner::In<X>, Head::In<X>, P>;
+    ForCausalLM::new { model: Inner, lm_head: Head }
 }
 
-// Model
-
-impl<G: Geometry, Body: Load, Rotary: Load, P> Load for Model<G, Body, Rotary, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let body = children.ask(l.field("body", "", Body::load))?;
-            let rotary_emb = children.ask(l.field("rotary_emb", "rotary_emb", Rotary::load))?;
-            children
-                .node(body.zip(rotary_emb))
-                .map(|(body, rotary_emb)| Self {
-                    size: PhantomData,
-                    form: PhantomData,
-                    body,
-                    rotary_emb,
-                })
-        })
-    }
+parameters! {
+    [Body, Rotary; G: Geometry, P] Model<G, Body, Rotary, P>;
+    In<X> = Model<G, Body::In<X>, Rotary::In<X>, P>;
+    Model::new { body: Body = "", rotary_emb: Rotary }
 }
 
-impl<G: Geometry, Body: Tree, Rotary: Tree, P> Tree for Model<G, Body, Rotary, P> {
-    type In<X: Memory> = Model<G, Body::In<X>, Rotary::In<X>, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let body = path.push("body", |p| Body::map::<From, To, O>(&from.body, op, p))?;
-        let rotary_emb = path.push("rotary_emb", |p| {
-            Rotary::map::<From, To, O>(&from.rotary_emb, op, p)
-        })?;
-        Ok(Model {
-            size: PhantomData,
-            form: PhantomData,
-            body,
-            rotary_emb,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let body = path.push("body", |p| {
-            Body::zip::<Base, Patch, Out, O>(&base.body, &patch.body, op, p)
-        })?;
-        let rotary_emb = path.push("rotary_emb", |p| {
-            Rotary::zip::<Base, Patch, Out, O>(&base.rotary_emb, &patch.rotary_emb, op, p)
-        })?;
-        Ok(Model {
-            size: PhantomData,
-            form: PhantomData,
-            body,
-            rotary_emb,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("body", |p| {
-            Body::overwrite::<Target, Patch, O>(&mut target.body, &patch.body, op, p)
-        })?;
-        path.push("rotary_emb", |p| {
-            Rotary::overwrite::<Target, Patch, O>(&mut target.rotary_emb, &patch.rotary_emb, op, p)
-        })
-    }
+parameters! {
+    [Inner, Score; G: Geometry, P] ForSequenceClassification<G, Inner, Score, P>;
+    In<X> = ForSequenceClassification<G, Inner::In<X>, Score::In<X>, P>;
+    ForSequenceClassification::new { model: Inner, score: Score }
 }
 
-// ForSequenceClassification
-
-impl<G: Geometry, Inner: Load, Score: Load, P> Load
-    for ForSequenceClassification<G, Inner, Score, P>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let model = children.ask(l.field("model", "model", Inner::load))?;
-            let score = children.ask(l.field("score", "score", Score::load))?;
-            children.node(model.zip(score)).map(|(model, score)| Self {
-                size: PhantomData,
-                form: PhantomData,
-                model,
-                score,
-            })
-        })
-    }
+parameters! {
+    [Projection; P] GatheredLogits<Projection, P>;
+    In<X> = GatheredLogits<Projection::In<X>, P>;
+    GatheredLogits::new { projection: Projection = "" }
 }
 
-impl<G: Geometry, Inner: Tree, Score: Tree, P> Tree
-    for ForSequenceClassification<G, Inner, Score, P>
-{
-    type In<X: Memory> = ForSequenceClassification<G, Inner::In<X>, Score::In<X>, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let model = path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))?;
-        let score = path.push("score", |p| Score::map::<From, To, O>(&from.score, op, p))?;
-        Ok(ForSequenceClassification {
-            size: PhantomData,
-            form: PhantomData,
-            model,
-            score,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let model = path.push("model", |p| {
-            Inner::zip::<Base, Patch, Out, O>(&base.model, &patch.model, op, p)
-        })?;
-        let score = path.push("score", |p| {
-            Score::zip::<Base, Patch, Out, O>(&base.score, &patch.score, op, p)
-        })?;
-        Ok(ForSequenceClassification {
-            size: PhantomData,
-            form: PhantomData,
-            model,
-            score,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("model", |p| {
-            Inner::overwrite::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
-        })?;
-        path.push("score", |p| {
-            Score::overwrite::<Target, Patch, O>(&mut target.score, &patch.score, op, p)
-        })
-    }
+parameters! {
+    [Projection; View] ProjectedHeads<Projection, View>;
+    In<X> = ProjectedHeads<Projection::In<X>, View>;
+    ProjectedHeads::new { projection: Projection = "" }
 }
 
-// GatheredLogits
-
-impl<Projection: Load, P> Load for GatheredLogits<Projection, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            l.field("projection", "", Projection::load)
-                .map(|projection| Self {
-                    projection,
-                    placement: PhantomData,
-                })
-        })
-    }
+parameters! {
+    HeadNorm<Heads, Norm> { heads: Heads = "", norm: Norm = "" }
 }
 
-impl<Projection: Tree, P> Tree for GatheredLogits<Projection, P> {
-    type In<X: Memory> = GatheredLogits<Projection::In<X>, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let projection = path.push("projection", |p| {
-            Projection::map::<From, To, O>(&from.projection, op, p)
-        })?;
-        Ok(GatheredLogits {
-            projection,
-            placement: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let projection = path.push("projection", |p| {
-            Projection::zip::<Base, Patch, Out, O>(&base.projection, &patch.projection, op, p)
-        })?;
-        Ok(GatheredLogits {
-            projection,
-            placement: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("projection", |p| {
-            Projection::overwrite::<Target, Patch, O>(
-                &mut target.projection,
-                &patch.projection,
-                op,
-                p,
-            )
-        })
-    }
+parameters! {
+    Scaled<Op> { 0: Op = "" }
 }
 
-// ProjectedHeads
-
-impl<Projection: Load, View> Load for ProjectedHeads<Projection, View> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            l.field("projection", "", Projection::load)
-                .map(|projection| Self {
-                    projection,
-                    view: PhantomData,
-                })
-        })
-    }
+parameters! {
+    Scheduled<Inner> { model: Inner = "" }
 }
 
-impl<Projection: Tree, View> Tree for ProjectedHeads<Projection, View> {
-    type In<X: Memory> = ProjectedHeads<Projection::In<X>, View>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let projection = path.push("projection", |p| {
-            Projection::map::<From, To, O>(&from.projection, op, p)
-        })?;
-        Ok(ProjectedHeads {
-            projection,
-            view: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let projection = path.push("projection", |p| {
-            Projection::zip::<Base, Patch, Out, O>(&base.projection, &patch.projection, op, p)
-        })?;
-        Ok(ProjectedHeads {
-            projection,
-            view: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("projection", |p| {
-            Projection::overwrite::<Target, Patch, O>(
-                &mut target.projection,
-                &patch.projection,
-                op,
-                p,
-            )
-        })
-    }
+parameters! {
+    qwen3::fp8::ForCausalLM<Inner> { model: Inner = "" }
 }
 
-// HeadNorm
-
-impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let heads = children.ask(l.field("heads", "", Heads::load))?;
-            let norm = children.ask(l.field("norm", "", Norm::load))?;
-            children
-                .node(heads.zip(norm))
-                .map(|(heads, norm)| Self { heads, norm })
-        })
-    }
-}
-
-impl<Heads: Tree, Norm: Tree> Tree for HeadNorm<Heads, Norm> {
-    type In<X: Memory> = HeadNorm<Heads::In<X>, Norm::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let heads = path.push("heads", |p| Heads::map::<From, To, O>(&from.heads, op, p))?;
-        let norm = path.push("norm", |p| Norm::map::<From, To, O>(&from.norm, op, p))?;
-        Ok(HeadNorm { heads, norm })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let heads = path.push("heads", |p| {
-            Heads::zip::<Base, Patch, Out, O>(&base.heads, &patch.heads, op, p)
-        })?;
-        let norm = path.push("norm", |p| {
-            Norm::zip::<Base, Patch, Out, O>(&base.norm, &patch.norm, op, p)
-        })?;
-        Ok(HeadNorm { heads, norm })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("heads", |p| {
-            Heads::overwrite::<Target, Patch, O>(&mut target.heads, &patch.heads, op, p)
-        })?;
-        path.push("norm", |p| {
-            Norm::overwrite::<Target, Patch, O>(&mut target.norm, &patch.norm, op, p)
-        })
-    }
-}
-
-// Scaled
-
-impl<Op: Load> Load for Scaled<Op> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| l.field("0", "", Op::load).map(Self))
-    }
-}
-
-impl<Op: Tree> Tree for Scaled<Op> {
-    type In<X: Memory> = Scaled<Op::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("0", |p| Op::map::<From, To, O>(&from.0, op, p))
-            .map(Scaled)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("0", |p| {
-            Op::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, p)
-        })
-        .map(Scaled)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("0", |p| {
-            Op::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
-}
-
-// qwen3::fp8::ForCausalLM
-
-impl<Inner: Load> Load for qwen3::fp8::ForCausalLM<Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            l.field("model", "", Inner::load)
-                .map(|model| Self { model })
-        })
-    }
-}
-
-impl<Inner: Tree> Tree for qwen3::fp8::ForCausalLM<Inner> {
-    type In<X: Memory> = qwen3::fp8::ForCausalLM<Inner::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))
-            .map(|model| qwen3::fp8::ForCausalLM { model })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("model", |p| {
-            Inner::zip::<Base, Patch, Out, O>(&base.model, &patch.model, op, p)
-        })
-        .map(|model| qwen3::fp8::ForCausalLM { model })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("model", |p| {
-            Inner::overwrite::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
-        })
-    }
-}
-
-// launch::Scheduled
-
-impl<Inner: Load> Load for launch::Scheduled<Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            l.field("model", "", Inner::load)
-                .map(|model| Self { model })
-        })
-    }
-}
-
-impl<Inner: Tree> Tree for launch::Scheduled<Inner> {
-    type In<X: Memory> = launch::Scheduled<Inner::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))
-            .map(|model| launch::Scheduled { model })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("model", |p| {
-            Inner::zip::<Base, Patch, Out, O>(&base.model, &patch.model, op, p)
-        })
-        .map(|model| launch::Scheduled { model })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("model", |p| {
-            Inner::overwrite::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
-        })
-    }
-}
-
-// llama::fp8::ForCausalLM
-
-impl<Inner: Load> Load for llama::fp8::ForCausalLM<Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| {
-            l.field("model", "", Inner::load)
-                .map(|model| Self { model })
-        })
-    }
-}
-
-impl<Inner: Tree> Tree for llama::fp8::ForCausalLM<Inner> {
-    type In<X: Memory> = llama::fp8::ForCausalLM<Inner::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("model", |p| Inner::map::<From, To, O>(&from.model, op, p))
-            .map(|model| llama::fp8::ForCausalLM { model })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("model", |p| {
-            Inner::zip::<Base, Patch, Out, O>(&base.model, &patch.model, op, p)
-        })
-        .map(|model| llama::fp8::ForCausalLM { model })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("model", |p| {
-            Inner::overwrite::<Target, Patch, O>(&mut target.model, &patch.model, op, p)
-        })
-    }
+parameters! {
+    llama::fp8::ForCausalLM<Inner> { model: Inner = "" }
 }
 
 // llama::nvfp4::Calibration & ForCausalLM
 
 type Nvfp4Inner<X> = ForCausalLM<
     llama::nvfp4::Size,
-    launch::Over<llama::nvfp4::Size, llama::nvfp4::Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
+    Over<llama::nvfp4::Size, llama::nvfp4::Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
     qwen3::LmHead<llama::nvfp4::Size, X>,
     form::Nvfp4BlockScaled<W4A16>,
 >;
 
-fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::nvfp4::Calibration, LoadError> {
+fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::nvfp4::Calibration, Error> {
     let mut children = Children::default();
     let mut all_ok = true;
     for layer in 0..llama::nvfp4::DEPTH {
@@ -667,7 +136,7 @@ fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::nvfp4::Calibra
 }
 
 impl Load for llama::nvfp4::Calibration {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| match l.is_optional() {
             true => l.optional(validate_calibration).map(|_| Self),
             false => validate_calibration(l),
@@ -675,41 +144,15 @@ impl Load for llama::nvfp4::Calibration {
     }
 }
 
-impl Tree for llama::nvfp4::Calibration {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
+leaves! {
+    llama::nvfp4::Calibration => Self,
 }
 
 impl<X: Memory> Load for llama::nvfp4::ForCausalLM<X>
 where
     Nvfp4Inner<X>: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let model = children.ask(l.field("model", "", Nvfp4Inner::<X>::load))?;
@@ -722,66 +165,10 @@ where
     }
 }
 
-impl Tree for llama::nvfp4::ForCausalLM<Hbm> {
-    type In<X: Memory> = llama::nvfp4::ForCausalLM<X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let model = path.push("model", |p| {
-            <Nvfp4Inner<Hbm> as Tree>::map::<From, To, O>(&from.model, op, p)
-        })?;
-        let calibration = path.push("calibration", |p| {
-            llama::nvfp4::Calibration::map::<From, To, O>(&from.calibration, op, p)
-        })?;
-        Ok(llama::nvfp4::ForCausalLM { model, calibration })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let model = path.push("model", |p| {
-            <Nvfp4Inner<Hbm> as Tree>::zip::<Base, Patch, Out, O>(&base.model, &patch.model, op, p)
-        })?;
-        let calibration = path.push("calibration", |p| {
-            llama::nvfp4::Calibration::zip::<Base, Patch, Out, O>(
-                &base.calibration,
-                &patch.calibration,
-                op,
-                p,
-            )
-        })?;
-        Ok(llama::nvfp4::ForCausalLM { model, calibration })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("model", |p| {
-            <Nvfp4Inner<Hbm> as Tree>::overwrite::<Target, Patch, O>(
-                &mut target.model,
-                &patch.model,
-                op,
-                p,
-            )
-        })?;
-        path.push("calibration", |p| {
-            llama::nvfp4::Calibration::overwrite::<Target, Patch, O>(
-                &mut target.calibration,
-                &patch.calibration,
-                op,
-                p,
-            )
-        })
-    }
+leaves! {
+    [] llama::nvfp4::ForCausalLM<Hbm>;
+    In<X> = llama::nvfp4::ForCausalLM<X>;
+    { model: Nvfp4Inner<Hbm>, calibration: llama::nvfp4::Calibration }
 }
 
 // Config-derived SplitHalf rotary table
@@ -792,7 +179,7 @@ impl<Head: AxisName, Position: AxisName> Load
         Source<bf16, Chip, m![Position, { Symbol<rotary::Row<Head>> }, OutputHalf, InputHalf]>,
     >
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let spectrum: Spectrum =
                 config::parse(l.source().config()).map_err(config::refusal_load)?;
@@ -831,7 +218,7 @@ impl<Head: AxisName, Position: AxisName> Load
         >,
     >
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| {
             Ok(Self {
                 frequency: None,
@@ -843,46 +230,20 @@ impl<Head: AxisName, Position: AxisName> Load
 
 // Config-derived key_value::Paging constants
 
-fn paging_spectrum<Head: AxisName, Rotated: AxisName, Layer: LayerType>(
+fn paging_spectrum<Head: AxisName, Rotated: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<(PairFrequencies<Rotated>, usize), LoadError> {
+) -> Result<(PairFrequencies<Rotated>, usize), Error> {
     #[derive(Deserialize)]
     struct Trained {
         max_position_embeddings: NonZeroUsize,
     }
-    let (spectrum, trained) = match Layer::NAME {
-        None => {
-            let document = loader.source().config();
-            let spectrum: Spectrum = config::parse(document).map_err(config::refusal_load)?;
-            let trained: Trained = config::parse(document).map_err(config::refusal_load)?;
-            (spectrum, trained.max_position_embeddings)
-        }
-        Some(layer) => {
-            let (_, spectra) = loader.config_value("rope_parameters")?;
-            let spectra = serde_json::json!({ "rope_parameters": spectra });
-            let spectrum = config::parse::<Spectra>(&spectra)
-                .map_err(config::refusal_load)?
-                .of(layer)
-                .map_err(config::refusal_load)?
-                .ok_or_else(|| LoadError::Unsupported {
-                    name: "config.json:rope_parameters".into(),
-                    reason: format!("layer type {layer:?} has no rotary spectrum"),
-                })?;
-            let key = match layer {
-                "sliding_attention" => "sliding_window",
-                _ => "max_position_embeddings",
-            };
-            let (_, trained) = loader.config_value(key)?;
-            (
-                spectrum,
-                config::parse(trained).map_err(config::refusal_load)?,
-            )
-        }
-    };
+    let document = loader.source().config();
+    let spectrum: Spectrum = config::parse(document).map_err(config::refusal_load)?;
+    let trained: Trained = config::parse(document).map_err(config::refusal_load)?;
     let frequencies = spectrum
         .bind::<Head, Rotated>()
         .map_err(config::refusal_load)?;
-    let positions = spectrum.context(trained);
+    let positions = spectrum.context(trained.max_position_embeddings);
     Ok((frequencies, positions))
 }
 
@@ -917,16 +278,15 @@ impl<
     D,
     Chips: M + 'static,
     Rotated: AxisName,
-    Layer: LayerType,
-> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Storage, Chips, Rotated, Layer>
+> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Lazy, Chips, Rotated>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         const { assert!(Rotated::SIZE > 0 && Rotated::SIZE.is_multiple_of(16)) };
         loader.strict(|l| {
-            let (frequencies, positions) = paging_spectrum::<Head, Rotated, Layer>(l)?;
+            let (frequencies, positions) = paging_spectrum::<Head, Rotated>(l)?;
             let window = positions.min(Windows::SIZE * Cache::SIZE);
             if window == 0 || window >= 1 << 24 {
-                return Err(LoadError::InvalidData {
+                return Err(Error::InvalidData {
                     name: l.path(),
                     reason: format!("{positions} positions are no paged context extent"),
                 });
@@ -1039,10 +399,9 @@ impl<
     D,
     Chips: M + 'static,
     Rotated: AxisName,
-    Layer,
-> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Delta, Chips, Rotated, Layer>
+> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Delta, Chips, Rotated>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| {
             Ok(Self {
                 frequencies: None,
@@ -1069,330 +428,22 @@ impl<
     }
 }
 
-impl<
-    Heads: AxisName,
-    Head: AxisName,
-    Rows: AxisName,
-    Windows: AxisName,
-    D,
-    Chips: M + 'static,
-    Rotated: AxisName,
-    Layer,
-> Tree for key_value::Paging<Heads, Head, Rows, Windows, D, Hbm, Chips, Rotated, Layer>
-{
-    type In<X: Memory> = key_value::Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let coefficients = path.push("coefficients", |p| {
-            let low = p.push("low", |p| {
-                let phase = p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::map::<From, To, O>(
-                        &from.coefficients.low.phase,
-                        op,
-                        p,
-                    )
-                })?;
-                let sign = p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::map::<From, To, O>(
-                        &from.coefficients.low.sign,
-                        op,
-                        p,
-                    )
-                })?;
-                Ok::<_, LoadError>(Component { phase, sign })
-            })?;
-            let high = p.push("high", |p| {
-                let phase = p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::map::<From, To, O>(
-                        &from.coefficients.high.phase,
-                        op,
-                        p,
-                    )
-                })?;
-                let sign = p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::map::<From, To, O>(
-                        &from.coefficients.high.sign,
-                        op,
-                        p,
-                    )
-                })?;
-                Ok::<_, LoadError>(Component { phase, sign })
-            })?;
-            let amplitude = p.push("amplitude", |p| {
-                <HbmTensor<f32, Chips, m![Rotated]> as Tree>::map::<From, To, O>(
-                    &from.coefficients.amplitude,
-                    op,
-                    p,
-                )
-            })?;
-            Ok::<_, LoadError>(Coefficients {
-                low,
-                high,
-                amplitude,
-                shape: PhantomData,
-            })
-        })?;
-        let frequencies = path.push("frequencies", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Rotated]> as Tree>::map::<From, To, O>(
-                &from.frequencies,
-                op,
-                p,
-            )
-        })?;
-        let window = path.push("window", |p| {
-            <HbmTensor<i32, Chips, m![1]> as Tree>::map::<From, To, O>(&from.window, op, p)
-        })?;
-        let starts = path.push("starts", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::map::<From, To, O>(
-                &from.starts,
-                op,
-                p,
-            )
-        })?;
-        let rows = path.push("rows", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::map::<From, To, O>(
-                &from.rows, op, p,
-            )
-        })?;
-        let zeros = path.push("zeros", |p| {
-            <HbmTensor<i32, Chips, m![Rows]> as Tree>::map::<From, To, O>(&from.zeros, op, p)
-        })?;
-        let slots = path.push("slots", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Cache]> as Tree>::map::<From, To, O>(&from.slots, op, p)
-        })?;
-        Ok(key_value::Paging {
-            frequencies,
-            coefficients,
-            window,
-            starts,
-            rows,
-            zeros,
-            slots,
-            shape: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let coefficients = path.push("coefficients", |p| {
-            let low = p.push("low", |p| {
-                let phase = p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
-                        &base.coefficients.low.phase,
-                        &patch.coefficients.low.phase,
-                        op,
-                        p,
-                    )
-                })?;
-                let sign = p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
-                        &base.coefficients.low.sign,
-                        &patch.coefficients.low.sign,
-                        op,
-                        p,
-                    )
-                })?;
-                Ok::<_, LoadError>(Component { phase, sign })
-            })?;
-            let high = p.push("high", |p| {
-                let phase = p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
-                        &base.coefficients.high.phase,
-                        &patch.coefficients.high.phase,
-                        op,
-                        p,
-                    )
-                })?;
-                let sign = p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
-                        &base.coefficients.high.sign,
-                        &patch.coefficients.high.sign,
-                        op,
-                        p,
-                    )
-                })?;
-                Ok::<_, LoadError>(Component { phase, sign })
-            })?;
-            let amplitude = p.push("amplitude", |p| {
-                <HbmTensor<f32, Chips, m![Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
-                    &base.coefficients.amplitude,
-                    &patch.coefficients.amplitude,
-                    op,
-                    p,
-                )
-            })?;
-            Ok::<_, LoadError>(Coefficients {
-                low,
-                high,
-                amplitude,
-                shape: PhantomData,
-            })
-        })?;
-        let frequencies = path.push("frequencies", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.frequencies,
-                &patch.frequencies,
-                op,
-                p,
-            )
-        })?;
-        let window = path.push("window", |p| {
-            <HbmTensor<i32, Chips, m![1]> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.window,
-                &patch.window,
-                op,
-                p,
-            )
-        })?;
-        let starts = path.push("starts", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::zip::<
-                Base,
-                Patch,
-                Out,
-                O,
-            >(&base.starts, &patch.starts, op, p)
-        })?;
-        let rows = path.push("rows", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::zip::<
-                Base,
-                Patch,
-                Out,
-                O,
-            >(&base.rows, &patch.rows, op, p)
-        })?;
-        let zeros = path.push("zeros", |p| {
-            <HbmTensor<i32, Chips, m![Rows]> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.zeros,
-                &patch.zeros,
-                op,
-                p,
-            )
-        })?;
-        let slots = path.push("slots", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Cache]> as Tree>::zip::<Base, Patch, Out, O>(
-                &base.slots,
-                &patch.slots,
-                op,
-                p,
-            )
-        })?;
-        Ok(key_value::Paging {
-            frequencies,
-            coefficients,
-            window,
-            starts,
-            rows,
-            zeros,
-            slots,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("coefficients", |p| {
-            p.push("low", |p| {
-                p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::overwrite::<Target, Patch, O>(
-                        &mut target.coefficients.low.phase,
-                        &patch.coefficients.low.phase,
-                        op,
-                        p,
-                    )
-                })?;
-                p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::overwrite::<Target, Patch, O>(
-                        &mut target.coefficients.low.sign,
-                        &patch.coefficients.low.sign,
-                        op,
-                        p,
-                    )
-                })
-            })?;
-            p.push("high", |p| {
-                p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::overwrite::<Target, Patch, O>(
-                        &mut target.coefficients.high.phase,
-                        &patch.coefficients.high.phase,
-                        op,
-                        p,
-                    )
-                })?;
-                p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::overwrite::<Target, Patch, O>(
-                        &mut target.coefficients.high.sign,
-                        &patch.coefficients.high.sign,
-                        op,
-                        p,
-                    )
-                })
-            })?;
-            p.push("amplitude", |p| {
-                <HbmTensor<f32, Chips, m![Rotated]> as Tree>::overwrite::<Target, Patch, O>(
-                    &mut target.coefficients.amplitude,
-                    &patch.coefficients.amplitude,
-                    op,
-                    p,
-                )
-            })
-        })?;
-        path.push("frequencies", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Rotated]> as Tree>::overwrite::<Target, Patch, O>(
-                &mut target.frequencies,
-                &patch.frequencies,
-                op,
-                p,
-            )
-        })?;
-        path.push("window", |p| {
-            <HbmTensor<i32, Chips, m![1]> as Tree>::overwrite::<Target, Patch, O>(
-                &mut target.window,
-                &patch.window,
-                op,
-                p,
-            )
-        })?;
-        path.push("starts", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::overwrite::<
-                Target,
-                Patch,
-                O,
-            >(&mut target.starts, &patch.starts, op, p)
-        })?;
-        path.push("rows", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::overwrite::<
-                Target,
-                Patch,
-                O,
-            >(&mut target.rows, &patch.rows, op, p)
-        })?;
-        path.push("zeros", |p| {
-            <HbmTensor<i32, Chips, m![Rows]> as Tree>::overwrite::<Target, Patch, O>(
-                &mut target.zeros,
-                &patch.zeros,
-                op,
-                p,
-            )
-        })?;
-        path.push("slots", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Cache]> as Tree>::overwrite::<Target, Patch, O>(
-                &mut target.slots,
-                &patch.slots,
-                op,
-                p,
-            )
-        })
+leaves! {
+    [
+        ;
+        Heads: AxisName, Head: AxisName, Rows: AxisName, Windows: AxisName, D, Chips: M + 'static,
+        Rotated: AxisName,
+    ]
+    key_value::Paging<Heads, Head, Rows, Windows, D, Hbm, Chips, Rotated>;
+    In<X> = key_value::Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated>;
+    {
+        coefficients: Coefficients<Rotated, Chips, HbmTensor<f32, Chips, m![Rotated]>>,
+        frequencies: HbmTensor<f32, Chips, m![Rows, Rotated]>,
+        window: HbmTensor<i32, Chips, m![1]>,
+        starts: HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]>,
+        rows: HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]>,
+        zeros: HbmTensor<i32, Chips, m![Rows]>,
+        slots: HbmTensor<f32, Chips, m![Rows, Cache]>;
+        shape: PhantomData,
     }
 }

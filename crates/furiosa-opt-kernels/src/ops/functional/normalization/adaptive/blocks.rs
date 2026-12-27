@@ -6,13 +6,8 @@
 //!   a slice's rows, so a pass reads each operand vector for all of them in a row.
 //! - A span's strips before its first whole block and after its last run as strips.
 
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
-use super::rows::Narrow;
-use super::rows::Wide;
+use super::Run;
+use super::rows::{Narrow, Wide};
 use crate::Module;
 use crate::ops::functional::index::packed::{Group, Join, Packed, Rows, Table};
 use crate::ops::functional::normalization::rms_norm::share;
@@ -20,7 +15,9 @@ use crate::ops::method::{Direct, Main, Sub};
 use crate::ops::primitives::{
     Along, Contramap, Everywhere, Fold, Interleave, Map, Monoid, Packets, ZipWith,
 };
-use crate::specialize::diffusion::Run;
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 /// Rows of a block of packed rows: 512 when the rows come in whole 512-row blocks, else 256.
 #[derive(Clone, Debug)]

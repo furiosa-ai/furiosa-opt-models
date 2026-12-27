@@ -8,20 +8,20 @@
 //! return FP32 results.
 
 use super::Placement;
-use crate::Named;
 use crate::modules::diffusion;
+use crate::modules::generic::Named;
 use crate::ops::functional::linear::{Linear, modulation, split};
 use crate::ops::functional::normalization::adaptive;
-use crate::tensor::form::split::{Sides, Stacked};
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Parallelism;
+use crate::tensor::quant::split::{Sides, Stacked};
 use furiosa_opt_std::prelude::*;
 
 /// The transformer's input weights, with generic children so each tree can retain prepared host
 /// storage and lend the same HBM weights for execution. Children remain individually callable.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct Embeddings<
     Text = self::Text,
     Video = Input<Patch>,

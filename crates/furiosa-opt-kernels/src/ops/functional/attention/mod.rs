@@ -2,18 +2,19 @@
 
 use crate::Module;
 use crate::ops::functional::linear;
-use crate::specialize::attention::{Flash, Strategy};
+use crate::tensor::axis::{Single, Tile};
 use crate::tensor::cache::KeyValue;
+use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
-use crate::tensor::{
-    axis::{Single, Tile},
-    mapping::Rows as Layout,
-    parallel::Chip,
-};
 use furiosa_opt_std::prelude::*;
 pub use mask::Causal;
 pub use split::{Packed, Split};
 use std::marker::PhantomData;
+#[cfg(test)]
+pub(crate) use strategy::HISTORY_WAVES;
+pub(crate) use strategy::{DECODES, INPUTS, SLOTS, WAVES};
+pub use strategy::{Flash, Strategy};
 
 pub mod flash;
 pub mod full;
@@ -27,6 +28,7 @@ mod softmax {
     pub(super) mod merge;
 }
 mod split;
+mod strategy;
 
 /// Scaled dot-product attention `softmax(scale * QK^T) V` over the keys each query sees, query
 /// heads grouped over key/value heads, a decode's history attended as `STRATEGY` says.

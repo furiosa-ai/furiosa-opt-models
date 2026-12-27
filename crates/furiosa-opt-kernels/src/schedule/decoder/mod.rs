@@ -26,45 +26,44 @@
 //!   its last history is in flight. A form whose leaves land nothing ahead takes the same steps,
 //!   doing nothing in them.
 
-use crate::Begin;
 use crate::Module;
-use crate::models::decoder::attention::qwen3::{self, LmHead, QueryHeads};
-use crate::models::decoder::attention::{
+use crate::models::decoder::catalog::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, Qwen2Layer,
 };
-use crate::models::decoder::launch;
-use crate::models::decoder::{Form, SliceForm};
+use crate::models::decoder::qwen3::{self, LmHead, QueryHeads};
+use crate::models::decoder::{self, Decode, Form, HeadMajorForm, SliceForm};
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
 use crate::modules::transformer::PreNorm;
 use crate::ops::functional::attention::full::paged::Retained;
 use crate::ops::functional::embedding;
-use crate::ops::functional::index::{gather::Gather, scatter::Scatter};
+use crate::ops::functional::index::gather::Gather;
+use crate::ops::functional::index::scatter::Scatter;
 use crate::ops::functional::linear::query::group::{Group, TilePair, Tiles};
 use crate::ops::functional::linear::query::launch::{Launch, Next, Normalized};
 use crate::ops::functional::linear::query::{self, Tile};
 use crate::ops::functional::normalization::span::{Owned, Span, Stage, Tiled};
 use crate::ops::functional::normalization::{Blocked, RmsNorm};
-use crate::ops::functional::pointwise::{SwiGlu, add::Add};
+use crate::ops::functional::pointwise::SwiGlu;
+use crate::ops::functional::pointwise::add::Add;
 use crate::ops::functional::rotary::group::{self, ToDm};
 use crate::ops::functional::rotary::{Rotary, Row, SplitHalf};
 use crate::ops::functional::swiglu::{self, Mlp};
-use crate::specialize::attention::Decode;
-use crate::tensor::axis;
+use crate::schedule::Begin;
 use crate::tensor::cache::{self, Blocks};
-use crate::tensor::form::Weight;
 use crate::tensor::live::{Fill, Live, Spill};
 use crate::tensor::memory::{Hbm, Layered, StackedTensor};
 use crate::tensor::parallel::Chip;
+use crate::tensor::{Weight, axis};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// The work between two attentions on one row tile: the end of `A`, then the start of `B`.
-pub struct Tokenwise<A, B>(pub A, pub B);
+struct Tokenwise<A, B>(A, B);
 
 /// A decoder run by its family's loops over its layers and its row tiles.
-pub struct Decoder<M>(pub M);
+struct Decoder<M>(M);
 
 /// The catalog's layer of the size `Z` whose projections hold form `P`: a [`Layer`] of the
 /// form's leaves.
@@ -84,10 +83,10 @@ type Layer<Z, Q, K, V, QN, KN, A, O, G, D> = Qwen2Layer<
     Add,
 >;
 /// The catalog layer's output projection in form `P`.
-type OutputProjection<P, Z> = <P as Form>::Output<<Z as Geometry>::Queries, Width<Z>, Hbm>;
+type OutputProjection<P, Z> = <P as HeadMajorForm>::Output<<Z as Geometry>::Queries, Width<Z>, Hbm>;
 /// The catalog layer's down projection in form `P`.
-type DownProjection<P, Z> = <P as Form>::Down<Width<Z>, Intermediate<Z>, Hbm>;
-type Capacity<Z> = launch::Capacity<Z>;
+type DownProjection<P, Z> = <P as HeadMajorForm>::Down<Width<Z>, Intermediate<Z>, Hbm>;
+type Capacity<Z> = decoder::Capacity<Z>;
 type Reach<Z> = <Z as Decode>::Reach;
 type Width<Z> = <Z as Geometry>::Hidden;
 type Intermediate<Z> = <Z as Geometry>::Intermediate;
@@ -107,17 +106,17 @@ type Gain<Z> = <Stage as Module<&'static Norm<Z>>>::Output;
 /// A launch's call as its layers read it: the context its rotary table prepares and its token IDs.
 type Launched<'c, 'a, Z> = Call<
     'c,
-    launch::Context<
+    decoder::Context<
         'a,
         Capacity<Z>,
         Reach<Z>,
         <Z as Decode>::Sequences,
         <Z as Decode>::Slots,
         Groups<Z>,
-        launch::Waves<Z>,
+        decoder::Waves<Z>,
         <Z as Decode>::Windows,
     >,
-    launch::Ids<Z>,
+    decoder::Ids<Z>,
 >;
 /// A row tile of a launch, as the work between two attentions passes it on.
 type RowTile<Z> = Live<Owned<Width<Z>, Span>, Capacity<Z>>;
@@ -138,14 +137,14 @@ type Projecting<'o, 'r, Z, L> = (&'o mut L, Live<&'r QueryRows<Z>, Capacity<Z>>)
 
 /// What a layer's start stores of a launch's tiles: their rows, which its end reads after the
 /// attention, and their queries, keys and values, which the attention reads.
-pub struct Stored<Z: Geometry + Decode> {
+struct Stored<Z: Geometry + Decode> {
     rows: Rows<Z>,
     queries: QueryRows<Z>,
     retained: (KeyRows<Z>, KeyRows<Z>),
 }
 
 /// The rows a layer's attention attends of a launch.
-pub struct Attended<Z: Geometry + Decode>(QueryRows<Z>);
+struct Attended<Z: Geometry + Decode>(QueryRows<Z>);
 
 /// A tile of a layer's attention output: the attended rows and the output projection over them,
 /// `L` as its form lands it.
@@ -816,9 +815,9 @@ impl<
     DF,
 >
     Module<(
-        &'i mut launch::Input<'a, Z>,
-        launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH]>>,
-    )> for Decoder<&'m launch::Base<Z, P>>
+        &'i mut decoder::Input<'a, Z>,
+        decoder::Body<'s, Z, decoder::Stack<'b, [decoder::Layer<T>; DEPTH]>>,
+    )> for Decoder<&'m decoder::Base<Z, P>>
 where
     Z: Geometry<
             KvHeads = KvHeads,
@@ -850,8 +849,8 @@ where
         &self,
         device: &mut Device,
         (input, body): (
-            &'i mut launch::Input<'a, Z>,
-            launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH]>>,
+            &'i mut decoder::Input<'a, Z>,
+            decoder::Body<'s, Z, decoder::Stack<'b, [decoder::Layer<T>; DEPTH]>>,
         ),
     ) -> Self::Output {
         let model = self.0;
@@ -983,18 +982,18 @@ type Loops<'a, Z> = (Rows<Z>, &'a Selected<Capacity<Z>>);
 /// A launch of the catalog's causal model: its base model's loops, then the selected rows' greedy
 /// tokens.
 impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L>
-    Module<(&'i mut launch::Input<'a, Z>, launch::State<'s, Z, L>)>
-    for ForCausalLM<Z, launch::Over<Z, B, P>, LmHead<Z, Hbm>, P>
+    Module<(&'i mut decoder::Input<'a, Z>, decoder::State<'s, Z, L>)>
+    for ForCausalLM<Z, decoder::Over<Z, B, P>, LmHead<Z, Hbm>, P>
 where
-    for<'m> Decoder<&'m launch::Over<Z, B, P>>:
-        Module<(&'i mut launch::Input<'a, Z>, launch::Body<'s, Z, L>), Output = Loops<'a, Z>>,
+    for<'m> Decoder<&'m decoder::Over<Z, B, P>>:
+        Module<(&'i mut decoder::Input<'a, Z>, decoder::Body<'s, Z, L>), Output = Loops<'a, Z>>,
 {
     type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, state): (&'i mut launch::Input<'a, Z>, launch::State<'s, Z, L>),
+        (input, state): (&'i mut decoder::Input<'a, Z>, decoder::State<'s, Z, L>),
     ) {
         let (body, tokens) = state;
         let (head, selected) = Decoder(&self.model).forward(&mut *device, (input, body));
@@ -1005,12 +1004,12 @@ where
 /// A launch of the catalog's base model: its loops, then the selected rows' hidden values.
 impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L>
     Module<(
-        &'i mut launch::Input<'a, Z>,
-        launch::State<'s, Z, L, launch::Values<Z>>,
-    )> for launch::Over<Z, B, P>
+        &'i mut decoder::Input<'a, Z>,
+        decoder::State<'s, Z, L, decoder::Values<Z>>,
+    )> for decoder::Over<Z, B, P>
 where
     for<'m> Decoder<&'m Self>:
-        Module<(&'i mut launch::Input<'a, Z>, launch::Body<'s, Z, L>), Output = Loops<'a, Z>>,
+        Module<(&'i mut decoder::Input<'a, Z>, decoder::Body<'s, Z, L>), Output = Loops<'a, Z>>,
 {
     type Output = ();
 
@@ -1018,8 +1017,8 @@ where
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut launch::Input<'a, Z>,
-            launch::State<'s, Z, L, launch::Values<Z>>,
+            &'i mut decoder::Input<'a, Z>,
+            decoder::State<'s, Z, L, decoder::Values<Z>>,
         ),
     ) {
         let (body, rows) = state;
@@ -1032,12 +1031,12 @@ where
 /// scores.
 impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L>
     Module<(
-        &'i mut launch::Input<'a, Z>,
-        launch::State<'s, Z, L, launch::Scores<Z>>,
-    )> for ForSequenceClassification<Z, launch::Over<Z, B, P>, Classifier<Width<Z>>, P>
+        &'i mut decoder::Input<'a, Z>,
+        decoder::State<'s, Z, L, decoder::Scores<Z>>,
+    )> for ForSequenceClassification<Z, decoder::Over<Z, B, P>, Classifier<Width<Z>>, P>
 where
-    for<'m> Decoder<&'m launch::Over<Z, B, P>>:
-        Module<(&'i mut launch::Input<'a, Z>, launch::Body<'s, Z, L>), Output = Loops<'a, Z>>,
+    for<'m> Decoder<&'m decoder::Over<Z, B, P>>:
+        Module<(&'i mut decoder::Input<'a, Z>, decoder::Body<'s, Z, L>), Output = Loops<'a, Z>>,
 {
     type Output = ();
 
@@ -1045,8 +1044,8 @@ where
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut launch::Input<'a, Z>,
-            launch::State<'s, Z, L, launch::Scores<Z>>,
+            &'i mut decoder::Input<'a, Z>,
+            decoder::State<'s, Z, L, decoder::Scores<Z>>,
         ),
     ) {
         let (body, scores) = state;
@@ -1058,8 +1057,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::decoder::attention::llama;
     use crate::models::decoder::form::{Affine, ChannelScaled};
+    use crate::models::decoder::llama;
 
     /// Each catalog root, of every size and projection form a registry row serves, runs by the
     /// decoder family's one loop on its launch's input and the state ending in the place its head
@@ -1069,31 +1068,36 @@ mod tests {
         fn runs<R, Z: Geometry + Decode, O>()
         where
             for<'i, 'a, 's, 'b> R: Module<(
-                &'i mut launch::Input<'a, Z>,
-                launch::State<'s, Z, launch::Stack<'b, <Z as Geometry>::Layers<launch::Layer>>, O>,
+                &'i mut decoder::Input<'a, Z>,
+                decoder::State<
+                    's,
+                    Z,
+                    decoder::Stack<'b, <Z as Geometry>::Layers<decoder::Layer>>,
+                    O,
+                >,
             )>,
         {
         }
         type Q<const N: &'static str> = qwen3::Size<N>;
-        runs::<launch::Model<Q<"0.6B">, Affine>, Q<"0.6B">, launch::Tokens<Q<"0.6B">>>();
-        runs::<launch::Base<Q<"0.6B">, Affine>, Q<"0.6B">, launch::Values<Q<"0.6B">>>();
-        runs::<launch::Classifier<Q<"0.6B">, Affine>, Q<"0.6B">, launch::Scores<Q<"0.6B">>>();
-        runs::<launch::Model<Q<"1.7B">, Affine>, Q<"1.7B">, launch::Tokens<Q<"1.7B">>>();
-        runs::<launch::Base<Q<"1.7B">, Affine>, Q<"1.7B">, launch::Values<Q<"1.7B">>>();
-        runs::<launch::Classifier<Q<"1.7B">, Affine>, Q<"1.7B">, launch::Scores<Q<"1.7B">>>();
-        runs::<launch::Model<Q<"4B">, Affine>, Q<"4B">, launch::Tokens<Q<"4B">>>();
-        runs::<launch::Base<Q<"4B">, Affine>, Q<"4B">, launch::Values<Q<"4B">>>();
-        runs::<launch::Classifier<Q<"4B">, Affine>, Q<"4B">, launch::Scores<Q<"4B">>>();
-        runs::<launch::Model<Q<"8B">, Affine>, Q<"8B">, launch::Tokens<Q<"8B">>>();
-        runs::<launch::Base<Q<"8B">, Affine>, Q<"8B">, launch::Values<Q<"8B">>>();
-        runs::<launch::Classifier<Q<"8B">, Affine>, Q<"8B">, launch::Scores<Q<"8B">>>();
-        runs::<launch::Model<Q<"0.6B">, ChannelScaled>, Q<"0.6B">, launch::Tokens<Q<"0.6B">>>();
-        runs::<launch::Model<Q<"1.7B">, ChannelScaled>, Q<"1.7B">, launch::Tokens<Q<"1.7B">>>();
-        runs::<launch::Model<Q<"4B">, ChannelScaled>, Q<"4B">, launch::Tokens<Q<"4B">>>();
-        runs::<qwen3::fp8::ForCausalLM, Q<"8B">, launch::Tokens<Q<"8B">>>();
+        runs::<decoder::Model<Q<"0.6B">, Affine>, Q<"0.6B">, decoder::Tokens<Q<"0.6B">>>();
+        runs::<decoder::Base<Q<"0.6B">, Affine>, Q<"0.6B">, decoder::Values<Q<"0.6B">>>();
+        runs::<decoder::Classifier<Q<"0.6B">, Affine>, Q<"0.6B">, decoder::Scores<Q<"0.6B">>>();
+        runs::<decoder::Model<Q<"1.7B">, Affine>, Q<"1.7B">, decoder::Tokens<Q<"1.7B">>>();
+        runs::<decoder::Base<Q<"1.7B">, Affine>, Q<"1.7B">, decoder::Values<Q<"1.7B">>>();
+        runs::<decoder::Classifier<Q<"1.7B">, Affine>, Q<"1.7B">, decoder::Scores<Q<"1.7B">>>();
+        runs::<decoder::Model<Q<"4B">, Affine>, Q<"4B">, decoder::Tokens<Q<"4B">>>();
+        runs::<decoder::Base<Q<"4B">, Affine>, Q<"4B">, decoder::Values<Q<"4B">>>();
+        runs::<decoder::Classifier<Q<"4B">, Affine>, Q<"4B">, decoder::Scores<Q<"4B">>>();
+        runs::<decoder::Model<Q<"8B">, Affine>, Q<"8B">, decoder::Tokens<Q<"8B">>>();
+        runs::<decoder::Base<Q<"8B">, Affine>, Q<"8B">, decoder::Values<Q<"8B">>>();
+        runs::<decoder::Classifier<Q<"8B">, Affine>, Q<"8B">, decoder::Scores<Q<"8B">>>();
+        runs::<decoder::Model<Q<"0.6B">, ChannelScaled>, Q<"0.6B">, decoder::Tokens<Q<"0.6B">>>();
+        runs::<decoder::Model<Q<"1.7B">, ChannelScaled>, Q<"1.7B">, decoder::Tokens<Q<"1.7B">>>();
+        runs::<decoder::Model<Q<"4B">, ChannelScaled>, Q<"4B">, decoder::Tokens<Q<"4B">>>();
+        runs::<qwen3::fp8::ForCausalLM, Q<"8B">, decoder::Tokens<Q<"8B">>>();
         type Llama = llama::Size<"8B">;
-        runs::<launch::Model<Llama, Affine>, Llama, launch::Tokens<Llama>>();
+        runs::<decoder::Model<Llama, Affine>, Llama, decoder::Tokens<Llama>>();
         type Mistral = llama::Size<"Mistral-7B">;
-        runs::<launch::Model<Mistral, Affine>, Mistral, launch::Tokens<Mistral>>();
+        runs::<decoder::Model<Mistral, Affine>, Mistral, decoder::Tokens<Mistral>>();
     }
 }

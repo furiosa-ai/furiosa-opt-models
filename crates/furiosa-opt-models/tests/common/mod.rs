@@ -1,5 +1,4 @@
-//! What the engine's tests share: the published checkpoints they read, the size a load chooses, and
-//! how a size refuses another size's config.
+//! What the engine's tests share: the published checkpoints they read and the size a load chooses.
 //!
 //! - A published checkpoint is a folder of a Hugging Face hub repository at a pinned commit, its
 //!   config and its safetensors headers, fetched once into the hub's cache.
@@ -14,12 +13,12 @@
     reason = "each test file compiles this module and calls what it reads"
 )]
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use furiosa_opt_models::config::Family;
-use furiosa_opt_models::{Checkpoint, Decoder, LoadError, Storage, decoder};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, decoder, host};
+use safetensors::tensor::Metadata;
 use serde_json::Value;
 
 /// The weights of a model folder stored whole, and the index of weights stored in shards, as
@@ -50,28 +49,25 @@ impl Published {
         Self { folder, ..self }
     }
 
-    /// The folder's config.
-    pub fn config(&self) -> serde_json::Value {
-        let path = self.cached("config.json", || self.get("config.json", None));
-        Checkpoint::parse_config(&std::fs::read(path).unwrap()).unwrap()
-    }
-
     /// The folder's checkpoint of its config alone, holding no tensor: what a choice of model reads.
     pub fn checkpoint(&self) -> Checkpoint {
-        let empty = tempfile::tempdir().unwrap();
-        Checkpoint::new(empty.path(), Some(self.config())).unwrap()
+        let path = self.cached("config.json", || self.get("config.json", None));
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::copy(path, folder.path().join("config.json")).unwrap();
+        Checkpoint::from_dir(folder.path()).unwrap()
     }
 
-    /// The folder's checkpoint without values: its config, and the name, dtype and shape of every
-    /// tensor of the files its index names, else of its `model.safetensors`, read from the headers.
+    /// The folder's checkpoint with zeros for values: its config, and the name, dtype and shape of
+    /// every tensor of the files its index names, else of its `model.safetensors`, read from the
+    /// headers. A choice of model reads no value, so the zeros' pages stay untouched.
     pub fn declared(&self) -> Checkpoint {
-        self.cached("config.json", || self.get("config.json", None));
+        let mut checkpoint = self.checkpoint();
         let cached = |file| self.directory().join(file).exists();
         if !cached(INDEX) && !cached(WEIGHTS) {
             match self.get(INDEX, None) {
                 // The index is stored last: a cached one means every file it names is cached.
                 Some(index) => {
-                    let document = Checkpoint::parse_config(&index).unwrap();
+                    let document: Value = serde_json::from_slice(&index).unwrap();
                     let files = document["weight_map"].as_object().unwrap().values();
                     let mut files: Vec<&str> = files.map(|file| file.as_str().unwrap()).collect();
                     files.sort_unstable();
@@ -86,7 +82,29 @@ impl Published {
                 }
             }
         }
-        Checkpoint::declared(self.directory()).unwrap()
+        for entry in std::fs::read_dir(self.directory()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|kind| kind != "safetensors") {
+                continue;
+            }
+            let file = std::fs::read(path).unwrap();
+            let (length, json) = file.split_first_chunk::<8>().unwrap();
+            let length = u64::from_le_bytes(*length) as usize;
+            let header: Metadata = serde_json::from_slice(&json[..length]).unwrap();
+            for (name, info) in header.tensors() {
+                let dtype = match info.dtype {
+                    safetensors::Dtype::BF16 => Dtype::Bf16,
+                    safetensors::Dtype::F16 => Dtype::F16,
+                    safetensors::Dtype::F32 => Dtype::F32,
+                    safetensors::Dtype::I64 => Dtype::I64,
+                    other => panic!("{name} is stored as {other:?}"),
+                };
+                let bytes = vec![0; dtype.size() * info.shape.iter().product::<usize>()];
+                let zeros = Tensor::from_bytes(bytes, info.shape.clone(), dtype).unwrap();
+                checkpoint.tensors.insert(name, zeros);
+            }
+        }
+        checkpoint
     }
 
     /// The hub's cache.
@@ -173,26 +191,11 @@ impl Published {
 }
 
 /// The size of the implementation a load of `checkpoint` chooses under `architecture`.
-pub fn size(architecture: &str, checkpoint: &Checkpoint) -> Result<&'static str, LoadError> {
-    let options = decoder::Options::new().architecture(architecture)?;
-    Ok(Decoder::<Storage>::open(checkpoint, options)?.size())
-}
-
-/// `S` parses `config`, the parsed size dropped.
-pub fn parse<S: Family>(config: &Value) -> io::Result<()> {
-    S::parse(config).map(drop)
-}
-
-/// That `error`, a size's refusal of `config`, names a field where `config` differs from `own`, the
-/// size's own config, with both values.
-pub fn refuses_by_difference(error: &io::Error, config: &Value, own: &Value) {
-    let reason = error.to_string();
-    let text = |value: &Value| value.as_str().map_or(value.to_string(), str::to_owned);
-    let field = reason
-        .split_once(": ")
-        .map_or(reason.as_str(), |(field, _)| field);
-    let (found, held) = (text(&config[field]), text(&own[field]));
-    assert_ne!(found, held, "{reason}");
-    let named = reason.starts_with(&format!("{field}: {found}, ")) && reason.ends_with(&held);
-    assert!(named, "{reason}");
+pub fn size(architecture: &str, checkpoint: &Checkpoint) -> Result<&'static str, Error> {
+    let options = decoder::Options::new().architecture(architecture);
+    Ok(
+        CausalLM::<host::Storage>::from_checkpoint(checkpoint, options)?
+            .spec()
+            .size,
+    )
 }

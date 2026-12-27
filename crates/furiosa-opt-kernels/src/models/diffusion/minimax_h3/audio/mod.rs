@@ -10,13 +10,11 @@
 //! filters were checked and are bit-identical to `decoder.activation_post.upsample.filter`.
 //! Each activation loads its own filters, retaining stored differences in other checkpoints.
 
-use furiosa_opt_std::prelude::*;
-
 use super::embeddings::Chips;
 use crate::Module;
-use crate::Named;
 use crate::models::diffusion::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use crate::modules::convolution::AntiAliased;
+use crate::modules::generic::Named;
 use crate::ops::functional::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
 use crate::ops::functional::convolution::input::Lift;
 use crate::ops::functional::convolution::output::{Lag, Lane, Term, Waveform};
@@ -24,9 +22,10 @@ use crate::ops::functional::convolution::residual::{Mean, Sum};
 use crate::ops::functional::convolution::transpose::{self, Half, Phased, Quad, Three, Upsampled};
 use crate::ops::functional::convolution::{self, Convolution, Produced, Reach, Split};
 use crate::tensor::memory::{Hbm, Memory};
+use furiosa_opt_std::prelude::*;
+pub use input::{C1024, K7};
 
 // The folded input's output axis must also name the first stage's input axis.
-pub use input::{C1024, K7};
 
 pub mod input;
 
@@ -41,7 +40,7 @@ pub type Decoder<C = Chips, X = Hbm> =
     BigVGAN<Lift, input::Input<C, X>, Named<"decoder", Stages<C, X>>, Named<"decoder", Head<C, X>>>;
 
 /// Seven upsampling stages chained in sequence without adding checkpoint segments.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct StageChain<S0, S1, S2, S3, S4, S5, S6> {
     pub stage0: S0,
     pub stage1: S1,
@@ -195,7 +194,7 @@ pub type Activation<Channels, C = Chips, X = Hbm> = AntiAliased<
 >;
 
 /// Post activation followed by the output waveform convolution.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct WaveformHead<Activation, Waveform> {
     pub activation_post: Activation,
     pub conv_post: Waveform,

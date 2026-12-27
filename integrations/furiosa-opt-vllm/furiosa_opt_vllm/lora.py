@@ -18,7 +18,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, final
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Set
@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from vllm.config import LoRAConfig
     from vllm.lora.request import LoRARequest
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
+
+    from furiosa_opt_vllm.decoder import Root
 
 # The LoRA IDs a load keeps by default besides the pinned ones: none.
 NOTHING: Final[frozenset[int]] = frozenset()
@@ -39,22 +41,23 @@ class Adapters:
     def __init__(
         self,
         config: LoRAConfig,
-        spec: engine.decoder.AdapterSpec,
+        model: Root[engine.host.Storage],
         device: engine.Device,
         positions: int,
     ) -> None:
         self.config: LoRAConfig = config
-        self.spec: engine.decoder.AdapterSpec = spec
+        # The root whose calls run the adapters, which validates each one's checkpoint.
+        self.model: Root[engine.host.Storage] = model
         self.device: engine.Device = device
         # The checkpoint's position limit, which vLLM's PEFT parser records.
         self.positions: int = positions
         # LoRA ID -> its engine adapter, least recently used first.
-        self.loaded: OrderedDict[int, engine.decoder.Adapter] = OrderedDict()
+        self.loaded: OrderedDict[int, engine.Adapter[engine.device.Dram]] = OrderedDict()
         self.pins: set[int] = set()
         # LoRA ID -> its slot, least recently used first.
         self.held: OrderedDict[int, int] = OrderedDict()
         # The list every call takes: the adapter of each slot, or none.
-        self.slots: list[engine.decoder.Adapter | None] = [None] * config.max_loras
+        self.slots: list[engine.Adapter[engine.device.Dram] | None] = [None] * config.max_loras
 
     def add(self, request: LoRARequest, keep: Set[int] = NOTHING) -> bool:
         """Load the adapter of `request` unless it is loaded, or again in place when `request`
@@ -143,7 +146,7 @@ class Adapters:
         self.held[lora_id] = slot
         self.slots[slot] = self.loaded[lora_id]
 
-    def _read(self, request: LoRARequest) -> engine.decoder.Adapter:
+    def _read(self, request: LoRARequest) -> engine.Adapter[engine.device.Dram]:
         """The PEFT checkpoint of `request` onto the device, its `adapter_config.json` read once
         for vLLM's checks and the engine's."""
         from vllm.lora.peft_helper import PEFTHelper
@@ -158,4 +161,5 @@ class Adapters:
         # vLLM's own refusals, such as a rank above --max-lora-rank.
         peft = PEFTHelper.from_dict(config | {"vllm_max_position_embeddings": self.positions})
         peft.validate_legal(self.config)
-        return engine.decoder.Adapter(self.spec, self.device, engine.Checkpoint(path, config))
+        checkpoint = engine.Checkpoint(config, engine.Checkpoint.from_dir(path).tensors)
+        return self.model.adapter(checkpoint).to_device(self.device)

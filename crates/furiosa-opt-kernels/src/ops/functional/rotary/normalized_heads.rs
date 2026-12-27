@@ -3,9 +3,9 @@
 use super::{CoefficientRows, Half, OutputHalf, Rotary, Rotation, Row};
 use crate::Module;
 use crate::ops::functional::index::panels;
-use crate::ops::functional::normalization::{
-    Spread,
-    panels::{DeferredHeadNorm, ProjectedHeads, blocked_heads, row_heads},
+use crate::ops::functional::normalization::Spread;
+use crate::ops::functional::normalization::panels::{
+    DeferredHeadNorm, ProjectedHeads, blocked_heads, row_heads,
 };
 use crate::ops::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Map, Ordered, Packets, Unzip, ZipWith};
@@ -179,7 +179,7 @@ where
 mod tests {
     use super::*;
     use crate::ops::functional::normalization::UnitRmsNorm;
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use furiosa_opt_std::runtime::launch;
 
     axes![Panel = 128, Heads = 4, Head = 128, Width = 512];

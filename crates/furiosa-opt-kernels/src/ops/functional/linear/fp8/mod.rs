@@ -1,17 +1,18 @@
 //! E4M3 projections, named by the granularity of their scales.
 
-use crate::ops::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, Fold, Monoid, Parts, ZipWith};
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-
-use crate::ops::functional::pointwise::cast::convert;
-use crate::tensor::form::BlockScaled;
-use crate::{Module, ops::functional::scalar, tensor::parallel::Chip};
-use furiosa_opt_std::prelude::*;
-
 use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Reduced, Slices};
+use crate::Module;
+use crate::ops::functional::pointwise::cast::convert;
+use crate::ops::functional::scalar;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Fold, Monoid, Parts, ZipWith};
+use crate::tensor::memory::Hbm;
+use crate::tensor::parallel::Chip;
+use crate::tensor::quant::BlockScaled;
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 /// FP32 tensor scale in the first lane of an eight-element padded vector.
 pub type Scale<Chips = Chip> = HbmTensor<f32, Chips, m![1 # 8]>;
@@ -26,13 +27,9 @@ type Tile<I, O, const ROWS: usize, Chips> =
     DmTensor<f8e4m3, Chips, Cluster, Slices<I, O>, m![{ Elements<O, ROWS> }, I % (I / 2)]>;
 
 /// One FP32 weight scale per output channel: a block of one output row by every input, under no
-/// contract; the codes are held as `W` and the scales as `T`.
-pub(crate) type ChannelScaled<
-    In,
-    Out,
-    W = HbmTensor<f8e4m3, Chip, m![Out, In]>,
-    T = HbmTensor<f32, Chip, m![Out, 1 # 8]>,
-> = BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, W, T>;
+/// contract, held in memory `X`.
+pub(crate) type ChannelScaled<In, Out, X = Hbm> =
+    BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, X>;
 
 /// Static per-tensor activation and weight scales: its checkpoint's `weight`, `weight_scale` and
 /// `input_scale`, the coefficients held as `W` and the scales as `S`, owned or borrowed.
@@ -235,7 +232,6 @@ mod tests {
     use crate::ops::functional::attention::geometry;
     use crate::ops::functional::normalization::{RowMajor, Spread, tests::random};
     use crate::ops::functional::swiglu;
-    use crate::tensor::form::fp8::{Finite, Granularity};
     use crate::tensor::{axis::Sixteen, live::Live};
     use crate::tensor::{live::tests::count, scalar::Value};
     use std::iter;
@@ -402,12 +398,12 @@ mod tests {
             .enumerate()
             .map(|(index, value)| bf16::from_f32(value.to_f32() * scales[index / I::SIZE]))
             .collect();
-        let affine: ChannelScaled<I, O> = BlockScaled {
-            weight: HostTensor::<f8e4m3, m![O, I]>::from_vec(coefficients)
+        let affine = ChannelScaled::<I, O>::new(
+            HostTensor::<f8e4m3, m![O, I]>::from_vec(coefficients)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            weight_scale: HostTensor::<f32, m![O, 1 # 8]>::from_vec(
+            HostTensor::<f32, m![O, 1 # 8]>::from_vec(
                 scales
                     .iter()
                     .flat_map(|&scale| iter::once(scale).chain([0.0; 7])),
@@ -415,9 +411,8 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap(),
-            contract: (),
-            shape: PhantomData,
-        };
+            (),
+        );
         let input = HostTensor::<bf16, RowMajor<I, Sixteen>>::from_vec(inputs.clone())
             .to_hbm::<Chip, RowMajor<I, Sixteen>>(&mut device.pdma)
             .await
@@ -477,20 +472,37 @@ mod tests {
         arbitrary::<geometry::Hidden<8192>, geometry::ProjectionWidth<3840>>(&mut device).await;
     }
 
-    /// A BF16 weight quantized at load by each [`Granularity`], at each projection of a Qwen3-0.6B
-    /// layer, gives the host's sums over the coefficients its codes and scales restore.
+    fn quantize_rows(values: &[f32], inputs: usize, per_channel: bool) -> (Vec<f8e4m3>, Vec<f32>) {
+        let largest = f32::from(f8e4m3::from_f32(f32::MAX));
+        let magnitude = |slice: &[f32]| slice.iter().fold(0.0f32, |max, v| max.max(v.abs()));
+        let rows = values.chunks_exact(inputs);
+        let scales: Vec<f32> = if per_channel {
+            rows.clone().map(|row| magnitude(row) / largest).collect()
+        } else {
+            vec![magnitude(values) / largest; rows.len()]
+        };
+        let codes = rows
+            .zip(&scales)
+            .flat_map(|(row, &scale)| {
+                let reciprocal = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+                row.iter().map(move |value| {
+                    f8e4m3::from_f32((value * reciprocal).clamp(-largest, largest))
+                })
+            })
+            .collect();
+        (codes, scales)
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn writes_the_restored_rows_of_weights_quantized_at_load() {
         async fn quantized<I: AxisName, O: AxisName>(device: &mut Device) {
-            // Rows up to sixteen times apart, so a tensor scale leaves the small rows subnormal.
             let weight: Vec<f32> = random(O::SIZE * I::SIZE, 0x00f8_0a11)
                 .into_iter()
                 .enumerate()
                 .map(|(index, value)| value.to_f32() / (1 << (index / I::SIZE % 5)) as f32)
                 .collect();
-            let weight = Finite::new(weight, I::SIZE).unwrap();
-            for granularity in [Granularity::Tensor, Granularity::Channel] {
-                let (codes, scales) = granularity.quantize(&weight, 0.0);
+            for per_channel in [false, true] {
+                let (codes, scales) = quantize_rows(&weight, I::SIZE, per_channel);
                 writes_the_restored_rows::<I, O>(device, codes, scales).await;
             }
         }

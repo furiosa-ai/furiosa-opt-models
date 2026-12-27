@@ -7,6 +7,7 @@
 //! Register and class-token rows belong to the parent tree.
 
 use core::borrow::Borrow;
+use core::fmt;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -32,6 +33,12 @@ pub struct Folded<C: M = Chip, T = HbmTensor<bf16, C, Layout>, B = HbmTensor<f32
     pub weight: T,
     pub bias: B,
     pub shape: PhantomData<fn() -> C>,
+}
+
+impl<C: M, T, B> fmt::Debug for Folded<C, T, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Folded").finish_non_exhaustive()
+    }
 }
 
 /// Delegate the split-BF16 contraction and FP32 output to the public projection operation.

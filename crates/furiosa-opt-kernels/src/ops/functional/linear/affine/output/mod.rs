@@ -1,17 +1,16 @@
 //! The attention's output projection over a launch's attended rows: its weights staged once, then
 //! their projection a span at a time in three steps, of which the dense forms work in the last.
 
-use furiosa_opt_std::prelude::*;
-
-use crate::Begin;
 use crate::Module;
 use crate::ops::functional::linear::Affine;
 use crate::ops::functional::normalization::span::{Owned, Span};
 use crate::ops::functional::pointwise::add::{Add, Term};
+use crate::schedule::Begin;
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use core::task::Poll;
+use furiosa_opt_std::prelude::*;
 
 pub mod fp8;
 pub mod matrix;
@@ -210,7 +209,7 @@ mod tests {
         };
         check(&mut device, &matrix, run, &weights, 0.004).await;
         let quantized_weights = Affine::new(
-            crate::tensor::form::fp8::Rows::new(
+            crate::tensor::quant::fp8::ChannelScaled::new(
                 HostTensor::<f8e4m3, m![H, QWidth]>::from_vec(codes)
                     .to_hbm::<Chip, Blocked<H, QWidth>>(&mut device.pdma)
                     .await

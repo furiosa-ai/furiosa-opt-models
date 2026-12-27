@@ -5,10 +5,9 @@
 //! metadata, refined text and scratch remain outside this tree. The parent pipeline supplies
 //! the transformer's physical checkpoint prefix; this owner consumes its whole weight subtree.
 
-use super::{embeddings, transformer};
-use crate::Named;
+use super::{embeddings, joint_v2::BlockWeights, transformer};
 use crate::modules::diffusion::PairedHead;
-use crate::modules::generic::{Layers, Rolled};
+use crate::modules::generic::{Layers, Named, Rolled};
 use crate::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::DeviceSend;
 
@@ -19,11 +18,12 @@ pub mod launch;
 mod spans;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-/// The default four-chip weight tree, retaining each joint block as its own parameter owner.
+/// The default four-chip weight tree. Each joint block owns its parameters once, in the layouts its
+/// launches read, and lends the first block's to a step cache's probe.
 pub type Denoiser<X = Hbm> = Model<
     Embeddings<X>,
     transformer::Refiner<embeddings::Width, transformer::Attended, transformer::Expanded, X>,
-    Layers<[Block<X>; DEPTH], Rolled>,
+    Layers<[BlockWeights<X>; DEPTH], Rolled>,
     Heads<X>,
 >;
 
@@ -34,18 +34,6 @@ pub type Embeddings<X = Hbm> = embeddings::Embeddings<
     embeddings::Input<embeddings::Patch, embeddings::Width, embeddings::Chips, X>,
     embeddings::Input<embeddings::Latent, embeddings::Width, embeddings::Chips, X>,
     embeddings::Timesteps<embeddings::Width, embeddings::Time, embeddings::Chips, X>,
->;
-
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-/// One ordinary adaptive block; host sequencing borrows each layer from the retained stack.
-pub type Block<X = Hbm> = WithSpans<
-    transformer::Block<
-        embeddings::Width,
-        transformer::Attended,
-        transformer::Expanded,
-        embeddings::Time,
-        X,
-    >,
 >;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
@@ -73,7 +61,7 @@ pub(super) type Readout<X> = Named<
 >;
 
 /// Loads the paired head's common weights once while preserving its execution types.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct TiedHeads<T>(pub T);
 
 impl<T> TiedHeads<T> {
@@ -87,7 +75,7 @@ impl<T> TiedHeads<T> {
 /// Owning composition of the stages; all weight names stay relative to the transformer root.
 /// Callers borrow the children for separately launched embeddings, blocks and heads,
 /// including TeaCache's first-block probe, from this one weight tree.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct Model<Embeddings, Refiner, Blocks, Heads> {
     pub embeddings: Embeddings,
     pub refiner: Refiner,

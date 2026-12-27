@@ -9,31 +9,32 @@ use super::packing::{PARTS, ROW_BLOCK};
 use super::request::{BlockCall, Prefix, Transfers};
 use super::transformer::{Heads, SCALE};
 use crate::Module;
-use crate::Named;
 use crate::modules::attention::Full;
+use crate::modules::generic::Named;
 use crate::modules::parallel::Exchanged;
-use crate::ops::functional::attention::{Attention, flash, full::PackKeys};
+use crate::ops::functional::attention::full::PackKeys;
+use crate::ops::functional::attention::{Attention, Flash, Strategy, flash};
 use crate::ops::functional::collective::Pieces;
 use crate::ops::functional::linear::Linear;
+use crate::ops::functional::linear::grouped::{Grouped, Layout};
 use crate::ops::functional::rotary::{Rotary, Rotation};
-use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::axis::Rows;
-use crate::tensor::form::grouped::{Grouped, Layout};
 use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::memory::Memory;
 use crate::tensor::parallel::{Parallel, Part};
 use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
-use std::{borrow::Borrow, marker::PhantomData};
-
 use exchange::ExchangedPrefix;
+use furiosa_opt_std::prelude::*;
+use std::borrow::Borrow;
+use std::fmt;
+use std::marker::PhantomData;
 
 mod exchange;
 
-impl<'i, 'p, 'e, 'c, 'a, 's, R, K, W, A, Qkv, Storage>
+impl<'i, 'p, 'e, 'c, 'a, R, K, W, A, Qkv, X>
     Module<(
         &'i Live<Local<R, W>, R>,
         (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-        &'s mut (),
     )>
     for Full<
         Qkv,
@@ -43,17 +44,15 @@ impl<'i, 'p, 'e, 'c, 'a, 's, R, K, W, A, Qkv, Storage>
             { Strategy::Items },
             { Flash::SinglePass },
         >,
-        Named<
-            "out_proj",
-            Exchanged<Linear<A, W, Chips, Grouped<A, W, Chips, Storage>>, Parallel<PARTS>>,
-        >,
+        Named<"out_proj", Exchanged<Linear<A, W, Chips, Grouped<A, W, Chips, X>>, Parallel<PARTS>>>,
     >
 where
     R: AxisName,
     K: AxisName,
     W: AxisName,
     A: AxisName,
-    Storage: Borrow<HbmTensor<bf16, Chips, Layout<A, W>>>,
+    X: Memory,
+    X::Tensor<bf16, Chips, Layout<A, W>>: Borrow<HbmTensor<bf16, Chips, Layout<A, W>>>,
     Qkv: for<'x, 'v> Module<
             &'v BlockPrefix<&'x Local<R, W>, R, Rows<ROW_BLOCK>>,
             Output = Live<(Split<R, A>, Split<R, A>, Split<R, A>), Joined<R>>,
@@ -64,10 +63,9 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (input, (prefix, context), _): (
+        (input, (prefix, context)): (
             &'i Live<Local<R, W>, R>,
             (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-            &'s mut (),
         ),
     ) -> Self::Output {
         const {
@@ -125,6 +123,15 @@ pub struct Context<'c, 'a, R: AxisName, K: AxisName> {
     call: &'c BlockCall<'a, R, K>,
     rotation: &'c Rotation<flash::Head, Chips, Joined<R>>,
     visible: &'c flash::Visible<K, Chips>,
+}
+
+impl<R: AxisName, K: AxisName> fmt::Debug for Context<'_, '_, R, K> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Context")
+            .field("call", &self.call)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'c, 'a, R: AxisName, K: AxisName> Context<'c, 'a, R, K> {

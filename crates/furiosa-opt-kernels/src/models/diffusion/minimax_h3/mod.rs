@@ -6,6 +6,10 @@
 //! statistics are retained without changing the normalization boundary or folding them into
 //! decoder parameters.
 
+#[doc(inline)]
+pub use crate::ops::functional::index::packed::{RowInputs, RowPlan, Span};
+#[doc(inline)]
+pub use crate::ops::functional::rotary::Rotation;
 use crate::tensor::parallel::Parallel;
 
 pub mod audio;

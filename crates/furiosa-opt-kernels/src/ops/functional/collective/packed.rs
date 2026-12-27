@@ -1,15 +1,14 @@
 //! Pairwise reduction and residual add in the layout used for the final HBM write.
 
-use super::{AllReduce, ChipMap};
+use super::{AllReduce, ChipMap, rounds};
 use crate::Module;
 use crate::ops::functional::index::panels::Count;
-use crate::ops::functional::pointwise::{
-    add::{Add, Term},
-    cast::convert,
-};
+use crate::ops::functional::pointwise::add::{Add, Term};
+use crate::ops::functional::pointwise::cast::convert;
 use crate::ops::primitives::{Contramap, Ordered, Packets};
-use crate::specialize::collective;
-use crate::tensor::{axis::Rows, live::BlockPrefix, parallel::Parallel};
+use crate::tensor::axis::Rows;
+use crate::tensor::live::BlockPrefix;
+use crate::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 
 /// Chip-local rows whose pairwise all-reduce fuses into the following residual add.
@@ -109,7 +108,7 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
         let mut sum = Contramap::<Packed<f32, W, N>, Ordered<Packets<Time<W>, Lanes<W>>>>::new()
             .forward(&mut *device, tile.view());
         #[unroll]
-        for round in 0..const { collective::rounds(N) } {
+        for round in 0..const { rounds(N) } {
             sum = AllReduce::<Parallel<N>>::round(device, sum, round);
         }
         let rounded: Packed<bf16, W, N> = convert(device, sum);

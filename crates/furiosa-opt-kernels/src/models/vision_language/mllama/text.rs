@@ -4,7 +4,7 @@ use super::*;
 use crate::Module;
 use crate::models::vision_language::mllama::CrossLanguage;
 use crate::models::vision_language::mllama::GatedCross;
-pub use crate::models::{Ids, Scalar};
+pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::attention;
 use crate::modules::generic::{Branch, Interleave};
 use crate::modules::{feedforward::glu::Glu, language, transformer};
@@ -38,7 +38,7 @@ pub type Model = CrossLanguage<
     CrossAttention,
     Mlp,
     Norm,
-    Scalar,
+    ScalarTensor,
     RowScale,
     gated::Add,
     Logits,
@@ -146,7 +146,7 @@ type Projection =
 
 type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; 0]>;
 
-pub type Attend = Attention<PhantomData<Heads>, Scalar>;
+pub type Attend = Attention<PhantomData<Heads>, ScalarTensor>;
 
 pub type Mlp = Glu<
     Linear<Hidden, Intermediate>,
@@ -156,9 +156,9 @@ pub type Mlp = Glu<
     Linear<Intermediate, Hidden>,
 >;
 
-pub type Norm = Rms<HbmTensor<bf16, m![1], m![Hidden]>, Scalar>;
+pub type Norm = Rms<HbmTensor<bf16, m![1], m![Hidden]>, ScalarTensor>;
 
-pub type CrossLayer = GatedCross<CrossAttention, Mlp, Norm, Scalar, RowScale, gated::Add>;
+pub type CrossLayer = GatedCross<CrossAttention, Mlp, Norm, ScalarTensor, RowScale, gated::Add>;
 
 /// Normalized text queries attending to cached projected image keys and values.
 pub type CrossAttention =
@@ -252,7 +252,7 @@ pub struct Step<Q: AxisName> {
     /// Number of history rows each layer reads.
     pub length: HbmTensor<i32, m![1], m![1]>,
     /// Query-major additive mask over the history rows.
-    pub bias: Slice<Scalar>,
+    pub bias: Slice<ScalarTensor>,
 }
 
 impl<Q: AxisName> Step<Q> {
@@ -277,7 +277,7 @@ pub struct Memory<Q: AxisName> {
     /// Per-layer image-memory row selection and the number of rows read.
     pub read: [(Selection, HbmTensor<i32, m![1], m![1]>); 8],
     /// Query-major bias over the image-memory rows every cross-attention layer reads.
-    pub bias: Slice<Scalar>,
+    pub bias: Slice<ScalarTensor>,
     /// Per-query multiplier masking gated image-attention residuals.
     pub rows: HbmTensor<bf16, m![1], m![Q]>,
 }

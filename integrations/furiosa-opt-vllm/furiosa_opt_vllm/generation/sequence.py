@@ -8,8 +8,7 @@ from typing import TYPE_CHECKING, Final, assert_never
 import numpy as np
 import torch
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import Call, Row
+import furiosa_opt_models as engine
 from furiosa_opt_vllm import embedding, generation
 from furiosa_opt_vllm.decoder import RELEASED, Decoder
 from furiosa_opt_vllm.generation import Sampled, Scored, paged
@@ -19,6 +18,8 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ModelRunnerOutput
+
+    from furiosa_opt_vllm.device import Token
 
 # vLLM's draft at a scheduled position it has no draft for, which rejection refuses.
 PLACEHOLDER: Final = -1
@@ -54,7 +55,7 @@ def forward(
     model: Decoder,
     scheduler: SchedulerOutput,
 ) -> ModelRunnerOutput | None:
-    language = model.model if model.model.output == engine.decoder.Output.TOKENS else None
+    language = model.model if isinstance(model.model, engine.CausalLM) else None
     scheduled = dict(scheduler.num_scheduled_tokens)
     greedy = generation.device_argmax(runner, language, scheduled)
     adapters = runner.adapters
@@ -65,9 +66,9 @@ def forward(
     )
     if model.loaded is None:
         raise RuntimeError(RELEASED)
-    prompt_slots = model.model.prompt_slots
+    limits = model.model.spec.limits
     pending = dict(scheduled)
-    sampled: dict[str, list[tuple[engine.Tensor[engine.Hbm], int]]] = {}
+    sampled: dict[str, list[Token]] = {}
     logits: dict[str, list[torch.Tensor]] = {}
     features: dict[str, list[torch.Tensor]] = {req_id: [] for req_id in scheduled}
     # The step's draft tokens by request and position, which follow the request's known tokens.
@@ -100,9 +101,9 @@ def forward(
             )
         )
         embedded, group = next(groupby(queries, key=lambda row: row[2] is not None))
-        rows = list(islice(group, runner.state.rows))
+        rows = list(islice(group, limits.rows))
         ids = [row[0] for row in rows]
-        end = prompt_prefix(ids, prompt_slots)
+        end = prompt_prefix(ids, limits.prompt_slots)
         del rows[end:], ids[end:]
         positions = [row[1] for row in rows]
         requests = [runner.requests[req_id] for req_id in ids]
@@ -134,31 +135,33 @@ def forward(
             generation.scores_prompt(runner, request) for request in requests
         )
         every = scoring or runner.pooler is not None
-        planned = [
-            Row(req_id, position, position + 1 >= request.num_tokens)
-            for req_id, request, position in zip(ids, requests, positions, strict=True)
+        complete = [
+            position + 1 >= request.num_tokens
+            for request, position in zip(requests, positions, strict=True)
         ]
-        final = any(row.complete for row in planned)
-        call = Call[str].plan(planned, every=every)
-        selected = {row: index for index, row in enumerate(call.kept)}
+        final = any(complete)
+        if language is not None and (scoring or (final and greedy is None)):
+            raise NotImplementedError(
+                "sampling and scoring read scores the engine's calls do not return"
+            )
+        kept = [every or last for last in complete]
+        selected = {
+            row: index for index, row in enumerate(row for row, keep in enumerate(kept) if keep)
+        }
         read: Scored | Sampled | None = None
-        hidden: engine.Tensor[engine.Hbm] | None = None
-        feed = paged.Feed(paged.upload(model, token_ids(input), fed), fed, every, slots)
-        match model.model.output:
-            case engine.decoder.Output.HIDDEN:
-                hidden = paged.forward(runner, model, call, feed)
-            case engine.decoder.Output.TOKENS:
-                if scoring or (final and greedy is None):
-                    raise NotImplementedError(
-                        "sampling and scoring read scores the engine's calls do not return"
-                    )
-                read = Sampled(paged.forward(runner, model, call, feed))
-            case engine.decoder.Output.SCORES:
-                scores = paged.forward(runner, model, call, feed)
-                num_labels = model.num_labels
-                if num_labels is None:
-                    raise RuntimeError("a score output has no label count")
-                read = Scored(torch.as_tensor(scores.to_host().numpy())[:, :num_labels])
+        hidden: engine.Tensor[engine.device.Dram] | None = None
+        tokens = paged.operand(model, token_ids(input), fed)
+        output = paged.forward(runner, model, paged.Call(ids, positions, kept, tokens), slots)
+        match model.model:
+            case engine.Decoder():
+                hidden = output
+            case engine.CausalLM():
+                read = Sampled(output)
+            case engine.Classifier(num_labels=labels):
+                scores = torch.as_tensor(output.to_host(model.device).numpy())
+                read = Scored(scores[:, :labels])
+            case _:
+                assert_never(model.model)
         pooling = runner.vllm_config.model_config.pooler_config
         # --8<-- [start:argmax]
         if hidden is None:
@@ -175,7 +178,7 @@ def forward(
         ):
             pass  # A last-row sequence classifier pools only the call that completes a sequence.
         elif runner.pooler is not None:
-            read = Scored(torch.as_tensor(hidden.to_host().numpy()))
+            read = Scored(torch.as_tensor(hidden.to_host(model.device).numpy()))
         # --8<-- [end:argmax]
         for row, (req_id, request, position) in enumerate(
             zip(ids, requests, positions, strict=True)

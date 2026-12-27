@@ -1,50 +1,47 @@
 //! H3 checkpoint checks and refusals at the engine's decoder, encoder, and pipeline boundaries.
 
 use furiosa_opt_models::{
-    Audio, Checkpoint, Decoder, Diffusion, LoadError, Storage, Vision, decoder, encoder,
+    Audio, Checkpoint, Decoder, Diffusion, Error, Vision, decoder, diffusion, encoder, host,
 };
 use serde_json::json;
 
 /// Decoder and encoder entry points refuse an H3 checkpoint as unsupported.
 #[test]
 fn refuses_h3_checkpoint() {
-    let empty = tempfile::tempdir().unwrap();
-    let source = Checkpoint::new(
-        empty.path(),
-        Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
-    )
-    .unwrap();
+    let source = Checkpoint {
+        config: json!({"_class_name": "MiniMaxH3Pipeline"}),
+        ..Default::default()
+    };
     assert!(matches!(
-        Decoder::<Storage>::open(&source, decoder::Options::new()),
-        Err(LoadError::Unsupported { name, .. }) if name == "pipeline"
+        Decoder::<host::Storage>::from_checkpoint(&source, decoder::Options::new()),
+        Err(Error::Unsupported { name, .. }) if name == "pipeline"
     ));
     assert!(matches!(
-        Vision::<Storage>::open(&source, encoder::Options::new()),
-        Err(LoadError::Unsupported { name, .. }) if name == "encoder"
+        Vision::<host::Storage>::from_checkpoint(&source, encoder::Options::new()),
+        Err(Error::Unsupported { name, .. }) if name == "encoder"
     ));
     assert!(matches!(
-        Audio::<Storage>::open(&source, encoder::Options::new()),
-        Err(LoadError::Unsupported { name, .. }) if name == "encoder"
+        Audio::<host::Storage>::from_checkpoint(&source, encoder::Options::new()),
+        Err(Error::Unsupported { name, .. }) if name == "encoder"
     ));
 }
 
 /// Checking H3 requires its component documents before loading any weights.
 #[test]
 fn requires_component_documents() {
-    let empty = tempfile::tempdir().unwrap();
-    let source = Checkpoint::new(
-        empty.path(),
-        Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
-    )
-    .unwrap();
-    match Diffusion::<Storage>::open(&source) {
-        Err(LoadError::Missing(names)) => assert_eq!(names, ["model_index.json"]),
+    let source = Checkpoint {
+        config: json!({"_class_name": "MiniMaxH3Pipeline"}),
+        ..Default::default()
+    };
+    match Diffusion::<host::Storage>::from_checkpoint(&source) {
+        Err(Error::Missing(names)) => assert_eq!(names, ["model_index.json"]),
         Err(other) => panic!("expected missing component index, got {other:?}"),
         Ok(_) => panic!("expected missing component index, got Ok"),
     }
 }
 
-/// A checkpoint with valid H3 component documents passes the four-chip pipeline check.
+/// A checkpoint with valid H3 component documents passes the four-chip pipeline check, and lends
+/// its component views before any weight is read.
 #[test]
 fn checks_valid_documents() {
     let root = tempfile::tempdir().unwrap();
@@ -175,7 +172,10 @@ fn checks_valid_documents() {
         }),
     );
 
-    let source = Checkpoint::new(root.path(), None).unwrap();
-    let diffusion = Diffusion::<Storage>::open(&source).unwrap();
-    assert_eq!(diffusion.config().chips, 4);
+    let source = Checkpoint::from_dir(root.path()).unwrap();
+    let diffusion = Diffusion::<host::Storage>::from_checkpoint(&source).unwrap();
+    assert_eq!(diffusion.spec().chips, 4);
+    let _: diffusion::Text<host::Storage> = diffusion.text();
+    assert!(diffusion.experts().contains_key("default"));
+    assert!(diffusion.audio().is_some());
 }

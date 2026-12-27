@@ -1,14 +1,12 @@
 //! NVFP4 coefficients restored to the BF16 values a contraction multiplies.
 
+use crate::Module;
+use crate::ops::functional::pointwise::Flat;
+use crate::ops::functional::vector::{self, Scaled};
 use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
 use core::marker::PhantomData;
-
 use furiosa_opt_std::prelude::*;
-
-use crate::Module;
-use crate::ops::functional::pointwise::Flat;
-use crate::ops::functional::vector::{Restore as _, Scaled};
 
 /// Features under one block scale.
 const BLOCK: usize = 16;
@@ -25,7 +23,7 @@ impl<E: M + 'static> AxisName for Span<E> {
     const NAME: Ident = Ident::new("Span");
     const SIZE: usize = {
         let mut tiles = 1;
-        while (E::SIZE / tiles / BLOCK + LANES) * size_of::<f32>() > crate::specialize::VRF
+        while (E::SIZE / tiles / BLOCK + LANES) * size_of::<f32>() > crate::ops::VRF
             || !E::SIZE.is_multiple_of(tiles * 8 * BLOCK)
         {
             tiles += 1;
@@ -110,28 +108,31 @@ where
                     .clone()
                     .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Scales<E> }]>(tile),
             );
-        device
-            .main
-            .begin(
-                codes
-                    .clone()
-                    .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Values<E> }]>(tile),
-            )
-            .fetch::<m![{ Values<E> } / 32], m![{ Values<E> } % 32]>()
-            .fetch_table_lookup::<f8e4m3>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Values<E> } / 8], m![{ Values<E> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Values<E> } / 4], m![{ Codes<E> } % 4]>()
-            .vector_restore::<m![{ Values<E> } / 8], m![{ Values<E> } % 8], _, _>(&scales, &tensor)
-            .commit_view(
-                restored
-                    .view_mut()
-                    .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 #{!} ({ Tile<E> }), { Values<E> }]>(
-                        tile,
-                    ),
-            );
+        vector::restore::<m![{ Values<E> } / 8], m![{ Values<E> } % 8], _, _, _, _, _, _, _, _>(
+            device
+                .main
+                .begin(
+                    codes
+                        .clone()
+                        .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Values<E> }]>(
+                            tile,
+                        ),
+                )
+                .fetch::<m![{ Values<E> } / 32], m![{ Values<E> } % 32]>()
+                .fetch_table_lookup::<f8e4m3>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Values<E> } / 8], m![{ Values<E> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![{ Values<E> } / 4], m![{ Codes<E> } % 4]>(),
+            &scales,
+            &tensor,
+        )
+        .commit_view(
+            restored
+                .view_mut()
+                .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 #{!} ({ Tile<E> }), { Values<E> }]>(tile),
+        );
     }
     // SAFETY: inverse of the flattening above.
     unsafe { restored.reshape() }

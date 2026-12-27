@@ -3,7 +3,7 @@ use crate::Module;
 use crate::ops::functional::linear::Groups;
 use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
-use crate::tensor::mapping::Rows as Layout;
+use crate::tensor::mapping::RowGroups as Layout;
 use std::marker::PhantomData;
 
 type ProjectionSlices<KvHeads> = m![KvHeads % 4 / 2, Hidden / 32];

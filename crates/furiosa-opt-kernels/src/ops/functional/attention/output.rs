@@ -2,12 +2,14 @@ use super::{geometry, gqa};
 use crate::Module;
 use crate::ops::functional::linear::{self, Groups, Linear};
 use crate::ops::functional::normalization::{self, Spread};
-use crate::ops::functional::vector::Zip;
-use crate::tensor::axis;
-use crate::tensor::form::BlockScaled;
-use crate::tensor::form::nvfp4::{Held, Late, Scale, Scales};
+use crate::ops::functional::vector;
+use crate::tensor::axis::{self, Lanes};
+use crate::tensor::live::Live;
+use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::memory::Memory;
-use crate::tensor::{axis::Lanes, live::Live, mapping::Rows as Layout, parallel::Chip};
+use crate::tensor::parallel::Chip;
+use crate::tensor::quant::BlockScaled;
+use crate::tensor::quant::nvfp4::{Held, Late, Scale, Scales};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -230,7 +232,7 @@ where
                     }
                 }
                 let exchanged = partial.view().cluster_swap().to_dm(&mut device.tdma);
-                let result: Output<Rows> = device
+                let stream = device
                     .main
                     .begin_interleaved::<Term, _, _, _, _, _>(partial.view(), exchanged.view())
                     .fetch::<
@@ -242,17 +244,23 @@ where
                         m![{ linear::Groups<Rows> }, Term, { Layout<Rows>::Lanes }, Width % 16 / 8],
                         m![Width % 8],
                     >()
-                    .vector_init()
-                    .vector_zip::<
-                        Term,
-                        m![{ linear::Groups<Rows> }, { Layout<Rows>::Lanes }, Width % 16 / 8],
-                        m![{ linear::Groups<Rows> }, { Layout<Rows>::Lanes }, Width % 16 / 4],
-                        m![Width % 4],
-                    >(FpBinaryOp::AddF)
-                    .vector_final()
-                    .cast::<bf16, m![Width % 8 # 16]>()
-                    .commit_trim::<m![Width % 8]>()
-                    .commit();
+                    .vector_init();
+                let result: Output<Rows> = vector::zip::<
+                    Term,
+                    m![{ linear::Groups<Rows> }, { Layout<Rows>::Lanes }, Width % 16 / 8],
+                    m![{ linear::Groups<Rows> }, { Layout<Rows>::Lanes }, Width % 16 / 4],
+                    m![Width % 4],
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                >(stream, FpBinaryOp::AddF)
+                .vector_final()
+                .cast::<bf16, m![Width % 8 # 16]>()
+                .commit_trim::<m![Width % 8]>()
+                .commit();
                 // SAFETY: both clusters now contain the complete sum in the same row-major cells.
                 unsafe { result.reshape() }
             };
@@ -273,13 +281,13 @@ impl<
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
-    K,
-    V,
+    X: Memory,
 > Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
-    for BlockScaled<QWidth, Hidden, f8e4m3, f32, m![Hidden, 1 # 8], (), Chip, K, V>
+    for BlockScaled<QWidth, Hidden, f8e4m3, f32, m![Hidden, 1 # 8], (), Chip, X>
 where
-    K: Borrow<HbmTensor<f8e4m3, Chip, m![Hidden, QWidth]>>,
-    V: Borrow<HbmTensor<f32, Chip, m![Hidden, 1 # 8]>>,
+    X::Tensor<f8e4m3, Chip, m![Hidden, QWidth]>:
+        Borrow<HbmTensor<f8e4m3, Chip, m![Hidden, QWidth]>>,
+    X::Tensor<f32, Chip, m![Hidden, 1 # 8]>: Borrow<HbmTensor<f32, Chip, m![Hidden, 1 # 8]>>,
 {
     type Output = Live<Spread<Hidden, Rows>, Rows>;
 
@@ -304,14 +312,15 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     A,
-    K,
-    V,
+    X: Memory,
     Y: Memory,
 > Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
-    for BlockScaled<QWidth, Hidden, f4e2m1, f8e4m3, Scales<QWidth, Hidden>, Late<A, Y>, Chip, K, V>
+    for BlockScaled<QWidth, Hidden, f4e2m1, f8e4m3, Scales<QWidth, Hidden>, Late<A, Y>, Chip, X>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![Hidden, QWidth]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<QWidth, Hidden>>>,
+    X::Tensor<f4e2m1, Chip, m![Hidden, QWidth]>:
+        Borrow<HbmTensor<f4e2m1, Chip, m![Hidden, QWidth]>>,
+    X::Tensor<f8e4m3, Chip, Scales<QWidth, Hidden>>:
+        Borrow<HbmTensor<f8e4m3, Chip, Scales<QWidth, Hidden>>>,
     Held<Y>: Borrow<Scale>,
     Self: Module<
             (
@@ -415,7 +424,7 @@ mod tests {
     use crate::ops::functional::linear::nvfp4::tests::projection;
     use crate::ops::functional::normalization::{RowMajor, tests::random};
     use crate::tensor::axis::Sixteen;
-    use crate::tensor::form::nvfp4::W4A16;
+    use crate::tensor::quant::nvfp4::W4A16;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

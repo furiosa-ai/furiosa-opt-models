@@ -9,21 +9,20 @@
 //! - Features are the tower's penultimate layer's patch rows, projected by a biased GELU pair.
 
 use crate::Module;
-use crate::modules::attention;
-use crate::modules::{language as text, multimodal};
+use crate::models::decoder::catalog::Geometry;
+use crate::modules::{attention, language as text, multimodal};
+use crate::ops::functional::attention::geometry::QueryGroups;
 use crate::ops::functional::attention::gqa::Read;
 use crate::ops::functional::embedding;
-use crate::ops::functional::index::{gather::Gather, table::Offset};
-use crate::ops::functional::rotary::Rotation;
-use crate::tensor::mapping::Reshape;
-use furiosa_opt_std::prelude::*;
-
-use crate::models::decoder::attention::Geometry;
-use crate::ops::functional::attention::geometry::QueryGroups;
+use crate::ops::functional::index::gather::Gather;
+use crate::ops::functional::index::table::Offset;
 use crate::ops::functional::normalization::RmsNorm;
+use crate::ops::functional::rotary::Rotation;
+use crate::tensor::Weight;
 use crate::tensor::cache::Blocks;
-use crate::tensor::form::Weight;
+use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Memory;
+use furiosa_opt_std::prelude::*;
 pub use language::{Head, Heads, Hidden, LAYERS, Vocabulary, Windows};
 
 pub mod language;
@@ -52,7 +51,6 @@ impl<const N: usize> Module<&mut Context<'_, [(vision::Context, Offset); N]>> fo
             (
                 (&context.token, &mut context.images),
                 &*attention,
-                &mut [(); vision::SELECTED],
                 &mut layers,
             ),
         )
@@ -71,12 +69,7 @@ impl<const N: usize> Module<&mut Context<'_, [(vision::Rows, Offset); N]>> for M
         let mut layers = caches.each_mut();
         self.forward(
             device,
-            (
-                (&context.token, &context.images),
-                &*attention,
-                &mut (),
-                &mut layers,
-            ),
+            ((&context.token, &context.images), &*attention, &mut layers),
         )
     }
 }

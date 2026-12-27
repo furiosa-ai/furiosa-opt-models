@@ -1,11 +1,13 @@
 from array import array
 
+import pytest
 import torch
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 from furiosa_opt_sglang.generation import Schedule
+from furiosa_opt_sglang.generation.inputs import Inputs
 
 
 def test_copies_scheduled_generation() -> None:
@@ -42,6 +44,19 @@ def test_copies_scheduled_generation() -> None:
     assert schedule.top == (2,)
     assert schedule.ids == ((6,),)
     assert schedule.targets == ((5, 6),)
+
+
+@pytest.mark.parametrize(
+    ("lengths", "totals"),
+    [([1], [1]), ([2, 0], [2, 1]), ([2], [1]), ([1, 1], [2])],
+    ids=["tokens-left", "empty", "past-the-sequence", "unpaired"],
+)
+def test_refuses_counts_that_do_not_partition_the_tokens(
+    lengths: list[int], totals: list[int]
+) -> None:
+    """Scheduled lengths split the flat token buffer exactly, each within its sequence."""
+    with pytest.raises(ValueError, match="partition 2 tokens"):
+        _ = Inputs.parse([4, 5], lengths, totals)
 
 
 def test_sampling_state_is_classified_for_device_selection() -> None:

@@ -1,24 +1,20 @@
 //! Tiled image encoding with intermediate features projected into language width.
 use super::*;
 use crate::Module;
-use crate::models::Scalar;
+use crate::models::ScalarTensor;
 use crate::models::encoder::Unpositioned;
-use crate::modules::vision;
-use crate::modules::vision::Class;
-use crate::modules::vision::Patch;
-use crate::modules::vision::{Captured, GatedPosition, Mask, Merge, Pad, Positions, Rows};
-use crate::modules::{attention, feedforward, residual::Scaled, transformer};
-use crate::ops::functional::image::Grid;
-use crate::ops::functional::{
-    index::sequence::Sum,
-    linear::Affine,
-    normalization::LayerNorm,
-    pointwise::{
-        activation::{Gelu, Tanh},
-        add::Add,
-        gated,
-    },
+use crate::modules::residual::Scaled;
+use crate::modules::vision::{
+    self, Captured, Class, GatedPosition, Mask, Merge, Pad, Patch, Positions, Rows,
 };
+use crate::modules::{attention, feedforward, transformer};
+use crate::ops::functional::image::Grid;
+use crate::ops::functional::index::sequence::Sum;
+use crate::ops::functional::linear::Affine;
+use crate::ops::functional::normalization::LayerNorm;
+use crate::ops::functional::pointwise::activation::{Gelu, Tanh};
+use crate::ops::functional::pointwise::add::Add;
+use crate::ops::functional::pointwise::gated;
 use crate::tensor::axis::Single;
 use std::marker::PhantomData;
 
@@ -57,7 +53,6 @@ impl Module<&mut Input> for Model {
                     (&CAPTURES, &mut input.captures),
                 ),
                 &attention,
-                &mut [(); 32],
             ),
         );
         let hidden: vision::Features<bf16, Tiles, Padded, VisionWidth> =
@@ -66,9 +61,7 @@ impl Module<&mut Input> for Model {
             .position
             .forward(&mut *device, (&hidden, &input.aspect));
         let hidden: Features = unsafe { hidden.reshape() };
-        let hidden = self
-            .global
-            .forward(&mut *device, (hidden, &attention, &mut [(); 8]));
+        let hidden = self.global.forward(&mut *device, (hidden, &attention));
         let hidden = self.merge.forward(&mut *device, (&hidden, &input.captures));
         self.projector.forward(device, &hidden)
     }
@@ -124,7 +117,7 @@ impl Module<(&Pixels, &Aspect)> for Embedding {
 
 /// Layer normalization over image rows that come in no whole norm tile.
 #[derive(DeviceSend)]
-pub struct Norm(pub LayerNorm<HbmTensor<bf16, m![1], m![VisionWidth]>, Scalar>);
+pub struct Norm(pub LayerNorm<HbmTensor<bf16, m![1], m![VisionWidth]>, ScalarTensor>);
 
 impl<R: AxisName> Module<&HbmTensor<bf16, m![1], m![R, VisionWidth]>> for Norm {
     type Output = HbmTensor<bf16, m![1], m![R, VisionWidth]>;
@@ -142,7 +135,7 @@ pub type Layer = transformer::PreNorm<Attention, Mlp, Norm, Add>;
 
 type Attention = attention::Full<
     attention::Positioned<attention::Projection<Linear<VisionWidth, VisionWidth, 0>>, Unpositioned>,
-    crate::ops::functional::attention::Attention<PhantomData<VisionHeads>, Scalar>,
+    crate::ops::functional::attention::Attention<PhantomData<VisionHeads>, ScalarTensor>,
     Linear<VisionWidth, VisionWidth, 0>,
 >;
 
@@ -157,7 +150,7 @@ type Mlp = feedforward::Mlp<
 
 type Global = transformer::PreNorm<Attention, Mlp, Norm, SumGate>;
 
-type SumGate = Scaled<Scalar, Tanh, gated::Add>;
+type SumGate = Scaled<ScalarTensor, Tanh, gated::Add>;
 
 /// Tiled RGB inputs in tile, channel, row, column order.
 pub type Pixels = HbmTensor<bf16, m![1], m![Tiles, Channels, Height, Width]>;

@@ -1,13 +1,13 @@
 use super::HeadNorm;
-use crate::Begin;
 use crate::Module;
 use crate::modules::generic::Either;
 use crate::ops::functional::normalization::span::kernel;
+use crate::ops::functional::normalization::tiling::whole;
 use crate::ops::functional::normalization::{self, Root, Scaled};
 use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
-use crate::specialize::normalization::whole;
-use crate::tensor::form::Weight;
+use crate::schedule::Begin;
+use crate::tensor::Weight;
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;

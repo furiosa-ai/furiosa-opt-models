@@ -1,18 +1,17 @@
+use super::{Attention, Chip, KeyValue, Strategy, TileGroups};
 use crate::Module;
+use crate::ops::functional::index::table::{BlockCounts, BlockIndex};
+use crate::ops::functional::linear;
 use crate::ops::method::Sub;
 use crate::ops::primitives::{Contramap, Ring};
-use crate::tensor::{axis::Lanes, live::Live, mapping::Rows as Layout};
-use furiosa_opt_std::prelude::*;
-
-use super::{Attention, Chip, KeyValue, TileGroups};
-use crate::ops::functional::index::table::{BlockCounts, BlockIndex};
-use crate::specialize::attention::Strategy;
+use crate::tensor::axis::Lanes;
 use crate::tensor::cache::{Block, Blocks};
+use crate::tensor::live::Live;
+use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::scalar::{F32, Value};
-use std::marker::PhantomData;
-
-use crate::ops::functional::linear;
+use furiosa_opt_std::prelude::*;
 pub use paged::{Pages, Read};
+use std::marker::PhantomData;
 
 pub mod causal;
 mod paged;

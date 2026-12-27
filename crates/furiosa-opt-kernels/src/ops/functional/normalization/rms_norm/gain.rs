@@ -9,7 +9,7 @@ use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::{Contramap, Ordered, Packets};
 
 use super::super::{Chunk, Cluster, FeatureSlices};
-use crate::tensor::form::Weight;
+use crate::tensor::Weight;
 
 /// A norm's learned per-feature scale, in a form the norm reads into each feature slice.
 pub trait Learned<

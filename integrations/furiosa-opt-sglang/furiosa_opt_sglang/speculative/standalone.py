@@ -14,24 +14,22 @@ from pydantic import BaseModel
 from sglang.srt.runtime_context import get_exec, get_model, get_serving
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.placement import draft_device
-from furiosa_opt_engine.speculative import (
-    DraftRequest,
-    DraftSession,
-    cache_memory_budget,
-    resolve_mask_token,
-    validate_draft_decoder,
-    validate_draft_vocabulary,
-)
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.checkpoint import checkout
-from furiosa_opt_sglang.decoder import RELEASED, Decoder, Location
+from furiosa_opt_sglang.decoder import RELEASED, Decoder, Location, budget
 from furiosa_opt_sglang.platform import (
     CACHE_DTYPES,
     DRAFT_PLACEMENT_ENV,
     CacheDtype,
     Refused,
 )
+from furiosa_opt_sglang.speculative.compatibility import (
+    draft_device,
+    resolve_mask_token,
+    validate_draft_decoder,
+    validate_draft_vocabulary,
+)
+from furiosa_opt_sglang.speculative.session import DraftRequest, DraftSession
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Set
@@ -124,27 +122,24 @@ class Draft:
             if options.speculative_draft_kv_cache_dtype is not None
             else cast(CacheDtype, model.kv_cache_dtype)
         )
-        loads: Options = {"chips": target.model.chips}
+        target_spec = target.model.spec
+        loads: Options = {"chips": target_spec.chips}
         if (engine_cache_dtype := CACHE_DTYPES[cache_dtype]) is not None:
             loads["kv_cache"] = engine_cache_dtype
         # As the target's load is under deterministic inference.
         if cast("bool", get_exec().deterministic.enable_deterministic_inference):
             loads["batch_invariant"] = True
-        # The Storage decoder is selected from the config alone, so a draft model whose cache
-        # cannot follow the target's is refused before a device opens or a weight is read.
+        # The stored root is selected from the config alone, so a draft model whose cache cannot
+        # follow the target's is refused before a device opens or a weight is read.
         try:
-            draft_model = engine.Decoder.open(mapped, **loads)
-            validate_draft_decoder(target.model, draft_model, context)
+            draft_model = engine.CausalLM.from_checkpoint(mapped, **loads)
+            validate_draft_decoder(target_spec.limits, draft_model.spec.limits, context)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
         requested = options.draft_placement
         placement = None if requested is None else requested.engine()
         try:
-            device = draft_device(
-                target.device,
-                placement,
-                target.model.chips,
-            )
+            device = draft_device(target.device, placement, target_spec.chips)
         except ValueError as error:
             raise Refused(DRAFT_PLACEMENT_ENV, str(error)) from None
         try:
@@ -160,14 +155,12 @@ class Draft:
         draft = self._decoder
         if draft.device.placement == target.device.placement:
             return target.blocks(target_memory, draft)
-        device = draft.device
-        draft_memory = cache_memory_budget(device.available, device.capacity, utilization)
-        return min(target.blocks(target_memory), draft.blocks(draft_memory))
+        return min(target.blocks(target_memory), draft.blocks(budget(draft.device, utilization)))
 
     def allocate(self, blocks: int) -> None:
         """Allocate a shared draft session with the target token pool's block capacity."""
         self._session = DraftSession(
-            self._decoder.model.cache,
+            self._decoder.model.spec.limits.cache,
             self._decoder.device,
             blocks,
             self._decoder.vocabulary,
@@ -183,7 +176,8 @@ class Draft:
             raise RuntimeError("the target's token pool must be sized before drafting")
         session.retain(tuple(request.rid for request in requests))
         return session.propose(
-            draft.loaded,
+            # A draft loads as a causal language model only.
+            cast("engine.CausalLM[engine.device.Dram]", draft.loaded),
             tuple(
                 DraftRequest(
                     request.rid,

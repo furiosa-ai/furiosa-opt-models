@@ -2,13 +2,13 @@
 //! restores by their rows' scales: the packed gate/up and the down projections run on a span's live
 //! rows a band at a time, through HBM, where their SwiGLU runs over rows.
 
-use crate::Begin;
 use crate::Module;
 use crate::modules::lora;
 use crate::ops::functional::linear::{Affine, Linear, Matrix};
 use crate::ops::functional::normalization::span::Owned;
 use crate::ops::functional::pointwise::SwiGlu;
 use crate::ops::functional::swiglu::GateUp;
+use crate::schedule::Begin;
 use crate::tensor::live::{Fill, Live};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;

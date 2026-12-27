@@ -2,51 +2,30 @@
 //! them and returns the history, an `Attend` child attends over it and an output child projects it.
 
 pub use appended::Appended;
-
 pub use cache::{Cached, KeyValue};
-
 pub use cross::{Cross, PositionedCross, PositionedKeyValue, PositionedProjection};
-
 pub use full::{Full, Unprojected};
-
 pub use joint::Joint;
-
 pub use latent::{Latent, LatentProjection, Sparse};
-
 pub use positioned::Positioned;
-
 pub use selected::Selected;
-
 pub use shared::Shared;
-
 pub use stored::{Source, Stored};
 
 use crate::Module;
-
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 mod appended;
-
 mod cache;
-
 mod cross;
-
 mod full;
-
 mod joint;
-
 pub mod key_value;
-
 mod latent;
-
 mod positioned;
-
 pub mod relative;
-
 mod selected;
-
 mod shared;
-
 mod stored;
 
 /// Attends queries over the history a cache stage returns; a trait beside `Module`, as each kind

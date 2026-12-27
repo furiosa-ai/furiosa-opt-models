@@ -1,10 +1,11 @@
 //! Checked runtime modulation spans within a fixed allocation of rows.
 
+use crate::Error;
 use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;
 use core::{fmt, marker::PhantomData};
 use furiosa_opt_std::prelude::*;
-use std::{io, ops::Range};
+use std::ops::Range;
 
 /// Three contiguous modulated spans, followed by unmodulated guard rows, within `R` rows.
 ///
@@ -51,32 +52,32 @@ impl<R: AxisName, const EDGE: usize, const TABLE_ROWS: [usize; 3]> SpanPlan<R, E
 
     /// Check row counts without rounding or extending any modulated span into the guards.
     /// Empty spans and empty work are allowed. Invalid alignment, overflow, truncated work,
-    /// or work outside `R` returns [`io::ErrorKind::InvalidInput`].
-    pub fn try_packed(span_rows: [usize; 3], work_rows: usize) -> io::Result<Self> {
+    /// or work outside `R` returns [`Error::Invalid`].
+    pub fn try_packed(span_rows: [usize; 3], work_rows: usize) -> Result<Self, Error> {
         let capacity = const { Self::CAPACITY_STRIPS };
         let mut total = 0usize;
         for (index, rows) in span_rows.into_iter().enumerate() {
             if !rows.is_multiple_of(EDGE) {
-                return Err(invalid(format!(
+                return Err(Error::invalid(format!(
                     "span_rows[{index}]: {rows} is not aligned to {EDGE} rows"
                 )));
             }
             total = total
                 .checked_add(rows)
-                .ok_or_else(|| invalid("span_rows: sum overflows usize"))?;
+                .ok_or_else(|| Error::invalid("span_rows: sum overflows usize"))?;
         }
         if !work_rows.is_multiple_of(EDGE) {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "work_rows: {work_rows} is not aligned to {EDGE} rows"
             )));
         }
         if total > work_rows {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "work_rows: {work_rows} truncates {total} modulated rows"
             )));
         }
         if work_rows / EDGE > capacity {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "work_rows: {work_rows} exceeds capacity {}",
                 R::SIZE
             )));
@@ -131,12 +132,13 @@ impl<R: AxisName, const EDGE: usize, const TABLE_ROWS: [usize; 3]> SpanPlan<R, E
 
     /// Encode the three span lengths and total work in **strip counts**, not row counts, for I32 transport.
     /// Fails if a count does not fit I32; host-only geometry need not have that transport limit.
-    pub fn strip_counts(&self) -> io::Result<[i32; 4]> {
+    pub fn strip_counts(&self) -> Result<[i32; 4], Error> {
         let counts = [self.strips[0], self.strips[1], self.strips[2], self.work];
         let mut encoded = [0; 4];
         for (index, count) in counts.into_iter().enumerate() {
-            encoded[index] = i32::try_from(count)
-                .map_err(|_| invalid(format!("strip_counts[{index}]: {count} does not fit I32")))?;
+            encoded[index] = i32::try_from(count).map_err(|_| {
+                Error::invalid(format!("strip_counts[{index}]: {count} does not fit I32"))
+            })?;
         }
         Ok(encoded)
     }
@@ -172,13 +174,12 @@ impl<R: AxisName, Chips: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]>
     pub(crate) async fn upload(
         device: &mut Device,
         plan: &SpanPlan<R, EDGE, TABLE_ROWS>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, Error> {
         let counts = plan.strip_counts()?;
         let mut upload = async |value| {
             HostTensor::<i32, m![1]>::from_vec([value])
                 .to_hbm::<Chips, m![1]>(&mut device.pdma)
                 .await
-                .map_err(io::Error::other)
         };
         let counts = [
             upload(counts[0]).await?,
@@ -202,10 +203,6 @@ impl<R: AxisName, Chips: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]>
             self.counts[3].extent::<m![R / { EDGE }]>(),
         ])
     }
-}
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
 #[cfg(test)]
@@ -311,7 +308,7 @@ mod tests {
             ([usize::MAX - 15, 16, 0], 256, "overflows"),
         ] {
             let error = SpanPlan::<Rows<256>, 16>::try_packed(rows, work).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(matches!(error, Error::Invalid(_)), "{error}");
             assert!(error.to_string().contains(reason), "{error}");
         }
         assert!(SpanPlan::<Rows<512>, 64>::try_packed([16, 64, 64], 512).is_err());
@@ -327,7 +324,7 @@ mod tests {
         for rows in [[Large::SIZE, 0, 0], [0, 0, 0]] {
             let plan = SpanPlan::<Large, 16>::try_packed(rows, Large::SIZE).unwrap();
             let error = plan.strip_counts().unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(matches!(error, Error::Invalid(_)), "{error}");
             assert!(error.to_string().contains("does not fit I32"));
         }
     }

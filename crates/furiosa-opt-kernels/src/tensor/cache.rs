@@ -5,7 +5,7 @@ use super::parallel::Chip;
 use crate::tensor::memory::blocks;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer as Buffer;
-use std::io;
+use std::fmt;
 #[cfg(test)]
 use std::{error::Error, ops::Range};
 
@@ -13,9 +13,6 @@ axes![
     Block = 16,   // token rows one cache block stores
     KeyValue = 2, // the key and the value each token stores
 ];
-
-/// A cache that stores each key and value in BF16.
-pub type Bf16 = bf16;
 
 /// A runtime-sized cache of one layer or of several, each layer's blocks an equal range after the
 /// previous layer's, with each token's key and value stored together.
@@ -39,21 +36,32 @@ impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> Blocks<Heads, Di
     /// The layers' storages split into blocks, one layer's after another; refuse a partial or
     /// unaligned block, layers of unequal blocks, or more blocks a layer than signed byte offsets
     /// reach.
-    pub fn from_buffers(layers: impl IntoIterator<Item = Buffer>) -> io::Result<Self> {
+    pub fn from_buffers(layers: impl IntoIterator<Item = Buffer>) -> Result<Self, crate::Error> {
         let layers = (layers.into_iter())
             .map(|layer| blocks(layer, Self::BLOCK_STRIDE as usize))
-            .collect::<io::Result<Vec<Vec<_>>>>()?;
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+            .collect::<Result<Vec<Vec<_>>, _>>()?;
         let entries = layers.first().map_or(0, Vec::len);
         if layers.iter().any(|layer| layer.len() != entries) {
-            return Err(invalid("cache layers hold unequal blocks"));
+            return Err(crate::Error::invalid("cache layers hold unequal blocks"));
         }
         if entries > Self::MAX_BLOCKS {
-            return Err(invalid("cache blocks exceed signed byte offsets"));
+            return Err(crate::Error::invalid(
+                "cache blocks exceed signed byte offsets",
+            ));
         }
         Ok(Self {
             tokens: layers.into_iter().flatten().collect(),
         })
+    }
+}
+
+impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> fmt::Debug
+    for Blocks<Heads, Dimension, D, Chips>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Blocks")
+            .field("tokens", &self.tokens)
+            .finish()
     }
 }
 

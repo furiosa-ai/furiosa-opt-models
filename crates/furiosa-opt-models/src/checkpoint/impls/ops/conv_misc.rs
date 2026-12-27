@@ -1,5 +1,5 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for convolution,
-//! reduction, index, pointwise, mapping, and collective ops.
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
+//! convolution, reduction, index, pointwise, mapping, and collective ops.
 
 use std::f64::consts::PI;
 use std::marker::PhantomData;
@@ -36,18 +36,17 @@ use furiosa_opt_kernels::tensor::mapping::{Reshape, Split};
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 
+use crate::Error;
 use crate::checkpoint::impls::{
-    HostReader, RawPairTarget, RawReader, RawTarget, TripleTarget, ready_vec,
+    HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, ready_vec,
 };
-use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
-};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 
 fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
     Arc::new(move || Ok(values.clone()))
 }
 
-fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, LoadError> {
+fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, Error> {
     let rows = shape[0];
     let mut children = Children::default();
     let magnitude =
@@ -71,7 +70,7 @@ fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, LoadErro
 
 fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<RawReader<bf16>, LoadError> {
+) -> Result<RawReader<bf16>, Error> {
     let (inputs, taps) = (In::SIZE, Tap::SIZE);
     let normed = normed(loader, &[Out::SIZE, inputs, taps])?;
     let at = |index: usize| {
@@ -88,7 +87,7 @@ fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static
 
 fn band_values<C: AxisName, X: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<RawReader<bf16>, LoadError> {
+) -> Result<RawReader<bf16>, Error> {
     const TAPS: usize = 7;
     let channels = C::SIZE;
     let normed = normed(loader, &[1, channels, TAPS])?;
@@ -111,7 +110,7 @@ fn band_values<C: AxisName, X: M + 'static>(
 
 fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<(RawReader<bf16>, RawReader<f32>), LoadError> {
+) -> Result<(RawReader<bf16>, RawReader<f32>), Error> {
     const THREE: usize = 3;
     let (inputs, outputs) = (In::SIZE, Out::SIZE);
     let direction = loader.field("weight_v", "weight_v", |l| l.name());
@@ -123,7 +122,7 @@ fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'st
         Some(&[i, o, kernel]) if i == inputs && o == outputs && kernel >= STRIDE => kernel,
         Some(shape) => {
             loader.read(&direction);
-            return Err(LoadError::InvalidData {
+            return Err(Error::InvalidData {
                 name: direction,
                 reason: format!(
                     "shape {shape:?}, the leaf holds [{inputs}, {outputs}, at least {STRIDE}]"
@@ -168,7 +167,7 @@ fn snake_forms<C: AxisName, X: M + 'static>(
         HostReader<i32, m![{ X }, { m![C] }]>,
         HostReader<f32, m![{ X }, { m![C] }]>,
     ),
-    LoadError,
+    Error,
 > {
     let mut children = Children::default();
     let alpha = children.ask(loader.field("alpha", "alpha", |l| l.floats(&[C::SIZE])))?;
@@ -194,14 +193,14 @@ fn learned_registers<
     const SHAPE: RegisterShape,
 >(
     loader: &mut Loader<'_>,
-) -> Result<RawReader<f32>, LoadError> {
+) -> Result<RawReader<f32>, Error> {
     const {
         if let RegisterShape::Batched(learned) = SHAPE {
             assert!(learned <= N);
         }
     }
     let (name, view) = loader.tensor()?;
-    let invalid = |reason| LoadError::InvalidData {
+    let invalid = |reason| Error::InvalidData {
         name: name.clone(),
         reason,
     };
@@ -227,7 +226,7 @@ fn learned_registers<
     }
     let mut values = Checkpoint::floats(&view).ok_or_else(|| {
         invalid(format!(
-            "stored as {:?}, the leaf holds FP32 values",
+            "stored as {}, the leaf holds FP32 values",
             view.dtype()
         ))
     })?;
@@ -240,17 +239,14 @@ fn learned_registers<
 impl<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static, T, B, const D: usize, P> Load
     for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>
 where
-    T: RawTarget<bf16>,
+    T: Target<RawReader<bf16>>,
     B: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "", |l| {
-                Coefficients::<In, Out, Tap, X, T>::from_raw(
-                    l,
-                    dense_coefficients::<In, Out, Tap, X>,
-                )
+                load_raw(l, dense_coefficients::<In, Out, Tap, X>)
             }))?;
             let bias = children.ask(l.field("bias", "bias", B::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
@@ -263,12 +259,10 @@ where
     }
 }
 
-impl<C: AxisName, X: M + 'static, T: RawTarget<bf16>> Load for Convolution<Band<C, X, T>> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Convolution<Band<C, X, T>> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let weight = l.field("weight", "", |l| {
-                Band::<C, X, T>::from_raw(l, band_values::<C, X>)
-            })?;
+            let weight = l.field("weight", "", |l| load_raw(l, band_values::<C, X>))?;
             Ok(Self {
                 weight,
                 bias: (),
@@ -278,57 +272,10 @@ impl<C: AxisName, X: M + 'static, T: RawTarget<bf16>> Load for Convolution<Band<
     }
 }
 
-impl<W: Tree, B: Tree, const STRIDE: usize, const DILATION: usize, P> Tree
-    for Convolution<W, B, STRIDE, DILATION, P>
-{
-    type In<X: Memory> = Convolution<W::In<X>, B::In<X>, STRIDE, DILATION, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let weight = path.push("weight", |p| W::map::<From, To, O>(&from.weight, op, p))?;
-        let bias = path.push("bias", |p| B::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(Convolution {
-            weight,
-            bias,
-            pads: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            W::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            B::zip::<Base, Patch, Out, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(Convolution {
-            weight,
-            bias,
-            pads: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("weight", |p| {
-            W::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            B::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+leaves! {
+    [W, B; const STRIDE: usize, const DILATION: usize, P] Convolution<W, B, STRIDE, DILATION, P>;
+    In<X> = Convolution<W::In<X>, B::In<X>, STRIDE, DILATION, P>;
+    { weight: W, bias: B; pads: PhantomData }
 }
 
 // ConvolutionTranspose
@@ -336,17 +283,13 @@ impl<W: Tree, B: Tree, const STRIDE: usize, const DILATION: usize, P> Tree
 impl<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'static, T, B, P> Load
     for ConvolutionTranspose<TransposeCoefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>
 where
-    (T, B): RawPairTarget<bf16, f32>,
+    (T, B): Target<(RawReader<bf16>, RawReader<f32>)>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (weight, bias) =
-                <(TransposeCoefficients<In, Out, STRIDE, X, T>, B)>::from_raw_pair(
-                    l,
-                    transpose_phases::<In, Out, STRIDE, X>,
-                )?;
+            let (weight, bias) = load_raw_pair(l, transpose_phases::<In, Out, STRIDE, X>)?;
             Ok(Self {
-                weight,
+                weight: TransposeCoefficients::new(weight),
                 bias,
                 pads: PhantomData,
             })
@@ -354,73 +297,25 @@ where
     }
 }
 
-impl<W: Tree, B: Tree, const STRIDE: usize, P> Tree for ConvolutionTranspose<W, B, STRIDE, P> {
-    type In<X: Memory> = ConvolutionTranspose<W::In<X>, B::In<X>, STRIDE, P>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let weight = path.push("weight", |p| W::map::<From, To, O>(&from.weight, op, p))?;
-        let bias = path.push("bias", |p| B::map::<From, To, O>(&from.bias, op, p))?;
-        Ok(ConvolutionTranspose {
-            weight,
-            bias,
-            pads: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight = path.push("weight", |p| {
-            W::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        let bias = path.push("bias", |p| {
-            B::zip::<Base, Patch, Out, O>(&base.bias, &patch.bias, op, p)
-        })?;
-        Ok(ConvolutionTranspose {
-            weight,
-            bias,
-            pads: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("weight", |p| {
-            W::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })?;
-        path.push("bias", |p| {
-            B::overwrite::<Target, Patch, O>(&mut target.bias, &patch.bias, op, p)
-        })
-    }
+leaves! {
+    [W, B; const STRIDE: usize, P] ConvolutionTranspose<W, B, STRIDE, P>;
+    In<X> = ConvolutionTranspose<W::In<X>, B::In<X>, STRIDE, P>;
+    { weight: W, bias: B; pads: PhantomData }
 }
 
 // Snake
 
 impl<C: AxisName, X: M + 'static, I, F> Load for Snake<C, X, I, F>
 where
-    (I, I, F): TripleTarget<
-            i32,
-            m![{ X }, { m![C] }],
-            i32,
-            m![{ X }, { m![C] }],
-            f32,
-            m![{ X }, { m![C] }],
-        >,
+    (I, I, F): Target<(
+        HostReader<i32, m![{ X }, { m![C] }]>,
+        HostReader<i32, m![{ X }, { m![C] }]>,
+        HostReader<f32, m![{ X }, { m![C] }]>,
+    )>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (periods, offset, weight) = <(I, I, F)>::from_triple(l, snake_forms::<C, X>)?;
+            let (periods, offset, weight) = load_triple(l, snake_forms::<C, X>)?;
             Ok(Self {
                 periods,
                 offset,
@@ -431,72 +326,23 @@ where
     }
 }
 
-impl<C: AxisName, X: M, I: Tree, F: Tree> Tree for Snake<C, X, I, F> {
-    type In<T: Memory> = Snake<C, X, I::In<T>, F::In<T>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let periods = path.push("periods", |p| I::map::<From, To, O>(&from.periods, op, p))?;
-        let offset = path.push("offset", |p| I::map::<From, To, O>(&from.offset, op, p))?;
-        let weight = path.push("weight", |p| F::map::<From, To, O>(&from.weight, op, p))?;
-        Ok(Snake {
-            periods,
-            offset,
-            weight,
-            shape: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let periods = path.push("periods", |p| {
-            I::zip::<Base, Patch, Out, O>(&base.periods, &patch.periods, op, p)
-        })?;
-        let offset = path.push("offset", |p| {
-            I::zip::<Base, Patch, Out, O>(&base.offset, &patch.offset, op, p)
-        })?;
-        let weight = path.push("weight", |p| {
-            F::zip::<Base, Patch, Out, O>(&base.weight, &patch.weight, op, p)
-        })?;
-        Ok(Snake {
-            periods,
-            offset,
-            weight,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("periods", |p| {
-            I::overwrite::<Target, Patch, O>(&mut target.periods, &patch.periods, op, p)
-        })?;
-        path.push("offset", |p| {
-            I::overwrite::<Target, Patch, O>(&mut target.offset, &patch.offset, op, p)
-        })?;
-        path.push("weight", |p| {
-            F::overwrite::<Target, Patch, O>(&mut target.weight, &patch.weight, op, p)
-        })
+leaves! {
+    [I, F; C: AxisName, X: M] Snake<C, X, I, F>;
+    In<T> = Snake<C, X, I::In<T>, F::In<T>>;
+    {
+        periods: I,
+        offset: I,
+        weight: F;
+        shape: PhantomData,
     }
 }
 
 // Waveform
 
-impl<C: AxisName, X: M + 'static, T: RawTarget<bf16>> Load for Waveform<C, X, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<C, X, T> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let band = l.field("band", "", |l| T::from_raw(l, band_values::<C, X>))?;
+            let band = l.field("band", "", |l| load_raw(l, band_values::<C, X>))?;
             Ok(Self {
                 band,
                 shape: PhantomData,
@@ -505,169 +351,25 @@ impl<C: AxisName, X: M + 'static, T: RawTarget<bf16>> Load for Waveform<C, X, T>
     }
 }
 
-impl<C: AxisName, X: M, T: Tree> Tree for Waveform<C, X, T> {
-    type In<R: Memory> = Waveform<C, X, T::In<R>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let band = path.push("band", |p| T::map::<From, To, O>(&from.band, op, p))?;
-        Ok(Waveform {
-            band,
-            shape: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let band = path.push("band", |p| {
-            T::zip::<Base, Patch, Out, O>(&base.band, &patch.band, op, p)
-        })?;
-        Ok(Waveform {
-            band,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("band", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.band, &patch.band, op, p)
-        })
-    }
+leaves! {
+    [T; C: AxisName, X: M] Waveform<C, X, T>;
+    In<R> = Waveform<C, X, T::In<R>>;
+    { band: T; shape: PhantomData }
 }
 
-// Lift
-
-impl Load for Lift {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Lift {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// convolution::residual::Sum
-
-impl Load for ResidualSum {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for ResidualSum {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// convolution::residual::Mean
-
-impl<P> Load for ResidualMean<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self(PhantomData)))
-    }
-}
-
-impl<P> Tree for ResidualMean<P> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
+parameters! {
+    Lift => Self,
+    ResidualSum => Self,
+    [P] ResidualMean<P> => Self(PhantomData),
 }
 
 // Argmax
 
-impl<V: AxisName, Chips: M, Indices: RawTarget<i32>> Load for Argmax<V, Chips, Indices> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, Chips, Indices> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let indices = l.field("indices", "indices", |l| {
-                Indices::from_raw_const(l, |_| {
+                load_raw_const(l, |_| {
                     let ranks: Vec<i32> = (0..V::SIZE)
                         .map(|index| (V::SIZE - 1 - index) as i32)
                         .collect();
@@ -682,86 +384,14 @@ impl<V: AxisName, Chips: M, Indices: RawTarget<i32>> Load for Argmax<V, Chips, I
     }
 }
 
-impl<V: AxisName, Chips: M, Indices: Tree> Tree for Argmax<V, Chips, Indices> {
-    type In<X: Memory> = Argmax<V, Chips, Indices::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let indices = path.push("indices", |p| {
-            Indices::map::<From, To, O>(&from.indices, op, p)
-        })?;
-        Ok(Argmax {
-            indices,
-            vocabulary: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let indices = path.push("indices", |p| {
-            Indices::zip::<Base, Patch, Out, O>(&base.indices, &patch.indices, op, p)
-        })?;
-        Ok(Argmax {
-            indices,
-            vocabulary: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("indices", |p| {
-            Indices::overwrite::<Target, Patch, O>(&mut target.indices, &patch.indices, op, p)
-        })
-    }
+leaves! {
+    [Indices; V: AxisName, Chips: M] Argmax<V, Chips, Indices>;
+    In<X> = Argmax<V, Chips, Indices::In<X>>;
+    { indices: Indices; vocabulary: PhantomData }
 }
 
-// Scatter
-
-impl Load for Scatter {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Scatter {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
+parameters! {
+    Scatter => Self,
 }
 
 // Registers
@@ -771,14 +401,14 @@ impl<
     const AT: usize,
     const N: usize,
     Chips: M + 'static,
-    T: RawTarget<f32>,
+    T: Target<RawReader<f32>>,
     const SHAPE: RegisterShape,
 > Load for Registers<W, AT, N, Chips, T, SHAPE>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let rows = l.field("rows", "", |l| {
-                T::from_raw(l, learned_registers::<W, N, Chips, SHAPE>)
+                load_raw(l, learned_registers::<W, N, Chips, SHAPE>)
             })?;
             Ok(Self {
                 rows,
@@ -788,97 +418,26 @@ impl<
     }
 }
 
-impl<W: AxisName, const AT: usize, const N: usize, Chips: M, T: Tree, const SHAPE: RegisterShape>
-    Tree for Registers<W, AT, N, Chips, T, SHAPE>
-{
-    type In<X: Memory> = Registers<W, AT, N, Chips, T::In<X>, SHAPE>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let rows = path.push("rows", |p| T::map::<From, To, O>(&from.rows, op, p))?;
-        Ok(Registers {
-            rows,
-            shape: PhantomData,
-        })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let rows = path.push("rows", |p| {
-            T::zip::<Base, Patch, Out, O>(&base.rows, &patch.rows, op, p)
-        })?;
-        Ok(Registers {
-            rows,
-            shape: PhantomData,
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("rows", |p| {
-            T::overwrite::<Target, Patch, O>(&mut target.rows, &patch.rows, op, p)
-        })
-    }
+leaves! {
+    [T; W: AxisName, const AT: usize, const N: usize, Chips: M, const SHAPE: RegisterShape]
+    Registers<W, AT, N, Chips, T, SHAPE>;
+    In<X> = Registers<W, AT, N, Chips, T::In<X>, SHAPE>;
+    { rows: T; shape: PhantomData }
 }
 
-// Gather
-
-impl Load for Gather {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Gather {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
+parameters! {
+    Gather => Self,
 }
 
 // Derive
 
 impl<Rows: AxisName, Chips: M + 'static, X: Memory> Load for Derive<Rows, Chips, X>
 where
-    X::Tensor<i32, Chips, m![Rows, 1 # 8]>: RawTarget<i32>,
-    X::Tensor<i32, Chips, Grid<Rows>>: RawTarget<i32>,
-    X::Tensor<i32, Chips, Pairs<Rows>>: RawTarget<i32>,
+    X::Tensor<i32, Chips, m![Rows, 1 # 8]>: Target<RawReader<i32>>,
+    X::Tensor<i32, Chips, Grid<Rows>>: Target<RawReader<i32>>,
+    X::Tensor<i32, Chips, Pairs<Rows>>: Target<RawReader<i32>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let lanes = |count: usize, value: &dyn Fn(usize) -> Option<usize>| -> Vec<i32> {
             let values = (0..count).map(|at| value(at).map_or(0, |index| index as i32));
             values.collect::<Vec<_>>().repeat(Chips::SIZE)
@@ -886,21 +445,21 @@ where
         let row = Rows::SIZE;
         loader.strict(|l| {
             let iota = l.field("iota", "iota", |l| {
-                <X::Tensor<i32, Chips, m![Rows, 1 # 8]>>::from_raw_const(l, |_| {
+                load_raw_const(l, |_| {
                     Ok(ready_raw(lanes(row * 8, &|at| {
                         (at % 8 == 0).then_some(at / 8)
                     })))
                 })
             })?;
             let grid = l.field("grid", "grid", |l| {
-                <X::Tensor<i32, Chips, Grid<Rows>>>::from_raw_const(l, |_| {
+                load_raw_const(l, |_| {
                     Ok(ready_raw(lanes(row * row * 8, &|at| {
                         (at % 8 == 0).then_some(at / 8 / row)
                     })))
                 })
             })?;
             let pairs = l.field("pairs", "pairs", |l| {
-                <X::Tensor<i32, Chips, Pairs<Rows>>>::from_raw_const(l, |_| {
+                load_raw_const(l, |_| {
                     Ok(ready_raw(lanes(row * 8, &|at| {
                         (at % 8 < 4).then_some(at % 8)
                     })))
@@ -911,948 +470,45 @@ where
     }
 }
 
-impl<Rows: AxisName, Chips: M + 'static> Tree for Derive<Rows, Chips, Hbm> {
-    type In<X: Memory> = Derive<Rows, Chips, X>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let iota = path.push("iota", |p| op.leaf(&from.iota, p))?;
-        let grid = path.push("grid", |p| op.leaf(&from.grid, p))?;
-        let pairs = path.push("pairs", |p| op.leaf(&from.pairs, p))?;
-        Ok(Derive { iota, grid, pairs })
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let iota = path.push("iota", |p| op.leaf(&base.iota, &patch.iota, p))?;
-        let grid = path.push("grid", |p| op.leaf(&base.grid, &patch.grid, p))?;
-        let pairs = path.push("pairs", |p| op.leaf(&base.pairs, &patch.pairs, p))?;
-        Ok(Derive { iota, grid, pairs })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("iota", |p| op.leaf(&mut target.iota, &patch.iota, p))?;
-        path.push("grid", |p| op.leaf(&mut target.grid, &patch.grid, p))?;
-        path.push("pairs", |p| op.leaf(&mut target.pairs, &patch.pairs, p))
+leaves! {
+    [; Rows: AxisName, Chips: M + 'static] Derive<Rows, Chips, Hbm>;
+    In<X> = Derive<Rows, Chips, X>;
+    {
+        iota: HbmTensor<i32, Chips, m![Rows, 1 # 8]>,
+        grid: HbmTensor<i32, Chips, Grid<Rows>>,
+        pairs: HbmTensor<i32, Chips, Pairs<Rows>>,
     }
 }
 
-// pointwise::add::Add
-
-impl Load for Add {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
+parameters! {
+    Add => Self,
+    Relu => Self,
+    QuickGelu => Self,
+    Gelu => Self,
+    NewGelu => Self,
+    Silu => Self,
+    Sigmoid => Self,
+    Tanh => Self,
+    Multiply => Self,
+    QueryScale => Self,
+    GatedAdd => Self,
+    SwiGlu => Self,
+    [D] Convert<D> => Self(PhantomData),
+    Denormalize => Self,
+    Softplus => Self,
+    [Lower, Upper] Clamp<Lower, Upper> => Self(PhantomData),
+    Subtract => Self,
+    Abs => Self,
+    [Output] Reshape<Output> => Self::new(),
+    [Left, Right] Split<Left, Right> => Self::new(),
+    [P, Strategy] AllGather<P, Strategy> => Self::default(),
+    [P] AllReduce<P> => Self::default(),
 }
 
-impl Tree for Add {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
+parameters! {
+    Scale<Factor> { 0: Factor = "" }
 }
 
-// pointwise::activation
-
-impl Load for Relu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Relu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-impl Load for QuickGelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for QuickGelu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-impl Load for Gelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Gelu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-impl Load for NewGelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for NewGelu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-impl Load for Silu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Silu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-impl Load for Sigmoid {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Sigmoid {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-impl Load for Tanh {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Tanh {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// pointwise::multiply
-
-impl<Factor: Load> Load for Scale<Factor> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| l.field("0", "", Factor::load).map(Self))
-    }
-}
-
-impl<Factor: Tree> Tree for Scale<Factor> {
-    type In<X: Memory> = Scale<Factor::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("0", |p| Factor::map::<From, To, O>(&from.0, op, p))
-            .map(Scale)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("0", |p| {
-            Factor::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, p)
-        })
-        .map(Scale)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("0", |p| {
-            Factor::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
-}
-
-impl Load for Multiply {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Multiply {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-impl Load for QueryScale {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for QueryScale {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// pointwise::gated::Add
-
-impl Load for GatedAdd {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for GatedAdd {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// pointwise::SwiGlu
-
-impl Load for SwiGlu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for SwiGlu {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// pointwise::cast::Convert
-
-impl<D> Load for Convert<D> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self(PhantomData)))
-    }
-}
-
-impl<D> Tree for Convert<D> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// pointwise::rescale::Denormalize
-
-impl Load for Denormalize {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Denormalize {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// pointwise::softplus::Softplus
-
-impl Load for Softplus {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Softplus {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// pointwise::clamp::Clamp
-
-impl<Lower, Upper> Load for Clamp<Lower, Upper> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self(PhantomData)))
-    }
-}
-
-impl<Lower, Upper> Tree for Clamp<Lower, Upper> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// pointwise::subtract::Subtract
-
-impl Load for Subtract {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Subtract {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// pointwise::abs::Abs
-
-impl Load for Abs {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Abs {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// pointwise::sum::Sum
-
-impl<F: Load> Load for PointwiseSum<F> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|l| l.field("0", "", F::load).map(Self))
-    }
-}
-
-impl<F: Tree> Tree for PointwiseSum<F> {
-    type In<X: Memory> = PointwiseSum<F::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("0", |p| F::map::<From, To, O>(&from.0, op, p))
-            .map(PointwiseSum)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("0", |p| {
-            F::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, p)
-        })
-        .map(PointwiseSum)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("0", |p| {
-            F::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
-    }
-}
-
-// tensor::mapping::Reshape
-
-impl<Output> Load for Reshape<Output> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self(PhantomData)))
-    }
-}
-
-impl<Output> Tree for Reshape<Output> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// tensor::mapping::Split
-
-impl<Left, Right> Load for Split<Left, Right> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self(PhantomData)))
-    }
-}
-
-impl<Left, Right> Tree for Split<Left, Right> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self(PhantomData))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// ops::collective::AllGather
-
-impl<P, Strategy> Load for AllGather<P, Strategy> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self::default()))
-    }
-}
-
-impl<P, Strategy> Tree for AllGather<P, Strategy> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::default())
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::default())
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-// ops::collective::AllReduce
-
-impl<P> Load for AllReduce<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self::default()))
-    }
-}
-
-impl<P> Tree for AllReduce<P> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::default())
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::default())
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
+parameters! {
+    PointwiseSum<F> { 0: F = "" }
 }

@@ -32,6 +32,12 @@ pub struct Lift;
 impl<'x, S: Window, X: M> Module<&'x Rows<S, X>> for Lift {
     type Output = Frames<f32, Lifted, S, X>;
 
+    // The rows' chip mapping decides how many chips a decoder that starts here runs on.
+    const TOPOLOGY: Topology = Topology {
+        chips: X::SIZE as u8,
+        pes: 8,
+    };
+
     fn forward(&self, device: &mut Device, latent: &'x Rows<S, X>) -> Self::Output {
         let mut lifted = Frames::<f32, Lifted, S, X>::new();
         let mut ones: DmTensor<f32, X, m![1 # 2], m![1 # 256], m![Stereo, Latent]> =

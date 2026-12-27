@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
     from transformers import PretrainedConfig
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.load import Options
 
 CacheDtype = Literal["auto", "bf16", "bfloat16", "fp8", "fp8_e4m3"]
@@ -252,7 +252,7 @@ class DraftPlacement(BaseModel):
 
     def engine(self) -> engine.Placement:
         """These chips and PEs as the engine's placement."""
-        import furiosa_opt_engine as engine
+        import furiosa_opt_models as engine
 
         return engine.Placement(list(self.chips), range(*self.pes))
 

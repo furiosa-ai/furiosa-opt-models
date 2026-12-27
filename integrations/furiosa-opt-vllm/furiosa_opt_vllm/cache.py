@@ -1,5 +1,5 @@
-"""vLLM's cache layouts that the plugin reports, the spec vLLM assigns a group's layers, and the
-blocks a copy to or from host memory moves at once."""
+"""vLLM's cache layouts that the plugin reports, the spec vLLM assigns a group's layers, the memory
+a cache may take, and the blocks a copy to or from host memory moves at once."""
 
 from __future__ import annotations
 
@@ -26,6 +26,13 @@ def assigned(group: KVCacheGroupSpec, layer: str) -> KVCacheSpec:
             return specs[layer]
         case shared:
             return shared
+
+
+def budget(available: int, capacity: int, utilization: float, workspace: int = 0) -> int:
+    """Bytes per chip a cache may take of `available`, once `workspace` and the headroom that
+    `utilization` leaves of the device's `capacity` are set aside."""
+    headroom = capacity - int(capacity * utilization)
+    return max(0, min(available, capacity) - workspace - headroom)
 
 
 def runs(device: list[int], host: list[int], chips: int) -> list[tuple[int, int, int]]:

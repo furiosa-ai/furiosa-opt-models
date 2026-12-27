@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Final, assert_never, cast
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from typing_extensions import override
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.cache import Cache
 from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.generation.model import Model
@@ -95,12 +95,14 @@ def reload(module: Module) -> None:
     model, decoder, _ = served(module)
     mapped = decoder.checkpoint.mapped()
     copy = mapped.read() if decoder.copy is not None else None
-    source = engine.Decoder.open(mapped if copy is None else copy, **decoder.options)
+    source = type(decoder.model).from_checkpoint(
+        mapped if copy is None else copy, **decoder.options
+    )
     decoder.device.synchronize()
     released = replace(decoder, loaded=None)
     module.loaded = replace(model, core=released)
     del model, decoder
-    loaded = source.to_hbm(released.device)
+    loaded = source.to_device(released.device)
     module.loaded = replace(module.loaded, core=replace(released, loaded=loaded, copy=copy))
 
 
@@ -140,8 +142,9 @@ def resume(module: Module, tags: Collection[str] | None) -> None:
         released = module.asleep.get(tag)
         match released:
             case Weights(copy):
-                source = decoder.checkpoint.mapped() if copy is None else copy
-                loaded = engine.Decoder.open(source, **decoder.options).to_hbm(decoder.device)
+                checkpoint = decoder.checkpoint.mapped() if copy is None else copy
+                source = type(decoder.model).from_checkpoint(checkpoint, **decoder.options)
+                loaded = source.to_device(decoder.device)
                 module.loaded = replace(model, core=replace(decoder, loaded=loaded, copy=copy))
             case Storage(spec, blocks):
                 cache.storage = engine.decoder.Cache(spec, decoder.device, blocks)

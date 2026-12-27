@@ -49,9 +49,13 @@ pub type Stored<Hidden, Heads, Head> = HbmTensor<f8e4m3, Chip, Layout<Hidden, He
 pub type StoredIn<Hidden, Heads, Head, X = Hbm> =
     <X as Memory>::Tensor<f8e4m3, Chip, Layout<Hidden, Heads, Head>>;
 /// A head projection's stored weight: its codes, with `S` the row scales it keeps, if any.
-pub type Weights<Hidden, Heads, Head, S = ()> =
-    crate::tensor::form::fp8::Rows<m![Hidden], m![Heads, Head], Stored<Hidden, Heads, Head>, S>;
-pub type WeightsIn<Hidden, Heads, Head, S = (), X = Hbm> = crate::tensor::form::fp8::Rows<
+pub type Weights<Hidden, Heads, Head, S = ()> = crate::tensor::quant::fp8::ChannelScaled<
+    m![Hidden],
+    m![Heads, Head],
+    Stored<Hidden, Heads, Head>,
+    S,
+>;
+pub type WeightsIn<Hidden, Heads, Head, S = (), X = Hbm> = crate::tensor::quant::fp8::ChannelScaled<
     m![Hidden],
     m![Heads, Head],
     StoredIn<Hidden, Heads, Head, X>,

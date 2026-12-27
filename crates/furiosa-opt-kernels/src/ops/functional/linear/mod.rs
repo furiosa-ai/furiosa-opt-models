@@ -1,29 +1,26 @@
 //! BF16 row projections and affine parameter forms.
 
+use crate::Module;
+use crate::ops::functional::normalization::Spread;
+pub use crate::ops::primitives::contract;
+use crate::tensor::axis::Lanes;
+use crate::tensor::live::Live;
+use crate::tensor::{Weight, mapping};
 pub use affine::{Affine, Bias, output, query};
 pub(crate) use affine::{Coefficients, Inputs, Outputs};
+use core::borrow::Borrow;
+use core::marker::PhantomData;
 pub(crate) use decode::Matrix;
 pub use experts::Experts;
+use furiosa_opt_std::prelude::*;
 pub use rows::panels::Blocked;
 pub(crate) use rows::{LiveProjection, Projection};
 
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
-use crate::Module;
-use crate::ops::functional::normalization::Spread;
-use crate::tensor::form::Weight;
-use crate::tensor::mapping;
-use crate::tensor::{axis::Lanes, live::Live};
-
 pub mod affine;
-pub use crate::ops::primitives::contract;
 mod decode;
 pub(crate) mod experts;
 pub mod fp8;
-mod grouped;
+pub mod grouped;
 pub(crate) mod kernel;
 pub mod modulation;
 pub mod nvfp4;
@@ -32,8 +29,10 @@ mod quantize;
 pub mod restore;
 pub(crate) mod rows;
 pub mod scale;
+pub mod sharded;
 pub mod split;
 pub(crate) mod stream;
+pub(crate) mod tiling;
 
 /// Multiply BF16 input rows by retained [Out, In] coefficients transposed: its checkpoint's
 /// `weight`, held as `T`, a weight form or the ordinary HBM tensor, owned or borrowed.
@@ -91,7 +90,7 @@ where
         self.affine.forward(
             device,
             (Live::all().with(PhantomData), input.view(), |at| {
-                mapping::Rows::<Rows>::group(input.view(), at)
+                mapping::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -118,7 +117,7 @@ where
         self.affine.forward(
             device,
             (live.with(PhantomData), input.view(), |at| {
-                mapping::Rows::<Rows>::group(input.view(), at)
+                mapping::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -349,7 +348,7 @@ where
         self.affine.forward(
             device,
             (Live::all().with(PhantomData), input.view(), |at| {
-                mapping::Rows::<Rows>::group(input.view(), at)
+                mapping::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -375,7 +374,7 @@ where
             (
                 input.with(PhantomData::<Rows>),
                 input.value().view(),
-                |at| mapping::Rows::<Rows>::group(input.value().view(), at),
+                |at| mapping::RowGroups::<Rows>::group(input.value().view(), at),
             ),
         )
         .view()
@@ -399,7 +398,7 @@ pub(crate) mod tests {
     use crate::tensor::live::Live;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
-    use crate::{Module, ops::functional::linear::Linear, tensor::form::Weight};
+    use crate::{Module, ops::functional::linear::Linear, tensor::Weight};
     use core::marker::PhantomData;
 
     struct Fixture;

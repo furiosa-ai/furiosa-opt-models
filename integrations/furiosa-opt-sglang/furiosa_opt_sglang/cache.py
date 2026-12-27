@@ -12,7 +12,7 @@ from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator, paged
 from sglang.srt.mem_cache.memory_pool import KVCache
 from typing_extensions import override
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder import RELEASED
 
 if TYPE_CHECKING:
@@ -39,11 +39,11 @@ class Pages:
     def parse(cls, decoder: Decoder, heads: int, width: int) -> Self:
         """Refuse a row format whose blocks the engine sizes otherwise."""
         # PyTorch exposes its named dtypes through an untyped module lookup.
-        dtype = cast("torch.dtype", getattr(torch, decoder.model.kv_cache))
+        dtype = cast("torch.dtype", getattr(torch, decoder.model.spec.kv_cache))
         size = decoder.pool.block * 2 * heads * width * dtype.itemsize
         if size != decoder.pool.bytes:
             raise ValueError(f"the engine pages {decoder.pool.bytes} bytes a block, SGLang {size}")
-        return cls(decoder.pool, decoder.layers, decoder.model.chips, dtype, heads, width)
+        return cls(decoder.pool, decoder.layers, decoder.model.spec.chips, dtype, heads, width)
 
 
 @final
@@ -66,6 +66,8 @@ class Cache(KVCache):
             end_layer=layers.stop - 1,
         )
         self.pages = pages
+        # SGLang's own `device` names the CPU its bookkeeping lies on.
+        self.accelerator = device
         # The token pool's pages, rounded up, and its dummy page; None while released.
         self.storage: engine.decoder.Cache | None = engine.decoder.Cache(
             spec, device, (size + 2 * block - 1) // block
@@ -94,8 +96,8 @@ class Cache(KVCache):
     def get_kv_size_bytes(self) -> tuple[int, int]:
         if self.storage is None:
             raise RuntimeError(RELEASED)
-        total = sum(len(layer) for layer in self.storage.layers)
-        return total // 2, total // 2
+        half = self.storage.bytes // 2
+        return half, half
 
     @override
     def get_cpu_copy(
@@ -189,9 +191,9 @@ def copy(
     size, storage = pages.pool.bytes, cache.storage.layers[layer]
     windows = [storage.slice(block * size, size) for block in integers(blocks)]
 
-    def read(window: engine.HbmBuffer) -> torch.Tensor:
+    def read(window: engine.DramBuffer) -> torch.Tensor:
         host = engine.HostBuffer(len(window))
-        window.to_host(host).wait()
+        window.to_host(cache.accelerator, host).wait()
         return torch.frombuffer(host, dtype=torch.uint8)
 
     data = torch.cat([read(window) for window in windows])
@@ -202,5 +204,5 @@ def copy(
             raise ValueError("snapshot shape or dtype differs from the cache")
         data[inverse, offsets] = values.contiguous().view(torch.uint8).reshape(indices.numel(), -1)
         for window, value in zip(windows, data, strict=True):
-            _ = engine.HostBuffer(value.numpy().data).to_hbm(window)
+            _ = engine.HostBuffer(value.numpy().data).to_device(cache.accelerator, window)
     return data[inverse, offsets].contiguous().view(dtype).reshape(-1, *shape)

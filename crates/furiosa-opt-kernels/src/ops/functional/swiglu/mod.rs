@@ -6,16 +6,15 @@
 //!   projections, the SwiGLU, and the down projection, which takes its product in two steps
 //!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
 
-use furiosa_opt_std::prelude::*;
-
-use crate::Begin;
 use crate::Module;
 use crate::ops::functional::normalization::span::Owned;
 use crate::ops::functional::pointwise::{Flat, Float, SwiGlu};
 use crate::ops::method::{Direct, Main, Sub, Target, TensorUnit};
 use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, ZipWith};
+use crate::schedule::Begin;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 mod rows;
 pub mod spans;
@@ -373,8 +372,8 @@ mod tests {
     use crate::ops::functional::attention::geometry::Hidden;
     use crate::ops::functional::linear::Linear;
     use crate::ops::functional::normalization;
+    use crate::tensor::Weight;
     use crate::tensor::axis::Rows;
-    use crate::tensor::form::Weight;
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
 

@@ -14,7 +14,7 @@ from sglang.srt.model_executor.model_runner_components.attention_backend_setup i
 from sglang.srt.runtime_context import get_model, get_parallel, get_server_args, get_spec
 from typing_extensions import override
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_sglang import load
 from furiosa_opt_sglang.cache import Attention
 from furiosa_opt_sglang.decoder import Decoder
@@ -110,11 +110,7 @@ class Runner(ModelRunner):
             # Verification selects each draft position's token on the device, which only a causal
             # language model's head does.
             match loaded:
-                case Model(
-                    core=Decoder(
-                        model=engine.Decoder(output=engine.decoder.Output.TOKENS)
-                    ) as target,
-                ):
+                case Model(core=Decoder(model=engine.CausalLM()) as target):
                     pass
                 case _:
                     raise Refused(

@@ -10,8 +10,8 @@ use crate::ops::functional::normalization::adaptive::{
 use crate::ops::functional::normalization::{Chunk, FeatureSlices};
 use crate::ops::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, ZipWith};
-use crate::tensor::form::Weight;
-use crate::tensor::form::split::{Sides, Stacked};
+use crate::tensor::Weight;
+use crate::tensor::quant::split::{Sides, Stacked};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;

@@ -8,14 +8,14 @@ use crate::ops::functional::linear::Groups;
 use crate::ops::functional::scalar;
 use crate::ops::method::{Main, Sub};
 use crate::ops::primitives::{self, Along, Contramap, Fold, Map, Monoid, Ordered};
+use crate::tensor::axis::{Lanes, Single};
 use crate::tensor::cache::Block;
-use crate::tensor::scalar::Value;
-use crate::tensor::{
-    axis::{Lanes, Single},
-    live::Live,
-    mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices, Packets, Rows as Layout},
-    parallel::Chip,
+use crate::tensor::live::Live;
+use crate::tensor::mapping::{
+    BroadcastClusters as Cluster, BroadcastSlices as Slices, Packets, RowGroups as Layout,
 };
+use crate::tensor::parallel::Chip;
+use crate::tensor::scalar::Value;
 pub use derive::Derive;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -599,11 +599,10 @@ pub(crate) fn writes<R: AxisName, Chips: M>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::functional::attention::Attention;
     use crate::ops::functional::attention::geometry::QueryGroups;
     use crate::ops::functional::attention::gqa::{self, Paged};
     use crate::ops::functional::attention::tests::{Blocks, Chunks, Head, KvHeads};
-    use crate::specialize::attention::Strategy;
+    use crate::ops::functional::attention::{Attention, Strategy};
     use crate::tensor::axis::Eight;
     use crate::tensor::cache::KeyValue;
     use crate::tensor::live::tests::count;

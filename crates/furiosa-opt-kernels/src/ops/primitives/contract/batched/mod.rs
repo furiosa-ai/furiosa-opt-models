@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::layout::Layout;
 use super::{LANES, TRF_HALF};
-use crate::specialize::SLICES;
+use crate::ops::SLICES;
 use crate::tensor::map::{AxisFactor, ConstMapping};
 
 mod bf16;

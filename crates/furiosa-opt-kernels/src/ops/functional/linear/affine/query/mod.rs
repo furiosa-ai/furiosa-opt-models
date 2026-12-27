@@ -1,7 +1,6 @@
 use crate::tensor::axis;
-use furiosa_opt_std::prelude::*;
-
 use crate::tensor::parallel::Chip;
+use furiosa_opt_std::prelude::*;
 use group::Group;
 
 pub mod fp8;
@@ -59,7 +58,6 @@ mod tests {
     use super::launch::Normalized;
     use super::matrix::Dense;
     use super::*;
-    use crate::Begin;
     use crate::Module;
     use crate::modules::attention::{KeyValue, Projection};
     use crate::modules::generic::Either;
@@ -70,9 +68,10 @@ mod tests {
     use crate::ops::functional::normalization::{Blocked, Scaled, span::Span};
     use crate::ops::functional::rotary::group::{InputHalf, OutputHalf, Rotation};
     use crate::ops::functional::rotary::{Rotary, Row, SplitHalf};
-    use crate::tensor::form::Weight;
-    use crate::tensor::form::fp8::Cancelled;
+    use crate::schedule::Begin;
+    use crate::tensor::Weight;
     use crate::tensor::live::{self, Fill, Live, Spill};
+    use crate::tensor::quant::fp8::Cancelled;
     use crate::tensor::scalar::{F32, Value};
     use crate::tests::DEVICE;
     use core::marker::PhantomData;
@@ -91,12 +90,12 @@ mod tests {
 
     type Matrices = Projection<
         Affine<Dense<H, QueryHeads, Head>, ()>,
-        Affine<(Dense<H, KvHeads, Head>, ()), ()>,
-        Affine<(Dense<H, KvHeads, Head>, ()), ()>,
+        Affine<Dense<H, KvHeads, Head>, ()>,
+        Affine<Dense<H, KvHeads, Head>, ()>,
     >;
     type Quantized = Projection<
         Affine<super::fp8::Weights<H, QueryHeads, Head, Cancelled>, ()>,
-        Affine<(super::fp8::Weights<H, KvHeads, Head, Cancelled>, ()), ()>,
+        Affine<super::fp8::Weights<H, KvHeads, Head, Cancelled>, ()>,
         Affine<super::fp8::Weights<H, KvHeads, Head, HeadScales<KvHeads, Head>>, ()>,
     >;
 
@@ -247,8 +246,8 @@ mod tests {
             }
             Projection {
                 query: Affine::new(upload::<QueryHeads>(device, self.logical(0)).await, ()),
-                key: Affine::new((upload::<KvHeads>(device, self.logical(1)).await, ()), ()),
-                value: Affine::new((upload::<KvHeads>(device, self.logical(2)).await, ()), ()),
+                key: Affine::new(upload::<KvHeads>(device, self.logical(1)).await, ()),
+                value: Affine::new(upload::<KvHeads>(device, self.logical(2)).await, ()),
             }
         }
 
@@ -268,24 +267,21 @@ mod tests {
                 .unwrap();
             Projection {
                 query: Affine::new(
-                    crate::tensor::form::fp8::Rows::new(
+                    crate::tensor::quant::fp8::ChannelScaled::new(
                         upload::<QueryHeads>(device, &self.codes[0]).await,
                         Cancelled,
                     ),
                     (),
                 ),
                 key: Affine::new(
-                    (
-                        crate::tensor::form::fp8::Rows::new(
-                            upload::<KvHeads>(device, &self.codes[1]).await,
-                            Cancelled,
-                        ),
-                        (),
+                    crate::tensor::quant::fp8::ChannelScaled::new(
+                        upload::<KvHeads>(device, &self.codes[1]).await,
+                        Cancelled,
                     ),
                     (),
                 ),
                 value: Affine::new(
-                    crate::tensor::form::fp8::Rows::new(
+                    crate::tensor::quant::fp8::ChannelScaled::new(
                         upload::<KvHeads>(device, &self.codes[2]).await,
                         scales,
                     ),
@@ -308,8 +304,8 @@ mod tests {
     /// The dense projections of `Q` query heads over the key and value heads.
     type Heads<Q> = Projection<
         Affine<Dense<Narrow, Q, Head>, ()>,
-        Affine<(Dense<Narrow, KvHeads, Head>, ()), ()>,
-        Affine<(Dense<Narrow, KvHeads, Head>, ()), ()>,
+        Affine<Dense<Narrow, KvHeads, Head>, ()>,
+        Affine<Dense<Narrow, KvHeads, Head>, ()>,
     >;
     /// A launch's queries, `G` for each key and value head, as attention reads them.
     type Grouped<G> = HbmTensor<bf16, Chip, m![All, KvHeads, G, Head]>;
@@ -637,8 +633,8 @@ mod tests {
         }
         let projection: Heads<Q> = Projection {
             query: Affine::new(upload::<Q>(device, &weights[0]).await, ()),
-            key: Affine::new((upload::<KvHeads>(device, &weights[1]).await, ()), ()),
-            value: Affine::new((upload::<KvHeads>(device, &weights[2]).await, ()), ()),
+            key: Affine::new(upload::<KvHeads>(device, &weights[1]).await, ()),
+            value: Affine::new(upload::<KvHeads>(device, &weights[2]).await, ()),
         };
         async fn norm(device: &mut Device, gain: &[bf16]) -> Norm {
             let replicated = gain.repeat(head::Replica::SIZE);

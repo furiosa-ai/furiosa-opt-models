@@ -1,29 +1,24 @@
 //! Dense attention over caller-supplied visible keys.
 
-use super::flash;
-use super::{Rows, Scale};
+use super::{Flash, Rows, Scale, Strategy, flash};
 use crate::Module;
 use crate::ops::functional::collective::Pieces;
 use crate::ops::functional::index::gather::RowStorage;
 use crate::ops::functional::index::packed;
-use crate::ops::functional::index::table::KeyValue;
-use crate::ops::functional::index::table::Read;
-use crate::ops::functional::linear;
-use crate::ops::functional::linear::Linear;
+use crate::ops::functional::index::table::{KeyValue, Read};
+use crate::ops::functional::linear::{self, Linear};
 use crate::ops::functional::normalization;
-use crate::ops::functional::rotary;
-use crate::ops::functional::rotary::Rotary;
-use crate::specialize::attention::{Flash, Strategy};
+use crate::ops::functional::rotary::{self, Rotary};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
 use core::marker::{ConstParamTy, PhantomData};
 use furiosa_opt_std::prelude::*;
+pub use grouped::Joined;
+pub use pack::{PackInputs, PackKeys, PackPlan};
 
 /// The attention op, as the FP8 execution form's files implement it from here.
 pub(crate) use super::Attention;
-pub use grouped::Joined;
-pub use pack::{PackInputs, PackKeys, PackPlan};
 
 mod grouped;
 pub mod head;
@@ -2081,7 +2076,7 @@ mod tests {
     };
     use crate::ops::functional::linear::Linear;
     use crate::ops::functional::normalization::tests::random;
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     use std::f32::consts::FRAC_1_SQRT_2;
@@ -2654,10 +2649,9 @@ mod envelope_tests {
     //! softmax values. This is an attention boundary contract, not an owning-refiner execution test.
 
     use crate::Module;
-    use crate::ops::functional::attention::Attention;
     use crate::ops::functional::attention::flash::{Head, KeyCount, Span, Visible};
+    use crate::ops::functional::attention::{Attention, Flash, Strategy};
     use crate::ops::functional::index::packed;
-    use crate::specialize::attention::{Flash, Strategy};
     use crate::tensor::parallel::Shard;
     use crate::tensor::scalar::F32;
     use furiosa_opt_std::prelude::*;

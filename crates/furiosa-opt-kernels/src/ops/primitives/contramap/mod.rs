@@ -17,8 +17,8 @@ pub use tile::{InnerTile, LeadingAxis};
 pub use view::{Prefix, at, at_mut};
 
 use crate::Module;
+use crate::ops::SLICES;
 use crate::ops::method::{Tdma, TransferMethod};
-use crate::specialize::SLICES;
 use crate::tensor::memory::StackedTensor;
 use crate::tensor::scaled::{ScaleFormat, Scaled};
 

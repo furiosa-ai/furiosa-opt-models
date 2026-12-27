@@ -2,11 +2,13 @@
 //! launches of fixed-length pieces rather than one copy a word.
 
 use crate::Module;
-use crate::specialize::index::copy::LENGTHS;
 use crate::tensor::{memory::alias, parallel::Chip};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
 use std::io;
+
+/// Words of a piece, longest first, since a launch's operand shapes are static.
+const LENGTHS: [usize; 5] = [1024, 64, 16, 4, 1];
 
 /// Pieces of each length one launch copies.
 const PIECES: usize = 64;

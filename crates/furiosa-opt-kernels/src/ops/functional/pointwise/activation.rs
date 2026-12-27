@@ -130,7 +130,7 @@ impl<'a, D: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTe
     fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
         const {
             assert!(
-                E::SIZE.is_multiple_of(8) && E::SIZE * size_of::<f32>() <= crate::specialize::VRF,
+                E::SIZE.is_multiple_of(8) && E::SIZE * size_of::<f32>() <= crate::ops::VRF,
                 "NewGelu keeps a slice's inputs in one register"
             );
         }

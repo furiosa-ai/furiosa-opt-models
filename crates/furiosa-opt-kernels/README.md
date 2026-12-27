@@ -8,21 +8,20 @@ Parameters belong to a module, and each call supplies operands and writable stat
 - [Adding a model](https://developer.furiosa.ai/furiosa-opt-models/develop/add-model/)
 - [Model composition](https://developer.furiosa.ai/furiosa-opt-models/develop/compose/)
 - [Testing and benchmarking](https://developer.furiosa.ai/furiosa-opt-models/develop/testing/)
-- [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#3-kernels-crate)
+- [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#3-device-kernels)
 
 ## Repository layout
 
 ```text
 src/
-  lib.rs          Crate root; the Module traits and generic combinators are imported from it
-  module.rs       Module trait and its device-call aliases
+  lib.rs          Crate root; exports Module
+  module.rs       Module<Args> trait
   ops/            Numerical operations
     primitives/   The six device commands an operation is written in
     functional/   Operations over them, such as attention
   modules/        Reusable function structures
-    generic/      General composition and layer containers
+    generic/      Layer stacks and choice wrappers
   models/         Model definitions, weight trees, and device entries
-    parameters/   Shared parameter construction and validation
 ```
 
 Add numerical behavior to an operation and connect it through a module composition.

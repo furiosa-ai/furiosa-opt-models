@@ -1,15 +1,13 @@
+use super::{Chip, geometry};
 use crate::Module;
 use crate::ops::functional::linear;
 use crate::ops::functional::normalization::{Lanes, RmsNorm, Root, Scale, Squares};
 use crate::ops::method::{Direct, Sub};
 use crate::ops::primitives::Contramap;
-use crate::tensor::form::Weight;
-use crate::tensor::mapping::Rows as Layout;
+use crate::tensor::Weight;
+use crate::tensor::mapping::RowGroups as Layout;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
-
-use super::Chip;
-use super::geometry;
 
 type Groups = geometry::QueryGroups<4>;
 type Hidden = geometry::Hidden<4096>;

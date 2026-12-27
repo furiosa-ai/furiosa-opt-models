@@ -8,11 +8,9 @@
 //! - The arrays are the launch's row count, then the packed domain's, then the wide domain's.
 
 use super::*;
-use crate::ops::functional::index::table::FIELDS;
-use crate::ops::functional::index::table::{CACHED, LEN, START};
-use crate::specialize::attention::DECODES;
-use std::iter;
-use std::slice;
+use crate::ops::functional::attention::DECODES;
+use crate::ops::functional::index::table::{CACHED, FIELDS, LEN, START};
+use std::{iter, slice};
 
 /// The longest history a packed row has.
 const SHORT: usize = 256;
@@ -201,7 +199,7 @@ impl<D: Records> Plan<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::specialize::attention::{HISTORY_WAVES, WAVES};
+    use crate::ops::functional::attention::{HISTORY_WAVES, WAVES};
     use crate::tensor::axis::Rows;
 
     use super::super::tests::{Heads, QueryGroups as Groups, QueryPairs as Pairs, Width as Head};

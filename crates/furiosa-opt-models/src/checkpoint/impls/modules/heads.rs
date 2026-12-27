@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for custom-load
+//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for custom-load
 //! head, LoRA, and MoE routing modules.
 
 use furiosa_opt_kernels::tensor::memory::Memory;
@@ -14,13 +14,13 @@ use furiosa_opt_kernels::ops::reduction::Argmax;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
-use safetensors::tensor::TensorView;
 
-use super::super::{HostReader, HostTarget, ready_vec};
+use super::super::{HostReader, Target, load_host, load_host_const, ready_vec};
+use crate::Error;
 use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp, lay_out,
+    Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer, View, lay_out,
 };
-use crate::tensor::{Delta, Source, Storage};
+use crate::tensor::{Delta, Lazy, Source, TensorView};
 
 // Valid classifier label counts are 1..=COLUMNS, so COLUMNS + 1 marks an untouched delta slice.
 const UNTOUCHED_LABELS: usize = COLUMNS + 1;
@@ -29,40 +29,22 @@ const LORA_FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
 
 // Greedy
 
-fn vocab_tokens<V: AxisName>(loader: &mut Loader<'_>) -> Result<usize, LoadError> {
-    let (name, tokens) = loader.config_value("vocab_size")?;
-    tokens
-        .as_u64()
-        .and_then(|count| usize::try_from(count).ok())
-        .filter(|count| (1..=V::SIZE).contains(count))
-        .ok_or_else(|| LoadError::InvalidData {
-            name,
-            reason: format!("{tokens} is not a token count of at most {}", V::SIZE),
-        })
-}
-
 fn vocab_table<V: AxisName, H: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<bf16, m![V, H]>, LoadError> {
+) -> Result<HostReader<bf16, m![V, H]>, Error> {
     loader.compare()?;
     let (name, (dtype, shape)) = loader.header()?;
-    let rows = vocab_tokens::<V>(loader)?;
+    let rows = loader.vocab_rows(shape, V::SIZE)?;
     Checkpoint::admit_bf16(dtype, &name)?;
     if shape != [rows, H::SIZE] {
-        return Err(LoadError::InvalidData {
+        return Err(Error::InvalidData {
             name,
-            reason: format!(
-                "shape {shape:?}, the leaf holds the config's {rows} rows of {}",
-                H::SIZE
-            ),
+            reason: format!("shape {shape:?}, the leaf holds {rows} rows of {}", H::SIZE),
         });
     }
-    let stored = loader
-        .source()
-        .tensor(&name)
-        .expect("header found this tensor");
+    let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name);
+        let view = stored.view(&name)?;
         let total = V::SIZE * H::SIZE * size_of::<bf16>();
         let table = match Checkpoint::bf16(&view, &name)? {
             Cow::Owned(mut table) => {
@@ -76,7 +58,7 @@ fn vocab_table<V: AxisName, H: AxisName>(
                 table
             }
         };
-        HostTensor::try_from(HostBuffer::from_vec(table)).map_err(|error| LoadError::InvalidData {
+        HostTensor::try_from(HostBuffer::from_vec(table)).map_err(|error| Error::InvalidData {
             name: name.clone(),
             reason: error.to_string(),
         })
@@ -85,23 +67,21 @@ fn vocab_table<V: AxisName, H: AxisName>(
 
 impl<H: AxisName, V: AxisName, W, B, I> Load for Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>>
 where
-    W: HostTarget<bf16, m![V, H]>,
-    B: HostTarget<f32, m![V]>,
+    W: Target<HostReader<bf16, m![V, H]>>,
+    B: Target<HostReader<f32, m![V]>>,
     Argmax<V, Chip, I>: Load,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("head", "", |l| {
-                l.field("weight", "weight", |l| {
-                    W::from_builder(l, vocab_table::<V, H>)
-                })
+                l.field("weight", "weight", |l| load_host(l, vocab_table::<V, H>))
             }))?;
             // Zero for live tokens and f32::MIN for padded rows so bias differences never form NaN.
             let bias = children.ask(l.field("head", "", |l| {
                 l.field("bias", "bias", |l| {
-                    B::from_const(l, |l| {
-                        let tokens = vocab_tokens::<V>(l)?;
+                    load_host_const(l, |l| {
+                        let tokens = l.vocab_size(V::SIZE)?;
                         let values = (0..V::SIZE)
                             .map(|row| if row < tokens { 0.0 } else { f32::MIN })
                             .collect();
@@ -117,54 +97,15 @@ where
     }
 }
 
-impl<H: AxisName, V: AxisName, Head: Tree, Select: Tree> Tree for Greedy<H, V, Head, Select> {
-    type In<X: Memory> = Greedy<H, V, Head::In<X>, Select::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        let head = path.push("head", |p| Head::map::<From, To, O>(&from.head, op, p))?;
-        let argmax = path.push("argmax", |p| {
-            Select::map::<From, To, O>(&from.argmax, op, p)
-        })?;
-        Ok(Greedy::new(head, argmax))
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let head = path.push("head", |p| {
-            Head::zip::<Base, Patch, Out, O>(&base.head, &patch.head, op, p)
-        })?;
-        let argmax = path.push("argmax", |p| {
-            Select::zip::<Base, Patch, Out, O>(&base.argmax, &patch.argmax, op, p)
-        })?;
-        Ok(Greedy::new(head, argmax))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("head", |p| {
-            Head::overwrite::<Target, Patch, O>(&mut target.head, &patch.head, op, p)
-        })?;
-        path.push("argmax", |p| {
-            Select::overwrite::<Target, Patch, O>(&mut target.argmax, &patch.argmax, op, p)
-        })
-    }
+leaves! {
+    [Head, Select; H: AxisName, V: AxisName] Greedy<H, V, Head, Select>;
+    In<X> = Greedy<H, V, Head::In<X>, Select::In<X>>;
+    Greedy::new { head: Head, argmax: Select }
 }
 
 // Classifier
 
-fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>, LoadError> {
+fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>, Error> {
     let source = loader.source();
     let config = source.config();
     let tokens = config.get("classifier_from_token");
@@ -175,14 +116,14 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
     };
     loader.read(&name);
     let view = source
-        .get(&name)
-        .ok_or_else(|| LoadError::Missing(vec![name.clone()]))?;
-    let invalid = |name: &str, reason: String| LoadError::InvalidData {
+        .get(&name)?
+        .ok_or_else(|| Error::Missing(vec![name.clone()]))?;
+    let invalid = |name: &str, reason: String| Error::InvalidData {
         name: name.into(),
         reason,
     };
     let values = Checkpoint::floats(&view)
-        .ok_or_else(|| invalid(&name, format!("stored as {:?}", view.dtype())))?;
+        .ok_or_else(|| invalid(&name, format!("stored as {}", view.dtype())))?;
     if view.shape().len() != 2 || view.shape()[1] != H::SIZE {
         return Err(invalid(
             &name,
@@ -193,22 +134,27 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
     let rows: Vec<Vec<f32>> = match tokens {
         None => (0..view.shape()[0]).map(row).collect(),
         Some(tokens) => {
-            let key = "config.json:classifier_from_token";
+            let key = "config.json:classifier_token_ids";
             loader.read(key);
-            let tokens = tokens
+            let ids = config
+                .get("classifier_token_ids")
+                .ok_or_else(|| Error::Missing(vec![key.into()]))?;
+            let ids = ids
                 .as_array()
-                .ok_or_else(|| invalid(key, format!("{tokens} is no list of tokens")))?;
-            let rows = tokens
+                .filter(|ids| {
+                    tokens
+                        .as_array()
+                        .is_some_and(|tokens| tokens.len() == ids.len())
+                })
+                .ok_or_else(|| invalid(key, format!("{ids} is no ID for each of {tokens}")))?;
+            let rows = ids
                 .iter()
-                .map(|token| {
-                    let token = token
-                        .as_str()
-                        .ok_or_else(|| invalid(key, format!("{token} is no token")))?;
-                    let id = source.token(token)? as usize;
-                    match id < view.shape()[0] {
-                        true => Ok(row(id)),
-                        false => Err(invalid(key, format!("{token} has no head row"))),
-                    }
+                .map(|id| match (id.as_u64(), id.as_str()) {
+                    (Some(id), _) if id < view.shape()[0] as u64 => Ok(row(id as usize)),
+                    (Some(id), _) => Err(invalid(key, format!("{id} has no head row"))),
+                    // Reading a directory leaves the reason a token has no ID in its place.
+                    (None, Some(reason)) => Err(invalid(key, reason.into())),
+                    (None, None) => Err(invalid(key, format!("{id} is no token ID"))),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let original = config["is_original_qwen3_reranker"].as_bool() == Some(true);
@@ -223,7 +169,7 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
                     vec![yes.iter().zip(no).map(|(yes, no)| yes - no).collect()]
                 }
                 (method, _) => {
-                    return Err(LoadError::Unsupported {
+                    return Err(Error::Unsupported {
                         name: "config.json:method".into(),
                         reason: format!("{method} of {} tokens", rows.len()),
                     });
@@ -232,7 +178,7 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
         }
     };
     if !(1..=COLUMNS).contains(&rows.len()) {
-        return Err(LoadError::Unsupported {
+        return Err(Error::Unsupported {
             name,
             reason: format!("{} labels, a head compiles 1 to {COLUMNS}", rows.len()),
         });
@@ -241,14 +187,14 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
 }
 
 fn classifier_bias(
-    source: &Checkpoint,
+    source: View<'_>,
     name: &str,
     expected: Option<usize>,
-) -> Result<Option<Vec<Vec<f32>>>, LoadError> {
-    let Some(view) = source.get(name) else {
+) -> Result<Option<Vec<Vec<f32>>>, Error> {
+    let Some(view) = source.get(name)? else {
         return Ok(None);
     };
-    let invalid = |reason: String| LoadError::InvalidData {
+    let invalid = |reason: String| Error::InvalidData {
         name: name.into(),
         reason,
     };
@@ -268,7 +214,7 @@ fn classifier_bias(
         _ => {}
     }
     let values = Checkpoint::floats(&view)
-        .ok_or_else(|| invalid(format!("stored as {:?}, not a float", view.dtype())))?;
+        .ok_or_else(|| invalid(format!("stored as {}, not a float", view.dtype())))?;
     Ok(Some(
         values
             .into_iter()
@@ -277,8 +223,8 @@ fn classifier_bias(
     ))
 }
 
-impl<H: AxisName> Load for Classifier<H, Storage> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+impl<H: AxisName> Load for Classifier<H, Lazy> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let rows = classifier_rows::<H>(l)?;
             let labels = rows.len();
@@ -287,8 +233,8 @@ impl<H: AxisName> Load for Classifier<H, Storage> {
                 .enumerate()
                 .map(|(label, row)| {
                     l.field(&label.to_string(), "", |l| {
-                        Source::<f32, m![1], m![H]>::from_builder(l, |_| {
-                            Ok(ready_vec::<f32, m![H]>(row.clone()))
+                        load_host::<f32, m![H], Source<f32, m![1], m![H]>>(l, |_| {
+                            Ok(ready_vec(row.clone()))
                         })
                     })
                 })
@@ -309,8 +255,8 @@ impl<H: AxisName> Load for Classifier<H, Storage> {
                         .enumerate()
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
-                                Source::<f32, m![1], m![4]>::from_builder(l, |_| {
-                                    Ok(ready_vec::<f32, m![4]>(row.clone()))
+                                load_host::<f32, m![4], Source<f32, m![1], m![4]>>(l, |_| {
+                                    Ok(ready_vec(row.clone()))
                                 })
                             })
                         })
@@ -323,7 +269,7 @@ impl<H: AxisName> Load for Classifier<H, Storage> {
 }
 
 impl<H: AxisName> Load for Classifier<H, Delta> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let (weights, expected) = match l.optional(classifier_rows::<H>)? {
                 Some(rows) => {
@@ -333,8 +279,8 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
                         .enumerate()
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
-                                Source::<f32, m![1], m![H]>::from_builder(l, |_| {
-                                    Ok(ready_vec::<f32, m![H]>(row.clone()))
+                                load_host::<f32, m![H], Source<f32, m![1], m![H]>>(l, |_| {
+                                    Ok(ready_vec(row.clone()))
                                 })
                                 .map(Some)
                             })
@@ -359,8 +305,8 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
                         .enumerate()
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
-                                Source::<f32, m![1], m![4]>::from_builder(l, |_| {
-                                    Ok(ready_vec::<f32, m![4]>(row.clone()))
+                                load_host::<f32, m![4], Source<f32, m![1], m![4]>>(l, |_| {
+                                    Ok(ready_vec(row.clone()))
                                 })
                                 .map(Some)
                             })
@@ -373,14 +319,14 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
     }
 }
 
-impl<H: AxisName> Tree for Classifier<H, Hbm> {
+impl<H: AxisName> Transfer for Classifier<H, Hbm> {
     type In<X: Memory> = Classifier<H, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let weight = from
             .0
             .weight
@@ -406,73 +352,16 @@ impl<H: AxisName> Tree for Classifier<H, Hbm> {
         )))
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let weight_len = patch.0.weight.len();
-        if weight_len != UNTOUCHED_LABELS && weight_len != base.0.weight.len() {
-            return Err(LoadError::InvalidData {
-                name: path.join(),
-                reason: format!(
-                    "{weight_len} labels, the loaded head holds {}",
-                    base.0.weight.len()
-                ),
-            });
-        }
-        let weight = base
-            .0
-            .weight
-            .iter()
-            .zip(patch.0.weight.iter())
-            .enumerate()
-            .map(|(label, (b, d))| {
-                path.push(&label.to_string(), |p| {
-                    op.leaf::<f32, m![1], m![H]>(b, d, p)
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let bias = path.push("bias", |p| {
-            let bias_len = patch.0.bias.len();
-            if bias_len != UNTOUCHED_LABELS && bias_len != base.0.bias.len() {
-                return Err(LoadError::InvalidData {
-                    name: p.join(),
-                    reason: format!(
-                        "{bias_len} labels, the loaded bias holds {}",
-                        base.0.bias.len()
-                    ),
-                });
-            }
-            base.0
-                .bias
-                .iter()
-                .zip(patch.0.bias.iter())
-                .enumerate()
-                .map(|(label, (b, d))| {
-                    p.push(&label.to_string(), |p| {
-                        op.leaf::<f32, m![1], m![4]>(b, d, p)
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        Ok(Classifier(Affine::new(
-            Slice::from(weight),
-            Slice::from(bias),
-        )))
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         let weight_len = patch.0.weight.len();
         if weight_len != UNTOUCHED_LABELS {
             if weight_len != target.0.weight.len() {
-                return Err(LoadError::InvalidData {
+                return Err(Error::InvalidData {
                     name: path.join(),
                     reason: format!(
                         "{weight_len} labels, the loaded head holds {}",
@@ -498,7 +387,7 @@ impl<H: AxisName> Tree for Classifier<H, Hbm> {
                 return Ok(());
             }
             if bias_len != target.0.bias.len() {
-                return Err(LoadError::InvalidData {
+                return Err(Error::InvalidData {
                     name: p.join(),
                     reason: format!(
                         "{bias_len} labels, the loaded bias holds {}",
@@ -535,14 +424,14 @@ impl StoredLora {
         loader: &mut Loader<'_>,
         (inputs, outputs): (usize, usize),
         columns: usize,
-    ) -> Result<Option<Self>, LoadError> {
+    ) -> Result<Option<Self>, Error> {
         let [a, b] = [
             ("lora_a.weight", LORA_FACTORS[0]),
             ("lora_b.weight", LORA_FACTORS[1]),
         ]
         .map(|(tree, factor)| loader.field(tree, factor, Loader::tensor));
         let ((a_name, a), (b_name, b)) = match (a, b) {
-            (Err(LoadError::Missing(_)), Err(LoadError::Missing(_))) => return Ok(None),
+            (Err(Error::Missing(_)), Err(Error::Missing(_))) => return Ok(None),
             (a, b) => {
                 let mut children = Children::default();
                 let a = children.ask(a)?;
@@ -550,7 +439,7 @@ impl StoredLora {
                 children.node(a.zip(b))?
             }
         };
-        let invalid = |name: String, reason: String| LoadError::InvalidData { name, reason };
+        let invalid = |name: String, reason: String| Error::InvalidData { name, reason };
         let rank = match a.shape() {
             &[rank, stored] if stored == inputs && (1..=columns).contains(&rank) => rank,
             &[rank, stored] if stored == inputs => {
@@ -571,7 +460,7 @@ impl StoredLora {
         }
         let floats = |name: String, view: &TensorView<'_>| {
             Checkpoint::floats(view)
-                .ok_or_else(|| invalid(name, format!("stored as {:?}, not a float", view.dtype())))
+                .ok_or_else(|| invalid(name, format!("stored as {}, not a float", view.dtype())))
         };
         Ok(Some(Self {
             rank,
@@ -604,7 +493,7 @@ fn lora_term<In: AxisName, Out: AxisName, K: AxisName>(
 impl<In: AxisName, Out: AxisName, K: AxisName> Load
     for Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let zero = bf16::from_f32(0.0);
             let (mut a, mut b) = (
@@ -629,14 +518,14 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
     }
 }
 
-impl<A: Tree, B: Tree> Tree for Term<A, B> {
+impl<A: Transfer, B: Transfer> Transfer for Term<A, B> {
     type In<X: Memory> = Term<A::In<X>, B::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
+    ) -> Result<Self::In<To>, Error> {
         let lora_a = path.push("lora_a", |p| {
             A::map::<From, To, O>(&from.lora_a.weight, op, p)
         })?;
@@ -649,35 +538,17 @@ impl<A: Tree, B: Tree> Tree for Term<A, B> {
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        let lora_a = path.push("lora_a", |p| {
-            A::zip::<Base, Patch, Out, O>(&base.lora_a.weight, &patch.lora_a.weight, op, p)
-        })?;
-        let lora_b = path.push("lora_b", |p| {
-            B::zip::<Base, Patch, Out, O>(&base.lora_b.weight, &patch.lora_b.weight, op, p)
-        })?;
-        Ok(Term {
-            lora_a: Affine::new(lora_a, ()),
-            lora_b: Affine::new(lora_b, ()),
-        })
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
         target: &mut Self::In<Target>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), Error> {
         path.push("lora_a", |p| {
-            A::overwrite::<Target, Patch, O>(&mut target.lora_a.weight, &patch.lora_a.weight, op, p)
+            A::patch::<Target, Patch, O>(&mut target.lora_a.weight, &patch.lora_a.weight, op, p)
         })?;
         path.push("lora_b", |p| {
-            B::overwrite::<Target, Patch, O>(&mut target.lora_b.weight, &patch.lora_b.weight, op, p)
+            B::patch::<Target, Patch, O>(&mut target.lora_b.weight, &patch.lora_b.weight, op, p)
         })
     }
 }
@@ -685,7 +556,7 @@ impl<A: Tree, B: Tree> Tree for Term<A, B> {
 impl<In: AxisName, Out: AxisName, K: AxisName> Load
     for GateUp<Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>>>
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         const { assert!(K::SIZE == 2 * RANK && Out::SIZE.is_multiple_of(2)) };
         let rows = Out::SIZE / 2;
         loader.strict(|l| {
@@ -723,46 +594,20 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
     }
 }
 
-impl<T: Tree> Tree for GateUp<T> {
-    type In<X: Memory> = GateUp<T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        T::map::<From, To, O>(&from.0, op, path).map(GateUp)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        T::zip::<Base, Patch, Out, O>(&base.0, &patch.0, op, path).map(GateUp)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        T::overwrite::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
-    }
+leaves! {
+    GateUp<T> { 0 as "": T }
 }
 
 // MoE TopK, Normalize, and Reduce
 
 impl<Experts: AxisName, Selected, C: M + 'static, Ranks> Load for TopK<Experts, Selected, C, Ranks>
 where
-    Ranks: HostTarget<i32, m![{ C }, { m![Experts] }]>,
+    Ranks: Target<HostReader<i32, m![{ C }, { m![Experts] }]>>,
 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("ranks", "ranks", |l| {
-                Ranks::from_const(l, |_| {
+                load_host_const(l, |_| {
                     let ranks = (0..Experts::SIZE)
                         .map(|index| (Experts::SIZE - 1 - index) as i32)
                         .collect::<Vec<_>>()
@@ -775,110 +620,13 @@ where
     }
 }
 
-impl<Experts, Selected, C, Ranks: Tree> Tree for TopK<Experts, Selected, C, Ranks> {
-    type In<X: Memory> = TopK<Experts, Selected, C, Ranks::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, LoadError> {
-        path.push("ranks", |p| Ranks::map::<From, To, O>(&from.ranks, op, p))
-            .map(TopK::new)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        base: &'a Self::In<Base>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<Out>, LoadError> {
-        path.push("ranks", |p| {
-            Ranks::zip::<Base, Patch, Out, O>(&base.ranks, &patch.ranks, op, p)
-        })
-        .map(TopK::new)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), LoadError> {
-        path.push("ranks", |p| {
-            Ranks::overwrite::<Target, Patch, O>(&mut target.ranks, &patch.ranks, op, p)
-        })
-    }
+leaves! {
+    [Ranks; Experts, Selected, C] TopK<Experts, Selected, C, Ranks>;
+    In<X> = TopK<Experts, Selected, C, Ranks::In<X>>;
+    TopK::new { ranks: Ranks }
 }
 
-impl Load for Normalize {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self))
-    }
-}
-
-impl Tree for Normalize {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self)
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
-impl<P> Load for Reduce<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        loader.strict(|_| Ok(Self::default()))
-    }
-}
-
-impl<P> Tree for Reduce<P> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::default())
-    }
-
-    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
-        _: &'a Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<Self, LoadError> {
-        Ok(Self::default())
-    }
-
-    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut O,
-        _: &mut Path,
-    ) -> Result<(), LoadError> {
-        Ok(())
-    }
+parameters! {
+    Normalize => Self,
+    [P] Reduce<P> => Self::default(),
 }

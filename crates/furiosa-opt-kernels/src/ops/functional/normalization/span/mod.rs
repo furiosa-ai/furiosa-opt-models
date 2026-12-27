@@ -1,12 +1,13 @@
-use furiosa_opt_std::prelude::*;
-
+use super::tiling::{capacity, last};
 use crate::Module;
-use crate::ops::functional::normalization::{FeatureSlices, Offset, Part, rms_norm::share};
+use crate::ops::functional::normalization::rms_norm::share;
+use crate::ops::functional::normalization::{FeatureSlices, Offset, Part};
 use crate::ops::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Monoid, Prefix};
-use crate::specialize::normalization::{capacity, last};
-use crate::tensor::{axis::Rows, live::Live, parallel::Chip};
-
+use crate::tensor::axis::Rows;
+use crate::tensor::live::Live;
+use crate::tensor::parallel::Chip;
+use furiosa_opt_std::prelude::*;
 pub(crate) use residency::Selection;
 
 pub(crate) mod kernel;
@@ -211,7 +212,7 @@ mod tests {
     use crate::ops::functional::normalization::tests::random;
     use crate::ops::functional::normalization::{Blocked, EPSILON, RmsNorm};
     use crate::ops::functional::pointwise::add::Add;
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use crate::tensor::live::tests::count;
     use crate::tensor::live::{Fill, Spill};
     use crate::tensor::scalar::Value;

@@ -1,24 +1,18 @@
 //! CLIP and SigLIP image encoders with independently callable feature readouts.
-use crate::Module;
-use crate::models::Scalar;
-use crate::modules::vision::Patch;
-use crate::modules::{attention, feedforward, language, residual::Residual, transformer, vision};
-use crate::ops;
+use crate::models::ScalarTensor;
+use crate::modules::residual::Residual;
+use crate::modules::vision::{self, Patch};
+use crate::modules::{attention, feedforward, language, transformer};
 use crate::ops::functional::image::{self, Grid, Image};
-use crate::ops::functional::{
-    index::{
-        gather::Gather,
-        sequence::{Concat, Sum},
-        table::Offset,
-    },
-    linear::Coefficients,
-    normalization::LayerNorm,
-    pointwise::{
-        activation::{NewGelu, QuickGelu},
-        add::Add,
-    },
-};
+use crate::ops::functional::index::gather::Gather;
+use crate::ops::functional::index::sequence::{Concat, Sum};
+use crate::ops::functional::index::table::Offset;
+use crate::ops::functional::linear::Coefficients;
+use crate::ops::functional::normalization::LayerNorm;
+use crate::ops::functional::pointwise::activation::{NewGelu, QuickGelu};
+use crate::ops::functional::pointwise::add::Add;
 use crate::tensor::axis::Single;
+use crate::{Module, ops};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -102,49 +96,26 @@ where
 
 type Body<E, L, N> = transformer::Encoder<E, L, N>;
 
-/// Unmasked layers: the env is empty, the state the encoder's layer slots.
-impl<'s, I, Embedding, Layer, Norm, LayerState, D: AxisName, R: AxisName, const N: usize>
-    Module<(&mut Context<I, D, R, N>, (), &'s mut [LayerState; N])>
-    for Body<Embedding, [Layer; N], Norm>
+impl<I, Embedding, Layer, Norm, D: AxisName, R: AxisName, const N: usize>
+    Module<&mut Context<I, D, R, N>> for Body<Embedding, [Layer; N], Norm>
 where
     Embedding: for<'x> Module<&'x I, Output = Rows<D, R>>,
-    Layer: for<'t> Module<(Rows<D, R>, (), &'t mut LayerState), Output = Rows<D, R>>,
+    Layer: for<'x> Module<&'x Rows<D, R>, Output = Rows<D, R>>,
     Norm: Module<Rows<D, R>, Output = Rows<D, R>>,
 {
     type Output = Rows<D, R>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (context, env, state): (&mut Context<I, D, R, N>, (), &'s mut [LayerState; N]),
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, context: &mut Context<I, D, R, N>) -> Self::Output {
         self.forward(
             device,
-            (
-                (&context.input, &mut context.features, &mut context.last),
-                env,
-                state,
-            ),
+            (&context.input, &mut context.features, &mut context.last),
         )
-    }
-}
-
-impl<I, Embedding, Layer, Norm, D: AxisName, R: AxisName, const N: usize>
-    Module<&mut Context<I, D, R, N>> for Body<Embedding, [Layer; N], Norm>
-where
-    Self:
-        for<'c, 's> Module<(&'c mut Context<I, D, R, N>, (), &'s mut [(); N]), Output = Rows<D, R>>,
-{
-    type Output = Rows<D, R>;
-
-    fn forward(&self, device: &mut Device, context: &mut Context<I, D, R, N>) -> Self::Output {
-        self.forward(device, (context, (), &mut [(); N]))
     }
 }
 
 type Prefix<W> = vision::Prepend<Rows<W, Single>, Concat>;
 
-pub type Norm<W> = LayerNorm<Vector<W>, Scalar>;
+pub type Norm<W> = LayerNorm<Vector<W>, ScalarTensor>;
 
 type Vector<W> = HbmTensor<f32, m![1], m![W]>;
 
@@ -152,7 +123,7 @@ pub type Layer<W, I, H, A> = transformer::PreNorm<Attention<W, H>, Mlp<W, I, A>,
 
 type Attention<W, H> = attention::Full<
     attention::Projection<Linear<W, W>>,
-    ops::functional::attention::Attention<PhantomData<H>, Scalar>,
+    ops::functional::attention::Attention<PhantomData<H>, ScalarTensor>,
     Linear<W, W>,
 >;
 
@@ -221,7 +192,7 @@ pub type SiglipHead<D, I, A> = vision::Pool<
     Linear<D, D>,
     Linear<D, D>,
     Linear<D, D>,
-    ops::functional::attention::Attention<PhantomData<A>, Scalar>,
+    ops::functional::attention::Attention<PhantomData<A>, ScalarTensor>,
     Linear<D, D>,
     Residual<Norm<D>, Mlp<D, I, NewGelu>, Add>,
 >;

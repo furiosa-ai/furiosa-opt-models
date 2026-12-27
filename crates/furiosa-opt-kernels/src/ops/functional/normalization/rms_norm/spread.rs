@@ -1,19 +1,19 @@
 //! Rows over the feature slices of a cluster, and rows in HBM a tile at a time.
 
-use core::borrow::Borrow;
-
-use furiosa_opt_std::prelude::stage::Way::Way4;
-use furiosa_opt_std::prelude::*;
-
 use super::super::{
     Chunk, Cluster, FeatureSlices, Lines, Operand, Spread, Tile, TilePart, TileParts, TileRows,
 };
-use super::{RmsNorm, gain::Learned, share};
+use super::gain::Learned;
+use super::{RmsNorm, share};
 use crate::Module;
 use crate::ops::functional::scalar;
 use crate::ops::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Packets};
-use crate::tensor::{axis::Single, form::Weight};
+use crate::tensor::Weight;
+use crate::tensor::axis::Single;
+use core::borrow::Borrow;
+use furiosa_opt_std::prelude::stage::Way::Way4;
+use furiosa_opt_std::prelude::*;
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
     Module<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Parameter>

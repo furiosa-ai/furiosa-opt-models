@@ -1,11 +1,10 @@
 //! Quantization's tensor unit passes.
 
-use furiosa_opt_std::prelude::*;
-
 use super::{GroupedElem, QuantCodes};
 use crate::ops::primitives::Finite;
-use crate::tensor::form::fp8::Group;
 use crate::tensor::map::AxisFactor;
+use crate::tensor::quant::fp8::Group;
+use furiosa_opt_std::prelude::*;
 
 /// Reciprocal of E4M3 max finite value, matching reference quantizer rounding.
 const RECIPROCAL: f32 = 1.0 / <f8e4m3 as Finite>::LARGEST;

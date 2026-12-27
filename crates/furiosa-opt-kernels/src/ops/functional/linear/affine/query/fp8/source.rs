@@ -1,10 +1,10 @@
 use super::{HeadScales, Stored, ValueScale, Weight, Weights};
-use crate::Begin;
 use crate::Module;
 use crate::ops::functional::linear::Affine;
-use crate::tensor::form::fp8::Cancelled;
+use crate::schedule::Begin;
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
+use crate::tensor::quant::fp8::Cancelled;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -98,16 +98,16 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
     }
 }
 
-/// The key projection written to DM.
+/// The key projection written to DM. It lands as a pair, which copies each run of heads over the
+/// slices, where a query projection spreads it.
 impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
-    Module<(Begin<()>, Live<(), All>)>
-    for Affine<(Weights<Hidden, Heads, Head, Cancelled>, ()), ()>
+    Module<(Begin<()>, Live<(), All>)> for Affine<Weights<Hidden, Heads, Head, Cancelled>, ()>
 {
     type Output = Affine<(Weight<Hidden, Heads, Head>, ()), ()>;
 
     fn forward(&self, device: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
         let mut weight = DmTensor::new();
-        Panel(&self.weight.0.0).forward(device, &mut weight);
+        Panel(&self.weight.0).forward(device, &mut weight);
         Affine::new((weight, ()), ())
     }
 }

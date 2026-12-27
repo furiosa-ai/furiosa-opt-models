@@ -4,22 +4,17 @@ use crate::Module;
 use crate::ops::functional::attention;
 use crate::ops::functional::index::gather::{PosDomain, RowStorage, check_dm, check_indexed};
 use crate::ops::functional::index::table::{self, Access, Length, Offsets};
-use crate::ops::functional::normalization::Chunk;
-use crate::ops::functional::normalization::{RowMajor, Spread};
+use crate::ops::functional::normalization::{Chunk, RowMajor, Spread};
 use crate::ops::functional::reduction::Selected;
 use crate::ops::functional::transfer::InnerTile;
 use crate::ops::method::{Main, Target, Tdma};
 use crate::ops::primitives::{Contramap, Map, Ordered, Packets};
-use crate::specialize::index::store;
-use crate::tensor::cache::Blocks;
-use crate::tensor::cache::{Block, KeyValue, Layer};
+use crate::tensor::axis::{self, Lanes, Single, Tile};
+use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
+use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::map::SizeOf;
-use crate::tensor::{
-    axis::{self, Lanes, Single, Tile},
-    live::{BlockPrefix, Live},
-    mapping::Rows as Layout,
-    parallel::Chip,
-};
+use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::{ConstParamTy, PhantomData};
@@ -840,7 +835,14 @@ impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M
     }
 }
 
-/// Only the live rows write, each into its slot: stores of each of [`store::LENGTHS`], longest
+/// Rows of a store, longest first: each store is the longest that the remaining live rows
+/// fill, and the rows past the last full store write a packet, then a row, at a time.
+const LENGTHS: [usize; 3] = [512, 128, 32];
+
+/// Rows of a packet: the eight lanes of an index packet.
+const PACKET: usize = 8;
+
+/// Only the live rows write, each into its slot: stores of each of [`LENGTHS`], longest
 /// first, while the live rows fill one, then the rest a packet, then a row, at a time.
 impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + 'static>
     Module<Rows<'_, Reach, Heads, Head, R, Chips>> for Scatter
@@ -848,10 +850,9 @@ impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + '
     type Output = ();
 
     fn forward(&self, device: &mut Device, mut rows: Rows<'_, Reach, Heads, Head, R, Chips>) {
-        const LONG: usize = store::LENGTHS[0];
-        const MEDIUM: usize = store::LENGTHS[1];
-        const SHORT: usize = store::LENGTHS[2];
-        const PACKET: usize = store::PACKET;
+        const LONG: usize = LENGTHS[0];
+        const MEDIUM: usize = LENGTHS[1];
+        const SHORT: usize = LENGTHS[2];
         const {
             assert!(LONG % MEDIUM == 0 && MEDIUM % SHORT == 0 && SHORT % PACKET == 0);
         };

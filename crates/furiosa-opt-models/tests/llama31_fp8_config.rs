@@ -1,6 +1,5 @@
 //! Native token-dynamic FP8 selection from the checkpoint declaration, without a device.
-use furiosa_opt_models::{Checkpoint, Decoder, Storage, decoder};
-use safetensors::Dtype;
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, decoder, host};
 use serde_json::{Value, json};
 
 fn source(mutate: impl FnOnce(&mut Value)) -> Checkpoint {
@@ -28,27 +27,32 @@ fn source(mutate: impl FnOnce(&mut Value)) -> Checkpoint {
         }
     });
     mutate(&mut config);
-    Checkpoint::new(tempfile::tempdir().unwrap().path(), Some(config)).unwrap()
+    Checkpoint {
+        config,
+        ..Default::default()
+    }
 }
 
 #[test]
 fn selects_native_fp8_with_bf16_cache() {
     let source = source(|_| {});
-    let chosen = Decoder::<Storage>::open(&source, decoder::Options::new()).unwrap();
+    let chosen =
+        CausalLM::<host::Storage>::from_checkpoint(&source, decoder::Options::new()).unwrap();
+    let spec = chosen.spec();
     assert_eq!(
-        (chosen.architecture(), chosen.size(), chosen.chips()),
+        (spec.architecture, spec.size, spec.chips),
         ("LlamaForCausalLM", "8B", 1)
     );
     assert_eq!(
-        (chosen.precision(), chosen.kv_cache()),
-        (Dtype::F8_E4M3, Dtype::BF16)
+        (spec.precision, spec.kv_cache),
+        (Dtype::F8E4M3, Dtype::Bf16)
     );
 }
 
 #[test]
 fn a_different_geometry_does_not_select_the_native_fp8_kernel() {
     let source = source(|config| config["intermediate_size"] = json!(12288));
-    let error = Decoder::<Storage>::open(&source, decoder::Options::new())
+    let error = CausalLM::<host::Storage>::from_checkpoint(&source, decoder::Options::new())
         .err()
         .expect("wrong geometry");
     assert!(

@@ -2,10 +2,11 @@
 //! a span loop fills them where it enters and spills them where it leaves.
 
 use super::{Owned, Span};
+use crate::ops::functional::linear::tiling::BAND;
 use crate::ops::functional::normalization::{Blocked, Offset, Part, Spread};
-use crate::specialize::contraction::BAND;
+use crate::tensor::axis::Rows;
 use crate::tensor::live::{Fill, Live, Spill};
-use crate::tensor::{axis::Rows, parallel::Chip};
+use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
 type Tile = Rows<128>;

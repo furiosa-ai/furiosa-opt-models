@@ -8,17 +8,19 @@ import pytest
 import torch
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
 
-import furiosa_opt_engine as engine
 from furiosa_opt_sglang import embedding
+
+DEVICE = object()
 
 
 class Block:
-    """A host-readable engine result block for the pooling unit tests."""
+    """An engine result block on `DEVICE` for the pooling unit tests."""
 
     def __init__(self, rows: torch.Tensor) -> None:
         self.rows = rows
 
-    def to_host(self) -> Block:
+    def to_host(self, device: object) -> Block:
+        assert device is DEVICE
         return self
 
     def numpy(self) -> object:
@@ -58,9 +60,7 @@ def test_score_rows_are_not_pooled_again(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(embedding.sequence, "forward", run)
     model = SimpleNamespace(
-        core=SimpleNamespace(
-            model=SimpleNamespace(output=engine.decoder.Output.SCORES), num_labels=1
-        ),
+        core=SimpleNamespace(device=DEVICE, num_labels=1),
         pooler=UnusedPooler(),
     )
 
@@ -80,9 +80,7 @@ def test_score_rows_join_calls_and_keep_their_labels(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(embedding.sequence, "forward", run)
     model = SimpleNamespace(
-        core=SimpleNamespace(
-            model=SimpleNamespace(output=engine.decoder.Output.SCORES), num_labels=3
-        ),
+        core=SimpleNamespace(device=DEVICE, num_labels=3),
         pooler=None,
     )
 
@@ -102,7 +100,7 @@ def test_hidden_rows_keep_last_pooling(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(embedding.sequence, "forward", run)
     model = SimpleNamespace(
-        core=SimpleNamespace(model=SimpleNamespace(output=engine.decoder.Output.HIDDEN)),
+        core=SimpleNamespace(device=DEVICE, num_labels=None),
         pooler=Pooler(PoolingType.LAST, normalize=False),
     )
 

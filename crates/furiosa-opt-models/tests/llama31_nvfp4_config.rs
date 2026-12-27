@@ -1,6 +1,5 @@
 //! Registry selection for the pinned NVFP4 checkpoint, without opening a device.
-use furiosa_opt_models::{Checkpoint, Decoder, LoadError, Storage, decoder};
-use safetensors::Dtype;
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, decoder, host};
 use serde_json::{Value, json};
 
 fn config() -> Value {
@@ -30,21 +29,23 @@ fn config() -> Value {
     .unwrap()
 }
 fn source(config: Value) -> Checkpoint {
-    Checkpoint::new(tempfile::tempdir().unwrap().path(), Some(config)).unwrap()
+    Checkpoint {
+        config,
+        ..Default::default()
+    }
 }
 
 #[test]
 fn selects_nvfp4_with_bf16_cache_from_config_alone() {
     let source = source(config());
-    let selected = Decoder::<Storage>::open(&source, decoder::Options::new()).unwrap();
+    let selected =
+        CausalLM::<host::Storage>::from_checkpoint(&source, decoder::Options::new()).unwrap();
+    let spec = selected.spec();
     assert_eq!(
-        (selected.architecture(), selected.size(), selected.chips()),
+        (spec.architecture, spec.size, spec.chips),
         ("LlamaForCausalLM", "8B", 1)
     );
-    assert_eq!(
-        (selected.precision(), selected.kv_cache()),
-        (Dtype::U8, Dtype::BF16)
-    );
+    assert_eq!((spec.precision, spec.kv_cache), (Dtype::U8, Dtype::Bf16));
 }
 
 #[test]
@@ -52,7 +53,7 @@ fn refuses_unsupported_cache_and_adapter_choices() {
     let source = source(config());
     for (options, field, expected) in [
         (
-            decoder::Options::new().kv_cache(Dtype::F8_E4M3),
+            decoder::Options::new().kv_cache(Dtype::F8E4M3),
             "kv_cache",
             "every implementation caches keys and values in BF16",
         ),
@@ -62,11 +63,11 @@ fn refuses_unsupported_cache_and_adapter_choices() {
             "the LlamaForCausalLM 8B implementation takes no adapter",
         ),
     ] {
-        match Decoder::<Storage>::open(&source, options)
+        match CausalLM::<host::Storage>::from_checkpoint(&source, options)
             .err()
             .expect("unsupported load choice")
         {
-            LoadError::Unsupported { name, reason } => {
+            Error::Unsupported { name, reason } => {
                 assert_eq!((name.as_str(), reason.as_str()), (field, expected))
             }
             other => panic!("{field}: {other:?}"),
@@ -79,11 +80,11 @@ fn incompatible_nvfp4_does_not_fall_back_to_bf16() {
     // One invalid geometry pins registry selection; the model parser owns field coverage.
     let mut document = config();
     document["intermediate_size"] = json!(12288);
-    match Decoder::<Storage>::open(&source(document), decoder::Options::new())
+    match CausalLM::<host::Storage>::from_checkpoint(&source(document), decoder::Options::new())
         .err()
         .expect("no compatible implementation")
     {
-        LoadError::InvalidData { name, reason } => {
+        Error::InvalidData { name, reason } => {
             assert_eq!(name, "LlamaForCausalLM");
             assert!(
                 reason.starts_with("no implementation serves the checkpoint:"),

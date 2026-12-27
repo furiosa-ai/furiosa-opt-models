@@ -6,9 +6,10 @@ use crate::ops::functional::index::scatter::Store;
 use crate::ops::functional::normalization::span::{Selection, Span};
 use crate::ops::functional::normalization::{Blocked, Spread};
 use crate::ops::functional::reduction;
+use crate::tensor::axis::Rows;
 use crate::tensor::live::{Fill, Live, OnTile, Spill};
+use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
-use crate::tensor::{axis::Rows, parallel::Chip};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 
@@ -137,7 +138,6 @@ mod tests {
     use crate::ops::functional::linear::Affine;
     use crate::ops::functional::normalization::tests::blocked;
     use crate::ops::functional::reduction::Argmax;
-
     use crate::tests::DEVICE;
 
     axes![Hidden = 4096, Padded = 152064];

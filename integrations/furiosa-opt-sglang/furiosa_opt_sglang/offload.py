@@ -30,7 +30,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_memory
 from typing_extensions import override
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.cache import Cache
 from furiosa_opt_sglang.platform import Hierarchical
 
@@ -119,6 +119,7 @@ class Host(HostKVCache):
         # The platform refuses the memory saver beside this tier, so the storage is never released.
         assert cache.storage is not None, "a token pool holds its storage until it is released"
         self.layers = cache.storage.layers
+        self.accelerator = cache.accelerator
         # Bytes one page of each layer takes on each chip.
         self.sizes = [len(layer) // cache.storage.blocks for layer in self.layers]
         self.chips = cache.pages.chips
@@ -162,7 +163,7 @@ class Host(HostKVCache):
             stride = size * self.chips
             for block, page, length in moved:
                 _ = layer.slice(block * size, length * size).to_host(
-                    buffer.slice(page * stride, length * stride)
+                    self.accelerator, buffer.slice(page * stride, length * stride)
                 )
 
     @override
@@ -180,8 +181,8 @@ class Host(HostKVCache):
         device, host = pages(device_indices, self.page_size), pages(host_indices, self.page_size)
         stride = size * self.chips
         for block, page, length in runs(device, host, self.chips):
-            _ = buffer.slice(page * stride, length * stride).to_hbm(
-                layer.slice(block * size, length * size)
+            _ = buffer.slice(page * stride, length * stride).to_device(
+                self.accelerator, layer.slice(block * size, length * size)
             )
 
     @override

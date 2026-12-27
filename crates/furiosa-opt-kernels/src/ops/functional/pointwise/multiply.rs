@@ -7,7 +7,8 @@ use crate::ops::functional::normalization::{Chunk, Spread};
 use crate::ops::functional::scalar;
 use crate::ops::method::{Direct, Main, Target};
 use crate::ops::primitives::{Interleave, ZipWith};
-use crate::tensor::{axis::Single, live::Live};
+use crate::tensor::axis::Single;
+use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 use std::num::NonZeroUsize;
 

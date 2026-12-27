@@ -1,8 +1,8 @@
 use super::*;
-use crate::Begin;
 use crate::ops::functional::normalization::span;
 use crate::ops::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Map, Ordered, Packets, Prefix};
+use crate::schedule::Begin;
 use crate::tensor::axis;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;

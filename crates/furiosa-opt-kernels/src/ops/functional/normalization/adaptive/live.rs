@@ -1,6 +1,7 @@
 //! Runtime modulation spans, sharing the static block/strip arithmetic.
 
-use super::{AdaptiveRms, blocks::Block, rows};
+use super::blocks::Block;
+use super::{AdaptiveRms, rows};
 use crate::Module;
 use crate::ops::functional::index::packed::{Rows, SpanPlan, Table};
 use crate::ops::functional::pointwise::gated;
@@ -166,8 +167,8 @@ fn clear_guards<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_R
 mod tests {
     use super::*;
     use crate::ops::functional::index::packed::Group;
+    use crate::tensor::Weight;
     use crate::tensor::axis;
-    use crate::tensor::form::Weight;
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

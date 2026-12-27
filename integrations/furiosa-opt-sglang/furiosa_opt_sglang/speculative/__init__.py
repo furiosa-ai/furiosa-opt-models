@@ -20,8 +20,8 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from typing_extensions import override
 
-from furiosa_opt_engine.batch import Batch
 from furiosa_opt_sglang.generation import Sampled, integers, sequence
+from furiosa_opt_sglang.generation.inputs import Inputs
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -188,11 +188,12 @@ class Worker(BaseSpecWorker):
                 # A verification reads its tokens back to the host; no row keeps a device-selected
                 # one.
                 runner.selected.clear()
+                device = runner.model.loaded.core.device
                 for rows, output in sequence.forward(
-                    runner, batch, Batch(chains, tuple(cached)), every=True, feed={}
+                    runner, batch, Inputs(chains, tuple(cached)), every=True, feed={}
                 ):
                     for (request, offset), token in zip(
-                        rows, output.to_host().numpy()[: len(rows)], strict=True
+                        rows, output.to_host(device).numpy()[: len(rows)], strict=True
                     ):
                         predicted[request][offset] = int(token)
 

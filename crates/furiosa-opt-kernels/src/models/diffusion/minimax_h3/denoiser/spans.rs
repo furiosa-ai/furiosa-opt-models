@@ -17,7 +17,7 @@ use furiosa_opt_std::prelude::*;
 /// This wrapper reuses [`Adaptive`]'s execution through borrowed children. It adds no tensor
 /// allocation or copy; the numerical leaves retain their ordinary output allocations and
 /// exact-zero guard policy. Loading and residency keep the wrapped tree's existing names.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct WithSpans<M>(pub M);
 
 type Hidden<R, W, C> = Live<Rows<R, W, C>, R>;
@@ -103,7 +103,6 @@ where
 }
 
 impl<
-    's,
     'e,
     'p,
     R: AxisName,
@@ -112,7 +111,6 @@ impl<
     E,
     ModulationValues,
     GateValues,
-    AttentionState,
     Modulation,
     Attention,
     FeedForward,
@@ -126,7 +124,6 @@ impl<
     Module<(
         Hidden<R, W, C>,
         (&'e E, (&'p SpanPlan<R, EDGE, TABLE_ROWS>, Env)),
-        &'s mut AttentionState,
     )> for WithSpans<Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>>
 where
     Modulation: Module<
@@ -161,7 +158,7 @@ where
             ),
             Output = Hidden<R, W, C>,
         >,
-    Attention: for<'x> Module<(&'x Hidden<R, W, C>, Env, &'s mut AttentionState), Output = Hidden<R, W, C>>,
+    Attention: for<'x> Module<(&'x Hidden<R, W, C>, Env), Output = Hidden<R, W, C>>,
     FeedForward: for<'x> Module<(&'x Hidden<R, W, C>, Env), Output = Hidden<R, W, C>>,
 {
     type Output = Hidden<R, W, C>;
@@ -169,10 +166,9 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (hidden, (condition, (plan, env)), state): (
+        (hidden, (condition, (plan, env))): (
             Hidden<R, W, C>,
             (&'e E, (&'p SpanPlan<R, EDGE, TABLE_ROWS>, Env)),
-            &'s mut AttentionState,
         ),
     ) -> Self::Output {
         Adaptive {
@@ -195,18 +191,18 @@ where
                 plan,
             },
         }
-        .forward(device, (hidden, (condition, env), state))
+        .forward(device, (hidden, (condition, env)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Named;
+    use crate::modules::generic::Named;
     use crate::ops::functional::index::packed::{Group, Table};
     use crate::ops::functional::normalization::adaptive::AdaptiveRms;
     use crate::ops::functional::pointwise::gated;
-    use crate::tensor::{axis, form::Weight, parallel::Chip};
+    use crate::tensor::{Weight, axis, parallel::Chip};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -277,20 +273,6 @@ mod tests {
         }
     }
 
-    impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const WHICH: usize>
-        Module<(&Hidden<R, W, C>, BranchEnv<'_, R, W, C, EDGE>, &mut ())> for Branch<WHICH>
-    {
-        type Output = Hidden<R, W, C>;
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            (input, env, _): (&Hidden<R, W, C>, BranchEnv<'_, R, W, C, EDGE>, &mut ()),
-        ) -> Self::Output {
-            self.forward(device, (input, env))
-        }
-    }
-
     type Fixture<W, C = Chip> = WithSpans<
         Adaptive<
             Named<"adaln_proj.linear", Modulation>,
@@ -319,7 +301,6 @@ mod tests {
             (
                 plan.work().with(input),
                 (condition, (&plan, (&plan, &branch.0, &branch.1))),
-                &mut (),
             ),
         );
         output.into_value()

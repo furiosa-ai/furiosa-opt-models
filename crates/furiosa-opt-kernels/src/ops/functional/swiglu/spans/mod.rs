@@ -1,10 +1,9 @@
 //! The span MLP's stages over a span's normalized tiles, run by the weight forms, block-scaled
 //! E4M3 ([`fp8`]) or BF16 linears ([`linear`]).
 
-use furiosa_opt_std::prelude::*;
-
 use crate::ops::functional::linear::Groups;
 use crate::tensor::parallel::Chip;
+use furiosa_opt_std::prelude::*;
 use product::Halves;
 
 pub mod fp8;
@@ -43,7 +42,7 @@ mod tests {
         span::{Owned, Span},
     };
     use crate::ops::functional::swiglu::{Down, GateUp, Intermediate, Mlp};
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use crate::tensor::live::{Fill, Live, Spill, tests::count};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;

@@ -4,7 +4,8 @@ use super::{Blocked, Chunk, Element, Learned, RmsNorm, Spread};
 use crate::Module;
 use crate::ops::functional::index::panels::{Count, FeaturePanels, read, read_heads};
 use crate::ops::functional::rotary::NormalizedHeads;
-use crate::tensor::{live::BlockPrefix, mapping::Reshape};
+use crate::tensor::live::BlockPrefix;
+use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
 
 /// Panel-resident heads awaiting per-panel normalization and rotation in SRAM.
@@ -171,7 +172,7 @@ mod tests {
     use crate::ops::functional::index::panels::FeatureBlock;
     use crate::ops::functional::linear::rows::panels::blocked;
     use crate::ops::functional::normalization::{EPSILON, UnitRmsNorm};
-    use crate::tensor::form::Weight;
+    use crate::tensor::Weight;
     use furiosa_opt_std::runtime::launch;
 
     axes![

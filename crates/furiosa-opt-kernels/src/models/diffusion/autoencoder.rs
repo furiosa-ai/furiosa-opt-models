@@ -5,7 +5,7 @@
 //!   has the one encoder and decoder of RGB pixels and four latent channels.
 
 use crate::Module;
-pub use crate::models::Scalar;
+pub use crate::models::ScalarTensor;
 use crate::modules::gaussian::{self, Sample};
 use crate::modules::{self, convolution, residual};
 use crate::modules::{attention::Full, language};
@@ -105,7 +105,7 @@ pub type Stack<C, G, const N: usize> = convolution::Stack<Residual<C, C, G>, Res
 pub type Attention<C, G> = VaeAttention<
     Norm<C, G>,
     modules::attention::Projection<Linear<C>>,
-    attention::Attention<PhantomData<Point>, Scalar>,
+    attention::Attention<PhantomData<Point>, ScalarTensor>,
     Linear<C>,
     Add,
     Flatten,

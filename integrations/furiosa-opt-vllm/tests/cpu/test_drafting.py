@@ -1,5 +1,5 @@
 """Admission of a draft model: the mask token a parallel draft model reads, and the cache
-rollback a draft model needs. The engine's `DraftSession` tests cover the drafts themselves."""
+rollback a draft model needs."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from vllm.config import LoadConfig, ModelConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm import admission
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Draft, Refused, speculative

@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::{AlignSlice, config::Route, switch_config};
-use crate::specialize::TRF;
+use crate::ops::TRF;
 use crate::tensor::map::ConstMapping;
 use crate::tensor::mapping::Packet;
 

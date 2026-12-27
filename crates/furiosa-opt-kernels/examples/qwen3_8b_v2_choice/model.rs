@@ -1,11 +1,11 @@
 //! Synthetic FP8 checkpoint, launch cells and their device state.
 
-use furiosa_opt_kernels::Named;
-use furiosa_opt_kernels::models::decoder::attention::qwen3::fp8::{
+use furiosa_opt_kernels::models::decoder::catalog::{Head, KvHeads};
+use furiosa_opt_kernels::models::decoder::qwen3::fp8::{
     Capacity, DEPTH, DownCodes, Groups, Hidden, Intermediate, KvCodes, MlpCodes, OCodes, QCodes,
     QWidth, Reach, Sequences, Stack, Waves, Windows, Work,
 };
-use furiosa_opt_kernels::models::decoder::attention::{Head, KvHeads};
+use furiosa_opt_kernels::modules::generic::Named;
 use furiosa_opt_kernels::modules::{
     attention::{Attention, KeyValue, NormalizedQkv, Positioned, Projection},
     feedforward::glu::Glu,
@@ -22,8 +22,8 @@ use furiosa_opt_kernels::ops::functional::{
     rotary::{Rotary, Rotation},
 };
 use furiosa_opt_kernels::tensor::{
+    Weight,
     cache::{Block, Blocks},
-    form::Weight,
     memory::StackedTensor,
     parallel::Chip,
     scalar::Value,
@@ -360,7 +360,7 @@ where
             .await
             .expect("upload layer");
     }
-    StackedTensor::new(backing)
+    StackedTensor::try_from(backing).expect("the stack holds every layer")
 }
 
 pub async fn build_stack(device: &mut Device, layers: &[SynthLayer]) -> Stack<DEPTH> {

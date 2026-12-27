@@ -20,6 +20,7 @@ use crate::tensor::{
     scalar::Value,
 };
 use furiosa_opt_std::prelude::*;
+use std::fmt;
 
 /// Prompt capacity of one launch, independent of the SRAM key panel.
 #[derive(Clone, Debug)]
@@ -32,7 +33,7 @@ impl AxisName for ChunkRows {
 
 /// The replicated vocabulary IDs and checked panel count shared by the prompt launches. The
 /// count's chips broadcast, so every chip runs the same panels and their exchanges pair.
-#[derive(DeviceSend)]
+#[derive(Debug, DeviceSend)]
 pub struct Tokens {
     pub(crate) ids: Ids<ChunkRows, Chips>,
     pub(crate) blocks: Value<m![4]>,
@@ -47,6 +48,12 @@ pub type DiagonalMask = causal::DiagonalMask<Chips, ChunkRows>;
 #[derive(DeviceSend)]
 pub struct Embed<'a, 'w: 'a>(pub &'a text::Embedding<P, &'w Hbm>);
 
+impl fmt::Debug for Embed<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Embed").finish_non_exhaustive()
+    }
+}
+
 /// Apply one streamed layer to all prompt rows.
 #[derive(DeviceSend)]
 pub struct Layer<'a, 'w: 'a> {
@@ -55,8 +62,16 @@ pub struct Layer<'a, 'w: 'a> {
     pub mask: &'a DiagonalMask,
 }
 
+impl fmt::Debug for Layer<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Layer").finish_non_exhaustive()
+    }
+}
+
 impl Module<&Tokens> for Embed<'_, '_> {
     type Output = HiddenChunk;
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
     fn forward(&self, device: &mut Device, tokens: &Tokens) -> HiddenChunk {
         let work = Work::read(&tokens.blocks).interval();
@@ -82,6 +97,8 @@ impl Module<&Tokens> for Embed<'_, '_> {
 impl Module<(HiddenChunk, &Tokens)> for Layer<'_, '_> {
     type Output = HiddenChunk;
 
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
     fn forward(&self, device: &mut Device, (input, tokens): (HiddenChunk, &Tokens)) -> HiddenChunk {
         let context = attention::Context {
             positions: self.rotation,
@@ -90,7 +107,7 @@ impl Module<(HiddenChunk, &Tokens)> for Layer<'_, '_> {
         };
         let work = Work::read(&tokens.blocks);
         self.layer
-            .forward(device, (work.with(input), &context, &mut ()))
+            .forward(device, (work.with(input), &context))
             .into_value()
     }
 }
@@ -122,7 +139,7 @@ pub fn rotation_table(theta: f32) -> [HostRotation; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::{form::Weight, memory::alias};
+    use crate::tensor::{Weight, memory::alias};
     use furiosa_opt_std::runtime::launch;
     use text::{Hidden as Width, request::Prepared};
 

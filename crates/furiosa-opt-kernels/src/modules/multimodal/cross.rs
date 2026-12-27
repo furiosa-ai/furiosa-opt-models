@@ -30,10 +30,10 @@ pub struct EncoderDecoder<Encoder, Decoder> {
 
 /// The decoder reads the env beside the encoded source, which its cross layers store in their
 /// memory slots; later calls of the decoder alone pass `()` for the source and read that memory.
-impl<'s, I, J, M, EncoderState, DecoderState, O, Encoder, Decoder, Env: Copy>
-    Module<((I, J), Env, &'s mut (EncoderState, DecoderState))> for EncoderDecoder<Encoder, Decoder>
+impl<'s, I, J, M, DecoderState, O, Encoder, Decoder, Env>
+    Module<((I, J), Env, &'s mut DecoderState)> for EncoderDecoder<Encoder, Decoder>
 where
-    Encoder: Module<(I, Env, &'s mut EncoderState), Output = M>,
+    Encoder: Module<I, Output = M>,
     Decoder: for<'m> Module<(J, (Env, &'m M), &'s mut DecoderState), Output = O>,
 {
     type Output = O;
@@ -41,13 +41,9 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        ((input, tokens), env, (encoder, decoder)): (
-            (I, J),
-            Env,
-            &'s mut (EncoderState, DecoderState),
-        ),
+        ((input, tokens), env, decoder): ((I, J), Env, &'s mut DecoderState),
     ) -> Self::Output {
-        let hidden = self.encoder.forward(&mut *device, (input, env, encoder));
+        let hidden = self.encoder.forward(&mut *device, input);
         self.decoder
             .forward(device, (tokens, (env, &hidden), decoder))
     }
@@ -61,10 +57,10 @@ mod tests {
 
     struct Pass;
 
-    impl<Env> Module<(i32, Env, &mut ())> for Pass {
+    impl Module<i32> for Pass {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, (input, _, _): (i32, Env, &mut ())) -> i32 {
+        fn forward(&self, _: &mut Device, input: i32) -> i32 {
             input
         }
     }
@@ -148,9 +144,9 @@ mod tests {
                 Score,
             ),
         };
-        let mut state = ((), [(0, 0), (0, 0)]);
+        let mut state = [(0, 0), (0, 0)];
         let expected = model.forward(device, ((7, &3), (), &mut state));
-        let ((), [(_, first), (_, second)]) = state;
+        let [(_, first), (_, second)] = state;
         assert_eq!((first, second), (7, 7));
         let mut body = [(0, first), (0, second)];
         let read = ((), ());

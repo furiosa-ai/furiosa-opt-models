@@ -13,23 +13,21 @@
 use crate::Module;
 use crate::ops::functional::attention;
 use crate::ops::functional::attention::gqa::Attended;
-use crate::tensor::{live::Live, parallel::Chip};
-use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HbmBuffer;
-use std::io;
-use std::marker::PhantomData;
-
 use crate::ops::functional::index::gather::Gather;
 use crate::ops::functional::index::table::FIELDS;
 use crate::tensor::cache::{Blocks, Layer};
+use crate::tensor::live::Live;
+use crate::tensor::parallel::Chip;
 pub use causal::{CausalChunkMasks, CausalChunkPages};
-use gqa::items::SINKS;
-use gqa::items::Shape;
-use gqa::items::{GroupTile, Tiled};
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::HbmBuffer;
+use gqa::items::{GroupTile, SINKS, Shape, Tiled};
 pub use gqa::items::{
     ItemKvScalar, Items, ItemsShape, PagedItems, Plan, ReachRows, ReadItemsShape, Records, Tiling,
     Waves, WideTime64, WideTime128,
 };
+use std::io;
+use std::marker::PhantomData;
 
 mod append;
 pub mod causal;
@@ -436,11 +434,9 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::functional::attention::Attention;
-    use crate::ops::functional::attention::Heads;
     use crate::ops::functional::attention::gqa::{Cache, Pages};
+    use crate::ops::functional::attention::{Attention, HISTORY_WAVES, Heads, Strategy, WAVES};
     use crate::ops::functional::index::table::{BlockIndex, PADDING_BIAS};
-    use crate::specialize::attention::{HISTORY_WAVES, Strategy, WAVES};
     use crate::tensor::axis::Rows;
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::live::tests::count;

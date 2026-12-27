@@ -2,26 +2,24 @@
 //! position.
 
 use crate::Module;
+use crate::ops::functional::attention::full::heads::tiles;
+use crate::ops::functional::attention::{RowGroups, TileGroups};
+use crate::ops::functional::linear::Groups;
 use crate::ops::functional::pointwise::cast::Convert;
+use crate::ops::functional::pointwise::multiply::QueryScale;
 use crate::ops::functional::pointwise::{Flat, Float};
 use crate::ops::method::{Direct, Main, Sub, Target, TensorUnit};
 use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, Unzip, ZipWith};
+use crate::tensor::axis::{self, Lanes};
+use crate::tensor::live::Live;
 use crate::tensor::map::{ConstMap, ConstMapping};
+use crate::tensor::mapping::{BroadcastClusters as Cluster, RowGroups as Layout};
+use crate::tensor::parallel::Chip;
 use core::borrow::Borrow;
 use core::f32::consts::TAU;
+use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-
-use crate::ops::functional::attention::full::heads::tiles;
-use crate::ops::functional::linear::Groups;
-
-use crate::ops::functional::attention::{RowGroups, TileGroups};
-use crate::tensor::{axis::Lanes, parallel::Chip};
-use crate::tensor::{live::Live, mapping::Rows as Layout};
-
-use crate::ops::functional::pointwise::multiply::QueryScale;
-use crate::tensor::axis;
-use crate::tensor::mapping::BroadcastClusters as Cluster;
 pub(crate) use normalized_heads::NormalizedHeads;
 
 mod ahead;
@@ -1796,6 +1794,15 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Default
 pub struct Rotation<Rotated: AxisName, Chips: M = Chip, Rows: AxisName = axis::Single> {
     pub low: CoefficientRows<Rows, Rotated, Chips>,
     pub high: CoefficientRows<Rows, Rotated, Chips>,
+}
+
+impl<Rotated: AxisName, Chips: M, Rows: AxisName> fmt::Debug for Rotation<Rotated, Chips, Rows> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rotation")
+            .field("low", &self.low)
+            .field("high", &self.high)
+            .finish()
+    }
 }
 
 impl<Head: AxisName, Rotated: AxisName, Q: M, K: M, D: Float, Chip: M>

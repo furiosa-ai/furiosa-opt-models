@@ -11,33 +11,29 @@
 //!   group takes the modulation of its modality. A padding row is cleared before the projection of
 //!   its heads, so its key scores zero and its value adds nothing.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::packing::{AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS};
 use crate::Module;
-use crate::ops::{
-    functional::{
-        index::packed::Timestep,
-        pointwise::{Zero, activation::Silu},
-    },
-    method::{Direct, Main, Pdma, Sub, Switch, Tdma},
-    primitives::{
-        Across, Contramap, Fold, Interleave, Map, Monoid, ZipWith, at, at_mut,
-        contract::rows::{ProjectRows, RowRegister},
-        contramap::{AllGather, AllToAll, InnerTile, TileWindow},
-    },
+use crate::ops::functional::index::packed::Timestep;
+use crate::ops::functional::pointwise::Zero;
+use crate::ops::functional::pointwise::activation::Silu;
+use crate::ops::method::{Direct, Main, Pdma, Sub, Switch, Tdma};
+use crate::ops::primitives::contract::rows::{ProjectRows, RowRegister};
+use crate::ops::primitives::contramap::{AllGather, AllToAll, InnerTile, TileWindow};
+use crate::ops::primitives::{
+    Across, Contramap, Fold, Interleave, Map, Monoid, ZipWith, at, at_mut,
 };
-use crate::tensor::{map::ConstMapping, mapping::name_copies};
-
-pub mod host;
-
+use crate::tensor::map::ConstMapping;
+use crate::tensor::mapping::name_copies;
+use crate::tensor::memory::{self, Memory};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 use mapping::*;
 pub use mapping::{
     Chip, EmbeddedTime as EmbeddedTimeHbm, Hidden as HiddenHbm, Packed as PackedHbm, PackedCap,
     TimeFeatures, TimeStep, TimeTable as TimeHbm, Width,
 };
+
+pub mod host;
 
 const EPSILON: f32 = 1e-5;
 /// `1 / sqrt(Head)`.
@@ -191,31 +187,34 @@ pub mod mapping {
     pub(super) type GatheredTile = Hbm<m![Source, { AttendedTile }]>;
     pub(super) type Intermediate = Hbm<m![LocalGroups, InterHalf / 112, Row, InterHalf % 112]>;
 
-    pub type AdalnWeight = Hbm<
-        m![
-            LocalMod / 2688,
-            { ModCluster },
-            LocalMod % 1344 / 168,
-            Time / 96,
-            LocalMod % 168,
-            Time % 96
-        ],
-    >;
-    pub type NormWeight = Hbm<m![Width]>;
+    pub type AdalnLayout = m![
+        LocalMod / 2688,
+        { ModCluster },
+        LocalMod % 1344 / 168,
+        Time / 96,
+        LocalMod % 168,
+        Time % 96
+    ];
+    pub type AdalnWeight = Hbm<AdalnLayout>;
+    pub type NormLayout = m![Width];
+    pub type NormWeight = Hbm<NormLayout>;
     /// The gains of the queries' and of the keys' norm.
-    pub type HeadNormWeight = Hbm<m![QueryKey, Head]>;
-    pub type QkvWeight = Hbm<m![JointLanes / 672, Width / 168, JointLanes % 672, Width % 168]>;
-    pub type OutWeight = Hbm<
-        m![
-            Width / 672,
-            Source,
-            LocalAttended / 224,
-            Width % 672,
-            LocalAttended % 224
-        ],
-    >;
-    pub type UpWeight = Hbm<m![InterHalf / 448, Width / 168, InterHalf % 448, Width % 168]>;
-    pub type DownWeight = Hbm<m![Width / 672, InterHalf / 224, Width % 672, InterHalf % 224]>;
+    pub type HeadNormLayout = m![QueryKey, Head];
+    pub type HeadNormWeight = Hbm<HeadNormLayout>;
+    pub type QkvLayout = m![JointLanes / 672, Width / 168, JointLanes % 672, Width % 168];
+    pub type QkvWeight = Hbm<QkvLayout>;
+    pub type OutLayout = m![
+        Width / 672,
+        Source,
+        LocalAttended / 224,
+        Width % 672,
+        LocalAttended % 224
+    ];
+    pub type OutWeight = Hbm<OutLayout>;
+    pub type UpLayout = m![InterHalf / 448, Width / 168, InterHalf % 448, Width % 168];
+    pub type UpWeight = Hbm<UpLayout>;
+    pub type DownLayout = m![Width / 672, InterHalf / 224, Width % 672, InterHalf % 224];
+    pub type DownWeight = Hbm<DownLayout>;
 
     pub(super) type AdalnSlice = m![LocalMod % 1344 / 168, Time / 96];
     pub(super) type TimeParts = Dm<EachCluster, m![8, Time / 96], m![ModRows, Time % 96]>;
@@ -405,18 +404,18 @@ pub struct Request {
     pub joined_rows: RowCount,
 }
 
-/// Device-resident weights for one 4-chip joint transformer block.
+/// Weights of one four-chip joint block in the layouts its projections read, held in memory `X`.
 #[derive(DeviceSend)]
-pub struct BlockWeights {
-    pub adaln: AdalnWeight,
-    pub norm1: NormWeight,
-    pub qkv_proj: QkvWeight,
-    pub qk_norm: HeadNormWeight,
-    pub out_proj: OutWeight,
-    pub norm2: NormWeight,
-    pub gate_proj: [UpWeight; 2],
-    pub up_proj: [UpWeight; 2],
-    pub down_proj: [DownWeight; 2],
+pub struct BlockWeights<X: Memory = memory::Hbm> {
+    pub adaln: X::Tensor<bf16, Chip, AdalnLayout>,
+    pub norm1: X::Tensor<bf16, Chip, NormLayout>,
+    pub qkv_proj: X::Tensor<bf16, Chip, QkvLayout>,
+    pub qk_norm: X::Tensor<bf16, Chip, HeadNormLayout>,
+    pub out_proj: X::Tensor<bf16, Chip, OutLayout>,
+    pub norm2: X::Tensor<bf16, Chip, NormLayout>,
+    pub gate_proj: [X::Tensor<bf16, Chip, UpLayout>; 2],
+    pub up_proj: [X::Tensor<bf16, Chip, UpLayout>; 2],
+    pub down_proj: [X::Tensor<bf16, Chip, DownLayout>; 2],
 }
 
 /// Regroups a step's rows for the blocks, and activates its two timesteps.
@@ -450,6 +449,31 @@ pub fn h3_v2_enter(
 /// Returns the last block's rows to the layout of the stages around the blocks.
 #[device(chip = 4)]
 pub fn h3_v2_leave(device: &mut Device, request: &Request, input: &Hidden) -> Packed {
+    pack_rows(device, request, input)
+}
+
+/// The normed and modulated rows a block attends, in the layout of the stages around the blocks:
+/// a step cache compares the first block's between two steps.
+#[device(chip = 4)]
+pub fn h3_v2_probe(
+    device: &mut Device,
+    weights: &BlockWeights,
+    request: &Request,
+    input: &Hidden,
+    time: &TimeTable,
+) -> Packed {
+    let row_tiles = request
+        .local_rows
+        .extent::<m![LocalCap]>()
+        .div_ceil(RowTile::SIZE);
+    let text_groups = request.text_groups.extent::<m![LocalGroups]>();
+    let mods = modulation(device, weights, time, text_groups);
+    let operands = (&weights.norm1, &request.keep, &mods);
+    let (normed, _) = norm_input(device, operands, input, row_tiles);
+    pack_rows(device, request, &normed)
+}
+
+fn pack_rows(device: &mut Device, request: &Request, input: &Hidden) -> Packed {
     let row_tiles = request
         .local_rows
         .extent::<m![LocalCap]>()

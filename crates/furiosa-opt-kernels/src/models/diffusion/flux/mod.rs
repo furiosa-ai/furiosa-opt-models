@@ -4,7 +4,7 @@
 //! - A size's [`Geometry`] is what its checkpoints declare beyond the transformer all sizes share:
 //!   `"dev"` embeds learned guidance, `"schnell"` does not.
 use crate::Module;
-use crate::models::Scalar;
+use crate::models::ScalarTensor;
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::{attention, diffusion, feedforward};
@@ -41,8 +41,7 @@ pub type Model<I, T, G> = diffusion::Transformer<
     >,
 >;
 
-/// The context holds every operand: both stages' attention position by its phases, and every
-/// part's slots are units.
+/// The context holds every operand: both stages' attention position by its phases.
 impl<I: AxisName, T: AxisName, G: Guidance> Module<&Context<I, T, G>> for Model<I, T, G> {
     type Output = Sample<I>;
 
@@ -60,8 +59,7 @@ impl<I: AxisName, T: AxisName, G: Guidance> Module<&Context<I, T, G>> for Model<
                     &context.encoded,
                     (&context.time, &context.guidance),
                 ),
-                (((&attention, ()), &attention), ()),
-                &mut ((), (), ([((), ()); LAYERS], [(); SINGLE_LAYERS]), ()),
+                ((&attention, ()), &attention),
             ),
         )
     }
@@ -76,15 +74,13 @@ pub struct Embedding {
     pub text: Linear<Joint, Width<3072>>,
 }
 
-impl<I: AxisName, T: AxisName, Env: Copy> Module<((&Sample<I>, &Encoded<T>), Env, &mut ())>
-    for Embedding
-{
+impl<I: AxisName, T: AxisName> Module<(&Sample<I>, &Encoded<T>)> for Embedding {
     type Output = (Hidden<T>, Hidden<I>);
 
     fn forward(
         &self,
         device: &mut Device,
-        ((image, text), _, _): ((&Sample<I>, &Encoded<T>), Env, &mut ()),
+        (image, text): (&Sample<I>, &Encoded<T>),
     ) -> Self::Output {
         let text = self.text.forward(&mut *device, &text.tokens);
         let image = self.image.forward(device, image);
@@ -105,15 +101,15 @@ pub struct Conditioning<G> {
     pub text: Mlp<Pooled, Width<3072>, Silu>,
 }
 
-impl<T: AxisName, G: Guidance, Env: Copy>
-    Module<(((&Scalar, &G::Input), &Encoded<T>), Env, &mut ())> for Conditioning<G>
+impl<T: AxisName, G: Guidance> Module<((&ScalarTensor, &G::Input), &Encoded<T>)>
+    for Conditioning<G>
 {
     type Output = Vector;
 
     fn forward(
         &self,
         device: &mut Device,
-        (((time, guidance), text), _, _): (((&Scalar, &G::Input), &Encoded<T>), Env, &mut ()),
+        ((time, guidance), text): ((&ScalarTensor, &G::Input), &Encoded<T>),
     ) -> Vector {
         let time = self.time.forward(&mut *device, time);
         let time = self.guidance.add(&mut *device, (time, guidance));
@@ -156,7 +152,7 @@ pub trait Guidance: DeviceSend {
     fn add(&self, device: &mut Device, input: (Vector, &Self::Input)) -> Vector;
 
     /// Applies `op` to a guidance value; an absent value stays absent.
-    fn map<O: for<'x> crate::Module<&'x Scalar, Output = Scalar>>(
+    fn map<O: for<'x> crate::Module<&'x ScalarTensor, Output = ScalarTensor>>(
         op: &O,
         device: &mut Device,
         input: &Self::Input,
@@ -172,24 +168,29 @@ impl Guidance for () {
         time
     }
 
-    fn map<O: for<'x> crate::Module<&'x Scalar, Output = Scalar>>(_: &O, _: &mut Device, (): &()) {}
+    fn map<O: for<'x> crate::Module<&'x ScalarTensor, Output = ScalarTensor>>(
+        _: &O,
+        _: &mut Device,
+        (): &(),
+    ) {
+    }
 }
 
 impl Guidance for TimeEmbedding {
-    type Input = Scalar;
+    type Input = ScalarTensor;
 
     const PRESENT: bool = true;
 
-    fn add(&self, device: &mut Device, (time, input): (Vector, &Scalar)) -> Vector {
+    fn add(&self, device: &mut Device, (time, input): (Vector, &ScalarTensor)) -> Vector {
         let guidance = self.forward(&mut *device, input);
         Add.forward(device, (&time, &guidance))
     }
 
-    fn map<O: for<'x> crate::Module<&'x Scalar, Output = Scalar>>(
+    fn map<O: for<'x> crate::Module<&'x ScalarTensor, Output = ScalarTensor>>(
         op: &O,
         device: &mut Device,
-        input: &Scalar,
-    ) -> Scalar {
+        input: &ScalarTensor,
+    ) -> ScalarTensor {
         op.forward(device, input)
     }
 }
@@ -274,7 +275,7 @@ impl<A: AxisName, B: AxisName> Module<(&Qkv<A>, &Qkv<B>)> for JoinQkv {
     }
 }
 
-type Attend = Attention<PhantomData<Heads>, Scalar>;
+type Attend = Attention<PhantomData<Heads>, ScalarTensor>;
 
 /// Projects QKV from hidden rows and applies joint rotary positions to the projected triple.
 #[derive(Clone, DeviceSend)]
@@ -371,7 +372,7 @@ pub struct Context<I: AxisName, T: AxisName, G: Guidance> {
     /// Token-level and pooled text features.
     pub encoded: Encoded<T>,
     /// Training timestep rather than an unscaled scheduler sigma.
-    pub time: Scalar,
+    pub time: ScalarTensor,
     /// The learned-guidance input, independent of classifier-free guidance.
     pub guidance: G::Input,
     /// Position phases in text-then-image row order.
@@ -517,6 +518,17 @@ pub type Flux2Transformer2DModel<
 /// Encodes each conditioning branch independently using the shared encoder.
 #[derive(Clone, DeviceSend)]
 pub struct ConditionBatch<Encoder>(pub Encoder);
+
+impl<I, O, Encoder, const N: usize> Module<[I; N]> for ConditionBatch<Encoder>
+where
+    Encoder: Module<I, Output = O>,
+{
+    type Output = [O; N];
+
+    fn forward(&self, device: &mut Device, inputs: [I; N]) -> [O; N] {
+        inputs.map(|input| self.0.forward(&mut *device, input))
+    }
+}
 
 impl<'s, I, O, Encoder, EncoderState, const N: usize, Env: Copy>
     Module<([I; N], Env, &'s mut [EncoderState; N])> for ConditionBatch<Encoder>

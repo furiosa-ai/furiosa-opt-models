@@ -1,16 +1,15 @@
 use super::Attention;
 use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
-use crate::Module;
 use crate::ops::functional::index::gather::Gather;
-use crate::tensor::cache::Block;
-use crate::tensor::cache::{Blocks, Layer};
+use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
+use crate::{Error, Module};
 pub(crate) use append::Causal;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
-use std::io;
 use std::marker::PhantomData;
+use std::{fmt, io};
 
 axes![Query = 1024];
 // A chunk attends in tiles of `Cache` rows.
@@ -355,22 +354,29 @@ pub struct Masks<W> {
     history: PhantomData<fn() -> W>,
 }
 
+impl<W> fmt::Debug for Masks<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Masks")
+            .field("causal", &self.causal)
+            .field("slots", &self.slots)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<W: AxisName> Masks<W> {
     /// The masks, placed once.
-    pub async fn new(device: &mut Device) -> io::Result<Self> {
+    pub async fn new(device: &mut Device) -> Result<Self, Error> {
         let tile = Cache::SIZE;
         let causal: Causal = HostTensor::<i8, m![Cache, Cache]>::from_vec(
             (0..tile * tile).map(|at| i8::from(at % tile > at / tile)),
         )
         .to_hbm(&mut device.pdma)
-        .await
-        .map_err(io::Error::other)?;
+        .await?;
         let slots: SlotTable<W> = HostTensor::<i32, m![{ Symbol<Chunks<W>> }, Cache]>::from_vec(
             (0..Chunks::<W>::KEYS).map(|at| i32::try_from(at).expect("a position fits I32")),
         )
         .to_hbm(&mut device.pdma)
-        .await
-        .map_err(io::Error::other)?;
+        .await?;
         Ok(Self {
             causal: causal.into_buffer(),
             slots: slots.into_buffer(),

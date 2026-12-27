@@ -9,17 +9,15 @@
 //!   features; the next strip arrives while the current one computes, and a strip's result is
 //!   stored while the next one computes.
 
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
+use super::{Run, Spread};
 use crate::Module;
 use crate::ops::functional::index::packed::{Group, Rows, Table};
 use crate::ops::functional::normalization::rms_norm::share;
 use crate::ops::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Map, Monoid, Packets};
-use crate::specialize::diffusion::{Run, Spread};
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 /// A strip of `2 * ROWS` rows: `ROWS` rows a cluster, `SLICES` slices a row, each `E` features
 /// of the row.

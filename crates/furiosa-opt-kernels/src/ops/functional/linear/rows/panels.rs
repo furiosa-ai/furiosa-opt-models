@@ -5,8 +5,11 @@ use crate::Module;
 use crate::modules::feedforward::glu::Glu;
 use crate::ops::functional::index::panels::{Count, FeatureBlock, FeaturePanels, read};
 use crate::ops::functional::linear::Affine;
-use crate::ops::functional::pointwise::{activation::Silu, multiply::Multiply};
-use crate::tensor::{form::sharded::Sharded, live::BlockPrefix};
+use crate::ops::functional::linear::sharded::Sharded;
+use crate::ops::functional::pointwise::activation::Silu;
+use crate::ops::functional::pointwise::multiply::Multiply;
+use crate::tensor::live::BlockPrefix;
+use crate::tensor::memory::Memory;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -180,8 +183,8 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Sink
     }
 }
 
-impl<I, O, WholeI, WholeO, H, R, T, C, W> Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
-    for Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>
+impl<I, O, WholeI, WholeO, H, R, T, C, X> Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
+    for Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>
 where
     I: AxisName,
     O: AxisName,
@@ -190,8 +193,9 @@ where
     H: AxisName,
     R: AxisName,
     T: AxisName,
-    C: M,
-    W: Borrow<HbmTensor<bf16, C, m![O, I]>>,
+    C: M + 'static,
+    X: Memory,
+    X::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
 {
     type Output = BlockPrefix<PromptRows<R, O, C>, R, T>;
 
@@ -209,9 +213,9 @@ where
     }
 }
 
-impl<I, O, WholeI, WholeO, Heads, Head, R, T, C, W>
+impl<I, O, WholeI, WholeO, Heads, Head, R, T, C, X>
     Module<&BlockPrefix<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>>
-    for Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>
+    for Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>
 where
     I: AxisName,
     O: AxisName,
@@ -221,8 +225,9 @@ where
     Head: AxisName,
     R: AxisName,
     T: AxisName,
-    C: M,
-    W: Borrow<HbmTensor<bf16, C, m![O, I]>>,
+    C: M + 'static,
+    X: Memory,
+    X::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
 {
     type Output = BlockPrefix<PromptRows<R, O, C>, R, T>;
 
@@ -244,9 +249,9 @@ where
     }
 }
 
-impl<I, O, WholeI, WholeO, H, OutBlock, R, T, C, W>
+impl<I, O, WholeI, WholeO, H, OutBlock, R, T, C, X>
     Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
-    for Blocked<Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>, OutBlock>
+    for Blocked<Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>, OutBlock>
 where
     I: AxisName,
     O: AxisName,
@@ -256,8 +261,9 @@ where
     OutBlock: AxisName,
     R: AxisName,
     T: AxisName,
-    C: M,
-    W: Borrow<HbmTensor<bf16, C, m![O, I]>>,
+    C: M + 'static,
+    X: Memory,
+    X::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
 {
     type Output = BlockPrefix<FeaturePanels<O, OutBlock, R, T, C>, R, T>;
 
@@ -275,12 +281,12 @@ where
     }
 }
 
-impl<I, O, WholeI, WholeO, H, R, T, C, W, Down, Out>
+impl<I, O, WholeI, WholeO, H, R, T, C, X, Down, Out>
     Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
     for Glu<
-        Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>,
+        Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>,
         Silu,
-        Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>,
+        Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>,
         Multiply,
         Down,
     >
@@ -292,8 +298,9 @@ where
     H: AxisName,
     R: AxisName,
     T: AxisName,
-    C: M,
-    W: Borrow<HbmTensor<bf16, C, m![O, I]>>,
+    C: M + 'static,
+    X: Memory,
+    X::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
     Down: for<'x> Module<
             &'x BlockPrefix<FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C>, R, T>,
             Output = Out,

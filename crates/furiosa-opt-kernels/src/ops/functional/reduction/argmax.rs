@@ -5,14 +5,14 @@ use crate::ops::functional::linear::Groups;
 use crate::ops::functional::linear::stream::{
     self, Block, Column, Columns, Logits, PassRows, ToDm,
 };
-use crate::ops::functional::pointwise;
-use crate::ops::functional::scalar;
+use crate::ops::functional::{pointwise, scalar};
 use crate::ops::method::{Main, Sub};
 use crate::ops::primitives::{
     Along, Contramap, Down, Everywhere, Fold, Map, Monoid, Ordered, Packets,
 };
-use crate::tensor::mapping::Rows as Layout;
-use crate::tensor::{axis::Single, mapping::BroadcastClusters as Cluster, parallel::Chip};
+use crate::tensor::axis::Single;
+use crate::tensor::mapping::{BroadcastClusters as Cluster, RowGroups as Layout};
+use crate::tensor::parallel::Chip;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;

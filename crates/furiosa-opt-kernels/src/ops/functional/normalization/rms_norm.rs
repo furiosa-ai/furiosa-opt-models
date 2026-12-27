@@ -1,13 +1,10 @@
 //! `x * w / sqrt(mean(x²) + epsilon)` per row, with FP32 statistics and one rounding.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::Module;
-use crate::tensor::form::Weight;
-
 pub use crate::ops::primitives::SliceReduce;
+use crate::tensor::Weight;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 pub use gain::{InDm, IntraGain, Learned};
 pub(super) use spread::{Features, normalize};
 
@@ -168,7 +165,7 @@ mod tests {
     use crate::tensor::axis::{Eight, Single, Sixteen};
 
     use crate::tests::DEVICE;
-    use crate::{ops::functional::normalization::RmsNorm, tensor::form::Weight};
+    use crate::{ops::functional::normalization::RmsNorm, tensor::Weight};
 
     type Chip = m![1];
     type Rows<Width, Count> = HbmTensor<bf16, Chip, RowMajor<Width, Count>>;
