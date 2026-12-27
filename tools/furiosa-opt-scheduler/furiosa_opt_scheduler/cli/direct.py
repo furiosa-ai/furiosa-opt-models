@@ -69,6 +69,7 @@ class DirectOpts:
     runtime: Bindings = ()
     scalar: Bindings = ()
     param: Bindings = ()
+    check_hazards: bool = False
 
     def load(self, visa: Path) -> Result[tuple[VisaProgram, dict[int, bool]], CliError]:
         """Parses the dump, lowered for `chips` when given, and the runtime branch values."""
@@ -138,6 +139,12 @@ def price(
             sample = Point.replay(point, graph.value, Machine(chips=chips))
             if isinstance(sample, Err):
                 return Err(input_error(sample.error))
+            if opts.check_hazards and sample.value.hazards:
+                return Err(
+                    CliError(
+                        ExitCode.VERIFICATION_FAILED, sample.value.hazards[0].model_dump_json()
+                    )
+                )
             costs.append(sample.value)
         report = Report(chips=chips, bindings=bindings, points=tuple(costs))
         text = report.model_dump_json(indent=2) + "\n"
@@ -156,6 +163,9 @@ def verify(
         points = Report.model_validate_json(report.read_bytes()).points
     except (OSError, ValidationError) as exc:
         return Err(input_error(str(exc)))
+    for point in points:
+        if point.hazards:
+            return Err(CliError(ExitCode.VERIFICATION_FAILED, point.hazards[0].model_dump_json()))
     if len(points) != len(measured_us) or not all(math.isfinite(t) and t >= 0 for t in measured_us):
         return Err(input_error(f"expected {len(points)} finite nonnegative measurements in us"))
     misses = [

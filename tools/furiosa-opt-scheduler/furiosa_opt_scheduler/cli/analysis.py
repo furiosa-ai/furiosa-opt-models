@@ -7,6 +7,7 @@ from pydantic import Field, NonNegativeInt, PositiveInt
 
 from ..cost.events import EventGraph
 from ..cost.fabric import simulate_fluid
+from ..cost.hazards import Hazard, validate
 from ..cost.hbm import traffic
 from ..ir.schema import StrictModel
 from ..ir.work import Dpe, Engine, Hbm, Link
@@ -38,6 +39,7 @@ class Point(StrictModel):
     utilization: dict[Engine, Time]
     commands: dict[str, Time]
     loops: dict[str, Time]
+    hazards: tuple[Hazard, ...] = ()
 
     @classmethod
     def replay(cls, point: Runtime, graph: EventGraph, machine: Machine) -> Result[Point, str]:
@@ -92,6 +94,7 @@ class Point(StrictModel):
                 utilization={k: t / elapsed for k, t in busy.items()},
                 commands=top(commands),
                 loops=top(loops),
+                hazards=validate(graph),
             )
         )
 
