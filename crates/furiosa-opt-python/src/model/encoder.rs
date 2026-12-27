@@ -39,7 +39,7 @@ impl Vision {
         Ok(Self(ModelMemory::stored(model)))
     }
 
-    /// Topology and input and output widths of this vision encoder.
+    /// Capabilities, topology, and input and output widths of this vision encoder.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
         with_model!(self.0, py, model => Spec(*model.spec()))
@@ -174,7 +174,7 @@ impl Audio {
         Ok(Self(ModelMemory::stored(model)))
     }
 
-    /// Topology and input and output widths of this audio encoder.
+    /// Capabilities, topology, and input and output widths of this audio encoder.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
         with_model!(self.0, py, model => Spec(*model.spec()))

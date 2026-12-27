@@ -17,7 +17,7 @@ mod run;
 pub(crate) use run::{CHIPS, serve_audio, serve_vision};
 
 use crate::Error;
-use crate::checkpoint::{Checkpoint, View};
+use crate::checkpoint::{self, Checkpoint, View};
 use crate::model::decoder::Rows;
 use crate::registry::{self, ErasedEncoder, Implementation};
 use crate::{Dtype, HostMemory, Tensor, device, host};
@@ -50,7 +50,7 @@ impl<Input, M> fmt::Debug for Encoder<Input, M> {
 }
 
 impl<Input, M> Encoder<Input, M> {
-    /// Topology and input/output widths of this encoder.
+    /// Capabilities, topology and tensor widths of this encoder.
     pub fn spec(&self) -> &Spec {
         &self.spec
     }
@@ -219,6 +219,7 @@ fn open<Input>(
         .transpose()?;
     let source = checkpoint.view();
     let (architecture, implementations) = registry::resolve_architecture(source, named)?;
+    let precision = checkpoint::precision(source, true)?;
     let (implementation, scope) =
         Implementation::choose_encoder(architecture, implementations, source)?;
     let chips = implementation.chips();
@@ -234,6 +235,9 @@ fn open<Input>(
             reason: format!("this encoder has no {modality} path"),
         })?;
     let spec = Spec {
+        architecture,
+        size: implementation.size(),
+        precision,
         chips,
         input: backend.input_width(),
         output: backend.output_width(),
@@ -245,12 +249,17 @@ fn open<Input>(
     })
 }
 
-/// Topology and tensor widths of a media encoder modality.
+/// Capabilities, topology and tensor widths of a [`Vision`] or an [`Audio`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
+    pub architecture: &'static str,
+    pub size: &'static str,
+    pub precision: Dtype,
     pub chips: usize,
+    /// Values of an input row: a patch, or a frame of samples.
     pub input: usize,
+    /// Values of an output row: the language model's width.
     pub output: usize,
 }
 
@@ -353,14 +362,16 @@ mod tests {
         };
 
         let vision_spec = Spec {
+            architecture: "Gemma4UnifiedForConditionalGeneration",
+            size: "12B",
+            precision: Dtype::Bf16,
             chips: 1,
             input: 6912,
             output: 3840,
         };
         let audio_spec = Spec {
-            chips: 1,
             input: 640,
-            output: 3840,
+            ..vision_spec
         };
         assert_eq!(
             *Vision::<host::Storage>::new(&checkpoint, Options::new())

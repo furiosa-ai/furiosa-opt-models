@@ -110,7 +110,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         tuple((repeated * (rows // len(repeated) + 2))[: rows + 3]),
     )
     # The long request's drafts are the most whose two steps fit its blocks, accepting every draft.
-    slots = 128 * draft._decoder.pool.block
+    slots = 128 * draft._decoder.cache.block_size
     requests = (
         Decoding("short", prompts[0], 4, tuple(range(128))),
         Decoding("long", prompts[1], (slots - len(prompts[1])) // 2, tuple(range(128, 256))),
@@ -148,7 +148,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     check((reset,), draft.propose((reset,)))
 
     # Near a request's last block, the shared session clips drafts to the slots that remain.
-    block_capacity = 2 * draft._decoder.pool.block
+    block_capacity = 2 * draft._decoder.cache.block_size
     edge_tokens = tuple((repeated * (block_capacity // len(repeated) + 1))[: block_capacity - 1])
     edge_blocks = tuple(range(2))
     edge = Decoding("edge", edge_tokens, 3, edge_blocks)
@@ -164,7 +164,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
 
     # Prefix caching gives two cold requests the same block for a shared prefix.
     draft.reset()
-    block = draft._decoder.pool.block
+    block = draft._decoder.cache.block_size
     prefix = tuple((repeated * (block // len(repeated) + 1))[:block])
     shared = (
         Decoding("first", (*prefix, *repeated[:3]), 4, (2, 3)),

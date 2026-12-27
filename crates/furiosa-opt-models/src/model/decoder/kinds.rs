@@ -116,17 +116,18 @@ macro_rules! root {
             }
 
             #[doc = concat!(
-                "Run a flat [`Batch`] on `cache`, returning ",
+                "Run a flat [`Batch`] on `caches`, one for each spec of the limits' `cache` in \
+                 order, returning ",
                 $rows,
                 " of the kept rows once the device accepted the call."
             )]
             pub async fn forward(
                 &self,
                 device: &mut Device,
-                cache: &Cache,
+                caches: &[&Cache],
                 batch: &Batch,
             ) -> Result<Tensor, Error> {
-                self.0.backend.forward(device, cache, batch).await
+                self.0.backend.forward(device, caches, batch).await
             }
         }
     };

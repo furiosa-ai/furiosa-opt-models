@@ -125,7 +125,7 @@ class Runner(ModelRunner):
                     proposer = Draft(options, target, self.model_config.context_len)
                 case _:
                     assert_never(options)
-            self.speculative = Speculative(target.pool.block, proposer, width)
+            self.speculative = Speculative(target.cache.block_size, proposer, width)
         self.model = Module(initialize(self, loaded))
         from sglang.srt.layers.sampler import create_sampler
 

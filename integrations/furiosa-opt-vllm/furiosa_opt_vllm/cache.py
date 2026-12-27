@@ -1,5 +1,6 @@
 """vLLM's cache layouts that the plugin reports, the spec vLLM assigns a group's layers, the memory
-a cache may take, and the blocks a copy to or from host memory moves at once."""
+the caches may take and the blocks that fit it, and the blocks a copy to or from host memory moves
+at once."""
 
 from __future__ import annotations
 
@@ -10,7 +11,11 @@ from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from vllm.v1.kv_cache_interface import KVCacheGroupSpec, KVCacheSpec
+
+    import furiosa_opt_models as engine
 
 
 # The layouts in which each layer's blocks fill one contiguous range, as a layer's view reads them.
@@ -33,6 +38,16 @@ def budget(available: int, capacity: int, utilization: float, workspace: int = 0
     `utilization` leaves of the device's `capacity` are set aside."""
     headroom = capacity - int(capacity * utilization)
     return max(0, min(available, capacity) - workspace - headroom)
+
+
+def block_bytes(caches: Sequence[engine.decoder.CacheSpec]) -> int:
+    """Bytes per chip that one block of every cache of `caches` takes together."""
+    return sum(cache.total_entry_bytes for cache in caches)
+
+
+def fit(caches: Sequence[engine.decoder.CacheSpec], memory: int) -> int:
+    """Blocks each cache of `caches` may hold when they share `memory` bytes per chip."""
+    return min(memory // block_bytes(caches), *(cache.capacity for cache in caches))
 
 
 def runs(device: list[int], host: list[int], chips: int) -> list[tuple[int, int, int]]:

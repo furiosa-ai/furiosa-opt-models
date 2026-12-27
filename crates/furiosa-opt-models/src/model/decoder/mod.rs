@@ -1,12 +1,14 @@
 //! Serve a decoder: each request appends tokens to one sequence in the cache, and a call of several
 //! requests returns the rows they keep once the device accepted its launches.
 //!
-//! - Row `i` of a request is position `p = cached + i`; it writes slot `rows[0][p / B] * B + p % B`
-//!   of the paged cache group and attends to `p + 1` positions, where `B` is the group's block of
-//!   tokens.
+//! - Row `i` of a request is position `p = past + i`; it writes position `p % B` of the block
+//!   `table[p / B]` of its paged cache and attends to `p + 1` positions, where `B` is the cache's
+//!   `block_size`.
 //! - `Batch::new` refuses operands that do not fit their sequences; `Plan::new` plans the call, and
 //!   refuses one its decoder does not serve as unsupported.
-//! - A call borrows the views its decoder keeps of the `Cache`; it reads no token ID on the host.
+//! - A call takes one `Cache` for each `cache::Spec` its limits list, and each request a
+//!   `cache::Table` for each; it borrows the views its decoder keeps of them, and reads no token ID
+//!   on the host.
 //! - `Decoder`, `CausalLM` and `Classifier` each return one output: hidden values, token IDs or
 //!   scores. In `host::Storage` a root validates a checkpoint's config and `Options` without a
 //!   device; `to_host` stages kernel-layout weights in host memory, and `to_device` loads weights
@@ -23,12 +25,12 @@ pub mod cache;
 mod kinds;
 
 pub use crate::checkpoint::quantization::Quantization;
-pub use adapters::{Adapter, SLOTS};
-pub use cache::{Cache, Group, Kind, Pool};
-pub use furiosa_opt_kernels::models::decoder::{RANK, Tiling};
+pub use adapters::Adapter;
+pub use cache::Cache;
+pub use furiosa_opt_kernels::models::decoder::Tiling;
 pub use kinds::{CausalLM, Classifier, Decoder};
 
-use adapters::Binding;
+use adapters::{Binding, SLOTS};
 pub(crate) use batch::{Plan, Rows};
 
 use crate::Error;
@@ -41,7 +43,7 @@ use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::decoder::qwen3::{LmHead, fp8};
 use furiosa_opt_kernels::models::decoder::{
     self, BlockIndex, COLUMNS, Columns, Decode, ForCausalLM, ForSequenceClassification, Head,
-    KvHeads, Masks, Rank, States, form, llama,
+    KvHeads, Masks, RANK, Rank, States, form, llama,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::{
@@ -81,10 +83,19 @@ pub struct Limits {
     pub rows: usize,
     /// Multi-row requests per call when adaptive tiling uses separate prompt slots.
     pub prompt_slots: Option<usize>,
-    /// The cache the calls read.
-    pub cache: cache::Spec,
-    /// Adapters a call runs at most; none for a decoder whose projections take no adapter terms.
-    pub adapters: usize,
+    /// The caches the calls take, in order.
+    pub cache: Vec<cache::Spec>,
+    /// What adapters a call may run; none for a decoder whose projections take no adapter terms.
+    pub adapters: Option<AdapterLimits>,
+}
+
+/// What LoRA adapters one call of a decoder may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AdapterLimits {
+    /// Distinct adapters one call runs at most.
+    pub slots: usize,
+    /// The largest rank of an adapter.
+    pub rank: usize,
 }
 
 /// What a call returns of each kept row.
@@ -168,19 +179,15 @@ pub enum Mask {
     Custom(Tensor),
 }
 
-/// Cached sequence history: previously written token count and per-group cache slots.
-#[derive(Clone, Debug)]
-pub struct History {
-    pub tokens: usize,
-    pub groups: Vec<cache::Slot>,
-}
-
 /// One sequence's slice of a flat [`Batch`].
 #[derive(Clone, Debug)]
 pub struct Sequence {
     /// Tokens the call appends.
     pub len: NonZeroUsize,
-    pub history: History,
+    /// Positions the sequence already holds in the caches.
+    pub past: usize,
+    /// The entries it reads and writes of each cache of the call, in order.
+    pub cache: Vec<cache::Table>,
     pub mask: Mask,
     pub keep: Keep,
     pub adapter: Option<Adapter>,
@@ -356,7 +363,7 @@ where
     fn forward<'a>(
         &'a self,
         device: &'a mut Device,
-        cache: &'a Cache,
+        caches: &'a [&'a Cache],
         batch: &'a Batch,
     ) -> Pin<Box<dyn Future<Output = Result<Tensor, Error>> + Send + 'a>> {
         let DecoderState::Hbm(weights) = &self.state else {
@@ -366,7 +373,10 @@ where
         Box::pin(async move {
             let decoder = weights.check()?;
             let limits = limits::<D::Size>(D::ADAPTERS, tiling);
-            let plan = Plan::new(batch, &limits, cache)?;
+            let plan = Plan::new(batch, &limits, caches)?;
+            let &[cache] = caches else {
+                unreachable!("a planned call holds the one cache its limits list");
+            };
             let mut blocks = cache.lend(|layers| {
                 let layers = (layers.iter())
                     .map(|layer| layer.alias(..).map_err(cache::device_error))
@@ -1090,7 +1100,9 @@ where
                 >(device, &reads, 0)
                 .await?;
         let mut views = views.into_iter();
-        let mut next = || (views.next()).ok_or_else(|| io::Error::other("a read array is missing"));
+        let mut next = || -> io::Result<_> {
+            Ok((views.next()).unwrap_or_else(|| unreachable!("a view for each read array")))
+        };
         let operands: decoder::Operands<R::Size> = key_value::Operands {
             batch: key_value::Batch {
                 positions: alias(&next()?, ..)?,
@@ -1135,7 +1147,7 @@ where
 }
 
 /// What a launch of the size `S` holds, its rows tiled as `tiling` says: the context its size is
-/// compiled for, one paged group of every layer's blocks, `adapters` adapters, and the launch's
+/// compiled for, one paged cache of every layer's blocks, `adapters` adapters, and the launch's
 /// rows; a fixed tiling attends every row as a work item, so it holds the size's call rows, which
 /// its items hold over the whole context.
 fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Limits {
@@ -1150,19 +1162,16 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             Tiling::Adaptive => Some(S::Sequences::SIZE),
             Tiling::Fixed => None,
         },
-        cache: cache::Spec {
-            pools: vec![Pool {
-                block: Block::SIZE,
-                bytes: CacheBlocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
-            }],
-            groups: vec![Group {
-                pool: 0,
-                layers: 0..S::LAYERS,
-                kind: Kind::Paged,
-                window: cache::Window::Full,
-            }],
-        },
-        adapters,
+        cache: vec![cache::Spec::Paged {
+            layers: (0..S::LAYERS).collect(),
+            block_size: Block::SIZE,
+            block_bytes: CacheBlocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
+            window: cache::Window::Full,
+        }],
+        adapters: (adapters > 0).then_some(AdapterLimits {
+            slots: adapters,
+            rank: RANK,
+        }),
     }
 }
 
@@ -1201,6 +1210,12 @@ mod tests {
     use furiosa_opt_kernels::models::decoder::qwen3;
     use furiosa_opt_std::prelude::Topology;
 
+    /// The adapters a call of a dense BF16 decoder may run.
+    const ADAPTED: Option<AdapterLimits> = Some(AdapterLimits {
+        slots: SLOTS,
+        rank: RANK,
+    });
+
     /// A launch of Qwen3-4B admits and plans a call past the 40960 positions a Qwen3 checkpoint
     /// declares, up to the context its size is compiled for: decode rows and a prompt that end at
     /// its last position, under a fixed tiling as many as the launch admits.
@@ -1218,10 +1233,8 @@ mod tests {
                 .collect();
             Sequence {
                 len: NonZeroUsize::new(rows).unwrap(),
-                history: History {
-                    tokens: cached,
-                    groups: vec![cache::Slot::Paged(blocks)],
-                },
+                past: cached,
+                cache: vec![cache::Table::Paged(blocks)],
                 mask: Mask::Causal,
                 keep: Keep::Last,
                 adapter: None,
@@ -1233,7 +1246,7 @@ mod tests {
             assert!(context > 40960, "{tiling:?}: {context} positions");
             // The rows every row of which the items hold over the whole context.
             let rows = limits.rows.min(<S as Decode>::Rows::SIZE);
-            let cache = Cache::new(&device, &limits.cache, 2 + rows)?;
+            let cache = Cache::new(&device, &limits.cache[0], 2 + rows)?;
             let mut sequences = vec![sequence(rows / 2, context, 0)];
             for row in 0..rows / 2 {
                 sequences.push(sequence(1, context, 2 + row));
@@ -1243,7 +1256,7 @@ mod tests {
                 .map_err(Error::device("decoder"))?;
             let input = Input::Ids(Tensor::<device::Dram>::new(ids, vec![total], Dtype::I32)?);
             let batch = Batch::new(input, Position::Sequential, sequences)?;
-            let planned = Plan::<Infallible>::new(&batch, &limits, &cache)?;
+            let planned = Plan::<Infallible>::new(&batch, &limits, &[&cache])?;
             planned.operands::<
                 decoder::Capacity<S>,
                 <S as Decode>::Reach,
@@ -1294,8 +1307,12 @@ mod tests {
         assert_eq!(decoder.spec().kv_cache, Dtype::Bf16);
         assert_eq!(decoder.spec().chips, 1);
         assert_eq!(decoder.spec().tiling, Tiling::Adaptive);
-        assert_eq!(decoder.spec().limits.adapters, SLOTS);
-        assert_eq!(decoder.spec().limits.cache.groups[0].layers, 0..28);
+        assert_eq!(decoder.spec().limits.adapters, ADAPTED);
+        let [cache] = decoder.spec().limits.cache.as_slice() else {
+            panic!("a dense decoder lists one cache");
+        };
+        assert!(matches!(cache, cache::Spec::Paged { .. }));
+        assert!(cache.layers().iter().copied().eq(0..28));
 
         let peft = Checkpoint {
             configs: [(
@@ -1316,7 +1333,7 @@ mod tests {
         .unwrap();
         assert_eq!(quantized.spec().precision, Dtype::F8E4M3);
         assert_eq!(quantized.spec().tiling, Tiling::Fixed);
-        assert_eq!(quantized.spec().limits.adapters, 0);
+        assert_eq!(quantized.spec().limits.adapters, None);
         assert!(matches!(
             quantized.adapter(&peft),
             Err(Error::Unsupported { name, .. }) if name == "adapters"
@@ -1383,7 +1400,7 @@ mod tests {
         let decoder = CausalLM::<host::Storage>::new(&checkpoint, Options::new()).unwrap();
         let spec = decoder.spec();
         assert_eq!(spec.chips, 1);
-        assert_eq!(spec.limits.adapters, SLOTS);
+        assert_eq!(spec.limits.adapters, ADAPTED);
         assert!(spec.limits.prompt_slots.is_some());
 
         let fixed = CausalLM::<host::Storage>::new(
@@ -1393,7 +1410,7 @@ mod tests {
                 .batch_invariant(),
         )
         .unwrap();
-        assert_eq!(fixed.spec().limits.adapters, 0);
+        assert_eq!(fixed.spec().limits.adapters, None);
         assert_eq!(fixed.spec().limits.prompt_slots, None);
     }
 
@@ -1438,7 +1455,7 @@ mod tests {
             fn forward<'a>(
                 &'a self,
                 _: &'a mut Device,
-                _: &'a Cache,
+                _: &'a [&'a Cache],
                 _: &'a Batch,
             ) -> Pin<Box<dyn Future<Output = Result<Tensor, Error>> + Send + 'a>> {
                 unreachable!("no call is launched")
@@ -1614,10 +1631,8 @@ mod tests {
         let adapter = Adapter::new(42u32);
         let sequence = Sequence {
             len: NonZeroUsize::new(2).unwrap(),
-            history: History {
-                tokens: 16,
-                groups: vec![cache::Slot::Paged(vec![0, 1])],
-            },
+            past: 16,
+            cache: vec![cache::Table::Paged(vec![0, 1])],
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter: Some(adapter.clone()),
@@ -1630,7 +1645,7 @@ mod tests {
         let cloned_batch = batch.clone();
         assert_eq!(cloned_batch.sequences.len(), 2);
         assert_eq!(cloned_batch.sequences[0].len.get(), 2);
-        assert_eq!(cloned_batch.sequences[0].history.tokens, 16);
+        assert_eq!(cloned_batch.sequences[0].past, 16);
         assert_eq!(
             *cloned_batch.sequences[0]
                 .adapter
@@ -1651,21 +1666,15 @@ mod tests {
             window: 64,
             rows: 16,
             prompt_slots: None,
-            cache: cache::Spec {
-                pools: vec![Pool {
-                    block: 16,
-                    bytes: 64,
-                }],
-                groups: vec![Group {
-                    pool: 0,
-                    layers: 0..1,
-                    kind: Kind::Paged,
-                    window: cache::Window::Full,
-                }],
-            },
-            adapters: SLOTS,
+            cache: vec![cache::Spec::Paged {
+                layers: vec![0],
+                block_size: 16,
+                block_bytes: 64,
+                window: cache::Window::Full,
+            }],
+            adapters: ADAPTED,
         };
-        let cache = Cache::new(&device, &limits.cache, 4)?;
+        let cache = Cache::new(&device, &limits.cache[0], 4)?;
         let host_ids = Tensor::<host::Dram>::new(
             crate::HostBuffer::new(HostBuffer::from(vec![0u8; 24])),
             vec![6],
@@ -1677,10 +1686,8 @@ mod tests {
         let a3 = Adapter::new(3u32);
         let seq = |len: usize, block: u32, adapter: Option<Adapter>| Sequence {
             len: NonZeroUsize::new(len).unwrap(),
-            history: History {
-                tokens: 0,
-                groups: vec![cache::Slot::Paged(vec![block])],
-            },
+            past: 0,
+            cache: vec![cache::Table::Paged(vec![block])],
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter,
@@ -1695,7 +1702,7 @@ mod tests {
                 seq(3, 2, Some(a1.clone())),
             ],
         )?;
-        let planned = Plan::<u32>::new(&shared, &limits, &cache)?;
+        let planned = Plan::<u32>::new(&shared, &limits, &[&cache])?;
         assert_eq!(planned.adapters().unwrap().held(), [&1u32, &2u32]);
         assert_eq!(planned.kept(), [2, 0, 5]);
 
@@ -1708,14 +1715,14 @@ mod tests {
                 seq(2, 2, Some(a3)),
             ],
         )?;
-        let error = Plan::<u32>::new(&too_many, &limits, &cache)
+        let error = Plan::<u32>::new(&too_many, &limits, &[&cache])
             .err()
             .expect("more than SLOTS distinct adapters must fail");
         assert!(matches!(error, Error::InvalidInput(_)), "{error}");
         Ok(())
     }
 
-    /// Planning refuses well-formed batches whose input, mask or cache slot the decoder does not
+    /// Planning refuses well-formed batches whose input, mask or cache table the decoder does not
     /// serve, before any launch.
     #[test]
     fn refuses_unserved_batches() -> Result<(), Error> {
@@ -1724,40 +1731,31 @@ mod tests {
             window: 64,
             rows: 16,
             prompt_slots: None,
-            cache: cache::Spec {
-                pools: vec![Pool {
-                    block: 16,
-                    bytes: 64,
-                }],
-                groups: vec![Group {
-                    pool: 0,
-                    layers: 0..1,
-                    kind: Kind::Paged,
-                    window: cache::Window::Full,
-                }],
-            },
-            adapters: 0,
+            cache: vec![cache::Spec::Paged {
+                layers: vec![0],
+                block_size: 16,
+                block_bytes: 64,
+                window: cache::Window::Full,
+            }],
+            adapters: None,
         };
-        let cache = Cache::new(&device, &limits.cache, 4)?;
+        let cache = Cache::new(&device, &limits.cache[0], 4)?;
         let hbm = |bytes: usize, shape: Vec<usize>, dtype: Dtype| {
             let buffer = HbmBuffer::alloc(&device, bytes).map_err(Error::device("decoder"))?;
             Tensor::<device::Dram>::new(buffer, shape, dtype)
         };
-        let seq = |mask: Mask, slot: cache::Slot| Sequence {
+        let seq = |mask: Mask, table: cache::Table| Sequence {
             len: NonZeroUsize::new(2).unwrap(),
-            history: History {
-                tokens: 4,
-                groups: vec![slot],
-            },
+            past: 4,
+            cache: vec![table],
             mask,
             keep: Keep::All,
             adapter: None,
         };
-        let paged = || cache::Slot::Paged(vec![0]);
-        let recurrent = cache::Slot::Recurrent {
-            id: 0,
-            restore: None,
-            save: None,
+        let paged = || cache::Table::Paged(vec![0]);
+        let recurrent = cache::Table::Recurrent {
+            read: Some(0),
+            write: vec![0],
         };
         let ids = Input::Ids(hbm(8, vec![2], Dtype::I32)?);
         let embeddings = Input::Embeddings(hbm(64, vec![2, 16], Dtype::Bf16)?);
@@ -1780,11 +1778,11 @@ mod tests {
             (
                 ids,
                 seq(Mask::Causal, recurrent),
-                "only paged cache slots are served",
+                "only paged cache tables are served",
             ),
         ] {
             let batch = Batch::new(input, Position::Sequential, vec![sequence])?;
-            let refused = Plan::<()>::new(&batch, &limits, &cache).err();
+            let refused = Plan::<()>::new(&batch, &limits, &[&cache]).err();
             assert!(
                 matches!(&refused, Some(Error::Unsupported { reason: found, .. }) if found == reason),
                 "{reason}: {refused:?}"

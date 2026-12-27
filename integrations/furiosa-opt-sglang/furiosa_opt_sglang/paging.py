@@ -51,17 +51,17 @@ def tokens(runner: Runner, limits: Limits, decoder: Decoder, pages: Pages) -> Ca
             draft = None
     count = cache_blocks(decoder, free, runner.mem_fraction_static, draft)
     # The token pool keeps one dummy block.
-    block = decoder.pool.block
+    block = decoder.cache.block_size
     capacity = max(0, count - 1) * block
     if limits.tokens is not None and not 0 < limits.tokens <= capacity:
         raise ValueError(f"max_total_tokens must be in 1..{capacity}")
     runner.max_total_num_tokens = (limits.tokens or capacity) // block * block
     runner.max_running_requests = limits.requests or decoder.rows
-    cache = Cache(decoder.model.spec.limits.cache, device, pages, runner.max_total_num_tokens)
+    cache = Cache(device, pages, runner.max_total_num_tokens)
     if draft is not None:
         assert cache.storage is not None, "a new token pool holds its storage"
         # The draft caches each request in the blocks the target's table names.
-        draft.allocate(cache.storage.blocks)
+        draft.allocate(cache.storage.count)
     runner.token_to_kv_pool = cache
     return cache
 
@@ -163,16 +163,16 @@ def model(runner: Runner, limits: Limits, loaded: Model) -> tuple[Model, int]:
     """`loaded` with the cache pools its core reads, and their page size."""
     core = loaded.core
     match core:
-        case Decoder(pool=pool):
+        case Decoder(cache=spec):
             # Engine block IDs are request-table page starts divided by the page size.
-            if limits.page != pool.block:
-                raise ValueError(f"the compiled cache pages hold {pool.block} tokens")
+            if limits.page != spec.block_size:
+                raise ValueError(f"the compiled cache pages hold {spec.block_size} tokens")
             if limits.head is None:
                 raise ValueError("the framework must resolve the attention head width")
             heads = runner.model_config.get_num_kv_heads(1)
             pages = Pages.parse(core, heads, limits.head)
             loaded = replace(loaded, cache=tokens(runner, limits, core, pages))
             requests(runner)
-            return loaded, pool.block
+            return loaded, spec.block_size
         case _:
             assert_never(core)

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use furiosa_opt_models::decoder::{
-    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+    self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
 use furiosa_opt_models::{
     CausalLM, Checkpoint, Classifier, Decoder, Dtype, Error, Tensor, device, host,
@@ -188,10 +188,8 @@ async fn batch(device: &mut Device, entries: &[(&[u32], (usize, &[i32]), Keep)])
         ids.extend_from_slice(tokens);
         sequences.push(Sequence {
             len: tokens.len().try_into().unwrap(),
-            history: History {
-                tokens: cached,
-                groups: vec![cache::Slot::Paged(blocks.to_vec())],
-            },
+            past: cached,
+            cache: vec![cache::Table::Paged(blocks.to_vec())],
             mask: Mask::Causal,
             keep: keep.clone(),
             adapter: None,
@@ -254,7 +252,7 @@ async fn greedy(
             &[(&BLOCKS[..], (position, &[input][..]), Keep::Last)],
         )
         .await;
-        let tokens = model.forward(device, cache, &call).await.unwrap();
+        let tokens = model.forward(device, &[cache], &call).await.unwrap();
         selected.push(token(device, tokens).await);
     }
     selected
@@ -272,7 +270,7 @@ macro_rules! continues {
             let mut device = device();
             let model = causal(&checkpoint, &mut device);
             runtime().block_on(async {
-                let cache = Cache::new(&mut device, &model.spec().limits.cache, CACHED).unwrap();
+                let cache = Cache::new(&mut device, &model.spec().limits.cache[0], CACHED).unwrap();
                 let (mut selected, mut continued) = (0, Vec::new());
                 for position in 0..QWEN.len() + $published.continuation.len() - 1 {
                     let input = QWEN.get(position).copied().unwrap_or(selected);
@@ -281,7 +279,7 @@ macro_rules! continues {
                         &[(&BLOCKS[..], (position, &[input][..]), Keep::Last)],
                     )
                     .await;
-                    let tokens = model.forward(&mut device, &cache, &call).await.unwrap();
+                    let tokens = model.forward(&mut device, &[&cache], &call).await.unwrap();
                     selected = token(&mut device, tokens).await;
                     if position + 1 >= QWEN.len() {
                         continued.push(selected);
@@ -345,7 +343,7 @@ fn a_call_of_requests_returns_each_alone() {
     };
     runtime().block_on(async {
         // Every row of each sequence, fed one row a call.
-        let cache = Cache::new(&mut device, &body.spec().limits.cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &body.spec().limits.cache[0], CACHED).unwrap();
         let mut alone = Vec::new();
         for (tokens, .., blocks) in &requests {
             let mut rows = Vec::new();
@@ -353,7 +351,7 @@ fn a_call_of_requests_returns_each_alone() {
                 let token = &tokens[position..=position];
                 let call =
                     batch(&mut device, &[(&blocks[..], (position, token), Keep::Last)]).await;
-                let row = body.forward(&mut device, &cache, &call).await.unwrap();
+                let row = body.forward(&mut device, &[&cache], &call).await.unwrap();
                 rows.extend(hidden(&mut device, row).await);
             }
             alone.push(rows);
@@ -362,21 +360,21 @@ fn a_call_of_requests_returns_each_alone() {
         let doubled: Vec<f32> = row.iter().map(|value| 2.0 * value).collect();
         assert!(agreement(row, row).0 && !agreement(&doubled, row).0);
         // The same histories, then one call of both requests' rows, then each one's next row.
-        let cache = Cache::new(&mut device, &body.spec().limits.cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &body.spec().limits.cache[0], CACHED).unwrap();
         let mut entries = Vec::new();
         for (tokens, cached, appended, kept, blocks) in &requests {
             for position in 0..*cached {
                 let token = &tokens[position..=position];
                 let call =
                     batch(&mut device, &[(&blocks[..], (position, token), Keep::Last)]).await;
-                body.forward(&mut device, &cache, &call).await.unwrap();
+                body.forward(&mut device, &[&cache], &call).await.unwrap();
             }
             let rows = &tokens[*cached..cached + appended];
             let keep = Keep::Range(kept.clone());
             entries.push((&blocks[..], (*cached, rows), keep));
         }
         let call = batch(&mut device, &entries).await;
-        let rows = body.forward(&mut device, &cache, &call).await.unwrap();
+        let rows = body.forward(&mut device, &[&cache], &call).await.unwrap();
         let packed = hidden(&mut device, rows).await;
         let want: Vec<&Vec<f32>> = (requests.iter().zip(&alone))
             .flat_map(|((_, cached, _, kept, _), rows)| {
@@ -391,7 +389,7 @@ fn a_call_of_requests_returns_each_alone() {
             let next = cached + appended;
             let token = &tokens[next..=next];
             let call = batch(&mut device, &[(&blocks[..], (next, token), Keep::Last)]).await;
-            let row = body.forward(&mut device, &cache, &call).await.unwrap();
+            let row = body.forward(&mut device, &[&cache], &call).await.unwrap();
             agree(&hidden(&mut device, row).await[0], &rows[next]);
         }
     });
@@ -410,7 +408,7 @@ fn dropping_a_model_frees_its_load() {
     let loaded = free - device.memory().usage().available;
     assert!(loaded > 0, "the weights take device memory");
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.spec().limits.cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &model.spec().limits.cache[0], CACHED).unwrap();
         greedy(&mut device, &model, &cache, 0..1).await;
         device.synchronize().await.unwrap();
         let serving = device.memory().usage().available;
@@ -428,7 +426,7 @@ fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
     let stored = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new()).unwrap();
     runtime().block_on(async {
         let model = stored.to_device(&mut device).unwrap();
-        let cache = Cache::new(&mut device, &model.spec().limits.cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &model.spec().limits.cache[0], CACHED).unwrap();
         let prompt = QWEN.len() - 1;
         greedy(&mut device, &model, &cache, 0..prompt).await;
         drop(model);
@@ -463,14 +461,14 @@ fn qwen3_model_returns_the_body_rows() {
                 .unwrap();
             host
         };
-        let cache = Cache::new(&mut device, &base.spec().limits.cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &base.spec().limits.cache[0], CACHED).unwrap();
         let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
-        let rows = base.forward(&mut device, &cache, &call).await.unwrap();
+        let rows = base.forward(&mut device, &[&cache], &call).await.unwrap();
         let selected = read(&mut device, rows).await;
 
-        let cache = Cache::new(&mut device, &staged.spec().limits.cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &staged.spec().limits.cache[0], CACHED).unwrap();
         let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
-        let rows = staged.forward(&mut device, &cache, &call).await.unwrap();
+        let rows = staged.forward(&mut device, &[&cache], &call).await.unwrap();
         let direct = read(&mut device, rows).await;
 
         assert_eq!(selected.len(), 1024 * size_of::<bf16>());
@@ -562,7 +560,7 @@ macro_rules! scores {
                 .unwrap();
             assert_eq!(model.spec().num_labels, 1);
             let score = runtime().block_on(async {
-                let cache = Cache::new(&mut device, &model.spec().limits.cache, CACHED).unwrap();
+                let cache = Cache::new(&mut device, &model.spec().limits.cache[0], CACHED).unwrap();
                 let mut last = [0; 4];
                 for (position, &token) in RERANKED.iter().enumerate() {
                     let call = batch(
@@ -570,7 +568,7 @@ macro_rules! scores {
                         &[(&BLOCKS[..], (position, &[token][..]), Keep::Last)],
                     )
                     .await;
-                    let scores = model.forward(&mut device, &cache, &call).await.unwrap();
+                    let scores = model.forward(&mut device, &[&cache], &call).await.unwrap();
                     let mut row = vec![0; scores.buffer().size()];
                     scores
                         .buffer()
@@ -610,7 +608,7 @@ macro_rules! embeds {
                 .to_device(&mut device)
                 .unwrap();
             let last = runtime().block_on(async {
-                let cache = Cache::new(&mut device, &model.spec().limits.cache, CACHED).unwrap();
+                let cache = Cache::new(&mut device, &model.spec().limits.cache[0], CACHED).unwrap();
                 let mut last = Vec::new();
                 for (position, &token) in EMBEDDED.iter().enumerate() {
                     let call = batch(
@@ -618,7 +616,7 @@ macro_rules! embeds {
                         &[(&BLOCKS[..], (position, &[token][..]), Keep::Last)],
                     )
                     .await;
-                    let rows = model.forward(&mut device, &cache, &call).await.unwrap();
+                    let rows = model.forward(&mut device, &[&cache], &call).await.unwrap();
                     last = vec![0; rows.buffer().size()];
                     rows.buffer()
                         .to_host(&mut device.pdma)
@@ -670,9 +668,9 @@ fn batch_invariant_rows_keep_their_bits() {
     let tokens: Vec<i32> = (0..40).map(|at| 1000 + 37 * at).collect();
     let prompt: Vec<i32> = (0..20).map(|at| 5000 + 11 * at).collect();
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.spec().limits.cache, 80).unwrap();
+        let cache = Cache::new(&mut device, &model.spec().limits.cache[0], 80).unwrap();
         let call = async |device: &mut Device, batch: Batch| {
-            let rows = model.forward(device, &cache, &batch).await.unwrap();
+            let rows = model.forward(device, &[&cache], &batch).await.unwrap();
             let mut host = vec![0; rows.buffer().size()];
             (rows.buffer().to_host(&mut device.pdma))
                 .output(&mut host[..])

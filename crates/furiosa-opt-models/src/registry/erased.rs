@@ -31,7 +31,7 @@ pub(crate) trait Decoder: Send + Sync {
     fn forward<'a>(
         &'a self,
         device: &'a mut Device,
-        cache: &'a Cache,
+        caches: &'a [&'a Cache],
         batch: &'a Batch,
     ) -> Pin<Box<dyn Future<Output = Result<Tensor, Error>> + Send + 'a>>;
 }

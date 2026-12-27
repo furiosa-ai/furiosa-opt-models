@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use furiosa_opt_models::decoder::{
-    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+    self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, device, host};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
@@ -79,10 +79,8 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
     let ids = Tensor::<device::Dram>::new(buffer, vec![1], Dtype::I32).unwrap();
     let sequence = Sequence {
         len: NonZeroUsize::MIN,
-        history: History {
-            tokens: position,
-            groups: vec![cache::Slot::Paged(BLOCKS.to_vec())],
-        },
+        past: position,
+        cache: vec![cache::Table::Paged(BLOCKS.to_vec())],
         mask: Mask::Causal,
         keep: Keep::Last,
         adapter: None,
@@ -116,13 +114,13 @@ fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let cache = Cache::new(&mut device, &model.spec().limits.cache, 4).unwrap();
+        let cache = Cache::new(&mut device, &model.spec().limits.cache[0], 4).unwrap();
         let (mut selected, mut continued, mut steps) = (0, Vec::new(), Vec::new());
         for position in 0..prompt.len() + count - 1 {
             let input = prompt.get(position).copied().unwrap_or(selected);
             let call = batch(&mut device, input, position).await;
             let start = Instant::now();
-            let tokens = model.forward(&mut device, &cache, &call).await.unwrap();
+            let tokens = model.forward(&mut device, &[&cache], &call).await.unwrap();
             selected = token(&mut device, tokens).await;
             steps.push(start.elapsed());
             if position + 1 >= prompt.len() {

@@ -123,7 +123,7 @@ class Host(OffloadingWorker):
         self.device = device
         self.layers = cache.layers
         # Bytes one block of each layer takes on each chip.
-        self.sizes = [len(layer) // cache.blocks for layer in self.layers]
+        self.sizes = [len(layer) // cache.count for layer in self.layers]
         self.chips = len(device.placement.chips)
         self.blocks = blocks
         self.rows = [engine.HostBuffer(chunks * blocks * size * self.chips) for size in self.sizes]
@@ -164,7 +164,7 @@ class Host(OffloadingWorker):
         holds them in, in order: a group's first block takes its chunk's row of the block's index
         in the request."""
         assert isinstance(host, CPULoadStoreSpec)
-        # The engine holds one cache group.
+        # The engine holds one cache, so vLLM's blocks lie in one group.
         (count,) = device.group_sizes
         (index,) = device.block_indices
         skip = index % self.blocks

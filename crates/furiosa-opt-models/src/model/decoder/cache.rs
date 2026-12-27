@@ -1,181 +1,132 @@
-//! The cache a decoder's calls attend to: storage a framework allocates from a `Spec`, and
-//! the views of it that the decoder's calls borrow.
+//! The caches a decoder's calls attend to: storage a framework allocates from a `Spec`, and the
+//! views of it that the decoder's calls borrow.
 //!
-//! - A spec lists pools, each the tokens a block holds and the bytes a block of one layer spans
-//!   (its page), and groups, each layers of one kind whose blocks come from one pool.
-//! - A `Cache` holds `blocks` pages of every layer of every group. Paged layers in a group occupy consecutive memory.
-//! - A cache serves the decoders whose spec it was allocated for. A decoder's first call builds
-//!   its views of the layers; every later call borrows them, one call at a time.
+//! - A `Spec` is layers that share one entry format: an entry is a block of positions in a paged
+//!   cache, and a state in a recurrent one. A decoder lists a spec for each cache its calls take.
+//! - A `Cache` holds `count` entries of every layer of one spec. Paged layers occupy consecutive
+//!   memory, in spec order.
+//! - A `Table` names the entries of one cache that a sequence reads and writes.
+//! - A decoder's first call builds its views of a cache's layers; every later call borrows them,
+//!   one call at a time.
 
 use crate::Error;
-use crate::tensor::{DramBuffer, Tensor};
+use crate::tensor::DramBuffer;
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
 use std::fmt;
 use std::mem;
-use std::ops::{Deref, DerefMut, Range};
+use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, PoisonError};
 
-/// Attention history window enforced on a cache group.
+/// The bytes of a layer that a device table's I32 byte offsets reach.
+const REACH: usize = 1 << 31;
+
+/// The cached positions the layers of a paged cache attend to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Window {
-    /// Attends to the entire cached history.
+    /// All of them.
     #[default]
     Full,
-    /// Sliding window covering the most recent positions.
+    /// This many of the most recent ones.
     Sliding(usize),
-    /// Fixed-size chunked attention window.
+    /// Those of the row's own chunk, of this many positions each.
     Chunked(usize),
-    /// Grouped window of `count` groups, each spanning `size` positions.
-    Groups { size: usize, count: usize },
 }
 
-/// Per-sequence cache addressing for one cache group.
+/// The layers and the entry format of one [`Cache`].
 #[non_exhaustive]
-#[derive(Clone, Debug)]
-pub enum Slot {
-    Paged(Vec<u32>),
-    Mirrored {
-        owner: Vec<u32>,
-        replicas: Vec<(usize, Vec<u32>)>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Spec {
+    /// Keys and values: an entry is a block of `block_size` positions, `block_bytes` in one layer.
+    Paged {
+        layers: Vec<usize>,
+        block_size: usize,
+        block_bytes: usize,
+        window: Window,
     },
+    /// Recurrent states: an entry is one state, `state_bytes` in one layer.
     Recurrent {
-        id: u32,
-        restore: Option<u32>,
-        save: Option<u32>,
-    },
-    Cross {
-        blocks: Vec<u32>,
-        write: Option<Tensor>,
+        layers: Vec<usize>,
+        state_bytes: usize,
     },
 }
 
-/// The cache a decoder's calls read: block formats, and the groups of layers that use them.
+/// The entries of one [`Cache`] that a sequence reads and writes.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Spec {
-    /// Block formats, which groups name by index.
-    pub pools: Vec<Pool>,
-    /// The cached layers, a kind and a pool each; a request names its blocks of every group.
-    pub groups: Vec<Group>,
-}
-
-/// A block format.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Pool {
-    /// Tokens one block holds.
-    pub block: usize,
-    /// Bytes one block of one layer spans: a page.
-    pub bytes: usize,
-}
-
-/// Layers whose cache has one kind and takes its blocks from one pool.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Group {
-    /// Index of the pool in `Spec::pools`.
-    pub pool: usize,
-    /// The model layers the group caches.
-    pub layers: Range<usize>,
-    pub kind: Kind,
-    /// Attention history window enforced on the group.
-    pub window: Window,
-}
-
-/// What the blocks of a group hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind {
-    /// Keys and values of positions, a block of positions each, in the request's block order.
-    Paged,
-    /// A recurrent state a block: the current one, then one for each draft position.
-    Recurrent,
-    /// Keys and values of `length` encoder positions, which a call writes once and later calls
-    /// read.
-    Cross { length: usize },
+pub enum Table {
+    /// The blocks that hold the sequence's positions, in position order.
+    Paged(Vec<u32>),
+    /// The state the appended tokens start from, a zero state without one, and the states they
+    /// write: one after the last token, or one after each token.
+    Recurrent { read: Option<u32>, write: Vec<u32> },
 }
 
 impl Spec {
-    /// Maximum blocks whose per-layer byte offsets fit within I32 across all groups, or zero when
-    /// any group references an invalid or empty pool.
+    /// The model layers the cache holds, in storage order.
+    pub fn layers(&self) -> &[usize] {
+        match self {
+            Self::Paged { layers, .. } | Self::Recurrent { layers, .. } => layers,
+        }
+    }
+
+    /// Bytes one entry spans in one layer, on each chip.
+    pub fn entry_bytes(&self) -> usize {
+        match *self {
+            Self::Paged { block_bytes, .. } => block_bytes,
+            Self::Recurrent { state_bytes, .. } => state_bytes,
+        }
+    }
+
+    /// Bytes one entry spans across all layers, on each chip.
+    pub fn total_entry_bytes(&self) -> usize {
+        self.layers().len() * self.entry_bytes()
+    }
+
+    /// Maximum entries whose byte offsets within a layer fit I32; zero for a spec of no layer or of
+    /// empty entries.
     pub fn capacity(&self) -> usize {
-        if self.groups.is_empty() {
-            return 0;
-        }
-        let mut limit = usize::MAX;
-        for group in &self.groups {
-            let Some(pool) = self.pools.get(group.pool) else {
-                return 0;
-            };
-            if pool.block == 0 || pool.bytes == 0 {
-                return 0;
-            }
-            limit = limit.min((1usize << 31) / pool.bytes);
-        }
-        limit
+        self.check().map_or(0, |()| REACH / self.entry_bytes())
     }
 
-    /// Bytes one block spans on each chip, across all layers of all groups; panics if a group names
-    /// no pool.
-    pub fn block_bytes(&self) -> usize {
-        self.groups
-            .iter()
-            .map(|group| self.pools[group.pool].bytes * group.layers.len())
-            .sum()
+    /// Maximum entries whose layers fit `bytes_per_chip` together, at most [`Self::capacity`].
+    pub fn fit(&self, bytes_per_chip: usize) -> usize {
+        match self.capacity() {
+            0 => 0,
+            capacity => (bytes_per_chip / self.total_entry_bytes()).min(capacity),
+        }
     }
 
-    /// Maximum blocks fitting within `bytes_per_chip` across all layers of all groups, capped at
-    /// [`Self::capacity`].
-    pub fn blocks(&self, bytes_per_chip: usize) -> usize {
-        let cap = self.capacity();
-        if cap == 0 || bytes_per_chip == 0 {
-            return 0;
-        }
-        let mut per_block = 0usize;
-        for group in &self.groups {
-            let pool = &self.pools[group.pool];
-            let Some(group_bytes) = group.layers.len().checked_mul(pool.bytes) else {
-                return 0;
-            };
-            let Some(total) = per_block.checked_add(group_bytes) else {
-                return 0;
-            };
-            per_block = total;
-        }
-        if per_block == 0 {
-            return 0;
-        }
-        (bytes_per_chip / per_block).min(cap)
+    /// Refuses a spec of no layer or of empty entries.
+    fn check(&self) -> Result<(), Error> {
+        let reason = match self {
+            _ if self.layers().is_empty() => "cache spec lists no layer",
+            _ if self.entry_bytes() == 0 => "cache entries hold no bytes",
+            Self::Paged { block_size: 0, .. } => "cache blocks hold no position",
+            _ => return Ok(()),
+        };
+        Err(invalid(reason))
     }
 
-    /// Bytes one layer of each group occupies for `blocks` blocks. Refuses no blocks, a
-    /// group of no pool, a pool of empty blocks, and a page whose byte offset passes I32.
-    fn sizes(&self, blocks: usize) -> Result<Vec<usize>, Error> {
-        let invalid = |message: &str| Error::InvalidInput(message.into());
-        if blocks == 0 {
-            return Err(invalid("cache blocks must be positive"));
+    /// Bytes one layer of `count` entries spans; refuses none, and more than `capacity`.
+    fn size(&self, count: usize) -> Result<usize, Error> {
+        self.check()?;
+        if count == 0 {
+            return Err(invalid("a cache holds at least one entry"));
         }
-        (self.groups.iter())
-            .map(|group| {
-                let pool = (self.pools.get(group.pool))
-                    .ok_or_else(|| invalid("cache group names no pool"))?;
-                if pool.block == 0 || pool.bytes == 0 {
-                    return Err(invalid("cache pool has empty blocks"));
-                }
-                // A device table holds a page's byte offset within its layer as an I32.
-                let size = (blocks.checked_mul(pool.bytes))
-                    .filter(|&size| size <= 1 << 31)
-                    .ok_or_else(|| invalid("cache blocks pass I32 byte offsets"))?;
-                Ok(size)
-            })
-            .collect()
+        if count > self.capacity() {
+            return Err(invalid("cache entries pass I32 byte offsets"));
+        }
+        Ok(count * self.entry_bytes())
     }
 }
 
-/// The storage of a spec, with the views one decoder keeps of it.
+/// The storage of one [`Spec`], with the views one decoder keeps of it.
 pub struct Cache {
-    /// Each layer's pages back to back, group by group in spec order.
+    /// Each layer's entries back to back, in spec order.
     layers: Vec<HbmBuffer>,
-    /// Blocks per layer.
-    blocks: usize,
-    /// The spec the layers were allocated for.
+    /// Entries per layer.
+    count: usize,
     spec: Spec,
     views: Mutex<Views>,
 }
@@ -184,7 +135,7 @@ impl fmt::Debug for Cache {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Cache")
-            .field("blocks", &self.blocks)
+            .field("count", &self.count)
             .field("spec", &self.spec)
             .finish_non_exhaustive()
     }
@@ -201,66 +152,82 @@ enum Views {
 }
 
 impl Cache {
-    /// Allocate `blocks` blocks of every layer `spec` lists on `device`; block `j` of a layer spans
-    /// `j * page..(j + 1) * page`.
-    pub fn new(device: &Device, spec: &Spec, blocks: usize) -> Result<Self, Error> {
-        let mut layers = Vec::new();
-        for (group, size) in spec.groups.iter().zip(spec.sizes(blocks)?) {
-            let count = group.layers.len();
-            if group.kind == Kind::Paged && count > 1 {
-                // A layer entry offsets an indexed DMA from a single, constant-stride block table.
-                let bytes = size
-                    .checked_mul(count)
-                    .ok_or_else(|| Error::InvalidInput("paged cache size overflow".into()))?;
+    /// Allocate `count` entries of every layer `spec` lists on `device`; refuses none, and more
+    /// than the spec's capacity.
+    pub fn new(device: &Device, spec: &Spec, count: usize) -> Result<Self, Error> {
+        let size = spec.size(count)?;
+        let layers = match spec {
+            Spec::Paged { layers, .. } => {
+                let bytes = (size.checked_mul(layers.len()))
+                    .ok_or_else(|| invalid("cache size overflows usize"))?;
                 let backing = HbmBuffer::alloc(device, bytes).map_err(device_error)?;
-                for start in (0..bytes).step_by(size) {
-                    layers.push(backing.alias(start..start + size).map_err(device_error)?);
-                }
-            } else {
-                for _ in 0..count {
-                    layers.push(HbmBuffer::alloc(device, size).map_err(device_error)?);
-                }
+                (0..bytes)
+                    .step_by(size)
+                    .map(|start| backing.alias(start..start + size))
+                    .collect::<Result<Vec<_>, _>>()
             }
+            Spec::Recurrent { layers, .. } => (layers.iter())
+                .map(|_| HbmBuffer::alloc(device, size))
+                .collect(),
+        };
+        Self::from_layers(spec, layers.map_err(device_error)?)
+    }
+
+    /// A cache on the caller's storage: `layers` holds a buffer for each layer of `spec`, in its
+    /// order, all of one size that is a whole number of entries.
+    ///
+    /// A device addresses every layer of a paged cache from the first one, so their buffers must
+    /// follow one another in memory, as slices of one allocation do.
+    pub fn from_layers(spec: &Spec, layers: Vec<DramBuffer>) -> Result<Self, Error> {
+        spec.check()?;
+        if layers.len() != spec.layers().len() {
+            return Err(invalid("a cache holds a buffer for each layer of its spec"));
+        }
+        let size = layers[0].size();
+        if layers.iter().any(|layer| layer.size() != size) {
+            return Err(invalid("cache layers have unequal sizes"));
+        }
+        if !size.is_multiple_of(spec.entry_bytes()) {
+            return Err(invalid("cache layers hold a partial entry"));
+        }
+        let count = size / spec.entry_bytes();
+        spec.size(count)?;
+        let apart = |pair: &[DramBuffer]| pair[0].addr() + size != pair[1].addr();
+        if matches!(spec, Spec::Paged { .. }) && layers.windows(2).any(apart) {
+            return Err(invalid("paged cache layers do not follow one another"));
         }
         Ok(Self {
             layers,
-            blocks,
+            count,
             spec: spec.clone(),
             views: Mutex::new(Views::Empty),
         })
     }
 
-    /// Each layer's storage, group by group in spec order.
-    pub fn layers(&self) -> &[DramBuffer] {
-        &self.layers
-    }
-
-    /// Blocks per layer.
-    pub fn blocks(&self) -> usize {
-        self.blocks
-    }
-
-    /// Total HBM bytes held across all layers of the cache.
-    pub fn bytes(&self) -> usize {
-        self.layers.iter().map(HbmBuffer::size).sum()
-    }
-
-    /// The spec the cache was allocated for.
+    /// The spec the cache was built for.
     pub fn spec(&self) -> &Spec {
         &self.spec
     }
 
-    /// Storage for model layer `id` within cache `group`, or `None` if out of range.
-    pub fn layer(&self, group: usize, id: usize) -> Option<&DramBuffer> {
-        let entry = self.spec.groups.get(group)?;
-        if !entry.layers.contains(&id) {
-            return None;
-        }
-        let base: usize = self.spec.groups[..group]
-            .iter()
-            .map(|prior| prior.layers.len())
-            .sum();
-        self.layers.get(base + (id - entry.layers.start))
+    /// Entries per layer.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// HBM bytes of all layers together, on each chip.
+    pub fn bytes(&self) -> usize {
+        self.layers.iter().map(HbmBuffer::size).sum()
+    }
+
+    /// Each layer's storage, in spec order: its entries back to back.
+    pub fn layers(&self) -> &[DramBuffer] {
+        &self.layers
+    }
+
+    /// The storage of model layer `id`, or `None` when the spec does not list it.
+    pub fn layer(&self, id: usize) -> Option<&DramBuffer> {
+        let at = (self.spec.layers().iter()).position(|&layer| layer == id)?;
+        self.layers.get(at)
     }
 
     /// The views `build` makes of the layers, lent to one call at a time: the first call that asks
@@ -284,6 +251,10 @@ impl Cache {
         }
         Ok(lent)
     }
+}
+
+fn invalid(message: &str) -> Error {
+    Error::InvalidInput(message.into())
 }
 
 pub(super) fn device_error(source: furiosa_opt_std::Error) -> Error {
@@ -331,88 +302,133 @@ impl<V: Send + 'static> Drop for Lent<'_, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::{Dtype, device};
+    use furiosa_opt_std::prelude::Topology;
+    use std::ops::Range;
 
-    /// One pool of `bytes`-byte pages, one paged group over `layers`.
-    fn paged(bytes: usize, layers: Range<usize>) -> Spec {
-        Spec {
-            pools: vec![Pool { block: 16, bytes }],
-            groups: vec![Group {
-                pool: 0,
-                layers,
-                kind: Kind::Paged,
-                window: Window::Full,
-            }],
+    /// Pages of 16 positions and `block_bytes` bytes, over `layers`.
+    fn paged(block_bytes: usize, layers: Range<usize>) -> Spec {
+        Spec::Paged {
+            layers: layers.collect(),
+            block_size: 16,
+            block_bytes,
+            window: Window::Full,
         }
+    }
+
+    /// States of `state_bytes` bytes, over `layers`.
+    fn recurrent(state_bytes: usize, layers: Range<usize>) -> Spec {
+        Spec::Recurrent {
+            layers: layers.collect(),
+            state_bytes,
+        }
+    }
+
+    fn device() -> Device {
+        furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 })
     }
 
     /// A cache of no storage, for loans whose views read none.
     fn detached() -> Cache {
         Cache {
             layers: Vec::new(),
-            blocks: 1,
+            count: 1,
             spec: paged(64, 0..0),
             views: Mutex::new(Views::Empty),
         }
     }
 
-    /// Every layer of every group holds a page of its pool for each block, group by group.
+    /// Every layer holds each entry; paged layers follow one another, and `layer` finds a layer by
+    /// its model index.
     #[test]
-    fn sizes_each_layer_a_page_a_block() -> Result<(), Error> {
-        let mut spec = paged(64, 0..2);
-        spec.pools.push(Pool {
-            block: 16,
-            bytes: 32,
-        });
-        spec.groups.push(Group {
-            pool: 1,
-            layers: 2..3,
-            kind: Kind::Recurrent,
-            window: Window::Full,
-        });
-        let device = furiosa_opt_kernels::tests::open(furiosa_opt_std::prelude::Topology {
-            chips: 1,
-            pes: 8,
-        });
-        let cache = Cache::new(&device, &spec, 3)?;
-        let layers = cache.layers();
-        assert_eq!(
-            layers.iter().map(HbmBuffer::size).collect::<Vec<_>>(),
-            [192, 192, 96]
-        );
-        assert_eq!(layers[0].addr() + layers[0].size(), layers[1].addr());
+    fn allocates_every_layer() -> Result<(), Error> {
+        let device = device();
+        for spec in [paged(64, 2..5), recurrent(32, 2..5)] {
+            let cache = Cache::new(&device, &spec, 3)?;
+            let size = 3 * spec.entry_bytes();
+            assert_eq!((cache.count(), cache.bytes()), (3, 3 * size));
+            assert_eq!(cache.spec(), &spec);
+            for (id, layer) in (2..5).zip(cache.layers()) {
+                assert_eq!(layer.size(), size);
+                assert_eq!(cache.layer(id).unwrap().addr(), layer.addr());
+            }
+            assert!(cache.layer(0).is_none() && cache.layer(5).is_none());
+        }
+        let cache = Cache::new(&device, &paged(64, 0..3), 3)?;
+        for pair in cache.layers().windows(2) {
+            assert_eq!(pair[0].addr() + pair[0].size(), pair[1].addr());
+        }
         Ok(())
     }
 
     /// Each rule refuses a cache that breaks only it, as invalid input with its own message.
     #[test]
     fn refuses_unallocatable_caches() {
-        let mut orphan = paged(64, 0..1);
-        orphan.groups[0].pool = 1;
-        let mut tokenless = paged(64, 0..1);
-        tokenless.pools[0].block = 0;
-        let cases = [
-            (paged(64, 0..1), 0, "cache blocks must be positive"),
-            (orphan, 1, "cache group names no pool"),
-            (paged(0, 0..1), 1, "cache pool has empty blocks"),
-            (tokenless, 1, "cache pool has empty blocks"),
-            (
-                paged(64, 0..1),
-                (1 << 25) + 1,
-                "cache blocks pass I32 byte offsets",
-            ),
-            (
-                paged(64, 0..1),
-                usize::MAX,
-                "cache blocks pass I32 byte offsets",
-            ),
-        ];
-        for (spec, blocks, message) in cases {
-            let error = spec.sizes(blocks).expect_err(message);
-            assert!(matches!(error, Error::InvalidInput(_)), "{message}");
-            assert_eq!(error.to_string(), message);
+        let device = device();
+        let tokenless = Spec::Paged {
+            layers: vec![0],
+            block_size: 0,
+            block_bytes: 64,
+            window: Window::Full,
+        };
+        let past = "cache entries pass I32 byte offsets";
+        for (spec, count, message) in [
+            (paged(64, 0..1), 0, "a cache holds at least one entry"),
+            (paged(64, 0..0), 1, "cache spec lists no layer"),
+            (recurrent(0, 0..1), 1, "cache entries hold no bytes"),
+            (tokenless, 1, "cache blocks hold no position"),
+            (paged(64, 0..1), (1 << 25) + 1, past),
+            (recurrent(64, 0..1), usize::MAX, past),
+        ] {
+            let error = Cache::new(&device, &spec, count).expect_err(message);
+            assert!(matches!(&error, Error::InvalidInput(reason) if reason == message));
         }
-        assert!(paged(64, 0..1).sizes(1 << 25).is_ok());
+        assert_eq!(paged(64, 0..1).size(1 << 25).ok(), Some(1 << 31));
+    }
+
+    /// A cache on the caller's buffers shares them and counts their entries; buffers that are not
+    /// its spec's layers are refused, each rule with its own message.
+    #[test]
+    fn holds_the_callers_layers() -> Result<(), Error> {
+        let device = device();
+        let backing = HbmBuffer::alloc(&device, 512).map_err(device_error)?;
+        let slices = |starts: &[usize], size: usize| {
+            (starts.iter())
+                .map(|&start| backing.alias(start..start + size))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(device_error)
+        };
+        let cache = Cache::from_layers(&paged(64, 0..2), slices(&[128, 256], 128)?)?;
+        assert_eq!((cache.count(), cache.bytes()), (2, 256));
+        assert_eq!(cache.layer(1).unwrap().addr(), backing.addr() + 256);
+        Cache::from_layers(&recurrent(64, 0..2), slices(&[256, 0], 128)?)?;
+
+        let mut unequal = slices(&[0], 128)?;
+        unequal.extend(slices(&[128], 64)?);
+        for (layers, message) in [
+            (vec![], "a cache holds a buffer for each layer of its spec"),
+            (
+                slices(&[0], 128)?,
+                "a cache holds a buffer for each layer of its spec",
+            ),
+            (unequal, "cache layers have unequal sizes"),
+            (slices(&[0, 96], 96)?, "cache layers hold a partial entry"),
+            (slices(&[0, 0], 0)?, "a cache holds at least one entry"),
+            (
+                slices(&[0, 256], 128)?,
+                "paged cache layers do not follow one another",
+            ),
+            (
+                slices(&[128, 0], 128)?,
+                "paged cache layers do not follow one another",
+            ),
+        ] {
+            let error = Cache::from_layers(&paged(64, 0..2), layers).expect_err(message);
+            assert!(
+                matches!(&error, Error::InvalidInput(reason) if reason == message),
+                "{message}: {error}"
+            );
+        }
+        Ok(())
     }
 
     /// The first loan of a type builds its views and later loans borrow them, one at a time; a
@@ -434,169 +450,22 @@ mod tests {
         Ok(())
     }
 
-    /// `Slot` variants clone without copying device storage.
+    /// `total_entry_bytes` is the least budget that fits one more entry, up to the I32 offset cap;
+    /// a spec that no cache holds fits none.
     #[test]
-    fn clones_slots_without_copying_storage() -> Result<(), Error> {
-        let device = furiosa_opt_kernels::tests::open(furiosa_opt_std::prelude::Topology {
-            chips: 1,
-            pes: 8,
-        });
-        let rows = Tensor::<device::Dram>::new(
-            HbmBuffer::alloc(&device, 64).map_err(device_error)?,
-            vec![2, 16],
-            Dtype::Bf16,
-        )?;
-        let rows_addr = rows.buffer().addr();
-
-        assert!(matches!(
-            Slot::Paged(vec![0, 1]).clone(),
-            Slot::Paged(ref blocks) if blocks.as_slice() == [0, 1]
-        ));
-        assert!(matches!(
-            Slot::Mirrored {
-                owner: vec![2],
-                replicas: vec![(1, vec![3])],
+    fn fits_entries_into_a_budget() {
+        for spec in [paged(64, 0..2), recurrent(32, 2..5)] {
+            let bytes = spec.total_entry_bytes();
+            assert_eq!(bytes, spec.layers().len() * spec.entry_bytes());
+            for count in [1, 2, 7] {
+                assert_eq!(spec.fit(count * bytes), count);
+                assert_eq!(spec.fit(count * bytes - 1), count - 1);
             }
-            .clone(),
-            Slot::Mirrored { ref owner, ref replicas }
-                if owner.as_slice() == [2] && replicas.as_slice() == [(1, vec![3])]
-        ));
-        assert!(matches!(
-            Slot::Recurrent {
-                id: 4,
-                restore: Some(1),
-                save: Some(2),
-            }
-            .clone(),
-            Slot::Recurrent {
-                id: 4,
-                restore: Some(1),
-                save: Some(2),
-            }
-        ));
-        assert!(matches!(
-            Slot::Cross {
-                blocks: vec![5],
-                write: Some(rows),
-            }
-            .clone(),
-            Slot::Cross {
-                ref blocks,
-                write: Some(ref tensor),
-            } if blocks.as_slice() == [5] && tensor.buffer().addr() == rows_addr
-        ));
-        Ok(())
-    }
-
-    /// `layer` resolves each `(group, id)` to its exact backing buffer.
-    #[test]
-    fn resolves_group_layers() -> Result<(), Error> {
-        let mut spec = paged(64, 0..2);
-        spec.pools.push(Pool {
-            block: 16,
-            bytes: 32,
-        });
-        spec.groups.push(Group {
-            pool: 1,
-            layers: 2..3,
-            kind: Kind::Recurrent,
-            window: Window::Full,
-        });
-        let device = furiosa_opt_kernels::tests::open(furiosa_opt_std::prelude::Topology {
-            chips: 1,
-            pes: 8,
-        });
-        let cache = Cache::new(&device, &spec, 3)?;
-        assert_eq!(cache.bytes(), 192 + 192 + 96);
-        assert_eq!(cache.layer(0, 0).unwrap().addr(), cache.layers()[0].addr());
-        assert_eq!(cache.layer(0, 1).unwrap().addr(), cache.layers()[1].addr());
-        assert_eq!(cache.layer(1, 2).unwrap().addr(), cache.layers()[2].addr());
-        assert!(cache.layer(0, 2).is_none());
-        assert!(cache.layer(1, 0).is_none());
-        assert!(cache.layer(2, 0).is_none());
-        Ok(())
-    }
-
-    /// `capacity` and `blocks` honor the I32 offset cap, sum bytes across all groups and layers,
-    /// and return zero for empty budgets or invalid pools.
-    #[test]
-    fn bounds_capacity_and_block_counts() {
-        let mut multi = paged(64, 0..2);
-        multi.pools.push(Pool {
-            block: 16,
-            bytes: 32,
-        });
-        multi.groups.push(Group {
-            pool: 1,
-            layers: 2..5,
-            kind: Kind::Recurrent,
-            window: Window::Full,
-        });
-        assert_eq!(multi.capacity(), 1 << 25);
-        assert_eq!(multi.blocks(0), 0);
-        assert_eq!(multi.blocks(223), 0);
-        assert_eq!(multi.blocks(224), 1);
-        assert_eq!(multi.blocks(500), 2);
-        assert_eq!(multi.blocks(usize::MAX), 1 << 25);
-
-        let mut orphan = paged(64, 0..1);
-        orphan.groups[0].pool = 2;
-        assert_eq!(orphan.capacity(), 0);
-        assert_eq!(orphan.blocks(4096), 0);
-
-        let empty_layers = paged(64, 0..0);
-        assert_eq!(empty_layers.capacity(), 1 << 25);
-        assert_eq!(empty_layers.blocks(4096), 0);
-
-        let no_groups = Spec {
-            pools: vec![Pool {
-                block: 16,
-                bytes: 64,
-            }],
-            groups: Vec::new(),
-        };
-        assert_eq!(no_groups.capacity(), 0);
-        assert_eq!(no_groups.blocks(4096), 0);
-    }
-
-    /// `block_bytes` is the least budget that fits one more block, across groups of unequal pages.
-    #[test]
-    fn counts_the_bytes_of_a_block() {
-        let mut spec = paged(64, 0..2);
-        spec.pools.push(Pool {
-            block: 16,
-            bytes: 32,
-        });
-        spec.groups.push(Group {
-            pool: 1,
-            layers: 2..5,
-            kind: Kind::Recurrent,
-            window: Window::Full,
-        });
-        let bytes = spec.block_bytes();
-        assert_eq!(bytes, 2 * 64 + 3 * 32);
-        for blocks in [1, 2, 7] {
-            assert_eq!(spec.blocks(blocks * bytes), blocks);
-            assert_eq!(spec.blocks(blocks * bytes - 1), blocks - 1);
+            assert_eq!(spec.capacity(), (1 << 31) / spec.entry_bytes());
+            assert_eq!((spec.fit(0), spec.fit(usize::MAX)), (0, spec.capacity()));
         }
-        assert_eq!(paged(64, 0..0).block_bytes(), 0);
-    }
-
-    /// `Cache::new` allocates every layer's blocks and refuses an empty cache.
-    #[test]
-    fn allocates_every_layer() -> Result<(), Error> {
-        let spec = paged(64, 0..2);
-        let device = furiosa_opt_kernels::tests::open(furiosa_opt_std::prelude::Topology {
-            chips: 1,
-            pes: 8,
-        });
-        let cache = Cache::new(&device, &spec, 3)?;
-        assert_eq!(cache.blocks(), 3);
-        assert_eq!(cache.bytes(), 3 * 2 * 64);
-        assert!(matches!(
-            Cache::new(&device, &spec, 0),
-            Err(Error::InvalidInput(_))
-        ));
-        Ok(())
+        for empty in [paged(64, 0..0), paged(0, 0..1), recurrent(0, 0..1)] {
+            assert_eq!((empty.capacity(), empty.fit(4096)), (0, 0));
+        }
     }
 }

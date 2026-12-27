@@ -45,9 +45,9 @@ class Weights:
 
 @dataclass(frozen=True, slots=True)
 class Storage:
-    """A KV cache sleep mode released: the spec and block count waking allocates."""
+    """KV caches sleep mode released: the specs and the block count of each waking allocates."""
 
-    spec: engine.decoder.CacheSpec
+    specs: Sequence[engine.decoder.CacheSpec]
     blocks: int
 
 
@@ -92,7 +92,9 @@ class Runner:
         # The speculative method the platform admitted before the runner starts.
         self.speculative: Speculative | None = speculative(vllm_config, Section.parse(vllm_config))
         self.model: Decoder | Encoder | None = None
-        self.cache: engine.decoder.Cache | None = None
+        # One for each cache spec of the decoder, whose blocks a request's block tables name in
+        # order; none before vLLM sizes them, and while sleep mode released them.
+        self.caches: list[engine.decoder.Cache] = []
         # vLLM's driver of the KV connector around each step, which does nothing without one.
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
         # The memory sleep mode released, by its tag, and what waking restores it from.

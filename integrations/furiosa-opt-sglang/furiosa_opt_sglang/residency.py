@@ -119,7 +119,7 @@ def release(module: Module, tags: Collection[str] | None, flush: Callable[[], bo
         match tag:
             case "kv_cache":
                 assert cache.storage is not None, "an awake KV cache holds its storage"
-                module.asleep[tag] = Storage(cache.storage.spec, cache.storage.blocks)
+                module.asleep[tag] = Storage(cache.storage.spec, cache.storage.count)
                 cache.storage = None
             case "weights":
                 module.loaded = replace(model, core=replace(decoder, loaded=None, copy=None))

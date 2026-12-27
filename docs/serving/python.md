@@ -32,7 +32,7 @@ The root names what a call returns of each row it keeps, and refuses a checkpoin
 | `Classifier` | `Qwen3ForSequenceClassification` | Scores, whose leading `spec.num_labels` columns are the labels |
 
 `model.spec` holds what the root serves: one call takes at most `spec.limits.rows` rows, and a request reaches at most `spec.limits.window` positions.
-It is the same before the weights load, so a caller can allocate a large contiguous `Cache(stored.spec.limits.cache, device, blocks)` on clean HBM before calling `stored.to_device(device)`.
+It is the same before the weights load, so a caller can allocate a large contiguous `Cache(spec, device, count)` for each `spec` of `stored.spec.limits.cache` on clean HBM before calling `stored.to_device(device)`.
 
 No model, tensor or buffer keeps its `Device`: every call and transfer takes the device, and the caller keeps it for as long as anything lies on it.
 Dropping `model` frees its device memory while `stored` stays reusable for later loads.
@@ -42,19 +42,20 @@ All six roots (`CausalLM`, `Decoder`, `Classifier`, `Vision`, `Audio` and `Diffu
 ## Run a prompt
 
 ```python
-cache = furiosa_opt_models.decoder.Cache(model.spec.limits.cache, device, 1)  # (1)!
+(spec,) = model.spec.limits.cache
+cache = furiosa_opt_models.decoder.Cache(spec, device, 1)  # (1)!
 prompt = furiosa_opt_models.Tensor([642, 643, 644]).to_device(device)  # (2)!
-history = furiosa_opt_models.decoder.History(0, [furiosa_opt_models.decoder.Slot.paged([0])])
+table = furiosa_opt_models.decoder.Table.paged([0])
 batch = furiosa_opt_models.decoder.Batch(
     furiosa_opt_models.decoder.Input.ids(prompt),
-    [furiosa_opt_models.decoder.Sequence(3, history)],
+    [furiosa_opt_models.decoder.Sequence(3, 0, [table])],
 )  # (3)!
-token = model.forward(device, cache, batch)
+token = model.forward(device, [cache], batch)
 ```
 
-1. One block of every layer the cache spec lists, allocated on `device`; a block holds `model.spec.limits.cache.pools[0].block` positions, more than this page writes.
+1. One block of every layer the model's one cache spec lists, allocated on `device`; a block holds `spec.block_size` positions, more than this page writes.
 2. Token IDs of an already tokenized prompt, copied to the device as an `int32` `Tensor[device.Dram]`, the memory every `Batch` input lies in.
-3. Block `0` of the cache's one group, no position cached yet, three tokens appended. `Keep.LAST`, the default, returns the last row's greedy token.
+3. Three tokens appended, no position cached yet, in block `0` of the one cache. `Keep.LAST`, the default, returns the last row's greedy token.
 
 !!! warning "Keep token IDs within the vocabulary"
     furiosa-opt-models never reads an ID on the host, and an ID outside the model's vocabulary reads other device memory.
@@ -62,18 +63,17 @@ token = model.forward(device, cache, batch)
 ## Append the next token
 
 ```python
-next_history = furiosa_opt_models.decoder.History(3, [furiosa_opt_models.decoder.Slot.paged([0])])
 next_batch = furiosa_opt_models.decoder.Batch(
     furiosa_opt_models.decoder.Input.ids(token),
-    [furiosa_opt_models.decoder.Sequence(1, next_history)],
+    [furiosa_opt_models.decoder.Sequence(1, 3, [table])],
 )
-following = model.forward(device, cache, next_batch)
+following = model.forward(device, [cache], next_batch)
 print(token.to_host(device).numpy(), following.to_host(device).numpy())
 ```
 
 It prints one token ID from each call.
-The second sequence appends `token` after the three positions the first call wrote, so `History.tokens` is `3` and the block is the same: position `p` writes slot `p % block` of the sequence's block `p // block`.
-furiosa-opt-models cannot check what the block holds: `History.tokens` must count positions this sequence already wrote.
+The second sequence appends `token` after the three positions the first call wrote, so its `past` is `3` and its table is the same: position `p` lies at `p % spec.block_size` in the table's block `p // spec.block_size`.
+furiosa-opt-models cannot check what the block holds: `past` must count positions this sequence already wrote.
 `token` stays on the device, so the next call takes it without a copy to the host.
 
 A batch that mixes uploaded IDs with tokens still on the device joins them first: `device.copy([(token.buffer, ids[row : row + 1].buffer)])` copies the one-row `token` over row `row` of `ids` in place, on a device of one chip.
@@ -116,30 +116,26 @@ A model in `host.Dram` runs no device copy, so its `replace(updates)` and `overw
 
 ## Run sequences with LoRA adapters
 
-A model whose projections take LoRA adapters runs `spec.limits.adapters` distinct ones a call, and any other model has zero there; `CausalLM(checkpoint, adapters=True)` refuses such a model from its config.
+A model whose projections take LoRA adapters runs `spec.limits.adapters.slots` distinct ones a call, and any other model has `None` for `spec.limits.adapters`; `CausalLM(checkpoint, adapters=True)` refuses such a model from its config.
 `model.adapter(checkpoint)` validates a PEFT checkpoint against the model, `to_device` loads it, and each `Sequence` binds its own adapter:
 
 ```python
 lora = furiosa_opt_models.Checkpoint.open("/path/to/adapter")
 adapter = model.adapter(lora).to_device(device)  # (1)!
-sequence = furiosa_opt_models.decoder.Sequence(
-    3,
-    furiosa_opt_models.decoder.History(0, [furiosa_opt_models.decoder.Slot.paged([0])]),
-    adapter=adapter,
-)  # (2)!
+sequence = furiosa_opt_models.decoder.Sequence(3, 0, [table], adapter=adapter)  # (2)!
 batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(prompt), [sequence])
-token = model.forward(device, cache, batch)
+token = model.forward(device, [cache], batch)
 ```
 
-1. The directory holds `adapter_model.safetensors` and its `adapter_config.json`; an adapter of a rank above `decoder.RANK`, or of a module other than an attention or MLP projection, raises before any factor reaches the device.
+1. The directory holds `adapter_model.safetensors` and its `adapter_config.json`; an adapter of a rank above `spec.limits.adapters.rank`, or of a module other than an attention or MLP projection, raises before any factor reaches the device.
 2. The sequence runs with `adapter`; one with `adapter=None` runs the base model alone.
 
-A batch holds at most `decoder.SLOTS` distinct adapters, and each costs its updates on every row of the call.
+A batch holds at most `spec.limits.adapters.slots` distinct adapters, and each costs its updates on every row of the call.
 An adapter never changes: a call reads it where it lies, so binding it on a sequence copies nothing, and distinct sequences can reuse or swap adapters between calls.
 
 ## Errors and limits
 
 A root raises `ValueError` for a config that no listed model serves and `NotImplementedError` for an architecture or option the model list refuses, or a checkpoint another root serves, before any weight is read.
-`forward` raises `TypeError` on a model outside `device.Dram`, `ValueError` for a batch that breaks a rule of the call, such as exceeding `decoder.SLOTS` distinct adapters, or for a model, cache or tensor on another device, and `NotImplementedError` for a batch that asks for what the model does not serve, before anything reaches the device.
+`forward` raises `TypeError` on a model outside `device.Dram`, `ValueError` for a batch that breaks a rule of the call, such as exceeding its limit of distinct adapters, or for a model, cache or tensor on another device, and `NotImplementedError` for a batch that asks for what the model does not serve, before anything reaches the device.
 A launch that fails on the device raises `RuntimeError` from `forward`, or later from `wait()` or `to_host(device)` of a tensor it writes.
 Then restart the process, load the model and replay each sequence's tokens into a new cache.

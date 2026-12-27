@@ -23,13 +23,11 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class Pages:
-    """A decoder's paged keys and values as the token pool keeps them: blocks of `pool`'s format for
-    each of `layers`, a part of each block on every one of `chips` chips, where a token's row holds
-    `heads` keys, then as many values, of `width` elements of `dtype` each, which the engine does
-    not report."""
+    """A decoder's paged keys and values as the token pool keeps them: the blocks of `spec`, a part
+    of each block on every one of `chips` chips, where a token's row holds `heads` keys, then as
+    many values, of `width` elements of `dtype` each, which the engine does not report."""
 
-    pool: engine.decoder.Pool
-    layers: range
+    spec: engine.decoder.CacheSpec.Paged
     chips: int
     dtype: torch.dtype
     heads: int
@@ -40,10 +38,11 @@ class Pages:
         """Refuse a row format whose blocks the engine sizes otherwise."""
         # PyTorch exposes its named dtypes through an untyped module lookup.
         dtype = cast("torch.dtype", getattr(torch, decoder.model.spec.kv_cache))
-        size = decoder.pool.block * 2 * heads * width * dtype.itemsize
-        if size != decoder.pool.bytes:
-            raise ValueError(f"the engine pages {decoder.pool.bytes} bytes a block, SGLang {size}")
-        return cls(decoder.pool, decoder.layers, decoder.model.spec.chips, dtype, heads, width)
+        spec = decoder.cache
+        size = spec.block_size * 2 * heads * width * dtype.itemsize
+        if size != spec.block_bytes:
+            raise ValueError(f"the engine pages {spec.block_bytes} bytes a block, SGLang {size}")
+        return cls(spec, decoder.model.spec.chips, dtype, heads, width)
 
 
 @final
@@ -51,10 +50,8 @@ class Cache(KVCache):
     """Keep engine storage alive for the runner, independently of request eviction; SGLang's memory
     saver drops the storage and allocates it again."""
 
-    def __init__(
-        self, spec: engine.decoder.CacheSpec, device: engine.Device, pages: Pages, size: int
-    ) -> None:
-        block, layers = pages.pool.block, pages.layers
+    def __init__(self, device: engine.Device, pages: Pages, size: int) -> None:
+        block, layers = pages.spec.block_size, pages.spec.layers
         super().__init__(
             size,
             block,
@@ -62,15 +59,15 @@ class Cache(KVCache):
             len(layers),
             "cpu",
             enable_memory_saver=False,
-            start_layer=layers.start,
-            end_layer=layers.stop - 1,
+            start_layer=layers[0],
+            end_layer=layers[-1],
         )
         self.pages = pages
         # SGLang's own `device` names the CPU its bookkeeping lies on.
         self.accelerator = device
         # The token pool's pages, rounded up, and its dummy page; None while released.
         self.storage: engine.decoder.Cache | None = engine.decoder.Cache(
-            spec, device, (size + 2 * block - 1) // block
+            pages.spec, device, (size + 2 * block - 1) // block
         )
 
     @override
@@ -188,7 +185,7 @@ def copy(
     integers = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
     if cache.storage is None:
         raise RuntimeError(RELEASED)
-    size, storage = pages.pool.bytes, cache.storage.layers[layer]
+    size, storage = pages.spec.block_bytes, cache.storage.layers[layer]
     windows = [storage.slice(block * size, size) for block in integers(blocks)]
 
     def read(window: engine.DramBuffer) -> torch.Tensor:

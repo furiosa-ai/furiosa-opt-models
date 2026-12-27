@@ -46,7 +46,7 @@ A model, tensor, cache or buffer does not keep its `Device`: every call and tran
 The root names what a call returns of each kept row: `CausalLM` its greedy token ID, `Decoder` its hidden values and `Classifier` its scores.
 `spec` holds the model's topology and limits in every memory.
 `replace` and `overwrite` take a `dict` of `host.Storage` or `host.Dram` tensors by checkpoint name, after the device when the model lies on one.
-`forward(device, cache, batch)`, or calling the model, returns its output once the device accepts the call; a transfer into an existing buffer or tensor and the batched `device.to_host(pairs)` / `device.to_device(pairs)` / `device.copy(pairs)` return a `Submitted` handle ([asynchronous calls](../serving/python.md#run-calls-asynchronously)).
+`forward(device, caches, batch)`, or calling the model, returns its output once the device accepts the call; a transfer into an existing buffer or tensor and the batched `device.to_host(pairs)` / `device.to_device(pairs)` / `device.copy(pairs)` return a `Submitted` handle ([asynchronous calls](../serving/python.md#run-calls-asynchronously)).
 
 ::: furiosa_opt_models.CausalLM
 
@@ -59,6 +59,8 @@ The root names what a call returns of each kept row: `CausalLM` its greedy token
 ::: furiosa_opt_models.decoder.ClassifierSpec
 
 ::: furiosa_opt_models.decoder.Limits
+
+::: furiosa_opt_models.decoder.AdapterLimits
 
 ::: furiosa_opt_models.decoder.Tiling
 
@@ -77,7 +79,7 @@ The root names what a call returns of each kept row: `CausalLM` its greedy token
 ## LoRA adapters
 
 A decoder root's `adapter(checkpoint)` validates a PEFT checkpoint, and `to_device(device)` loads it for `Sequence.adapter` ([LoRA adapters](../serving/python.md#run-sequences-with-lora-adapters)).
-`decoder.RANK` is the highest rank an adapter's updates hold, and `decoder.SLOTS` the distinct adapters one call runs with at most.
+`spec.limits.adapters` holds the highest `rank` of an adapter and the distinct adapters one call runs at most (`slots`), and is `None` for a model that runs none.
 
 ::: furiosa_opt_models.Adapter
 
@@ -107,19 +109,19 @@ See [Diffusion serving](../serving/diffusion.md) for the supported serving profi
 
 ::: furiosa_opt_models.diffusion.AudioVae
 
-## Batches and cache
+## Batches and caches
 
-A call takes one flat `Batch` of `device.Dram` tensors and the `Cache` its sequences append to; `Cache(spec, device, blocks)` allocates on `device` the `CacheSpec` that a model's `spec.limits.cache` describes.
-Size it before loading weights: `CacheSpec.blocks(bytes_per_chip)` is the block count that fits a memory budget, `block_bytes` what one block takes across all layers, and `capacity` the most blocks a `Cache` can address.
-`Cache.bytes` is what an allocated cache holds on each chip.
+A call takes one flat `Batch` of `device.Dram` tensors and a `Cache` for each `CacheSpec` of the model's `spec.limits.cache`, in order; each `Sequence` names the entries it reads and writes of each cache in a `Table`.
+An entry of a `CacheSpec.Paged` cache is a block of positions, and one of a `CacheSpec.Recurrent` cache a state.
+`Cache(spec, device, count)` allocates `count` entries of every layer on `device`, and `Cache.from_layers(spec, layers)` shares `DramBuffer`s the caller holds.
+Size a cache before loading weights: `CacheSpec.fit(bytes_per_chip)` is the entry count that fits a memory budget, `total_entry_bytes` what one entry takes across all layers, and `capacity` the most entries a `Cache` can address.
+`Cache.bytes` is what a cache holds on each chip.
 
 ::: furiosa_opt_models.decoder.Batch
 
 ::: furiosa_opt_models.decoder.Sequence
 
-::: furiosa_opt_models.decoder.History
-
-::: furiosa_opt_models.decoder.Slot
+::: furiosa_opt_models.decoder.Table
 
 ::: furiosa_opt_models.decoder.Input
 
@@ -134,11 +136,5 @@ Size it before loading weights: `CacheSpec.blocks(bytes_per_chip)` is the block 
 ::: furiosa_opt_models.decoder.CacheSpec
 
 ::: furiosa_opt_models.decoder.Cache
-
-::: furiosa_opt_models.decoder.Pool
-
-::: furiosa_opt_models.decoder.Group
-
-::: furiosa_opt_models.decoder.Kind
 
 ::: furiosa_opt_models.decoder.Window

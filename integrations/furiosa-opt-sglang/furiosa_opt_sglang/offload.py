@@ -121,7 +121,7 @@ class Host(HostKVCache):
         self.layers = cache.storage.layers
         self.accelerator = cache.accelerator
         # Bytes one page of each layer takes on each chip.
-        self.sizes = [len(layer) // cache.storage.blocks for layer in self.layers]
+        self.sizes = [len(layer) // cache.storage.count for layer in self.layers]
         self.chips = cache.pages.chips
         # SGLang's pool reads these while it allocates the pages.
         self.device_pool = cache

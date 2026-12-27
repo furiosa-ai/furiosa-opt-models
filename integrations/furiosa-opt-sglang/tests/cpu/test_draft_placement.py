@@ -42,13 +42,8 @@ def draft_for(decoder: Decoder) -> Draft:
 
 def causal_model() -> SimpleNamespace:
     """Model metadata the compatibility check reads before the draft loads."""
-    cache = SimpleNamespace(
-        pools=[SimpleNamespace(block=16)],
-        groups=[SimpleNamespace(pool=0, kind=engine.decoder.Kind.Paged())],
-    )
-    return SimpleNamespace(
-        spec=SimpleNamespace(chips=2, limits=SimpleNamespace(window=2048, cache=cache))
-    )
+    limits = SimpleNamespace(window=2048, cache=[engine.decoder.CacheSpec.paged([0], 16, 64)])
+    return SimpleNamespace(spec=SimpleNamespace(chips=2, limits=limits))
 
 
 def test_sizes_shared_draft_against_target_device() -> None:
@@ -91,19 +86,18 @@ def test_caps_disjoint_draft_by_each_device(target_blocks: int, expected: int) -
     assert draft_calls == [(700, ())]
 
 
-def released(block_bytes: int, capacity: int) -> Decoder:
-    """A decoder whose weights the memory saver released, with the cache spec its model keeps."""
-    cache = SimpleNamespace(block_bytes=block_bytes, capacity=capacity)
-    model = SimpleNamespace(spec=SimpleNamespace(limits=SimpleNamespace(cache=cache)))
-    return cast(Decoder, cast(object, SimpleNamespace(model=model, loaded=None)))
+def released(block_bytes: int) -> Decoder:
+    """A decoder whose weights the memory saver released, with the spec of its two-layer cache."""
+    cache = engine.decoder.CacheSpec.paged([0, 1], 16, block_bytes)
+    return cast(Decoder, cast(object, SimpleNamespace(cache=cache, loaded=None)))
 
 
 def test_sizes_caches_that_share_block_ids() -> None:
     """Caches numbering their blocks alike split the memory, and the least capacity bounds them."""
-    assert Decoder.blocks(released(16, 100), 64) == 4
-    assert Decoder.blocks(released(16, 3), 64) == 3
-    assert Decoder.blocks(released(16, 100), 64, released(8, 100)) == 2
-    assert Decoder.blocks(released(16, 100), 640, released(8, 5)) == 5
+    assert Decoder.blocks(released(8), 64) == 4
+    assert Decoder.blocks(released(8), 64, released(4)) == 2
+    assert Decoder.blocks(released(8), 2**40) == 2**28
+    assert Decoder.blocks(released(8), 2**40, released(2**20)) == 2**11
 
 
 def test_budget_keeps_the_headroom_free() -> None:

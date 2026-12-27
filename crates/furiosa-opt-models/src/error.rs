@@ -38,8 +38,8 @@ pub enum Error {
     Io(io::Error),
 }
 
-/// Unwraps a device failure that an `io::Error` carries, and keeps as `Io` only what the operating
-/// system reports: exhausted memory is `OutOfMemory`, and the kind `Other` is `Internal`.
+/// Unwraps a device failure that an `io::Error` carries, reports exhausted memory as `OutOfMemory`,
+/// and keeps every other failure as `Io`.
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         match error.downcast() {
@@ -49,7 +49,6 @@ impl From<io::Error> for Error {
             },
             Err(error) => match error.kind() {
                 io::ErrorKind::OutOfMemory => Self::OutOfMemory(error.to_string()),
-                io::ErrorKind::Other => Self::Internal(error.to_string()),
                 _ => Self::Io(error),
             },
         }
@@ -152,8 +151,8 @@ mod tests {
     use super::Error;
     use std::io;
 
-    /// `?` on an `io::Error` reports a carried device failure, exhausted memory and an engine
-    /// inconsistency as their own variants, and keeps an operating system failure.
+    /// `?` on an `io::Error` reports a carried device failure and exhausted memory as their own
+    /// variants, and keeps every other failure, of whatever kind.
     #[test]
     fn classifies_io_errors_by_cause() {
         let carried = io::Error::other(furiosa_opt_std::Error::Poisoned);
@@ -166,9 +165,9 @@ mod tests {
         ));
         let exhausted = Error::from(io::Error::from(io::ErrorKind::OutOfMemory));
         assert!(matches!(exhausted, Error::OutOfMemory(_)));
-        let broken = Error::from(io::Error::other("count"));
-        assert!(matches!(broken, Error::Internal(reason) if reason == "count"));
-        let missing = Error::from(io::Error::from(io::ErrorKind::NotFound));
-        assert!(matches!(missing, Error::Io(error) if error.kind() == io::ErrorKind::NotFound));
+        for kind in [io::ErrorKind::Other, io::ErrorKind::NotFound] {
+            let kept = Error::from(io::Error::from(kind));
+            assert!(matches!(kept, Error::Io(error) if error.kind() == kind));
+        }
     }
 }

@@ -9,7 +9,7 @@
 //!   thread may use it; its transfers and calls run one at a time.
 //! - A model root, called on a checkpoint, validates it without a device; `to_host()` stages its
 //!   weights in host memory, and `to_device(device)` loads them onto a device.
-//! - The submodule `decoder` holds the batches and cache a decoder's calls take; `encoder` the
+//! - The submodule `decoder` holds the batches and caches a decoder's calls take; `encoder` the
 //!   images and clips `Vision` and `Audio` take; `diffusion` the component views of a `Diffusion`
 //!   pipeline; `checkpoint` the functions that read a directory's documents and tensors.
 //! - `Checkpoint` is a dataclass of the Python package; a root reads its `configs` and `tensors`.

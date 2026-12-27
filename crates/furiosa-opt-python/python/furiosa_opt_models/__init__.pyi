@@ -85,7 +85,7 @@ class Audio(typing.Generic[_M]):
     @property
     def spec(self) -> encoder.Spec:
         r"""
-        Topology and input and output widths of this audio encoder.
+        Capabilities, topology, and input and output widths of this audio encoder.
         """
     def __new__(
         cls,
@@ -233,7 +233,7 @@ class CausalLM(typing.Generic[_M]):
             ValueError: The configuration is malformed.
             NotImplementedError: This causal language model runs no adapters, or the configuration
                 asks for an update no term holds, such as DoRA, a bias or a rank past
-                `decoder.RANK`.
+                `spec.limits.adapters.rank`.
         """
     @typing.overload
     def to_host(self: CausalLM[host.Storage], device: None = None) -> CausalLM[host.Dram]: ...
@@ -302,25 +302,25 @@ class CausalLM(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def forward(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Run `batch` on `cache`, returning the kept rows' greedy token IDs, one-dimensional I32 in
-        sequence order and then position order, once the device accepted the call; reading them
-        waits for it.
+        Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
+        rows' greedy token IDs, one-dimensional I32 in sequence order and then position order, once
+        the device accepted the call; reading them waits for it.
 
         Raises:
             TypeError: This causal language model is not in `device.Dram`.
-            ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
-                adapters, or the model, cache or a tensor lies on another device.
+            ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
+                model, a cache or a tensor lies on another device.
             NotImplementedError: The batch asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(device, cache, batch)`.
+        Alias for `forward(device, caches, batch)`.
         """
 
 @dataclasses.dataclass
@@ -391,7 +391,7 @@ class Classifier(typing.Generic[_M]):
             ValueError: The configuration is malformed.
             NotImplementedError: This sequence classifier runs no adapters, or the configuration
                 asks for an update no term holds, such as DoRA, a bias or a rank past
-                `decoder.RANK`.
+                `spec.limits.adapters.rank`.
         """
     @typing.overload
     def to_host(self: Classifier[host.Storage], device: None = None) -> Classifier[host.Dram]: ...
@@ -460,24 +460,25 @@ class Classifier(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def forward(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Run `batch` on `cache`, returning `[rows, columns]` FP32 scores of the kept rows with the
-        label columns first once the device accepted the call; reading them waits for it.
+        Run `batch` on `caches`, one for each of the limits' `cache` in order, returning
+        `[rows, columns]` FP32 scores of the kept rows with the label columns first once the device
+        accepted the call; reading them waits for it.
 
         Raises:
             TypeError: This sequence classifier is not in `device.Dram`.
-            ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
-                adapters, or the model, cache or a tensor lies on another device.
+            ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
+                model, a cache or a tensor lies on another device.
             NotImplementedError: The batch asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(device, cache, batch)`.
+        Alias for `forward(device, caches, batch)`.
         """
 
 @typing.final
@@ -522,7 +523,8 @@ class Decoder(typing.Generic[_M]):
         Raises:
             ValueError: The configuration is malformed.
             NotImplementedError: This decoder runs no adapters, or the configuration asks for an
-                update no term holds, such as DoRA, a bias or a rank past `decoder.RANK`.
+                update no term holds, such as DoRA, a bias or a rank past
+                `spec.limits.adapters.rank`.
         """
     @typing.overload
     def to_host(self: Decoder[host.Storage], device: None = None) -> Decoder[host.Dram]: ...
@@ -590,25 +592,25 @@ class Decoder(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def forward(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Run `batch` on `cache`, returning the kept rows' hidden values, `[rows, hidden]` BF16 in
-        sequence order and then position order, once the device accepted the call; reading them
-        waits for it.
+        Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
+        rows' hidden values, `[rows, hidden]` BF16 in sequence order and then position order, once
+        the device accepted the call; reading them waits for it.
 
         Raises:
             TypeError: This decoder is not in `device.Dram`.
-            ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
-                adapters, or the model, cache or a tensor lies on another device.
+            ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
+                model, a cache or a tensor lies on another device.
             NotImplementedError: The batch asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, device: Device, cache: decoder.Cache, batch: decoder.Batch
+        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
     ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(device, cache, batch)`.
+        Alias for `forward(device, caches, batch)`.
         """
 
 @typing.final
@@ -1153,7 +1155,7 @@ class Vision(typing.Generic[_M]):
     @property
     def spec(self) -> encoder.Spec:
         r"""
-        Topology and input and output widths of this vision encoder.
+        Capabilities, topology, and input and output widths of this vision encoder.
         """
     def __new__(
         cls,

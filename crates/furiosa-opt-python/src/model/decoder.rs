@@ -1,4 +1,4 @@
-//! Decoder roots (`Decoder`, `CausalLM`): models that run batches on a cache.
+//! Decoder roots (`Decoder`, `CausalLM`): models that run batches on caches.
 
 use super::{Adapter, CausalModel, Checkpoint, DecoderModel, ModelMemory};
 use crate::Error;
@@ -79,7 +79,8 @@ impl Decoder {
     /// Raises:
     ///     ValueError: The configuration is malformed.
     ///     NotImplementedError: This decoder runs no adapters, or the configuration asks for an
-    ///         update no term holds, such as DoRA, a bias or a rank past `decoder.RANK`.
+    ///         update no term holds, such as DoRA, a bias or a rank past
+    ///         `spec.limits.adapters.rank`.
     #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
     fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
         let adapter = with_model!(self.0, py, model => model.adapter(&checkpoint.0));
@@ -152,14 +153,14 @@ impl Decoder {
         self.0.overwrite(py, args, kwargs)
     }
 
-    /// Run `batch` on `cache`, returning the kept rows' hidden values, `[rows, hidden]` BF16 in
-    /// sequence order and then position order, once the device accepted the call; reading them
-    /// waits for it.
+    /// Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
+    /// rows' hidden values, `[rows, hidden]` BF16 in sequence order and then position order, once
+    /// the device accepted the call; reading them waits for it.
     ///
     /// Raises:
     ///     TypeError: This decoder is not in `device.Dram`.
-    ///     ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
-    ///         adapters, or the model, cache or a tensor lies on another device.
+    ///     ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
+    ///         model, a cache or a tensor lies on another device.
     ///     NotImplementedError: The batch asks for what the model does not serve.
     ///     RuntimeError: The device refuses the call.
     #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
@@ -167,22 +168,24 @@ impl Decoder {
         &self,
         py: Python<'_>,
         device: &Device,
-        cache: &Cache,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
+        caches: Vec<PyRef<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
-        decoder::forward_with(py, self.0.placed()?, device, cache, batch)
+        decoder::forward_with(py, self.0.placed()?, device, &caches, batch)
     }
 
-    /// Alias for `forward(device, cache, batch)`.
+    /// Alias for `forward(device, caches, batch)`.
     #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
     fn __call__(
         &self,
         py: Python<'_>,
         device: &Device,
-        cache: &Cache,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
+        caches: Vec<PyRef<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
-        self.forward(py, device, cache, batch)
+        self.forward(py, device, caches, batch)
     }
 }
 
@@ -255,7 +258,7 @@ impl CausalLM {
     ///     ValueError: The configuration is malformed.
     ///     NotImplementedError: This causal language model runs no adapters, or the configuration
     ///         asks for an update no term holds, such as DoRA, a bias or a rank past
-    ///         `decoder.RANK`.
+    ///         `spec.limits.adapters.rank`.
     #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
     fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
         let adapter = with_model!(self.0, py, model => model.adapter(&checkpoint.0));
@@ -329,14 +332,14 @@ impl CausalLM {
         self.0.overwrite(py, args, kwargs)
     }
 
-    /// Run `batch` on `cache`, returning the kept rows' greedy token IDs, one-dimensional I32 in
-    /// sequence order and then position order, once the device accepted the call; reading them
-    /// waits for it.
+    /// Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
+    /// rows' greedy token IDs, one-dimensional I32 in sequence order and then position order, once
+    /// the device accepted the call; reading them waits for it.
     ///
     /// Raises:
     ///     TypeError: This causal language model is not in `device.Dram`.
-    ///     ValueError: The batch breaks a rule of the call, exceeds `decoder.SLOTS` distinct
-    ///         adapters, or the model, cache or a tensor lies on another device.
+    ///     ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
+    ///         model, a cache or a tensor lies on another device.
     ///     NotImplementedError: The batch asks for what the model does not serve.
     ///     RuntimeError: The device refuses the call.
     #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
@@ -344,22 +347,24 @@ impl CausalLM {
         &self,
         py: Python<'_>,
         device: &Device,
-        cache: &Cache,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
+        caches: Vec<PyRef<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
-        decoder::forward_with(py, self.0.placed()?, device, cache, batch)
+        decoder::forward_with(py, self.0.placed()?, device, &caches, batch)
     }
 
-    /// Alias for `forward(device, cache, batch)`.
+    /// Alias for `forward(device, caches, batch)`.
     #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
     fn __call__(
         &self,
         py: Python<'_>,
         device: &Device,
-        cache: &Cache,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
+        caches: Vec<PyRef<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
-        self.forward(py, device, cache, batch)
+        self.forward(py, device, caches, batch)
     }
 }
 

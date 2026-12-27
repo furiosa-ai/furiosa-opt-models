@@ -5,7 +5,7 @@ This page shows that mapping for vLLM and SGLang; [Using furiosa-opt-models from
 
 ## Map a scheduled chunk to a batch
 
-Each scheduled sequence becomes one `furiosa_opt_models.decoder.Sequence` inside a flat `furiosa_opt_models.decoder.Batch`: its appended token count, `History` (cached positions and one `Slot` per cache group), and the rows to return.
+Each scheduled sequence becomes one `furiosa_opt_models.decoder.Sequence` inside a flat `furiosa_opt_models.decoder.Batch`: its appended token count, its cached positions, one `Table` per cache, and the rows to return.
 The framework assigns blocks, and the plugin translates its assignment into block IDs:
 
 === "vLLM"
@@ -14,10 +14,12 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
 
     ```python
     blocks = [2, 5]  # the request's block IDs from vLLM's block table
-    # 20 positions cached, in the cache's one group of layers
-    history = furiosa_opt_models.decoder.History(20, [furiosa_opt_models.decoder.Slot.paged(blocks)])
+    # 20 positions cached, in the model's one cache
     sequence = furiosa_opt_models.decoder.Sequence(
-        tokens.shape[0], history, furiosa_opt_models.decoder.Keep.LAST
+        tokens.shape[0],
+        20,
+        [furiosa_opt_models.decoder.Table.paged(blocks)],
+        keep=furiosa_opt_models.decoder.Keep.LAST,
     )
     batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(tokens), [sequence])
     ```
@@ -28,18 +30,21 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
     A page's start location divided by the block size is its block ID:
 
     ```python
-    block = model.spec.limits.cache.pools[0].block  # tokens one cache block holds
+    (spec,) = model.spec.limits.cache
+    block = spec.block_size  # tokens one cache block holds
     pages = [32, 80]  # page-start locations from SGLang's request table
     blocks = [location // block for location in pages]  # [2, 5] for blocks of 16 tokens
-    history = furiosa_opt_models.decoder.History(20, [furiosa_opt_models.decoder.Slot.paged(blocks)])
     sequence = furiosa_opt_models.decoder.Sequence(
-        tokens.shape[0], history, furiosa_opt_models.decoder.Keep.LAST
+        tokens.shape[0],
+        20,
+        [furiosa_opt_models.decoder.Table.paged(blocks)],
+        keep=furiosa_opt_models.decoder.Keep.LAST,
     )
     batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(tokens), [sequence])
     ```
 
 A scheduler step can hold more rows than one call takes, so the plugin splits it into bounded calls in order.
-The plugin then calls `model.forward(device, cache, batch)`, so it keeps the `Device` beside the model and cache: neither holds it.
+The plugin then calls `model.forward(device, caches, batch)`, so it keeps the `Device` beside the model and its caches: neither holds it.
 
 Drafting with another model is plugin code too: a draft session batches the draft model's calls over the target's block tables and reuses the prefixes it has cached, and the framework keeps scheduling, verification and acceptance.
 

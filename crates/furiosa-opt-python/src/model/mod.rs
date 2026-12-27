@@ -520,13 +520,15 @@ refuses(
 )
 spec = opened[CausalLM].spec
 assert spec == CausalLM(causal).spec != opened[Decoder].spec
-limits, cache = spec.limits, spec.limits.cache
-assert repr(cache) == f'CacheSpec(pools={cache.pools}, groups={cache.groups})', cache
+limits, (cache,) = spec.limits, spec.limits.cache
+assert cache.layers == list(range(28))
+assert repr(cache).startswith('CacheSpec.paged([0, 1, '), cache
 assert repr(spec).startswith(\"Spec(architecture='Qwen3ForCausalLM', \"), spec
 assert repr(limits) in repr(spec), spec
-assert cache.blocks(0) == 0 and 0 < cache.blocks(2**30) <= cache.capacity
-assert cache.blocks(cache.block_bytes) == 1 and cache.blocks(cache.block_bytes - 1) == 0
-assert limits.adapters > 0 and opened[Classifier].spec.limits.adapters == 0
+assert cache.fit(0) == 0 and 0 < cache.fit(2**30) <= cache.capacity
+assert limits.adapters.slots > 0 and limits.adapters.rank > 0
+assert repr(limits.adapters) in repr(limits), limits
+assert opened[Classifier].spec.limits.adapters is None
 adapter = opened[CausalLM].adapter(Checkpoint({'adapter_config.json': {'peft_type': 'LORA', 'r': 8}}))
 assert type(adapter) is Adapter
 for refused in ({'adapter_config.json': {'peft_type': 'LOHA'}}, {'config.json': {'r': 8}}):
@@ -546,7 +548,10 @@ media = Checkpoint({'config.json': {
 }})
 for root, width in ((Vision, 6912), (Audio, 640)):
     model = root(media)
-    assert repr(model.spec) == f'Spec(chips=1, input={width}, output=3840)', model.spec
+    assert repr(model.spec) == (
+        \"Spec(architecture='Gemma4UnifiedForConditionalGeneration', size='12B', \"
+        f\"precision='bfloat16', chips=1, input={width}, output=3840)\"
+    ), model.spec
     assert model.spec == root(media).spec
     refuses(lambda: model(None, []), TypeError)
     refuses(lambda: model.replace({}), TypeError)

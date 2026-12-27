@@ -20,7 +20,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict, assert_never, cast, final
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    TypeAlias,
+    TypedDict,
+    TypeVar,
+    assert_never,
+    cast,
+    final,
+)
 
 import torch
 from typing_extensions import override
@@ -41,6 +51,8 @@ if TYPE_CHECKING:
 
 # The engine's name of the quantization a load gives a BF16 checkpoint's projections.
 Quantization: TypeAlias = Literal["fp8_per_tensor"]
+
+Stateless = TypeVar("Stateless")
 
 
 class DecoderOptions(TypedDict, total=False):
@@ -624,7 +636,7 @@ class Draft:
             loads["kv_cache"] = cache_dtype
         if envs.VLLM_BATCH_INVARIANT:
             loads["batch_invariant"] = True
-        verify_checkpoint(
+        _ = verify_checkpoint(
             settings.draft_model_config,
             load,
             "speculative_config.model",
@@ -699,34 +711,31 @@ def verify_checkpoint(
     model: ModelConfig,
     load: LoadConfig,
     option: str,
-    build: Callable[[engine.Checkpoint], object],
-) -> None:
-    """Refuse under `option` the checkpoint of `model`, where `load` finds it, if `build` cannot
-    construct a stateless engine model from it. The config alone decides first, so a refused
+    build: Callable[[engine.Checkpoint], Stateless],
+) -> Stateless:
+    """The stateless engine model `build` constructs from the checkpoint of `model`, where `load`
+    finds it, refused under `option` if it cannot. The config alone decides first, so a refused
     checkpoint downloads no weight."""
     from furiosa_opt_vllm import checkpoint
 
     try:
         _ = build(checkpoint.configured(model, load.download_dir))
-        _ = build(checkpoint.located(model, load.download_dir).mapped())
+        return build(checkpoint.located(model, load.download_dir).mapped())
     except (NotImplementedError, ValueError) as error:
         raise Refused(option, str(error)) from None
 
 
-def adapters(config: VllmConfig) -> None:
-    """Refuse LoRA settings past the adapter terms the engine compiles: a rank above theirs, or
-    more adapters in a batch than a call runs."""
+def adapters(config: VllmConfig, limits: engine.decoder.AdapterLimits | None) -> None:
+    """Refuse LoRA settings past the model's `limits`: a rank above theirs, or more adapters in a
+    batch than a call runs."""
     lora = config.lora_config
     if lora is None:
         return
-    # The engine loads once vLLM checks a configuration, not when vLLM imports the platform.
-    import furiosa_opt_models as engine
-
-    rank, slots = engine.decoder.RANK, engine.decoder.SLOTS
-    if lora.max_lora_rank > rank:
-        raise Refused("max_lora_rank", f"supports max_lora_rank up to {rank}")
-    if lora.max_loras > slots:
-        raise Refused("max_loras", f"supports max_loras up to {slots}")
+    assert limits is not None, "decoder options for LoRA select a model that runs adapters"
+    if lora.max_lora_rank > limits.rank:
+        raise Refused("max_lora_rank", f"supports max_lora_rank up to {limits.rank}")
+    if lora.max_loras > limits.slots:
+        raise Refused("max_loras", f"supports max_loras up to {limits.slots}")
 
 
 # vLLM's ngram or suffix proposer, or a draft model.

@@ -11,31 +11,41 @@ import typing_extensions
 import furiosa_opt_models as engine
 
 __all__ = [
+    "AdapterLimits",
     "Batch",
     "Cache",
     "CacheSpec",
     "ClassifierSpec",
     "EmbeddingOverride",
-    "Group",
-    "History",
     "Input",
     "Keep",
-    "Kind",
     "Limits",
     "Mask",
-    "Pool",
     "Position",
-    "RANK",
-    "SLOTS",
     "Sequence",
-    "Slot",
     "Spec",
+    "Table",
     "Tiling",
     "Window",
 ]
 
-RANK: builtins.int = 32
-SLOTS: builtins.int = 2
+@typing.final
+class AdapterLimits:
+    r"""
+    What LoRA adapters one call of a decoder may run.
+    """
+    @property
+    def slots(self) -> builtins.int:
+        r"""
+        Distinct adapters one call runs at most.
+        """
+    @property
+    def rank(self) -> builtins.int:
+        r"""
+        The largest rank of an adapter.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Batch:
@@ -73,13 +83,18 @@ class Batch:
 @typing.final
 class Cache:
     r"""
-    The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on a `Device`. The
-    framework assigns the blocks to sequences.
+    The storage of one `CacheSpec`: `count` entries of every layer it lists, on a `Device`. The
+    framework assigns the entries to sequences.
     """
     @property
-    def blocks(self) -> builtins.int:
+    def spec(self) -> CacheSpec:
         r"""
-        Blocks per layer.
+        The spec the cache was built for.
+        """
+    @property
+    def count(self) -> builtins.int:
+        r"""
+        Entries per layer.
         """
     @property
     def bytes(self) -> builtins.int:
@@ -89,56 +104,129 @@ class Cache:
     @property
     def layers(self) -> builtins.list[engine.DramBuffer]:
         r"""
-        Each layer's storage, group by group, for host snapshots of assigned blocks; a copy to the
+        Each layer's storage, in spec order, for host snapshots of assigned entries; a copy to the
         host waits for the calls submitted before it that write these bytes.
         """
-    @property
-    def spec(self) -> CacheSpec:
+    def __new__(cls, spec: CacheSpec, device: engine.Device, count: builtins.int) -> Cache:
         r"""
-        The spec the cache was allocated for.
-        """
-    def __new__(cls, spec: CacheSpec, device: engine.Device, blocks: builtins.int) -> Cache:
-        r"""
-        Allocate `blocks` blocks of every layer `spec` lists on `device`.
+        Allocate `count` entries of every layer `spec` lists on `device`.
 
         Raises:
-            ValueError: `blocks` is zero or more than a layer's I32 byte offsets reach.
+            ValueError: `count` is zero or more than the spec's `capacity`.
             RuntimeError: The allocation fails.
         """
+    @staticmethod
+    def from_layers(spec: CacheSpec, layers: collections.abc.Sequence[engine.DramBuffer]) -> Cache:
+        r"""
+        A cache on the storage of `layers`, which it shares: a buffer for each layer of `spec`, in
+        its order, all of one length that is a whole number of entries. The buffers of a paged cache
+        follow one another in memory, as slices of one `DramBuffer` do.
 
-@typing.final
+        Raises:
+            ValueError: `layers` do not hold the layers of `spec`.
+        """
+    def layer(self, layer_id: builtins.int) -> engine.DramBuffer | None:
+        r"""
+        The storage of model layer `layer_id`, or `None` when the spec does not list it.
+        """
+    def __len__(self) -> builtins.int:
+        r"""
+        Entries per layer.
+        """
+
+@typing_extensions.disjoint_base
 class CacheSpec:
     r"""
-    The cache a decoder's calls read: block formats, and the groups of layers that use them.
-    `Cache(spec, device, blocks)` allocates its storage on `device`.
+    The layers and the entry format of one `Cache`. `Cache(spec, device, count)` allocates its
+    storage on `device`.
     """
     @property
-    def pools(self) -> builtins.list[Pool]:
+    def layers(self) -> builtins.list[builtins.int]:
         r"""
-        Block formats, which groups name by index.
+        The model layers the cache holds, in storage order.
         """
     @property
-    def groups(self) -> builtins.list[Group]:
+    def entry_bytes(self) -> builtins.int:
         r"""
-        The cached layers, a kind and a pool each; a request names its blocks of every group.
+        Bytes one entry spans in one layer, on each chip.
+        """
+    @property
+    def total_entry_bytes(self) -> builtins.int:
+        r"""
+        Bytes one entry spans across all layers, on each chip.
         """
     @property
     def capacity(self) -> builtins.int:
         r"""
-        Blocks a `Cache` of this spec holds at most, whatever its memory: every layer addresses its
-        blocks by I32 byte offsets.
+        Entries a `Cache` of this spec holds at most, whatever its memory: every layer addresses its
+        entries by I32 byte offsets.
         """
-    @property
-    def block_bytes(self) -> builtins.int:
+    @staticmethod
+    def paged(
+        layers: typing.Sequence[builtins.int],
+        block_size: builtins.int,
+        block_bytes: builtins.int,
+        window: Window | None = None,
+    ) -> CacheSpec:
         r"""
-        Bytes one block spans on each chip, across all layers of all groups.
+        Keys and values of `layers` in blocks of `block_size` positions, `block_bytes` in one layer,
+        of which each row attends to those in `window`, all of them unless given.
         """
-    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
-    def blocks(self, bytes_per_chip: builtins.int) -> builtins.int:
+    @staticmethod
+    def recurrent(layers: typing.Sequence[builtins.int], state_bytes: builtins.int) -> CacheSpec:
         r"""
-        Blocks whose layers fit `bytes_per_chip` together, `capacity` at most.
+        Recurrent states of `layers`, `state_bytes` in one layer.
+        """
+    def fit(self, bytes_per_chip: builtins.int) -> builtins.int:
+        r"""
+        Entries whose layers fit `bytes_per_chip` together, `capacity` at most.
         """
     def __repr__(self) -> builtins.str: ...
+    @typing.final
+    class Paged(CacheSpec):
+        r"""
+        Keys and values: an entry is a block of `block_size` positions, `block_bytes` in one layer.
+        """
+
+        __match_args__ = (
+            "layers",
+            "block_size",
+            "block_bytes",
+            "window",
+        )
+        @property
+        def layers(self) -> builtins.list[builtins.int]: ...
+        @property
+        def block_size(self) -> builtins.int: ...
+        @property
+        def block_bytes(self) -> builtins.int: ...
+        @property
+        def window(self) -> Window: ...
+        def __new__(
+            cls,
+            layers: typing.Sequence[builtins.int],
+            block_size: builtins.int,
+            block_bytes: builtins.int,
+            window: Window,
+        ) -> CacheSpec.Paged: ...
+
+    @typing.final
+    class Recurrent(CacheSpec):
+        r"""
+        Recurrent states: an entry is one state, `state_bytes` in one layer.
+        """
+
+        __match_args__ = (
+            "layers",
+            "state_bytes",
+        )
+        @property
+        def layers(self) -> builtins.list[builtins.int]: ...
+        @property
+        def state_bytes(self) -> builtins.int: ...
+        def __new__(
+            cls, layers: typing.Sequence[builtins.int], state_bytes: builtins.int
+        ) -> CacheSpec.Recurrent: ...
 
 @typing.final
 class ClassifierSpec:
@@ -215,56 +303,6 @@ class EmbeddingOverride:
         """
 
 @typing.final
-class Group:
-    r"""
-    Layers whose cache has one kind and takes its blocks from one pool.
-    """
-    @property
-    def pool(self) -> builtins.int:
-        r"""
-        Index of the pool in `CacheSpec.pools`.
-        """
-    @property
-    def layers(self) -> range:
-        r"""
-        The model layers the group caches.
-        """
-    @property
-    def kind(self) -> Kind:
-        r"""
-        What the group's blocks hold.
-        """
-    @property
-    def window(self) -> Window:
-        r"""
-        Attention history window enforced on the group.
-        """
-    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
-    def __repr__(self) -> builtins.str: ...
-
-@typing.final
-class History:
-    r"""
-    Cached sequence history: previously written token count and per-group cache slots.
-    """
-    @property
-    def tokens(self) -> builtins.int:
-        r"""
-        Positions already in the cache.
-        """
-    @property
-    def groups(self) -> builtins.list[Slot]:
-        r"""
-        One cache slot per group of the cache spec.
-        """
-    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
-    def __new__(cls, tokens: builtins.int, groups: typing.Sequence[Slot]) -> History:
-        r"""
-        Build cached sequence history from `tokens` written positions and per-group `groups`.
-        """
-    def __repr__(self) -> builtins.str: ...
-
-@typing.final
 class Input:
     r"""
     Flat batch input across all appended tokens of a step.
@@ -299,42 +337,6 @@ class Input:
         """
     def __repr__(self) -> builtins.str: ...
 
-@typing_extensions.disjoint_base
-class Kind:
-    r"""
-    What the blocks of a group hold.
-    """
-    def __repr__(self) -> builtins.str: ...
-    @typing.final
-    class Paged(Kind):
-        r"""
-        Keys and values of positions, a block of positions each, in the request's block order.
-        """
-
-        __match_args__ = ()
-        def __new__(cls) -> Kind.Paged: ...
-
-    @typing.final
-    class Recurrent(Kind):
-        r"""
-        A recurrent state a block: the current one, then one for each draft position.
-        """
-
-        __match_args__ = ()
-        def __new__(cls) -> Kind.Recurrent: ...
-
-    @typing.final
-    class Cross(Kind):
-        r"""
-        Keys and values of `length` encoder positions, which a call writes once and later calls
-        read.
-        """
-
-        __match_args__ = ("length",)
-        @property
-        def length(self) -> builtins.int: ...
-        def __new__(cls, length: builtins.int) -> Kind.Cross: ...
-
 @typing.final
 class Limits:
     r"""
@@ -356,14 +358,14 @@ class Limits:
         Multi-row requests per call, or `None` when only the row budget applies.
         """
     @property
-    def cache(self) -> CacheSpec:
+    def cache(self) -> builtins.list[CacheSpec]:
         r"""
-        The cache the calls read.
+        The caches the calls take, in order.
         """
     @property
-    def adapters(self) -> builtins.int:
+    def adapters(self) -> AdapterLimits | None:
         r"""
-        Distinct LoRA adapters one call runs with at most; zero for a model that runs none.
+        What LoRA adapters one call may run, or `None` for a model that runs none.
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
@@ -400,24 +402,6 @@ class Mask:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
-class Pool:
-    r"""
-    A block format.
-    """
-    @property
-    def block(self) -> builtins.int:
-        r"""
-        Tokens one block holds.
-        """
-    @property
-    def bytes(self) -> builtins.int:
-        r"""
-        Bytes one block of one layer spans: a page.
-        """
-    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
-    def __repr__(self) -> builtins.str: ...
-
-@typing.final
 class Position:
     r"""
     Flat position specification across a batch's appended tokens.
@@ -426,7 +410,7 @@ class Position:
     @staticmethod
     def sequential() -> Position:
         r"""
-        Assign positions `history.tokens .. history.tokens + len` per sequence.
+        Assign positions `past .. past + len` per sequence.
         """
     @staticmethod
     def explicit(positions: engine.Tensor[engine.device.Dram]) -> Position:
@@ -480,19 +464,24 @@ class Sequence:
         Number of appended tokens for this sequence.
         """
     @property
-    def history(self) -> History:
+    def past(self) -> builtins.int:
         r"""
-        Cached history and per-group cache slots for this sequence.
+        Positions the sequence already holds in the caches.
         """
     @property
-    def keep(self) -> Keep | range:
+    def cache(self) -> builtins.list[Table]:
         r"""
-        The appended rows the call returns.
+        The entries the sequence reads and writes of each cache of the call, in order.
         """
     @property
     def mask(self) -> Mask:
         r"""
         In-step attention visibility mask for this sequence's appended rows.
+        """
+    @property
+    def keep(self) -> Keep | range:
+        r"""
+        The appended rows the call returns.
         """
     @property
     def adapter(self) -> engine.Adapter | None:
@@ -503,58 +492,21 @@ class Sequence:
     def __new__(
         cls,
         len: builtins.int,
-        history: History,
-        keep: Keep | range = Keep.LAST,
+        past: builtins.int,
+        cache: typing.Sequence[Table],
         *,
         mask: Mask | None = None,
+        keep: Keep | range = Keep.LAST,
         adapter: engine.Adapter[engine.device.Dram] | None = None,
     ) -> Sequence:
         r"""
-        Build one sequence slice of `len` tokens after `history`, keeping `keep` rows.
+        Build one sequence slice of `len` tokens after `past` cached ones, which reads and writes
+        the entries `cache` names, a `Table` for each cache of the call. `mask` is causal unless
+        given.
 
         Raises:
             TypeError: `adapter` is not in `device.Dram`.
             ValueError: `keep` is a range with a step other than 1 or a negative bound.
-        """
-    def __repr__(self) -> builtins.str: ...
-
-@typing.final
-class Slot:
-    r"""
-    Per-sequence cache addressing for one cache group.
-    """
-    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
-    @staticmethod
-    def paged(blocks: typing.Sequence[builtins.int]) -> Slot:
-        r"""
-        Paged cache block IDs in logical position order.
-        """
-    @staticmethod
-    def mirrored(
-        owner: typing.Sequence[builtins.int],
-        replicas: typing.Sequence[tuple[builtins.int, typing.Sequence[builtins.int]]],
-    ) -> Slot:
-        r"""
-        Partitioned owner block IDs paired with per-chip replica block IDs.
-        """
-    @staticmethod
-    def recurrent(
-        id: builtins.int,
-        *,
-        restore: builtins.int | None = None,
-        save: builtins.int | None = None,
-    ) -> Slot:
-        r"""
-        Recurrent state slot `id`, with optional `restore` and `save` snapshot IDs.
-        """
-    @staticmethod
-    def cross(
-        blocks: typing.Sequence[builtins.int],
-        *,
-        write: engine.Tensor[engine.device.Dram] | None = None,
-    ) -> Slot:
-        r"""
-        Cross-attention block IDs with optional encoder rows to `write` once.
         """
     def __repr__(self) -> builtins.str: ...
 
@@ -602,15 +554,64 @@ class Spec:
     def __repr__(self) -> builtins.str: ...
 
 @typing_extensions.disjoint_base
+class Table:
+    r"""
+    The entries of one `Cache` that a sequence reads and writes.
+    """
+    @staticmethod
+    def paged(blocks: typing.Sequence[builtins.int]) -> Table:
+        r"""
+        The `blocks` of a paged cache that hold the sequence's positions, in position order.
+        """
+    @staticmethod
+    def recurrent(
+        write: typing.Sequence[builtins.int], *, read: builtins.int | None = None
+    ) -> Table:
+        r"""
+        The states of a recurrent cache that the appended tokens `write`, one after the last token
+        or one after each token, starting from the state `read`, or from a zero state.
+        """
+    def __repr__(self) -> builtins.str: ...
+    @typing.final
+    class Paged(Table):
+        r"""
+        The blocks that hold the sequence's positions, in position order.
+        """
+
+        __match_args__ = ("blocks",)
+        @property
+        def blocks(self) -> builtins.list[builtins.int]: ...
+        def __new__(cls, blocks: typing.Sequence[builtins.int]) -> Table.Paged: ...
+
+    @typing.final
+    class Recurrent(Table):
+        r"""
+        The state the appended tokens start from, a zero state for `None`, and the states they
+        write: one after the last token, or one after each token.
+        """
+
+        __match_args__ = (
+            "read",
+            "write",
+        )
+        @property
+        def read(self) -> builtins.int | None: ...
+        @property
+        def write(self) -> builtins.list[builtins.int]: ...
+        def __new__(
+            cls, read: builtins.int | None, write: typing.Sequence[builtins.int]
+        ) -> Table.Recurrent: ...
+
+@typing_extensions.disjoint_base
 class Window:
     r"""
-    Attention history window enforced on a cache group.
+    The cached positions the layers of a paged cache attend to.
     """
     def __repr__(self) -> builtins.str: ...
     @typing.final
     class Full(Window):
         r"""
-        Attends to the entire cached history.
+        All of them.
         """
 
         __match_args__ = ()
@@ -619,7 +620,7 @@ class Window:
     @typing.final
     class Sliding(Window):
         r"""
-        Sliding window covering the `width` most recent positions.
+        The `width` most recent ones.
         """
 
         __match_args__ = ("width",)
@@ -630,26 +631,10 @@ class Window:
     @typing.final
     class Chunked(Window):
         r"""
-        Fixed-size chunks of `width` positions.
+        Those of the row's own chunk, of `width` positions each.
         """
 
         __match_args__ = ("width",)
         @property
         def width(self) -> builtins.int: ...
         def __new__(cls, width: builtins.int) -> Window.Chunked: ...
-
-    @typing.final
-    class Groups(Window):
-        r"""
-        Grouped window of `count` groups, each spanning `size` positions.
-        """
-
-        __match_args__ = (
-            "size",
-            "count",
-        )
-        @property
-        def size(self) -> builtins.int: ...
-        @property
-        def count(self) -> builtins.int: ...
-        def __new__(cls, size: builtins.int, count: builtins.int) -> Window.Groups: ...

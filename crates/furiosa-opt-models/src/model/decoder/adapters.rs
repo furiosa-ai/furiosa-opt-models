@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 /// Adapters one call runs at most: a policy, as each adds its update to every adapted projection of
 /// every row whether a row names it or not.
-pub const SLOTS: usize = 2;
+pub(crate) const SLOTS: usize = 2;
 
 const FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
 

@@ -18,6 +18,7 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
+import furiosa_opt_models as engine
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Draft, Refused, speculative
 from furiosa_opt_vllm.decoder import Decoder
@@ -106,7 +107,9 @@ def test_proposes_greedy_drafts(
     take more than one call's rows."""
     spec = target.model.spec
     assert spec.architecture == "Qwen3ForCausalLM"
-    block = spec.limits.cache.pools[0].block
+    (cache,) = spec.limits.cache
+    assert isinstance(cache, engine.decoder.CacheSpec.Paged)
+    block = cache.block_size
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
     runner = Runner(config)
     runner.input_batch = InputBatch(
@@ -185,7 +188,9 @@ def test_stops_at_request_block_table_end(
     """Drafts stop when the request has no cache slots beyond its block table."""
     spec = target.model.spec
     assert spec.architecture == "Qwen3ForCausalLM"
-    block = spec.limits.cache.pools[0].block
+    (cache,) = spec.limits.cache
+    assert isinstance(cache, engine.decoder.CacheSpec.Paged)
+    block = cache.block_size
     capacity = 2 * block
     runner = Runner(config)
     runner.input_batch = InputBatch(

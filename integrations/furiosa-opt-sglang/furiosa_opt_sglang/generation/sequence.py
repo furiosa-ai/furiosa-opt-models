@@ -62,7 +62,7 @@ def paged(
     storage, loaded = model.cache.storage, decoder.loaded
     if storage is None or loaded is None:
         raise RuntimeError(RELEASED)
-    block, device = decoder.pool.block, decoder.device
+    block, device = decoder.cache.block_size, decoder.device
     queries = [(i, offset) for i, tokens in enumerate(inputs) for offset in range(len(tokens))]
     for start in range(0, len(queries), decoder.rows):
         rows = queries[start : start + decoder.rows]
@@ -73,8 +73,8 @@ def paged(
         row = 0
         for i, run in groupby(rows, key=itemgetter(0)):
             offsets = [offset for _, offset in run]
-            cached = snapshot.cached[i] + offsets[0]
-            end = cached + len(offsets)
+            past = snapshot.cached[i] + offsets[0]
+            end = past + len(offsets)
             blocks = pool.req_to_token[batch.reqs[i].kv.req_pool_idx, :end:block] // block
             complete = offsets[-1] + 1 == len(inputs[i])
             if every:
@@ -87,8 +87,8 @@ def paged(
                 keep = engine.decoder.Keep.NONE
             if (token := feed.get(i)) is not None:
                 fed.append((row, token))
-            history = engine.decoder.History(cached, [engine.decoder.Slot.paged(values(blocks))])
-            sequences.append(engine.decoder.Sequence(len(offsets), history, keep))
+            table = engine.decoder.Table.paged(values(blocks))
+            sequences.append(engine.decoder.Sequence(len(offsets), past, [table], keep=keep))
             row += len(offsets)
         if len(fed) == len(rows):
             tokens = gather([token for _, token in fed], device)
@@ -101,6 +101,6 @@ def paged(
                     [(token.buffer, tokens[row : row + 1].buffer) for row, token in fed]
                 )
         call = engine.decoder.Batch(engine.decoder.Input.ids(tokens), sequences)
-        output = loaded.forward(device, storage, call)
+        output = loaded.forward(device, [storage], call)
         # --8<-- [end:forward]
         yield kept, output

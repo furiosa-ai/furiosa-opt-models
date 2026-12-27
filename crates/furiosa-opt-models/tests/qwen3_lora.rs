@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use furiosa_opt_models::decoder::{
-    self, Adapter, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+    self, Adapter, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
 use furiosa_opt_models::{CausalLM, Checkpoint, Decoder, Dtype, Error, Tensor, device, host};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
@@ -208,10 +208,8 @@ async fn batch(device: &mut Device, entries: &[(usize, Option<&Adapter>)]) -> Ba
         ids.extend_from_slice(PROMPTS[index]);
         sequences.push(Sequence {
             len: PROMPTS[index].len().try_into().unwrap(),
-            history: History {
-                tokens: 0,
-                groups: vec![cache::Slot::Paged(vec![index as u32])],
-            },
+            past: 0,
+            cache: vec![cache::Table::Paged(vec![index as u32])],
             mask: Mask::Causal,
             keep: Keep::All,
             adapter: adapter.cloned(),
@@ -278,22 +276,22 @@ fn adapted_rows_match_merged_weights() {
         .map(|peft| base(&peft.merged(&checkpoint), &mut device))
         .collect();
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.spec().limits.cache, 4).unwrap();
+        let cache = Cache::new(&mut device, &model.spec().limits.cache[0], 4).unwrap();
         let call = batch(
             &mut device,
             &[(0, None), (1, Some(&adapters[0])), (2, Some(&adapters[1]))],
         )
         .await;
-        let rows = model.forward(&mut device, &cache, &call).await.unwrap();
+        let rows = model.forward(&mut device, &[&cache], &call).await.unwrap();
         let mixed = hidden(&mut device, rows).await;
         // Prompt `index` alone through `model`, with `adapter` in the only slot of its call.
         let alone = async |device: &mut Device,
                            model: &Decoder<device::Dram>,
                            index,
                            adapter: Option<&Adapter>| {
-            let cache = Cache::new(device, &model.spec().limits.cache, 4).unwrap();
+            let cache = Cache::new(device, &model.spec().limits.cache[0], 4).unwrap();
             let call = batch(device, &[(index, adapter)]).await;
-            let rows = model.forward(device, &cache, &call).await.unwrap();
+            let rows = model.forward(device, &[&cache], &call).await.unwrap();
             hidden(device, rows).await
         };
         // The rows of prompt `index` among the mixed call's, which returns them in request order.

@@ -104,8 +104,8 @@ def budget(device: engine.Device, utilization: float) -> int:
 @dataclass(frozen=True, slots=True)
 class Decoder:
     """A stored engine root, the same root on the device while loaded, its load options, where its
-    checkpoint is, the device it runs on, the vocabulary its token IDs index, and the block format
-    and layers of its paged cache group."""
+    checkpoint is, the device it runs on, the vocabulary its token IDs index, and the spec of its
+    one paged cache."""
 
     model: Stored
     # None while SGLang's memory saver released the weights.
@@ -117,8 +117,7 @@ class Decoder:
     checkpoint: Location
     device: engine.Device
     vocabulary: int
-    pool: engine.decoder.Pool
-    layers: range
+    cache: engine.decoder.CacheSpec.Paged
 
     @classmethod
     def load(
@@ -133,24 +132,17 @@ class Decoder:
     ) -> Decoder:
         """`checkpoint` loaded for `model` onto `device`, whose token IDs lie below `vocabulary`;
         with `backup`, loaded from a copy of its tensors in host memory, which the decoder keeps.
-        Refuses a cache that is not one paged full-history group."""
-        cache = model.spec.limits.cache
-        match cache.groups:
-            case [
-                engine.decoder.Group(
-                    kind=engine.decoder.Kind.Paged(), window=engine.decoder.Window.Full()
-                ) as group
-            ]:
-                pool = cache.pools[group.pool]
+        Refuses caches other than one paged full-history one."""
+        match model.spec.limits.cache:
+            case [engine.decoder.CacheSpec.Paged(window=engine.decoder.Window.Full()) as cache]:
+                pass
             case _:
-                raise NotImplementedError("the plugin pages only one full-history attention group")
+                raise NotImplementedError("the plugin pages only one full-history attention cache")
         resolved: Options = {} if options is None else options
         copy = checkpoint.mapped().read() if backup else None
         source = model if copy is None else type(model)(copy, **resolved)
         loaded = source.to_device(device)
-        return cls(
-            model, loaded, resolved, copy, checkpoint, device, vocabulary, pool, group.layers
-        )
+        return cls(model, loaded, resolved, copy, checkpoint, device, vocabulary, cache)
 
     @property
     def rows(self) -> int:
@@ -165,6 +157,6 @@ class Decoder:
     def blocks(self, memory: int, *others: Decoder) -> int:
         """Cache blocks that `memory` bytes a chip hold for this decoder and `others`, which number
         their blocks alike, within the I32 byte offsets a layer addresses its blocks by."""
-        specs = [decoder.model.spec.limits.cache for decoder in (self, *others)]
-        fits = memory // sum(spec.block_bytes for spec in specs)
+        specs = [decoder.cache for decoder in (self, *others)]
+        fits = memory // sum(spec.total_entry_bytes for spec in specs)
         return min(fits, *(spec.capacity for spec in specs))

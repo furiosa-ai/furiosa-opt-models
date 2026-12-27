@@ -1,7 +1,7 @@
 //! Flat batches: the rules a call's operands keep whatever decoder runs them, checked once where a
 //! batch is built.
 
-use super::super::{Batch, Input, Keep, Mask, Position, Sequence};
+use super::super::{Batch, Input, Keep, Mask, Position, Sequence, cache::Table};
 use crate::Error;
 use crate::tensor::{Dtype, Tensor};
 use furiosa_opt_std::prelude::*;
@@ -26,6 +26,15 @@ impl Batch {
             let within = |rows: &Range<usize>| rows.start <= rows.end && rows.end <= len;
             if matches!(&sequence.keep, Keep::Range(rows) if !within(rows)) {
                 return Err(invalid("kept rows lie outside the appended rows"));
+            }
+            let unfit = |table: &Table| match table {
+                Table::Paged(_) => false,
+                Table::Recurrent { write, .. } => ![1, len].contains(&write.len()),
+            };
+            if sequence.cache.iter().any(unfit) {
+                return Err(invalid(
+                    "a recurrent table writes one state, or one for each appended token",
+                ));
             }
             match &sequence.mask {
                 Mask::Causal | Mask::Full => {}
@@ -142,7 +151,7 @@ fn invalid(message: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{EmbeddingOverride, History, cache::Slot};
+    use super::super::super::EmbeddingOverride;
     use super::*;
     use crate::device;
     use std::num::NonZeroUsize;
@@ -162,10 +171,8 @@ mod tests {
     fn sequence(len: usize) -> Sequence {
         Sequence {
             len: NonZeroUsize::new(len).unwrap(),
-            history: History {
-                tokens: 0,
-                groups: vec![Slot::Paged(vec![0])],
-            },
+            past: 0,
+            cache: vec![Table::Paged(vec![0])],
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter: None,
@@ -173,7 +180,8 @@ mod tests {
     }
 
     /// Operands that fit their sequences build a batch, which reads them back: overrides that touch
-    /// but do not overlap, sectioned positions, and ranges that end at the last row.
+    /// but do not overlap, sectioned positions, ranges that end at the last row, and a state
+    /// written after the last token or after each.
     #[test]
     fn pairs_operands_with_their_sequences() -> Result<(), Error> {
         let device = device();
@@ -186,6 +194,16 @@ mod tests {
         let ranged = Sequence {
             keep: Keep::Range(0..3),
             mask: Mask::Spans(vec![0..0, 1..3]),
+            cache: vec![
+                Table::Recurrent {
+                    read: None,
+                    write: vec![0],
+                },
+                Table::Recurrent {
+                    read: Some(3),
+                    write: vec![0, 1, 2],
+                },
+            ],
             ..sequence(3)
         };
         let batch = Batch::new(
@@ -308,7 +326,14 @@ mod tests {
             mask,
             ..sequence(7)
         };
+        let writing = |write: Vec<u32>| Sequence {
+            cache: vec![Table::Recurrent { read: None, write }],
+            ..sequence(7)
+        };
+        let written = "a recurrent table writes one state, or one for each appended token";
         for (sequence, message) in [
+            (writing(vec![]), written),
+            (writing(vec![0, 1]), written),
             (keeping(0..8), kept),
             (keeping(3..2), kept),
             (masking(Mask::Spans(vec![0..2, 6..8])), masked),
