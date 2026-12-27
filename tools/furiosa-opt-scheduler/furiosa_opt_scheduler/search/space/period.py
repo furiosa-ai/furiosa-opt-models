@@ -84,9 +84,10 @@ def cycle_of(pipeline: Pipeline) -> Cycle | None:
         )
         for r in rows
     }
-    fixed = memory.dm - sum(j.size for j in jobs.values())
     if not jobs:
         return None
+    copies = {r.op.id: pipeline.buffers(r.op) for r in rows}
+    fixed = memory.dm - sum(j.size * copies[n] for n, j in jobs.items())
     sram = machine.chip.cluster.pe.sram
     registers: list[Pool] = []
     for space, free in (
@@ -99,7 +100,8 @@ def cycle_of(pipeline: Pipeline) -> Cycle | None:
             if r.items and any(p.memory == space for p in r.outputs)
         }
         if sizes:
-            registers.append(Pool(sizes=sizes, capacity=free + sum(sizes.values())))
+            reserved = sum(size * copies[n] for n, size in sizes.items())
+            registers.append(Pool(sizes=sizes, capacity=free + reserved))
     return Cycle(
         jobs=jobs,
         capacity=pipeline.limits.compiler.dm_limit(machine) - fixed,

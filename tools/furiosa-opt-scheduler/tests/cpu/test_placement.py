@@ -18,6 +18,7 @@ from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.result import Ok
 from furiosa_opt_scheduler.search.space.choices import Choices
 from furiosa_opt_scheduler.search.space.legality import Limits
+from furiosa_opt_scheduler.search.space.period import cycle_of
 from furiosa_opt_scheduler.search.space.pipeline import Pipeline
 
 
@@ -84,6 +85,36 @@ def test_trf_slots(size: int) -> None:
 def test_shift_roundtrip() -> None:
     expr = mp.Shift(axis=mp.At(index=7), offset=-2)
     assert mp.parse(mp.render(expr)) == Ok(expr)
+
+
+def test_shift_capacity() -> None:
+    limits = Limits(Machine())
+    x = Tensor[Undecided](
+        id="x",
+        axes={"k": 32768},
+        dtype=mp.Scalar.F8E4M3,
+        memory=MemorySpace.DM,
+        space=None,
+        partitions=(Partition(),),
+    )
+    reg = x.model_copy(update={"id": "r", "memory": MemorySpace.TRF})
+    fill = Op[Undecided](
+        id="load",
+        kind=Kind.TRANSFER,
+        inputs=("x",),
+        outputs=("r",),
+        dtype=x.dtype,
+        reduce_axes=(),
+        method=Method.SUB,
+        sequence=mp.Shift(axis=mp.At(index=0), offset=-1),
+    )
+    places = {t.id: limits.places(t) for t in (x, reg)}
+    row = next(Choices(limits, fill, 0).generate(places))
+    cycle = cycle_of(Pipeline((row,), 3, limits))
+    assert cycle
+    (pool,) = cycle.registers
+    assert pool.fits({"load": 2})
+    assert not pool.fits({"load": 3})
 
 
 def test_peer_routes() -> None:
