@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..ir import OpId
@@ -40,6 +41,8 @@ def simulate_fluid(
     graph: EventGraph,
     machine: Machine,
     priorities: tuple[int, ...] = (),
+    *,
+    observe: Callable[[list[float], list[float], float], None] | None = None,
 ) -> Result[tuple[tuple[TimelineSpan, ...], Interval], CycleError]:
     events, count = graph.events, len(graph.events)
     if count == 0:
@@ -217,6 +220,8 @@ def simulate_fluid(
                         heapq.heappush(finishing, (t_fin, i))
                 else:
                     active[i] = rem_a
+        if observe:
+            observe(starts, ends, total)
         return starts, ends, total
 
     s_lo, e_lo, tot_lo = run_bound(upper=False)

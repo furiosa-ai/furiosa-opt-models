@@ -65,7 +65,19 @@ class Point(StrictModel):
         attribution: Attribution | None = None,
         host_us: float = 0.0,
     ) -> Result[Point, str]:
-        sim = simulate_fluid(graph, machine)
+        utilization = dict.fromkeys(Engine, 0.0)
+
+        def occupy(starts: list[float], ends: list[float], elapsed: float) -> None:
+            if not elapsed:
+                return
+            last = dict.fromkeys(Engine, 0.0)
+            for i in sorted(range(len(starts)), key=starts.__getitem__):
+                engine = graph.events[i].item.engine
+                busy = max(0.0, ends[i] - max(starts[i], last[engine]))
+                utilization[engine] += busy / (2 * elapsed)
+                last[engine] = max(last[engine], ends[i])
+
+        sim = simulate_fluid(graph, machine, observe=occupy)
         if isinstance(sim, Err):
             return Err(sim.error.reason)
         spans, total = sim.value
@@ -74,18 +86,12 @@ class Point(StrictModel):
         mac_cycles = hbm_bytes = peer_bytes = 0.0
         commands = defaultdict[str, float](float)
         loops = defaultdict[str, float](float)
-        busy = dict.fromkeys(Engine, 0.0)
-        end = dict.fromkeys(Engine, 0.0)
-        for event, span in sorted(
-            zip(graph.events, spans, strict=True), key=lambda pair: pair[1].start.midpoint
-        ):
+        for event, span in zip(graph.events, spans, strict=True):
             item = event.item
             start, stop = span.start.midpoint.microseconds, span.end.midpoint.microseconds
             engine = item.engine
             if attribution is not None:
                 attribution.charge(event, stop - start)
-            busy[engine] += max(0.0, stop - max(start, end[engine]))
-            end[engine] = max(end[engine], stop)
             commands[f"{engine}:{event.op_id}:{item.origin}"] += stop - start
             if event.coord:
                 loops[f"{engine}:" + "/".join(axis for axis, _ in event.coord)] += stop - start
@@ -101,7 +107,6 @@ class Point(StrictModel):
             "hbm": hbm_bytes * 1e6 / (chip.hbm.peak - machine.background),
             "link": peer_bytes * 1e6 / (machine.interconnect.peak - machine.background),
         }
-        elapsed = total.midpoint.microseconds or 1.0
 
         def top(times: dict[str, float]) -> dict[str, float]:
             return {k: times[k] for k in sorted(times, key=times.__getitem__, reverse=True)[:10]}
@@ -117,7 +122,7 @@ class Point(StrictModel):
                 floor_us=max(resources.values()),
                 resource_us=resources,
                 dm_bytes=graph.memory.dm,
-                utilization={k: t / elapsed for k, t in busy.items()},
+                utilization=utilization,
                 commands=top(commands),
                 loops=top(loops),
                 hazards=validate(graph),

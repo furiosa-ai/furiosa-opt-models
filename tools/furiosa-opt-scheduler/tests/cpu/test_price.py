@@ -7,8 +7,25 @@ import pytest
 from test_visa_program import CAPTURE, DRAM, MAIN, const, dma, document, fresh, load, loop, stmt
 
 from furiosa_opt_scheduler.cli import ExitCode, run_cli
+from furiosa_opt_scheduler.cli.analysis import Point, Runtime
 from furiosa_opt_scheduler.cli.direct import DirectOpts
+from furiosa_opt_scheduler.cost.duration import duration
+from furiosa_opt_scheduler.cost.events import Event, EventGraph
+from furiosa_opt_scheduler.ir.work import ComputeUnit, Engine, Ve
+from furiosa_opt_scheduler.machine import Machine, MemoryContention
 from furiosa_opt_scheduler.result import Err, Ok
+
+
+def test_reversed_issue() -> None:
+    """Reversing two queued commands at one rate leaves a saturated engine busy."""
+    machine = Machine()
+    item = Ve("pass", 1 << 22, 0, ComputeUnit.MAIN)
+    release = duration(item, MemoryContention.UNCONTENDED, machine).midpoint.microseconds
+    ready = Event(None, (), item)
+    graph = EventGraph((ready, Event(None, (), item, release=release), ready), ())
+    result = Point.replay(Runtime(), graph, machine)
+    assert isinstance(result, Ok)
+    assert result.value.utilization[Engine.MAIN] == pytest.approx(1.0)
 
 
 @pytest.mark.skipif(not shutil.which("zstd"), reason="requires zstd")
