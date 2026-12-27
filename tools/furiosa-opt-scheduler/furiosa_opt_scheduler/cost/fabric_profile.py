@@ -13,14 +13,12 @@ from . import hbm
 __all__ = ["Fabric", "FabricRates", "ItemProfile"]
 
 ENG_BIT: dict[Engine, int] = {eng: 1 << idx for idx, eng in enumerate(Engine)}
-BIT_SWITCH, BIT_VE, BIT_DPE, BIT_TE = 1 << 5, 1 << 6, 1 << 7, 1 << 8
+BIT_VE, BIT_DPE, BIT_TE = 1 << 5, 1 << 6, 1 << 7
 PE_SHIFT = BIT_TE.bit_length()
 
 
 class Fabric(StrEnum):
-    """Four physical shared fabrics modeled by fluid contention and exclusive locks."""
-
-    HBM3, DM_PORT, SWITCH, VE = "hbm3", "dm_port", "switch", "ve"
+    HBM3, DM_PORT, VE = "hbm3", "dm_port", "ve"
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,14 +44,13 @@ class ItemProfile:
         match item:
             case work.Dpe():
                 mask |= BIT_DPE | (BIT_VE if item.occupies_ve else 0)
-                mask |= BIT_SWITCH if item.fetch is not None and not item.fetch_packets else 0
                 ln_iv = hd_iv = tu.dpe.launch.interval
                 if item.read_bytes is not None:
                     dm_b = float(item.read_bytes)
                 elif item.macs > 0:
                     dpe_sl = min(chip.slices, max(1, item.active_slices or chip.slices))
             case work.Ve():
-                mask |= BIT_VE | (BIT_SWITCH if item.inter_slice else 0)
+                mask |= BIT_VE
                 ln_iv = hd_iv = tu.dpe.launch.interval
             case work.Te():
                 mask |= BIT_TE
@@ -82,7 +79,6 @@ class ItemProfile:
                     ln_iv = hd_iv = dma.launch.interval
                     dm_b = float(item.bytes_count * (1 + item.fanout))
             case work.Switch():
-                mask |= BIT_SWITCH
                 ln_iv = hd_iv = (
                     tu.te.fill_overhead.interval
                     if item.config == "CustomBroadcast"

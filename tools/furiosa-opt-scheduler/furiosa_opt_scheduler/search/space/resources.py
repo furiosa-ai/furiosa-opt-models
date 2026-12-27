@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
 from ...cost.duration import duration
-from ...cost.fabric_profile import BIT_SWITCH, BIT_VE, ENG_BIT, ItemProfile
+from ...cost.fabric_profile import BIT_VE, ENG_BIT, ItemProfile
 from ...ir import work
 from ...ir.plan import Decided, Op
 from ...machine import Machine, MemoryContention
@@ -23,14 +23,13 @@ class Resources(NamedTuple):
     cp: float
     hbm: float
     dm_port: float
-    switch: float
     ve: float
     dm_peak: int
 
     @classmethod
     def measure(cls, items: tuple[work.Item, ...], machine: Machine, peak: int) -> Resources:
         busy = dict.fromkeys(work.Engine, 0.0)
-        cp = hbm = dm = switch = ve = 0.0
+        cp = hbm = dm = ve = 0.0
         for item in items:
             profile = ItemProfile.of(item, machine)
             solo = duration(item, MemoryContention.UNCONTENDED, machine).lower.microseconds
@@ -47,10 +46,6 @@ class Resources(NamedTuple):
                 * 1e-6
                 * max(0, solo - profile.launch.lower.microseconds)
             )
-            if profile.locks & BIT_SWITCH:
-                switch += solo
-            if isinstance(item, work.Dpe):
-                switch += item.fetch_packets * 1e6 / machine.chip.tcp_clock
             if profile.locks & BIT_VE:
                 ve += solo
         return cls(
@@ -62,7 +57,6 @@ class Resources(NamedTuple):
             cp,
             hbm,
             dm,
-            switch,
             ve,
             peak,
         )

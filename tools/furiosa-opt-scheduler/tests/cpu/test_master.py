@@ -29,7 +29,7 @@ def test_serial_bound() -> None:
 
 @pytest.mark.parametrize("field", Resources._fields)
 def test_resource_tradeoff(field: str) -> None:
-    baseline = Resources(3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3)
-    cheaper = Resources(2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2)
+    baseline = Resources._make([3] * len(Resources._fields))
+    cheaper = Resources._make([2] * len(Resources._fields))
     assert cheaper.dominates(baseline)
     assert not cheaper._replace(**{field: 4}).dominates(baseline)

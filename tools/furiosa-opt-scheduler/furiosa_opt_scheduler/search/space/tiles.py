@@ -42,7 +42,7 @@ class Block:
 
     @property
     def bound(self) -> int:
-        return int(max(*self.resources[:6], self.resources.ve, self.resources.switch) * 1e6)
+        return int(max(*self.resources[:6], self.resources.ve) * 1e6)
 
 
 @dataclass(frozen=True, slots=True)

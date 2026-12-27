@@ -52,17 +52,12 @@ def test_parallel_ports() -> None:
     assert_interval_close(result.value[1], duration(product, MemoryContention.UNCONTENDED, machine))
 
 
-def test_exclusive_resources() -> None:
-    """`SWITCH`, `VE`, `DPE`, and TDMA-link `MAIN` enforce strict non-overlap."""
+def test_independent_networks() -> None:
     mach = Machine(chips=2)
     pairs: tuple[tuple[work.Item, work.Item], ...] = (
         (
             work.Switch("s0", 4_194_304, 8, "Broadcast1", 8, 8192, ComputeUnit.MAIN, slice1=2),
             work.Switch("s1", 4_194_304, 8, "Broadcast1", 8, 8192, ComputeUnit.SUB, slice1=2),
-        ),
-        (
-            work.Dpe("d_ve", 256_000_000, FP8, ComputeUnit.MAIN, rows=64),
-            work.Ve("v_sub", 50_000_000, 2, ComputeUnit.SUB, dtype=BF16),
         ),
         (
             work.Dpe(
@@ -78,6 +73,22 @@ def test_exclusive_resources() -> None:
         (
             work.Ve("v_inter", 50_000_000, 2, ComputeUnit.MAIN, inter_slice=True),
             work.Switch("s_sub", 2_097_152, 8, "Broadcast1", 8, 4096, ComputeUnit.SUB),
+        ),
+    )
+    for first, second in pairs:
+        res = simulate_fluid(make_graph((first, second)), mach)
+        assert isinstance(res, Ok)
+        s0, s1 = res.value[0]
+        assert s1.start.lower < s0.end.lower
+        assert s1.start.upper < s0.end.upper
+
+
+def test_exclusive_resources() -> None:
+    mach = Machine(chips=2)
+    pairs: tuple[tuple[work.Item, work.Item], ...] = (
+        (
+            work.Dpe("d_ve", 256_000_000, FP8, ComputeUnit.MAIN, rows=64),
+            work.Ve("v_sub", 50_000_000, 2, ComputeUnit.SUB, dtype=BF16),
         ),
         (
             work.Link("l_tdma", 2_097_152, 2, LinkKind.CHIP_SYNC, Engine.TDMA),

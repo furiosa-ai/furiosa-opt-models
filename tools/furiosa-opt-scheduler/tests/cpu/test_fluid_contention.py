@@ -70,10 +70,9 @@ def assert_interval_close(got: Interval, want: Interval, tol_us: float = 1e-6) -
 
 
 def test_fabric_engines() -> None:
-    """CP stays a separate cursor outside `Engine`; all four shared fabrics are typed."""
     assert len(Engine) == 5
     assert {e.value for e in Engine} == {"Main", "Sub", "Tdma", "Pdma", "Pcie"}
-    assert {f for f in Fabric} == {Fabric.HBM3, Fabric.DM_PORT, Fabric.SWITCH, Fabric.VE}
+    assert set(Fabric) == {Fabric.HBM3, Fabric.DM_PORT, Fabric.VE}
 
 
 def test_empty_graph() -> None:
