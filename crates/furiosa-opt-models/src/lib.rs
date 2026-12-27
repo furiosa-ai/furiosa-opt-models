@@ -37,9 +37,6 @@ pub(crate) mod model;
 pub(crate) mod registry;
 pub(crate) mod tensor;
 
-#[doc(hidden)]
-pub use checkpoint::config;
-
 pub use checkpoint::Checkpoint;
 pub use error::Error;
 pub use furiosa_opt_std::prelude::{HbmBuffer, HostBuffer};

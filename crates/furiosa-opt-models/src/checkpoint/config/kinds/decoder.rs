@@ -10,7 +10,7 @@ pub(crate) mod qwen3 {
     /// What a Qwen3 checkpoint's config declares that its size fixes, and the features Qwen3 does
     /// not serve.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         hidden_size: usize,
         intermediate_size: usize,
         num_hidden_layers: usize,
@@ -202,7 +202,7 @@ pub(crate) mod llama {
     /// What a Llama checkpoint's config declares that its size fixes, and the features the sizes do
     /// not serve.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         hidden_size: usize,
         intermediate_size: usize,
         num_hidden_layers: usize,
@@ -315,7 +315,7 @@ pub(crate) mod llama {
 
         #[derive(Deserialize)]
         #[serde(transparent)]
-        pub struct Config(decoder::Config<Spectrum>);
+        pub(crate) struct Config(decoder::Config<Spectrum>);
 
         impl Family for Size {
             type Hf = Config;
@@ -379,7 +379,7 @@ pub(crate) mod llama {
 
         #[derive(Deserialize)]
         #[serde(transparent)]
-        pub struct Config(decoder::Config<Spectrum>);
+        pub(crate) struct Config(decoder::Config<Spectrum>);
 
         impl Family for Size {
             type Hf = Config;
@@ -677,7 +677,7 @@ pub(crate) mod mixtral {
     /// What a Mixtral checkpoint's config declares that its size fixes, and the features Mixtral
     /// does not serve.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         hidden_size: usize,
         intermediate_size: usize,
         num_hidden_layers: usize,
@@ -806,7 +806,7 @@ pub(crate) mod olmoe {
     /// What an OLMoE checkpoint's config declares that its size fixes, and the features OLMoE does
     /// not serve.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         hidden_size: usize,
         intermediate_size: usize,
         num_hidden_layers: usize,
@@ -952,7 +952,7 @@ pub(crate) mod qwen3_moe {
     /// What a Qwen3 MoE checkpoint's config declares that its size fixes, and the features Qwen3
     /// MoE does not serve.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         hidden_size: usize,
         moe_intermediate_size: usize,
         num_hidden_layers: usize,
@@ -1119,7 +1119,7 @@ pub(crate) mod deepseek_v2 {
     /// What a DeepSeek-V2 checkpoint's config declares that its size fixes, and the features
     /// DeepSeek-V2 does not serve.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         hidden_size: usize,
         intermediate_size: usize,
         moe_intermediate_size: usize,
@@ -1623,7 +1623,7 @@ pub(crate) mod bamba {
     /// What a Bamba checkpoint's config declares that its size fixes, and the features Bamba does
     /// not serve; an absent key reads as Transformers reads it.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         vocab_size: usize,
         hidden_size: usize,
         intermediate_size: usize,
@@ -1815,7 +1815,7 @@ pub(crate) mod mamba {
     /// What a Mamba checkpoint's config declares that its size fixes, and the features Mamba does
     /// not serve; an absent key reads as Transformers reads it.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         hidden_size: usize,
         num_hidden_layers: usize,
         vocab_size: usize,
@@ -1952,7 +1952,7 @@ pub(crate) mod mamba2 {
     /// What a Mamba2 checkpoint's config declares that its size fixes, and the features Mamba2 does
     /// not serve; an absent key reads as Transformers reads it.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         hidden_size: usize,
         num_hidden_layers: usize,
         num_heads: usize,

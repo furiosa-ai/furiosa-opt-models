@@ -1,5 +1,4 @@
-//! What the engine's tests share: the published checkpoints they read, the size a load chooses, and
-//! how a size refuses another size's config.
+//! What the engine's tests share: the published checkpoints they read and the size a load chooses.
 //!
 //! - A published checkpoint is a folder of a Hugging Face hub repository at a pinned commit, its
 //!   config and its safetensors headers, fetched once into the hub's cache.
@@ -14,11 +13,10 @@
     reason = "each test file compiles this module and calls what it reads"
 )]
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use furiosa_opt_models::config::Family;
 use furiosa_opt_models::{CausalLM, Checkpoint, Error, Storage, Tensor, TensorMeta, decoder};
 use serde_json::Value;
 
@@ -48,11 +46,6 @@ impl Published {
     /// The folder `folder` of this repository, as a pipeline holds a component.
     pub const fn folder(self, folder: &'static str) -> Self {
         Self { folder, ..self }
-    }
-
-    /// The folder's config.
-    pub fn config(&self) -> serde_json::Value {
-        self.checkpoint().config
     }
 
     /// The folder's checkpoint of its config alone, holding no tensor: what a choice of model reads.
@@ -188,23 +181,4 @@ pub fn size(architecture: &str, headers: &Checkpoint<TensorMeta>) -> Result<&'st
     Ok(CausalLM::<Storage>::from_checkpoint(&checkpoint, options)?
         .config()
         .size)
-}
-
-/// `S` parses `config`, the parsed size dropped.
-pub fn parse<S: Family>(config: &Value) -> io::Result<()> {
-    S::parse(config).map(drop)
-}
-
-/// That `error`, a size's refusal of `config`, names a field where `config` differs from `own`, the
-/// size's own config, with both values.
-pub fn refuses_by_difference(error: &io::Error, config: &Value, own: &Value) {
-    let reason = error.to_string();
-    let text = |value: &Value| value.as_str().map_or(value.to_string(), str::to_owned);
-    let field = reason
-        .split_once(": ")
-        .map_or(reason.as_str(), |(field, _)| field);
-    let (found, held) = (text(&config[field]), text(&own[field]));
-    assert_ne!(found, held, "{reason}");
-    let named = reason.starts_with(&format!("{field}: {found}, ")) && reason.ends_with(&held);
-    assert!(named, "{reason}");
 }

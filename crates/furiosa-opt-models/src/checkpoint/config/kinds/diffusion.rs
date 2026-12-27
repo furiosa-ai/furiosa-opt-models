@@ -17,7 +17,7 @@ pub(crate) mod autoencoder {
     /// What a KL autoencoder's config declares that its size fixes, and the features the encoder
     /// and decoder do not serve.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         sample_size: usize,
         in_channels: usize,
         out_channels: usize,
@@ -133,7 +133,7 @@ pub(crate) mod dit {
     /// What a class-conditioned image transformer's config declares that the size fixes, and the
     /// features the size does not serve.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         num_attention_heads: usize,
         attention_head_dim: usize,
         num_layers: usize,
@@ -292,7 +292,7 @@ pub(crate) mod flux {
     /// What a FLUX.1 transformer's config declares that its size fixes, and the features FLUX.1
     /// does not serve.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         patch_size: usize,
         in_channels: usize,
         #[serde(default)]

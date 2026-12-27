@@ -375,7 +375,7 @@ pub(crate) mod llava {
     /// What a LLaVA checkpoint's config declares that its size fixes, and the features the size
     /// does not serve; an absent key holds `LlavaConfig`'s default.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         model_type: String,
         image_token_index: Option<i64>,
         vision_feature_layer: Option<i64>,
@@ -489,7 +489,7 @@ pub(crate) mod mllama {
     /// What an Mllama checkpoint's config declares that its size fixes, and the features the size
     /// does not serve; an absent key holds `MllamaConfig`'s default.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         model_type: String,
         image_token_index: Option<usize>,
         text_config: Text,
@@ -830,7 +830,7 @@ pub(crate) mod qwen3_vl {
     /// What a Qwen3-VL checkpoint's config declares that its size fixes, and the features its text
     /// model does not serve.
     #[derive(Deserialize)]
-    pub struct Config {
+    pub(crate) struct Config {
         text_config: Text,
         #[serde(default)]
         tie_word_embeddings: bool,

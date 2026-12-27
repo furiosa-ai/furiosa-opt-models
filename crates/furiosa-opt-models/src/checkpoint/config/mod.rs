@@ -11,7 +11,6 @@
 pub(crate) use quant::{Quantization, Scheme};
 
 use crate::Error;
-use crate::checkpoint::Checkpoint;
 use furiosa_opt_std::prelude::AxisName;
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value};
@@ -24,6 +23,8 @@ use std::{
     num::NonZeroUsize,
 };
 
+#[cfg(test)]
+mod catalog_tests;
 pub(crate) mod ddim;
 pub(crate) mod decoder;
 pub(crate) mod kinds;
@@ -31,7 +32,7 @@ mod quant;
 pub(crate) mod scaling;
 
 /// Checkpoints that one composition serves, told apart only by their configuration.
-pub trait Family: Sized {
+pub(crate) trait Family: Sized {
     /// The checkpoint configuration's schema, which `narrow` narrows to this family.
     type Hf: de::DeserializeOwned;
 
@@ -42,11 +43,6 @@ pub trait Family: Sized {
     /// Parse a checkpoint configuration, refusing values the compiled composition cannot hold.
     fn parse(document: &Value) -> io::Result<Self> {
         Self::narrow(parse::<Self::Hf>(document)?)
-    }
-
-    /// Admit a checkpoint whose configuration parses as this family.
-    fn admits(source: &Checkpoint) -> Result<(), Error> {
-        Self::parse(&source.config).map(drop).map_err(refusal_load)
     }
 }
 

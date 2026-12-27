@@ -13,7 +13,7 @@ pub(crate) mod t5 {
 
     /// A T5 or mT5 checkpoint's config; an absent key holds its config class's default.
     #[derive(Deserialize)]
-    pub struct Hf {
+    pub(crate) struct Hf {
         model_type: String,
         vocab_size: Option<usize>,
         d_model: Option<usize>,
@@ -227,7 +227,7 @@ pub(crate) mod whisper {
     /// does not serve; an absent key holds `WhisperConfig`'s default, whisper-tiny's.
     #[derive(Deserialize)]
     #[serde(default)]
-    pub struct Config {
+    pub(crate) struct Config {
         model_type: String,
         d_model: usize,
         encoder_layers: usize,

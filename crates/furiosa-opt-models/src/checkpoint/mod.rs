@@ -29,8 +29,7 @@ use crate::tensor::{Delta, Lazy, Staged};
 #[macro_use]
 mod macros;
 
-#[doc(hidden)]
-pub mod config;
+pub(crate) mod config;
 pub(crate) mod decode;
 mod impls;
 mod leaf;
