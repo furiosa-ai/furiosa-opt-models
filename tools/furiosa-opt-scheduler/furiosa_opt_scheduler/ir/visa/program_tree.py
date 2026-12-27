@@ -118,7 +118,7 @@ def needs_drain(body: tuple[ProgStmt, ...]) -> bool:
     for st in body:
         match st:
             case ProgCmd():
-                if st.sync:
+                if st.sync or st.waits is not None:
                     return True
             case ProgFor():
                 if st.trips and needs_drain(st.body):

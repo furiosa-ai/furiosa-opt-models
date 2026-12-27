@@ -245,9 +245,8 @@ class Folder:
     def price(self, stmts: tuple[ProgStmt, ...]) -> Result[FoldedCost, str]:
         size = replay_size(stmts, FOLD_THRESHOLD)
 
-        if size <= self.replay_limit or needs_drain(stmts) or (
-            size <= MAX_REPLAY_EVENTS and needs_replay(stmts, FOLD_THRESHOLD)
-        ):
+        exact = size <= self.replay_limit or needs_drain(stmts)
+        if exact or (size <= MAX_REPLAY_EVENTS and needs_replay(stmts, FOLD_THRESHOLD)):
             return self.run_flat(stmts).map(
                 lambda r: FoldedCost(
                     r[0], tuple((e, r[1][e].busy if e in r[1] else 0.0) for e in Engine), r[3]
