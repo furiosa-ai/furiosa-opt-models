@@ -50,7 +50,26 @@ pub(super) fn forward(
     requests: Vec<PyRef<'_, Request>>,
     adapters: Vec<Option<PyRef<'_, Adapter>>>,
 ) -> Result<HbmTensor, Error> {
-    let context = &weights.context;
+    forward_raw(
+        py,
+        model,
+        &weights.inner,
+        &weights.context,
+        cache,
+        requests,
+        adapters,
+    )
+}
+
+pub(super) fn forward_raw(
+    py: Python<'_>,
+    model: &decoder::Decoder,
+    weights: &furiosa_opt_engine::Weights,
+    context: &Shared,
+    cache: &Cache,
+    requests: Vec<PyRef<'_, Request>>,
+    adapters: Vec<Option<PyRef<'_, Adapter>>>,
+) -> Result<HbmTensor, Error> {
     if !Arc::ptr_eq(&cache.context, context) {
         return Err(PyValueError::new_err("the cache lies on another device").into());
     }
@@ -68,13 +87,14 @@ pub(super) fn forward(
     let rows = py.detach(|| {
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward(device, &weights.inner, &cache.inner, &requests, &adapters))
+        runtime.block_on(model.forward(device, weights, &cache.inner, &requests, &adapters))
     })?;
     Ok(HbmTensor {
         buffer: rows.buffer,
         shape: rows.shape,
         dtype: rows.dtype,
         context: context.clone(),
+        opaque: rows.opaque,
     })
 }
 

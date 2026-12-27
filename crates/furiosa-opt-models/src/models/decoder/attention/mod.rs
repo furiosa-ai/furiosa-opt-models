@@ -45,6 +45,7 @@ pub mod mixtral;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
+pub mod qwen3_tts;
 
 /// A published size of an attention decoder: its axes and the config values its type fixes.
 pub trait Geometry {
@@ -165,8 +166,9 @@ where
         context.checkpoint(from, |cx| {
             let (spectrum, trained) = match Layer::NAME {
                 None => {
-                    let spectrum: Spectrum = config::parse(from.config()).map_err(refusal)?;
-                    let trained: Trained = config::parse(from.config()).map_err(refusal)?;
+                    // The scope's config: a conditional model's text model reads its own.
+                    let (spectrum, document) = scoped_spectrum(cx, from)?;
+                    let trained: Trained = config::parse(document).map_err(refusal)?;
                     (spectrum, trained.max_position_embeddings)
                 }
                 Some(layer) => {
@@ -202,7 +204,9 @@ impl<'a, Head: AxisName, Position: AxisName> Load<&'a Checkpoint>
 {
     fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
-            let spectrum: Spectrum = config::parse(from.config()).map_err(refusal)?;
+            // Conditional models such as Qwen3-ASR and Qwen3-TTS nest the decoder's config under
+            // `text_config` and `talker_config`; use the scope the model loader entered.
+            let (spectrum, _) = scoped_spectrum(cx, from)?;
             let frequencies = spectrum.bind::<Head, Head>().map_err(refusal)?;
             Load::load(cx, &frequencies)
         })
@@ -2572,6 +2576,47 @@ fn refusal(error: io::Error) -> LoadError {
     match error.kind() {
         io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
         _ => LoadError::InvalidData { name, reason },
+    }
+}
+
+/// The rotary spectrum and document at the config scope the current model entered.
+fn scoped_spectrum<'a>(
+    context: &mut load::Context<'_>,
+    source: &'a Checkpoint,
+) -> Result<(Spectrum, &'a serde_json::Value), LoadError> {
+    let document = context.scoped_config(source)?;
+    let spectrum = config::parse(document).map_err(refusal)?;
+    Ok((spectrum, document))
+}
+
+#[cfg(test)]
+mod scoped_rotary_config_tests {
+    use super::scoped_spectrum;
+    use crate::load::{Checkpoint, Context};
+    use serde_json::json;
+
+    #[test]
+    fn reads_a_nested_model_config_for_rotary_tables() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = Checkpoint::new(
+            directory.path(),
+            Some(json!({
+                "text_config": {
+                    "max_position_embeddings": 4096,
+                    "rope_parameters": {"rope_theta": 1_000_000, "rope_type": "default"}
+                }
+            })),
+        )
+        .unwrap();
+        let mut context = Context::new(None);
+        let (spectrum, _) = context
+            .config("text_config", |cx| {
+                cx.field("rotary_emb", "rotary_emb", |cx| {
+                    scoped_spectrum(cx, &source)
+                })
+            })
+            .unwrap();
+        assert_eq!(f64::from(spectrum.theta().get()), 1_000_000.0);
     }
 }
 

@@ -799,6 +799,7 @@ pub(super) struct HbmTensor {
     pub(super) shape: Vec<usize>,
     pub(super) dtype: Dtype,
     pub(super) context: Shared,
+    pub(super) opaque: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 #[gen_stub_pymethods]
@@ -823,6 +824,7 @@ impl HbmTensor {
             shape,
             dtype: dtype.0,
             context: buffer.context.clone(),
+            opaque: None,
         })
     }
 
@@ -909,6 +911,7 @@ impl HbmTensor {
             shape,
             dtype: self.dtype,
             context: self.context.clone(),
+            opaque: self.opaque.clone(),
         })
     }
 }

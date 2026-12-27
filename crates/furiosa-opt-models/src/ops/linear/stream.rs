@@ -39,7 +39,15 @@ pub(crate) struct Contraction<Hidden>(PhantomData<Hidden>);
 impl<Hidden: AxisName> AxisName for Contraction<Hidden> {
     const NAME: Ident = Ident::new("Contraction");
 
-    const SIZE: usize = vocabulary::chunk(Hidden::SIZE);
+    const SIZE: usize = {
+        let preferred = vocabulary::chunk(Hidden::SIZE);
+        let step = 2 * <crate::tensor::mapping::Packet<bf16> as AxisName>::SIZE;
+        if Hidden::SIZE.is_multiple_of(step) && preferred < step {
+            step
+        } else {
+            preferred
+        }
+    };
 }
 
 type Chunk<Hidden> = Symbol<Contraction<Hidden>>;

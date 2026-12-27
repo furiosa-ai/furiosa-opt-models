@@ -10,6 +10,7 @@ def register() -> None:
 
     import torch
     from fastapi.encoders import ENCODERS_BY_TYPE
+    from fastapi.responses import Response
     from sglang.srt.configs.linear_attn_model_registry import (
         LinearAttnModelSpec,
         register_linear_attn_model,
@@ -18,6 +19,7 @@ def register() -> None:
         SchedulerWeightUpdaterManager,
     )
     from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import register_stack_strategy
+    from sglang.srt.models.registry import ModelRegistry
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from sglang.srt.server_args import (
         ServerArgs,
@@ -28,6 +30,7 @@ def register() -> None:
     from transformers import AutoConfig
 
     from furiosa_opt_sglang import speculative
+    from furiosa_opt_sglang.configuration import ASRConfig, TTSConfig
     from furiosa_opt_sglang.encoder import (
         allow_encoder_disaggregation,
         load_encoder_model,
@@ -39,6 +42,11 @@ def register() -> None:
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
     from furiosa_opt_sglang.request import render, validate_request
     from furiosa_opt_sglang.residency import Adapter
+    from furiosa_opt_sglang.serving import (
+        initialize_speech_tokenizer,
+        respond_to_speech_health,
+        speech,
+    )
     from furiosa_opt_sglang.speculative.standalone import pinned
     from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
@@ -77,6 +85,25 @@ def register() -> None:
     # Transformers and SGLang leave their registries' entry parameters untyped.
     configure = cast("Callable[..., None]", AutoConfig.register)
     install = cast("Callable[..., None]", HookRegistry.register)
+    for config in (ASRConfig, TTSConfig):
+        configure(config.model_type, config, exist_ok=True)
+
+    # ModelConfig needs a registry entry, while the replacement worker loads this architecture
+    # directly with the engine and never instantiates SGLang's marker module.
+    ModelRegistry.register("furiosa_opt_sglang.models", overwrite=True)
+    # SGLang has no speech-generation route; its TokenizerManager remains the request transport.
+    from sglang.srt.entrypoints import http_server
+
+    if not any(
+        getattr(route, "path", None) == "/v1/audio/speech" for route in http_server.app.routes
+    ):
+        http_server.app.add_api_route(
+            "/v1/audio/speech",
+            speech,
+            methods=["POST"],
+            response_class=Response,
+            name="openai_v1_audio_speech",
+        )
 
     # SGLang schedules a recurrent model's cache only for configurations it knows as linear
     # attention.
@@ -144,6 +171,18 @@ def register() -> None:
             "sglang.srt.managers.tokenizer_manager.TokenizerManager._validate_one_request",
             HookType.BEFORE,
             validate_request,
+        ),
+        # TTS reference audio is prepared by the speech worker; scheduling uses its tokenizer.
+        (
+            "sglang.srt.managers.tokenizer_manager.TokenizerManager.init_tokenizer_and_processor",
+            HookType.AROUND,
+            initialize_speech_tokenizer,
+        ),
+        # A TTS health probe has no reference voice; require a live scheduler heartbeat instead.
+        (
+            "sglang.srt.managers.scheduler.Scheduler.process_input_requests",
+            HookType.BEFORE,
+            respond_to_speech_health,
         ),
         # A rerank query and document render through the checkpoint's chat template.
         (

@@ -70,6 +70,8 @@ def options(
                 f"names the checkpoint's own method in config.json, which declares {method!r}",
             )
     loads: Options = {"chips": tensor}
+    if "Qwen3TTSForConditionalGeneration" in (hf_config.architectures or []):
+        loads["architecture"] = "Qwen3TTSTalkerForConditionalGeneration"
     if (cache_dtype := CACHE_DTYPES[dtype]) is not None:
         loads["kv_cache"] = cache_dtype
     if deterministic:
@@ -157,6 +159,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     settings, features = get_model(), get_exec().features
     # SGLang's namespace bags and model overrides do not preserve their field types.
     revision = cast("str | None", settings.revision)
+    hf_config = cast("PretrainedConfig", model_config.hf_config)
     # The platform admitted only cache dtypes it spells for the engine.
     dtype = cast("CacheDtype", settings.kv_cache_dtype)
     # Verifying drafts takes an ordinary step's tiling only from a batch-invariant load.
@@ -196,7 +199,10 @@ def bind(model_config: ModelConfig, first: int) -> Model:
             raise NotImplementedError(
                 "SGLang pools hidden rows, which the calls of a causal model do not return"
             )
-        case engine.Decoder(output=engine.decoder.Output.SCORES) if model_config.is_generation:
+        case engine.Decoder(output=engine.decoder.Output.SCORES) if (
+            model_config.is_generation
+            and model.architecture != "Qwen3TTSTalkerForConditionalGeneration"
+        ):
             raise NotImplementedError("a sequence score head requires SGLang's embedding runner")
         case _:
             pass
@@ -204,7 +210,15 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     # Only the memory saver releases the weights, so only it keeps the backup they resume from.
     backup = cast("bool", features.enable_memory_saver and features.enable_weights_cpu_backup)
     try:
-        decoder = Decoder.load(model, checkpoint, device, model_config.vocab_size, backup=backup)
+        architectures = cast("list[str]", hf_config.architectures or [])
+        decoder = Decoder.load(
+            model,
+            checkpoint,
+            device,
+            model_config.vocab_size,
+            backup=backup,
+            media="Qwen3ASRForConditionalGeneration" in architectures,
+        )
     except NotImplementedError as error:
         raise Refused("model_path", str(error)) from None
     return text(decoder)

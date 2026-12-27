@@ -1,5 +1,6 @@
-"""vLLM-Omni platform with host framework tensors and model calls through the engine."""
+"""vLLM-Omni platform for Qwen3-TTS worker stages and engine model calls."""
 
+import os
 from typing import final
 
 import psutil
@@ -10,10 +11,31 @@ from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
 
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
+os.environ.setdefault("VLLM_OMNI_EVENT_DRIVEN_ORCH", "1")
+
 
 @final
 class Platform(OmniPlatform, CpuPlatform):
     _omni_enum = OmniPlatformEnum.OOT
+    # A stage's `devices` name the chips its worker opens, as the vLLM platform's do.
+    device_control_env_var: str = "FURIOSA_VISIBLE_CHIPS"
+
+    @classmethod
+    @override
+    def get_omni_ar_worker_cls(cls) -> str:
+        # Omni builds worker configs in subprocesses, while its API input processor uses vLLM's
+        # platform here. This worker draws from scores on the host, so publish that capability
+        # when it is selected, before the API validates its sampling parameters.
+        FuriosaPlatform.host_sampled = True
+        from furiosa_opt_vllm.omni.speech import register
+
+        register()
+        return "furiosa_opt_vllm.omni.talker.Worker"
+
+    @classmethod
+    @override
+    def get_omni_generation_worker_cls(cls) -> str:
+        return "furiosa_opt_vllm.omni.code2wav.Worker"
 
     @classmethod
     @override

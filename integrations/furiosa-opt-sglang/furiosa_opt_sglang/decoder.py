@@ -60,6 +60,8 @@ class Decoder:
     vocabulary: int
     pool: engine.decoder.Pool
     layers: range
+    media: engine.Encoder | None = None
+    media_weights: engine.Weights | None = None
 
     @classmethod
     def load(
@@ -70,6 +72,7 @@ class Decoder:
         vocabulary: int,
         *,
         backup: bool = False,
+        media: bool = False,
     ) -> Decoder:
         """`checkpoint` loaded for `model` onto `device`, whose token IDs lie below `vocabulary`;
         with `backup`, loaded from a copy of its tensors in host memory, which the decoder keeps.
@@ -90,13 +93,32 @@ class Decoder:
                 raise NotImplementedError("the plugin pages only one full-history attention group")
         mapped = checkpoint.mapped()
         copy = mapped.read() if backup else None
-        weights = model.load(mapped if copy is None else copy, device)
-        return cls(model, weights, copy, checkpoint, device, vocabulary, pool, group.layers)
+        source = mapped if copy is None else copy
+        weights = model.load(source, device)
+        media_pair = encoder(source, device, chips=model.chips) if media else None
+        media_enc, media_weights = media_pair if media_pair is not None else (None, None)
+        return cls(
+            model,
+            weights,
+            copy,
+            checkpoint,
+            device,
+            vocabulary,
+            pool,
+            group.layers,
+            media_enc,
+            media_weights,
+        )
 
     def loaded(self, checkpoint: engine.Checkpoint) -> Decoder:
         """This decoder with the weights of `checkpoint` loaded onto its device: the line of its
         first load, whose cache format it keeps."""
-        return replace(self, weights=self.model.load(checkpoint, self.device))
+        media_weights = self.media.load(checkpoint, self.device) if self.media is not None else None
+        return replace(
+            self,
+            weights=self.model.load(checkpoint, self.device),
+            media_weights=media_weights,
+        )
 
     @property
     def rows(self) -> int:
@@ -116,3 +138,16 @@ class Decoder:
         return cache_blocks_for_memory(
             memory, *(decoder.model.cache for decoder in (self, *others))
         )
+
+
+def encoder(
+    checkpoint: engine.Checkpoint, device: engine.Device, *, chips: int = 1
+) -> tuple[engine.Encoder, engine.Weights] | None:
+    """The checkpoint's media encoder and weights, or None when its architecture has none."""
+    try:
+        media = engine.Encoder(checkpoint, chips=chips)
+    except NotImplementedError as error:
+        if "holds no media encoder" in str(error):
+            return None
+        raise
+    return media, media.load(checkpoint, device)

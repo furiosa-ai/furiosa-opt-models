@@ -84,7 +84,7 @@ def release(runner: Runner, tags: Collection[str], copy: engine.Checkpoint | Non
                 if draft is not None:
                     kept = draft.decoder.copy if copy is not None else None
                     draft.decoder = replace(draft.decoder, weights=None, copy=kept)
-                runner.model = replace(served, weights=None, copy=None)
+                runner.model = replace(served, weights=None, media_weights=None, copy=None)
                 runner.asleep[tag] = Weights(copy)
             case "kv_cache":
                 if runner.cache is None:
@@ -107,7 +107,14 @@ def wake_up(runner: Runner, tags: Collection[str] | None) -> None:
                 released = decoder(runner)
                 copy = released.checkpoint.mapped().read() if copy is None else copy
                 weights = released.model.load(copy, released.device)
-                restored = replace(released, weights=weights, copy=copy)
+                media_weights = (
+                    released.media.load(copy, released.device)
+                    if released.media is not None
+                    else None
+                )
+                restored = replace(
+                    released, weights=weights, media_weights=media_weights, copy=copy
+                )
                 if (draft := drafter(runner)) is not None:
                     source = draft.decoder.copy
                     source = draft.decoder.checkpoint.mapped().read() if source is None else source

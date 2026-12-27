@@ -11,7 +11,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import decoder, encoder, minimax_h3
+from . import decoder, encoder, minimax_h3, qwen3_tts
 
 __all__ = [
     "Checkpoint",
@@ -24,10 +24,12 @@ __all__ = [
     "HostTensor",
     "Placement",
     "Transfer",
+    "Vocoder",
     "Weights",
     "decoder",
     "encoder",
     "minimax_h3",
+    "qwen3_tts",
 ]
 
 @typing.final
@@ -548,6 +550,65 @@ class Transfer:
 
         Raises:
             RuntimeError: The copy failed.
+        """
+
+@typing.final
+class Vocoder:
+    r"""
+    A stateless speech decoder executable selected from a checkpoint's config: `load` for HBM
+    `Weights`, and `decode` turning codec frames into 24 kHz FP32 waveform samples.
+    """
+    @property
+    def architecture(self) -> builtins.str: ...
+    @property
+    def size(self) -> builtins.str: ...
+    @property
+    def precision(self) -> builtins.str: ...
+    @property
+    def chips(self) -> builtins.int: ...
+    @property
+    def groups(self) -> builtins.int:
+        r"""
+        The codebooks of a frame.
+        """
+    @property
+    def entries(self) -> builtins.int:
+        r"""
+        The entries of each codebook.
+        """
+    @property
+    def samples(self) -> builtins.int:
+        r"""
+        The samples a frame decodes into.
+        """
+    @property
+    def rate(self) -> builtins.int:
+        r"""
+        The samples a second holds.
+        """
+    def __new__(
+        cls,
+        checkpoint: Checkpoint,
+        *,
+        chips: builtins.int | None = None,
+        architecture: builtins.str | None = None,
+    ) -> Vocoder:
+        r"""
+        Select and validate a speech decoder implementation from `checkpoint`'s config and options,
+        reading no weights and opening no device.
+        """
+    def load(self, checkpoint: Checkpoint, device: Device) -> Weights:
+        r"""
+        Load this vocoder's weights strictly from `checkpoint` into HBM of `device`.
+        """
+    def decode(
+        self,
+        weights: Weights,
+        codes: collections.abc.Sequence[collections.abc.Sequence[int]],
+    ) -> numpy.typing.NDArray[numpy.float32]:
+        r"""
+        The samples of `codes`, one row of `groups` codebook entries a frame, as FP32 at `rate`:
+        `samples` a frame, returned on the host once the device decoded them.
         """
 
 @typing.final

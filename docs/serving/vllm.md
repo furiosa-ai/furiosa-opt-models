@@ -3,7 +3,7 @@
 {# Select the pinned Qwen3 reranker classification row for this command. #}
 {% set score_head = inventory.models | selectattr("doc", "equalto", "qwen3-reranker") | selectattr("task", "equalto", "classification") | first %}
 This page lists the vLLM options the plugin overrides or checks; other options keep vLLM's behavior.
-For vLLM-Omni diffusion support, see [Diffusion serving](diffusion.md).
+For vLLM-Omni diffusion support, see [Diffusion serving](diffusion.md); for Qwen3-ASR and Qwen3-TTS routes, see [Qwen3-ASR and Qwen3-TTS](qwen3-speech.md).
 [Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
 
 ## Gemma 4 encoder-only producer

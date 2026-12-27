@@ -1,7 +1,7 @@
 """Unsupported serving features stop configuration or loading before device execution."""
 
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import pytest
 from integrations.conftest import INVENTORY
@@ -12,9 +12,68 @@ from vllm.engine.arg_utils import EngineArgs
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.admission import Refused
+from furiosa_opt_vllm.decoder import encoder
 
 MODEL: Final = "Qwen/Qwen3-0.6B"
 NO_ADAPTER: Final = "adapters: unsupported, the Qwen3ForCausalLM {} implementation takes no adapter"
+
+
+def test_decoder_without_a_media_encoder_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _raise(_checkpoint: object, **_kwargs: object) -> None:
+        raise NotImplementedError(
+            "encoder: unsupported, this architecture holds no media encoder that loads alone"
+        )
+
+    monkeypatch.setattr(engine, "Encoder", _raise)
+    assert (
+        encoder(
+            cast(engine.Checkpoint, object()),
+            cast(engine.Device, object()),
+        )
+        is None
+    )
+
+
+def test_invalid_encoder_configuration_value_error_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = ValueError(
+        "Qwen3ForCausalLM: no implementation serves the checkpoint: "
+        "encoder: unsupported, a decoder holds no media encoder that loads alone; "
+        "config: invalid, rope_theta is missing"
+    )
+
+    def _raise(_checkpoint: object, **_kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(engine, "Encoder", _raise)
+    with pytest.raises(ValueError) as raised:
+        encoder(
+            cast(engine.Checkpoint, object()),
+            cast(engine.Device, object()),
+        )
+
+    assert raised.value is error
+
+
+def test_other_unsupported_encoder_value_error_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = NotImplementedError("the encoder configuration is unsupported")
+
+    def _raise(_checkpoint: object, **_kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(engine, "Encoder", _raise)
+    with pytest.raises(NotImplementedError) as raised:
+        encoder(
+            cast(engine.Checkpoint, object()),
+            cast(engine.Device, object()),
+        )
+
+    assert raised.value is error
 
 
 @pytest.mark.usefixtures("platform_env")

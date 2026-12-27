@@ -33,6 +33,8 @@ pub mod inventory;
 pub mod load;
 pub mod registry;
 pub mod residency;
+pub mod speech;
+pub mod vision_language;
 
 pub use decoder::Decoder;
 pub use encoder::Encoder;
@@ -41,4 +43,5 @@ pub use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
 pub use furiosa_opt_models::ops::attention::full::paged::Tiling;
 pub use furiosa_opt_models::tensor::memory::Hbm;
 pub use load::Quantization;
+pub use speech::Vocoder;
 pub use weights::Weights;
