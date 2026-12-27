@@ -502,12 +502,11 @@ mod tests {
     use crate::Error;
     use crate::checkpoint::{Checkpoint, Load};
     use crate::tensor::{Source, TensorMeta};
-    use furiosa_opt_kernels::ops::attention::full::head::Replicated;
     use furiosa_opt_std::prelude::*;
     use serde_json::json;
 
     axes![Head = 4];
-    type Leaf = Source<bf16, m![1], Replicated<Head>>;
+    type Leaf = Source<bf16, m![1], m![Head]>;
 
     /// The headers of a folder whose one file holds the header of `weight` and no values.
     fn headers(dtype: &str, shape: &[usize], bytes: usize) -> Checkpoint<TensorMeta> {

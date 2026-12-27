@@ -371,8 +371,9 @@ assert classifier.architecture == 'Qwen3ForSequenceClassification'
 base = Decoder.open(Checkpoint('.', {**qwen3, 'architectures': ['Qwen3Model']}))
 assert base.architecture == 'Qwen3Model'
 assert (base.num_labels, model.num_labels, Decoder.open(scorer).num_labels) == (None, None, 2)
-for root in (base, model, causal, classifier):
+for root in (base, model, causal):
     assert root.adapters is not None, root.architecture
+assert classifier.adapters is None
 try:
     Classifier.open(checkpoint)
 except NotImplementedError:
