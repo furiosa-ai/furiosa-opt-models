@@ -9,7 +9,8 @@ from typing import NamedTuple
 
 from ...ir.plan import Kind, Layout
 from ...ir.work import MemorySpace as Mem
-from ...optimization.csp.joint_modulo import Alternative, Joint, Launch, Task
+from ...optimization.csp.joint_modulo import Alternative, Joint, Task
+from ...optimization.csp.launch import Launch
 from .legality import Placement
 from .period import Scheduled, cycle_of, dependencies
 from .pipeline import Pipeline
@@ -106,8 +107,8 @@ class Frontier:
                         fixed,
                         tuple(int(v * repeat * demand.outer * 1e6) for v in service),
                         sum(s.ps for s in row.commands) if op.phase == "before" else 0,
-                        sum(s.ps - 1 for s in row.commands) if op.phase == "after" else 0,
-                        len(row.commands),
+                        sum(s.ps for s in row.commands) if op.phase == "after" else 0,
+                        (sum(s.lower for s in row.commands), sum(s.upper for s in row.commands)),
                     )
                 )
             owned.update(op.inputs)

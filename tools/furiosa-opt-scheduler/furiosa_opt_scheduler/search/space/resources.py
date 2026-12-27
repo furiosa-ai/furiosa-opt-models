@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from ...cost.duration import duration
 from ...cost.fabric_profile import BIT_SWITCH, BIT_VE, ENG_BIT, ItemProfile
@@ -79,6 +79,7 @@ class Service:
     locks: int
     ps: int
     lower: int
+    upper: int
 
     @classmethod
     def of(cls, item: work.Item, machine: Machine) -> Service:
@@ -90,6 +91,7 @@ class Service:
             locks,
             max(1, round(time.midpoint.microseconds * 1e6)),
             int(time.lower.microseconds * 1e6),
+            int(time.upper.microseconds * 1e6),
         )
 
 
@@ -120,7 +122,7 @@ class Demand:
     services: dict[tuple[work.Item, ...], tuple[float, ...]]
     trips: int
     outer: int
-    boundary: str | None = None
+    boundary: Literal["Drain", "Pipeline"] | None = None
 
     def bound(self, groups: Sequence[tuple[Candidate, ...]]) -> int:
         totals = [0.0] * (len(work.Engine) + 2)
