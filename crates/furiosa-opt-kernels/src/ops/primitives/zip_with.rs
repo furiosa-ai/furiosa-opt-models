@@ -134,7 +134,7 @@ where
 }
 
 /// What a pass does between the packets `R` of two streams of `As` and the stream of `D` it commits.
-pub trait Joins<const T: Tu, Chip: M, Cluster: M, Slice: M, R: Rounds, D: VeScalar, Held> {
+pub(crate) trait Joins<const T: Tu, Chip: M, Cluster: M, Slice: M, R: Rounds, D: VeScalar, Held> {
     type As: VeScalar;
 
     fn join<'l>(

@@ -16,6 +16,7 @@ Parameters belong to a module, and each call supplies operands and writable stat
 src/
   lib.rs          Crate root; exports Module
   module.rs       Module<Args> trait
+  tensor/         Axes, mappings, storage and quantized layouts
   ops/            Numerical operations
     primitives/   The six device commands an operation is written in
     functional/   Operations over them, such as attention

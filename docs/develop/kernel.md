@@ -9,7 +9,7 @@ Kernels are written in the Virtual ISA (VISA) of the [furiosa-opt SDK](https://g
 Leaf operations live in `crates/furiosa-opt-kernels/src/ops/functional/`, over the primitives beside it in
 `ops/primitives/`.
 They are the only modules that touch hardware ([Kinds of module](compose.md#kinds-of-module)).
-[`ops/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/mod.rs) declares the modules in groups, such as elementwise functions, or attention and sequence mixing.
+[`ops/functional/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/functional/mod.rs) declares the modules in groups, such as elementwise functions, or attention and sequence mixing.
 Declare a new file in its group with `pub mod <name>;`.
 
 An operation computes one mathematical function, such as a linear, a softmax or an add.

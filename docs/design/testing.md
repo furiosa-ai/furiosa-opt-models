@@ -18,7 +18,7 @@ Listed by how much each removes.
 
 | Tool | Example |
 | --- | --- |
-| Axis-typed shapes | `geometry::Hidden<const N: usize>` in [`ops/attention/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/attention/mod.rs) |
+| Axis-typed shapes | `geometry::Hidden<const N: usize>` in [`ops/functional/attention/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/functional/attention/mod.rs) |
 | Const assert | `Live::groups` in [`tensor/live.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) |
 | Phantom types | `Rows<D, Row>` in [`model/decoder/batch/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/batch/mod.rs) |
 | Newtypes, enums | `Keep` in [`model/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/mod.rs) |
@@ -61,7 +61,7 @@ Test each property at the lowest surface where a caller observes it, named for t
 
 | Contract | Surface |
 | --- | --- |
-| Device kernel | `launch` on a real device, in [`ops/pointwise/add.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/pointwise/add.rs) |
+| Device kernel | `launch` on a real device, in [`ops/functional/pointwise/add.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/functional/pointwise/add.rs) |
 | vLLM behavior | `LLM.generate`, in [`test_generation.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/tests/npu/test_generation.py) |
 | SGLang behavior | HTTP endpoints, in [`test_server.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/tests/npu/test_server.py) |
 | Parallelism limits | Startup, in [`test_parallelism_config.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/tests/cpu/test_parallelism_config.py) |

@@ -57,7 +57,7 @@ pub trait Order {
 }
 
 /// The packets a fetch of `In` takes for an [`Order`].
-pub trait Fetching<In>: Order {
+pub(crate) trait Fetching<In>: Order {
     type FetchTime: M;
     type Fetch: M;
 }
@@ -222,7 +222,7 @@ impl<F, Operands, As: VeScalar> Eights<F, Operands, As> {
 
 /// What a pass does between its fetch and its commit: from a stream of `As` to one of `D`, with the
 /// operands `Held` of the call.
-pub trait Stages<const T: Tu, Chip: M, Cluster: M, Slice: M, O: Order, D: VeScalar, Held> {
+pub(crate) trait Stages<const T: Tu, Chip: M, Cluster: M, Slice: M, O: Order, D: VeScalar, Held> {
     type As: VeScalar;
 
     fn run<'l>(
@@ -440,7 +440,7 @@ where
 
 /// The arguments of a primitive, in the shape of what it reads. They come alone, with the part of a
 /// tensor that takes the result, or with the number of rows of that part to write too.
-pub trait Call<Shape> {
+pub(crate) trait Call<Shape> {
     type Inputs;
     type Sink;
 

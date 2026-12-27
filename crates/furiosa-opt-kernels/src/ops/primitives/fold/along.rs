@@ -178,7 +178,7 @@ where
 }
 
 /// How far a fold reaches: from what each of `Slice` folded to what each of `To` holds.
-pub trait Reaches<const BY: Monoid, D: VeScalar, Slice: M, To: M, Last: stage::Stage> {
+pub(crate) trait Reaches<const BY: Monoid, D: VeScalar, Slice: M, To: M, Last: stage::Stage> {
     fn reach<'l, const T: Tu, Chip: M, Cluster: M, Rows: M, Packet: M, Stashed: StashState>(
         stream: Eight<'l, T, Last, Chip, Cluster, Slice, Rows, Packet, D, Stashed>,
     ) -> VectorFinalTensor<'l, T, D, Chip, Cluster, To, Rows, Packet>;
@@ -207,7 +207,7 @@ where
 }
 
 /// What a destination of `D` keeps of the `Packet` that every row of a fold leaves.
-pub trait Keeps<D: Stored, Packet: M> {
+pub(crate) trait Keeps<D: Stored, Packet: M> {
     fn keep<'s, const T: Tu, Chip: M, Cluster: M, Slice: M, Rows: M, Elem: M, S>(
         stream: VectorFinalTensor<'s, T, D::Lane, Chip, Cluster, Slice, Rows, Packet>,
         sink: S,
