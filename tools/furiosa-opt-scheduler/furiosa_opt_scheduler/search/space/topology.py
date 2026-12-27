@@ -25,6 +25,15 @@ class Region:
     identifiers: frozenset[str]
     layers: Repetition | None
 
+    @staticmethod
+    def members(order: Order, axis: str, updates: dict[str, str]) -> set[str]:
+        state = updates.keys() | set(updates.values())
+        return {
+            o.id
+            for o in order
+            if state.intersection((*o.inputs, *o.outputs)) or axis in o.reduce_axes
+        }
+
     @classmethod
     def cut(cls, graph: Graph, order: Order, limits: Limits, point: Factors) -> Region | None:
         source = graph.bind(point)
@@ -43,12 +52,7 @@ class Region:
         )
         carries: dict[str, dict[str, str]] = {}
         for axis, updates in graph.carries.items():
-            state = updates.keys() | set(updates.values())
-            members = {
-                o.id
-                for o in source.ops
-                if state.intersection((*o.inputs, *o.outputs)) or axis in o.reduce_axes
-            }
+            members = cls.members(source.ops, axis, updates)
             if names & members:
                 if not members <= names or carries:
                     return None

@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from math import ceil, prod
 
 from ..cost.logical import Floor
-from ..ir.graph import Graph
+from ..ir.graph import Graph, Order
 from ..ir.plan import Decided, Factors, Kind, Partition, Plan, Tensor, Undecided
 from ..ir.work import MemorySpace as Mem
 from ..machine import Machine
@@ -16,9 +16,21 @@ from .space.sequence import Binding, Frontier
 from .space.tiles import Block, blocks
 from .space.topology import Region
 
-__all__ = ["synthesize", "Memo"]
+__all__ = ["synthesize", "Memo", "cuts"]
 Key = tuple[str, ...]
 Memo = dict[tuple[Key, str, tuple[int, ...], int], Block | int]
+
+
+def cuts(graph: Graph, order: Order) -> list[frozenset[str]]:
+    writer = {n: o.id for o in order for n in o.outputs}
+    states: set[frozenset[str]] = {frozenset()}
+    for op in order:
+        deps = {writer[n] for n in op.inputs if n in writer}
+        states.update([s | {op.id} for s in states if deps <= s])
+    for axis, updates in graph.carries.items():
+        group = Region.members(order, axis, updates)
+        states = {s for s in states if not s & group or group <= s}
+    return sorted(states, key=lambda s: (len(s), sorted(s)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,15 +145,9 @@ class Search:
             if region and (block := self.price(region, incumbent)):
                 return [block]
             return []
-        writer = {n: o.id for o in source.ops for n in o.outputs}
-        deps = {o.id: {writer[n] for n in o.inputs if n in writer} for o in source.ops}
-        empty: frozenset[str] = frozenset()
-        cuts = {empty}
-        for op in source.ops:
-            cuts.update([s | {op.id} for s in cuts if deps[op.id] <= s])
-        full = frozenset(deps)
-        ordered = sorted(cuts, key=lambda s: (len(s), sorted(s)))
-        future = {s: {n for o in source.ops if o.id not in s for n in o.inputs} for s in cuts}
+        ordered = cuts(self.graph, source.ops)
+        empty, full = ordered[0], ordered[-1]
+        future = {s: {n for o in source.ops if o.id not in s for n in o.inputs} for s in ordered}
         tensors = {t.id: t for t in source.tensors}
 
         def compulsory(done: frozenset[str]) -> int:
@@ -153,9 +159,9 @@ class Search:
             array = floor.array_us * (1 + 1 / (1 - clock)) / 2
             return int(max(floor.hbm_us, array + floor.vector_us) * 1e6)
 
-        lower = {s: compulsory(s) for s in cuts}
+        lower = {s: compulsory(s) for s in ordered}
         states: dict[frozenset[str], dict[frozenset[tuple[str, Binding]], list[Block]]] = {
-            s: {} for s in cuts
+            s: {} for s in ordered
         }
         states[empty][frozenset()] = []
         for start in ordered:
@@ -164,10 +170,6 @@ class Search:
                 prefix = sum(b.cost for b in path)
                 for end in reversed(ordered):
                     if not start < end:
-                        continue
-                    members = tuple(o for o in source.ops if o.id in end - start)
-                    region = Region.cut(self.graph, members, self.limits, self.point)
-                    if not region:
                         continue
                     budget = incumbent - prefix - lower[end]
                     if (
@@ -179,6 +181,14 @@ class Search:
                             budget,
                             min(sum(b.cost for b in p) for p in states[end].values()) - prefix,
                         )
+                    names = end - start
+                    members = tuple(o for o in source.ops if o.id in names)
+                    if int(Floor.of(source.model_copy(update={"ops": members})).us * 1e6) >= budget:
+                        self.frontier.counts["cut_bound"] += 1
+                        continue
+                    region = Region.cut(self.graph, members, self.limits, self.point)
+                    if not region:
+                        continue
                     if int(Floor.of(region.plan).us * 1e6) >= budget:
                         self.frontier.counts["cut_bound"] += 1
                         continue

@@ -5,6 +5,7 @@ from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.optimization.csp.joint_modulo import Alternative, Joint, Launch, Task
 from furiosa_opt_scheduler.search.space.legality import Limits
 from furiosa_opt_scheduler.search.space.topology import Region
+from furiosa_opt_scheduler.search.synthesis import cuts
 
 
 def test_finite_launch() -> None:
@@ -74,3 +75,14 @@ def test_score_precision() -> None:
     types = {t.id: t.dtype for t in graph.bind({}).tensors}
     assert types["scores"].value == "f32"
     assert types["Attention_weights"].value == "bf16"
+
+
+def test_indivisible_fold() -> None:
+    """No intermediate cut can split the operations sharing a carried reduction."""
+    graph = Graph.model_validate_json(Path(__file__).with_name("attention.json").read_bytes())
+    order = graph.bind({}).ops
+    assert cuts(graph, order) == [
+        frozenset(),
+        frozenset({order[0].id}),
+        frozenset(op.id for op in order),
+    ]
