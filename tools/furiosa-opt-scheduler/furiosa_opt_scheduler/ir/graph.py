@@ -49,7 +49,7 @@ class ZipWith(Vector):
 
 class Contramap(Operation):
     kind: Literal["Contramap"]
-    mapping: Literal["View", "Transfer", "Gather", "Transpose", "Window"]
+    mapping: Literal["View", "Transfer", "Transpose", "Window"]
     windows: dict[Name, Name] = Field(default_factory=dict)
     offsets: dict[Name, int] = Field(default_factory=dict)
 
@@ -65,6 +65,7 @@ class Fold(Vector):
 
 class FlatMap(Operation):
     kind: Literal["FlatMap"]
+    mapping: Literal["Route", "Gather"] = "Route"
     inputs: tuple[Name, ...] = Field(min_length=2)
 
 
@@ -173,20 +174,15 @@ class Graph(StrictModel):
                         raise PlanError("contraction requires additive reduction")
                 case Contramap():
                     offsets = node.offsets
-                    kind = {
-                        "View": Kind.VIEW,
-                        "Transfer": Kind.TRANSFER,
-                        "Gather": Kind.GATHER,
-                        "Transpose": Kind.TRANSPOSE,
-                        "Window": Kind.ROUTE,
-                    }[node.mapping]
+                    kind = Kind.ROUTE if node.mapping == "Window" else Kind(node.mapping)
                     if (node.mapping == "Window") != bool(node.windows):
                         raise PlanError("window mapping requires storage and view")
-                    arity = 2 if node.mapping == "Gather" else 1
-                    if not node.windows and len(node.inputs) != arity:
+                    if not node.windows and len(node.inputs) != 1:
                         raise PlanError("invalid coordinate mapping arity")
                 case FlatMap():
-                    kind = Kind.ROUTE
+                    kind = Kind(node.mapping)
+                    if kind == Kind.GATHER and len(node.inputs) != 2:
+                        raise PlanError("gather requires a table and indices")
                 case Map() | ZipWith():
                     pass
             stages = node.stages if isinstance(node, Vector) else None

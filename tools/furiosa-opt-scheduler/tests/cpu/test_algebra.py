@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from furiosa_opt_scheduler.cost.fabric import simulate_fluid
 from furiosa_opt_scheduler.ir import work
-from furiosa_opt_scheduler.ir.graph import Graph, Monoid
+from furiosa_opt_scheduler.ir.graph import Contramap, Graph, Monoid
 from furiosa_opt_scheduler.ir.plan import Collective, Method, Plan, Undecided
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.result import Ok
@@ -26,6 +26,15 @@ def test_neutral_element() -> None:
             Monoid.model_validate_json(json.dumps(dict(op=op, identity=identity)))
 
 
+def test_static_mapping() -> None:
+    """Runtime indices cannot enter a static coordinate map."""
+    with pytest.raises(ValidationError):
+        Contramap.model_validate_json(
+            '{"id":"read","kind":"Contramap","mapping":"Gather",'
+            '"inputs":["src","ids"],"outputs":["out"],"dtype":"bf16"}'
+        )
+
+
 def test_runtime_gather() -> None:
     graph = Graph.model_validate_json(
         json.dumps(
@@ -43,7 +52,7 @@ def test_runtime_gather() -> None:
                 "ops": [
                     dict(
                         id="read",
-                        kind="Contramap",
+                        kind="FlatMap",
                         mapping="Gather",
                         inputs=["src", "ids"],
                         outputs=["out"],
