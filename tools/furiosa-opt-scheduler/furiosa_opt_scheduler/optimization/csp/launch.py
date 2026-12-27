@@ -1,0 +1,63 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal, NamedTuple
+
+from ortools.sat.python import cp_model as cp
+
+from .modulo import TICK, enforce_if
+
+if TYPE_CHECKING:
+    from .joint_modulo import Joint
+
+__all__ = ["Launch"]
+
+
+class Launch(NamedTuple):
+    trips: int
+    outer: int = 1
+    boundary: Literal["Drain", "Pipeline"] | None = None
+
+    def objective(self, joint: Joint) -> cp.IntVar:
+        model = joint.master.model
+        boundary = sum(max(a.before + a.after for a, _ in row) for row in joint.rows.values())
+        horizon = (joint.depth + 2 + self.trips) * joint.upper * TICK + boundary
+        ceiling = 2 * horizon * self.outer
+        before = sum(a.before * p for row in joint.rows.values() for a, p in row)
+        alternatives = [pair for row in joint.rows.values() for pair in row]
+        drain = model.new_bool_var("drain")
+        if self.boundary or self.outer == 1:
+            model.add(drain == int(self.boundary == "Drain"))
+        endpoints: list[cp.IntVar] = []
+        for index in range(2):
+            finish = model.new_int_var(0, ceiling, "finish")
+            endpoints.append(finish)
+            ends: dict[str, cp.LinearExpr] = {}
+            for task in joint.tasks:
+                row = joint.rows[task.name]
+                if task.name in joint.starts:
+                    length = sum((a.endpoints[index] if a.endpoints else a.ps) * p for a, p in row)
+                    ends[task.name] = joint.starts[task.name] * TICK + length
+                elif task.tail and any(a.after for a, _ in row):
+                    end = model.new_int_var(0, ceiling, task.name)
+                    duration = sum(
+                        (a.endpoints[index] if a.endpoints else a.after) * p for a, p in row
+                    )
+                    for src in task.tail:
+                        model.add(end >= ends[src] + duration)
+                    ends[task.name] = end
+            period = joint.ii * TICK
+            for end in ends.values():
+                one = before + end + (self.trips - 1) * period
+                enforce_if(model.add(finish >= one * self.outer), drain)
+                full = before + end + (self.trips * self.outer - 1) * period
+                enforce_if(model.add(finish >= full), drain.negated())
+            for group in joint.locks:
+                load = sum(
+                    (a.endpoints[index] if a.endpoints else a.ps) * pick
+                    for a, pick in (alternatives[i] for i in group)
+                )
+                model.add(finish >= before + load * self.trips * self.outer)
+                enforce_if(model.add(finish >= (before + load * self.trips) * self.outer), drain)
+        cost = model.new_int_var(0, ceiling, "midpoint")
+        model.add(2 * cost + 1 >= sum(endpoints))
+        return cost

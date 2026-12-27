@@ -2,7 +2,8 @@ from pathlib import Path
 
 from furiosa_opt_scheduler.ir.graph import Graph
 from furiosa_opt_scheduler.machine import Machine
-from furiosa_opt_scheduler.optimization.csp.joint_modulo import Alternative, Joint, Launch, Task
+from furiosa_opt_scheduler.optimization.csp.joint_modulo import Alternative, Joint, Task
+from furiosa_opt_scheduler.optimization.csp.launch import Launch
 from furiosa_opt_scheduler.search.space.legality import Limits
 from furiosa_opt_scheduler.search.space.topology import Region
 from furiosa_opt_scheduler.search.synthesis import cuts
@@ -28,8 +29,12 @@ def test_group_cost() -> None:
         Task("body", [Alternative(500, 1, {})], {}),
         Task("store", [Alternative(0, 0, {}, after=100)], {}, tail=("body",)),
     ]
-    for boundary, expected in [("Drain", 3000), ("Pipeline", 2500), (None, 2500)]:
-        result = Joint(tasks, (), launch=Launch(2, 2, boundary)).solve()
+    for launch, expected in [
+        (Launch(2, 2, "Drain"), 3000),
+        (Launch(2, 2, "Pipeline"), 2500),
+        (Launch(2, 2), 2500),
+    ]:
+        result = Joint(tasks, (), launch=launch).solve()
         assert result and result.lower_ps == expected
 
 
@@ -42,6 +47,13 @@ def test_tied_launches() -> None:
         seen.add(result.choice[0])
         assert joint.exclude(result.choice)
     assert seen == set(range(len(choices)))
+
+
+def test_endpoint_backlog() -> None:
+    """The slow endpoint queues behind the same lock while the fast one waits for release."""
+    task = Task("body", [Alternative(1000, 1, {}, endpoints=(800, 1200))], {})
+    result = Joint([task], (), launch=Launch(3)).solve()
+    assert result and result.lower_ps == (2800 + 3600) // 2
 
 
 def test_joint_period() -> None:

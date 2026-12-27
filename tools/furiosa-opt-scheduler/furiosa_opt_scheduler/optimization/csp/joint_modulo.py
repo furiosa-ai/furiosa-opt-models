@@ -7,9 +7,10 @@ from ortools.sat.python import cp_model as cp
 
 from ...structures.cycle import Clock, Cycle, Job, Position
 from .benders_master import MasterChoice, MasterModel
+from .launch import Launch
 from .modulo import TICK, Unresolved, configure_solver, enforce_if
 
-__all__ = ["Alternative", "Joint", "Task", "Solution", "Launch"]
+__all__ = ["Alternative", "Joint", "Task", "Solution"]
 
 Sizes = tuple[int, ...]
 
@@ -23,7 +24,7 @@ class Alternative(NamedTuple):
     service: Sizes = ()
     before: int = 0
     after: int = 0
-    rounding: int = 0
+    endpoints: Sizes = ()
 
     @property
     def ticks(self) -> int:
@@ -43,12 +44,6 @@ class Solution(NamedTuple):
     choice: MasterChoice
     clock: Clock
     lower_ps: int
-
-
-class Launch(NamedTuple):
-    trips: int
-    outer: int = 1
-    boundary: str | None = None
 
 
 class Joint:
@@ -92,7 +87,8 @@ class Joint:
             if a.ps
         }
         resources = Cycle(jobs=jobs, capacity=0).cliques if jobs else []
-        for group in (sorted(map(int, g)) for g in resources):
+        self.locks = [sorted(map(int, g)) for g in resources]
+        for group in self.locks:
             model.add(sum(alternatives[i][0].ticks * alternatives[i][1] for i in group) <= ii)
         starts = {t.name: model.new_int_var(0, (depth + 1) * self.upper, t.name) for t in self.jobs}
         self.starts = starts
@@ -115,41 +111,11 @@ class Joint:
             sum(p * a.service[k] for a, p in alternatives)
             for k in range(len(alternatives[0][0].service))
         ]
-        self.cost = self.launch(launch) if launch else None
+        self.cost = launch.objective(self) if launch else None
         if self.cost is not None:
             model.minimize(self.cost)
         self.bound = 1 << 61
         self.constrain()
-
-    def launch(self, launch: Launch) -> cp.LinearExpr:
-        model = self.master.model
-        boundary = sum(max(a.before + a.after for a, _ in row) for row in self.rows.values())
-        horizon = (self.depth + 2) * self.upper * TICK + boundary
-        span = model.new_int_var(0, horizon, "span")
-        before = sum(a.before * p for row in self.rows.values() for a, p in row)
-        ends: dict[str, cp.LinearExpr] = {}
-        for t in self.tasks:
-            row = self.rows[t.name]
-            if t.name in self.starts:
-                length = sum((a.ps - a.rounding) * p for a, p in row)
-                ends[t.name] = self.starts[t.name] * TICK + length
-            elif t.tail and any(a.after for a, _ in row):
-                end = model.new_int_var(0, horizon, t.name)
-                duration = sum(a.after * p for a, p in row)
-                for src in t.tail:
-                    model.add(end >= ends[src] + duration)
-                ends[t.name] = end
-        for finish in ends.values():
-            model.add(span >= before + finish)
-        drain = ((launch.trips - 1) * self.ii * TICK + span) * launch.outer
-        pipeline = (launch.trips * launch.outer - 1) * self.ii * TICK + span
-        if launch.outer == 1 or launch.boundary == "Pipeline":
-            return pipeline
-        if launch.boundary == "Drain":
-            return drain
-        cost = model.new_int_var(0, (launch.trips * self.upper * TICK + horizon) * launch.outer, "")
-        model.add_min_equality(cost, [drain, pipeline])
-        return cost
 
     def exclude(self, choice: MasterChoice) -> bool:
         return self.master.add_nogood(choice)
