@@ -2,9 +2,34 @@ from pathlib import Path
 
 from furiosa_opt_scheduler.ir.graph import Graph
 from furiosa_opt_scheduler.machine import Machine
-from furiosa_opt_scheduler.optimization.csp.joint_modulo import Alternative, Joint, Task
+from furiosa_opt_scheduler.optimization.csp.joint_modulo import Alternative, Joint, Launch, Task
 from furiosa_opt_scheduler.search.space.legality import Limits
 from furiosa_opt_scheduler.search.space.topology import Region
+
+
+def test_finite_launch() -> None:
+    """Two trips favor a shorter chain even when the independent engine takes longer."""
+    tasks = [
+        Task("a", [Alternative(2000, 1, {"x": 0}), Alternative(500, 1, {"x": 1})], {}),
+        Task("b", [Alternative(2000, 2, {})], {"a": 0}),
+        Task("c", [Alternative(2000, 4, {"x": 0}), Alternative(2500, 4, {"x": 1})], {}),
+    ]
+    result = Joint(tasks, ()).solve(launch=Launch(2))
+    assert result and result.choice == (1, 0, 1)
+    assert result.clock.ii == 2500 and result.lower_ps == 5000
+    assert Joint(tasks, ()).solve(ceiling=5000, launch=Launch(2)) is None
+
+
+def test_group_cost() -> None:
+    """Drain pays each boundary per group; a pipeline overlaps adjacent boundaries."""
+    tasks = [
+        Task("load", [Alternative(0, 0, {}, before=400)], {}),
+        Task("body", [Alternative(500, 1, {})], {}),
+        Task("store", [Alternative(0, 0, {}, after=100)], {}, tail=("body",)),
+    ]
+    for boundary, expected in [("Drain", 3000), ("Pipeline", 2500), (None, 2500)]:
+        result = Joint(tasks, ()).solve(launch=Launch(2, 2, boundary))
+        assert result and result.lower_ps == expected
 
 
 def test_joint_period() -> None:

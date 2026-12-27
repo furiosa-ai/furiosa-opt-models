@@ -7,9 +7,9 @@ from ortools.sat.python import cp_model as cp
 
 from ...structures.cycle import Clock, Cycle, Job, Position
 from .benders_master import MasterChoice, MasterModel
-from .modulo import TICK, Unresolved, decide, enforce_if
+from .modulo import TICK, Unresolved, configure_solver, enforce_if
 
-__all__ = ["Alternative", "Joint", "Task", "Solution"]
+__all__ = ["Alternative", "Joint", "Task", "Solution", "Launch"]
 
 Sizes = tuple[int, ...]
 
@@ -21,6 +21,9 @@ class Alternative(NamedTuple):
     sizes: Sizes = ()
     fixed: Sizes = ()
     service: Sizes = ()
+    before: int = 0
+    after: int = 0
+    rounding: int = 0
 
     @property
     def ticks(self) -> int:
@@ -33,11 +36,19 @@ class Task:
     alternatives: list[Alternative]
     deps: dict[str, int]
     previous: tuple[str, ...] = ()
+    tail: tuple[str, ...] = ()
 
 
 class Solution(NamedTuple):
     choice: MasterChoice
     clock: Clock
+    lower_ps: int
+
+
+class Launch(NamedTuple):
+    trips: int
+    outer: int = 1
+    boundary: str | None = None
 
 
 class Joint:
@@ -49,8 +60,9 @@ class Joint:
         self.upper = sum(max(a.ticks for a in group) for group in domains) or 1
         self.master = MasterModel.build(tuple(tuple(a.ticks for a in g) for g in domains))
         self.master.couple(tuple(tuple(a.bindings for a in g) for g in domains))
-        model, ii = self.master.model, self.master.z_master
-        model.add_linear_constraint(ii, 1, self.upper)
+        model = self.master.model
+        ii = self.ii = model.new_int_var(1, self.upper, "period")
+        model.add(ii == self.master.z_master)
         self.rows = {
             t.name: list(zip(t.alternatives, row, strict=True))
             for t, row in zip(tasks, self.master.rows, strict=True)
@@ -78,22 +90,15 @@ class Joint:
             if a.ps
         }
         resources = Cycle(jobs=jobs, capacity=0).cliques if jobs else []
-        self.locks = [sorted(map(int, g)) for g in resources]
-        for group in self.locks:
+        for group in (sorted(map(int, g)) for g in resources):
             model.add(sum(alternatives[i][0].ticks * alternatives[i][1] for i in group) <= ii)
-        starts = {
-            t.name: model.new_int_var(-(depth + 1) * self.upper, (depth + 1) * self.upper, "")
-            for t in self.jobs
-        }
+        starts = {t.name: model.new_int_var(0, (depth + 1) * self.upper, t.name) for t in self.jobs}
         self.starts = starts
-        self.origin = model.new_int_var(-(depth + 1) * self.upper, 0, "origin")
         if starts:
-            anchor = next((t.name for t in self.jobs if any(t.deps.values())), next(iter(starts)))
-            model.add(starts[anchor] == 0)
+            model.add_min_equality(0, list(starts.values()))
         prior = {u.name: u.deps for u in self.jobs}
         for t in self.jobs:
-            model.add(starts[t.name] >= self.origin)
-            model.add(starts[t.name] - self.origin < (depth + 1) * ii)
+            model.add(starts[t.name] < (depth + 1) * ii)
             for src, distance in t.deps.items():
                 model.add(starts[src] + self.duration[src] <= starts[t.name] + distance * ii)
             parents = [n for n, d in t.deps.items() if not d]
@@ -108,146 +113,75 @@ class Joint:
             sum(p * a.service[k] for a, p in alternatives)
             for k in range(len(alternatives[0][0].service))
         ]
-        self.minimum = 1
+        self.span = self.launch()
         self.bound = 1 << 61
+        self.constrain()
+
+    def launch(self) -> cp.IntVar:
+        model = self.master.model
+        boundary = sum(max(a.before + a.after for a, _ in row) for row in self.rows.values())
+        horizon = (self.depth + 2) * self.upper * TICK + boundary
+        span = model.new_int_var(0, horizon, "span")
+        before = sum(a.before * p for row in self.rows.values() for a, p in row)
+        ends: dict[str, cp.LinearExpr] = {}
+        for t in self.tasks:
+            row = self.rows[t.name]
+            if t.name in self.starts:
+                length = sum((a.ps - a.rounding) * p for a, p in row)
+                ends[t.name] = self.starts[t.name] * TICK + length
+            elif t.tail and any(a.after for a, _ in row):
+                end = model.new_int_var(0, horizon, t.name)
+                duration = sum(a.after * p for a, p in row)
+                for src in t.tail:
+                    model.add(end >= ends[src] + duration)
+                ends[t.name] = end
+        for finish in ends.values():
+            model.add(span >= before + finish)
+        return span
 
     def exclude(self, choice: MasterChoice) -> bool:
         return self.master.add_nogood(choice)
 
-    def solve(self, ceiling: int = 1 << 60, periods: int = 0) -> Solution | None:
+    def solve(self, ceiling: int = 1 << 60, launch: Launch | None = None) -> Solution | None:
         model = self.master.model
+        cost: cp.LinearExpr = self.ii
+        if launch:
+            drain = ((launch.trips - 1) * self.ii * TICK + self.span) * launch.outer
+            pipeline = (launch.trips * launch.outer - 1) * self.ii * TICK + self.span
+            if launch.outer == 1 or launch.boundary == "Pipeline":
+                cost = pipeline
+            elif launch.boundary == "Drain":
+                cost = drain
+            else:
+                cost = model.new_int_var(0, 1 << 60, "launch")
+                model.add_min_equality(cost, [drain, pipeline])
+        model.minimize(cost)
         if ceiling < self.bound:
             for load in self.loads:
                 model.add(load < ceiling)
+            if launch:
+                model.add(cost < ceiling)
             self.bound = ceiling
-        upper = min(self.upper, (ceiling - 1) // (periods * TICK)) if periods else self.upper
-        if upper < self.minimum:
-            return None
-        model.add_linear_constraint(self.master.z_master, self.minimum, upper)
-        solver = cp.CpSolver()
-        solver.parameters.num_workers = 1
-        solver.parameters.max_time_in_seconds = 10
+        solver = configure_solver(len(self.jobs), 10)
         status = solver.solve(model)
         if status == cp.INFEASIBLE:
             return None
         if status != cp.OPTIMAL:
             raise Unresolved(f"joint lower bound: {solver.status_name(status)} {model.validate()}")
-        lower = max(self.minimum, solver.value(self.master.z_master))
-        ii = lower
-        best = None
-        while lower <= upper:
-            trial = self.at(ii, solver)
-            if trial is None:
-                lower = ii + 1
-            else:
-                best = trial
-                upper = ii - 1
-            ii = (lower + upper) // 2
-        self.minimum = lower
-        return best
-
-    def at(self, ii: int, solver: cp.CpSolver) -> Solution | None:
-        model = self.master.model.clone()
-        model.clear_objective()
-        model.add(self.master.z_master == ii)
-        starts = self.starts
-        ends = {n: s + self.duration[n] for n, s in starts.items()}
-        spans: list[list[cp.IntervalVar]] = []
-        demands: list[list[cp.LinearExpr]] = [[] for _ in self.capacity]
-        stages: list[cp.IntVar] = []
-        orders: list[cp.IntVar] = []
-        slots: list[cp.IntVar] = []
-        for name, row in self.rows.items():
-            copies = model.new_constant(1)
-            offset = model.new_constant(0)
-            limit = 1
-            if name in starts:
-                stage = model.new_int_var(-self.depth - 1, self.depth, "")
-                stages.append(stage)
-                offset = model.new_int_var(0, ii - 1, "")
-                model.add(starts[name] == stage * ii + offset)
-                for other, prior in starts.items():
-                    if other == name:
-                        break
-                    common = [
-                        p for a, p in row if all(a.locks & b.locks for b, _ in self.rows[other])
-                    ]
-                    back = [
-                        q for b, q in self.rows[other] if all(a.locks & b.locks for a, _ in row)
-                    ]
-                    if not common and not back:
-                        continue
-                    gap = model.new_int_var(-self.depth - 1, self.depth, "")
-                    orders.append(gap)
-                    delta = starts[name] - prior - gap * ii
-                    left = model.add(delta >= self.duration[other])
-                    right = model.add(delta <= ii - self.duration[name])
-                    if len(common) != len(row):
-                        active = model.new_bool_var("")
-                        for pick in common + back:
-                            model.add_implication(pick, active)
-                        enforce_if(left, active)
-                        enforce_if(right, active)
-                users = self.users[name]
-                limit = self.depth + 2 + max(users.values(), default=0)
-                copies = model.new_int_var(1, limit, "")
-                slots.append(copies)
-                for dst, distance in users.items():
-                    model.add(ends[dst] <= starts[name] + (copies - distance) * ii)
-            for a, pick in row:
-                # Adjacent replicas cover both pieces of every wrap, including self-overlap.
-                spans.append(
-                    [
-                        model.new_optional_fixed_size_interval_var(x, a.ticks, pick, name)
-                        for x in (offset, offset + ii)
-                    ]
-                    if a.ps
-                    else []
-                )
-                count = copies
-                if len(row) > 1 and any(a.sizes):
-                    count = model.new_int_var(0, limit, "")
-                    enforce_if(model.add(count == copies), pick)
-                    enforce_if(model.add(count == 0), pick.negated())
-                for i, size in enumerate(a.sizes):
-                    if size:
-                        demands[i].append(size * count)
-                for i, size in enumerate(a.fixed):
-                    if size:
-                        demands[i].append(size * pick)
-        for group in self.locks:
-            model.add_no_overlap([span for i in group for span in spans[i]])
-        for terms, capacity in zip(demands, self.capacity, strict=True):
-            if terms:
-                model.add(sum(terms) <= capacity)
-        ordered = sorted(
-            self.rows.values(),
-            key=lambda row: max(a.ticks for a, _ in row) - min(a.ticks for a, _ in row),
-            reverse=True,
-        )
-        model.add_decision_strategy(
-            [
-                p
-                for row in ordered
-                if row[0][0].ticks != row[-1][0].ticks
-                for _, p in sorted(row, key=lambda pair: pair[0].ticks)
-            ],
-            cp.CHOOSE_FIRST,
-            cp.SELECT_MAX_VALUE,
-        )
-        model.add_decision_strategy(orders, cp.CHOOSE_MIN_DOMAIN_SIZE, cp.SELECT_MEDIAN_VALUE)
-        model.add_decision_strategy(slots, cp.CHOOSE_FIRST, cp.SELECT_MIN_VALUE)
-        model.add_decision_strategy(stages, cp.CHOOSE_FIRST, cp.SELECT_MEDIAN_VALUE)
-        picks = [p for row in self.master.rows for p in row]
-        model.add_decision_strategy(picks, cp.CHOOSE_FIRST, cp.SELECT_MAX_VALUE)
-        model.add_decision_strategy(list(starts.values()), cp.CHOOSE_FIRST, cp.SELECT_MIN_VALUE)
-        if not decide(model, solver, any(t.previous for t in self.jobs)):
-            return None
         choice = self.master.extract_choice(solver)
+        lower = solver.value(cost) if launch else 0
+        if launch:
+            fixed = model.clone()
+            fixed.add(cost == lower)
+            fixed.clear_objective()
+            for lit in self.master.decision_lits(choice):
+                fixed.add(lit == 1)
+            tie = configure_solver(1, 1)
+            if tie.solve(fixed) == cp.OPTIMAL:
+                solver = tie
         picked = {t.name: t.alternatives[j] for t, j in zip(self.tasks, choice, strict=True)}
-        earliest = min((solver.value(s) for s in starts.values()), default=0)
-        times = {n: (solver.value(s) - earliest) * TICK for n, s in starts.items()}
-        period = ii * TICK
+        times = {n: solver.value(s) * TICK for n, s in self.starts.items()}
+        period = solver.value(self.ii) * TICK
         positions: dict[str, Position] = {}
         for n, time in times.items():
             last = max(
@@ -259,4 +193,62 @@ class Joint:
                 offset=time % period,
                 slots=max(1, (last - time + period - 1) // period),
             )
-        return Solution(choice, Clock(ii=period, positions=positions))
+        return Solution(choice, Clock(ii=period, positions=positions), lower)
+
+    def constrain(self) -> None:
+        model, ii = self.master.model, self.ii
+        starts = self.starts
+        ends = {n: s + self.duration[n] for n, s in starts.items()}
+        demands: list[list[cp.LinearExpr]] = [[] for _ in self.capacity]
+        for name, row in self.rows.items():
+            copies = model.new_constant(1)
+            limit = 1
+            if name in starts:
+                for other in starts:
+                    if name == other:
+                        break
+                    conflicts = [
+                        (p, q) for a, p in row for b, q in self.rows[other] if a.locks & b.locks
+                    ]
+                    if not conflicts:
+                        continue
+                    active = model.new_bool_var("")
+                    if len(conflicts) == len(row) * len(self.rows[other]):
+                        model.add(active == 1)
+                    else:
+                        for p, q in conflicts:
+                            model.add_bool_or([p.negated(), q.negated(), active])
+                    for k in range(-self.depth - 1, self.depth + 2):
+                        order = model.new_bool_var("")
+                        left = model.add(ends[name] <= starts[other] + k * ii)
+                        right = model.add(ends[other] + k * ii <= starts[name])
+                        enforce_if(left, active)
+                        enforce_if(left, order)
+                        enforce_if(right, active)
+                        enforce_if(right, order.negated())
+                users = self.users[name]
+                limit = self.depth + 2 + max(users.values(), default=0)
+                if users and any(any(a.sizes) for a, _ in row):
+                    copies = model.new_int_var(1, limit, "")
+                    for k in range(1, limit):
+                        fits = model.new_bool_var("")
+                        enforce_if(model.add(copies > k), fits.negated())
+                        for dst, distance in users.items():
+                            enforce_if(
+                                model.add(ends[dst] <= starts[name] + (k - distance) * ii), fits
+                            )
+            for a, pick in row:
+                count = copies
+                if len(row) > 1 and any(a.sizes):
+                    count = model.new_int_var(0, limit, "")
+                    enforce_if(model.add(count == copies), pick)
+                    enforce_if(model.add(count == 0), pick.negated())
+                for i, size in enumerate(a.sizes):
+                    if size:
+                        demands[i].append(size * count)
+                for i, size in enumerate(a.fixed):
+                    if size:
+                        demands[i].append(size * pick)
+        for terms, capacity in zip(demands, self.capacity, strict=True):
+            if terms:
+                model.add(sum(terms) <= capacity)
