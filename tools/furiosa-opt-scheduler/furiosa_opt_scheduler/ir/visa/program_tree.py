@@ -34,6 +34,7 @@ class ProgCmd:
     defs: tuple[int, ...] = ()
     mutates: tuple[int, ...] = ()
     dm_bytes: int = 0
+    sync: str | None = None
 
 
 def references(expr: Expr | None, axis: int | None) -> bool:
@@ -106,6 +107,21 @@ class ProgBranch:
 
 
 ProgStmt = ProgCmd | ProgFor | ProgBranch
+
+
+def needs_drain(body: tuple[ProgStmt, ...]) -> bool:
+    for st in body:
+        match st:
+            case ProgCmd():
+                if st.sync:
+                    return True
+            case ProgFor():
+                if st.trips and needs_drain(st.body):
+                    return True
+            case ProgBranch():
+                if needs_drain(st.then_body) or needs_drain(st.else_body):
+                    return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)

@@ -125,6 +125,8 @@ class Parser:
                 return self.loop(loop)
             case vs.RawBranch() as branch:
                 return self.branch(branch, meta)
+            case vs.RawOtherStmt(tag=sync) if sync in vs.SYNCS:
+                return Ok((replace(cmd, sync=sync),))
             case vs.RawOtherStmt(tag=tag):
                 return Err(f"unknown VISA statement {tag!r} at statement {cmd.stmt_id}")
 
@@ -220,7 +222,6 @@ class Parser:
     def branch(
         self, raw: vs.RawBranch, meta: RawStatementMeta | None
     ) -> Result[tuple[ProgStmt, ...], str]:
-        """Parses both arms, naming the choice when its scalar alone is the condition."""
         cond = parse_expr(raw.condition)
         var = cond.id if isinstance(cond, Var) else None
         choice = self.choice_of(meta) or (self.choice_vars.get(var) if var is not None else None)

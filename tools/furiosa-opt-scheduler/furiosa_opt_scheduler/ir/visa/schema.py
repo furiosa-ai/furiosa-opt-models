@@ -197,6 +197,7 @@ class RawTensorOp(InputModel):
         )
 
 
+SYNCS = frozenset({"CoreSync", "ClusterSync", "BranchEntrySync", "BranchExitSync"})
 STMT_TAGS = frozenset({
     "Alias", "AliasMut", "Decl", "TensorOp", "ScalarLoad", "ScalarFromTensor",
     "ScalarExpr", "Return", "For", "Branch",
@@ -246,6 +247,10 @@ def unwrap_stmt(value: object) -> object:
         return {"kind": "Other", "tag": unwrapped} if isinstance(unwrapped, str) else unwrapped
     pairs = tuple((str(k), v) for k, v in unwrapped.items())
     tag = next((v for k, v in pairs if k == "kind"), None)
+    if tag == "TensorOp" and len(pairs) == 2:
+        for key, _ in pairs:
+            if key in SYNCS:
+                return {"kind": "Other", "tag": key}
     if tag == "TensorOp":
         if any(k == "ops" for k, _ in pairs):
             return unwrapped

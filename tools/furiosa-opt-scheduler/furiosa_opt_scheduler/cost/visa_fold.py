@@ -7,6 +7,7 @@ from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass, replace
 
 from ..ir.visa.program import ProgBranch, ProgCmd, ProgFor, ProgStmt, VisaProgram
+from ..ir.visa.program_tree import needs_drain
 from ..ir.work import Engine, Hbm, HbmDirection, Link, LinkKind
 from ..machine import Interval, Machine
 from ..result import Err, Ok, Result
@@ -244,7 +245,7 @@ class Folder:
     def price(self, stmts: tuple[ProgStmt, ...]) -> Result[FoldedCost, str]:
         size = replay_size(stmts, FOLD_THRESHOLD)
 
-        if size <= self.replay_limit or (
+        if size <= self.replay_limit or needs_drain(stmts) or (
             size <= MAX_REPLAY_EVENTS and needs_replay(stmts, FOLD_THRESHOLD)
         ):
             return self.run_flat(stmts).map(

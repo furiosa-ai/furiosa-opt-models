@@ -175,6 +175,13 @@ class Unroller:
     storage: dict[int, Storage] = field(default_factory=lambda: defaultdict(Storage))
     fresh: count[int] = field(default_factory=count)
     clock: count[int] = field(default_factory=count)
+    sinks: set[int] = field(default_factory=set)
+    fence: tuple[int, ...] = ()
+    boundary: int = 0
+
+    def drain(self) -> None:
+        self.fence = tuple(sorted(self.sinks))
+        self.boundary = len(self.events)
 
     def slots(self, tensors: Iterable[int]) -> tuple[int, ...]:
         """Returns the storage of `tensors`, giving a parameter its own on first use."""
@@ -200,6 +207,11 @@ class Unroller:
         start = len(self.events)
         self.events.extend(Event(OpId(cmd.stmt_id), coord, item, cmd.scopes) for item in cmd.items)
         made = tuple(range(start, len(self.events)))
+        if made:
+            if self.fence and not any(e >= self.boundary for e in before):
+                before.update(dict.fromkeys(self.fence))
+            self.sinks.difference_update(before)
+            self.sinks.update(made)
         self.edges.update(((src, dst), None) for src in before for dst in made)
         # A command without work forwards its predecessors, so order through it is kept.
         done = made or tuple(before)
@@ -216,6 +228,8 @@ class Unroller:
     def walk(self, stmts: tuple[ProgStmt, ...], coord: Coord) -> None:
         for st in stmts:
             match st:
+                case ProgCmd(sync=sync) if sync:
+                    self.drain()
                 case ProgCmd():
                     self.emit(st, coord)
                 case ProgFor(axis_var=axis, trips=trips, body=body, phis=phis):
