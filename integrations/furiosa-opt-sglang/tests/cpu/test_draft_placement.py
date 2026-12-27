@@ -98,10 +98,7 @@ def test_caps_disjoint_draft_by_each_device(target_blocks: int, expected: int) -
 def test_sizes_cache_from_saved_spec_after_weights_are_released() -> None:
     """Cache planning reads the stateless decoder's cache spec while the memory saver released its
     weights."""
-    spec = SimpleNamespace(
-        pools=[SimpleNamespace(bytes=8)],
-        groups=[SimpleNamespace(pool=0, layers=range(2))],
-    )
+    spec = SimpleNamespace(blocks=lambda memory: memory // 16)
     released = cast(
         Decoder,
         cast(object, SimpleNamespace(model=SimpleNamespace(cache=spec), loaded=None)),

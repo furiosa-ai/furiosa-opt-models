@@ -1,6 +1,6 @@
 //! Decoder roots (`Decoder`, `CausalLM`): models that run batches on a cache.
 
-use super::{CausalModel, Checkpoint, DecoderModel, Load, ModelMemory, Updates};
+use super::{CausalModel, Checkpoint, DecoderModel, Delta, Load, ModelMemory, Updates};
 use crate::Error;
 use crate::decoder::{self, AdapterSpec, Batch, Cache, CacheSpec, OpenAdapter, Output, Run};
 use crate::tensor::{Device, Element, Tensor};
@@ -350,9 +350,9 @@ impl Decoder {
     ///     ValueError: A delta tensor is malformed or incomplete.
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Decoder[_M]"))]
-    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
+    fn replace(&self, py: Python<'_>, delta: Delta) -> Result<Self, Error> {
         Ok(Self {
-            model: self.model.replace(py, delta)?,
+            model: self.model.replace(py, &delta)?,
             adapters: self.adapters.clone(),
         })
     }
@@ -363,8 +363,8 @@ impl Decoder {
     ///     TypeError: This decoder is in `Storage`; load to `Host` or `Hbm` first.
     ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
-        self.model.overwrite(py, delta)
+    fn overwrite(&self, py: Python<'_>, delta: Delta) -> Result<(), Error> {
+        self.model.overwrite(py, &delta)
     }
 
     /// The rows `batch` keeps, in sequence order and then position order, as `output` names them:
@@ -566,9 +566,9 @@ impl CausalLM {
     ///     ValueError: A delta tensor is malformed or incomplete.
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "CausalLM[_M]"))]
-    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
+    fn replace(&self, py: Python<'_>, delta: Delta) -> Result<Self, Error> {
         Ok(Self {
-            model: self.model.replace(py, delta)?,
+            model: self.model.replace(py, &delta)?,
             adapters: self.adapters.clone(),
         })
     }
@@ -579,8 +579,8 @@ impl CausalLM {
     ///     TypeError: This causal language model is in `Storage`; load to `Host` or `Hbm` first.
     ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
-        self.model.overwrite(py, delta)
+    fn overwrite(&self, py: Python<'_>, delta: Delta) -> Result<(), Error> {
+        self.model.overwrite(py, &delta)
     }
 
     /// Run `batch` on `cache`, returning kept greedy token IDs once the device accepted the call;

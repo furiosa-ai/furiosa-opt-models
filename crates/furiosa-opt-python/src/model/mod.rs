@@ -4,13 +4,15 @@
 //! A framework opens a `Checkpoint`, validates a model root in `Storage` without a device, then
 //! stages weights in `Host` or loads them into `Hbm` to run calls.
 
-use super::tensor::Device;
+use super::tensor::{Device, Tensor};
 use super::{Error, Shared};
 use furiosa_opt_models as models;
 use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use pyo3_stub_gen::derive::gen_stub_pyclass;
+use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, TryLockError};
 
@@ -35,7 +37,6 @@ mod checkpoint;
 mod classifier;
 mod decoder;
 pub(super) mod diffusion;
-mod diffusion_metadata;
 mod encoder;
 
 pub(crate) use checkpoint::Checkpoint;
@@ -63,6 +64,39 @@ type Load<T> = Result<T, models::Error>;
 
 /// The tensors of a `replace` or `overwrite`, by their checkpoint names.
 type Updates = BTreeMap<String, models::Tensor<models::host::Storage>>;
+
+/// The `delta` of a `replace` or `overwrite`: a `Checkpoint`, or a `dict` of tensors in `Storage`
+/// or `Host`, whose host values are copied.
+struct Delta(Updates);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Delta {
+    type Error = PyErr;
+
+    fn extract(object: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if let Ok(checkpoint) = object.cast::<Checkpoint>() {
+            return Ok(Self(checkpoint.get().0.tensors.clone()));
+        }
+        let Ok(tensors) = object.cast::<PyDict>() else {
+            return Err(PyTypeError::new_err(
+                "delta must be a Checkpoint or a dict of named tensors",
+            ));
+        };
+        tensors
+            .iter()
+            .map(|(name, tensor)| {
+                let tensor = tensor.cast::<Tensor>()?.get().to_storage(object.py())?;
+                Ok((name.extract::<String>()?, tensor))
+            })
+            .collect::<PyResult<_>>()
+            .map(Self)
+    }
+}
+
+impl PyStubType for Delta {
+    fn type_output() -> TypeInfo {
+        TypeInfo::unqualified("Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]")
+    }
+}
 
 trait Placed {
     const KIND: &'static str;
@@ -151,7 +185,7 @@ impl<T: Placed> ModelMemory<T> {
         })
     }
 
-    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
+    fn replace(&self, py: Python<'_>, delta: &Delta) -> Result<Self, Error> {
         match self {
             Self::Storage(_) => Err(Self::memory_error(
                 "is in Storage; load to Host or HBM first",
@@ -159,7 +193,7 @@ impl<T: Placed> ModelMemory<T> {
             Self::Host(model) => {
                 let replaced = py.detach(|| {
                     let model = model.read().unwrap_or_else(PoisonError::into_inner);
-                    T::replace_host(&model, &delta.0.tensors)
+                    T::replace_host(&model, &delta.0)
                 })?;
                 Ok(Self::Host(RwLock::new(replaced)))
             }
@@ -167,7 +201,7 @@ impl<T: Placed> ModelMemory<T> {
                 let replaced = py.detach(|| {
                     let model = inner.read().unwrap_or_else(PoisonError::into_inner);
                     let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
-                    T::replace_hbm(&model, &mut shared.device, &delta.0.tensors)
+                    T::replace_hbm(&model, &mut shared.device, &delta.0)
                 })?;
                 Ok(Self::Hbm {
                     inner: RwLock::new(replaced),
@@ -177,7 +211,7 @@ impl<T: Placed> ModelMemory<T> {
         }
     }
 
-    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
+    fn overwrite(&self, py: Python<'_>, delta: &Delta) -> Result<(), Error> {
         match self {
             Self::Storage(_) => Err(Self::memory_error(
                 "is in Storage; load to Host or HBM first",
@@ -185,7 +219,7 @@ impl<T: Placed> ModelMemory<T> {
             Self::Host(model) => {
                 py.detach(|| {
                     let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
-                    T::overwrite_host(&mut model, &delta.0.tensors)
+                    T::overwrite_host(&mut model, &delta.0)
                 })?;
                 Ok(())
             }
@@ -193,7 +227,7 @@ impl<T: Placed> ModelMemory<T> {
                 py.detach(|| {
                     let mut model = inner.write().unwrap_or_else(PoisonError::into_inner);
                     let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
-                    T::overwrite_hbm(&mut model, &mut shared.device, &delta.0.tensors)
+                    T::overwrite_hbm(&mut model, &mut shared.device, &delta.0)
                 })?;
                 Ok(())
             }
@@ -300,12 +334,48 @@ impl_placed!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::types::PyDict;
+
+    /// A weight update reads a `Checkpoint`, or a `dict` of `Storage` or `Host` tensors by name,
+    /// and refuses anything else with `TypeError`.
+    #[test]
+    fn reads_updates_from_a_checkpoint_or_tensors() {
+        Python::initialize();
+        Python::attach(|py| {
+            let scope = PyDict::new(py);
+            let classes = [
+                ("Checkpoint", py.get_type::<Checkpoint>()),
+                ("Tensor", py.get_type::<Tensor>()),
+            ];
+            for (name, class) in classes {
+                scope.set_item(name, class).unwrap();
+            }
+            let read = |code: &std::ffi::CStr| {
+                (py.eval(code, Some(&scope), None).unwrap())
+                    .extract::<Delta>()
+                    .map(|Delta(updates)| updates)
+            };
+            for code in [
+                c"Checkpoint.from_tensors({'w': Tensor.from_bytes('uint8', [2], b'ab')})",
+                c"{'w': Tensor.from_bytes('uint8', [2], b'ab')}",
+                c"{'w': Tensor([97, 98], dtype='uint8')}",
+            ] {
+                let updates = read(code).unwrap();
+                assert_eq!(updates.len(), 1, "{code:?}");
+                let tensor = &updates["w"];
+                assert_eq!((tensor.shape(), tensor.bytes()), (&[2][..], &b"ab"[..]));
+            }
+            for refused in [c"1", c"{'w': 1}", c"{1: Tensor([1])}"] {
+                let error = read(refused).unwrap_err();
+                assert!(error.is_instance_of::<PyTypeError>(py), "{refused:?}");
+            }
+        });
+    }
 
     /// A config that Python's `json` writes with a `NaN` is refused with `ValueError` and where it
     /// stops parsing, loaded layers are a range of consecutive ones, `Checkpoint` exposes `keys`,
     /// `__getitem__`, and `from_tensors`, and `Storage` models refuse `replace`, `overwrite`,
-    /// and `forward` with `TypeError`. `Decoder.open` opens a model of every output.
+    /// and `forward` with `TypeError`. `Decoder.open` opens a model of every output, and its cache
+    /// spec compares and prints by content.
     #[test]
     fn refuses_configs_and_layers_it_cannot_read() {
         Python::initialize();
@@ -381,6 +451,10 @@ model = Decoder.open(checkpoint)
 assert model.architecture == 'Qwen3ForCausalLM'
 causal = CausalLM.open(checkpoint)
 assert causal.architecture == 'Qwen3ForCausalLM'
+spec = model.cache
+assert spec == causal.cache and spec.pools == causal.cache.pools
+assert repr(spec) == f'CacheSpec(pools={spec.pools}, groups={spec.groups})', spec
+assert spec.blocks(0) == 0 and 0 < spec.blocks(2**30) <= spec.capacity
 classifier = Classifier.open(scorer)
 assert classifier.architecture == 'Qwen3ForSequenceClassification'
 base = Decoder.open(Checkpoint('.', {**qwen3, 'architectures': ['Qwen3Model']}))

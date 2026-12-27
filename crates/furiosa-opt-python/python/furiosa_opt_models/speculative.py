@@ -441,26 +441,17 @@ def _cache_bytes_per_block(cache: engine.decoder.CacheSpec) -> int:
     return size
 
 
-def _cache_max_blocks(cache: engine.decoder.CacheSpec) -> int:
-    """Maximum block count before a cache layer's I32 byte offset overflows."""
-    groups = cache.groups
-    if not groups:
-        raise ValueError("cache must have at least one group")
-    pages = tuple(cache.pools[group.pool].bytes for group in groups)
-    if any(page <= 0 for page in pages):
-        raise ValueError("cache page bytes must be positive")
-    return min((2**31) // page for page in pages)
-
-
 def cache_blocks_for_memory(memory: int, *caches: engine.decoder.CacheSpec) -> int:
     """Blocks that fit `memory` when each cache uses the same request block IDs."""
     if type(memory) is not int:
         raise ValueError("cache memory must be an integer")
     if not caches:
         raise ValueError("at least one cache is required")
+    memory = max(0, memory)
+    if len(caches) == 1:
+        return caches[0].blocks(memory)
     bytes_per_block = sum(_cache_bytes_per_block(cache) for cache in caches)
-    max_blocks = min(_cache_max_blocks(cache) for cache in caches)
-    return min(max(0, memory) // bytes_per_block, max_blocks)
+    return min(memory // bytes_per_block, *(cache.capacity for cache in caches))
 
 
 def draft_blocks_for_shared_budget(
@@ -474,12 +465,8 @@ def draft_blocks_for_shared_budget(
         or target_bytes_per_block <= 0
     ):
         raise ValueError("target blocks must be nonnegative and block bytes must be positive")
-    draft_bytes_per_block = _cache_bytes_per_block(draft)
-    combined = target_bytes_per_block + draft_bytes_per_block
-    return min(
-        target_blocks * target_bytes_per_block // combined,
-        _cache_max_blocks(draft),
-    )
+    combined = target_bytes_per_block + _cache_bytes_per_block(draft)
+    return min(target_blocks * target_bytes_per_block // combined, draft.capacity)
 
 
 def cache_memory_budget(

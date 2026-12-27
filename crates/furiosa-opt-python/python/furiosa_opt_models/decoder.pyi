@@ -112,6 +112,11 @@ class Cache:
         Blocks per layer.
         """
     @property
+    def bytes(self) -> builtins.int:
+        r"""
+        HBM bytes all layers hold together on each chip.
+        """
+    @property
     def layers(self) -> builtins.list[engine.HbmBuffer]:
         r"""
         Each layer's storage, group by group, for host snapshots of assigned blocks; a copy to the
@@ -147,6 +152,18 @@ class CacheSpec:
         r"""
         The cached layers, a kind and a pool each; a request names its blocks of every group.
         """
+    @property
+    def capacity(self) -> builtins.int:
+        r"""
+        Blocks a `Cache` of this spec holds at most, whatever its memory: every layer addresses its
+        blocks by I32 byte offsets.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def blocks(self, bytes_per_chip: builtins.int) -> builtins.int:
+        r"""
+        Blocks whose layers fit `bytes_per_chip` together, `capacity` at most.
+        """
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Group:
@@ -173,6 +190,8 @@ class Group:
         r"""
         Positions a row attends back to in a sliding window; `None` attends the whole history.
         """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class History:
@@ -324,6 +343,8 @@ class Pool:
         r"""
         Bytes one block of one layer spans: a page.
         """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Position:

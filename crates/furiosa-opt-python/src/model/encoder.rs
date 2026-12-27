@@ -1,6 +1,6 @@
 //! Encoder roots (`Vision`, `Audio`): models that embed images or audio clips.
 
-use super::{AudioModel, Checkpoint, Load, ModelMemory, VisionModel};
+use super::{AudioModel, Checkpoint, Delta, Load, ModelMemory, VisionModel};
 use crate::encoder::{Clip, Image};
 use crate::tensor::{Device, Tensor};
 use crate::{Context, Error, Shared};
@@ -89,8 +89,8 @@ impl Vision {
     ///     ValueError: A delta tensor is malformed or incomplete.
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Vision[_M]"))]
-    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
-        self.0.replace(py, delta).map(Self)
+    fn replace(&self, py: Python<'_>, delta: Delta) -> Result<Self, Error> {
+        self.0.replace(py, &delta).map(Self)
     }
 
     /// Overwrite this vision encoder's weights in place from `delta`.
@@ -99,8 +99,8 @@ impl Vision {
     ///     TypeError: This vision encoder is in `Storage`; load to `Host` or `Hbm` first.
     ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
-        self.0.overwrite(py, delta)
+    fn overwrite(&self, py: Python<'_>, delta: Delta) -> Result<(), Error> {
+        self.0.overwrite(py, &delta)
     }
 
     /// The rows of each of `images`, `[patches, width]` BF16 in order, returned once the device
@@ -220,8 +220,8 @@ impl Audio {
     ///     ValueError: A delta tensor is malformed or incomplete.
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Audio[_M]"))]
-    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
-        self.0.replace(py, delta).map(Self)
+    fn replace(&self, py: Python<'_>, delta: Delta) -> Result<Self, Error> {
+        self.0.replace(py, &delta).map(Self)
     }
 
     /// Overwrite this audio encoder's weights in place from `delta`.
@@ -230,8 +230,8 @@ impl Audio {
     ///     TypeError: This audio encoder is in `Storage`; load to `Host` or `Hbm` first.
     ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
-        self.0.overwrite(py, delta)
+    fn overwrite(&self, py: Python<'_>, delta: Delta) -> Result<(), Error> {
+        self.0.overwrite(py, &delta)
     }
 
     /// The rows of each of `clips`, `[frames, width]` BF16 in order, returned once the device

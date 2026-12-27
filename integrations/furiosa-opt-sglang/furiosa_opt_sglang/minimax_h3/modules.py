@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from typing_extensions import override
 
-from furiosa_opt_models.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
+from furiosa_opt_models.diffusion.minimax_h3 import host_to_tensor, transformer_inputs
 
 if TYPE_CHECKING:
     import furiosa_opt_models as engine
@@ -37,7 +37,7 @@ class _TextEncoderModule(_EngineModule):
             raise TypeError("text encoder requires one input_ids argument")
         if kwargs:
             raise NotImplementedError("Furiosa H3 text-to-video does not accept media inputs")
-        return host_to_torch(self.component.prepare(args[0]).forward().to_host())
+        return host_to_torch(self.component.forward(args[0]))
 
     def encode_ids(self, input_ids: object, **media: object) -> object:
         return self.forward(input_ids, **media)
@@ -65,10 +65,7 @@ class _VideoDecoderModule(_EngineModule):
         unsupported = sorted(set(kwargs) - {"frame_num", "process_image"})
         if unsupported:
             raise NotImplementedError(f"Furiosa H3 video decoder options {unsupported}")
-        prepared = self.component.prepare(
-            args[0], kwargs.get("frame_num"), kwargs.get("process_image", False)
-        )
-        return host_to_torch(prepared.forward().to_host())
+        return host_to_torch(self.component.forward(args[0], **kwargs))
 
     def decode_base(
         self, z: object, frame_num: int | None = None, process_image: bool = False, **kwargs: object
@@ -87,7 +84,7 @@ class _AudioDecoderModule(_EngineModule):
             raise TypeError("audio decoder requires one latents argument")
         if kwargs:
             raise NotImplementedError(f"Furiosa H3 audio decoder options {sorted(kwargs)}")
-        return host_to_torch(self.component.prepare(args[0]).forward().to_host())
+        return host_to_torch(self.component.forward(args[0]))
 
     def decode(self, z: object) -> object:
         return self.forward(z)
@@ -155,8 +152,9 @@ class _TransformerModule(_EngineModule):
                 f"Furiosa MiniMax H3 does not accept SGLang transformer options {unsupported}"
             )
         call = {name: value for name, value in kwargs.items() if name in supported}
-        prepared = prepare_transformer(cast("engine.diffusion.Denoiser", self.component), **call)
-        return cast(tuple[torch.Tensor, torch.Tensor], host_to_torch(prepared.forward().to_host()))
+        component = cast("engine.diffusion.Denoiser", self.component)
+        host = component.forward(**transformer_inputs(**call))
+        return cast(tuple[torch.Tensor, torch.Tensor], host_to_torch(host))
 
     def _resolve_attention_backend_once(self) -> None:
         """Tell native H3 metadata builders the engine owns all attention work."""

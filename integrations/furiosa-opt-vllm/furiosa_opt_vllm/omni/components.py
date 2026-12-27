@@ -27,7 +27,7 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.registry import initialize_model
 
-from furiosa_opt_models.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
+from furiosa_opt_models.diffusion.minimax_h3 import host_to_tensor, transformer_inputs
 
 if TYPE_CHECKING:
     import furiosa_opt_models as engine
@@ -42,21 +42,11 @@ host_to_torch = partial(
 )
 
 
-class DeviceResult(Protocol):
-    """An owned native result whose explicit conversion completes its host contract."""
-
-    def to_host(self) -> Array | tuple[Array, Array]: ...
-
-
-class PreparedCall(Protocol):
-    def forward(self) -> DeviceResult: ...
-
-
 class Component(Protocol):
-    """Native preparation and upload of the component's operands."""
+    """An engine component, which runs host operands to finished host values."""
 
     @property
-    def prepare(self) -> Callable[..., PreparedCall]: ...
+    def forward(self) -> Callable[..., Array | tuple[Array, Array]]: ...
 
 
 class Pretrained(Protocol):
@@ -76,22 +66,15 @@ class Config(BaseModel):
 class Adapter(nn.Module):
     """A tensor-free module that computes through an engine component in place of `skeleton`."""
 
-    def __init__(
-        self,
-        component: Component,
-        skeleton: nn.Module,
-        prepare: Callable[..., PreparedCall] | None = None,
-    ) -> None:
+    def __init__(self, component: Component, skeleton: nn.Module) -> None:
         super().__init__()
         self.component = component
-        self._prepare = component.prepare if prepare is None else prepare
         # Outside the module registry, so traversals and device moves skip the replaced module.
         object.__setattr__(self, "skeleton", skeleton)
 
     @override
     def forward(self, *args: object, **kwargs: object) -> object:
-        host = self._prepare(*args, **kwargs).forward().to_host()
-        return host_to_torch(host)
+        return host_to_torch(self.component.forward(*args, **kwargs))
 
     # The engine answers architecture calls; the skeleton keeps host state such as a processor.
     @override
@@ -106,7 +89,10 @@ class Adapter(nn.Module):
 
 
 class TextEncoderAdapter(Adapter):
-    """Expose the text-encoder entry point supported by its framework module."""
+    """Expose the text-encoder entry points supported by its framework module."""
+
+    def load_to_device(self) -> None:
+        """The framework calls this before encoding; the engine streams its own layers."""
 
     def encode_ids(self, input_ids: object, **media: object) -> object:
         return self.forward(input_ids, **media)
@@ -132,7 +118,7 @@ class ChunkedVideoDecoderAdapter(Adapter):
     ) -> None:
         # The wrapper's full path denormalizes latents, calls the inner engine adapter,
         # then reverts the checkpoint's pixel normalization to [B,C,T,H,W] in [0,1].
-        # Engine to_host completes stitching; views bound encoder work without copying pixels.
+        # The engine returns stitched frames; views bound encoder work without copying pixels.
         frames = self.skeleton.decode_latent(z)
         if frames.numel():
             for chunk in frames.split(self._CHUNK_FRAMES, dim=2):
@@ -147,14 +133,19 @@ class AudioDecoderAdapter(Adapter):
 
 
 class TransformerAdapter(Adapter):
-    """Expose the denoiser cache contract supported by its framework module."""
+    """Expose the denoiser call and cache contract supported by its framework module."""
+
+    @override
+    def forward(self, *args: object, **kwargs: object) -> object:
+        if args:
+            raise TypeError("transformer takes forward keyword arguments")
+        return super().forward(**transformer_inputs(**kwargs))
 
     def cached_forward(
         self, decide: Callable[[tuple[float, float] | None], bool], /, **kwargs: object
     ) -> tuple[torch.Tensor, torch.Tensor]:
         component = cast("engine.diffusion.Denoiser", self.component)
-        prepared = cast("engine.diffusion.PreparedStep", self._prepare(**kwargs))
-        host = prepared.forward_cached(decide).to_host()
+        host = component.forward_cached(decide, **transformer_inputs(**kwargs))
         try:
             return cast(tuple[torch.Tensor, torch.Tensor], host_to_torch(host))
         except BaseException:
@@ -217,18 +208,13 @@ def compose(pipeline: nn.Module, components: Mapping[str, Component]) -> nn.Modu
     for name, component in components.items():
         # A framework wrapper keeps its tiling and reaches the checkpoint architecture as `model`.
         architecture = dict(modules[name].named_children()).get("model", modules[name])
-        prepare = (
-            partial(prepare_transformer, cast("engine.diffusion.Denoiser", component))
-            if name == "transformer"
-            else None
-        )
         adapter_type = {
             "text_encoder": TextEncoderAdapter,
             "transformer": TransformerAdapter,
             "video_vae": VideoDecoderAdapter,
             "audio_vae": AudioDecoderAdapter,
         }.get(name, Adapter)
-        adapter = adapter_type(component, architecture, prepare)
+        adapter = adapter_type(component, architecture)
         for alias, child in [*pipeline.named_modules(remove_duplicate=False)]:
             if child is architecture:
                 pipeline.set_submodule(alias, adapter)

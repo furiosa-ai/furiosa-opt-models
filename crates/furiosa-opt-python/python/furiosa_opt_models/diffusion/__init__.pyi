@@ -12,41 +12,30 @@ import typing_extensions
 import furiosa_opt_models as engine
 
 __all__ = [
-    "AudioOutput",
     "AudioVae",
     "Component",
     "Denoiser",
-    "Encoded",
-    "PreparedAudio",
-    "PreparedStep",
-    "PreparedText",
-    "PreparedVideo",
-    "StepOutput",
     "Text",
-    "VideoDecoding",
     "VideoVae",
-    "normalize_metadata",
 ]
-
-@typing.final
-class AudioOutput:
-    r"""
-    Accepted device waveform; host conversion removes only the original per-channel padding.
-    """
-    def wait(self) -> None: ...
-    def to_host(self) -> numpy.typing.NDArray[numpy.float32]: ...
 
 @typing.final
 class AudioVae(Component):
     r"""
     Audio VAE decoder, returning channel-major FP32 waveform samples.
     """
-    def prepare(self, z: typing.Any) -> PreparedAudio: ...
+    def forward(self, z: typing.Any) -> numpy.typing.NDArray[numpy.float32]:
+        r"""
+        Decode host float32 latents `z` into waveform samples for each audio channel.
+        """
 
 @typing_extensions.disjoint_base
 class Component:
     r"""
     Shared ownership and placement of a placed diffusion pipeline's component views.
+
+    `forward` returns once the device finished. It raises `ValueError` for operands the pipeline
+    refuses, and `RuntimeError` if the device fails or this thread already runs a call on it.
     """
     @property
     def device(self) -> engine.Device:
@@ -57,21 +46,13 @@ class Component:
         r"""
         Return this view on the device it already owns.
         """
-    def to_host(self) -> typing.Self:
-        r"""
-        Resident diffusion components stay on their original device.
-        """
-    def pin(self) -> typing.Self:
-        r"""
-        The pipeline has already prepared and pinned its streamed host sources.
-        """
 
 @typing.final
 class Denoiser(Component):
     r"""
     Denoiser evaluations and optional retained rows, with solver updates in the framework.
     """
-    def prepare(
+    def forward(
         self,
         *,
         prompt: engine.Tensor[engine.Host],
@@ -86,62 +67,40 @@ class Denoiser(Component):
         bounds: typing.Sequence[builtins.int],
         video_mask: typing.Sequence[builtins.bool],
         audio_mask: typing.Sequence[builtins.bool],
-    ) -> PreparedStep:
+    ) -> tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.float32]]:
         r"""
-        Check host operands and upload them, retaining exclusive staging.
+        Evaluate one denoising step, computing every block and retaining no rows, and return the
+        video and audio velocities of the selected rows, `[rows, width]` each.
+        """
+    def forward_cached(
+        self,
+        decide: collections.abc.Callable[[tuple[float, float] | None], bool],
+        /,
+        *,
+        prompt: engine.Tensor[engine.Host],
+        video: engine.Tensor[engine.Host],
+        audio: engine.Tensor[engine.Host],
+        positions: engine.Tensor[engine.Host],
+        times: tuple[builtins.float, builtins.float],
+        text_rows: typing.Sequence[builtins.int],
+        audio_rows: typing.Sequence[builtins.int],
+        video_rows: typing.Sequence[builtins.int],
+        selected_video: typing.Sequence[builtins.int],
+        bounds: typing.Sequence[builtins.int],
+        video_mask: typing.Sequence[builtins.bool],
+        audio_mask: typing.Sequence[builtins.bool],
+    ) -> tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.float32]]:
+        r"""
+        Evaluate one denoising step as `forward` does, retaining its rows for the next cached step.
+
+        `decide` runs once, on this thread, with the mean distance to the prior step's probe and
+        that probe's mean norm, or `None` without a prior step. `True` computes every block and
+        `False` reuses the residual. An exception it raises reaches the caller unchanged and
+        discards the retained rows.
         """
     def reset_cache(self) -> None:
         r"""
-        Start a new generation after the preceding call/result has retired.
-        """
-
-@typing.final
-class Encoded:
-    r"""
-    Device encoder rows, before final normalization.
-    """
-    def wait(self) -> None: ...
-    def to_host(self) -> numpy.typing.NDArray[numpy.uint16]:
-        r"""
-        Consume into a uint16 NumPy tensor of BF16 bits, preserving every bit for the framework.
-        """
-
-@typing.final
-class PreparedAudio:
-    def forward(self) -> AudioOutput: ...
-
-@typing.final
-class PreparedStep:
-    r"""
-    Uploaded denoiser operands. Each prepared call can be consumed exactly once.
-    """
-    def forward(self) -> StepOutput: ...
-    def forward_cached(
-        self, decide: collections.abc.Callable[[tuple[float, float] | None], bool], /
-    ) -> StepOutput:
-        r"""
-        Callback errors retain their Python identity and leave no published cache.
-        """
-
-@typing.final
-class PreparedText:
-    def forward(self) -> Encoded: ...
-
-@typing.final
-class PreparedVideo:
-    def forward(self) -> VideoDecoding: ...
-
-@typing.final
-class StepOutput:
-    r"""
-    Accepted device velocities; waiting retains both staging admission and unpublished cache.
-    """
-    def wait(self) -> None: ...
-    def to_host(
-        self,
-    ) -> tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.float32]]:
-        r"""
-        Consume device results into host FP32 NumPy tensors using the Rust gather contract.
+        Discard the rows `forward_cached` retained, once a running step ends, for a new generation.
         """
 
 @typing.final
@@ -149,33 +108,28 @@ class Text(Component):
     r"""
     Text encoder layers on the pipeline's shared device context.
     """
-    def prepare(self, input_ids: typing.Any, **media: typing.Any) -> PreparedText: ...
-    def load_to_device(self) -> None:
+    def forward(
+        self, input_ids: typing.Any, **media: typing.Any
+    ) -> numpy.typing.NDArray[numpy.uint16]:
         r"""
-        Streaming places each layer before its call; the framework has nothing to move here.
+        Encode one-dimensional integer `input_ids` into rows before final normalization,
+        `[tokens, width]` BF16 values as their uint16 bits. This discards the rows a cached
+        denoising step retained. `media` other than `None` raises `NotImplementedError`.
         """
-
-@typing.final
-class VideoDecoding:
-    r"""
-    Ongoing two-slot video decoding. Final frames require ordered CPU download and stitching.
-    """
-    def wait(self) -> None:
-        r"""
-        Wait for the currently submitted group; this does not produce or advance final frames.
-        """
-    def to_host(self) -> numpy.typing.NDArray[numpy.float32]: ...
 
 @typing.final
 class VideoVae(Component):
     r"""
     Video VAE decoder, tile order, and stitching, with optional last-frame trimming.
     """
-    def prepare(
+    def forward(
         self,
         z: typing.Any,
+        *,
         frame_num: builtins.int | None = None,
         process_image: builtins.bool = False,
-    ) -> PreparedVideo: ...
-
-def normalize_metadata(data: dict) -> dict: ...
+    ) -> numpy.typing.NDArray[numpy.float32]:
+        r"""
+        Decode host float32 latents `z` into frames `[batch, channel, frame, row, column]`, keeping
+        the last `frame_num` frames when given.
+        """

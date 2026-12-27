@@ -260,13 +260,7 @@ def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.Monkey
     from furiosa_opt_vllm.omni.components import ModuleDiscovery, compose
 
     class Component:
-        def prepare(self, *_args: object, **_kwargs: object) -> "Component":
-            return self
-
-        def forward(self) -> "Component":
-            return self
-
-        def to_host(self) -> np.ndarray:
+        def forward(self, *_args: object, **_kwargs: object) -> np.ndarray:
             return np.full((1, 3, 20, 2, 2), 0.5, dtype=np.float32)
 
     class Wrapper(nn.Module):

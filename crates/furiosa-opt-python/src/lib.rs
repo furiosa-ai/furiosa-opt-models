@@ -11,7 +11,7 @@
 //!   in `Host`, and `to_hbm(device)` loads weights into `Hbm`.
 //! - The submodule `decoder` holds the batches and cache a decoder's calls take, and what they
 //!   return; `encoder` holds the image and clip inputs `Vision` and `Audio` take; `diffusion`
-//!   holds the component views and prepared step handles a `Diffusion` pipeline returns.
+//!   holds the component views a `Diffusion` pipeline returns.
 //! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what
 //!   the models crate does not serve, `RuntimeError` for a device failure and `OSError` for a
 //!   file that cannot be read.

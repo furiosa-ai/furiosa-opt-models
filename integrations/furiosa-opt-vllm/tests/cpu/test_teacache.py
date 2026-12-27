@@ -2,7 +2,7 @@
 
 import itertools
 from collections.abc import Callable
-from typing import Self, cast, final
+from typing import cast, final
 
 import numpy as np
 import numpy.typing as npt
@@ -14,8 +14,14 @@ from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook, apply_teacache
 from vllm_omni.diffusion.cache.teacache.state import TeaCacheState
 from vllm_omni.diffusion.hooks import HookRegistry
 
-from furiosa_opt_vllm.omni import teacache
+from furiosa_opt_vllm.omni import components, teacache
 from furiosa_opt_vllm.omni.components import TransformerAdapter
+
+
+@pytest.fixture(autouse=True)
+def unchecked_operands(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The policy reads no operand, so its calls carry none for the H3 contract to check."""
+    monkeypatch.setattr(components, "transformer_inputs", dict)
 
 
 def test_decisions_match_stock() -> None:
@@ -97,11 +103,7 @@ class Component:
         self.fail = False
         self.resets = 0
 
-    def prepare(self, *args: object, **kwargs: object) -> Self:
-        del args, kwargs
-        return self
-
-    def forward(self) -> Self:
+    def forward(self, **kwargs: object) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
         raise AssertionError("the installed cache hook must call forward_cached")
 
     def forward_cached(
@@ -109,14 +111,11 @@ class Component:
         decide: Callable[[tuple[float, float] | None], bool],
         /,
         **kwargs: object,
-    ) -> Self:
+    ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
         del kwargs
         self.decisions.append(decide(self.means))
         if self.fail:
             raise LookupError("native failure")
-        return self
-
-    def to_host(self) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
         return np.array([1.0], dtype=np.float32), np.array([2.0], dtype=np.float32)
 
     def reset_cache(self) -> None:

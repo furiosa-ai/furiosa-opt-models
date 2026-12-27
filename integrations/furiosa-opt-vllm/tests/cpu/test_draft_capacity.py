@@ -64,13 +64,15 @@ def drafter(
 
 
 def cache_spec() -> SimpleNamespace:
-    """Two pools with five total layer pages per block."""
+    """Two pools whose five layer pages span 32 bytes per block."""
     return SimpleNamespace(
         pools=[SimpleNamespace(bytes=8), SimpleNamespace(bytes=4)],
         groups=[
             SimpleNamespace(pool=0, layers=range(3)),
             SimpleNamespace(pool=1, layers=range(2)),
         ],
+        capacity=2**31 // 8,
+        blocks=lambda memory: memory // 32,
     )
 
 

@@ -240,8 +240,8 @@ def decoder(block_sizes: tuple[int, ...], window: int = 2048) -> engine.Decoder[
     )
 
 
-def cache_spec() -> engine.decoder.CacheSpec:
-    """Two cache groups with five total layer pages per shared request block."""
+def cache_spec(capacity: int = 2**31 // 8) -> engine.decoder.CacheSpec:
+    """Two cache groups whose five layer pages span 32 bytes per shared request block."""
     return cast(
         engine.decoder.CacheSpec,
         cast(
@@ -252,6 +252,8 @@ def cache_spec() -> engine.decoder.CacheSpec:
                     SimpleNamespace(pool=0, layers=range(3)),
                     SimpleNamespace(pool=1, layers=range(2)),
                 ],
+                capacity=capacity,
+                blocks=lambda memory: min(memory // 32, capacity),
             ),
         ),
     )
@@ -602,12 +604,17 @@ def test_session_writes_a_shared_prefix_block_once_a_call(model: Model, mask: in
     assert [request.rows for request in model.calls[1]] == [((5, 7),)]
 
 
-def test_cache_sizing_accounts_for_all_groups_and_i32_offsets() -> None:
-    cache = cache_spec()
+def test_cache_sizing_accounts_for_all_groups_and_capacities() -> None:
+    cache, small = cache_spec(), cache_spec(capacity=5)
 
     assert cache_blocks_for_memory(900, cache) == 28
-    assert cache_blocks_for_memory(2**40, cache) == 2**31 // 8
+    assert cache_blocks_for_memory(-1, cache) == 0
+    assert cache_blocks_for_memory(2**40, cache) == cache.capacity
+    # Caches that share request blocks split the memory, and the smallest capacity bounds them.
+    assert cache_blocks_for_memory(900, cache, cache) == 14
+    assert cache_blocks_for_memory(900, cache, small) == 5
     assert draft_blocks_for_shared_budget(100, 16, cache) == 33
+    assert draft_blocks_for_shared_budget(100, 16, small) == 5
 
 
 def test_memory_budget_respects_headroom_and_workspace() -> None:

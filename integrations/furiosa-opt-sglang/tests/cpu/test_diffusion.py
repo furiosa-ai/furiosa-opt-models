@@ -87,25 +87,14 @@ for path in paths:
     assert result.returncode == 0, result.stderr
 
 
-class _Prepared:
-    def __init__(self, output: object) -> None:
-        self.output = output
-
-    def forward(self) -> _Prepared:
-        return self
-
-    def to_host(self) -> object:
-        return self.output
-
-
 class _Component:
     def __init__(self, output: object) -> None:
         self.output = output
         self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-    def prepare(self, *args: object, **kwargs: object) -> _Prepared:
+    def forward(self, *args: object, **kwargs: object) -> object:
         self.calls.append((args, kwargs))
-        return _Prepared(self.output)
+        return self.output
 
 
 def test_component_ownership() -> None:
@@ -125,7 +114,10 @@ def test_component_ownership() -> None:
         video.prepare_decoder_autocast_weights(torch.float32)
     _ = video.decode_base(ids, frame_num=2, process_image=True)
     _ = video.decode_base(ids, on_frames=None)
-    assert video_component.calls == [((ids, 2, True), {}), ((ids, None, False), {})]
+    assert video_component.calls == [
+        ((ids,), {"frame_num": 2, "process_image": True}),
+        ((ids,), {"frame_num": None, "process_image": False}),
+    ]
     with pytest.raises(NotImplementedError, match="does not stream frames"):
         video.decode_base(ids, on_frames=lambda _: None)
     with pytest.raises(NotImplementedError, match="video decoder options"):
@@ -144,14 +136,10 @@ def test_component_ownership() -> None:
 def test_transformer_adapter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    observed: dict[str, object] = {}
-
-    def prepare(component: object, *args: object, **kwargs: object) -> _Prepared:
-        observed.update(kwargs)
-        return _Prepared((np.zeros((1,), dtype=np.float32), np.zeros((1,), dtype=np.float32)))
-
-    monkeypatch.setattr(h3_modules, "prepare_transformer", prepare)
-    transformer = _TransformerModule(_Component(None))
+    # The engine's own tests check these operands; this one reads what the adapter passes on.
+    monkeypatch.setattr(h3_modules, "transformer_inputs", dict)
+    component = _Component((np.zeros((1,), dtype=np.float32), np.zeros((1,), dtype=np.float32)))
+    transformer = _TransformerModule(component)
     assert transformer.prepare_adaln_plans([torch.tensor([0.5])]) is None
     tags = torch.tensor([1], dtype=torch.int64)
     positions = torch.zeros((1, 1, 3), dtype=torch.float32)
@@ -164,6 +152,8 @@ def test_transformer_adapter(
         local_embedding_layout={"unused": True},
     )
     assert isinstance(output, tuple)
+    ((args, observed),) = component.calls
+    assert not args
     assert observed["token_tags"] is tags
     assert observed["img_position_ids"].dtype == torch.float64
     assert "block_combined_indices" not in observed

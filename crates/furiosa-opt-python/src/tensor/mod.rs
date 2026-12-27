@@ -327,7 +327,7 @@ impl Tensor {
     /// Raises:
     ///     TypeError: This tensor is already in `Host`, `out` is given on a `Storage` tensor, or
     ///         `out` is not in `Host`.
-    ///     ValueError: `out` has another shape or dtype, or a `Storage` tensor has no values.
+    ///     ValueError: `out` has another shape or dtype.
     ///     OSError: Reading a `Storage` tensor fails.
     ///     RuntimeError: The transfer fails, or a call that writes an `Hbm` tensor failed.
     #[pyo3(signature = (out=None))]
@@ -378,7 +378,7 @@ impl Tensor {
     /// Raises:
     ///     TypeError: This tensor is already in `Hbm`, neither `device` nor `out` is given, both
     ///         are given, or the target is neither a `Device` nor a `Tensor[Hbm]`.
-    ///     ValueError: `out` has another shape or dtype, or a `Storage` tensor has no values.
+    ///     ValueError: `out` has another shape or dtype.
     ///     OSError: Reading a `Storage` tensor fails.
     ///     RuntimeError: The transfer fails.
     #[pyo3(signature = (device=None, *, out=None))]
@@ -446,6 +446,26 @@ impl Tensor {
         match &self.0 {
             TensorMemory::Storage(tensor) => Ok(tensor),
             _ => Err(PyTypeError::new_err("expected a Storage Tensor")),
+        }
+    }
+
+    /// A stored tensor of these values: a `Storage` tensor itself, or a copy of a `Host` one.
+    pub(super) fn to_storage(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<models::Tensor<models::host::Storage>> {
+        match &self.0 {
+            TensorMemory::Storage(tensor) => Ok(tensor.clone()),
+            TensorMemory::Host { shape, dtype, .. } => {
+                let bytes = self.read_host_bytes(py)?;
+                Ok(
+                    models::Tensor::from_bytes(bytes, shape.clone(), *dtype)
+                        .map_err(Error::from)?,
+                )
+            }
+            TensorMemory::Hbm { .. } => {
+                Err(PyTypeError::new_err("expected a Storage or Host Tensor"))
+            }
         }
     }
 

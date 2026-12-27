@@ -97,7 +97,9 @@ class Audio(typing.Generic[_M]):
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def replace(self, delta: Checkpoint) -> Audio[_M]:
+    def replace(
+        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+    ) -> Audio[_M]:
         r"""
         Build a new audio encoder in the same memory replacing leaves present in `delta` and sharing
         untouched leaves zero-copy.
@@ -107,7 +109,9 @@ class Audio(typing.Generic[_M]):
             ValueError: A delta tensor is malformed or incomplete.
             RuntimeError: The device fails.
         """
-    def overwrite(self, delta: Checkpoint) -> None:
+    def overwrite(
+        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+    ) -> None:
         r"""
         Overwrite this audio encoder's weights in place from `delta`.
 
@@ -236,7 +240,9 @@ class CausalLM(typing.Generic[_M]):
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def replace(self, delta: Checkpoint) -> CausalLM[_M]:
+    def replace(
+        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+    ) -> CausalLM[_M]:
         r"""
         Build a new causal language model in the same memory replacing leaves present in `delta` and
         sharing untouched leaves zero-copy.
@@ -246,7 +252,9 @@ class CausalLM(typing.Generic[_M]):
             ValueError: A delta tensor is malformed or incomplete.
             RuntimeError: The device fails.
         """
-    def overwrite(self, delta: Checkpoint) -> None:
+    def overwrite(
+        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+    ) -> None:
         r"""
         Overwrite this causal language model's weights in place from `delta`.
 
@@ -426,7 +434,9 @@ class Classifier(typing.Generic[_M]):
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def replace(self, delta: Checkpoint) -> Classifier[_M]:
+    def replace(
+        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+    ) -> Classifier[_M]:
         r"""
         Build a new sequence classifier in the same memory replacing leaves present in `delta` and
         sharing untouched leaves zero-copy.
@@ -436,7 +446,9 @@ class Classifier(typing.Generic[_M]):
             ValueError: A delta tensor is malformed or incomplete.
             RuntimeError: The device fails.
         """
-    def overwrite(self, delta: Checkpoint) -> None:
+    def overwrite(
+        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+    ) -> None:
         r"""
         Overwrite this sequence classifier's weights in place from `delta`.
 
@@ -570,7 +582,9 @@ class Decoder(typing.Generic[_M]):
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def replace(self, delta: Checkpoint) -> Decoder[_M]:
+    def replace(
+        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+    ) -> Decoder[_M]:
         r"""
         Build a new decoder in the same memory replacing leaves present in `delta` and sharing
         untouched leaves zero-copy.
@@ -580,7 +594,9 @@ class Decoder(typing.Generic[_M]):
             ValueError: A delta tensor is malformed or incomplete.
             RuntimeError: The device fails.
         """
-    def overwrite(self, delta: Checkpoint) -> None:
+    def overwrite(
+        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+    ) -> None:
         r"""
         Overwrite this decoder's weights in place from `delta`.
 
@@ -715,7 +731,7 @@ class Diffusion(typing.Generic[_M]):
             TypeError: This diffusion pipeline is already in HBM.
             ValueError: A tensor is missing, unexpected or malformed.
             NotImplementedError: `device` does not match the pipeline's required placement.
-            RuntimeError: The device fails or host weights were already placed.
+            RuntimeError: The device fails.
         """
     def text(self) -> diffusion.Text:
         r"""
@@ -1046,7 +1062,7 @@ class Tensor(typing.Generic[_M]):
         Raises:
             TypeError: This tensor is already in `Host`, `out` is given on a `Storage` tensor, or
                 `out` is not in `Host`.
-            ValueError: `out` has another shape or dtype, or a `Storage` tensor has no values.
+            ValueError: `out` has another shape or dtype.
             OSError: Reading a `Storage` tensor fails.
             RuntimeError: The transfer fails, or a call that writes an `Hbm` tensor failed.
         """
@@ -1064,7 +1080,7 @@ class Tensor(typing.Generic[_M]):
         Raises:
             TypeError: This tensor is already in `Hbm`, neither `device` nor `out` is given, both
                 are given, or the target is neither a `Device` nor a `Tensor[Hbm]`.
-            ValueError: `out` has another shape or dtype, or a `Storage` tensor has no values.
+            ValueError: `out` has another shape or dtype.
             OSError: Reading a `Storage` tensor fails.
             RuntimeError: The transfer fails.
         """
@@ -1137,7 +1153,9 @@ class Vision(typing.Generic[_M]):
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def replace(self, delta: Checkpoint) -> Vision[_M]:
+    def replace(
+        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+    ) -> Vision[_M]:
         r"""
         Build a new vision encoder in the same memory replacing leaves present in `delta` and
         sharing untouched leaves zero-copy.
@@ -1147,7 +1165,9 @@ class Vision(typing.Generic[_M]):
             ValueError: A delta tensor is malformed or incomplete.
             RuntimeError: The device fails.
         """
-    def overwrite(self, delta: Checkpoint) -> None:
+    def overwrite(
+        self, delta: Checkpoint | dict[str, Tensor[Storage]] | dict[str, Tensor[Host]]
+    ) -> None:
         r"""
         Overwrite this vision encoder's weights in place from `delta`.
 

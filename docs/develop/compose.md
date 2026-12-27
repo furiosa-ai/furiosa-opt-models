@@ -32,7 +32,7 @@ The shape of the API follows from four choices.
 - **Imperative `forward`, not point-free combinators.** A module's data flow is plain Rust, so a reader follows the operands and the weight tree stays free of execution wrappers and unit state tuples.
 - **Named structs, not closures.** A device weight tree must name each child, load it by its checkpoint name, and stack it across layers.
   A closure cannot carry those names, and the compiler inlines a named tree into one kernel.
-- **Two-stage host loading.** A checkpoint first becomes a `Storage` tree with zero bytes loaded.
+- **Two-stage host loading.** A checkpoint first becomes a tree of validated leaf recipes with zero bytes loaded.
   Validation and KV cache sizing then finish before any HBM is allocated, and only one leaf occupies host memory at a time.
   The kernel crate depends on no checkpoint or serialization library.
 
@@ -132,10 +132,11 @@ Each launch compiles the entry for its module and argument types, so a model add
 ## Weights and loading
 
 A model's weights are the leaves of its tree.
-`furiosa-opt-models` owns all checkpoint loading and memory transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) via a crate-internal `Load` trait (stage 1: `Checkpoint -> T<Storage>` or `T<Delta>`) and leaf-level `Transfer` (stage 2: `Storage -> Host / Hbm`, `Host <-> Hbm`, `borrow`, `replace`, `overwrite`).
+`furiosa-opt-models` owns all checkpoint loading and memory transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) via a crate-internal `Load` trait (stage 1: `Checkpoint -> T<Lazy>` or `T<Delta>`) and leaf-level `Transfer` (stage 2: `Lazy -> Staged / Hbm`, `Staged <-> Hbm`, `borrow`, `replace`, `overwrite`).
+A tree in `Lazy`, `Staged` or `Hbm` is what a model root in `host::Storage`, `host::Dram` or `device::Dram` holds.
 
 - **The model and its weights are one type.** A tree is generic over its memory ([`memory.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/memory.rs)): `T<Hbm>` owns its leaves in HBM, and a call borrows it as `T<&Hbm>`, which kernels run on.
-- **Direct HBM loads keep nothing on host.** `Storage -> Hbm` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
+- **Direct HBM loads keep nothing on host.** `Lazy -> Hbm` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
 - **Fields carry the checkpoint's names.** `Named<"name", M>` names a generic child, as Qwen3's `Named<"embed_tokens", ..>` does ([`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs)). Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/quantization.rs).
 - **Loads are strict.** A name the tree reads that the checkpoint lacks fails the load, and so does a checkpoint name that no field reads and no `ignore` prefix covers. A checkpoint that does not match the tree never loads in part.
 - **Tying is decided by type.** A size's geometry type fixes whether its head ties to its embedding, and the config must agree, so an untied fine-tune of a tied size is another size type. A tied leaf shares its target's HBM.
@@ -162,7 +163,7 @@ A layer shape is cut at its attention, and its weights' landings are placed, onl
 [The registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) names every upstream architecture once, under its model family, with the decoders its checkpoints load as, or none.
 Of the decoders a name lists, the one whose size serves the checkpoint loads; choosing it reads the config and the tensor names, never a weight.
 A refused name fails as `Unsupported` and an unknown one as `InvalidData`, so an error tells a model the stack does not serve yet from a name that does not exist.
-Opening a `Decoder` returns one `Decoder<Storage>` handle whatever its model, so the registry is a plain table and dispatches nothing; what a model computes stays in its family's code.
+`Decoder::from_checkpoint` returns one `Decoder<host::Storage>` handle whatever its model, so the registry is a plain table and dispatches nothing; what a model computes stays in its family's code.
 
 ## On the host
 

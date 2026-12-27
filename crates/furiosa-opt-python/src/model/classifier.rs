@@ -1,7 +1,7 @@
 //! Sequence classifier root (`Classifier`): a decoder that scores batches on a cache.
 
 use super::decoder::{adapter_source, decoder_options};
-use super::{Checkpoint, ClassifierModel, ModelMemory};
+use super::{Checkpoint, ClassifierModel, Delta, ModelMemory};
 use crate::Error;
 use crate::decoder::{self, AdapterSpec, Batch, Cache, CacheSpec, OpenAdapter, Output};
 use crate::tensor::{Device, Element, Tensor};
@@ -190,9 +190,9 @@ impl Classifier {
     ///     ValueError: A delta tensor is malformed or incomplete.
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Classifier[_M]"))]
-    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
+    fn replace(&self, py: Python<'_>, delta: Delta) -> Result<Self, Error> {
         Ok(Self {
-            model: self.model.replace(py, delta)?,
+            model: self.model.replace(py, &delta)?,
             adapters: self.adapters.clone(),
         })
     }
@@ -203,8 +203,8 @@ impl Classifier {
     ///     TypeError: This sequence classifier is in `Storage`; load to `Host` or `Hbm` first.
     ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
-        self.model.overwrite(py, delta)
+    fn overwrite(&self, py: Python<'_>, delta: Delta) -> Result<(), Error> {
+        self.model.overwrite(py, &delta)
     }
 
     /// Run `batch` on `cache`, returning `[rows, columns]` FP32 scores with the label columns

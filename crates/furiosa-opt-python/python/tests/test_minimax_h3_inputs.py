@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import furiosa_opt_models as engine
+from furiosa_opt_models.diffusion.minimax_h3 import inputs as h3_inputs
 from furiosa_opt_models.diffusion.minimax_h3 import transformer_inputs
 
 _NATIVE_TENSOR = engine.Tensor
@@ -210,3 +211,81 @@ def test_engine_transformer_normalizer_checks_mask_cardinality_before_override()
     invalid["update_audio_mask"] = np.ones((2,), dtype=np.bool_)
     with pytest.raises(ValueError, match="update mask must cover selected rows"):
         transformer_inputs(**invalid)
+
+
+def _metadata(**changes: object) -> h3_inputs.Metadata:
+    metadata: dict[str, object] = {
+        "sequence": 4,
+        "text_rows": [0],
+        "audio_rows": [1],
+        "video_rows": [2, 3],
+        "selected_video": [2],
+        "bounds": [0, 4, 4],
+        "max_seqlen_q": 4,
+        "requests": 1,
+        "refiner_bounds": [0, 1, 1],
+        "refiner_max_seqlen_q": 1,
+        "unique_timesteps": [0.25, 0.75],
+        "inverse_indices": [0, 1, 0, 0],
+        "token_tags": [1, 2, 0, 0],
+        "video_update_mask": [True],
+        "audio_update_mask": None,
+        "skip_mask_out_condition": False,
+        "video_layout": None,
+        "has_rope_table": False,
+    }
+    return cast(h3_inputs.Metadata, cast(object, metadata | changes))
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"requests": 2}, "transformer accepts one request per call"),
+        ({"audio_rows": []}, "video and audio row lists must be nonempty"),
+        (
+            {"bounds": [0, 3, 4]},
+            "packed bounds: actual [0, 3, 4], expected [0, 4, 4] for one request",
+        ),
+        (
+            {"sequence": 2, "bounds": [0, 4, 2]},
+            "packed bounds: live rows 4 exceed upstream sequence 2",
+        ),
+        ({"max_seqlen_q": 3}, "packed max_seqlen_q must equal the live row count"),
+        ({"refiner_bounds": [0, 1, 2]}, "refiner bounds must describe the single prompt"),
+        ({"token_tags": [1, 2, 0]}, "inverse_indices and token_tags must cover S rows"),
+        (
+            {"unique_timesteps": [0.25, float("inf")]},
+            "inverse_indices must select finite unique_timesteps",
+        ),
+        ({"text_rows": [4]}, "modality position_ids must index the upstream sequence"),
+        # A row past the sequence, and a sequence row of another modality.
+        ({"selected_video": [4]}, "selected video output must index valid video rows"),
+        ({"selected_video": [0]}, "selected video output must index valid video rows"),
+        (
+            {"video_layout": ([37, 24, 42], 3, 0)},
+            "video layout must describe 1344x768, 124 frames with no reference spans",
+        ),
+    ],
+)
+def test_normalizer_states_each_refusal(changes: dict[str, object], reason: str) -> None:
+    with pytest.raises(ValueError) as refused:
+        _ = h3_inputs.normalize_metadata(_metadata(**changes))
+    assert str(refused.value) == reason
+
+
+def test_normalizer_refuses_missing_and_mistyped_fields() -> None:
+    missing = dict(_metadata())
+    del missing["bounds"]
+    with pytest.raises(ValueError, match="missing bounds"):
+        _ = h3_inputs.normalize_metadata(cast(h3_inputs.Metadata, cast(object, missing)))
+    with pytest.raises(TypeError, match="skip_mask_out_condition must be a boolean"):
+        _ = h3_inputs.normalize_metadata(_metadata(skip_mask_out_condition=1))
+
+
+def test_normalizer_keeps_selection_order_and_repeats() -> None:
+    selected = [3, 2, 3]
+    normalized = h3_inputs.normalize_metadata(
+        _metadata(selected_video=selected, video_update_mask=[True] * 3)
+    )
+    assert normalized["selected_video"] == selected
+    assert normalized["video_mask"] == [True, True, True]

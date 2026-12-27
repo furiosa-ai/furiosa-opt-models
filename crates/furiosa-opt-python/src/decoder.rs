@@ -675,7 +675,8 @@ impl PyStubType for Kept {
 /// The cache a decoder's calls read: block formats, and the groups of layers that use them.
 /// `Cache(spec, device, blocks)` allocates its storage on `device`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.decoder")]
+#[pyclass(frozen, eq, module = "engine.decoder")]
+#[derive(PartialEq)]
 pub(super) struct CacheSpec {
     inner: decoder::cache::Spec,
 }
@@ -703,11 +704,34 @@ impl CacheSpec {
     fn groups(&self) -> Vec<Group> {
         self.inner.groups.iter().cloned().map(Group).collect()
     }
+
+    /// Blocks a `Cache` of this spec holds at most, whatever its memory: every layer addresses its
+    /// blocks by I32 byte offsets.
+    #[getter]
+    fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    /// Blocks whose layers fit `bytes_per_chip` together, `capacity` at most.
+    fn blocks(&self, bytes_per_chip: usize) -> usize {
+        self.inner.blocks(bytes_per_chip)
+    }
+
+    fn __repr__(&self) -> String {
+        let pools: Vec<_> = self.pools().iter().map(Pool::__repr__).collect();
+        let groups: Vec<_> = self.groups().iter().map(Group::__repr__).collect();
+        format!(
+            "CacheSpec(pools=[{}], groups=[{}])",
+            pools.join(", "),
+            groups.join(", ")
+        )
+    }
 }
 
 /// A block format.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.decoder")]
+#[pyclass(frozen, eq, module = "engine.decoder")]
+#[derive(PartialEq)]
 pub(super) struct Pool(decoder::Pool);
 
 #[gen_stub_pymethods]
@@ -724,11 +748,16 @@ impl Pool {
     fn bytes(&self) -> usize {
         self.0.bytes
     }
+
+    fn __repr__(&self) -> String {
+        format!("Pool(block={}, bytes={})", self.0.block, self.0.bytes)
+    }
 }
 
 /// Layers whose cache has one kind and takes its blocks from one pool.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.decoder")]
+#[pyclass(frozen, eq, module = "engine.decoder")]
+#[derive(PartialEq)]
 pub(super) struct Group(decoder::Group);
 
 #[gen_stub_pymethods]
@@ -768,6 +797,23 @@ impl Group {
             }
             decoder::cache::Window::Groups { size, count } => Some(size * count),
         }
+    }
+
+    fn __repr__(&self) -> String {
+        let kind = match self.0.kind {
+            decoder::Kind::Paged => "Kind.Paged()".to_owned(),
+            decoder::Kind::Recurrent => "Kind.Recurrent()".to_owned(),
+            decoder::Kind::Cross { length } => format!("Kind.Cross({length})"),
+        };
+        let window = match self.window() {
+            Some(window) => window.to_string(),
+            None => "None".to_owned(),
+        };
+        let (pool, layers) = (self.0.pool, &self.0.layers);
+        format!(
+            "Group(pool={pool}, layers=range({}, {}), kind={kind}, window={window})",
+            layers.start, layers.end
+        )
     }
 }
 
@@ -820,6 +866,12 @@ impl Cache {
     #[getter]
     fn blocks(&self) -> usize {
         self.inner.blocks()
+    }
+
+    /// HBM bytes all layers hold together on each chip.
+    #[getter]
+    fn bytes(&self) -> usize {
+        self.inner.bytes()
     }
 
     /// Each layer's storage, group by group, for host snapshots of assigned blocks; a copy to the
