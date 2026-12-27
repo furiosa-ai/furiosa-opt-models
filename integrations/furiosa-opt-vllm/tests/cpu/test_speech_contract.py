@@ -254,3 +254,43 @@ def test_public_streaming_pcm_allowed_when_async_chunk_enabled(boundary: Any) ->
     )
     asyncio.run(server._prepare_speech_generation(request2))
     assert requests[1].ref_audio == requests[0].ref_audio
+
+
+def test_public_refuses_remote_urls_and_local_paths(boundary: Any, tmp_path: Any) -> None:
+    server, requests, _ = boundary
+    clip = reference()
+    path = tmp_path / "reference.wav"
+    path.write_bytes(base64.b64decode(clip.partition(",")[2]))
+    for bad in [
+        "http://169.254.169.254/latest/meta-data/",
+        "https://example.test/reference.wav",
+        path.as_uri(),
+        str(path),
+        "/etc/passwd",
+    ]:
+        request = speech_request(
+            model="Qwen/Qwen3-TTS-12Hz-1.7B-Base", input="hello", ref_audio=bad
+        )
+        response = asyncio.run(create_speech(server, request))
+        assert response.status_code == 400
+        assert "base64 audio clip or data URI" in response.detail
+    assert requests == []
+
+
+def test_public_clips_resampling_fir_overshoot(boundary: Any) -> None:
+    server, requests, _ = boundary
+    step = np.where((np.arange(1600) // 16) % 2 == 0, 1.0, -1.0).astype(np.float32)
+    buffer = io.BytesIO()
+    sf.write(buffer, step, 16000, format="WAV", subtype="FLOAT")
+    clip = "data:audio/wav;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    request = speech_request(model="Qwen/Qwen3-TTS-12Hz-1.7B-Base", input="hello", ref_audio=clip)
+    asyncio.run(server._prepare_speech_generation(request))
+    assert len(requests) == 1
+    samples, rate = sf.read(
+        io.BytesIO(base64.b64decode(requests[0].ref_audio.partition(",")[2])),
+        dtype="float32",
+        always_2d=True,
+    )
+    assert rate == 24000
+    assert np.isfinite(samples).all()
+    assert float(np.abs(samples).max()) <= 1.0

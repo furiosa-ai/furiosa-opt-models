@@ -24,7 +24,7 @@ mod qwen3_tts;
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, RowBytes, Rows, Staged, Table, TablePlacement, TableRow};
 pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
-pub use qwen3_tts::{CodePredictor, PreparedFrames, Sampling, Speaking};
+pub use qwen3_tts::{CodePredictor, PreparedFrames, Sampling, Speaking, SpeakingOutput};
 
 use crate::load::{self, Quantization};
 use crate::registry::Implementation;
@@ -51,14 +51,12 @@ use furiosa_opt_models::tensor::memory::{Dtype, Hbm, alias, dtype};
 use furiosa_opt_models::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
-use std::any::Any;
 use std::convert::Infallible;
 use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::Arc;
 
 /// One sequence chunk: `tokens` appended after the `cached` positions already in the cache.
 pub struct Request {
@@ -152,8 +150,6 @@ pub struct HbmTensor {
     pub buffer: HbmBuffer,
     pub shape: Vec<usize>,
     pub dtype: Dtype,
-    /// Optional per-call state whose lifetime follows the returned tensor.
-    pub opaque: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 /// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
@@ -169,7 +165,6 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
             buffer: rows.into_buffer(),
             shape,
             dtype: dtype::<T>()?,
-            opaque: None,
         })
     }
 }

@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import wraps
 from typing import Any
 
-from furiosa_opt_engine._speech_request import normalize
+from furiosa_opt_vllm.omni._speech_request import normalize
 
 
 def register() -> None:

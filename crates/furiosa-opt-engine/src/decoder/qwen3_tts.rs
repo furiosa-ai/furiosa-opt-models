@@ -7,6 +7,7 @@ use super::{
 use crate::AsyncModule;
 use crate::function::{Function, forward};
 use crate::weights::Weights;
+use furiosa_opt_models::Then;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError, Named};
 use furiosa_opt_models::models::decoder::attention::{self, Geometry, qwen3_tts};
 use furiosa_opt_models::models::decoder::{form, launch};
@@ -15,7 +16,7 @@ use furiosa_opt_models::modules::language::Backbone;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_models::ops::index::copy as ops_copy;
 use furiosa_opt_models::ops::index::{
-    copy,
+    SumCodebooks, copy,
     gather::{self, Gather},
     table::ByteOffset,
 };
@@ -27,7 +28,6 @@ use furiosa_opt_models::tensor::cache::{Block, Blocks};
 use furiosa_opt_models::tensor::mapping::Packets;
 use furiosa_opt_models::tensor::memory::{Hbm, alias};
 use furiosa_opt_models::tensor::parallel::Chip;
-use furiosa_opt_models::{Module, Then};
 use furiosa_opt_std::prelude::{AxisName, *};
 use std::io;
 use std::marker::PhantomData;
@@ -49,92 +49,15 @@ type TalkerHidden = <Talker as Geometry>::Hidden;
 type TalkerVocabulary = <Talker as Geometry>::Vocabulary;
 type Picks = axis::Rows<{ Block::SIZE * Sixteen::SIZE }>;
 type Spoken = qwen3_tts::Text;
-type FeatureTile = axis::Rows<32>;
-type FeatureTiles = m![Spoken / FeatureTile];
 type TtsTextWidth = qwen3_tts::TextWidth;
 type TtsTextInner = qwen3_tts::TextInner;
 type TtsTextVocabulary = qwen3_tts::TextVocabulary;
 type TtsCodecRows = qwen3_tts::CodecRows;
 
-/// Sum one frame's sixteen adjacent gathered codebook rows in FP32, rounding once to BF16.
-#[derive(DeviceSend)]
-struct SumCodebooks;
-
-impl Module<&HbmTensor<bf16, Chip, m![Picks, Spoken]>, (), &mut ()> for SumCodebooks {
-    type Output = HbmTensor<bf16, Chip, m![Block, Spoken]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: (),
-        _: &mut (),
-        rows: &HbmTensor<bf16, Chip, m![Picks, Spoken]>,
-    ) -> Self::Output {
-        let mut output = HbmTensor::<bf16, Chip, m![Block, Spoken]>::new();
-        let source =
-            // SAFETY: gather offsets use `frame * Sixteen + codebook`, matching this row-major
-            // view; the product and element order are unchanged by the reshape.
-            unsafe { rows.view().reshape::<Chip, m![Block, Sixteen, Spoken]>() };
-        for tile in 0..<FeatureTiles as M>::SIZE {
-            let rows = source.tile::<FeatureTiles, 1, m![
-                Block,
-                Sixteen,
-                Spoken / FeatureTile = 1 # (Spoken / FeatureTile),
-                Spoken % FeatureTile
-            ]>(tile);
-            let rows = rows
-                .to_dm::<m![1 # 2], m![1 # 256], m![Block, Sixteen, Spoken % FeatureTile]>(
-                    &mut device.tdma,
-                );
-            let reduced = device
-                .main
-                .begin(rows.view())
-                .fetch::<
-                    m![Block, Sixteen, (Spoken % FeatureTile) / 8],
-                    m![(Spoken % FeatureTile) % 8],
-                >()
-                .fetch_cast::<f32>()
-                .collect::<
-                    m![Block, Sixteen, (Spoken % FeatureTile) / 8],
-                    m![(Spoken % FeatureTile) % 8],
-                >()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<
-                    m![Block, Sixteen, (Spoken % FeatureTile) / 4],
-                    m![(Spoken % FeatureTile) % 4],
-                >()
-                .vector_intra_slice_reduce::<
-                    Sixteen,
-                    m![Block, (Spoken % FeatureTile) / 4],
-                    m![(Spoken % FeatureTile) % 4],
-                >(IntraSliceReduceOpF32::Add)
-                .vector_widen_concat::<
-                    m![Block, (Spoken % FeatureTile) / 8],
-                    m![(Spoken % FeatureTile) % 8],
-                >()
-                .vector_final()
-                .cast::<bf16, m![(Spoken % FeatureTile) % 8 # 16]>()
-                .commit_trim::<m![(Spoken % FeatureTile) % 8]>()
-                .commit::<m![Block, Spoken % FeatureTile]>();
-            reduced.view().to_hbm_view(
-                &mut device.tdma,
-                output.view_mut().tile::<FeatureTiles, 1, m![
-                    Block,
-                    Spoken / FeatureTile = 1 #{!} (Spoken / FeatureTile),
-                    Spoken % FeatureTile
-                ]>(tile),
-            );
-        }
-        output
-    }
-}
-
 /// The code predictor and an alias of its otherwise unused token table.
 pub struct CodePredictor {
     model: ModelTree,
     table: HbmBuffer,
-    last: Mutex<Option<Rows<bf16, Symbol<Hidden>>>>,
 }
 
 /// Retain another owner of the table buffer so a call can write projected rows into it.
@@ -206,11 +129,7 @@ impl CodePredictor {
     pub fn from_model(mut model: ModelTree) -> Self {
         let (base, table) = shared_table(model.model);
         model.model = base;
-        Self {
-            model,
-            table,
-            last: Mutex::new(None),
-        }
+        Self { model, table }
     }
 }
 
@@ -226,6 +145,146 @@ impl Implements for CodePredictor {
 impl<'a> Load<&'a Checkpoint> for CodePredictor {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         ModelTree::load(context, from).map(Self::from_model)
+    }
+}
+
+impl CodePredictor {
+    /// Run the code predictor's backbone and return `(step, hidden)` without launching `lm_head`.
+    async fn hidden(
+        &self,
+        device: &mut Device,
+        layers: &mut <Self as Model>::Layers,
+        batch: Batch<'_, <Self as Model>::Adapter>,
+        tiling: Tiling,
+    ) -> io::Result<(usize, Rows<bf16, Symbol<Hidden>>)> {
+        let unsupported = |message| io::Error::new(io::ErrorKind::Unsupported, message);
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let other = io::Error::other;
+        let positions = batch.positions();
+        if positions.len() > ProjectionRows::SIZE {
+            return Err(invalid(
+                "a predictor call has more rows than its projection tile",
+            ));
+        }
+        let mut steps = batch.kept().iter().map(|&row| positions[row]);
+        let step = steps.next().unwrap_or(1);
+        if steps.any(|other| other != step) {
+            return Err(unsupported(
+                "the kept rows of a predictor call share one position",
+            ));
+        }
+        if !(1..=qwen3_tts::GROUPS).contains(&step) {
+            return Err(invalid(
+                "a kept row picks an entry of a later codebook, at 1 to 15",
+            ));
+        }
+        if positions
+            .iter()
+            .any(|&position| position > qwen3_tts::GROUPS)
+        {
+            return Err(invalid("a frame's sequence holds 16 rows"));
+        }
+
+        let text_bytes = Rows::<bf16, Symbol<Text>>::bytes();
+        let inputs = HbmBuffer::alloc(device, ProjectionRows::SIZE * text_bytes).map_err(other)?;
+        let input_row = |buffer: &HbmBuffer, at: usize| {
+            buffer
+                .alias(at * text_bytes..(at + 1) * text_bytes)
+                .map_err(io::Error::other)
+        };
+        let mut given = vec![false; positions.len()];
+        let mut pairs = Vec::new();
+        for (rows, values) in batch.overrides() {
+            for (at, call) in rows.enumerate() {
+                given[call] = true;
+                pairs.push((input_row(values, at)?, input_row(&inputs, call)?));
+            }
+        }
+        if positions
+            .iter()
+            .zip(&given)
+            .any(|(&position, &given)| position == 0 && !given)
+        {
+            return Err(invalid(
+                "a frame's first row is the talker's hidden row, an override",
+            ));
+        }
+
+        let lanes = <axis::Lanes<ProjectionRows> as AxisName>::SIZE;
+        let word = Rows::<i32, m![1]>::bytes();
+        let ids_bytes = HbmTensor::<i32, Chip, Packets<ProjectionRows>>::size();
+        for table in 1..=qwen3_tts::GROUPS {
+            let rows: Vec<usize> = (0..positions.len())
+                .filter(|&call| !given[call] && positions[call] == table)
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let zeros = vec![0; ids_bytes];
+            let ids = HostBufferSlice::from(&zeros[..])
+                .to_hbm(&mut device.pdma)
+                .await
+                .map_err(other)?;
+            let mut tokens = rows
+                .iter()
+                .enumerate()
+                .map(|(at, &call)| {
+                    let at = (at / lanes) * 8 + at % lanes;
+                    Ok((
+                        batch.token(call)?,
+                        ids.alias(at * word..(at + 1) * word).map_err(other)?,
+                    ))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            copy(device, tokens.iter_mut().map(|(from, to)| (&*from, to)))?;
+            let ids: HbmTensor<i32, Chip, Packets<ProjectionRows>> = alias(&ids, ..)?;
+            let offsets: HbmTensor<i32, Chip, m![ProjectionRows]> = Function::new(
+                &ByteOffset::<bf16, m![Text], m![ProjectionRows]>::default(),
+                forward,
+            )
+            .forward(device, (), &mut (), &ids)
+            .await?;
+            let values = if table == 1 {
+                Function::new(&Gather, forward)
+                    .forward(device, (), &mut (), (&self.model.talker_table, &offsets))
+                    .await?
+            } else {
+                Function::new(&Gather, forward)
+                    .forward(
+                        device,
+                        (),
+                        &mut (),
+                        (&self.model.tables[table - 2], &offsets),
+                    )
+                    .await?
+            };
+            let values = values.into_buffer();
+            for (at, &call) in rows.iter().enumerate() {
+                pairs.push((input_row(&values, at)?, input_row(&inputs, call)?));
+            }
+        }
+        copy(device, pairs.iter_mut().map(|(from, to)| (&*from, to)))?;
+
+        let inputs: HbmTensor<bf16, Chip, m![ProjectionRows, Text]> = alias(&inputs, ..)?;
+        let projection = &self.model.small_to_mtp_projection;
+        let projection = Affine::new(&projection.weight, &projection.bias);
+        let projected: HbmTensor<bf16, Chip, m![ProjectionRows, Hidden]> =
+            Function::new(&projection, forward)
+                .forward(device, (), &mut (), &inputs)
+                .await?;
+        let first = qwen3_tts::Codebook::SIZE;
+        let width = Rows::<bf16, Symbol<Hidden>>::bytes();
+        let mut placed = self
+            .table
+            .alias(first * width..(first + ProjectionRows::SIZE) * width)
+            .map_err(other)?;
+        let projected = projected.into_buffer();
+        copy(device, [(&projected, &mut placed)])?;
+
+        let batch = batch.named(device, first).await?;
+        let hidden =
+            <Base as Model>::call(&self.model.model, device, layers, batch, tiling).await?;
+        Ok((step, hidden))
     }
 }
 
@@ -256,140 +315,7 @@ impl Model for CodePredictor {
     ) -> impl Future<Output = io::Result<Self::Output>> + Send {
         let this = self;
         async move {
-            let unsupported = |message| io::Error::new(io::ErrorKind::Unsupported, message);
-            let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-            let other = io::Error::other;
-            let positions = batch.positions();
-            if positions.len() > ProjectionRows::SIZE {
-                return Err(invalid(
-                    "a predictor call has more rows than its projection tile",
-                ));
-            }
-            let mut steps = batch.kept().iter().map(|&row| positions[row]);
-            let step = steps.next().unwrap_or(1);
-            if steps.any(|other| other != step) {
-                return Err(unsupported(
-                    "the kept rows of a predictor call share one position",
-                ));
-            }
-            if !(1..=qwen3_tts::GROUPS).contains(&step) {
-                return Err(invalid(
-                    "a kept row picks an entry of a later codebook, at 1 to 15",
-                ));
-            }
-            if positions
-                .iter()
-                .any(|&position| position > qwen3_tts::GROUPS)
-            {
-                return Err(invalid("a frame's sequence holds 16 rows"));
-            }
-
-            let text_bytes = Rows::<bf16, Symbol<Text>>::bytes();
-            let inputs =
-                HbmBuffer::alloc(device, ProjectionRows::SIZE * text_bytes).map_err(other)?;
-            let input_row = |buffer: &HbmBuffer, at: usize| {
-                buffer
-                    .alias(at * text_bytes..(at + 1) * text_bytes)
-                    .map_err(io::Error::other)
-            };
-            let mut given = vec![false; positions.len()];
-            let mut pairs = Vec::new();
-            for (rows, values) in batch.overrides() {
-                for (at, call) in rows.enumerate() {
-                    given[call] = true;
-                    pairs.push((input_row(values, at)?, input_row(&inputs, call)?));
-                }
-            }
-            if positions
-                .iter()
-                .zip(&given)
-                .any(|(&position, &given)| position == 0 && !given)
-            {
-                return Err(invalid(
-                    "a frame's first row is the talker's hidden row, an override",
-                ));
-            }
-
-            let lanes = <axis::Lanes<ProjectionRows> as AxisName>::SIZE;
-            let word = Rows::<i32, m![1]>::bytes();
-            let ids_bytes = HbmTensor::<i32, Chip, Packets<ProjectionRows>>::size();
-            for table in 1..=qwen3_tts::GROUPS {
-                let rows: Vec<usize> = (0..positions.len())
-                    .filter(|&call| !given[call] && positions[call] == table)
-                    .collect();
-                if rows.is_empty() {
-                    continue;
-                }
-                let zeros = vec![0; ids_bytes];
-                let ids = HostBufferSlice::from(&zeros[..])
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .map_err(other)?;
-                let mut tokens = rows
-                    .iter()
-                    .enumerate()
-                    .map(|(at, &call)| {
-                        let at = (at / lanes) * 8 + at % lanes;
-                        Ok((
-                            batch.token(call)?,
-                            ids.alias(at * word..(at + 1) * word).map_err(other)?,
-                        ))
-                    })
-                    .collect::<io::Result<Vec<_>>>()?;
-                copy(device, tokens.iter_mut().map(|(from, to)| (&*from, to)))?;
-                let ids: HbmTensor<i32, Chip, Packets<ProjectionRows>> = alias(&ids, ..)?;
-                let offsets: HbmTensor<i32, Chip, m![ProjectionRows]> = Function::new(
-                    &ByteOffset::<bf16, m![Text], m![ProjectionRows]>::default(),
-                    forward,
-                )
-                .forward(device, (), &mut (), &ids)
-                .await?;
-                let values = if table == 1 {
-                    Function::new(&Gather, forward)
-                        .forward(device, (), &mut (), (&this.model.talker_table, &offsets))
-                        .await?
-                } else {
-                    Function::new(&Gather, forward)
-                        .forward(
-                            device,
-                            (),
-                            &mut (),
-                            (&this.model.tables[table - 2], &offsets),
-                        )
-                        .await?
-                };
-                let values = values.into_buffer();
-                for (at, &call) in rows.iter().enumerate() {
-                    pairs.push((input_row(&values, at)?, input_row(&inputs, call)?));
-                }
-            }
-            copy(device, pairs.iter_mut().map(|(from, to)| (&*from, to)))?;
-
-            let inputs: HbmTensor<bf16, Chip, m![ProjectionRows, Text]> = alias(&inputs, ..)?;
-            let projection = &this.model.small_to_mtp_projection;
-            let projection = Affine::new(&projection.weight, &projection.bias);
-            let projected: HbmTensor<bf16, Chip, m![ProjectionRows, Hidden]> =
-                Function::new(&projection, forward)
-                    .forward(device, (), &mut (), &inputs)
-                    .await?;
-            let first = qwen3_tts::Codebook::SIZE;
-            let width = Rows::<bf16, Symbol<Hidden>>::bytes();
-            let mut placed = this
-                .table
-                .alias(first * width..(first + ProjectionRows::SIZE) * width)
-                .map_err(other)?;
-            let projected = projected.into_buffer();
-            copy(device, [(&projected, &mut placed)])?;
-
-            let batch = batch.named(device, first).await?;
-            let hidden =
-                <Base as Model>::call(&this.model.model, device, layers, batch, tiling).await?;
-            let retained = hidden.buffer().alias(..).map_err(other)?;
-            let saved = Rows::new(&retained, 0..hidden.len())?;
-            *this
-                .last
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saved);
+            let (step, hidden) = this.hidden(device, layers, batch, tiling).await?;
             if hidden.len() == 0 {
                 return Rows::new(hidden.buffer(), 0..0);
             }
@@ -408,7 +334,7 @@ impl Model for CodePredictor {
     }
 }
 
-/// The code predictor's FP32 scores, computed from the hidden rows of its last call.
+/// The code predictor's FP32 scores, computed directly from its backbone hidden rows.
 struct Scoring {
     predictor: CodePredictor,
 }
@@ -465,23 +391,11 @@ impl Model for Scoring {
     ) -> impl Future<Output = io::Result<Self::Output>> + Send {
         let predictor = &self.predictor;
         async move {
-            let positions = batch.positions();
-            let mut steps = batch.kept().iter().map(|&row| positions[row]);
-            let step = steps.next().unwrap_or(1);
-            if steps.any(|other| other != step) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "the kept rows of a predictor call share one position",
-                ));
-            }
-            let _ = predictor.call(device, layers, batch, tiling).await?;
-            let hidden = predictor
-                .last
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-                .ok_or_else(|| io::Error::other("the predictor call retained its hidden rows"))?;
+            let (step, hidden) = predictor.hidden(device, layers, batch, tiling).await?;
             let count = hidden.len();
+            if count == 0 {
+                return Rows::new(hidden.buffer(), 0..0);
+            }
             let row = Rows::<bf16, Symbol<Hidden>>::bytes();
             // The HBM row projection kernel works on 128-row tiles. Predictor calls hold at most
             // 64 rows, so stage them in that tile and ignore the unused results below.
@@ -541,18 +455,8 @@ pub struct PreparedFrames {
 
 /// A talker call's scores and the per-call state needed to finish its frames.
 pub struct SpeakingOutput {
-    scores: Rows<f32, m![TalkerVocabulary]>,
-    prepared: Arc<PreparedFrames>,
-}
-
-impl TryFrom<SpeakingOutput> for super::HbmTensor {
-    type Error = io::Error;
-
-    fn try_from(output: SpeakingOutput) -> io::Result<Self> {
-        let mut tensor = Self::try_from(output.scores)?;
-        tensor.opaque = Some(output.prepared);
-        Ok(tensor)
-    }
+    pub scores: super::HbmTensor,
+    pub prepared: PreparedFrames,
 }
 
 impl Speaking {
@@ -573,7 +477,6 @@ impl Speaking {
         let predictor = CodePredictor {
             model: predictor,
             table: predictor_table,
-            last: Mutex::new(None),
         };
         let tiling = Tiling::default();
         Self {
@@ -608,9 +511,93 @@ impl<'a> Load<&'a Checkpoint> for Speaking {
     }
 }
 
+impl Speaking {
+    fn call_prepared<'a>(
+        &'a self,
+        device: &'a mut Device,
+        layers: &'a mut <Self as Model>::Layers,
+        batch: Batch<'a, <Self as Model>::Adapter>,
+        tiling: Tiling,
+    ) -> impl Future<Output = io::Result<(Rows<f32, m![TalkerVocabulary]>, PreparedFrames)>> + Send + 'a
+    {
+        let talker = &self.talker;
+        let table = &self.table;
+        let head = &self.head.head;
+        let owner = self.identity.clone();
+        async move {
+            let first = TalkerVocabulary::SIZE - <Talker as Decode>::Rows::SIZE;
+            let row = Rows::<bf16, Symbol<TalkerHidden>>::bytes();
+            let batch = batch
+                .place(
+                    device,
+                    table,
+                    TablePlacement {
+                        first: TableRow(first),
+                        row_bytes: RowBytes(row),
+                    },
+                )
+                .await?;
+            let hidden = TalkerBase::call(talker, device, layers, batch, tiling).await?;
+            let count = hidden.len();
+            let saved_buffer = hidden.buffer().alias(..).map_err(io::Error::other)?;
+            let saved = Rows::new(&saved_buffer, 0..count)?;
+            let prepared = PreparedFrames {
+                hidden: Mutex::new(Some(saved)),
+                owner,
+            };
+            if count == 0 {
+                let empty = HbmBuffer::alloc(device, 0).map_err(io::Error::other)?;
+                return Ok((Rows::new(&empty, 0..0)?, prepared));
+            }
+            // The HBM row projection kernel works on 128-row tiles. Talker calls hold at most
+            // 64 rows, so stage them in that tile and keep only their scores.
+            let storage =
+                HbmBuffer::alloc(device, ProjectionRows::SIZE * row).map_err(io::Error::other)?;
+            let source = hidden
+                .buffer()
+                .alias(..count * row)
+                .map_err(io::Error::other)?;
+            let mut target = storage.alias(..count * row).map_err(io::Error::other)?;
+            copy(device, [(&source, &mut target)])?;
+            let hidden: HbmTensor<bf16, Chip, m![ProjectionRows, TalkerHidden]> =
+                alias(&storage, ..)?;
+            let projection = Unrounded::<TalkerHidden, TalkerVocabulary, Chip, _, _>(
+                Affine::new(&head.weight, &head.bias),
+                PhantomData,
+            );
+            let scores: HbmTensor<f32, Chip, m![ProjectionRows, TalkerVocabulary]> =
+                Function::new(&projection, forward)
+                    .forward(device, (), &mut (), &hidden)
+                    .await?;
+            Ok((Rows::new(&scores.into_buffer(), 0..count)?, prepared))
+        }
+    }
+
+    /// Run `requests` on `cache` and return both the first-codebook score tensor and the typed
+    /// [`PreparedFrames`] state required to complete the remaining fifteen codebooks.
+    pub async fn forward(
+        &self,
+        device: &mut Device,
+        cache: &Cache,
+        requests: &[Request],
+        tiling: Tiling,
+    ) -> io::Result<SpeakingOutput> {
+        let limits = Self::limits(tiling);
+        let batch = Batch::new(requests, &limits, cache, &[])?;
+        let mut layers = cache.lend(Self::layers)?;
+        let (scores, prepared) = self
+            .call_prepared(device, &mut layers, batch, tiling)
+            .await?;
+        Ok(SpeakingOutput {
+            scores: scores.try_into()?,
+            prepared,
+        })
+    }
+}
+
 impl Model for Speaking {
     const OUTPUT: Output = Output::Scores;
-    type Output = SpeakingOutput;
+    type Output = Rows<f32, m![TalkerVocabulary]>;
     type Layers = <TalkerBase as Model>::Layers;
     type Adapter = <TalkerBase as Model>::Adapter;
 
@@ -633,66 +620,48 @@ impl Model for Speaking {
         batch: Batch<'_, Self::Adapter>,
         tiling: Tiling,
     ) -> impl Future<Output = io::Result<Self::Output>> + Send {
-        let talker = &self.talker;
-        let table = &self.table;
-        let head = &self.head.head;
-        let prepared = Arc::new(PreparedFrames {
-            hidden: Mutex::new(None),
-            owner: self.identity.clone(),
-        });
-        let call_state = prepared.clone();
         async move {
-            let first = TalkerVocabulary::SIZE - <Talker as Decode>::Rows::SIZE;
-            let row = Rows::<bf16, Symbol<TalkerHidden>>::bytes();
-            let batch = batch
-                .place(
-                    device,
-                    table,
-                    TablePlacement {
-                        first: TableRow(first),
-                        row_bytes: RowBytes(row),
-                    },
-                )
-                .await?;
-            let hidden = TalkerBase::call(talker, device, layers, batch, tiling).await?;
-            let saved_buffer = hidden.buffer().alias(..).map_err(io::Error::other)?;
-            let saved = Rows::new(&saved_buffer, 0..hidden.len())?;
-            *call_state
-                .hidden
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saved);
-
-            let count = hidden.len();
-            let row = Rows::<bf16, Symbol<TalkerHidden>>::bytes();
-            // The HBM row projection kernel works on 128-row tiles. Talker calls hold at most
-            // 64 rows, so stage them in that tile and keep only their scores.
-            let storage =
-                HbmBuffer::alloc(device, ProjectionRows::SIZE * row).map_err(io::Error::other)?;
-            let source = hidden
-                .buffer()
-                .alias(..count * row)
-                .map_err(io::Error::other)?;
-            let mut target = storage.alias(..count * row).map_err(io::Error::other)?;
-            copy(device, [(&source, &mut target)])?;
-            let hidden: HbmTensor<bf16, Chip, m![ProjectionRows, TalkerHidden]> =
-                alias(&storage, ..)?;
-            let projection = Unrounded::<TalkerHidden, TalkerVocabulary, Chip, _, _>(
-                Affine::new(&head.weight, &head.bias),
-                PhantomData,
-            );
-            let scores: HbmTensor<f32, Chip, m![ProjectionRows, TalkerVocabulary]> =
-                Function::new(&projection, forward)
-                    .forward(device, (), &mut (), &hidden)
-                    .await?;
-            Ok(SpeakingOutput {
-                scores: Rows::new(&scores.into_buffer(), 0..count)?,
-                prepared,
-            })
+            let (scores, _prepared) = self.call_prepared(device, layers, batch, tiling).await?;
+            Ok(scores)
         }
     }
 }
 
 impl Speaking {
+    /// Validate speaker ownership, counts, first-codebook bounds, and sampling parameters before
+    /// consuming `prepared`'s stored hidden rows so an invalid call never corrupts state.
+    fn take_prepared(
+        identity: &Arc<()>,
+        prepared: &PreparedFrames,
+        firsts: &[i32],
+        sampling: Sampling,
+        seeds: &[u64],
+    ) -> io::Result<Rows<bf16, Symbol<TalkerHidden>>> {
+        let invalid =
+            |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_string());
+        if !Arc::ptr_eq(identity, &prepared.owner) {
+            return Err(invalid("frames belong to another speaker"));
+        }
+        sampling.validate()?;
+        for &first in firsts {
+            Scoring::token(1, first)?;
+        }
+        let mut guard = prepared
+            .hidden
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(rows) = guard.as_ref() else {
+            return Err(invalid("frames follow their talker call"));
+        };
+        let count = rows.len();
+        if firsts.len() != count || seeds.len() != count {
+            return Err(invalid("a first entry and a seed a kept row of the call"));
+        }
+        guard
+            .take()
+            .ok_or_else(|| invalid("frames follow their talker call"))
+    }
+
     /// The frames of `prepared`'s kept rows whose first entries are `firsts`, in kept order:
     /// each row's sixteen entries, the other fifteen picked as `sampling` says from the code
     /// predictor's FP32 scores, the predictor fed the row's hidden values and the entries before,
@@ -706,25 +675,8 @@ impl Speaking {
         seeds: &[u64],
     ) -> io::Result<Vec<[i32; Sixteen::SIZE]>> {
         let other = io::Error::other;
-        let invalid =
-            |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_string());
-        if !Arc::ptr_eq(&self.identity, &prepared.owner) {
-            return Err(invalid("frames belong to another speaker"));
-        }
-        let mut hidden = prepared
-            .hidden
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = hidden.as_ref().map_or(0, |rows| rows.len());
-        if hidden.is_none() {
-            return Err(invalid("frames follow their talker call"));
-        }
-        if firsts.len() != count || seeds.len() != count {
-            return Err(invalid("a first entry and a seed a kept row of the call"));
-        }
-        let hidden = hidden
-            .take()
-            .ok_or_else(|| invalid("frames follow their talker call"))?;
+        let hidden = Self::take_prepared(&self.identity, prepared, firsts, sampling, seeds)?;
+        let count = hidden.len();
         let mut frames: Vec<[i32; Sixteen::SIZE]> = (firsts.iter())
             .map(|&first| std::array::from_fn(|group| if group == 0 { first } else { 0 }))
             .collect();
@@ -1017,20 +969,26 @@ pub struct Sampling {
 impl Sampling {
     /// A sampled pick with Transformers' valid parameter ranges.
     pub fn new(temperature: f32, top_k: usize, top_p: f32) -> io::Result<Self> {
+        let sampling = Self {
+            temperature,
+            top_k,
+            top_p,
+        };
+        sampling.validate()?;
+        Ok(sampling)
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
         let invalid = |reason| io::Error::new(io::ErrorKind::InvalidInput, reason);
-        if !temperature.is_finite() || temperature < 0.0 {
+        if !self.temperature.is_finite() || self.temperature < 0.0 {
             return Err(invalid(
                 "sampling temperature must be finite and nonnegative",
             ));
         }
-        if !top_p.is_finite() || !(0.0 < top_p && top_p <= 1.0) {
+        if !self.top_p.is_finite() || !(0.0 < self.top_p && self.top_p <= 1.0) {
             return Err(invalid("sampling top_p must be finite and in (0, 1]"));
         }
-        Ok(Self {
-            temperature,
-            top_k,
-            top_p,
-        })
+        Ok(())
     }
 
     /// The first highest score's.
@@ -1166,4 +1124,41 @@ async fn gather_rows_into<
     Function::new(&Gather, forward)
         .forward(device, (), &mut (), (table, &offsets))
         .await
+}
+
+#[cfg(test)]
+mod prepared_frames_tests {
+    use super::{PreparedFrames, Sampling, Speaking};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn invalid_inputs_reject_before_consuming_prepared_frames() {
+        let owner = Arc::new(());
+        let other = Arc::new(());
+        let prepared = PreparedFrames {
+            hidden: Mutex::new(None),
+            owner: owner.clone(),
+        };
+        // Wrong speaker fails with InvalidInput.
+        assert!(Speaking::take_prepared(&other, &prepared, &[], Sampling::GREEDY, &[]).is_err());
+        // Out-of-range first codebook token fails before inspecting/taking hidden state.
+        let err = Speaking::take_prepared(&owner, &prepared, &[3072], Sampling::GREEDY, &[1])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let err = Speaking::take_prepared(&owner, &prepared, &[-1], Sampling::GREEDY, &[1])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Invalid sampling parameters fail before inspecting/taking hidden state.
+        let bad_sampling = Sampling {
+            temperature: -1.0,
+            top_k: 0,
+            top_p: 1.0,
+        };
+        let err = Speaking::take_prepared(&owner, &prepared, &[], bad_sampling, &[])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
 }

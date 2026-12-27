@@ -1,4 +1,4 @@
-"""The model-facing public contract shared by the two Qwen3-TTS Base adapters."""
+"""The model-facing public contract shared by the Qwen3-TTS Base serving adapters."""
 
 from __future__ import annotations
 
@@ -10,10 +10,7 @@ import math
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from importlib import import_module
-from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
-from urllib.request import urlopen
 
 FRAME_BLOCK = 16
 CODEC_VOCAB = 3072
@@ -50,11 +47,26 @@ def _integer(value: object, name: str, lower: int, upper: int) -> int:
     return value
 
 
+def _decode_inline_audio(value: str) -> bytes:
+    """Decode an inline base64 clip or base64 data URI; refuse remote URLs and local paths."""
+    if value.startswith("data:"):
+        header, sep, encoded = value.partition(",")
+        if not sep or ";base64" not in header.lower():
+            raise ValueError("ref_audio must be a base64 audio clip or data URI")
+    else:
+        if "://" in value or value.startswith(("/", "\\", "~", ".")):
+            raise ValueError("ref_audio must be a base64 audio clip or data URI")
+        encoded = value
+    try:
+        return base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ValueError("ref_audio must be a base64 audio clip or data URI") from error
+
+
 def reference_audio(value: object) -> str:
-    """Resolve one reference once, validate its duration and return mono 24 kHz float WAV."""
+    """Decode an inline base64 reference, validate duration and return mono 24 kHz float WAV."""
     import numpy as np
 
-    # Speech extras come from the adapter wheels; the native engine also works on its own.
     sf = import_module("soundfile")
     resample_poly = import_module("scipy.signal").resample_poly
 
@@ -62,33 +74,17 @@ def reference_audio(value: object) -> str:
         value = value[0]
     if not isinstance(value, str) or not value:
         raise ValueError("Base requires one ref_audio clip")
-    parsed = urlparse(value)
-    cache_key: tuple[int, int, int, bytes] | None = None
-    if parsed.scheme in ("http", "https"):
-        with urlopen(value, timeout=30) as response:
-            payload = response.read(MAX_REFERENCE_BYTES + 1)
-    elif parsed.scheme == "file" or (not parsed.scheme and _is_file(value)):
-        path = Path(unquote(parsed.path)) if parsed.scheme else Path(value)
-        with path.open("rb") as source:
-            payload = source.read(MAX_REFERENCE_BYTES + 1)
-    else:
-        cache_key = (
-            id(sf.info),
-            id(sf.read),
-            len(value),
-            hashlib.blake2b(value.encode("utf-8"), digest_size=16).digest(),
-        )
-        cached = _REF_AUDIO_CACHE.get(cache_key)
-        if cached is not None:
-            _REF_AUDIO_CACHE.move_to_end(cache_key)
-            return cached
-        encoded = value.partition(",")[2] if value.startswith("data:") else value
-        try:
-            payload = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError) as error:
-            raise ValueError(
-                "ref_audio must be a readable audio URL, file or base64 clip"
-            ) from error
+    cache_key = (
+        id(sf.info),
+        id(sf.read),
+        len(value),
+        hashlib.blake2b(value.encode("utf-8"), digest_size=16).digest(),
+    )
+    cached = _REF_AUDIO_CACHE.get(cache_key)
+    if cached is not None:
+        _REF_AUDIO_CACHE.move_to_end(cache_key)
+        return cached
+    payload = _decode_inline_audio(value)
     if len(payload) > MAX_REFERENCE_BYTES:
         raise ValueError("ref_audio exceeds 10 MiB")
     try:
@@ -110,24 +106,18 @@ def reference_audio(value: object) -> str:
     if rate != 24000:
         divisor = math.gcd(rate, 24000)
         samples = resample_poly(samples, 24000 // divisor, rate // divisor).astype(np.float32)
-    if not np.isfinite(samples).all() or np.abs(samples).max() > 1:
-        raise ValueError("ref_audio samples after resampling must be finite and in [-1, 1]")
+        if not np.isfinite(samples).all():
+            raise ValueError("ref_audio samples after resampling must be finite")
+        # Polyphase FIR filtering can ring slightly past +/-1.0 on full-scale valid PCM.
+        samples = np.clip(samples, -1.0, 1.0)
     # FLOAT avoids another PCM rounding; both model workers read exactly these same samples.
     output = io.BytesIO()
     sf.write(output, samples, 24000, format="WAV", subtype="FLOAT")
     result = "data:audio/wav;base64," + base64.b64encode(output.getvalue()).decode("ascii")
-    if cache_key is not None:
-        _REF_AUDIO_CACHE[cache_key] = result
-        if len(_REF_AUDIO_CACHE) > _REF_AUDIO_CACHE_MAX:
-            _REF_AUDIO_CACHE.popitem(last=False)
+    _REF_AUDIO_CACHE[cache_key] = result
+    if len(_REF_AUDIO_CACHE) > _REF_AUDIO_CACHE_MAX:
+        _REF_AUDIO_CACHE.popitem(last=False)
     return result
-
-
-def _is_file(value: str) -> bool:
-    try:
-        return Path(value).is_file()
-    except OSError:
-        return False
 
 
 def normalize(
@@ -151,13 +141,6 @@ def normalize(
         "x_vector_only_mode",
         "non_streaming_mode",
         "response_format",
-        "temperature",
-        "top_k",
-        "top_p",
-        "repetition_penalty",
-        "max_new_tokens",
-        "seed",
-        "extra_params",
         "stream",
         "stream_format",
         "speed",
@@ -168,28 +151,34 @@ def normalize(
         "ambient_sound",
         "duration_seconds",
         "speaker_embedding",
+        "max_new_tokens",
+        "temperature",
+        "top_k",
+        "top_p",
+        "repetition_penalty",
+        "seed",
+        "extra_params",
     }
-    unknown = set(values) - supported
+    unknown = sorted(set(values) - supported)
     if unknown:
-        raise ValueError(f"unsupported speech fields: {sorted(unknown)}")
-    task = values.get("task_type") or "Base"
-    voice = values.get("voice", values.get("speaker"))
-    if isinstance(voice, dict):
-        if "id" not in voice:
-            raise ValueError("voice must name the Base voice")
-        voice = voice.get("id")
-    if task != "Base" or (voice is not None and str(voice).lower() not in ("base", "alloy", "")):
-        raise ValueError(
-            "Both integrations support only Base; CustomVoice and VoiceDesign are unsupported"
-        )
+        raise ValueError(f"unsupported Base speech option: {unknown[0]}")
     text = _text(values.get("input"), "input", 4096)
-    transcript = _text(values.get("ref_text"), "ref_text", 4096, optional=True)
-    instructions = values.get("instructions", values.get("instruct"))
-    if (
-        "instructions" in values
-        and "instruct" in values
-        and values["instructions"] != values["instruct"]
-    ):
+    task = values.get("task_type")
+    if task is not None and task != "Base":
+        raise ValueError("Qwen3-TTS supports only task_type='Base'")
+    voice = values.get("voice")
+    speaker = values.get("speaker")
+    if speaker is not None and voice not in (None, "alloy", "Base", speaker):
+        raise ValueError("voice and speaker disagree")
+    chosen = speaker if speaker is not None else voice
+    if chosen not in (None, "alloy", "Base"):
+        raise ValueError("Qwen3-TTS supports only Base voice cloning, not named voices")
+    transcript = _text(values.get("ref_text"), "ref_text", 2048, optional=True)
+    instructions = values.get("instructions")
+    instruct = values.get("instruct")
+    if instructions is None:
+        instructions = instruct
+    elif instruct is not None and instruct != instructions:
         raise ValueError("instructions and instruct disagree")
     instructions = _text(instructions, "instructions", 512, optional=True)
     mode = values.get("x_vector_only_mode")

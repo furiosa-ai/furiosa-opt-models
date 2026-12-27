@@ -1,12 +1,13 @@
-//! The Qwen3-TTS classes: `Speaker`, `SpeakerEncoder`, and `SpeechEncoder`. The speech
-//! tokenizer's decoder loads as an `engine.Vocoder` of the `Qwen3TTSCode2Wav` architecture.
+//! The Qwen3-TTS classes: `PreparedFrames`, `Speaker`, `SpeakerEncoder`, and `SpeechEncoder`.
+//! The speech tokenizer's decoder loads as an `engine.Vocoder` of the `Qwen3TTSCode2Wav`
+//! architecture.
 
 use super::{Checkpoint, Decoder, Weights};
-use crate::decoder::{self as py_decoder, Adapter, Cache, CacheSpec, Output, Request};
+use crate::decoder::{Adapter, Cache, CacheSpec, Output, Request};
 use crate::tensor::{Device, Element, HbmTensor};
 use crate::{Context, Error, Shared};
 use furiosa_opt_engine as engine;
-use furiosa_opt_engine::decoder::{self, PreparedFrames, Speaking};
+use furiosa_opt_engine::decoder::{self, Speaking};
 use furiosa_opt_engine::speech::encoder as encoding;
 use furiosa_opt_engine::speech::speaker as speaking;
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::speaker;
@@ -23,16 +24,25 @@ use std::sync::{Arc, PoisonError};
 
 /// Adds the Qwen3-TTS classes to `module`.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<PreparedFrames>()?;
     module.add_class::<Speaker>()?;
     module.add_class::<SpeakerEncoder>()?;
     module.add_class::<SpeechEncoder>()
 }
 
+/// Per-call talker hidden state returned by `Speaker.forward` and consumed once by `Speaker.frames`.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.qwen3_tts")]
+pub(super) struct PreparedFrames {
+    inner: Arc<decoder::PreparedFrames>,
+    context: Shared,
+}
+
 /// vLLM-Omni's `Qwen3TTSTalkerForConditionalGeneration`, loaded on a device: the talker, its
 /// codec head and its code predictor, and the tables and projection its input rows read. A call
-/// returns each kept row's FP32 scores of its frame's first entry, `[rows, 3328]`, the suppressed
-/// control rows and the compiled rows past the 3072 lowest; every input row is an override the
-/// caller builds with `text`, `codec`, `add` and `frame_rows`.
+/// returns each kept row's FP32 scores of its frame's first entry, `[rows, 3328]`, together with
+/// its typed `PreparedFrames` state; every input row is an override the caller builds with `text`,
+/// `codec`, `add` and `frame_rows`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.qwen3_tts")]
 pub(super) struct Speaker {
@@ -121,7 +131,7 @@ impl Speaker {
         self.decoder.output().into()
     }
 
-    /// Run `requests` on `cache` using this speaker's loaded weights.
+    /// Run `requests` on `cache` using this speaker's loaded weights, returning `(scores, prepared)`.
     #[pyo3(signature = (requests, cache, adapters=None))]
     fn forward(
         &self,
@@ -133,19 +143,40 @@ impl Speaker {
             imports = ("collections.abc",)
         ))]
         adapters: Option<Vec<Option<PyRef<'_, Adapter>>>>,
-    ) -> Result<HbmTensor, Error> {
-        py_decoder::forward_raw(
-            py,
-            &self.decoder,
-            &self.weights,
-            &self.context,
-            cache,
-            requests,
-            adapters.unwrap_or_default(),
-        )
+    ) -> Result<(HbmTensor, PreparedFrames), Error> {
+        if !Arc::ptr_eq(&cache.context, &self.context) {
+            return Err(PyValueError::new_err("the cache lies on another device").into());
+        }
+        if adapters
+            .as_ref()
+            .is_some_and(|list| list.iter().any(Option::is_some))
+        {
+            return Err(PyValueError::new_err("Qwen3-TTS speaker takes no adapter").into());
+        }
+        let speaking = Speaking::from_weights(&self.weights)?;
+        let requests = (requests.iter())
+            .map(|request| request.on(&self.context))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let tiling = self.decoder.tiling();
+        let output = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            runtime.block_on(speaking.forward(device, &cache.inner, &requests, tiling))
+        })?;
+        let scores = HbmTensor {
+            buffer: output.scores.buffer,
+            shape: output.scores.shape,
+            dtype: output.scores.dtype,
+            context: self.context.clone(),
+        };
+        let prepared = PreparedFrames {
+            inner: Arc::new(output.prepared),
+            context: self.context.clone(),
+        };
+        Ok((scores, prepared))
     }
 
-    /// The frames belonging to `scores` whose first entries are `firsts`, one each in kept order:
+    /// The frames belonging to `prepared` whose first entries are `firsts`, one each in kept order:
     /// `[rows, 16]` I32 on the host, the other fifteen entries drawn from the code
     /// predictor's FP32 scores, the predictor fed the row's hidden values and the entries before.
     /// A draw is the first highest at `temperature` 0, else from the softmax over `temperature`
@@ -153,15 +184,16 @@ impl Speaker {
     /// row draws from its seed of `seeds`. A call's frames are given once.
     ///
     /// Raises:
-    ///     ValueError: `scores` is not a score tensor from this speaker, its frame state was
-    ///         already consumed, or `firsts` or `seeds` has another count than its kept rows.
+    ///     ValueError: `prepared` does not belong to this speaker, its frame state was already
+    ///         consumed, `firsts` or `seeds` has another count than its kept rows, or a first
+    ///         entry or sampling parameter is out of range.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (scores, firsts, seeds, temperature = 0.0, top_k = 0, top_p = 1.0))]
+    #[pyo3(signature = (prepared, firsts, seeds, temperature = 0.0, top_k = 0, top_p = 1.0))]
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.int32]", imports = ("numpy", "numpy.typing")))]
     fn frames(
         &self,
         py: Python<'_>,
-        scores: PyRef<'_, HbmTensor>,
+        prepared: PyRef<'_, PreparedFrames>,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int]", imports = ("collections.abc",)))]
         firsts: Vec<i32>,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int]", imports = ("collections.abc",)))]
@@ -171,15 +203,11 @@ impl Speaker {
         top_p: f32,
     ) -> Result<Py<PyAny>, Error> {
         let speaking = Speaking::from_weights(&self.weights)?;
-        if !Arc::ptr_eq(&scores.context, &self.context) {
-            return Err(PyValueError::new_err("scores lie on another device").into());
+        if !Arc::ptr_eq(&prepared.context, &self.context) {
+            return Err(PyValueError::new_err("prepared frames lie on another device").into());
         }
-        let prepared: Arc<PreparedFrames> = scores
-            .opaque
-            .as_ref()
-            .and_then(|state| state.clone().downcast().ok())
-            .ok_or_else(|| PyValueError::new_err("scores have no talker frame state"))?;
         let sampling = decoder::Sampling::new(temperature, top_k, top_p)?;
+        let prepared = prepared.inner.clone();
         let frames = py.detach(|| {
             let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
             let Context { device, runtime } = &mut *shared;
@@ -318,7 +346,6 @@ fn run(
         shape: rows.shape,
         dtype: rows.dtype,
         context: context.clone(),
-        opaque: rows.opaque,
     })
 }
 
@@ -384,7 +411,6 @@ impl SpeakerEncoder {
             shape: vec![1, speaker::Embedding::SIZE],
             dtype: Dtype::BF16,
             context: self.context.clone(),
-            opaque: None,
         })
     }
 }

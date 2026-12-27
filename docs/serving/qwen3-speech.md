@@ -55,7 +55,7 @@ adapters apply the same public Base request contract:
 | Field | Shared behavior |
 | --- | --- |
 | `voice` / `task_type` | Base only. Omitted voice, `Base`, and the OpenAI default `alloy` select the reference voice. Named/precomputed voices, CustomVoice and VoiceDesign are refused. |
-| `ref_audio` | One base64 clip/data URI, HTTP(S) URL or local file; at most 10 MiB. Audio is decoded, mixed to mono and resampled to 24 kHz before either model worker reads it. The reference must yield 5–2048 mel frames (up to about 21.8 s). |
+| `ref_audio` | One base64 clip or data URI (remote URLs and local file paths are refused); at most 10 MiB. Audio is decoded, mixed to mono and resampled to 24 kHz before either model worker reads it. The reference must yield 5–2048 mel frames (up to about 21.8 s). |
 | `ref_text` / `x_vector_only_mode` | Omitted/null/blank transcript automatically selects x-vector cloning. A nonempty transcript selects in-context cloning. Explicit `true` selects x-vector; explicit `false` requires a nonempty transcript. |
 | `instructions` (alias `instruct`) | Optional style/emotion text, up to 512 characters, projected before the Base prompt. |
 | `language` | `Auto` or a language in the checkpoint's codec-language map, case-insensitive; unknown languages are refused. |

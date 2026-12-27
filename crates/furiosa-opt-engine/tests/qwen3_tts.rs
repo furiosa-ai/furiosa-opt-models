@@ -8,11 +8,10 @@ mod common;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 
 use furiosa_opt_engine::decoder::{
-    self, Cache, CodePredictor, HbmTensor, Instance, Keep, Model as DecoderModel, Output,
-    PreparedFrames, Request, Rows, Sampling, Speaking,
+    self, Cache, CodePredictor, HbmTensor, Instance, Keep, Model as DecoderModel, Output, Request,
+    Rows, Sampling, Speaking, SpeakingOutput,
 };
 use furiosa_opt_engine::speech;
 use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Tiling, Vocoder, Weights};
@@ -675,22 +674,14 @@ fn speaks_each_frame_as_transformers() {
                 mask: None,
                 overrides: vec![(0, upload(&mut device, row(position)).await)],
             };
-            let scores = model
+            let SpeakingOutput { scores, prepared } = speaking
                 .forward(
                     &mut device,
-                    &weights,
                     &cache,
                     std::slice::from_ref(&request),
-                    &[],
+                    model.tiling(),
                 )
                 .await
-                .unwrap();
-            let prepared: Arc<PreparedFrames> = scores
-                .opaque
-                .as_ref()
-                .unwrap()
-                .clone()
-                .downcast()
                 .unwrap();
             assert_eq!(scores.shape, vec![1, qwen3_tts::Codec::SIZE]);
             if position + 1 >= prefill {

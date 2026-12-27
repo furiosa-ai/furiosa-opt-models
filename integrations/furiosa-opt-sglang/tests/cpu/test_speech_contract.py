@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from furiosa_opt_engine._speech_request import normalize
+from furiosa_opt_sglang._speech_request import normalize
 from furiosa_opt_sglang.serving import SpeechRequest, speech
 
 pytestmark = pytest.mark.cpu
@@ -179,17 +179,11 @@ def test_shared_contract_rejects_unsupported_tasks_and_bounds(fields: dict[str, 
         normalize({"input": "hello", "ref_audio": reference(), **fields}, ["English"])
 
 
-def test_shared_reference_forms_resolve_one_clip(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_shared_reference_forms_resolve_one_clip() -> None:
     clip = reference()
-    payload = base64.b64decode(clip.partition(",")[2])
-    path = tmp_path / "reference.wav"
-    path.write_bytes(payload)
-    monkeypatch.setattr(
-        "furiosa_opt_engine._speech_request.urlopen", lambda *args, **kwargs: io.BytesIO(payload)
-    )
-    forms = [clip, [clip], str(path), path.as_uri(), "https://example.test/reference.wav"]
+    raw_base64 = clip.partition(",")[2]
+    payload = base64.b64decode(raw_base64)
+    forms = [clip, [clip], raw_base64]
     normalized = [
         normalize({"input": "hello", "ref_audio": form}, ["English"])["ref_audio"] for form in forms
     ]
@@ -206,3 +200,38 @@ def test_shared_reference_forms_resolve_one_clip(
         assert samples.shape == expected.shape == (2400, 1)
         assert samples.dtype == expected.dtype == np.dtype("float32")
         np.testing.assert_array_equal(samples, expected)
+
+
+def test_shared_contract_refuses_remote_urls_and_local_paths(tmp_path: Any) -> None:
+    clip = reference()
+    payload = base64.b64decode(clip.partition(",")[2])
+    path = tmp_path / "reference.wav"
+    path.write_bytes(payload)
+    for bad in [
+        "http://169.254.169.254/latest/meta-data/",
+        "https://example.test/reference.wav",
+        path.as_uri(),
+        str(path),
+        "/etc/passwd",
+        "data:audio/wav,not-base64",
+    ]:
+        with pytest.raises(ValueError, match="base64 audio clip or data URI"):
+            normalize({"input": "hello", "ref_audio": bad}, ["English"])
+
+
+def test_shared_contract_clips_resampling_fir_overshoot() -> None:
+    # Full-scale square wave at 16 kHz triggers Gibbs ringing slightly above 1.0 when resampled to
+    # 24 kHz with polyphase FIR; valid PCM must be clipped to [-1, 1] rather than rejected.
+    step = np.where((np.arange(1600) // 16) % 2 == 0, 1.0, -1.0).astype(np.float32)
+    buffer = io.BytesIO()
+    sf.write(buffer, step, 16000, format="WAV", subtype="FLOAT")
+    clip = "data:audio/wav;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    normalized = normalize({"input": "hello", "ref_audio": clip}, ["English"])["ref_audio"]
+    samples, rate = sf.read(
+        io.BytesIO(base64.b64decode(normalized.partition(",")[2])),
+        dtype="float32",
+        always_2d=True,
+    )
+    assert rate == 24000
+    assert np.isfinite(samples).all()
+    assert float(np.abs(samples).max()) <= 1.0

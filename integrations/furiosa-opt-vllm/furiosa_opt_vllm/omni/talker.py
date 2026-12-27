@@ -47,9 +47,9 @@ from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine._speech_request import FRAME_BLOCK
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.omni import stage
+from furiosa_opt_vllm.omni._speech_request import FRAME_BLOCK
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -288,7 +288,7 @@ class Runner(OmniConnectorModelRunnerMixin):
                 )
                 if done:
                     completing.append(req_id)
-            scores = speaker.forward(requests, cache)
+            scores, prepared = speaker.forward(requests, cache)
             if not completing:
                 continue
             host = torch.from_numpy(scores.to_host().numpy())
@@ -298,7 +298,7 @@ class Runner(OmniConnectorModelRunnerMixin):
                 for state, row in zip(states, host, strict=True)
             ]
             drawn = speaker.frames(
-                scores,
+                prepared,
                 firsts,
                 [state.sampler.seed() for state in states],
                 **self._subtalker(),

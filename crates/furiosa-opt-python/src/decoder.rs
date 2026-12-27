@@ -94,7 +94,6 @@ pub(super) fn forward_raw(
         shape: rows.shape,
         dtype: rows.dtype,
         context: context.clone(),
-        opaque: rows.opaque,
     })
 }
 
@@ -180,7 +179,7 @@ impl Request {
 impl Request {
     /// This request as the call on the device of `context` reads it; refuses a tensor on another
     /// device.
-    fn on(&self, context: &Shared) -> Result<decoder::Request, Error> {
+    pub(crate) fn on(&self, context: &Shared) -> Result<decoder::Request, Error> {
         let buffer = |tensor: &Py<HbmTensor>| -> Result<_, Error> {
             let tensor = tensor.get();
             if !Arc::ptr_eq(&tensor.context, context) {
@@ -413,8 +412,8 @@ pub(super) enum Kind {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct Cache {
-    inner: decoder::Cache,
-    context: Shared,
+    pub(crate) inner: decoder::Cache,
+    pub(crate) context: Shared,
 }
 
 #[gen_stub_pymethods]

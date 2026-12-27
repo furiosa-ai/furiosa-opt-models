@@ -107,7 +107,7 @@ def issue(runner: Runner, batch: ScheduleBatch) -> GenerationBatchResult:
             )
             completed.append((work, count, last))
 
-        scores = speaker.forward(requests, storage)
+        scores, prepared = speaker.forward(requests, storage)
         completing = [work for work, _, last in completed if last]
         for work, count, _ in completed:
             work.position += count
@@ -125,7 +125,7 @@ def issue(runner: Runner, batch: ScheduleBatch) -> GenerationBatchResult:
         ]
         seeds = [speech.seed(work.state) for work in completing]
         frames = speaker.frames(
-            scores,
+            prepared,
             engine_firsts,
             seeds,
             temperature=speech.subtalker_temperature,

@@ -71,16 +71,17 @@ def test_speech_endpoint_runs_prefill_decode_and_codec_eos(
         def add(pairs: list[tuple[torch.Tensor | None, torch.Tensor | None]]) -> torch.Tensor:
             return torch.cat([sum(row for row in pair if row is not None) for pair in pairs])
 
-        def forward(self, requests: list[Any], storage: object) -> SimpleNamespace:
+        def forward(self, requests: list[Any], storage: object) -> tuple[SimpleNamespace, object]:
             calls.extend(requests)
             scores = np.zeros((len(requests), 8), dtype=np.float32)
             scores[:, 3 if len(calls) == 3 and not exhausted else 0] = 10
-            return SimpleNamespace(to_host=lambda: SimpleNamespace(numpy=lambda: scores))
+            return SimpleNamespace(to_host=lambda: SimpleNamespace(numpy=lambda: scores)), object()
 
         @staticmethod
         def frames(
-            scores: object, firsts: list[int], seeds: list[int], **kwargs: object
+            prepared: object, firsts: list[int], seeds: list[int], **kwargs: object
         ) -> torch.Tensor:
+            assert prepared is not None
             return torch.tensor([[first] * 16 for first in firsts])
 
         @staticmethod

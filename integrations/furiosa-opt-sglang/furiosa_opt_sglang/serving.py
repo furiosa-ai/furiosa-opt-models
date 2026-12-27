@@ -12,7 +12,7 @@ from fastapi.responses import Response
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from sglang.srt.managers.io_struct import GenerateReqInput
 
-from furiosa_opt_engine._speech_request import normalize
+from furiosa_opt_sglang._speech_request import normalize
 from furiosa_opt_sglang.request import TTS
 from furiosa_opt_sglang.tts import (
     _assistant_text,

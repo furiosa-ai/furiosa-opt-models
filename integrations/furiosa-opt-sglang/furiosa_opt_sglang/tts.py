@@ -16,7 +16,7 @@ import torchaudio.functional
 from transformers import AutoTokenizer
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine._speech_request import CODEC_VOCAB, FRAME_BLOCK
+from furiosa_opt_sglang._speech_request import CODEC_VOCAB, FRAME_BLOCK
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig

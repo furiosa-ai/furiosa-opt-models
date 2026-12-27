@@ -12,19 +12,26 @@ import furiosa_opt_engine as engine
 from furiosa_opt_engine import decoder
 
 __all__ = [
+    "PreparedFrames",
     "Speaker",
     "SpeakerEncoder",
     "SpeechEncoder",
 ]
 
 @typing.final
+class PreparedFrames:
+    r"""
+    Per-call talker hidden state returned by `Speaker.forward` and consumed once by `Speaker.frames`.
+    """
+
+@typing.final
 class Speaker:
     r"""
     vLLM-Omni's `Qwen3TTSTalkerForConditionalGeneration`, loaded on a device: the talker, its
     codec head and its code predictor, and the tables and projection its input rows read. A call
-    returns each kept row's FP32 scores of its frame's first entry, `[rows, 3328]`, the suppressed
-    control rows and the compiled rows past the 3072 lowest; every input row is an override the
-    caller builds with `text`, `codec`, `add` and `frame_rows`.
+    returns each kept row's FP32 scores of its frame's first entry, `[rows, 3328]`, together with
+    its typed `PreparedFrames` state; every input row is an override the caller builds with `text`,
+    `codec`, `add` and `frame_rows`.
     """
     @property
     def architecture(self) -> builtins.str: ...
@@ -58,13 +65,13 @@ class Speaker:
         requests: collections.abc.Sequence[decoder.Request],
         cache: decoder.Cache,
         adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
-    ) -> engine.HbmTensor:
+    ) -> tuple[engine.HbmTensor, PreparedFrames]:
         r"""
-        Run `requests` on `cache` using this speaker's loaded weights.
+        Run `requests` on `cache` using this speaker's loaded weights, returning `(scores, prepared)`.
         """
     def frames(
         self,
-        scores: engine.HbmTensor,
+        prepared: PreparedFrames,
         firsts: collections.abc.Sequence[int],
         seeds: collections.abc.Sequence[int],
         temperature: builtins.float = 0.0,
@@ -72,7 +79,7 @@ class Speaker:
         top_p: builtins.float = 1.0,
     ) -> numpy.typing.NDArray[numpy.int32]:
         r"""
-        The frames belonging to `scores` whose first entries are `firsts`, one each in kept order:
+        The frames belonging to `prepared` whose first entries are `firsts`, one each in kept order:
         `[rows, 16]` I32 on the host, the other fifteen entries drawn from the code
         predictor's FP32 scores, the predictor fed the row's hidden values and the entries before.
         A draw is the first highest at `temperature` 0, else from the softmax over `temperature`
@@ -80,8 +87,9 @@ class Speaker:
         row draws from its seed of `seeds`. A call's frames are given once.
 
         Raises:
-            ValueError: `scores` is not a score tensor from this speaker, its frame state was
-                already consumed, or `firsts` or `seeds` has another count than its kept rows.
+            ValueError: `prepared` does not belong to this speaker, its frame state was already
+                consumed, `firsts` or `seeds` has another count than its kept rows, or a first
+                entry or sampling parameter is out of range.
             RuntimeError: The device fails.
         """
     def frame_rows(
