@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Final, Literal, TypedDict, get_args
@@ -47,7 +48,7 @@ from furiosa_opt_vllm.admission import (
     encoder_options,
     quantization,
 )
-from furiosa_opt_vllm.platform import FuriosaPlatform
+from furiosa_opt_vllm.platform import SCORES, FuriosaPlatform
 
 # Every speculative method vLLM names.
 UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
@@ -813,6 +814,24 @@ def test_keeps_quantization(named: QuantizationMethods | None, tmp_path: Path) -
         model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, quantization=named
     )
     assert arguments.create_engine_config().model_config.quantization == "fp8"
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize("quantization", [None, "fp8_per_tensor"], ids=["bf16", "fp8"])
+def test_samples_with_scores(
+    quantization: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A BF16 model's calls return vocabulary scores, so its requests may sample; the same
+    checkpoint quantized at load returns none, so they are refused."""
+    monkeypatch.setenv(SCORES, "0" if quantization is None else "1")
+    model = "Qwen/Qwen3-1.7B"
+    AutoConfig.from_pretrained(model, revision=INVENTORY.revisions[model]).save_pretrained(tmp_path)
+    _ = EngineArgs(
+        model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, quantization=quantization
+    ).create_engine_config()
+    admitted = nullcontext() if quantization is None else pytest.raises(RefusedRequest)
+    with admitted:
+        FuriosaPlatform.validate_request(tokens_input([1, 2]), SamplingParams(temperature=1.0))
 
 
 @pytest.mark.usefixtures("platform_env")

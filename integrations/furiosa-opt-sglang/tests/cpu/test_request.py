@@ -13,7 +13,7 @@ from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.server_args import prepare_server_args
 from transformers import PretrainedConfig
 
-from furiosa_opt_sglang.platform import Refused
+from furiosa_opt_sglang.platform import SCORES, Refused
 from furiosa_opt_sglang.request import validate_request
 
 Value: TypeAlias = float | int | str | dict[str, float] | dict[str, bool]
@@ -31,6 +31,12 @@ def manager() -> TokenizerManager:
     )
     manager.preferred_sampling_params = None
     return manager
+
+
+@pytest.fixture
+def scored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The platform found that the served model's steps can read vocabulary scores."""
+    monkeypatch.setenv(SCORES, "1")
 
 
 # The sampling parameters of plain greedy decoding, which the plugin serves.
@@ -138,7 +144,7 @@ def test_refuses_multimodal(
     assert error.value.option == option
 
 
-REFUSED = "serves only greedy decoding, without logprobs or logit changes"
+REFUSED = "serves only greedy decoding for this model, without logprobs or logit changes"
 
 
 @pytest.mark.parametrize(
@@ -148,7 +154,6 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
             {"temperature": 0.8},
             "top_k",
             f"requires temperature 0 or top_k 1: {REFUSED}",
-            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             id="top_k",
         ),
         *(
@@ -156,9 +161,6 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
                 {field: value},
                 field,
                 REFUSED,
-                marks=pytest.mark.feature(
-                    "Sampling, logprobs and logit controls", when="unsupported"
-                ),
                 id=field,
             )
             for field, value in (
@@ -167,7 +169,6 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
                 ("frequency_penalty", 0.2),
                 ("presence_penalty", 0.2),
                 ("min_new_tokens", 2),
-                ("beam_width", 2),
             )
         ),
         *(
@@ -175,7 +176,6 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
                 {field: value},
                 field,
                 REFUSED,
-                marks=pytest.mark.feature("Structured outputs", when="unsupported"),
                 id=field,
             )
             for field, value in (
@@ -189,7 +189,6 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
             {"watermark": {"enabled": True}},
             "watermark",
             REFUSED,
-            marks=pytest.mark.feature("Watermarking", when="unsupported"),
             id="watermark",
         ),
         # SGLang biases the scores of a request given any logit bias, even an empty one.
@@ -197,7 +196,6 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
             {"logit_bias": {}},
             "logit_bias",
             REFUSED,
-            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             id="logit_bias-empty",
         ),
     ],
@@ -215,7 +213,6 @@ def test_refuses_sampling(
 
 
 @pytest.mark.feature("Text generation")
-@pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported")
 def test_refuses_preferred_sampling(manager: TokenizerManager) -> None:
     """The server's preferred sampling counts where a request leaves a parameter out."""
     manager.preferred_sampling_params = {"temperature": 0.7}
@@ -231,23 +228,14 @@ def test_refuses_preferred_sampling(manager: TokenizerManager) -> None:
         pytest.param(
             "custom_logit_processor",
             "processor",
-            marks=pytest.mark.feature("Custom logits processors", when="unsupported"),
         ),
         pytest.param(
             "return_logprob",
             True,
-            marks=[
-                pytest.mark.feature("Text generation"),
-                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
-            ],
         ),
         pytest.param(
             "return_sampling_mask",
             True,
-            marks=[
-                pytest.mark.feature("Text generation"),
-                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
-            ],
         ),
     ],
 )
@@ -259,6 +247,32 @@ def test_refuses_readout(manager: TokenizerManager, option: str, value: str | bo
     with pytest.raises(Refused) as error:
         validate_request(manager, request, [1, 2])
     assert (error.value.option, error.value.requirement) == (option, REFUSED)
+
+
+@pytest.mark.usefixtures("scored")
+@pytest.mark.parametrize(
+    "sampling",
+    [
+        {"temperature": 0.8, "top_p": 0.9},
+        {"temperature": 0, "repetition_penalty": 1.2},
+        {"temperature": 0, "logit_bias": {"1": 2.0}},
+        {"temperature": 0, "regex": "a"},
+    ],
+    ids=["sampled", "penalty", "bias", "grammar"],
+)
+def test_admits_sampling_with_scores(manager: TokenizerManager, sampling: dict[str, Value]) -> None:
+    """A model whose calls return vocabulary scores samples and reports logprobs."""
+    request = GenerateReqInput(input_ids=[1, 2], sampling_params=sampling, return_logprob=True)
+    validate_request(manager, request, [1, 2])
+
+
+@pytest.mark.usefixtures("scored")
+def test_refuses_beam_search(manager: TokenizerManager) -> None:
+    """Beam search is refused by name and reason, also where the model's scores are read."""
+    request = GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY | {"beam_width": 2})
+    with pytest.raises(Refused) as error:
+        validate_request(manager, request, [1, 2])
+    assert (error.value.option, error.value.requirement) == ("beam_width", "serves no beam search")
 
 
 @pytest.mark.parametrize(

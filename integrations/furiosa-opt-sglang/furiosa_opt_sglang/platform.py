@@ -135,6 +135,10 @@ class Requested(Served):
     uno_lora_path: Unset = Field(description="serves no draft adapter; omit --uno-lora-path")
 
 
+# Whether the served model's steps can read vocabulary scores, which request validation reads: it
+# runs in SGLang's tokenizer processes, which inherit the environment.
+SCORES: Final = "FURIOSA_OPT_SGLANG_SCORES"
+
 LORA: Final = "serves no LoRA adapter; omit --enable-lora and --lora-paths"
 
 
@@ -160,12 +164,8 @@ class Resolved(Served):
     enable_return_hidden_states: Unset
     enable_return_routed_experts: Unset
     enable_return_indexer_topk: Unset
-    enable_watermark: Unset = Field(
-        description="serves no watermarking, which samples from scores the engine does not return"
-    )
-    enable_strict_thinking: Unset = Field(
-        description="serves no strict thinking, which masks scores the engine does not return"
-    )
+    enable_watermark: bool
+    enable_strict_thinking: bool
     dllm_algorithm: Unset
     enable_unified_memory: Unset
     enable_lmcache: Unset
@@ -551,8 +551,22 @@ class Platform(SRTPlatform):
                 _ = engine.Encoder(checkpoint)
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
+        scores = False
         if loads is not None:
-            verify_checkpoint(model_config, loads, "model_path")
+            decoder = verify_checkpoint(model_config, loads, "model_path")
+            # A speculative step verifies greedy tokens on the device.
+            scores = decoder.vocabulary is not None and not speculative
+        if resolved.enable_watermark and not scores:
+            raise Refused(
+                "enable_watermark",
+                "serves no watermarking, which samples from scores this model does not return",
+            )
+        if resolved.enable_strict_thinking and not scores:
+            raise Refused(
+                "enable_strict_thinking",
+                "serves no strict thinking, which masks scores this model does not return",
+            )
+        os.environ[SCORES] = "1" if scores else "0"
         if isinstance(speculation, Standalone):
             verify_draft(speculation, tensor, trust_remote_code=server_args.trust_remote_code)
         # SGLang leaves the checkpoint's Transformers config untyped.

@@ -33,14 +33,18 @@ def forward(
     *,
     every: bool,
     feed: Mapping[int, engine.HbmTensor],
+    scores: bool = False,
 ) -> Rows:
     """Each call's rows with their request rows: hidden values, sequence scores or a causal
-    decoder's greedy token; a request in `feed` takes its row's token on the device."""
+    decoder's greedy token, or with `scores` its vocabulary scores; a request in `feed` takes its
+    row's token on the device."""
     model = runner.model.loaded
     pool = runner.req_to_token_pool
     if pool is None:
         raise RuntimeError("cache initialization must precede scheduled generation")
-    yield from paged(model, model.core, pool, batch, snapshot, every=every, feed=feed)
+    yield from paged(
+        model, model.core, pool, batch, snapshot, every=every, feed=feed, scores=scores
+    )
 
 
 def paged(
@@ -52,6 +56,7 @@ def paged(
     *,
     every: bool,
     feed: Mapping[int, engine.HbmTensor],
+    scores: bool,
 ) -> Rows:
     """Model rows over the paged cache, as many calls as the decoder runs."""
     inputs = snapshot.tokens
@@ -102,6 +107,6 @@ def paged(
                     engine.decoder.Keep.ALL if every else last,
                 )
             )
-        output = decoder.model.forward(weights, storage, requests)
+        output = decoder.model.forward(weights, storage, requests, scores=scores)
         # --8<-- [end:forward]
         yield [rows[row] for row in call.kept], output

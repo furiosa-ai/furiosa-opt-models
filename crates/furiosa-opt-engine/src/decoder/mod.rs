@@ -19,6 +19,7 @@
 mod adapters;
 mod batch;
 mod cache;
+mod scores;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Staged, Table};
@@ -209,6 +210,21 @@ pub trait Model: Send + Sync {
         batch: Batch<'_, Self::Adapter>,
         tiling: Tiling,
     ) -> impl Future<Output = io::Result<Self::Output>> + Send;
+
+    /// Columns of the vocabulary scores `score` returns; none for a decoder without them.
+    const VOCABULARY: Option<usize> = None;
+
+    /// As `call`, returning each kept row's FP32 scores of the padded vocabulary instead; refused
+    /// for a decoder without them.
+    fn score(
+        &self,
+        _: &mut Device,
+        _: &mut Self::Layers,
+        _: Batch<'_, Self::Adapter>,
+        _: Tiling,
+    ) -> impl Future<Output = io::Result<HbmTensor>> + Send {
+        async { Err(scores::unserved()) }
+    }
 }
 
 /// A decoder and the tiling its load chose for its calls: the instance serves requests as that
@@ -280,6 +296,9 @@ pub trait Served: Send + Sync {
     /// score head; refuses weights loaded for another model.
     fn num_labels(&self, weights: &Weights) -> io::Result<Option<usize>>;
 
+    /// Columns of the vocabulary scores a call returns when asked for them; none without them.
+    fn vocabulary(&self) -> Option<usize>;
+
     /// How the decoder loads the adapters its calls run with; none for a decoder that runs none.
     fn adapters(&self) -> Option<adapters::Loader>;
 
@@ -294,8 +313,8 @@ pub trait Served: Send + Sync {
 
     /// Appends each request's tokens to `cache` and returns the rows it keeps, by request and then
     /// position, once the device accepted the launches; a request with an `adapter` runs with that
-    /// slot of `adapters`. An invalid request, weights or an adapter of another model, fails before
-    /// any launch.
+    /// slot of `adapters`. With `scores`, a row is its vocabulary scores instead of `output`. An
+    /// invalid request, weights or an adapter of another model, fails before any launch.
     fn forward<'a>(
         &'a self,
         device: &'a mut Device,
@@ -303,6 +322,7 @@ pub trait Served: Send + Sync {
         cache: &'a Cache,
         requests: &'a [Request],
         adapters: &'a [Option<&'a Adapter>],
+        scores: bool,
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>>;
 }
 
@@ -333,6 +353,10 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
         Ok(weights.of::<D>()?.num_labels())
     }
 
+    fn vocabulary(&self) -> Option<usize> {
+        D::VOCABULARY
+    }
+
     fn adapters(&self) -> Option<adapters::Loader> {
         let load: adapters::Loader =
             |checkpoint, device| Ok(Adapter::new(D::adapter(checkpoint, device)?));
@@ -360,8 +384,12 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
         cache: &'a Cache,
         requests: &'a [Request],
         adapters: &'a [Option<&'a Adapter>],
+        scores: bool,
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>> {
         Box::pin(async move {
+            if scores && D::VOCABULARY.is_none() {
+                return Err(scores::unserved());
+            }
             let decoder = weights.of::<D>()?;
             let adapters = (adapters.iter())
                 .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
@@ -369,6 +397,9 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
             let limits = D::limits(self.tiling);
             let batch = Batch::new(requests, &limits, cache, &adapters)?;
             let mut layers = cache.lend(D::layers)?;
+            if scores {
+                return decoder.score(device, &mut layers, batch, self.tiling).await;
+            }
             let rows = decoder
                 .call(device, &mut layers, batch, self.tiling)
                 .await?;
@@ -571,6 +602,26 @@ impl Decoder {
             .load(device, checkpoint, self.scope, self.quantization)
     }
 
+    /// Columns of the vocabulary scores `score` returns: the padded vocabulary, whose rows past
+    /// the checkpoint's score the lowest finite value; none for a decoder without them.
+    pub fn vocabulary(&self) -> Option<usize> {
+        self.served.vocabulary()
+    }
+
+    /// As `forward`, returning each kept row's vocabulary scores `[rows, vocabulary]` in FP32
+    /// instead of its `output`; refused for a decoder without them.
+    pub fn score<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        cache: &'a Cache,
+        requests: &'a [Request],
+        adapters: &'a [Option<&'a Adapter>],
+    ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>> {
+        self.served
+            .forward(device, weights, cache, requests, adapters, true)
+    }
+
     /// Run `requests` on `cache` using caller-owned `weights` and `adapters`.
     pub fn forward<'a>(
         &'a self,
@@ -581,7 +632,7 @@ impl Decoder {
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>> {
         self.served
-            .forward(device, weights, cache, requests, adapters)
+            .forward(device, weights, cache, requests, adapters, false)
     }
 }
 
@@ -598,16 +649,68 @@ pub trait Root {
     fn num_labels(&self) -> Option<usize> {
         None
     }
+
+    /// Columns of the vocabulary scores `score` returns; none for a root without them.
+    const VOCABULARY: Option<usize> = None;
+
+    /// The kept rows' vocabulary scores of the call `batch` plans; refused without them.
+    fn score(
+        &self,
+        _: &mut Device,
+        _: &mut Blocks<KvHeads, Head>,
+        _: Batch<'_, <Self::Adapting as Adapting<Self::Size>>::Adapter>,
+        _: Tiling,
+    ) -> impl Future<Output = io::Result<HbmTensor>> + Send {
+        async { Err(scores::unserved()) }
+    }
 }
 
-/// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
-impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
-    for ForCausalLM<S, launch::Over<S, B, P>, LmHead<S, Hbm>, P>
+/// The dense BF16 causal model writes the selected rows' tokens. Its scores take a launch of its
+/// base model, which writes the selected rows' hidden values, then launches of its head over them.
+impl<S: Geometry + Decode + 'static, B> Root
+    for ForCausalLM<S, launch::Over<S, B, form::Affine>, LmHead<S, Hbm>, form::Affine>
+where
+    form::Affine: Adapting<S>,
+    LmHead<S, Hbm>: Sync,
+    <S as Geometry>::Hidden: Send + Sync,
+    <S as Geometry>::Vocabulary: Send + Sync,
+    launch::Over<S, B, form::Affine>: Model<
+            Layers = Blocks<KvHeads, Head>,
+            Adapter = <form::Affine as Adapting<S>>::Adapter,
+            Output = Rows<bf16, m![{ Symbol<<S as Geometry>::Hidden> }]>,
+        >,
 {
     type Size = S;
     type Place = launch::Tokens<S>;
     type Row = m![1];
-    type Adapting = P;
+    type Adapting = form::Affine;
+
+    const VOCABULARY: Option<usize> = Some(<<S as Geometry>::Vocabulary as AxisName>::SIZE);
+
+    fn score(
+        &self,
+        device: &mut Device,
+        layers: &mut Blocks<KvHeads, Head>,
+        batch: Batch<'_, <form::Affine as Adapting<S>>::Adapter>,
+        tiling: Tiling,
+    ) -> impl Future<Output = io::Result<HbmTensor>> + Send {
+        let (model, head) = (&self.model, self.scores());
+        async move {
+            let hidden = model.call(device, layers, batch, tiling).await?;
+            scores::of(head, device, &hidden).await
+        }
+    }
+}
+
+/// The channel-scaled causal model writes the selected rows' tokens; no launch of it writes their
+/// hidden values, so it has no scores.
+impl<S: Geometry + Decode + 'static, B> Root
+    for ForCausalLM<S, launch::Over<S, B, form::ChannelScaled>, LmHead<S, Hbm>, form::ChannelScaled>
+{
+    type Size = S;
+    type Place = launch::Tokens<S>;
+    type Row = m![1];
+    type Adapting = form::ChannelScaled;
 }
 
 /// The base model writes the selected rows' hidden values; its projections' form runs its
@@ -831,6 +934,7 @@ where
 {
     const OUTPUT: Output = <R::Place as Place>::OUTPUT;
     const ADAPTERS: usize = <R::Adapting as Adapting<R::Size>>::ADAPTERS;
+    const VOCABULARY: Option<usize> = R::VOCABULARY;
     type Output = Rows<<R::Place as Place>::Scalar, R::Row>;
     type Layers = Blocks<KvHeads, Head>;
     type Adapter = <R::Adapting as Adapting<R::Size>>::Adapter;
@@ -852,6 +956,16 @@ where
 
     fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError> {
         <R::Adapting as Adapting<R::Size>>::adapter(checkpoint, device)
+    }
+
+    fn score(
+        &self,
+        device: &mut Device,
+        layers: &mut Self::Layers,
+        batch: Batch<'_, Self::Adapter>,
+        tiling: Tiling,
+    ) -> impl Future<Output = io::Result<HbmTensor>> + Send {
+        Root::score(self, device, layers, batch, tiling)
     }
 
     // The root is captured and launched in place, never held across an await: that `Send` check

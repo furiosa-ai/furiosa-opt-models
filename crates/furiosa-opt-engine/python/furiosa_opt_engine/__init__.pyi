@@ -112,6 +112,13 @@ class Decoder:
         What a call returns of each kept row.
         """
     @property
+    def vocabulary(self) -> builtins.int | None:
+        r"""
+        Columns of the vocabulary scores `forward` returns with `scores`, or `None` for a model
+        that returns none. The compiled vocabulary may be wider than the checkpoint's; the columns
+        past it hold the lowest finite value.
+        """
+    @property
     def adapters(self) -> decoder.AdapterSpec | None:
         r"""
         The LoRA adapters the model's calls run with, or `None` for a model that runs none.
@@ -159,6 +166,8 @@ class Decoder:
         cache: decoder.Cache,
         requests: typing.Sequence[decoder.Request],
         adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
+        *,
+        scores: builtins.bool = False,
     ) -> HbmTensor:
         r"""
         The rows `requests` keep, in request order and then position order, as `output` names
@@ -166,7 +175,9 @@ class Decoder:
         `[rows, 256]` FP32 score storage, whose first `num_labels` columns are the labels and whose
         remaining columns are unspecified. They are returned once the device accepted the call;
         reading them waits for it. A request with an `adapter` runs with that slot of `adapters`, a
-        list of at most `AdapterSpec.SLOTS`.
+        list of at most `AdapterSpec.SLOTS`. With `scores`, a row is instead its FP32 scores
+        `[rows, vocabulary]`, whose maximum is the token `Output.TOKENS` names; they hold
+        `4 * vocabulary` bytes of device memory a row.
 
         Raises:
             ValueError: A request breaks a rule of the call, names an empty slot, `weights` were

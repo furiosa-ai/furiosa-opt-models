@@ -22,6 +22,7 @@ weights = decoder.load(checkpoint, device)  # (3)!
 
 `decoder.output` is `Output.TOKENS`: a call returns the greedy token ID of each row it keeps.
 A sequence classifier's `output` is `Output.SCORES` instead, and `decoder.num_labels(weights)` gives the label count of the loaded score head, the leading columns of each score row.
+`decoder.vocabulary` is the width of the vocabulary scores a call can return, or `None` for a model whose calls return none.
 One call takes at most `decoder.rows` rows, and a request reaches at most `decoder.window` positions.
 Dropping `weights` frees its device memory while keeping `decoder` reusable for later loads.
 
@@ -52,6 +53,18 @@ The second request appends `token` after the three positions the first call wrot
 The engine cannot check what the block holds: `cached` must count positions this sequence already wrote in an earlier call.
 A call attends the cache as it was before the call, so a request must not count positions that another request of the same call appends.
 `token` stays on the device, so the next call takes it without a copy to the host.
+
+## Read vocabulary scores
+
+```python
+request = engine.decoder.Request([[0]], 0, prompt)
+scores = decoder.forward(weights, cache, [request], scores=True)
+print(scores.to_host().numpy().argmax(-1))
+```
+
+With `scores=True` the call returns each kept row's scores of the whole vocabulary, FP32 `[rows, decoder.vocabulary]`, instead of its greedy token, whose ID it prints here.
+The BF16 causal models return them; `decoder.vocabulary` is `None` for every other decoder, whose call raises `NotImplementedError`.
+A row takes `4 * decoder.vocabulary` bytes of device memory, 608 KB for Qwen3, and a compiled vocabulary wider than the checkpoint's holds the lowest finite value in the columns past it.
 
 ## Plan framework batches
 

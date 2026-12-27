@@ -44,10 +44,12 @@ def upload(
     return engine.HostTensor.from_dlpack(operand(ids, decoder.vocabulary)).to_hbm(decoder.device)
 
 
-def forward(runner: Runner, decoder: Decoder, call: Call[str], feed: Feed) -> engine.HbmTensor:
+def forward(
+    runner: Runner, decoder: Decoder, call: Call[str], feed: Feed, *, scores: bool = False
+) -> engine.HbmTensor:
     """`decoder`'s output of `call`'s rows, appended to the runner's cache with one engine request
     per run of a sequence's rows and one more for a run's device token, each with its sequence's
-    adapter slot."""
+    adapter slot; with `scores`, the kept rows' vocabulary scores instead."""
     cache = runner.cache
     if cache is None:
         raise RuntimeError("initialize_kv_cache must precede paged execution")
@@ -81,5 +83,5 @@ def forward(runner: Runner, decoder: Decoder, call: Call[str], feed: Feed) -> en
             cached = request.cached + len(head)
             requests.append(engine.decoder.Request(blocks, cached, token, keep, adapter=slot))
     adapters = runner.adapters.slots if runner.adapters is not None else None
-    return decoder.model.forward(weights, cache, requests, adapters)
+    return decoder.model.forward(weights, cache, requests, adapters, scores=scores)
     # --8<-- [end:execute]

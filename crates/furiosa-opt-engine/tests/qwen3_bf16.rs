@@ -316,6 +316,54 @@ continues! {
     qwen3_8b_continues_the_prompt: QWEN3_8B;
 }
 
+/// The scores a call returns name the tokens a call of the same rows selects on the device, for
+/// more rows than one launch of the head takes, and the columns past the checkpoint's vocabulary
+/// never win.
+#[test]
+fn scores_name_the_selected_tokens() {
+    let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
+    let mut device = device();
+    let (model, weights) = causal(&checkpoint, &mut device);
+    let prompt = [QWEN, QWEN].concat();
+    runtime().block_on(async {
+        let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
+        let request = request(&mut device, &BLOCKS, (0, &prompt), Keep::All).await;
+        let requests = std::slice::from_ref(&request);
+        let tokens = model
+            .forward(&mut device, &weights, &cache, requests, &[])
+            .await
+            .unwrap();
+        let mut selected = vec![0; tokens.buffer.size()];
+        (tokens.buffer.to_host(&mut device.pdma))
+            .output(&mut selected[..])
+            .await
+            .unwrap();
+        let rows = model
+            .score(&mut device, &weights, &cache, requests, &[])
+            .await
+            .unwrap();
+        let vocabulary = model.vocabulary().unwrap();
+        assert_eq!(rows.dtype, Dtype::F32);
+        assert_eq!(rows.shape, [prompt.len(), vocabulary]);
+        let mut host = vec![0; rows.buffer.size()];
+        (rows.buffer.to_host(&mut device.pdma))
+            .output(&mut host[..])
+            .await
+            .unwrap();
+        let values: Vec<f32> = (host.as_chunks::<4>().0.iter())
+            .map(|&value| f32::from_le_bytes(value))
+            .collect();
+        let selected = selected.as_chunks::<4>().0;
+        assert_eq!(selected.len(), prompt.len());
+        for (row, &token) in values.chunks(vocabulary).zip(selected) {
+            let token = usize::try_from(i32::from_le_bytes(token)).unwrap();
+            assert!(row.iter().all(|score| score.is_finite()));
+            assert_eq!(row.iter().copied().fold(f32::MIN, f32::max), row[token]);
+            assert!(row[151_936..].iter().all(|&score| score == f32::MIN));
+        }
+    });
+}
+
 /// A call of two requests, each appending rows after a history of its own, returns the body rows
 /// each request gives fed one row a call, and writes the cache as those calls do: each request's
 /// next row agrees too.

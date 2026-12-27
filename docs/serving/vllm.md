@@ -52,10 +52,14 @@ These features are not supported yet, and the plugin refuses them at startup rat
 
 ## Requests
 
-A decoder call takes token IDs and returns each row's greedy token, without the scores of the vocabulary.
-The plugin answers a request that asks for sampling, logprobs, penalties, `min_tokens`, `logit_bias`, structured outputs (and so a `tool_choice` of `required` or a named function) or prompt embeddings with HTTP 400 and the reason.
+vLLM's sampler takes each step's vocabulary scores on the host, so sampling parameters, logprobs, prompt logprobs, structured outputs and logits processors behave as vLLM documents them.
+A step whose requests are all plain greedy selects its tokens on the device instead and [runs faster](index.md#sample-and-report-logprobs).
 
-A request that names no `temperature` takes the default of the checkpoint's `generation_config.json`, or else vLLM's 1.0, and is refused as sampling.
+Calls of the FP8 and NVFP4 models, including a BF16 checkpoint quantized at load, return no scores.
+For those the plugin answers a request that asks for sampling, logprobs, penalties, `min_tokens`, `logit_bias` or structured outputs (and so a `tool_choice` of `required` or a named function) with HTTP 400 and the reason.
+Every model refuses prompt embeddings the same way, because a decoder call takes token IDs.
+
+A request that names no `temperature` takes the default of the checkpoint's `generation_config.json`, or else vLLM's 1.0, so it samples, and a quantized model refuses it.
 To serve such requests greedily, set the server's default:
 
 ```bash

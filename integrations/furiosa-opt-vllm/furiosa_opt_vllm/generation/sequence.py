@@ -192,10 +192,13 @@ def forward(
                 hidden = paged.forward(runner, model, call, feed)
             case engine.decoder.Output.TOKENS:
                 if scoring or (final and greedy is None):
-                    raise NotImplementedError(
-                        "sampling and scoring read scores the engine's calls do not return"
-                    )
-                read = Sampled(paged.forward(runner, model, call, feed))
+                    # vLLM's sampler and logprobs read every token's score on the host. The
+                    # compiled vocabulary pads the checkpoint's.
+                    scores = paged.forward(runner, model, call, feed, scores=True)
+                    vocabulary = torch.as_tensor(scores.to_host().numpy())[:, : model.vocabulary]
+                    read = Scored(vocabulary)
+                else:
+                    read = Sampled(paged.forward(runner, model, call, feed))
             case engine.decoder.Output.SCORES:
                 scores = paged.forward(runner, model, call, feed)
                 num_labels = model.num_labels

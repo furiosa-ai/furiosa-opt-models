@@ -41,7 +41,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// The rows `model` keeps of `requests` on `cache` with `weights` and `adapters`, called without
 /// the GIL and returned once the device accepted it: `[rows]` for one-element rows, else
-/// `[rows, width]`.
+/// `[rows, width]`; with `scores`, the rows' vocabulary scores.
 pub(super) fn forward(
     py: Python<'_>,
     model: &decoder::Decoder,
@@ -49,6 +49,7 @@ pub(super) fn forward(
     cache: &Cache,
     requests: Vec<PyRef<'_, Request>>,
     adapters: Vec<Option<PyRef<'_, Adapter>>>,
+    scores: bool,
 ) -> Result<HbmTensor, Error> {
     let context = &weights.context;
     if !Arc::ptr_eq(&cache.context, context) {
@@ -68,7 +69,11 @@ pub(super) fn forward(
     let rows = py.detach(|| {
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward(device, &weights.inner, &cache.inner, &requests, &adapters))
+        let (weights, cache) = (&weights.inner, &cache.inner);
+        runtime.block_on(match scores {
+            true => model.score(device, weights, cache, &requests, &adapters),
+            false => model.forward(device, weights, cache, &requests, &adapters),
+        })
     })?;
     Ok(HbmTensor {
         buffer: rows.buffer,
