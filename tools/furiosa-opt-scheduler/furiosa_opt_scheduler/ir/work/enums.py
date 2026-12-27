@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+from ...machine.chip import ComputeUnit, Engine
 from ...result import Err, Ok, Result
 
 __all__ = [
@@ -15,18 +16,6 @@ __all__ = [
     "Memory",
     "MemorySpace",
 ]
-
-
-class Engine(StrEnum):
-    MAIN, SUB, TDMA, PDMA, PCIE = "Main", "Sub", "Tdma", "Pdma", "Pcie"
-
-
-class ComputeUnit(StrEnum):
-    MAIN, SUB = "Main", "Sub"
-
-    @property
-    def engine(self) -> Engine:
-        return Engine.MAIN if self is ComputeUnit.MAIN else Engine.SUB
 
 
 class LinkKind(StrEnum):

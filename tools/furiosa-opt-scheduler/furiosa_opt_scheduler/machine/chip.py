@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import ClassVar
 
 from .time import Duration, Overhead, Rate
 
 __all__ = [
     "Chip",
     "Cluster",
+    "ComputeUnit",
     "Dma",
     "Dpe",
+    "Engine",
     "Hbm",
     "MemoryContention",
     "Pe",
@@ -76,10 +79,23 @@ class TensorUnit:
     te: Te = field(default_factory=lambda: Te())
 
 
+class Engine(StrEnum):
+    MAIN, SUB, TDMA, PDMA, PCIE = "Main", "Sub", "Tdma", "Pdma", "Pcie"
+
+
+class ComputeUnit(StrEnum):
+    MAIN, SUB = "Main", "Sub"
+
+    @property
+    def engine(self) -> Engine:
+        return Engine(self.value)
+
+
 @dataclass(frozen=True, slots=True)
 class Dpe:
     """Dot-product engine physical rates and systolic array tile minimums."""
 
+    unit: ClassVar[ComputeUnit] = ComputeUnit.MAIN
     fp8: Rate = field(default_factory=lambda: Rate(256e12, 0.03))
     bf16: Rate = field(default_factory=lambda: Rate(128e12, 0.03))
     peak_fp8: float = 256e12
