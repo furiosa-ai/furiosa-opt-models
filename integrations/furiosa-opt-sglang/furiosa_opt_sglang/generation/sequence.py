@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
 import torch
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import Batch, Call, Row, operand
+from furiosa_opt_engine.batch import Batch, Call, Row, operand, prompt_prefix
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
 from furiosa_opt_sglang.generation.model import Model
 
@@ -43,6 +43,20 @@ def forward(
     yield from paged(model, model.core, pool, batch, snapshot, every=every, feed=feed)
 
 
+def partition(
+    lengths: Sequence[int], budget: int, slots: int | None
+) -> Iterator[list[tuple[int, int]]]:
+    """Each call's (request, row) pairs: at most `budget` rows, with multi-row requests in at most
+    `slots` prompt slots."""
+    queries = [(i, offset) for i, length in enumerate(lengths) for offset in range(length)]
+    start = 0
+    while start < len(queries):
+        rows = queries[start : start + budget]
+        end = prompt_prefix([i for i, _ in rows], slots)
+        yield rows[:end]
+        start += end
+
+
 def paged(
     model: Model,
     decoder: Decoder,
@@ -63,9 +77,7 @@ def paged(
     if storage is None or weights is None:
         raise RuntimeError(RELEASED)
     block = decoder.pool.block
-    queries = [(i, offset) for i, length in enumerate(lengths) for offset in range(length)]
-    for start in range(0, len(queries), decoder.rows):
-        rows = queries[start : start + decoder.rows]
+    for rows in partition(lengths, decoder.rows, decoder.model.prompt_slots):
         query_positions = [positions[i] + offset for i, offset in rows]
         # Rows that take a selected token read none of the uploaded IDs.
         ids = [0 if i in feed else inputs[i][offset] for i, offset in rows]
