@@ -52,8 +52,8 @@ axes![
     PackedCap = 10496,
     JoinedCap = 40960,
     JoinedGroups = 2560,
-    KeyCap = 47104,
-    KeyGroups = 2944,
+    KeyCap = 48640,
+    KeyGroups = 3040,
     RowTile = 256,
     GroupTile = 16,
     GroupBlock = 8,
@@ -87,7 +87,7 @@ axes![
     PaddedAttended = 2048,
     InterPair = 2,
     Band = 8,
-    SpanGroups = 128,
+    SpanGroups = 160,
     InterTile = 3584,
     InterHalf = 7168,
     QTile = 4096,
@@ -96,10 +96,10 @@ axes![
     QSl = 8,
     QSub = 32,
     QRows = 16,
-    KSpans = 23,
-    KSpan = 2048,
+    KSpans = 19,
+    KSpan = 2560,
     KSl = 32,
-    KBlk = 64,
+    KBlk = 80,
 ];
 
 pub type Chip = m![ChipAxis];
@@ -261,7 +261,7 @@ type PartSlice = m![QueryKey, HeadPad, { BlockGroups }];
 type StripSlice = m![HeadPad, GroupTile % 8, Row / 8];
 /// Whole heads of a key span over all slices.
 type HeadSpanDm =
-    Dm<m![SpanGroups / 64], m![HeadPad, SpanGroups % 64 / 4], m![SpanGroups % 4, Row, Head]>;
+    Dm<m![SpanGroups / 80], m![HeadPad, SpanGroups % 80 / 5], m![SpanGroups % 5, Row, Head]>;
 type ValueTileDm = Dm<
     m![ValueHalf],
     m![GroupTile, Row / 8, ValueLanes / 128],
@@ -269,9 +269,9 @@ type ValueTileDm = Dm<
 >;
 type ValueSpanDm = Dm<
     m![ValueHalf],
-    m![SpanGroups / 4, ValueLanes / 128],
+    m![SpanGroups / 5, ValueLanes / 128],
     m![
-        SpanGroups % 4,
+        SpanGroups % 5,
         Row / 8,
         ValueLanes % 128 / 8,
         Row % 8,
@@ -329,7 +329,7 @@ type DownWeightDm = Dm<ClTile, DownSlice, m![Width % 672, InterHalf % 224]>;
 
 type QTileDm = Dm<ClHeads, m![QTile / 512, QTile % 512 / 16], m![QTile % 16, Head]>;
 type QHeadDm = Dm<ClHeads, Pair<m![QSl], m![QSub]>, m![QRows, Head]>;
-type KSpanDm = Dm<ClHeads, m![8, KSpan / 64], m![KSpan % 64, Head]>;
+type KSpanDm = Dm<ClHeads, m![8, KSpan / 80], m![KSpan % 80, Head]>;
 type KeySlice = Pair<m![QSl], m![KSl]>;
 type KeyDm = Dm<ClHeads, KeySlice, m![KBlk, Head]>;
 type KTrf =
@@ -1025,7 +1025,7 @@ fn turn_block(
     }
     .tile::<m![KeyGroups / 8], 1, m![
         ValueHalf,
-        KeyGroups / 8 = 1 #{!} 368,
+        KeyGroups / 8 = 1 #{!} 380,
         GroupBlock,
         Row / 8,
         ValueLanes / 8,
@@ -1034,7 +1034,7 @@ fn turn_block(
     ]>(block)
     .tile::<m![ValueLanes / 8], 80, m![
         ValueHalf,
-        KeyGroups / 8 = 1 #{!} 368,
+        KeyGroups / 8 = 1 #{!} 380,
         GroupBlock,
         Row / 8,
         ValueLanes / 8 = 80 #{!} 128,
@@ -1045,7 +1045,7 @@ fn turn_block(
     let to = unsafe {
         to.reshape::<Chip, m![
             ValueHalf,
-            1 #{!} 368,
+            1 #{!} 380,
             GroupBlock,
             Row / 8,
             SplitLanes / 8 #{!} 128,
@@ -1086,7 +1086,7 @@ fn turn_block(
     }
     .tile::<m![KeyGroups / 8], 1, m![
         ValueHalf,
-        KeyGroups / 8 = 1 #{!} 368,
+        KeyGroups / 8 = 1 #{!} 380,
         GroupBlock,
         Row / 8,
         ValueLanes / 8,
@@ -1095,7 +1095,7 @@ fn turn_block(
     ]>(block)
     .tile::<m![ValueLanes / 8], 32, m![
         ValueHalf,
-        KeyGroups / 8 = 1 #{!} 368,
+        KeyGroups / 8 = 1 #{!} 380,
         GroupBlock,
         Row / 8,
         ValueLanes / 8 = 32 #{!} 128,
@@ -1106,7 +1106,7 @@ fn turn_block(
     let to = unsafe {
         to.reshape::<Chip, m![
             ValueHalf,
-            1 #{!} 368,
+            1 #{!} 380,
             GroupBlock,
             Row / 8,
             [ValuePair, Head / 8] #{!} 128,
@@ -1157,7 +1157,7 @@ fn store_heads(
     }
     .tile::<m![KeyGroups / 8], 1, m![
         HeadPad,
-        KeyGroups / 8 = 1 #{!} 368,
+        KeyGroups / 8 = 1 #{!} 380,
         GroupBlock,
         Row,
         Head
@@ -1369,7 +1369,7 @@ impl Lane for SlotLane<'_> {
             KSpan % 8,
             Head % 8
         ]>(self.1)
-        .to_dm::<m![ValueHalf], m![8, KSpan / 64], m![KSpan % 64 / 8, Head / 8, KSpan % 8, Head % 8]>(
+        .to_dm::<m![ValueHalf], m![8, KSpan / 80], m![KSpan % 80 / 8, Head / 8, KSpan % 8, Head % 8]>(
             &mut device.tdma,
         );
         // SAFETY: eight copies match `QSl` and `KSpan == KSl * KBlk`.
@@ -1496,8 +1496,8 @@ impl Lane for QuadLane<'_> {
             KSpan % 8,
             Head % 8
         ]>(self.1)
-        .to_dm::<m![ValueHalf], m![HeadQuad, 2, KSpan / 64], m![
-            KSpan % 64 / 8,
+        .to_dm::<m![ValueHalf], m![HeadQuad, 2, KSpan / 80], m![
+            KSpan % 80 / 8,
             Head / 8,
             KSpan % 8,
             Head % 8
@@ -1595,7 +1595,7 @@ fn load_quad(device: &mut Device, heads: &SlotHbm<KeyCap>, (quad, k): (usize, us
         KSpan,
         Head
     ]>(k % KSpans::SIZE)
-    .to_dm::<ClHeads, m![HeadQuad, 2, KSpan / 64], m![KSpan % 64, Head]>(&mut device.tdma);
+    .to_dm::<ClHeads, m![HeadQuad, 2, KSpan / 80], m![KSpan % 80, Head]>(&mut device.tdma);
     // SAFETY: `QSl == HeadQuad * 2` and `KSpan == KSl * KBlk`.
     unsafe { span.reshape() }
 }
