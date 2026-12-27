@@ -2,10 +2,10 @@
 //! Runtime prompt padding and distribution supply chip-local text rows for denoising.
 
 use super::flight::{self, Flight};
+use crate::Error;
 use crate::checkpoint::borrow;
 use crate::model::{diffusion::block_on, forward};
 use crate::tensor::alias;
-use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{Denoiser, launch as kernel},
     embeddings::{self, Chips, Condition as Encoded, Width},
@@ -17,6 +17,7 @@ use furiosa_opt_kernels::ops::{
     index::{gather::RowStorage, packed::Span},
 };
 use furiosa_opt_kernels::tensor::axis::Rows;
+use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::sync::Arc;

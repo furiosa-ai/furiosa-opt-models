@@ -16,7 +16,7 @@
 
 use super::{Context, Error, Shared};
 use buffer::Running;
-use furiosa_opt_models::{self as models, Dtype, StorageBytes};
+use furiosa_opt_models::{self as models, Dtype};
 use furiosa_opt_std::prelude;
 use half::bf16;
 use numpy::IntoPyArray;
@@ -38,7 +38,7 @@ pub(super) use buffer::{HbmBuffer, HostBuffer, Submitted};
 pub(super) use device::{Device, Placement};
 
 enum TensorMemory {
-    Storage(models::Tensor<StorageBytes>),
+    Storage(models::Tensor<models::host::Storage>),
     Host {
         buffer: Arc<Mutex<prelude::HostBuffer>>,
         shape: Vec<usize>,
@@ -438,11 +438,11 @@ impl Tensor {
 }
 
 impl Tensor {
-    pub(super) fn from_storage(tensor: models::Tensor<StorageBytes>) -> Self {
+    pub(super) fn from_storage(tensor: models::Tensor<models::host::Storage>) -> Self {
         Self(TensorMemory::Storage(tensor))
     }
 
-    pub(super) fn as_storage(&self) -> PyResult<&models::Tensor<StorageBytes>> {
+    pub(super) fn as_storage(&self) -> PyResult<&models::Tensor<models::host::Storage>> {
         match &self.0 {
             TensorMemory::Storage(tensor) => Ok(tensor),
             _ => Err(PyTypeError::new_err("expected a Storage Tensor")),
@@ -494,22 +494,19 @@ impl Tensor {
         }
     }
 
-    pub(super) fn on(&self, context: &Shared) -> Result<models::Tensor<prelude::HbmBuffer>, Error> {
+    pub(super) fn on(&self, context: &Shared) -> Result<models::Tensor, Error> {
         let (buffer, shape, dtype, device) = self.as_hbm()?;
         if !Arc::ptr_eq(device, context) {
             return Err(PyValueError::new_err("a batch tensor lies on another device").into());
         }
-        Ok(models::Tensor::<prelude::HbmBuffer>::new(
+        Ok(models::Tensor::<models::device::Dram>::new(
             buffer.alias(..)?,
             shape.to_vec(),
             dtype,
         )?)
     }
 
-    pub(super) fn from_engine(
-        tensor: models::Tensor<prelude::HbmBuffer>,
-        context: &Shared,
-    ) -> Self {
+    pub(super) fn from_engine(tensor: models::Tensor, context: &Shared) -> Self {
         let shape = tensor.shape().to_vec();
         let dtype = tensor.dtype();
         Self(TensorMemory::Hbm {
@@ -520,12 +517,15 @@ impl Tensor {
         })
     }
 
-    fn storage_to_host(inner: &models::Tensor<StorageBytes>, py: Python<'_>) -> PyResult<Self> {
+    fn storage_to_host(
+        inner: &models::Tensor<models::host::Storage>,
+        py: Python<'_>,
+    ) -> PyResult<Self> {
         let shape = inner.shape().to_vec();
         let dtype = inner.dtype();
         let host = py.detach(|| inner.to_host()).map_err(Error::from)?;
-        let buffer =
-            Arc::try_unwrap(host.into_buffer()).expect("newly allocated host tensor is unique");
+        let buffer = Arc::try_unwrap(host.into_buffer().into_arc())
+            .expect("newly allocated host tensor is unique");
         Ok(Self::from_host_buffer(buffer, shape, dtype))
     }
 

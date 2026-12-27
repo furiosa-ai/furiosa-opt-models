@@ -1,24 +1,27 @@
 //! H3 checkpoint checks and refusals at the engine's decoder, encoder, and pipeline boundaries.
 
 use furiosa_opt_models::{
-    Audio, Checkpoint, Decoder, Diffusion, Error, Storage, Vision, decoder, encoder,
+    Audio, Checkpoint, Decoder, Diffusion, Error, Vision, decoder, encoder, host,
 };
 use serde_json::json;
 
 /// Decoder and encoder entry points refuse an H3 checkpoint as unsupported.
 #[test]
 fn refuses_h3_checkpoint() {
-    let source = Checkpoint::default().with_config(json!({"_class_name": "MiniMaxH3Pipeline"}));
+    let source = Checkpoint {
+        config: json!({"_class_name": "MiniMaxH3Pipeline"}),
+        ..Default::default()
+    };
     assert!(matches!(
-        Decoder::<Storage>::from_checkpoint(&source, decoder::Options::new()),
+        Decoder::<host::Storage>::from_checkpoint(&source, decoder::Options::new()),
         Err(Error::Unsupported { name, .. }) if name == "pipeline"
     ));
     assert!(matches!(
-        Vision::<Storage>::from_checkpoint(&source, encoder::Options::new()),
+        Vision::<host::Storage>::from_checkpoint(&source, encoder::Options::new()),
         Err(Error::Unsupported { name, .. }) if name == "encoder"
     ));
     assert!(matches!(
-        Audio::<Storage>::from_checkpoint(&source, encoder::Options::new()),
+        Audio::<host::Storage>::from_checkpoint(&source, encoder::Options::new()),
         Err(Error::Unsupported { name, .. }) if name == "encoder"
     ));
 }
@@ -26,8 +29,11 @@ fn refuses_h3_checkpoint() {
 /// Checking H3 requires its component documents before loading any weights.
 #[test]
 fn requires_component_documents() {
-    let source = Checkpoint::default().with_config(json!({"_class_name": "MiniMaxH3Pipeline"}));
-    match Diffusion::<Storage>::from_checkpoint(&source) {
+    let source = Checkpoint {
+        config: json!({"_class_name": "MiniMaxH3Pipeline"}),
+        ..Default::default()
+    };
+    match Diffusion::<host::Storage>::from_checkpoint(&source) {
         Err(Error::Missing(names)) => assert_eq!(names, ["model_index.json"]),
         Err(other) => panic!("expected missing component index, got {other:?}"),
         Ok(_) => panic!("expected missing component index, got Ok"),
@@ -166,6 +172,6 @@ fn checks_valid_documents() {
     );
 
     let source = Checkpoint::from_dir(root.path()).unwrap();
-    let diffusion = Diffusion::<Storage>::from_checkpoint(&source).unwrap();
-    assert_eq!(diffusion.config().chips, 4);
+    let diffusion = Diffusion::<host::Storage>::from_checkpoint(&source).unwrap();
+    assert_eq!(diffusion.spec().chips, 4);
 }

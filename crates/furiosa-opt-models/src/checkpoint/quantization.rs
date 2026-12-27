@@ -428,13 +428,12 @@ pub(crate) fn nvfp4_factor<C: M + 'static>(
     HostTensor::from_vec([value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].repeat(C::SIZE))
 }
 
-/// Visit `checkpoint`, quantized online when `quantization` requests it.
+/// Visit `source`, quantized online when `quantization` requests it.
 pub(crate) fn read_quantized<R>(
-    checkpoint: &Checkpoint,
+    source: View<'_>,
     quantization: Option<Quantization>,
     visit: impl FnOnce(View<'_>) -> Result<R, Error>,
 ) -> Result<R, Error> {
-    let source = checkpoint.view();
     match quantization {
         Some(quantization) => visit(source.quantized(quantization)?),
         None => visit(source),

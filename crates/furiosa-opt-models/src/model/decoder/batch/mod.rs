@@ -316,10 +316,10 @@ fn layout(lens: impl Iterator<Item = usize> + Clone) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::cache::Window;
-    use super::super::{EmbeddingOverride, History, Pool, Sequence, Spec};
+    use super::super::cache::{Spec, Window};
+    use super::super::{EmbeddingOverride, History, Pool, Sequence};
     use super::*;
-    use crate::{Dtype, Tensor};
+    use crate::{Dtype, Tensor, device};
     use std::num::NonZeroUsize;
 
     /// One paged group of one layer whose blocks hold `block` tokens, and no adapter.
@@ -349,10 +349,10 @@ mod tests {
     }
 
     /// `count` token IDs on the device; a plan reads none of them.
-    fn ids(device: &Device, count: usize) -> Result<Tensor<HbmBuffer>, Error> {
+    fn ids(device: &Device, count: usize) -> Result<Tensor, Error> {
         let bytes = count * size_of::<i32>();
         let buffer = HbmBuffer::alloc(device, bytes).map_err(Error::device("batch"))?;
-        Tensor::<HbmBuffer>::new(buffer, vec![count], Dtype::I32)
+        Tensor::<device::Dram>::new(buffer, vec![count], Dtype::I32)
     }
 
     /// One sequence appending `count` tokens after `cached` positions in `blocks`, keeping the last.
@@ -584,8 +584,8 @@ mod tests {
                    bytes: usize,
                    shape: Vec<usize>,
                    dtype: Dtype|
-         -> Result<Tensor<HbmBuffer>, Error> {
-            Tensor::<HbmBuffer>::new(
+         -> Result<Tensor, Error> {
+            Tensor::<device::Dram>::new(
                 HbmBuffer::alloc(device, bytes).map_err(Error::device("batch"))?,
                 shape,
                 dtype,

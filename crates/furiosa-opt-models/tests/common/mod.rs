@@ -17,7 +17,8 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use furiosa_opt_models::{CausalLM, Checkpoint, Error, Storage, Tensor, TensorMeta, decoder};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, decoder, host};
+use safetensors::tensor::Metadata;
 use serde_json::Value;
 
 /// The weights of a model folder stored whole, and the index of weights stored in shards, as
@@ -56,10 +57,11 @@ impl Published {
         Checkpoint::from_dir(folder.path()).unwrap()
     }
 
-    /// The folder's checkpoint without values: its config, and the name, dtype and shape of every
-    /// tensor of the files its index names, else of its `model.safetensors`, read from the headers.
-    pub fn declared(&self) -> Checkpoint<TensorMeta> {
-        self.cached("config.json", || self.get("config.json", None));
+    /// The folder's checkpoint with zeros for values: its config, and the name, dtype and shape of
+    /// every tensor of the files its index names, else of its `model.safetensors`, read from the
+    /// headers. A choice of model reads no value, so the zeros' pages stay untouched.
+    pub fn declared(&self) -> Checkpoint {
+        let mut checkpoint = self.checkpoint();
         let cached = |file| self.directory().join(file).exists();
         if !cached(INDEX) && !cached(WEIGHTS) {
             match self.get(INDEX, None) {
@@ -80,7 +82,29 @@ impl Published {
                 }
             }
         }
-        Checkpoint::headers(self.directory()).unwrap()
+        for entry in std::fs::read_dir(self.directory()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|kind| kind != "safetensors") {
+                continue;
+            }
+            let file = std::fs::read(path).unwrap();
+            let (length, json) = file.split_first_chunk::<8>().unwrap();
+            let length = u64::from_le_bytes(*length) as usize;
+            let header: Metadata = serde_json::from_slice(&json[..length]).unwrap();
+            for (name, info) in header.tensors() {
+                let dtype = match info.dtype {
+                    safetensors::Dtype::BF16 => Dtype::Bf16,
+                    safetensors::Dtype::F16 => Dtype::F16,
+                    safetensors::Dtype::F32 => Dtype::F32,
+                    safetensors::Dtype::I64 => Dtype::I64,
+                    other => panic!("{name} is stored as {other:?}"),
+                };
+                let bytes = vec![0; dtype.size() * info.shape.iter().product::<usize>()];
+                let zeros = Tensor::from_bytes(bytes, info.shape.clone(), dtype).unwrap();
+                checkpoint.tensors.insert(name, zeros);
+            }
+        }
+        checkpoint
     }
 
     /// The hub's cache.
@@ -166,19 +190,12 @@ impl Published {
     }
 }
 
-/// `headers` with zeros for values: a choice of model reads none, so their pages stay untouched.
-pub fn zeroed(headers: Checkpoint<TensorMeta>) -> Checkpoint {
-    headers.map(|TensorMeta { dtype, shape }| {
-        let bytes = vec![0; dtype.size() * shape.iter().product::<usize>()];
-        Tensor::from_bytes(bytes, shape, dtype).unwrap()
-    })
-}
-
-/// The size of the implementation a load of a checkpoint of `headers` chooses under `architecture`.
-pub fn size(architecture: &str, headers: &Checkpoint<TensorMeta>) -> Result<&'static str, Error> {
+/// The size of the implementation a load of `checkpoint` chooses under `architecture`.
+pub fn size(architecture: &str, checkpoint: &Checkpoint) -> Result<&'static str, Error> {
     let options = decoder::Options::new().architecture(architecture);
-    let checkpoint = zeroed(headers.clone());
-    Ok(CausalLM::<Storage>::from_checkpoint(&checkpoint, options)?
-        .config()
-        .size)
+    Ok(
+        CausalLM::<host::Storage>::from_checkpoint(checkpoint, options)?
+            .spec()
+            .size,
+    )
 }

@@ -8,7 +8,7 @@
 //!   its views of the layers; every later call borrows them, one call at a time.
 
 use crate::Error;
-use crate::tensor::Tensor;
+use crate::tensor::{DramBuffer, Tensor};
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
 use std::fmt;
@@ -46,7 +46,7 @@ pub enum Slot {
     },
     Cross {
         blocks: Vec<u32>,
-        write: Option<Tensor<HbmBuffer>>,
+        write: Option<Tensor>,
     },
 }
 
@@ -222,7 +222,7 @@ impl Cache {
     }
 
     /// Each layer's storage, group by group in spec order.
-    pub fn layers(&self) -> &[HbmBuffer] {
+    pub fn layers(&self) -> &[DramBuffer] {
         &self.layers
     }
 
@@ -242,7 +242,7 @@ impl Cache {
     }
 
     /// Storage for model layer `id` within cache `group`, or `None` if out of range.
-    pub fn layer(&self, group: usize, id: usize) -> Option<&HbmBuffer> {
+    pub fn layer(&self, group: usize, id: usize) -> Option<&DramBuffer> {
         let entry = self.spec.groups.get(group)?;
         if !entry.layers.contains(&id) {
             return None;
@@ -322,7 +322,7 @@ impl<V: Send + 'static> Drop for Lent<'_, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::Dtype;
+    use crate::tensor::{Dtype, device};
 
     /// One pool of `bytes`-byte pages, one paged group over `layers`.
     fn paged(bytes: usize, layers: Range<usize>) -> Spec {
@@ -432,7 +432,7 @@ mod tests {
             chips: 1,
             pes: 8,
         });
-        let rows = Tensor::<HbmBuffer>::new(
+        let rows = Tensor::<device::Dram>::new(
             HbmBuffer::alloc(&device, 64).map_err(device_error)?,
             vec![2, 16],
             Dtype::Bf16,

@@ -415,7 +415,10 @@ mod tests {
     use serde_json::json;
 
     fn configured(config: serde_json::Value) -> Checkpoint {
-        Checkpoint::default().with_config(config)
+        Checkpoint {
+            config,
+            ..Default::default()
+        }
     }
 
     /// Each layer type's geometry is its own per-layer fields over the document's, with the full

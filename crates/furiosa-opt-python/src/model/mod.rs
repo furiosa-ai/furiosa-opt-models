@@ -11,6 +11,7 @@ use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::gen_stub_pyclass;
+use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, TryLockError};
 
 /// Evaluates `$use` with the root in `$memory`, whichever memory holds it, bound to `$model`.
@@ -59,6 +60,9 @@ pub(super) struct Hbm;
 
 type Load<T> = Result<T, models::Error>;
 
+/// The tensors of a `replace` or `overwrite`, by their checkpoint names.
+type Updates = BTreeMap<String, models::Tensor<models::host::Storage>>;
+
 trait Placed {
     const KIND: &'static str;
     type Storage: Send + Sync;
@@ -73,18 +77,11 @@ trait Placed {
     fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host>;
     fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm>;
     fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm>;
-    fn replace_host(model: &Self::Host, delta: &models::Checkpoint) -> Load<Self::Host>;
-    fn replace_hbm(
-        model: &Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<Self::Hbm>;
-    fn overwrite_host(model: &mut Self::Host, delta: &models::Checkpoint) -> Load<()>;
-    fn overwrite_hbm(
-        model: &mut Self::Hbm,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<()>;
+    fn replace_host(model: &Self::Host, updates: &Updates) -> Load<Self::Host>;
+    fn replace_hbm(model: &Self::Hbm, device: &mut NpuDevice, updates: &Updates)
+    -> Load<Self::Hbm>;
+    fn overwrite_host(model: &mut Self::Host, updates: &Updates) -> Load<()>;
+    fn overwrite_hbm(model: &mut Self::Hbm, device: &mut NpuDevice, updates: &Updates) -> Load<()>;
 }
 
 enum ModelMemory<T: Placed> {
@@ -161,7 +158,7 @@ impl<T: Placed> ModelMemory<T> {
             Self::Host(model) => {
                 let replaced = py.detach(|| {
                     let model = model.read().unwrap_or_else(PoisonError::into_inner);
-                    T::replace_host(&model, &delta.0)
+                    T::replace_host(&model, &delta.0.tensors)
                 })?;
                 Ok(Self::Host(RwLock::new(replaced)))
             }
@@ -169,7 +166,7 @@ impl<T: Placed> ModelMemory<T> {
                 let replaced = py.detach(|| {
                     let model = inner.read().unwrap_or_else(PoisonError::into_inner);
                     let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
-                    T::replace_hbm(&model, &mut shared.device, &delta.0)
+                    T::replace_hbm(&model, &mut shared.device, &delta.0.tensors)
                 })?;
                 Ok(Self::Hbm {
                     inner: RwLock::new(replaced),
@@ -187,7 +184,7 @@ impl<T: Placed> ModelMemory<T> {
             Self::Host(model) => {
                 py.detach(|| {
                     let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
-                    T::overwrite_host(&mut model, &delta.0)
+                    T::overwrite_host(&mut model, &delta.0.tensors)
                 })?;
                 Ok(())
             }
@@ -195,7 +192,7 @@ impl<T: Placed> ModelMemory<T> {
                 py.detach(|| {
                     let mut model = inner.write().unwrap_or_else(PoisonError::into_inner);
                     let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
-                    T::overwrite_hbm(&mut model, &mut shared.device, &delta.0)
+                    T::overwrite_hbm(&mut model, &mut shared.device, &delta.0.tensors)
                 })?;
                 Ok(())
             }
@@ -218,19 +215,19 @@ macro_rules! impl_placed {
 
         impl Placed for $name {
             const KIND: &'static str = $kind;
-            type Storage = $($root)::+<models::Storage>;
-            type Host = $($root)::+<models::Host>;
-            type Hbm = $($root)::+<models::Hbm>;
+            type Storage = $($root)::+<models::host::Storage>;
+            type Host = $($root)::+<models::host::Dram>;
+            type Hbm = $($root)::+<models::device::Dram>;
             type Config = $config;
 
             fn storage_config(model: &Self::Storage) -> &Self::Config {
-                model.config()
+                model.spec()
             }
             fn host_config(model: &Self::Host) -> &Self::Config {
-                model.config()
+                model.spec()
             }
             fn hbm_config(model: &Self::Hbm) -> &Self::Config {
-                model.config()
+                model.spec()
             }
             fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
                 model.to_host()
@@ -239,30 +236,30 @@ macro_rules! impl_placed {
                 model.to_host(device)
             }
             fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
-                model.to_hbm(device)
+                model.to_device(device)
             }
             fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
-                model.to_hbm(device)
+                model.to_device(device)
             }
-            fn replace_host(model: &Self::Host, delta: &models::Checkpoint) -> Load<Self::Host> {
-                model.replace(delta)
+            fn replace_host(model: &Self::Host, updates: &Updates) -> Load<Self::Host> {
+                model.replace(updates)
             }
             fn replace_hbm(
                 model: &Self::Hbm,
                 device: &mut NpuDevice,
-                delta: &models::Checkpoint,
+                updates: &Updates,
             ) -> Load<Self::Hbm> {
-                model.replace(device, delta)
+                model.replace(device, updates)
             }
-            fn overwrite_host(model: &mut Self::Host, delta: &models::Checkpoint) -> Load<()> {
-                model.overwrite(delta)
+            fn overwrite_host(model: &mut Self::Host, updates: &Updates) -> Load<()> {
+                model.overwrite(updates)
             }
             fn overwrite_hbm(
                 model: &mut Self::Hbm,
                 device: &mut NpuDevice,
-                delta: &models::Checkpoint,
+                updates: &Updates,
             ) -> Load<()> {
-                model.overwrite(device, delta)
+                model.overwrite(device, updates)
             }
         }
     };
@@ -272,31 +269,31 @@ impl_placed!(
     DecoderModel,
     decoder::AnyDecoder,
     "decoder",
-    models::decoder::Config
+    models::decoder::Spec
 );
 impl_placed!(
     CausalModel,
     models::CausalLM,
     "causal language model",
-    models::decoder::Config
+    models::decoder::Spec
 );
 impl_placed!(
     ClassifierModel,
     models::Classifier,
     "sequence classifier",
-    models::decoder::Config
+    models::decoder::Spec
 );
 impl_placed!(
     VisionModel,
     models::Vision,
     "vision encoder",
-    models::encoder::Config
+    models::encoder::Spec
 );
 impl_placed!(
     AudioModel,
     models::Audio,
     "audio encoder",
-    models::encoder::Config
+    models::encoder::Spec
 );
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 mod common;
 
-use furiosa_opt_models::{Decoder, Error, Storage, decoder};
+use furiosa_opt_models::{Decoder, Error, decoder, host};
 
 use common::Published;
 
@@ -17,7 +17,10 @@ const WHISPER_TINY: Published = Published::new(
 /// type serves the name yet.
 #[test]
 fn whisper_is_refused_until_its_root_exists() {
-    match Decoder::<Storage>::from_checkpoint(&WHISPER_TINY.checkpoint(), decoder::Options::new()) {
+    match Decoder::<host::Storage>::from_checkpoint(
+        &WHISPER_TINY.checkpoint(),
+        decoder::Options::new(),
+    ) {
         Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, "WhisperForConditionalGeneration");
             assert_eq!(reason, "no model type is implemented");

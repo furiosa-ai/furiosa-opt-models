@@ -334,7 +334,10 @@ pub(super) mod tests {
     #[test]
     fn chooses_the_one_implementation_that_serves_the_config() {
         let source = |size: &str| -> Checkpoint {
-            Checkpoint::default().with_config(json!({ "size": size }))
+            Checkpoint {
+                config: json!({ "size": size }),
+                ..Default::default()
+            }
         };
         let large = source("large");
         let (chosen, scope) =
@@ -425,8 +428,10 @@ pub(super) mod tests {
         let scope = |config: Value, names: &[&str]| {
             let stored = Tensor::from_bytes(vec![0; 2], vec![1], Dtype::Bf16).unwrap();
             let tensors = names.iter().map(|&name| (name.to_owned(), stored.clone()));
-            let source: Checkpoint =
-                Checkpoint::from_tensors(tensors.collect()).with_config(config);
+            let source = Checkpoint {
+                config,
+                tensors: tensors.collect(),
+            };
             base::<qwen3::Size<"0.6B">, form::Affine>(source.view())
         };
         let root = "embed_tokens.weight";
@@ -491,7 +496,10 @@ pub(super) mod tests {
         }"#,
         )
         .unwrap();
-        let source: Checkpoint = Checkpoint::default().with_config(config);
+        let source = Checkpoint {
+            config,
+            ..Default::default()
+        };
         assert_eq!(llama_nvfp4(source.view()).unwrap(), "");
     }
 }

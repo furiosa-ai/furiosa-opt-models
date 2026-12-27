@@ -67,9 +67,11 @@ impl Classifier {
             quantization,
             adapters,
         )?;
-        let inner =
-            models::Classifier::<models::Storage>::from_checkpoint(&checkpoint.0, opts.clone())?;
-        let adapters = adapter_source(&checkpoint.0, opts, inner.config())?;
+        let inner = models::Classifier::<models::host::Storage>::from_checkpoint(
+            &checkpoint.0,
+            opts.clone(),
+        )?;
+        let adapters = adapter_source(&checkpoint.0, opts, inner.spec())?;
         Ok(Self {
             model: ModelMemory::Storage(inner),
             adapters,

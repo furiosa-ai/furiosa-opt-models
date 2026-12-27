@@ -10,9 +10,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Adapter, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{
-    CausalLM, Checkpoint, Decoder, Dtype, Error, Hbm, HbmBuffer, Storage, Tensor,
-};
+use furiosa_opt_models::{CausalLM, Checkpoint, Decoder, Dtype, Error, Tensor, device, host};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
 use safetensors::tensor::TensorView;
 use serde_json::{Value, json};
@@ -148,8 +146,9 @@ impl Peft {
         std::fs::write(file, safetensors::serialize(views, &None).unwrap()).unwrap();
         let config = directory.join("adapter_config.json");
         std::fs::write(config, self.config.to_string()).unwrap();
-        let saved = Checkpoint::from_dir(directory).unwrap();
-        saved.with_config(self.config.clone())
+        let mut saved = Checkpoint::from_dir(directory).unwrap();
+        saved.config = self.config.clone();
+        saved
     }
 
     /// `base` with this adapter merged into its weights: `W + scale * B A` of each adapted module
@@ -193,13 +192,13 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// The base model of `checkpoint`, a causal one or a merged copy, loaded on `device`.
-fn base(checkpoint: &Checkpoint, device: &mut Device) -> Decoder<Hbm> {
+fn base(checkpoint: &Checkpoint, device: &mut Device) -> Decoder<device::Dram> {
     let options = decoder::Options::new()
         .architecture("Qwen3Model")
         .adapters();
-    Decoder::<Storage>::from_checkpoint(checkpoint, options)
+    Decoder::<host::Storage>::from_checkpoint(checkpoint, options)
         .unwrap()
-        .to_hbm(device)
+        .to_device(device)
         .unwrap()
 }
 
@@ -225,12 +224,12 @@ async fn batch(device: &mut Device, entries: &[(usize, Option<&Adapter>)]) -> Ba
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    let ids = Tensor::<HbmBuffer>::new(buffer, vec![ids.len()], Dtype::I32).unwrap();
+    let ids = Tensor::<device::Dram>::new(buffer, vec![ids.len()], Dtype::I32).unwrap();
     Batch::new(Input::Ids(ids), Position::Sequential, sequences).unwrap()
 }
 
 /// The BF16 values of a call's hidden rows, read once the call completed.
-async fn hidden(device: &mut Device, rows: Tensor<HbmBuffer>) -> Vec<f32> {
+async fn hidden(device: &mut Device, rows: Tensor) -> Vec<f32> {
     let mut host = vec![0; rows.buffer().size()];
     (rows.into_buffer().to_host(&mut device.pdma))
         .output(&mut host[..])
@@ -270,14 +269,18 @@ fn adapted_rows_match_merged_weights() {
     let adapters: Vec<Adapter> = (pefts.iter().zip(&directories))
         .map(|(peft, directory)| {
             let saved = peft.save(directory.path());
-            model.adapter(&saved).unwrap().to_hbm(&mut device).unwrap()
+            model
+                .adapter(&saved)
+                .unwrap()
+                .to_device(&mut device)
+                .unwrap()
         })
         .collect();
-    let merged: Vec<Decoder<Hbm>> = (pefts.iter())
+    let merged: Vec<Decoder<device::Dram>> = (pefts.iter())
         .map(|peft| base(&peft.merged(&checkpoint), &mut device))
         .collect();
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.config().limits.cache, 4).unwrap();
+        let cache = Cache::new(&mut device, &model.spec().limits.cache, 4).unwrap();
         let call = batch(
             &mut device,
             &[(0, None), (1, Some(&adapters[0])), (2, Some(&adapters[1]))],
@@ -287,10 +290,10 @@ fn adapted_rows_match_merged_weights() {
         let mixed = hidden(&mut device, rows).await;
         // Prompt `index` alone through `model`, with `adapter` in the only slot of its call.
         let alone = async |device: &mut Device,
-                           model: &Decoder<Hbm>,
+                           model: &Decoder<device::Dram>,
                            index,
                            adapter: Option<&Adapter>| {
-            let cache = Cache::new(device, &model.config().limits.cache, 4).unwrap();
+            let cache = Cache::new(device, &model.spec().limits.cache, 4).unwrap();
             let call = batch(device, &[(index, adapter)]).await;
             let rows = model.forward(device, &cache, &call).await.unwrap();
             hidden(device, rows).await
@@ -326,13 +329,13 @@ fn loads_for_adapters_only_lines_that_take_them() {
     let config = |model: &str, revision: &str| {
         Checkpoint::from_dir(snapshot(model, revision, &["config.json"])).unwrap()
     };
-    let small = CausalLM::<Storage>::from_checkpoint(
+    let small = CausalLM::<host::Storage>::from_checkpoint(
         &config("Qwen/Qwen3-0.6B", REVISION),
         decoder::Options::new().adapters(),
     )
     .unwrap();
-    assert_eq!(small.config().size, "0.6B");
-    match CausalLM::<Storage>::from_checkpoint(
+    assert_eq!(small.spec().size, "0.6B");
+    match CausalLM::<host::Storage>::from_checkpoint(
         &config("furiosa-ai/Qwen3-8B-FP8", BLOCK_SCALED),
         decoder::Options::new().adapters(),
     ) {

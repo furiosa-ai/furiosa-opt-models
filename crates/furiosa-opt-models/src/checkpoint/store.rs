@@ -1,162 +1,56 @@
-//! A checkpoint: tensors by name, mapped from a model's or a pipeline's files or given in memory,
-//! its config, and the JSON files beside them.
+//! A checkpoint: a config and tensors by name, mapped from a model's or a pipeline's files or given
+//! in memory.
 //!
 //! - A model's folder holds the files its `model.safetensors.index.json` names, else its
 //!   `.safetensors` files, and `config.json`.
 //! - A pipeline's folder holds `model_index.json` and a folder per component, nested or not: a
 //!   tensor's name is its folder's path, dotted, then its own (`video_vae.source.decoder..`), and
 //!   the config is `model_index.json` with each folder's `config.json` at the folder's path.
-//! - The assets are `tokenizer.json`, `model_index.json` and each folder's `metadata.json`, those
-//!   the folder holds, by their paths below it.
+//! - What a load reads of other files lies in the config too, under keys no published config has:
+//!   `_model_index`, a pipeline's `model_index.json` before folders' configs replaced its entries;
+//!   `_metadata` at a folder's path, its `metadata.json`; and `classifier_token_ids`, the IDs
+//!   `tokenizer.json` gives the tokens of `classifier_from_token`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use memmap2::Mmap;
 use safetensors::SafeTensors;
-use safetensors::tensor::Metadata;
+use serde_json::Value;
 
 use crate::Error;
-use crate::tensor::{Dtype, StorageBytes, Tensor, TensorMeta};
+use crate::tensor::{Dtype, Tensor, host};
 
-/// Tensors by name, config and JSON assets of one model or pipeline: plain data, whose entries are
-/// stored tensors or, as [`Checkpoint::headers`] reads them, their [`TensorMeta`] alone.
-#[derive(Clone)]
-pub struct Checkpoint<T = Tensor<StorageBytes>> {
+/// The config and stored tensors of one model or pipeline, as plain data.
+#[derive(Clone, Default)]
+pub struct Checkpoint {
     /// The parsed config, null when there is none.
-    pub config: serde_json::Value,
-    pub tensors: BTreeMap<String, T>,
-    /// The files a load reads beside the weights, by their paths below the checkpoint's root.
-    pub assets: BTreeMap<PathBuf, Arc<[u8]>>,
+    pub config: Value,
+    pub tensors: BTreeMap<String, Tensor<host::Storage>>,
 }
 
-impl<T> Default for Checkpoint<T> {
-    fn default() -> Self {
-        Self {
-            config: serde_json::Value::Null,
-            tensors: BTreeMap::new(),
-            assets: BTreeMap::new(),
-        }
-    }
-}
-
-/// Counts the tensors and names the assets, whose contents run to megabytes.
-impl<T> fmt::Debug for Checkpoint<T> {
+/// Counts the tensors, which run to thousands.
+impl fmt::Debug for Checkpoint {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Checkpoint")
             .field("tensors", &self.tensors.len())
-            .field("assets", &self.assets.keys())
             .finish_non_exhaustive()
     }
 }
 
-impl Checkpoint<Tensor<StorageBytes>> {
+impl Checkpoint {
     /// The checkpoint of a model's or a pipeline's directory `dir`, its tensors mapped. A name in
     /// two files is refused; a model without `config.json` has a null config.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::open(dir.as_ref(), |path| {
-            // SAFETY: nothing writes the checkpoint's files while it is open.
-            let mapping = Arc::new(unsafe { Mmap::map(&File::open(path)?)? });
-            let file = SafeTensors::deserialize(&mapping[..])
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-            let mapped = file.tensors().into_iter().map(|(name, view)| {
-                let start = view.data().as_ptr().addr() - mapping.as_ptr().addr();
-                let stored = Tensor::from_mapped(
-                    Dtype::from_safetensors(view.dtype())?,
-                    view.shape().to_vec(),
-                    mapping.clone(),
-                    start..start + view.data().len(),
-                );
-                Ok((name, stored))
-            });
-            mapped.collect()
-        })
-        .map_err(Error::from)
-    }
-}
-
-impl Checkpoint<TensorMeta> {
-    /// [`Checkpoint::from_dir`] reading only the header of each file, which may hold nothing else.
-    pub fn headers(dir: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::open(dir.as_ref(), |path| {
-            let mut file = File::open(path)?;
-            let mut length = [0; 8];
-            file.read_exact(&mut length)?;
-            let mut header = Vec::new();
-            file.take(u64::from_le_bytes(length))
-                .read_to_end(&mut header)?;
-            let header: Metadata = serde_json::from_slice(&header)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            let entries = header.tensors().into_iter().map(|(name, info)| {
-                let dtype = Dtype::from_safetensors(info.dtype)?;
-                let shape = info.shape.clone();
-                Ok((name, TensorMeta { dtype, shape }))
-            });
-            entries.collect()
-        })
-        .map_err(Error::from)
-    }
-}
-
-impl<T> Checkpoint<T> {
-    /// A checkpoint of `tensors` alone, with a null config and no asset.
-    pub fn from_tensors(tensors: BTreeMap<String, T>) -> Self {
-        Self {
-            tensors,
-            ..Self::default()
-        }
+        Self::open(dir.as_ref()).map_err(Error::from)
     }
 
-    /// This checkpoint with each tensor replaced by what `f` makes of it.
-    pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Checkpoint<U> {
-        Checkpoint {
-            config: self.config,
-            tensors: self
-                .tensors
-                .into_iter()
-                .map(|(name, tensor)| (name, f(tensor)))
-                .collect(),
-            assets: self.assets,
-        }
-    }
-
-    /// This checkpoint with each tensor under the name `f` gives it, without those it gives none.
-    /// Of tensors given one name, the last in the order of the old names stays.
-    pub fn rekey(self, mut f: impl FnMut(&str) -> Option<String>) -> Self {
-        let tensors = self.tensors.into_iter();
-        Self {
-            tensors: tensors
-                .filter_map(|(name, tensor)| Some((f(&name)?, tensor)))
-                .collect(),
-            ..self
-        }
-    }
-
-    /// This checkpoint overlaid with `overlay`: its tensors and assets win, and its config unless
-    /// null.
-    pub fn merge(mut self, overlay: Self) -> Self {
-        self.tensors.extend(overlay.tensors);
-        self.assets.extend(overlay.assets);
-        if !overlay.config.is_null() {
-            self.config = overlay.config;
-        }
-        self
-    }
-
-    pub fn with_config(mut self, config: serde_json::Value) -> Self {
-        self.config = config;
-        self
-    }
-
-    fn open(
-        directory: &Path,
-        read: impl Fn(&Path) -> io::Result<Vec<(String, T)>>,
-    ) -> io::Result<Self> {
+    fn open(directory: &Path) -> io::Result<Self> {
         fn folders(root: &Path, relative: &Path) -> io::Result<Vec<PathBuf>> {
             let mut entries = fs::read_dir(root.join(relative))?
                 .map(|entry| Ok(relative.join(entry?.file_name())))
@@ -177,18 +71,15 @@ impl<T> Checkpoint<T> {
             let error = format!("{}: {error}", path.display());
             io::Error::new(io::ErrorKind::InvalidData, error)
         };
-        let found = |path: &Path| match fs::read(path) {
-            Ok(bytes) => Ok(Some(bytes)),
+        let parse = |path: &Path| match fs::read(path) {
+            Ok(bytes) => parse_json(&bytes)
+                .map(Some)
+                .map_err(|error| invalid(path, error.to_string())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         };
-        let parse = |path: &Path| -> io::Result<Option<serde_json::Value>> {
-            found(path)?
-                .map(|bytes| parse_json(&bytes))
-                .transpose()
-                .map_err(|error| invalid(path, error.to_string()))
-        };
-        let pipeline = parse(&directory.join("model_index.json"))?;
+        let index = directory.join("model_index.json");
+        let pipeline = parse(&index)?;
         let folders = match &pipeline {
             Some(_) => folders(directory, Path::new(""))?,
             None => vec![PathBuf::new()],
@@ -232,7 +123,7 @@ impl<T> Checkpoint<T> {
                     io::ErrorKind::InvalidData => invalid(&path, error.to_string()),
                     _ => error,
                 };
-                for (name, stored) in read(&path).map_err(named)? {
+                for (name, stored) in map_tensors(&path).map_err(named)? {
                     let name = format!("{prefix}{name}");
                     if tensors.insert(name.clone(), stored).is_some() {
                         return Err(invalid(&path, format!("{name} is in another file too")));
@@ -240,44 +131,97 @@ impl<T> Checkpoint<T> {
                 }
             }
         }
-        let config = match pipeline {
+        let mut config = match &pipeline {
             None => parse(&directory.join("config.json"))?.unwrap_or_default(),
-            Some(mut document) => {
+            Some(declared) => {
+                let mut document = declared.clone();
+                *entry(&mut document, &["_model_index".to_owned()])
+                    .ok_or_else(|| invalid(&index, "is no JSON object".into()))? = declared.clone();
                 for folder in &folders {
+                    let mut place = segments(folder)?;
                     let path = directory.join(folder).join("config.json");
-                    let Some(component) = parse(&path)? else {
-                        continue;
-                    };
-                    let mut place = &mut document;
-                    for segment in segments(folder)? {
-                        if !(place.is_object() || place.is_null()) {
+                    if let Some(component) = parse(&path)? {
+                        *entry(&mut document, &place).ok_or_else(|| {
                             let nested = "nests in a component configured by no file";
-                            return Err(invalid(&path, nested.into()));
-                        }
-                        place = &mut place[segment.as_str()];
+                            invalid(&path, nested.into())
+                        })? = component;
                     }
-                    *place = component;
+                    place.push("_metadata".into());
+                    let metadata = parse(&directory.join(folder).join("metadata.json"))?;
+                    // No load reads a component configured by no file: its declaration stays.
+                    if let Some(metadata) = metadata
+                        && let Some(place) = entry(&mut document, &place)
+                    {
+                        *place = metadata;
+                    }
                 }
                 document
             }
         };
-        let sidecars = ["tokenizer.json", "model_index.json"].map(PathBuf::from);
-        let metadata = folders.iter().map(|folder| folder.join("metadata.json"));
-        let assets = sidecars.into_iter().chain(metadata).filter_map(|path| {
-            let bytes = found(&directory.join(&path)).transpose()?;
-            Some(bytes.map(|bytes| (path, Arc::<[u8]>::from(bytes))))
-        });
-        Ok(Self {
-            config,
-            tensors,
-            assets: assets.collect::<io::Result<_>>()?,
-        })
+        if let Some(tokens) = config
+            .get("classifier_from_token")
+            .and_then(Value::as_array)
+            && tokens.iter().all(Value::is_string)
+            && let Some(tokenizer) = parse(&directory.join("tokenizer.json"))?
+        {
+            let tokens = tokens.iter().filter_map(Value::as_str);
+            let ids: Vec<Value> = tokens.map(|token| token_id(&tokenizer, token)).collect();
+            config["classifier_token_ids"] = ids.into();
+        }
+        Ok(Self { config, tensors })
     }
+}
+
+/// The tensors of the safetensors file at `path` by name, their bytes mapped.
+fn map_tensors(path: &Path) -> io::Result<Vec<(String, Tensor<host::Storage>)>> {
+    // SAFETY: nothing writes the checkpoint's files while it is open.
+    let mapping = Arc::new(unsafe { Mmap::map(&File::open(path)?)? });
+    let file = SafeTensors::deserialize(&mapping[..])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    let mapped = file.tensors().into_iter().map(|(name, view)| {
+        let start = view.data().as_ptr().addr() - mapping.as_ptr().addr();
+        let stored = Tensor::from_mapped(
+            Dtype::from_safetensors(view.dtype())?,
+            view.shape().to_vec(),
+            mapping.clone(),
+            start..start + view.data().len(),
+        );
+        Ok((name, stored))
+    });
+    mapped.collect()
+}
+
+/// The value at `path` below `document`, null where nothing was; none below a value that is no
+/// object.
+fn entry<'a>(document: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+    let mut place = document;
+    for segment in path {
+        if !(place.is_object() || place.is_null()) {
+            return None;
+        }
+        place = &mut place[segment.as_str()];
+    }
+    Some(place)
+}
+
+/// The ID `tokenizer` gives `token`, an added token or one of its model's; for a token it does not
+/// hold, the reason a load of its score head reports.
+fn token_id(tokenizer: &Value, token: &str) -> Value {
+    let added = tokenizer["added_tokens"].as_array().into_iter().flatten();
+    added
+        .filter(|entry| entry["content"] == token)
+        .find_map(|entry| entry["id"].as_u64())
+        .or_else(|| tokenizer["model"]["vocab"][token].as_u64())
+        .and_then(|id| u32::try_from(id).ok())
+        .map_or_else(
+            || format!("tokenizer.json holds no ID of {token:?}").into(),
+            Value::from,
+        )
 }
 
 /// `bytes` parsed as the JSON Python's `json` writes, which spells an infinite float as a bare
 /// `Infinity` or `-Infinity` outside strings; a bare `NaN` stays refused.
-pub(super) fn parse_json(bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
+fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
     let mut normalized = Vec::with_capacity(bytes.len());
     let (mut quoted, mut escaped, mut boundary, mut index) = (false, false, true, 0);
     while index < bytes.len() {
@@ -331,50 +275,70 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn entries(names: &[&str], shape: usize) -> BTreeMap<String, TensorMeta> {
-        let meta = TensorMeta {
-            dtype: Dtype::Bf16,
-            shape: vec![shape],
-        };
-        let entries = names.iter().map(|&name| (name.to_owned(), meta.clone()));
-        entries.collect()
-    }
-
-    /// A directory gives its config, infinite floats included, and the JSON assets it holds.
+    /// A directory gives its config, infinite floats included, or a null one.
     #[test]
-    fn reads_config_and_assets_of_a_directory() -> Result<(), Error> {
+    fn reads_the_config_of_a_directory() -> Result<(), Error> {
         let folder = tempfile::tempdir()?;
         assert!(Checkpoint::from_dir(folder.path())?.config.is_null());
         fs::write(folder.path().join("config.json"), b"{\"a\": Infinity}")?;
-        fs::write(folder.path().join("tokenizer.json"), b"{}")?;
-        let checkpoint = Checkpoint::from_dir(folder.path())?;
-        assert!(checkpoint.config["a"].is_number());
-        assert_eq!(&*checkpoint.assets[Path::new("tokenizer.json")], b"{}");
-        assert_eq!(checkpoint.assets.len(), 1);
+        assert!(Checkpoint::from_dir(folder.path())?.config["a"].is_number());
         Ok(())
     }
 
-    /// An overlay's tensors win, and its config only when it has one.
+    /// A pipeline's config keeps its index as declared and each folder's metadata at the folder's
+    /// path, but none in place of a declaration no file configures.
     #[test]
-    fn overlays_tensors_and_config() {
-        let base = Checkpoint::from_tensors(entries(&["a", "b"], 1)).with_config(json!({"x": 1}));
-        let merged = base.merge(Checkpoint::from_tensors(entries(&["b", "c"], 2)));
-        let shapes: Vec<_> = merged
-            .tensors
-            .iter()
-            .map(|(name, meta)| (name.as_str(), meta.shape[0]))
-            .collect();
-        assert_eq!(shapes, [("a", 1), ("b", 2), ("c", 2)]);
-        assert_eq!(merged.config, json!({"x": 1}));
-        let replaced = merged.merge(Checkpoint::default().with_config(json!({"x": 2})));
-        assert_eq!(replaced.config, json!({"x": 2}));
+    fn keeps_the_index_and_metadata_of_a_pipeline() -> Result<(), Error> {
+        let root = tempfile::tempdir()?;
+        let write = |name: &str, value: &Value| -> io::Result<()> {
+            let path = root.path().join(name);
+            fs::create_dir_all(path.parent().expect("a file lies in a folder"))?;
+            fs::write(path, value.to_string())
+        };
+        let index = json!({"vae": ["lib", "Vae"], "scheduler": ["lib", "Scheduler"]});
+        write("model_index.json", &index)?;
+        write("vae/config.json", &json!({"width": 8}))?;
+        write("vae/metadata.json", &json!({"at": "vae"}))?;
+        write("vae/source/metadata.json", &json!({"at": "source"}))?;
+        write("scheduler/metadata.json", &json!({"at": "scheduler"}))?;
+        let expected = json!({
+            "_model_index": index,
+            "vae": {
+                "width": 8,
+                "_metadata": {"at": "vae"},
+                "source": {"_metadata": {"at": "source"}},
+            },
+            "scheduler": ["lib", "Scheduler"],
+        });
+        assert_eq!(Checkpoint::from_dir(root.path())?.config, expected);
+        Ok(())
     }
 
-    /// A tensor keeps its entry under its new name, and one given no name is left out.
+    /// The tokens a score head is read from take their IDs from `tokenizer.json`, an added token's
+    /// first, and one it does not hold a reason instead.
     #[test]
-    fn rekeys_tensors_by_prefix() {
-        let checkpoint = Checkpoint::from_tensors(entries(&["other.a", "vae.a"], 3));
-        let stripped = checkpoint.rekey(|name| name.strip_prefix("vae.").map(str::to_owned));
-        assert_eq!(stripped.tensors, entries(&["a"], 3));
+    fn resolves_the_tokens_of_a_score_head() -> Result<(), Error> {
+        let folder = tempfile::tempdir()?;
+        let write =
+            |name: &str, value: Value| fs::write(folder.path().join(name), value.to_string());
+        let config = json!({"classifier_from_token": ["no", "yes", "maybe"]});
+        write("config.json", config.clone())?;
+        assert_eq!(Checkpoint::from_dir(folder.path())?.config, config);
+        write(
+            "tokenizer.json",
+            json!({
+                "added_tokens": [{"id": 9, "content": "yes"}],
+                "model": {"vocab": {"no": 2, "yes": 3}},
+            }),
+        )?;
+        let config = Checkpoint::from_dir(folder.path())?.config;
+        let ids = &config["classifier_token_ids"];
+        assert_eq!((&ids[0], &ids[1]), (&json!(2), &json!(9)));
+        assert!(
+            ids[2]
+                .as_str()
+                .is_some_and(|reason| reason.contains("maybe"))
+        );
+        Ok(())
     }
 }

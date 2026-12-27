@@ -48,8 +48,9 @@ impl Checkpoint {
             .call_method1("dumps", (config,))?
             .extract()?;
         let config = parse_config(&json)?;
-        let mapped = py.detach(|| models::Checkpoint::from_dir(path))?;
-        Ok(Self(mapped.with_config(config)))
+        let mut mapped = py.detach(|| models::Checkpoint::from_dir(path))?;
+        mapped.config = config;
+        Ok(Self(mapped))
     }
 
     /// Build an in-memory checkpoint from named `Tensor[Storage]` entries, with no config.
@@ -71,13 +72,22 @@ impl Checkpoint {
                 Ok((name, tensor))
             })
             .collect::<PyResult<BTreeMap<_, _>>>()?;
-        Ok(Self(models::Checkpoint::from_tensors(map)))
+        Ok(Self(models::Checkpoint {
+            tensors: map,
+            ..Default::default()
+        }))
     }
 
     /// This checkpoint with every tensor copied into host memory, where neither the page cache's
     /// eviction nor a later change to its files reaches them.
     fn read(&self, py: Python<'_>) -> Self {
-        Self(py.detach(|| self.0.clone().map(|tensor| tensor.detach())))
+        Self(py.detach(|| {
+            let mut read = self.0.clone();
+            for tensor in read.tensors.values_mut() {
+                *tensor = tensor.detach();
+            }
+            read
+        }))
     }
 
     /// Tensor names in the checkpoint, in order.

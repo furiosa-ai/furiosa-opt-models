@@ -1,5 +1,5 @@
 //! Registry selection for the pinned NVFP4 checkpoint, without opening a device.
-use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Storage, decoder};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, decoder, host};
 use serde_json::{Value, json};
 
 fn config() -> Value {
@@ -29,22 +29,23 @@ fn config() -> Value {
     .unwrap()
 }
 fn source(config: Value) -> Checkpoint {
-    Checkpoint::default().with_config(config)
+    Checkpoint {
+        config,
+        ..Default::default()
+    }
 }
 
 #[test]
 fn selects_nvfp4_with_bf16_cache_from_config_alone() {
     let source = source(config());
-    let selected = CausalLM::<Storage>::from_checkpoint(&source, decoder::Options::new()).unwrap();
-    let config = selected.config();
+    let selected =
+        CausalLM::<host::Storage>::from_checkpoint(&source, decoder::Options::new()).unwrap();
+    let spec = selected.spec();
     assert_eq!(
-        (config.architecture, config.size, config.chips),
+        (spec.architecture, spec.size, spec.chips),
         ("LlamaForCausalLM", "8B", 1)
     );
-    assert_eq!(
-        (config.precision, config.kv_cache),
-        (Dtype::U8, Dtype::Bf16)
-    );
+    assert_eq!((spec.precision, spec.kv_cache), (Dtype::U8, Dtype::Bf16));
 }
 
 #[test]
@@ -62,7 +63,7 @@ fn refuses_unsupported_cache_and_adapter_choices() {
             "the LlamaForCausalLM 8B implementation takes no adapter",
         ),
     ] {
-        match CausalLM::<Storage>::from_checkpoint(&source, options)
+        match CausalLM::<host::Storage>::from_checkpoint(&source, options)
             .err()
             .expect("unsupported load choice")
         {
@@ -79,7 +80,7 @@ fn incompatible_nvfp4_does_not_fall_back_to_bf16() {
     // One invalid geometry pins registry selection; the model parser owns field coverage.
     let mut document = config();
     document["intermediate_size"] = json!(12288);
-    match CausalLM::<Storage>::from_checkpoint(&source(document), decoder::Options::new())
+    match CausalLM::<host::Storage>::from_checkpoint(&source(document), decoder::Options::new())
         .err()
         .expect("no compatible implementation")
     {

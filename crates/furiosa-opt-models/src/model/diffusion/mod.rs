@@ -8,7 +8,7 @@
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::registry::{self, Implementation};
-use crate::{Hbm, Host, Storage};
+use crate::{device, host};
 use furiosa_opt_std::prelude::{Device, Placement, bf16};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,7 +26,7 @@ pub(crate) use work::{Completion, block_on};
 /// Topology, concurrency, and optional noise-schedule boundary of a diffusion pipeline.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Config {
+pub struct Spec {
     pub chips: usize,
     /// Concurrent sequences the pipeline serves at most.
     pub max_num_seqs: usize,
@@ -42,9 +42,9 @@ enum Backing {
     Hbm(Arc<minimax_h3::Pipeline>),
 }
 
-/// Diffusion pipeline root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
-pub struct Diffusion<M = Hbm> {
-    config: Config,
+/// Diffusion pipeline root in memory `M`.
+pub struct Diffusion<M = device::Dram> {
+    spec: Spec,
     backing: Backing,
     _memory: PhantomData<M>,
 }
@@ -54,15 +54,15 @@ impl<M> fmt::Debug for Diffusion<M> {
         formatter
             .debug_struct("Diffusion")
             .field("memory", &self._memory)
-            .field("config", &self.config)
+            .field("spec", &self.spec)
             .finish_non_exhaustive()
     }
 }
 
 impl<M> Diffusion<M> {
     /// Topology, concurrency, and noise-schedule boundary of this diffusion pipeline.
-    pub fn config(&self) -> &Config {
-        &self.config
+    pub fn spec(&self) -> &Spec {
+        &self.spec
     }
 
     /// Validate whether `placement` satisfies this pipeline's device topology.
@@ -75,16 +75,16 @@ impl<M> Diffusion<M> {
         &self,
         prepared: minimax_h3::Prepared,
         device: &mut Device,
-    ) -> Result<Diffusion<Hbm>, Error> {
+    ) -> Result<Diffusion<device::Dram>, Error> {
         Ok(Diffusion {
-            config: self.config,
+            spec: self.spec,
             backing: Backing::Hbm(prepared.place(device)?),
             _memory: PhantomData,
         })
     }
 }
 
-impl Diffusion<Storage> {
+impl Diffusion<host::Storage> {
     /// Validate `checkpoint`'s diffusion pipeline architecture and component documents without
     /// opening a device.
     pub fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, Error> {
@@ -95,7 +95,7 @@ impl Diffusion<Storage> {
         implementation.check(source)?;
         let inputs = minimax_h3::Inputs::read(source)?;
         Ok(Self {
-            config: Config {
+            spec: Spec {
                 chips: implementation.chips(),
                 max_num_seqs: 1,
                 boundary: None,
@@ -109,16 +109,16 @@ impl Diffusion<Storage> {
     }
 
     /// Load and validate all pipeline weights into host memory without opening a device.
-    pub fn to_host(&self) -> Result<Diffusion<Host>, Error> {
+    pub fn to_host(&self) -> Result<Diffusion<host::Dram>, Error> {
         Ok(Diffusion {
-            config: self.config,
+            spec: self.spec,
             backing: Backing::Host(self.prepare()?),
             _memory: PhantomData,
         })
     }
 
     /// Validate placement, load weights into host memory, and place the pipeline on `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Diffusion<Hbm>, Error> {
+    pub fn to_device(&self, device: &mut Device) -> Result<Diffusion<device::Dram>, Error> {
         self.check_placement(device.placement())?;
         self.place(self.prepare()?, device)
     }
@@ -131,9 +131,9 @@ impl Diffusion<Storage> {
     }
 }
 
-impl Diffusion<Host> {
+impl Diffusion<host::Dram> {
     /// Validate placement and upload this pipeline's host-staged weights onto `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Diffusion<Hbm>, Error> {
+    pub fn to_device(&self, device: &mut Device) -> Result<Diffusion<device::Dram>, Error> {
         self.check_placement(device.placement())?;
         let Backing::Host(prepared) = &self.backing else {
             unreachable!("Host holds prepared host weights")
@@ -142,11 +142,11 @@ impl Diffusion<Host> {
     }
 }
 
-impl Diffusion<Hbm> {
-    /// Download this pipeline's HBM weights from `device` into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Diffusion<Host>, Error> {
+impl Diffusion<device::Dram> {
+    /// Download this pipeline's weights from `device` into host memory.
+    pub fn to_host(&self, device: &mut Device) -> Result<Diffusion<host::Dram>, Error> {
         Ok(Diffusion {
-            config: self.config,
+            spec: self.spec,
             backing: Backing::Host(self.pipeline().to_host(device)?),
             _memory: PhantomData,
         })
@@ -275,10 +275,10 @@ impl AudioVae {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioVae, Config, Denoiser, Diffusion, Text, VideoVae};
+    use super::{AudioVae, Denoiser, Diffusion, Spec, Text, VideoVae};
     use crate::Error;
     use crate::checkpoint::Checkpoint;
-    use crate::{Hbm, Host, Storage};
+    use crate::{device, host};
     use serde_json::json;
     use std::fmt::Debug;
 
@@ -290,49 +290,58 @@ mod tests {
     /// without opening a device, and diffusion types satisfy `Debug + Send + Sync`.
     #[test]
     fn rejects_non_diffusion() {
-        assert_handle_traits::<Diffusion<Storage>>();
-        assert_handle_traits::<Diffusion<Host>>();
-        assert_handle_traits::<Diffusion<Hbm>>();
+        assert_handle_traits::<Diffusion<host::Storage>>();
+        assert_handle_traits::<Diffusion<host::Dram>>();
+        assert_handle_traits::<Diffusion<device::Dram>>();
         assert_handle_traits::<Denoiser>();
         assert_handle_traits::<Text>();
         assert_handle_traits::<VideoVae>();
         assert_handle_traits::<AudioVae>();
-        assert_data_traits::<Config>();
+        assert_data_traits::<Spec>();
 
-        let config = Config {
+        let spec = Spec {
             chips: 4,
             max_num_seqs: 1,
             boundary: Some(0.5),
         };
-        assert_eq!(config.chips, 4);
-        assert_eq!(config.boundary, Some(0.5));
-        let copy = config;
-        assert_eq!(copy, config);
+        assert_eq!(spec.chips, 4);
+        assert_eq!(spec.boundary, Some(0.5));
+        let copy = spec;
+        assert_eq!(copy, spec);
 
-        let decoder =
-            Checkpoint::default().with_config(json!({"architectures": ["Qwen3ForCausalLM"]}));
+        let decoder = Checkpoint {
+            config: json!({"architectures": ["Qwen3ForCausalLM"]}),
+            ..Default::default()
+        };
         assert!(matches!(
-            Diffusion::<Storage>::from_checkpoint(&decoder),
+            Diffusion::<host::Storage>::from_checkpoint(&decoder),
             Err(Error::Unsupported { name, .. }) if name == "pipeline"
         ));
 
-        let unimplemented =
-            Checkpoint::default().with_config(json!({"_class_name": "FluxPipeline"}));
+        let unimplemented = Checkpoint {
+            config: json!({"_class_name": "FluxPipeline"}),
+            ..Default::default()
+        };
         assert!(matches!(
-            Diffusion::<Storage>::from_checkpoint(&unimplemented),
+            Diffusion::<host::Storage>::from_checkpoint(&unimplemented),
             Err(Error::Unsupported { name, .. }) if name == "FluxPipeline"
         ));
 
-        let missing = Checkpoint::default().with_config(json!({}));
+        let missing = Checkpoint {
+            config: json!({}),
+            ..Default::default()
+        };
         assert!(matches!(
-            Diffusion::<Storage>::from_checkpoint(&missing),
+            Diffusion::<host::Storage>::from_checkpoint(&missing),
             Err(Error::InvalidData { name, .. }) if name == "config.json:architectures"
         ));
 
-        let unknown =
-            Checkpoint::default().with_config(json!({"_class_name": "UnknownDiffusionPipeline"}));
+        let unknown = Checkpoint {
+            config: json!({"_class_name": "UnknownDiffusionPipeline"}),
+            ..Default::default()
+        };
         assert!(matches!(
-            Diffusion::<Storage>::from_checkpoint(&unknown),
+            Diffusion::<host::Storage>::from_checkpoint(&unknown),
             Err(Error::InvalidData { name, .. }) if name == "UnknownDiffusionPipeline"
         ));
     }

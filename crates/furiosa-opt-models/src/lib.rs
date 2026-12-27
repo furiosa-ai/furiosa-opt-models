@@ -1,17 +1,21 @@
-//! Build model roots from checkpoint configs in [`Storage`], load their weight trees into [`Hbm`]
-//! on a device, and run them for a serving framework.
+//! Build model roots from checkpoint configs in [`host::Storage`], load their weight trees into
+//! [`device::Dram`], and run them for a serving framework.
 //!
-//! - `Checkpoint` maps a checkpoint directory; a weight tree loads from it into HBM tensor by
-//!   tensor.
+//! - A [`Checkpoint`] is a config and tensors by name, given in memory or mapped from a directory;
+//!   a weight tree loads from it onto a device tensor by tensor.
+//! - A [`Memory`] is a place and its medium. A [`Tensor`] or model root in [`host::Storage`] reads
+//!   its checkpoint, in [`host::Dram`] is staged for upload, and in [`device::Dram`] runs.
 //! - The `registry` lists every upstream architecture name with the decoders, media encoders, and
 //!   pipelines that implement it. `from_checkpoint` of [`Decoder`], [`CausalLM`], [`Classifier`],
-//!   [`Vision`], [`Audio`] and [`Diffusion`] validates config in `Storage` before any weight is
-//!   read or device opened.
+//!   [`Vision`], [`Audio`] and [`Diffusion`] validates config before any weight
+//!   is read or device opened.
 //! - The first three share one engine and differ in what a call returns: hidden values, token IDs
 //!   or scores. Each refuses a checkpoint of another.
-//! - Calling `to_hbm` on a `Storage` root loads its weights into HBM and returns an `Hbm` root
-//!   whose `forward` calls launch compiled device work and return once the runtime accepted it.
-//!   A component of a [`Diffusion`] pipeline instead returns finished values in host memory.
+//! - `to_device` loads a root's weights onto a device and returns a root whose `forward` calls
+//!   launch compiled device work and return once the runtime accepted it. A component of a
+//!   [`Diffusion`] pipeline instead returns finished values in host memory.
+//! - `replace` and `overwrite` update a loaded root's weights from tensors by name, without a
+//!   config.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and plans them, then
 //!   launches on the views the decoder keeps of the cache.
 //! - Every load, transfer and call fails with [`Error`], so one `?` chains them.
@@ -39,9 +43,10 @@ pub(crate) mod tensor;
 
 pub use checkpoint::Checkpoint;
 pub use error::Error;
-pub use furiosa_opt_std::prelude::{HbmBuffer, HostBuffer};
-pub use model::decoder::{CausalLM, Classifier, Decoder};
+pub use model::decoder::{Adapter, CausalLM, Classifier, Decoder};
 pub use model::diffusion::Diffusion;
 pub use model::encoder::{Audio, Vision};
 pub use model::{decoder, diffusion, encoder};
-pub use tensor::{Dtype, Hbm, Host, Storage, StorageBytes, Tensor, TensorMeta};
+pub use tensor::{
+    DramBuffer, Dtype, HostBuffer, HostMemory, Memory, StorageBuffer, Tensor, device, host,
+};

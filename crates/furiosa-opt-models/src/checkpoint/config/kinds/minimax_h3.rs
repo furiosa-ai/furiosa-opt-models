@@ -680,15 +680,22 @@ pub(crate) struct Inputs {
 }
 
 impl Inputs {
-    /// Read the original index and audio metadata once, leaving the checkpoint's tensor/config
-    /// ownership and strict loading rules intact. This method runs only on the host, outside
-    /// kernels.
+    /// Read the original index and the metadata beside the audio weights, which a checkpoint's
+    /// config keeps under `_model_index` and, at the weights' path, `_metadata`.
     pub(crate) fn read(source: View<'_>) -> Result<Self, Error> {
-        let index = source.document(Path::new("model_index.json"))?;
-        let prepared = prepare(source.config(), &index)?;
-        let path = prepared.layout.audio_vae.weights.join("metadata.json");
-        let metadata = source.document(&path)?;
-        prepared.finish(&metadata)
+        let config = source.config();
+        let missing = |name: &Path| Error::Missing(vec![name.to_string_lossy().into_owned()]);
+        let index = config
+            .get("_model_index")
+            .ok_or_else(|| missing(Path::new("model_index.json")))?;
+        let prepared = prepare(config, index)?;
+        let weights = &prepared.layout.audio_vae.weights;
+        let metadata = weights
+            .iter()
+            .try_fold(config, |value, folder| value.get(folder.to_str()?))
+            .and_then(|folder| folder.get("_metadata"))
+            .ok_or_else(|| missing(&weights.join("metadata.json")))?;
+        prepared.finish(metadata)
     }
 
     /// Check explicit borrowed documents without reading files or inventing merged sidecar keys.
@@ -1469,21 +1476,19 @@ mod tests {
             &json!({"deliberately": "wrong location"}),
         );
         write(root.path(), "audio_vae/weights/metadata.json", &metadata);
-        let checkpoint = Checkpoint::from_dir(root.path()).unwrap();
+        let mut checkpoint = Checkpoint::from_dir(root.path()).unwrap();
         let expected = Inputs::from_documents(&checkpoint.config, &index, &metadata).unwrap();
         let inputs = Inputs::read(checkpoint.view()).unwrap();
         assert_eq!(inputs, expected);
         assert_eq!(inputs.audio().statistics().std(), &[1.; 32]);
         let mut lacking = checkpoint.clone();
-        let sidecar = Path::new("audio_vae/weights/metadata.json");
-        assert!(lacking.assets.remove(sidecar).is_some());
+        let weights = lacking.config["audio_vae"]["weights"].as_object_mut();
+        assert!(weights.unwrap().remove("_metadata").is_some());
         let error = Inputs::read(lacking.view()).unwrap_err();
         assert!(matches!(error, Error::Missing(_)));
         assert_eq!(error_name(error), "audio_vae/weights/metadata.json");
-        // An override replaces the config alone; declarations are checked against disk's index.
-        let mut config = checkpoint.config.clone();
-        config["_minimax_h3"]["sigma_shift_scales"]["audio"] = json!(3.);
-        let checkpoint = checkpoint.with_config(config);
+        // An edit of the config's settings leaves the declarations of disk's index.
+        checkpoint.config["_minimax_h3"]["sigma_shift_scales"]["audio"] = json!(3.);
         let inputs = Inputs::read(checkpoint.view()).unwrap();
         assert_eq!(inputs.config().shifts().audio(), 3.);
     }

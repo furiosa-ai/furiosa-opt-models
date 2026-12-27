@@ -45,7 +45,7 @@ impl Batch {
             }
         }
 
-        let embedded = |rows: &Tensor<HbmBuffer>| {
+        let embedded = |rows: &Tensor| {
             if rows.dtype() != Dtype::Bf16 {
                 return Err(invalid("embeddings must have BF16 dtype"));
             }
@@ -144,18 +144,19 @@ fn invalid(message: &str) -> Error {
 mod tests {
     use super::super::super::{EmbeddingOverride, History, cache::Slot};
     use super::*;
+    use crate::device;
     use std::num::NonZeroUsize;
 
     fn device() -> Device {
         furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 })
     }
 
-    fn hbm(device: &Device, shape: &[usize], dtype: Dtype) -> Result<Tensor<HbmBuffer>, Error> {
+    fn hbm(device: &Device, shape: &[usize], dtype: Dtype) -> Result<Tensor, Error> {
         let bytes = shape.iter().product::<usize>() * dtype.size();
         let buffer = HbmBuffer::alloc(device, bytes.max(1))
             .and_then(|buffer| buffer.alias(..bytes))
             .map_err(Error::device("batch"))?;
-        Tensor::<HbmBuffer>::new(buffer, shape.to_vec(), dtype)
+        Tensor::<device::Dram>::new(buffer, shape.to_vec(), dtype)
     }
 
     fn sequence(len: usize) -> Sequence {

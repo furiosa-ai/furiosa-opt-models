@@ -5,15 +5,16 @@ use super::{
     flight::{self, Flight},
     request,
 };
+use crate::Error;
 use crate::checkpoint::{borrow, download};
 use crate::model::forward;
 use crate::tensor::{Staged, alias};
-use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{self as model, DEPTH, launch as kernel},
     embeddings::{Chips, Latent, Patch, Width},
 };
 use furiosa_opt_kernels::tensor::axis::Rows;
+use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 

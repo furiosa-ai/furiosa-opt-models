@@ -230,13 +230,12 @@ impl Staging {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::cache::{Slot, Window};
+    use super::super::super::cache::{Slot, Spec, Window};
     use super::super::super::{
         Batch, Cache, Group, History, Input, Keep, Kind, Limits, Mask, Pool, Position, Sequence,
-        Spec,
     };
     use super::*;
-    use crate::tensor::{Dtype, Tensor};
+    use crate::tensor::{Dtype, Tensor, device};
     use furiosa_opt_kernels::tensor::parallel::Chip;
     use std::num::NonZeroUsize;
 
@@ -287,7 +286,7 @@ mod tests {
                 .await)
                 .map_err(Error::device("batch"))?;
             let batch = Batch::new(
-                Input::Ids(Tensor::<HbmBuffer>::new(
+                Input::Ids(Tensor::<device::Dram>::new(
                     tokens,
                     vec![ids.len()],
                     Dtype::I32,

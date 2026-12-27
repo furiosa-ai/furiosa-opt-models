@@ -4,8 +4,8 @@
 //! - An [`Image`] is merged patches in HBM, one row each, with each patch's (x, y) position in its
 //!   frame; the frames of a video are one image each, or one image of all their patches.
 //! - [`Clip`] is frames of samples in HBM, one row each.
-//! - [`Vision`] and [`Audio`] validate a checkpoint's config and [`Options`] in `Storage`, stage
-//!   weights in `Host`, or load weights into `Hbm` to embed images and audio clips.
+//! - [`Vision`] and [`Audio`] validate a checkpoint's config and [`Options`] without a device,
+//!   stage weights in host memory, or load them onto a device to embed images and audio clips.
 //!
 //! These input types cover positioned patch features and audio-frame rows. Another processor input
 //! form needs its own typed capability; the runtime API does not erase distinct media into a generic
@@ -17,110 +17,130 @@ mod run;
 pub(crate) use run::{CHIPS, serve_audio, serve_vision};
 
 use crate::Error;
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::{Checkpoint, View};
 use crate::model::decoder::Rows;
 use crate::registry::{self, ErasedEncoder, Implementation};
-use crate::{Dtype, Hbm, Host, Storage, Tensor};
+use crate::{Dtype, HostMemory, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 
-/// Media encoder root of `Input` media, parameterized by memory ([`Storage`], [`Host`], or
-/// [`Hbm`]).
-pub struct Encoder<Input, M = Hbm> {
-    config: Config,
+/// Media encoder root of `Input` media in memory `M`.
+pub struct Encoder<Input, M = device::Dram> {
+    spec: Spec,
     backend: Box<dyn ErasedEncoder<Input>>,
     _memory: PhantomData<M>,
 }
 
 /// Vision encoder root, which embeds each [`Image`].
-pub type Vision<M = Hbm> = Encoder<Image, M>;
+pub type Vision<M = device::Dram> = Encoder<Image, M>;
 
 /// Audio encoder root, which embeds each [`Clip`].
-pub type Audio<M = Hbm> = Encoder<Clip, M>;
+pub type Audio<M = device::Dram> = Encoder<Clip, M>;
 
 impl<Input, M> fmt::Debug for Encoder<Input, M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Encoder")
             .field("memory", &self._memory)
-            .field("config", &self.config)
+            .field("spec", &self.spec)
             .finish_non_exhaustive()
     }
 }
 
 impl<Input, M> Encoder<Input, M> {
     /// Topology and input/output widths of this encoder.
-    pub fn config(&self) -> &Config {
-        &self.config
+    pub fn spec(&self) -> &Spec {
+        &self.spec
     }
 
     fn with_backend<N>(&self, backend: Box<dyn ErasedEncoder<Input>>) -> Encoder<Input, N> {
         Encoder {
-            config: self.config,
+            spec: self.spec,
             backend,
             _memory: PhantomData,
         }
     }
 }
 
-impl Encoder<Image, Storage> {
+impl Encoder<Image, host::Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
     pub fn from_checkpoint(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(checkpoint, options, "vision", Implementation::serve_vision)
     }
 }
 
-impl Encoder<Clip, Storage> {
+impl Encoder<Clip, host::Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
     pub fn from_checkpoint(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(checkpoint, options, "audio", Implementation::serve_audio)
     }
 }
 
-impl<Input> Encoder<Input, Storage> {
+impl<Input> Encoder<Input, host::Storage> {
     /// Stage this encoder's weights into host memory.
-    pub fn to_host(&self) -> Result<Encoder<Input, Host>, Error> {
+    pub fn to_host(&self) -> Result<Encoder<Input, host::Dram>, Error> {
         Ok(self.with_backend(self.backend.to_host(None)?))
     }
 
-    /// Load this encoder's weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<Input, Hbm>, Error> {
-        Ok(self.with_backend(self.backend.to_hbm(device)?))
+    /// Load this encoder's weights into the memory of `device`.
+    pub fn to_device(&self, device: &mut Device) -> Result<Encoder<Input, device::Dram>, Error> {
+        Ok(self.with_backend(self.backend.to_device(device)?))
     }
 }
 
-impl<Input> Encoder<Input, Host> {
-    /// Upload this encoder's host weights into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Encoder<Input, Hbm>, Error> {
-        Ok(self.with_backend(self.backend.to_hbm(device)?))
+impl<Input> Encoder<Input, host::Dram> {
+    /// Upload this encoder's host weights into the memory of `device`.
+    pub fn to_device(&self, device: &mut Device) -> Result<Encoder<Input, device::Dram>, Error> {
+        Ok(self.with_backend(self.backend.to_device(device)?))
     }
 
-    /// Build a new host encoder replacing leaves in `delta` zero-copy.
-    pub fn replace(&self, delta: &Checkpoint) -> Result<Self, Error> {
-        Ok(self.with_backend(self.backend.replace(None, delta)?))
+    /// Build a new host encoder from the tensors of `updates`, by their checkpoint names, sharing
+    /// every other leaf zero-copy.
+    pub fn replace<M: HostMemory>(
+        &self,
+        updates: &BTreeMap<String, Tensor<M>>,
+    ) -> Result<Self, Error> {
+        let updates = View::from_tensors(updates);
+        Ok(self.with_backend(self.backend.replace(None, updates)?))
     }
 
-    /// Overwrite this host encoder atomically from `delta`.
-    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), Error> {
-        self.backend.overwrite(None, delta)
+    /// Overwrite this host encoder atomically with the tensors of `updates`.
+    pub fn overwrite<M: HostMemory>(
+        &mut self,
+        updates: &BTreeMap<String, Tensor<M>>,
+    ) -> Result<(), Error> {
+        self.backend.overwrite(None, View::from_tensors(updates))
     }
 }
 
-impl<Input> Encoder<Input, Hbm> {
-    /// Download this encoder's HBM weights into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Encoder<Input, Host>, Error> {
+impl<Input> Encoder<Input, device::Dram> {
+    /// Download this encoder's weights into host memory.
+    pub fn to_host(&self, device: &mut Device) -> Result<Encoder<Input, host::Dram>, Error> {
         Ok(self.with_backend(self.backend.to_host(Some(device))?))
     }
 
-    /// Build a new HBM encoder replacing leaves in `delta` zero-copy.
-    pub fn replace(&self, device: &mut Device, delta: &Checkpoint) -> Result<Self, Error> {
-        Ok(self.with_backend(self.backend.replace(Some(device), delta)?))
+    /// Build a new device encoder from the tensors of `updates`, by their checkpoint names,
+    /// aliasing every other leaf zero-copy.
+    pub fn replace<M: HostMemory>(
+        &self,
+        device: &mut Device,
+        updates: &BTreeMap<String, Tensor<M>>,
+    ) -> Result<Self, Error> {
+        let updates = View::from_tensors(updates);
+        Ok(self.with_backend(self.backend.replace(Some(device), updates)?))
     }
 
-    /// Overwrite this HBM encoder in place from `delta`, refusing shared aliases.
-    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), Error> {
-        self.backend.overwrite(Some(device), delta)
+    /// Overwrite this device encoder in place with the tensors of `updates`, refusing shared
+    /// aliases.
+    pub fn overwrite<M: HostMemory>(
+        &mut self,
+        device: &mut Device,
+        updates: &BTreeMap<String, Tensor<M>>,
+    ) -> Result<(), Error> {
+        self.backend
+            .overwrite(Some(device), View::from_tensors(updates))
     }
 
     /// Embed `inputs` into rows of the language model's width.
@@ -128,7 +148,7 @@ impl<Input> Encoder<Input, Hbm> {
         &self,
         device: &mut Device,
         inputs: &[Input],
-    ) -> Result<Vec<Tensor<HbmBuffer>>, Error> {
+    ) -> Result<Vec<Tensor>, Error> {
         self.backend.embed(device, inputs).await
     }
 }
@@ -137,14 +157,14 @@ impl<Input> Encoder<Input, Hbm> {
 /// and each patch's (x, y) position in its frame.
 #[derive(Clone, Debug)]
 pub struct Image {
-    patches: Tensor<HbmBuffer>,
+    patches: Tensor,
     positions: Vec<[i32; 2]>,
 }
 
 impl Image {
     /// BF16 `patches`, `[count, width]`, one for each of `positions`; refuses a negative position,
     /// as a processor's padding patches are not an image's.
-    pub fn new(patches: Tensor<HbmBuffer>, positions: Vec<[i32; 2]>) -> Result<Self, Error> {
+    pub fn new(patches: Tensor, positions: Vec<[i32; 2]>) -> Result<Self, Error> {
         let count = count(&patches)?;
         if count != positions.len() {
             return Err(Error::InvalidInput(format!(
@@ -169,12 +189,12 @@ impl Image {
 /// Audio as a processor gives it: frames of samples in HBM, one row each.
 #[derive(Clone, Debug)]
 pub struct Clip {
-    frames: Tensor<HbmBuffer>,
+    frames: Tensor,
 }
 
 impl Clip {
     /// BF16 `frames`, `[count, width]`.
-    pub fn new(frames: Tensor<HbmBuffer>) -> Result<Self, Error> {
+    pub fn new(frames: Tensor) -> Result<Self, Error> {
         count(&frames)?;
         Ok(Self { frames })
     }
@@ -190,7 +210,7 @@ fn open<Input>(
     options: Options,
     modality: &'static str,
     serve: fn(&Implementation, Checkpoint, &'static str) -> Option<Box<dyn ErasedEncoder<Input>>>,
-) -> Result<Encoder<Input, Storage>, Error> {
+) -> Result<Encoder<Input, host::Storage>, Error> {
     let asked = options.chips.map(registry::non_zero_chips).transpose()?;
     let named = options
         .architecture
@@ -213,13 +233,13 @@ fn open<Input>(
             name: modality.into(),
             reason: format!("this encoder has no {modality} path"),
         })?;
-    let config = Config {
+    let spec = Spec {
         chips,
         input: backend.input_width(),
         output: backend.output_width(),
     };
     Ok(Encoder {
-        config,
+        spec,
         backend,
         _memory: PhantomData,
     })
@@ -228,7 +248,7 @@ fn open<Input>(
 /// Topology and tensor widths of a media encoder modality.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Config {
+pub struct Spec {
     pub chips: usize,
     pub input: usize,
     pub output: usize,
@@ -266,7 +286,7 @@ impl Options {
 }
 
 /// The rows of `tensor`, refused unless it is two-dimensional BF16.
-fn count(tensor: &Tensor<HbmBuffer>) -> Result<usize, Error> {
+fn count(tensor: &Tensor) -> Result<usize, Error> {
     match (tensor.dtype(), tensor.shape()) {
         (Dtype::Bf16, &[count, _]) => Ok(count),
         (dtype, shape) => Err(Error::InvalidInput(format!(
@@ -276,7 +296,7 @@ fn count(tensor: &Tensor<HbmBuffer>) -> Result<usize, Error> {
 }
 
 /// The rows of `tensor`, refused unless each is of the width `Row` maps.
-fn rows<Row: M>(tensor: &Tensor<HbmBuffer>) -> Result<Rows<bf16, Row>, Error> {
+fn rows<Row: M>(tensor: &Tensor) -> Result<Rows<bf16, Row>, Error> {
     match tensor.shape() {
         &[count, width] if width == Row::SIZE => Rows::new(tensor.buffer(), 0..count),
         shape => Err(Error::InvalidInput(format!(
@@ -288,10 +308,10 @@ fn rows<Row: M>(tensor: &Tensor<HbmBuffer>) -> Result<Rows<bf16, Row>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Audio, Clip, Config, Image, Options, Vision};
+    use super::{Audio, Clip, Image, Options, Spec, Vision};
     use crate::Error;
     use crate::checkpoint::Checkpoint;
-    use crate::{Dtype, Hbm, Host, Storage, Tensor};
+    use crate::{Dtype, Tensor, device, host};
     use furiosa_opt_std::prelude::*;
     use serde_json::json;
     use std::fmt::Debug;
@@ -302,85 +322,94 @@ mod tests {
     /// unsupported options before opening a device.
     #[test]
     fn constructs_stateless_encoder_without_a_device() {
-        assert_handle_traits::<Vision<Storage>>();
-        assert_handle_traits::<Vision<Host>>();
-        assert_handle_traits::<Vision<Hbm>>();
-        assert_handle_traits::<Audio<Storage>>();
-        assert_handle_traits::<Audio<Host>>();
-        assert_handle_traits::<Audio<Hbm>>();
+        assert_handle_traits::<Vision<host::Storage>>();
+        assert_handle_traits::<Vision<host::Dram>>();
+        assert_handle_traits::<Vision<device::Dram>>();
+        assert_handle_traits::<Audio<host::Storage>>();
+        assert_handle_traits::<Audio<host::Dram>>();
+        assert_handle_traits::<Audio<device::Dram>>();
         assert_handle_traits::<Image>();
         assert_handle_traits::<Clip>();
 
-        let checkpoint = Checkpoint::default().with_config(json!({
-            "model_type": "gemma4_unified",
-            "text_config": {"hidden_size": 3840},
-            "vision_config": {
-                "mm_embed_dim": 3840,
-                "mm_posemb_size": 1120,
-                "patch_size": 16,
-                "pooling_kernel_size": 3,
-                "rms_norm_eps": 1e-6,
-            },
-            "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
-            "architectures": ["Gemma4UnifiedForConditionalGeneration"],
-        }));
+        let checkpoint = Checkpoint {
+            config: json!({
+                "model_type": "gemma4_unified",
+                "text_config": {"hidden_size": 3840},
+                "vision_config": {
+                    "mm_embed_dim": 3840,
+                    "mm_posemb_size": 1120,
+                    "patch_size": 16,
+                    "pooling_kernel_size": 3,
+                    "rms_norm_eps": 1e-6,
+                },
+                "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
+                "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+            }),
+            ..Default::default()
+        };
 
-        let vision_config = Config {
+        let vision_spec = Spec {
             chips: 1,
             input: 6912,
             output: 3840,
         };
-        let audio_config = Config {
+        let audio_spec = Spec {
             chips: 1,
             input: 640,
             output: 3840,
         };
         assert_eq!(
-            *Vision::<Storage>::from_checkpoint(&checkpoint, Options::new())
+            *Vision::<host::Storage>::from_checkpoint(&checkpoint, Options::new())
                 .unwrap()
-                .config(),
-            vision_config
+                .spec(),
+            vision_spec
         );
         assert_eq!(
-            *Audio::<Storage>::from_checkpoint(&checkpoint, Options::new())
+            *Audio::<host::Storage>::from_checkpoint(&checkpoint, Options::new())
                 .unwrap()
-                .config(),
-            audio_config
+                .spec(),
+            audio_spec
         );
 
         assert!(matches!(
-            Vision::<Storage>::from_checkpoint(&checkpoint, Options::new().chips(0)),
+            Vision::<host::Storage>::from_checkpoint(&checkpoint, Options::new().chips(0)),
             Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
         ));
         assert!(matches!(
-            Vision::<Storage>::from_checkpoint(&checkpoint, Options::new().architecture("UnknownEncoder")),
+            Vision::<host::Storage>::from_checkpoint(
+                &checkpoint,
+                Options::new().architecture("UnknownEncoder")
+            ),
             Err(Error::InvalidInput(reason)) if reason.starts_with("UnknownEncoder: ")
         ));
         let two_chips = Options::new().chips(2);
         let qwen = Options::new().architecture("Qwen3ForCausalLM");
-        let missing_arch = Checkpoint::default().with_config(json!({}));
+        let missing_arch = Checkpoint {
+            config: json!({}),
+            ..Default::default()
+        };
         assert!(matches!(
-            Vision::<Storage>::from_checkpoint(&checkpoint, two_chips.clone()),
+            Vision::<host::Storage>::from_checkpoint(&checkpoint, two_chips.clone()),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            Audio::<Storage>::from_checkpoint(&checkpoint, two_chips),
+            Audio::<host::Storage>::from_checkpoint(&checkpoint, two_chips),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            Vision::<Storage>::from_checkpoint(&checkpoint, qwen.clone()),
+            Vision::<host::Storage>::from_checkpoint(&checkpoint, qwen.clone()),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
-            Audio::<Storage>::from_checkpoint(&checkpoint, qwen),
+            Audio::<host::Storage>::from_checkpoint(&checkpoint, qwen),
             Err(Error::Unsupported { name, .. }) if name == "encoder"
         ));
         assert!(matches!(
-            Vision::<Storage>::from_checkpoint(&missing_arch, Options::new()),
+            Vision::<host::Storage>::from_checkpoint(&missing_arch, Options::new()),
             Err(Error::InvalidData { .. })
         ));
         assert!(matches!(
-            Audio::<Storage>::from_checkpoint(&missing_arch, Options::new()),
+            Audio::<host::Storage>::from_checkpoint(&missing_arch, Options::new()),
             Err(Error::InvalidData { .. })
         ));
     }
@@ -393,7 +422,7 @@ mod tests {
         let hold = |shape: &[usize], dtype: Dtype| {
             let bytes = shape.iter().product::<usize>() * dtype.size();
             let buffer = HbmBuffer::alloc(&device, bytes).map_err(Error::device("encoder"))?;
-            Tensor::<HbmBuffer>::new(buffer, shape.to_vec(), dtype)
+            Tensor::<device::Dram>::new(buffer, shape.to_vec(), dtype)
         };
         let rows = hold(&[2, 4], Dtype::Bf16)?;
         let image = Image::new(rows.clone(), vec![[0, 0], [1, 0]])?;

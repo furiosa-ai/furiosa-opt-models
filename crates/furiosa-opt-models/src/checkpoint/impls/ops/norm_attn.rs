@@ -120,24 +120,13 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     loader.compare()?;
     // Check the tensor header before reading config so absent delta leaves stay cleanly optional.
     let (name, (dtype, shape)) = loader.header()?;
-    let (config_name, tokens) = loader.config_value("vocab_size")?;
-    let rows = tokens
-        .as_u64()
-        .and_then(|count| usize::try_from(count).ok())
-        .filter(|count| (1..=Vocabulary::SIZE).contains(count))
-        .ok_or_else(|| Error::InvalidData {
-            name: config_name,
-            reason: format!(
-                "{tokens} is not a token count of at most {}",
-                Vocabulary::SIZE
-            ),
-        })?;
+    let rows = loader.vocab_rows(shape, Vocabulary::SIZE)?;
     Checkpoint::admit_bf16(dtype, &name)?;
     if shape != [rows, Hidden::SIZE] {
         return Err(Error::InvalidData {
             name,
             reason: format!(
-                "shape {shape:?}, the leaf holds the config's {rows} rows of {}",
+                "shape {shape:?}, the leaf holds {rows} rows of {}",
                 Hidden::SIZE
             ),
         });

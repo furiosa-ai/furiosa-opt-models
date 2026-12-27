@@ -36,7 +36,7 @@ impl Vision {
         architecture: Option<String>,
     ) -> Result<Self, Error> {
         let opts = encoder_options(chips, architecture);
-        let inner = models::Vision::<models::Storage>::from_checkpoint(&checkpoint.0, opts)?;
+        let inner = models::Vision::<models::host::Storage>::from_checkpoint(&checkpoint.0, opts)?;
         Ok(Self(ModelMemory::Storage(inner)))
     }
 
@@ -167,7 +167,7 @@ impl Audio {
         architecture: Option<String>,
     ) -> Result<Self, Error> {
         let opts = encoder_options(chips, architecture);
-        let inner = models::Audio::<models::Storage>::from_checkpoint(&checkpoint.0, opts)?;
+        let inner = models::Audio::<models::host::Storage>::from_checkpoint(&checkpoint.0, opts)?;
         Ok(Self(ModelMemory::Storage(inner)))
     }
 
@@ -286,7 +286,7 @@ fn forward_encoder<M, I>(
     inner: &RwLock<M>,
     context: &Shared,
     inputs: Vec<I>,
-    run: impl FnOnce(&M, &mut Context, &[I]) -> Load<Vec<models::Tensor<models::HbmBuffer>>> + Send,
+    run: impl FnOnce(&M, &mut Context, &[I]) -> Load<Vec<models::Tensor>> + Send,
 ) -> Result<Vec<Tensor>, Error>
 where
     M: Send + Sync,

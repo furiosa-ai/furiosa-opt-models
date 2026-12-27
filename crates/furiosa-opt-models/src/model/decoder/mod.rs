@@ -8,9 +8,9 @@
 //!   refuses one its decoder does not serve as unsupported.
 //! - A call borrows the views its decoder keeps of the `Cache`; it reads no token ID on the host.
 //! - `Decoder`, `CausalLM` and `Classifier` each return one output: hidden values, token IDs or
-//!   scores. In `Storage` a root validates a checkpoint's config and `Options` without a device;
-//!   `to_host` stages kernel-layout weights in host memory, and `to_hbm` loads weights into HBM,
-//!   where the root runs calls against them.
+//!   scores. In `host::Storage` a root validates a checkpoint's config and `Options` without a
+//!   device; `to_host` stages kernel-layout weights in host memory, and `to_device` loads weights
+//!   onto a device, where the root runs calls against them.
 //! - A call may run its requests with LoRA adapters: each `Sequence` carries an optional `Adapter`,
 //!   and `Plan::new` deduplicates shared adapters into the call's adapter slots.
 //! - A `Root` of the decoder family's catalog is a decoder of one launch a call: the host plans
@@ -24,7 +24,7 @@ mod kinds;
 
 pub use crate::checkpoint::Quantization;
 pub use adapters::{Adapter, SLOTS};
-pub use cache::{Cache, Group, Kind, Pool, Spec};
+pub use cache::{Cache, Group, Kind, Pool};
 pub use furiosa_opt_kernels::models::decoder::{RANK, Tiling};
 pub use kinds::{CausalLM, Classifier, Decoder};
 
@@ -35,7 +35,7 @@ use crate::Error;
 use crate::checkpoint::{self, Checkpoint, Load, Transfer, View};
 use crate::model::{HbmWeights, forward};
 use crate::registry::{self, ErasedDecoder, Implementation};
-use crate::tensor::{Delta, Dtype, Host, Lazy, Staged, Storage, Tensor, alias, dtype};
+use crate::tensor::{Delta, Dtype, Lazy, Staged, Tensor, alias, device, dtype, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::decoder::qwen3::{LmHead, fp8};
@@ -82,7 +82,7 @@ pub struct Limits {
     /// Multi-row requests per call when adaptive tiling uses separate prompt slots.
     pub prompt_slots: Option<usize>,
     /// The cache the calls read.
-    pub cache: Spec,
+    pub cache: cache::Spec,
     /// Adapters a call runs at most; none for a decoder whose projections take no adapter terms.
     pub adapters: usize,
 }
@@ -101,7 +101,7 @@ pub(crate) enum Output {
 /// Capabilities and compiled limits of a [`Decoder`], a [`CausalLM`] or a [`Classifier`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Config {
+pub struct Spec {
     pub architecture: &'static str,
     pub size: &'static str,
     pub precision: Dtype,
@@ -116,7 +116,7 @@ pub struct Config {
 #[derive(Clone, Debug)]
 pub struct EmbeddingOverride {
     pub offset: usize,
-    pub embeddings: Tensor<HbmBuffer>,
+    pub embeddings: Tensor,
 }
 
 /// Flat batch input: I32 token IDs `[tokens]`, token IDs with multimodal overrides, or BF16
@@ -124,12 +124,12 @@ pub struct EmbeddingOverride {
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Input {
-    Ids(Tensor<HbmBuffer>),
+    Ids(Tensor),
     Mixed {
-        ids: Tensor<HbmBuffer>,
+        ids: Tensor,
         overrides: Vec<EmbeddingOverride>,
     },
-    Embeddings(Tensor<HbmBuffer>),
+    Embeddings(Tensor),
 }
 
 /// Flat position specification across a batch's appended tokens; explicit ones are I32
@@ -139,7 +139,7 @@ pub enum Input {
 pub enum Position {
     #[default]
     Sequential,
-    Explicit(Tensor<HbmBuffer>),
+    Explicit(Tensor),
 }
 
 /// Attention visibility mask for a sequence's appended rows.
@@ -150,7 +150,7 @@ pub enum Mask {
     Causal,
     Full,
     Spans(Vec<Range<usize>>),
-    Custom(Tensor<HbmBuffer>),
+    Custom(Tensor),
 }
 
 /// Cached sequence history: previously written token count and per-group cache slots.
@@ -181,7 +181,7 @@ pub struct Batch {
 }
 
 /// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
-impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor<HbmBuffer> {
+impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor {
     type Error = Error;
 
     fn try_from(rows: Rows<T, Row>) -> Result<Self, Error> {
@@ -189,7 +189,7 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor<HbmBuffer> {
             1 => vec![rows.len()],
             width => vec![rows.len(), width],
         };
-        Tensor::<HbmBuffer>::new(rows.into_buffer(), shape, dtype::<T>()?)
+        Tensor::<device::Dram>::new(rows.into_buffer(), shape, dtype::<T>()?)
     }
 }
 
@@ -252,14 +252,14 @@ where
         D::OUTPUT
     }
 
-    fn adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error> {
+    fn adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
         <D::Adapting as Adapting<D::Size>>::adapter(checkpoint)
     }
 
     fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedDecoder>, Error> {
         let decoder = match (&self.state, device) {
             (DecoderState::Storage(checkpoint), None) => {
-                checkpoint::read_quantized(checkpoint, self.quantization, |source| {
+                checkpoint::read_quantized(checkpoint.view(), self.quantization, |source| {
                     let storage = checkpoint::load_at::<D::In<Lazy>>(source, self.scope)?;
                     checkpoint::to_host::<D>(&storage)
                 })?
@@ -272,10 +272,10 @@ where
         Ok(Box::new(self.with(DecoderState::Host(decoder))))
     }
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedDecoder>, Error> {
+    fn to_device(&self, device: &mut Device) -> Result<Box<dyn ErasedDecoder>, Error> {
         let decoder = match &self.state {
             DecoderState::Storage(checkpoint) => {
-                checkpoint::read_quantized(checkpoint, self.quantization, |source| {
+                checkpoint::read_quantized(checkpoint.view(), self.quantization, |source| {
                     let storage = checkpoint::load_at::<D::In<Lazy>>(source, self.scope)?;
                     checkpoint::to_hbm::<D>(&storage, device)
                 })?
@@ -291,11 +291,11 @@ where
     fn replace(
         &self,
         device: Option<&mut Device>,
-        delta: &Checkpoint,
+        updates: View<'_>,
     ) -> Result<Box<dyn ErasedDecoder>, Error> {
         let state = match (&self.state, device) {
             (DecoderState::Host(decoder), None) => {
-                let next = checkpoint::read_quantized(delta, self.quantization, |source| {
+                let next = checkpoint::read_quantized(updates, self.quantization, |source| {
                     let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
                     checkpoint::replace_host::<D>(decoder, &patch)
                 })?;
@@ -303,7 +303,7 @@ where
             }
             (DecoderState::Hbm(weights), Some(device)) => {
                 let next = weights.replace(|decoder| {
-                    checkpoint::read_quantized(delta, self.quantization, |source| {
+                    checkpoint::read_quantized(updates, self.quantization, |source| {
                         let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
                         checkpoint::replace::<D>(decoder, &patch, device)
                     })
@@ -315,12 +315,12 @@ where
         Ok(Box::new(self.with(state)))
     }
 
-    fn overwrite(&mut self, device: Option<&mut Device>, delta: &Checkpoint) -> Result<(), Error> {
+    fn overwrite(&mut self, device: Option<&mut Device>, updates: View<'_>) -> Result<(), Error> {
         let scope = self.scope;
         let quantization = self.quantization;
         match (&mut self.state, device) {
             (DecoderState::Host(decoder), None) => {
-                let next = checkpoint::read_quantized(delta, quantization, |source| {
+                let next = checkpoint::read_quantized(updates, quantization, |source| {
                     let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, scope)?;
                     checkpoint::replace_host::<D>(decoder, &patch)
                 })?;
@@ -329,7 +329,7 @@ where
             }
             (DecoderState::Hbm(weights), Some(device)) => {
                 weights.check_exclusive()?;
-                let patch = checkpoint::read_quantized(delta, quantization, |source| {
+                let patch = checkpoint::read_quantized(updates, quantization, |source| {
                     checkpoint::load_delta_at::<D::In<Delta>>(source, scope)
                 })?;
                 weights.overwrite(|decoder| checkpoint::overwrite::<D>(decoder, &patch, device))
@@ -343,7 +343,7 @@ where
         device: &'a mut Device,
         cache: &'a Cache,
         batch: &'a Batch,
-    ) -> Pin<Box<dyn Future<Output = Result<Tensor<HbmBuffer>, Error>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Tensor, Error>> + Send + 'a>> {
         let DecoderState::Hbm(weights) = &self.state else {
             unreachable!("HBM memory holds loaded weights");
         };
@@ -359,13 +359,13 @@ where
                 CacheBlocks::<KvHeads, Head>::from_buffers(layers).map_err(Error::from)
             })?;
             let rows = decoder.call(device, &mut blocks, plan, tiling).await?;
-            Tensor::<HbmBuffer>::try_from(rows)
+            Tensor::<device::Dram>::try_from(rows)
         })
     }
 }
 
-/// Choices for building a decoder root in [`Storage`]; a choice the registry refuses is reported
-/// before any weight is read.
+/// Choices for building a decoder root; a choice the registry refuses is reported before any
+/// weight is read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     chips: Option<usize>,
@@ -485,16 +485,21 @@ fn explicit_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usiz
         };
         return Ok(Some((key.into(), count)));
     }
+    score_labels(source, scope)
+}
+
+/// The labels the score head under `scope` holds a row for, if `source` holds one.
+fn score_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usize)>, Error> {
     let weight_name = match scope {
         "" => "score.weight".to_owned(),
         prefix => format!("{prefix}.score.weight"),
     };
     if let Some((_, shape)) = source.header(&weight_name) {
         let &[rows, _] = shape else {
-            return Err(invalid(
-                &weight_name,
-                format!("shape {shape:?}, expected 2D score weight"),
-            ));
+            return Err(Error::InvalidData {
+                name: weight_name,
+                reason: format!("shape {shape:?}, expected 2D score weight"),
+            });
         };
         return Ok(Some((weight_name, rows)));
     }
@@ -506,8 +511,8 @@ trait Labels: Copy {
     /// The count that `source`, whose weights lie under `scope`, gives.
     fn read(source: View<'_>, scope: &str) -> Result<Self, Error>;
 
-    /// The count once `delta` replaced weights: this one unless `delta` gives another.
-    fn replaced(self, delta: View<'_>, scope: &str) -> Result<Self, Error>;
+    /// The count once `updates` replaced weights: this one unless they hold a score head.
+    fn replaced(self, updates: View<'_>, scope: &str) -> Result<Self, Error>;
 }
 
 impl Labels for () {
@@ -554,8 +559,8 @@ impl Labels for usize {
         checked_labels(&name, count)
     }
 
-    fn replaced(self, delta: View<'_>, scope: &str) -> Result<Self, Error> {
-        match explicit_labels(delta, scope)? {
+    fn replaced(self, updates: View<'_>, scope: &str) -> Result<Self, Error> {
+        match score_labels(updates, scope)? {
             Some((name, count)) => checked_labels(&name, count),
             None => Ok(self),
         }
@@ -566,13 +571,13 @@ impl Labels for usize {
 /// one whose calls return that root's [`Output`].
 struct Served<M, L> {
     scope: &'static str,
-    config: Config,
+    spec: Spec,
     labels: L,
     backend: Box<dyn ErasedDecoder>,
     _memory: PhantomData<M>,
 }
 
-impl<L: Labels> Served<Storage, L> {
+impl<L: Labels> Served<host::Storage, L> {
     /// The implementation `checkpoint`'s config and `options` select, refused unless its calls
     /// return `expected`; reads no weights and requires no device.
     fn from_checkpoint(
@@ -586,7 +591,7 @@ impl<L: Labels> Served<Storage, L> {
             .as_deref()
             .map(registry::listed_architecture)
             .transpose()?;
-        checkpoint::read_quantized(checkpoint, options.quantization, |source| {
+        checkpoint::read_quantized(checkpoint.view(), options.quantization, |source| {
             let (architecture, implementations) = registry::resolve_architecture(source, named)?;
             let precision = checkpoint::precision(source, false)?;
             let (implementation, scope) =
@@ -637,7 +642,7 @@ impl<L: Labels> Served<Storage, L> {
                 });
             }
             let labels = L::read(source, scope)?;
-            let config = Config {
+            let spec = Spec {
                 architecture,
                 size: implementation.size(),
                 precision,
@@ -648,7 +653,7 @@ impl<L: Labels> Served<Storage, L> {
             };
             Ok(Self {
                 scope,
-                config,
+                spec,
                 labels,
                 backend,
                 _memory: PhantomData,
@@ -656,12 +661,12 @@ impl<L: Labels> Served<Storage, L> {
         })
     }
 
-    fn to_host(&self) -> Result<Served<Host, L>, Error> {
+    fn to_host(&self) -> Result<Served<host::Dram, L>, Error> {
         Ok(self.with_backend(self.backend.to_host(None)?))
     }
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Served<Hbm, L>, Error> {
-        Ok(self.with_backend(self.backend.to_hbm(device)?))
+    fn to_device(&self, device: &mut Device) -> Result<Served<device::Dram, L>, Error> {
+        Ok(self.with_backend(self.backend.to_device(device)?))
     }
 }
 
@@ -669,7 +674,7 @@ impl<M, L: Labels> Served<M, L> {
     fn with_backend<N>(&self, backend: Box<dyn ErasedDecoder>) -> Served<N, L> {
         Served {
             scope: self.scope,
-            config: self.config.clone(),
+            spec: self.spec.clone(),
             labels: self.labels,
             backend,
             _memory: PhantomData,
@@ -677,41 +682,41 @@ impl<M, L: Labels> Served<M, L> {
     }
 }
 
-impl<L: Labels> Served<Host, L> {
-    fn to_hbm(&self, device: &mut Device) -> Result<Served<Hbm, L>, Error> {
-        Ok(self.with_backend(self.backend.to_hbm(device)?))
+impl<L: Labels> Served<host::Dram, L> {
+    fn to_device(&self, device: &mut Device) -> Result<Served<device::Dram, L>, Error> {
+        Ok(self.with_backend(self.backend.to_device(device)?))
     }
 
-    fn replace(&self, delta: &Checkpoint) -> Result<Self, Error> {
-        let labels = self.labels.replaced(delta.view(), self.scope)?;
-        let mut next = self.with_backend(self.backend.replace(None, delta)?);
+    fn replace(&self, updates: View<'_>) -> Result<Self, Error> {
+        let labels = self.labels.replaced(updates, self.scope)?;
+        let mut next = self.with_backend(self.backend.replace(None, updates)?);
         next.labels = labels;
         Ok(next)
     }
 
-    fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), Error> {
-        let labels = self.labels.replaced(delta.view(), self.scope)?;
-        self.backend.overwrite(None, delta)?;
+    fn overwrite(&mut self, updates: View<'_>) -> Result<(), Error> {
+        let labels = self.labels.replaced(updates, self.scope)?;
+        self.backend.overwrite(None, updates)?;
         self.labels = labels;
         Ok(())
     }
 }
 
-impl<L: Labels> Served<Hbm, L> {
-    fn to_host(&self, device: &mut Device) -> Result<Served<Host, L>, Error> {
+impl<L: Labels> Served<device::Dram, L> {
+    fn to_host(&self, device: &mut Device) -> Result<Served<host::Dram, L>, Error> {
         Ok(self.with_backend(self.backend.to_host(Some(device))?))
     }
 
-    fn replace(&self, device: &mut Device, delta: &Checkpoint) -> Result<Self, Error> {
-        let labels = self.labels.replaced(delta.view(), self.scope)?;
-        let mut next = self.with_backend(self.backend.replace(Some(device), delta)?);
+    fn replace(&self, device: &mut Device, updates: View<'_>) -> Result<Self, Error> {
+        let labels = self.labels.replaced(updates, self.scope)?;
+        let mut next = self.with_backend(self.backend.replace(Some(device), updates)?);
         next.labels = labels;
         Ok(next)
     }
 
-    fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), Error> {
-        let labels = self.labels.replaced(delta.view(), self.scope)?;
-        self.backend.overwrite(Some(device), delta)?;
+    fn overwrite(&mut self, device: &mut Device, updates: View<'_>) -> Result<(), Error> {
+        let labels = self.labels.replaced(updates, self.scope)?;
+        self.backend.overwrite(Some(device), updates)?;
         self.labels = labels;
         Ok(())
     }
@@ -917,8 +922,8 @@ pub(crate) trait Adapting<S: Geometry + Decode + 'static> {
     /// Adapters a call runs at most.
     const ADAPTERS: usize;
 
-    /// Open `checkpoint` in `Storage` as a memory-typed adapter without opening a device.
-    fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error>;
+    /// Open `checkpoint` in `host::Storage` as a memory-typed adapter without opening a device.
+    fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error>;
 
     /// Layer `layer`'s states with the call's adapters `held` and their `selections`.
     fn states<'t>(
@@ -940,8 +945,8 @@ where
     type States<'t> = decoder::Adapted<'t, S, SLOTS>;
     const ADAPTERS: usize = SLOTS;
 
-    fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error> {
-        Adapter::<Storage>::from_checkpoint::<decoder::Adapter<S, Hbm>>(checkpoint)
+    fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
+        Adapter::<host::Storage>::from_checkpoint::<decoder::Adapter<S, Hbm>>(checkpoint)
     }
 
     fn states<'t>(
@@ -959,7 +964,7 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for form::ChannelScaled {
     type States<'t> = ();
     const ADAPTERS: usize = 0;
 
-    fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, Error> {
+    fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
         <Infallible as Adapting<S>>::adapter(checkpoint)
     }
 
@@ -978,7 +983,7 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for Infallible {
     type States<'t> = ();
     const ADAPTERS: usize = 0;
 
-    fn adapter(_: &Checkpoint) -> Result<Adapter<Storage>, Error> {
+    fn adapter(_: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
         Err(Error::Unsupported {
             name: "adapters".into(),
             reason: "the decoder's projections take no adapter".into(),
@@ -1111,7 +1116,7 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             Tiling::Adaptive => Some(S::Sequences::SIZE),
             Tiling::Fixed => None,
         },
-        cache: Spec {
+        cache: cache::Spec {
             pools: vec![Pool {
                 block: Block::SIZE,
                 bytes: CacheBlocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
@@ -1161,7 +1166,6 @@ mod tests {
     use super::*;
     use furiosa_opt_kernels::models::decoder::qwen3;
     use furiosa_opt_std::prelude::Topology;
-    use std::sync::Arc;
 
     /// A launch of Qwen3-4B admits and plans a call past the 40960 positions a Qwen3 checkpoint
     /// declares, up to the context its size is compiled for: decode rows and a prompt that end at
@@ -1203,7 +1207,7 @@ mod tests {
             let total: usize = sequences.iter().map(|s| s.len.get()).sum();
             let ids = HbmBuffer::alloc(&device, total * size_of::<i32>())
                 .map_err(Error::device("decoder"))?;
-            let input = Input::Ids(Tensor::<HbmBuffer>::new(ids, vec![total], Dtype::I32)?);
+            let input = Input::Ids(Tensor::<device::Dram>::new(ids, vec![total], Dtype::I32)?);
             let batch = Batch::new(input, Position::Sequential, sequences)?;
             let planned = Plan::<Infallible>::new(&batch, &limits, &cache)?;
             planned.operands::<
@@ -1224,71 +1228,80 @@ mod tests {
     /// from config alone without opening a device.
     #[test]
     fn constructs_stateless_decoder_without_a_device() {
-        let checkpoint = Checkpoint::default().with_config(serde_json::json!({
-            "architectures": ["Qwen3ForCausalLM"],
-            "hidden_size": 1024,
-            "intermediate_size": 3072,
-            "num_hidden_layers": 28,
-            "num_attention_heads": 16,
-            "num_key_value_heads": 8,
-            "head_dim": 128,
-            "vocab_size": 151936,
-            "rms_norm_eps": 1e-6,
-            "max_position_embeddings": 40960,
-            "rope_scaling": null,
-            "rope_theta": 1000000,
-            "tie_word_embeddings": true,
-            "use_sliding_window": false,
-            "attention_bias": false,
-        }));
+        let checkpoint = Checkpoint {
+            config: serde_json::json!({
+                "architectures": ["Qwen3ForCausalLM"],
+                "hidden_size": 1024,
+                "intermediate_size": 3072,
+                "num_hidden_layers": 28,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 151936,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 40960,
+                "rope_scaling": null,
+                "rope_theta": 1000000,
+                "tie_word_embeddings": true,
+                "use_sliding_window": false,
+                "attention_bias": false,
+            }),
+            ..Default::default()
+        };
 
-        let decoder = CausalLM::<Storage>::from_checkpoint(&checkpoint, Options::new()).unwrap();
-        assert_eq!(decoder.config().architecture, "Qwen3ForCausalLM");
-        assert_eq!(decoder.config().size, "0.6B");
-        assert_eq!(decoder.config().precision, Dtype::Bf16);
-        assert_eq!(decoder.config().kv_cache, Dtype::Bf16);
-        assert_eq!(decoder.config().chips, 1);
-        assert_eq!(decoder.config().tiling, Tiling::Adaptive);
-        assert_eq!(decoder.config().limits.adapters, SLOTS);
-        assert_eq!(decoder.config().limits.cache.groups[0].layers, 0..28);
+        let decoder =
+            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new()).unwrap();
+        assert_eq!(decoder.spec().architecture, "Qwen3ForCausalLM");
+        assert_eq!(decoder.spec().size, "0.6B");
+        assert_eq!(decoder.spec().precision, Dtype::Bf16);
+        assert_eq!(decoder.spec().kv_cache, Dtype::Bf16);
+        assert_eq!(decoder.spec().chips, 1);
+        assert_eq!(decoder.spec().tiling, Tiling::Adaptive);
+        assert_eq!(decoder.spec().limits.adapters, SLOTS);
+        assert_eq!(decoder.spec().limits.cache.groups[0].layers, 0..28);
 
-        let peft = Checkpoint::default()
-            .with_config(serde_json::json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8}));
+        let peft = Checkpoint {
+            config: serde_json::json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8}),
+            ..Default::default()
+        };
         assert!(decoder.adapter(&peft).is_ok());
 
-        let quantized = CausalLM::<Storage>::from_checkpoint(
+        let quantized = CausalLM::<host::Storage>::from_checkpoint(
             &checkpoint,
             Options::new()
                 .quantization(Quantization::Fp8PerTensor)
                 .batch_invariant(),
         )
         .unwrap();
-        assert_eq!(quantized.config().precision, Dtype::F8E4M3);
-        assert_eq!(quantized.config().tiling, Tiling::Fixed);
-        assert_eq!(quantized.config().limits.adapters, 0);
+        assert_eq!(quantized.spec().precision, Dtype::F8E4M3);
+        assert_eq!(quantized.spec().tiling, Tiling::Fixed);
+        assert_eq!(quantized.spec().limits.adapters, 0);
         assert!(matches!(
             quantized.adapter(&peft),
             Err(Error::Unsupported { name, .. }) if name == "adapters"
         ));
 
         assert!(matches!(
-            CausalLM::<Storage>::from_checkpoint(&checkpoint, Options::new().chips(0)),
+            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new().chips(0)),
             Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
         ));
         assert!(matches!(
-            CausalLM::<Storage>::from_checkpoint(&checkpoint, Options::new().chips(2)),
+            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new().chips(2)),
             Err(Error::Unsupported { name, .. }) if name == "chips"
         ));
         assert!(matches!(
-            CausalLM::<Storage>::from_checkpoint(&checkpoint, Options::new().kv_cache(Dtype::F8E4M3)),
+            CausalLM::<host::Storage>::from_checkpoint(
+                &checkpoint,
+                Options::new().kv_cache(Dtype::F8E4M3)
+            ),
             Err(Error::Unsupported { name, .. }) if name == "kv_cache"
         ));
         assert!(matches!(
-            CausalLM::<Storage>::from_checkpoint(&checkpoint, Options::new().layers(0..4)),
+            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new().layers(0..4)),
             Err(Error::Unsupported { name, .. }) if name == "layers"
         ));
         assert!(matches!(
-            CausalLM::<Storage>::from_checkpoint(
+            CausalLM::<host::Storage>::from_checkpoint(
                 &checkpoint,
                 Options::new()
                     .quantization(Quantization::Fp8PerChannel)
@@ -1298,42 +1311,46 @@ mod tests {
         ));
     }
 
-    /// A root's `config` reports the compiled topology and the adapters each tiling serves.
+    /// A root's `spec` reports the compiled topology and the adapters each tiling serves.
     #[test]
-    fn reports_decoder_config() {
-        let checkpoint = Checkpoint::default().with_config(serde_json::json!({
-            "architectures": ["Qwen3ForCausalLM"],
-            "hidden_size": 1024,
-            "intermediate_size": 3072,
-            "num_hidden_layers": 28,
-            "num_attention_heads": 16,
-            "num_key_value_heads": 8,
-            "head_dim": 128,
-            "vocab_size": 151936,
-            "rms_norm_eps": 1e-6,
-            "max_position_embeddings": 40960,
-            "rope_scaling": null,
-            "rope_theta": 1000000,
-            "tie_word_embeddings": true,
-            "use_sliding_window": false,
-            "attention_bias": false,
-        }));
+    fn reports_decoder_spec() {
+        let checkpoint = Checkpoint {
+            config: serde_json::json!({
+                "architectures": ["Qwen3ForCausalLM"],
+                "hidden_size": 1024,
+                "intermediate_size": 3072,
+                "num_hidden_layers": 28,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 151936,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 40960,
+                "rope_scaling": null,
+                "rope_theta": 1000000,
+                "tie_word_embeddings": true,
+                "use_sliding_window": false,
+                "attention_bias": false,
+            }),
+            ..Default::default()
+        };
 
-        let decoder = CausalLM::<Storage>::from_checkpoint(&checkpoint, Options::new()).unwrap();
-        let config = decoder.config();
-        assert_eq!(config.chips, 1);
-        assert_eq!(config.limits.adapters, SLOTS);
-        assert!(config.limits.prompt_slots.is_some());
+        let decoder =
+            CausalLM::<host::Storage>::from_checkpoint(&checkpoint, Options::new()).unwrap();
+        let spec = decoder.spec();
+        assert_eq!(spec.chips, 1);
+        assert_eq!(spec.limits.adapters, SLOTS);
+        assert!(spec.limits.prompt_slots.is_some());
 
-        let fixed = CausalLM::<Storage>::from_checkpoint(
+        let fixed = CausalLM::<host::Storage>::from_checkpoint(
             &checkpoint,
             Options::new()
                 .quantization(Quantization::Fp8PerTensor)
                 .batch_invariant(),
         )
         .unwrap();
-        assert_eq!(fixed.config().limits.adapters, 0);
-        assert_eq!(fixed.config().limits.prompt_slots, None);
+        assert_eq!(fixed.spec().limits.adapters, 0);
+        assert_eq!(fixed.spec().limits.prompt_slots, None);
     }
 
     /// A delta whose label count no head compiles is refused before any resident weight changes.
@@ -1350,7 +1367,7 @@ mod tests {
                 Output::Scores
             }
 
-            fn adapter(&self, _: &Checkpoint) -> Result<Adapter<Storage>, Error> {
+            fn adapter(&self, _: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
                 unreachable!("no adapter is opened")
             }
 
@@ -1358,19 +1375,19 @@ mod tests {
                 unreachable!("no weight is staged")
             }
 
-            fn to_hbm(&self, _: &mut Device) -> Result<Box<dyn ErasedDecoder>, Error> {
+            fn to_device(&self, _: &mut Device) -> Result<Box<dyn ErasedDecoder>, Error> {
                 unreachable!("no weight is loaded")
             }
 
             fn replace(
                 &self,
                 _: Option<&mut Device>,
-                _: &Checkpoint,
+                _: View<'_>,
             ) -> Result<Box<dyn ErasedDecoder>, Error> {
                 unreachable!("no weight is replaced")
             }
 
-            fn overwrite(&mut self, _: Option<&mut Device>, _: &Checkpoint) -> Result<(), Error> {
+            fn overwrite(&mut self, _: Option<&mut Device>, _: View<'_>) -> Result<(), Error> {
                 panic!("the refused delta reached the resident weights")
             }
 
@@ -1379,16 +1396,15 @@ mod tests {
                 _: &'a mut Device,
                 _: &'a Cache,
                 _: &'a Batch,
-            ) -> Pin<Box<dyn Future<Output = Result<Tensor<HbmBuffer>, Error>> + Send + 'a>>
-            {
+            ) -> Pin<Box<dyn Future<Output = Result<Tensor, Error>> + Send + 'a>> {
                 unreachable!("no call is launched")
             }
         }
 
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let mut decoder = Served::<Hbm, usize> {
+        let mut decoder = Served::<device::Dram, usize> {
             scope: "",
-            config: Config {
+            spec: Spec {
                 architecture: "Qwen3ForSequenceClassification",
                 size: "8B",
                 precision: Dtype::Bf16,
@@ -1403,9 +1419,9 @@ mod tests {
         };
         let labels = COLUMNS + 1;
         let score = Tensor::from_bytes(vec![0; labels * 2], vec![labels, 1], Dtype::Bf16).unwrap();
-        let delta = Checkpoint::from_tensors([("score.weight".to_owned(), score)].into());
+        let updates = std::collections::BTreeMap::from([("score.weight".to_owned(), score)]);
         assert!(matches!(
-            decoder.overwrite(&mut device, &delta),
+            decoder.overwrite(&mut device, View::from_tensors(&updates)),
             Err(Error::Unsupported { name, .. }) if name == "score.weight"
         ));
         assert_eq!(decoder.labels, 2);
@@ -1435,7 +1451,8 @@ mod tests {
         }
     }
 
-    /// A delta refused before any transfer leaves the HBM weights readable and writable.
+    /// A delta refused before any transfer leaves the HBM weights readable and writable, from
+    /// tensors of either host memory.
     #[test]
     fn a_refused_delta_does_not_poison_hbm_weights() -> Result<(), Error> {
         let checkpoint = |tensors: &[(&str, usize)]| {
@@ -1444,52 +1461,60 @@ mod tests {
                 let stored = Tensor::from_bytes(bytes, vec![len], Dtype::F32)?;
                 Ok((name.to_owned(), stored))
             });
-            Ok::<_, Error>(Checkpoint::from_tensors(
-                tensors.collect::<Result<_, Error>>()?,
-            ))
+            Ok::<_, Error>(Checkpoint {
+                tensors: tensors.collect::<Result<_, Error>>()?,
+                ..Default::default()
+            })
         };
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let valid = checkpoint(&[("weight", Width::SIZE)])?;
-        let mut decoder =
-            serve::<Weight>(Tiling::Adaptive, valid.clone(), "weight", None).to_hbm(&mut device)?;
+        let mut decoder = serve::<Weight>(Tiling::Adaptive, valid.clone(), "weight", None)
+            .to_device(&mut device)?;
 
         let misshapen = checkpoint(&[("weight", Width::SIZE / 2)])?;
         assert!(matches!(
-            decoder.overwrite(Some(&mut device), &misshapen),
+            decoder.overwrite(Some(&mut device), misshapen.view()),
             Err(Error::InvalidData { name, .. }) if name == "weight"
         ));
         decoder.to_host(Some(&mut device))?;
 
         let unread = checkpoint(&[("weight", Width::SIZE), ("weight.extra", 1)])?;
         assert!(matches!(
-            decoder.overwrite(Some(&mut device), &unread),
+            decoder.overwrite(Some(&mut device), unread.view()),
             Err(Error::Unexpected(names)) if names == ["weight.extra"]
         ));
         decoder.to_host(Some(&mut device))?;
 
-        decoder.overwrite(Some(&mut device), &valid)
+        decoder.overwrite(Some(&mut device), valid.view())?;
+        let staged = valid.tensors.iter();
+        let staged = staged
+            .map(|(name, stored)| Ok((name.clone(), stored.to_host()?)))
+            .collect::<Result<std::collections::BTreeMap<_, _>, Error>>()?;
+        decoder.overwrite(Some(&mut device), View::from_tensors(&staged))
     }
 
     /// Flat batch operands and sequences share host/device storage on clone.
     #[test]
     fn clones_flat_batch() -> Result<(), Error> {
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let make =
-            |bytes: usize, shape: Vec<usize>, dtype: Dtype| -> Result<Tensor<HbmBuffer>, Error> {
-                Tensor::<HbmBuffer>::new(
-                    HbmBuffer::alloc(&device, bytes).map_err(Error::device("decoder"))?,
-                    shape,
-                    dtype,
-                )
-            };
+        let make = |bytes: usize, shape: Vec<usize>, dtype: Dtype| -> Result<Tensor, Error> {
+            Tensor::<device::Dram>::new(
+                HbmBuffer::alloc(&device, bytes).map_err(Error::device("decoder"))?,
+                shape,
+                dtype,
+            )
+        };
 
-        let host_tensor = Tensor::<Arc<HostBuffer>>::new(
-            Arc::new(HostBuffer::from(vec![0u8; 16])),
+        let host_tensor = Tensor::<host::Dram>::new(
+            crate::HostBuffer::new(HostBuffer::from(vec![0u8; 16])),
             vec![4],
             Dtype::I32,
         )?;
         let cloned_host = host_tensor.clone();
-        assert!(Arc::ptr_eq(cloned_host.buffer(), host_tensor.buffer()));
+        assert!(std::ptr::eq(
+            cloned_host.buffer().as_std(),
+            host_tensor.buffer().as_std()
+        ));
         assert_eq!(cloned_host.shape(), [4]);
         assert_eq!(cloned_host.dtype(), Dtype::I32);
 
@@ -1582,7 +1607,7 @@ mod tests {
             window: 64,
             rows: 16,
             prompt_slots: None,
-            cache: Spec {
+            cache: cache::Spec {
                 pools: vec![Pool {
                     block: 16,
                     bytes: 64,
@@ -1597,12 +1622,12 @@ mod tests {
             adapters: SLOTS,
         };
         let cache = Cache::new(&device, &limits.cache, 4)?;
-        let host_ids = Tensor::<Arc<HostBuffer>>::new(
-            Arc::new(HostBuffer::from(vec![0u8; 24])),
+        let host_ids = Tensor::<host::Dram>::new(
+            crate::HostBuffer::new(HostBuffer::from(vec![0u8; 24])),
             vec![6],
             Dtype::I32,
         )?;
-        let hbm_ids = host_ids.to_hbm(&mut device)?;
+        let hbm_ids = host_ids.to_device(&mut device)?;
         let a1 = Adapter::new(1u32);
         let a2 = Adapter::new(2u32);
         let a3 = Adapter::new(3u32);
@@ -1655,7 +1680,7 @@ mod tests {
             window: 64,
             rows: 16,
             prompt_slots: None,
-            cache: Spec {
+            cache: cache::Spec {
                 pools: vec![Pool {
                     block: 16,
                     bytes: 64,
@@ -1672,7 +1697,7 @@ mod tests {
         let cache = Cache::new(&device, &limits.cache, 4)?;
         let hbm = |bytes: usize, shape: Vec<usize>, dtype: Dtype| {
             let buffer = HbmBuffer::alloc(&device, bytes).map_err(Error::device("decoder"))?;
-            Tensor::<HbmBuffer>::new(buffer, shape, dtype)
+            Tensor::<device::Dram>::new(buffer, shape, dtype)
         };
         let seq = |mask: Mask, slot: cache::Slot| Sequence {
             len: NonZeroUsize::new(2).unwrap(),

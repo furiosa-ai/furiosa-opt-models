@@ -1,16 +1,17 @@
 //! Four-chip text encoding with an HBM-resident layer prefix and streamed tail layers.
 
 use super::flight::{self, Flight};
+use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::TextEncoder;
 use crate::checkpoint::{borrow, clone_host, download, upload};
 use crate::model::diffusion::block_on;
 use crate::model::forward;
 use crate::tensor::{Staged, alias};
-use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
 use furiosa_opt_kernels::modules::generic::{Layers, Named, Rolled};
 use furiosa_opt_kernels::modules::language::Backbone;
 use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
+use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;

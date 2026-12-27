@@ -364,6 +364,33 @@ impl<'a> Loader<'a> {
         }
     }
 
+    /// The config's `vocab_size`, a token count of at most `capacity`.
+    pub(crate) fn vocab_size(&mut self, capacity: usize) -> Result<usize, Error> {
+        let (name, tokens) = self.config_value("vocab_size")?;
+        tokens
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| (1..=capacity).contains(count))
+            .ok_or_else(|| Error::InvalidData {
+                name,
+                reason: format!("{tokens} is not a token count of at most {capacity}"),
+            })
+    }
+
+    /// The rows a vocabulary table of `shape` holds, at most `capacity`: the config's `vocab_size`,
+    /// or those stored in an update, which has no config.
+    pub(crate) fn vocab_rows(&mut self, shape: &[usize], capacity: usize) -> Result<usize, Error> {
+        if !self.optional || !self.source.config().is_null() {
+            return self.vocab_size(capacity);
+        }
+        let rows = shape.first().copied();
+        rows.filter(|rows| (1..=capacity).contains(rows))
+            .ok_or_else(|| Error::InvalidData {
+                name: self.name(),
+                reason: format!("shape {shape:?} holds no token count of at most {capacity}"),
+            })
+    }
+
     /// The number at `key` in the current scope and its config name.
     pub(crate) fn config_number(&mut self, key: &str) -> Result<(String, f64), Error> {
         let (name, value) = self.config_value(key)?;
@@ -500,40 +527,28 @@ impl<'a> Loader<'a> {
 mod tests {
     use super::Loader;
     use crate::Error;
-    use crate::checkpoint::{Checkpoint, Load};
-    use crate::tensor::{Source, TensorMeta};
+    use crate::checkpoint::{Load, View};
+    use crate::tensor::{Dtype, Source, TensorMeta};
     use furiosa_opt_std::prelude::*;
-    use serde_json::json;
+    use std::collections::BTreeMap;
 
     axes![Head = 4];
     type Leaf = Source<bf16, m![1], m![Head]>;
 
-    /// The headers of a folder whose one file holds the header of `weight` and no values.
-    fn headers(dtype: &str, shape: &[usize], bytes: usize) -> Checkpoint<TensorMeta> {
-        let folder = tempfile::tempdir().unwrap();
-        let header = serde_json::to_vec(&json!({
-            "weight": {"dtype": dtype, "shape": shape, "data_offsets": [0, bytes]},
-        }))
-        .unwrap();
-        let length = u64::try_from(header.len()).unwrap().to_le_bytes();
-        std::fs::write(
-            folder.path().join("model.safetensors"),
-            [&length[..], &header].concat(),
-        )
-        .unwrap();
-        Checkpoint::headers(folder.path()).unwrap()
-    }
-
-    fn load(checkpoint: &Checkpoint<TensorMeta>) -> Result<Leaf, Error> {
-        Loader::new(checkpoint.view()).strict(|l| l.field("weight", "weight", Leaf::load))
+    /// The leaf a load of a `weight` of `dtype` and `shape` parses from its header alone.
+    fn load(dtype: Dtype, shape: &[usize]) -> Result<Leaf, Error> {
+        let shape = shape.to_vec();
+        let headers = BTreeMap::from([("weight".to_owned(), TensorMeta { dtype, shape })]);
+        Loader::new(View::from_tensors(&headers))
+            .strict(|l| l.field("weight", "weight", Leaf::load))
     }
 
     /// Stage-1 header parsing refuses a non-float dtype or a wrong shape without reading values.
     #[test]
     fn rejects_invalid_headers() {
-        for (dtype, shape, bytes) in [("U8", vec![4], 4), ("BF16", vec![2, 2], 8)] {
+        for (dtype, shape) in [(Dtype::U8, &[4][..]), (Dtype::Bf16, &[2, 2])] {
             assert!(matches!(
-                load(&headers(dtype, &shape, bytes)),
+                load(dtype, shape),
                 Err(Error::InvalidData { name, .. }) if name == "weight"
             ));
         }
@@ -542,7 +557,25 @@ mod tests {
     /// A header parses as its leaf, whose values are refused when read.
     #[test]
     fn refuses_values_of_a_header() {
-        let leaf = load(&headers("BF16", &[4], 8)).unwrap();
+        let leaf = load(Dtype::Bf16, &[4]).unwrap();
         assert!(matches!(leaf.read(), Err(Error::InvalidInput(_))));
+    }
+
+    /// A vocabulary table of an update, which has no config, holds the rows it stores, at most the
+    /// leaf's; one of a whole checkpoint needs the config's count.
+    #[test]
+    fn counts_the_vocabulary_rows_of_an_update() {
+        let headers = BTreeMap::<String, TensorMeta>::new();
+        let source = View::from_tensors(&headers);
+        let rows = |mut loader: Loader<'_>, rows| loader.vocab_rows(&[rows, Head::SIZE], 8);
+        assert_eq!(rows(Loader::delta(source), 6).unwrap(), 6);
+        assert!(matches!(
+            rows(Loader::delta(source), 9),
+            Err(Error::InvalidData { .. })
+        ));
+        assert!(matches!(
+            rows(Loader::new(source), 6),
+            Err(Error::Missing(names)) if names == ["config.json:vocab_size"]
+        ));
     }
 }

@@ -29,32 +29,17 @@ const LORA_FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
 
 // Greedy
 
-fn vocab_tokens<V: AxisName>(loader: &mut Loader<'_>) -> Result<usize, Error> {
-    let (name, tokens) = loader.config_value("vocab_size")?;
-    tokens
-        .as_u64()
-        .and_then(|count| usize::try_from(count).ok())
-        .filter(|count| (1..=V::SIZE).contains(count))
-        .ok_or_else(|| Error::InvalidData {
-            name,
-            reason: format!("{tokens} is not a token count of at most {}", V::SIZE),
-        })
-}
-
 fn vocab_table<V: AxisName, H: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<bf16, m![V, H]>, Error> {
     loader.compare()?;
     let (name, (dtype, shape)) = loader.header()?;
-    let rows = vocab_tokens::<V>(loader)?;
+    let rows = loader.vocab_rows(shape, V::SIZE)?;
     Checkpoint::admit_bf16(dtype, &name)?;
     if shape != [rows, H::SIZE] {
         return Err(Error::InvalidData {
             name,
-            reason: format!(
-                "shape {shape:?}, the leaf holds the config's {rows} rows of {}",
-                H::SIZE
-            ),
+            reason: format!("shape {shape:?}, the leaf holds {rows} rows of {}", H::SIZE),
         });
     }
     let stored = loader.stored(&name);
@@ -96,7 +81,7 @@ where
             let bias = children.ask(l.field("head", "", |l| {
                 l.field("bias", "bias", |l| {
                     load_host_const(l, |l| {
-                        let tokens = vocab_tokens::<V>(l)?;
+                        let tokens = l.vocab_size(V::SIZE)?;
                         let values = (0..V::SIZE)
                             .map(|row| if row < tokens { 0.0 } else { f32::MIN })
                             .collect();
@@ -149,22 +134,27 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
     let rows: Vec<Vec<f32>> = match tokens {
         None => (0..view.shape()[0]).map(row).collect(),
         Some(tokens) => {
-            let key = "config.json:classifier_from_token";
+            let key = "config.json:classifier_token_ids";
             loader.read(key);
-            let tokens = tokens
+            let ids = config
+                .get("classifier_token_ids")
+                .ok_or_else(|| Error::Missing(vec![key.into()]))?;
+            let ids = ids
                 .as_array()
-                .ok_or_else(|| invalid(key, format!("{tokens} is no list of tokens")))?;
-            let rows = tokens
+                .filter(|ids| {
+                    tokens
+                        .as_array()
+                        .is_some_and(|tokens| tokens.len() == ids.len())
+                })
+                .ok_or_else(|| invalid(key, format!("{ids} is no ID for each of {tokens}")))?;
+            let rows = ids
                 .iter()
-                .map(|token| {
-                    let token = token
-                        .as_str()
-                        .ok_or_else(|| invalid(key, format!("{token} is no token")))?;
-                    let id = source.token(token)? as usize;
-                    match id < view.shape()[0] {
-                        true => Ok(row(id)),
-                        false => Err(invalid(key, format!("{token} has no head row"))),
-                    }
+                .map(|id| match (id.as_u64(), id.as_str()) {
+                    (Some(id), _) if id < view.shape()[0] as u64 => Ok(row(id as usize)),
+                    (Some(id), _) => Err(invalid(key, format!("{id} has no head row"))),
+                    // Reading a directory leaves the reason a token has no ID in its place.
+                    (None, Some(reason)) => Err(invalid(key, reason.into())),
+                    (None, None) => Err(invalid(key, format!("{id} is no token ID"))),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let original = config["is_original_qwen3_reranker"].as_bool() == Some(true);

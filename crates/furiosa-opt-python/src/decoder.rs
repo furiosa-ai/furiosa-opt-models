@@ -13,7 +13,7 @@ use super::model::Checkpoint;
 use super::tensor::{Device, HbmBuffer, Tensor};
 use super::{Context, Error, Shared};
 use furiosa_opt_models as models;
-use furiosa_opt_models::{Dtype, Hbm, decoder};
+use furiosa_opt_models::{Dtype, decoder};
 use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
@@ -49,7 +49,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-type EngineTensor = models::Tensor<furiosa_opt_std::prelude::HbmBuffer>;
+type EngineTensor = models::Tensor;
 
 /// A model root in HBM whose calls run batches on a cache.
 pub(super) trait Run: Send + Sync {
@@ -63,7 +63,7 @@ pub(super) trait Run: Send + Sync {
 
 macro_rules! impl_run {
     ($($root:ident),+) => {$(
-        impl Run for models::$root<Hbm> {
+        impl Run for models::$root {
             async fn run(
                 &self,
                 device: &mut NpuDevice,
@@ -677,14 +677,14 @@ impl PyStubType for Kept {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct CacheSpec {
-    inner: decoder::Spec,
+    inner: decoder::cache::Spec,
 }
 
 impl CacheSpec {
-    /// The cache the calls of a decoder with `config` read.
-    pub(super) fn of(config: &decoder::Config) -> Self {
+    /// The cache the calls of a decoder of `spec` read.
+    pub(super) fn of(spec: &decoder::Spec) -> Self {
         Self {
-            inner: config.limits.cache.clone(),
+            inner: spec.limits.cache.clone(),
         }
     }
 }
@@ -846,7 +846,7 @@ impl Cache {
 
 /// Opens a PEFT LoRA checkpoint in `Storage` as an adapter of one model's calls.
 pub(super) type OpenAdapter = Arc<
-    dyn Fn(&models::Checkpoint) -> Result<decoder::Adapter<models::Storage>, models::Error>
+    dyn Fn(&models::Checkpoint) -> Result<models::Adapter<models::host::Storage>, models::Error>
         + Send
         + Sync,
 >;
@@ -876,7 +876,7 @@ impl AdapterSpec {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct Adapter {
-    inner: decoder::Adapter,
+    inner: models::Adapter,
     context: Shared,
 }
 
@@ -902,7 +902,7 @@ impl Adapter {
         let inner = py.detach(|| {
             let adapter = (spec.0)(&checkpoint.0)?;
             let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            adapter.to_hbm(&mut context.device)
+            adapter.to_device(&mut context.device)
         })?;
         Ok(Self {
             inner,
@@ -913,7 +913,7 @@ impl Adapter {
 
 impl Adapter {
     /// This adapter as a call on the device of `context` reads it; refuses one on another device.
-    fn on(&self, context: &Shared) -> Result<&decoder::Adapter, Error> {
+    fn on(&self, context: &Shared) -> Result<&models::Adapter, Error> {
         if !Arc::ptr_eq(&self.context, context) {
             return Err(PyValueError::new_err("an adapter lies on another device").into());
         }

@@ -1,15 +1,15 @@
 use super::plan::{PackedLaunch, launches, validate_positions};
 use super::{Clip, Image};
 use crate::Error;
-use crate::Hbm;
-use crate::checkpoint::{self, Checkpoint, Load, Transfer};
+use crate::checkpoint::{self, Checkpoint, Load, Transfer, View};
 use crate::model::decoder::Rows;
 use crate::model::{HbmWeights, forward};
 use crate::registry::ErasedEncoder;
-use crate::tensor::{Delta, Dtype, Lazy, Staged, Tensor, alias};
+use crate::tensor::{Delta, Dtype, Lazy, Staged, Tensor, alias, device};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::vision_language::media as encoder_model;
 use furiosa_opt_kernels::ops::index::copy;
+use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -19,13 +19,12 @@ use std::pin::Pin;
 /// Chips an encoder launch's tensors span.
 pub(crate) const CHIPS: usize = Chip::SIZE;
 
-type EmbedFn<E, Input> = for<'a> fn(
-    &'a E,
-    &'a mut Device,
-    &'a [Input],
-) -> Pin<
-    Box<dyn Future<Output = Result<Vec<Tensor<HbmBuffer>>, Error>> + Send + 'a>,
->;
+type EmbedFn<E, Input> =
+    for<'a> fn(
+        &'a E,
+        &'a mut Device,
+        &'a [Input],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>>;
 
 type LaunchTensor<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
 type Offsets<R> = HbmTensor<i32, Chip, m![R]>;
@@ -186,7 +185,7 @@ where
         Ok(Box::new(self.with(EncoderState::Host(encoder))))
     }
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<Input>>, Error> {
+    fn to_device(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<Input>>, Error> {
         let encoder = match &self.state {
             EncoderState::Storage(checkpoint) => {
                 let storage = checkpoint::load_at::<E::In<Lazy>>(checkpoint.view(), self.scope)?;
@@ -203,17 +202,16 @@ where
     fn replace(
         &self,
         device: Option<&mut Device>,
-        delta: &Checkpoint,
+        updates: View<'_>,
     ) -> Result<Box<dyn ErasedEncoder<Input>>, Error> {
         let state = match (&self.state, device) {
             (EncoderState::Host(encoder), None) => {
-                let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta.view(), self.scope)?;
+                let patch = checkpoint::load_delta_at::<E::In<Delta>>(updates, self.scope)?;
                 EncoderState::Host(checkpoint::replace_host::<E>(encoder, &patch)?)
             }
             (EncoderState::Hbm(weights), Some(device)) => {
                 let next = weights.replace(|encoder| {
-                    let patch =
-                        checkpoint::load_delta_at::<E::In<Delta>>(delta.view(), self.scope)?;
+                    let patch = checkpoint::load_delta_at::<E::In<Delta>>(updates, self.scope)?;
                     checkpoint::replace::<E>(encoder, &patch, device)
                 })?;
                 EncoderState::Hbm(next)
@@ -223,17 +221,17 @@ where
         Ok(Box::new(self.with(state)))
     }
 
-    fn overwrite(&mut self, device: Option<&mut Device>, delta: &Checkpoint) -> Result<(), Error> {
+    fn overwrite(&mut self, device: Option<&mut Device>, updates: View<'_>) -> Result<(), Error> {
         let scope = self.scope;
         match (&mut self.state, device) {
             (EncoderState::Host(encoder), None) => {
-                let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta.view(), scope)?;
+                let patch = checkpoint::load_delta_at::<E::In<Delta>>(updates, scope)?;
                 *encoder = checkpoint::replace_host::<E>(encoder, &patch)?;
                 Ok(())
             }
             (EncoderState::Hbm(weights), Some(device)) => {
                 weights.check_exclusive()?;
-                let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta.view(), scope)?;
+                let patch = checkpoint::load_delta_at::<E::In<Delta>>(updates, scope)?;
                 weights.overwrite(|encoder| checkpoint::overwrite::<E>(encoder, &patch, device))
             }
             _ => unreachable!("overwrite expects Host without a device or Hbm with a device"),
@@ -244,7 +242,7 @@ where
         &'a self,
         device: &'a mut Device,
         inputs: &'a [Input],
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<HbmBuffer>>, Error>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>> {
         let EncoderState::Hbm(weights) = &self.state else {
             unreachable!("HBM memory holds device weights");
         };
@@ -270,7 +268,7 @@ fn embed_vision<'a, E>(
     encoder: &'a E,
     device: &'a mut Device,
     images: &'a [Image],
-) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<HbmBuffer>>, Error>> + Send + 'a>>
+) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>>
 where
     E: encoder_model::Encoder + encoder_model::Vision + Transfer<In<Hbm> = E> + Sync + 'static,
     for<'b> E::In<&'b Hbm>: DeviceSend + Send + Sync,
@@ -318,7 +316,7 @@ fn embed_audio<'a, E>(
     encoder: &'a E,
     device: &'a mut Device,
     clips: &'a [Clip],
-) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor<HbmBuffer>>, Error>> + Send + 'a>>
+) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>>
 where
     E: encoder_model::Encoder + encoder_model::Audio + Transfer<In<Hbm> = E> + Sync + 'static,
     for<'b> E::In<&'b Hbm>: DeviceSend + Send + Sync,
@@ -553,10 +551,7 @@ fn keep_rows<Text: M>(
     Ok(())
 }
 
-fn output_tensors<Text: M>(
-    slots: Vec<OutputSlot>,
-    counts: &[usize],
-) -> Result<Vec<Tensor<HbmBuffer>>, Error> {
+fn output_tensors<Text: M>(slots: Vec<OutputSlot>, counts: &[usize]) -> Result<Vec<Tensor>, Error> {
     assert_eq!(
         slots.len(),
         counts.len(),
@@ -571,7 +566,7 @@ fn output_tensors<Text: M>(
                 OutputSlot::Split(buffer) => buffer,
             };
             let rows = Rows::<bf16, Text>::new(&buffer, 0..count)?;
-            Tensor::<HbmBuffer>::new(rows.into_buffer(), vec![count, Text::SIZE], Dtype::Bf16)
+            Tensor::<device::Dram>::new(rows.into_buffer(), vec![count, Text::SIZE], Dtype::Bf16)
         })
         .collect()
 }
@@ -635,7 +630,10 @@ mod tests {
             let bytes = vec![0; len * size_of::<f32>()];
             let weight = Tensor::from_bytes(bytes, vec![len], Dtype::F32)?;
             let tensors = [("weight".to_owned(), weight)].into();
-            Ok::<_, Error>(Checkpoint::from_tensors(tensors))
+            Ok::<_, Error>(Checkpoint {
+                tensors,
+                ..Default::default()
+            })
         };
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let valid = checkpoint(Width::SIZE)?;
@@ -645,14 +643,14 @@ mod tests {
             input_width: Width::SIZE,
             embed: |_, _, _| unreachable!("no input is embedded"),
         }
-        .to_hbm(&mut device)?;
+        .to_device(&mut device)?;
 
         assert!(matches!(
-            encoder.overwrite(Some(&mut device), &checkpoint(Width::SIZE / 2)?),
+            encoder.overwrite(Some(&mut device), checkpoint(Width::SIZE / 2)?.view()),
             Err(Error::InvalidData { name, .. }) if name == "weight"
         ));
         encoder.to_host(Some(&mut device))?;
-        encoder.overwrite(Some(&mut device), &valid)
+        encoder.overwrite(Some(&mut device), valid.view())
     }
 
     #[test]

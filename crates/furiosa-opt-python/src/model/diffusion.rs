@@ -91,10 +91,10 @@ fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<P
 }
 
 enum DiffusionMemory {
-    Storage(root::Diffusion<root::Storage>),
-    Host(root::Diffusion<root::Host>),
+    Storage(root::Diffusion<root::host::Storage>),
+    Host(root::Diffusion<root::host::Dram>),
     Hbm {
-        inner: root::Diffusion<root::Hbm>,
+        inner: root::Diffusion,
         component: Component,
     },
 }
@@ -107,15 +107,15 @@ enum DiffusionMemory {
 pub(crate) struct Diffusion(DiffusionMemory);
 
 impl Diffusion {
-    fn config(&self) -> &diffusion::Config {
+    fn spec(&self) -> &diffusion::Spec {
         match &self.0 {
-            DiffusionMemory::Storage(model) => model.config(),
-            DiffusionMemory::Host(model) => model.config(),
-            DiffusionMemory::Hbm { inner, .. } => inner.config(),
+            DiffusionMemory::Storage(model) => model.spec(),
+            DiffusionMemory::Host(model) => model.spec(),
+            DiffusionMemory::Hbm { inner, .. } => inner.spec(),
         }
     }
 
-    fn hbm(&self) -> PyResult<(&root::Diffusion<root::Hbm>, &Component)> {
+    fn hbm(&self) -> PyResult<(&root::Diffusion, &Component)> {
         match &self.0 {
             DiffusionMemory::Hbm { inner, component } => Ok((inner, component)),
             DiffusionMemory::Storage(_) | DiffusionMemory::Host(_) => Err(PyTypeError::new_err(
@@ -145,27 +145,27 @@ impl Diffusion {
     #[staticmethod]
     #[gen_stub(override_return_type(type_repr = "Diffusion[Storage]"))]
     fn open(checkpoint: &Checkpoint) -> Result<Self, Error> {
-        let inner = root::Diffusion::<root::Storage>::from_checkpoint(&checkpoint.0)?;
+        let inner = root::Diffusion::<root::host::Storage>::from_checkpoint(&checkpoint.0)?;
         Ok(Self(DiffusionMemory::Storage(inner)))
     }
 
     /// The chips the diffusion pipeline runs on.
     #[getter]
     fn chips(&self) -> usize {
-        self.config().chips
+        self.spec().chips
     }
 
     /// Optional noise-schedule boundary separating denoiser experts.
     #[getter]
     fn boundary(&self) -> Option<f32> {
-        self.config().boundary
+        self.spec().boundary
     }
 
     /// Maximum number of concurrent sequences this pipeline serves, or `None` while not in `Hbm`.
     #[getter]
     fn max_num_seqs(&self) -> Option<usize> {
         match &self.0 {
-            DiffusionMemory::Hbm { inner, .. } => Some(inner.config().max_num_seqs),
+            DiffusionMemory::Hbm { inner, .. } => Some(inner.spec().max_num_seqs),
             DiffusionMemory::Storage(_) | DiffusionMemory::Host(_) => None,
         }
     }
@@ -205,11 +205,11 @@ impl Diffusion {
         let inner = match &self.0 {
             DiffusionMemory::Storage(model) => py.detach(|| {
                 let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                model.to_hbm(&mut context.device)
+                model.to_device(&mut context.device)
             })?,
             DiffusionMemory::Host(model) => py.detach(|| {
                 let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                model.to_hbm(&mut context.device)
+                model.to_device(&mut context.device)
             })?,
             DiffusionMemory::Hbm { .. } => {
                 return Err(PyTypeError::new_err("diffusion pipeline is already in HBM").into());

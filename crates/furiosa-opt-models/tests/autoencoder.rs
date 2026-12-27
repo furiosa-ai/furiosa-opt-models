@@ -3,7 +3,7 @@
 
 mod common;
 
-use furiosa_opt_models::{Decoder, Error, Storage, decoder};
+use furiosa_opt_models::{Decoder, Error, decoder, host};
 
 use common::Published;
 
@@ -18,8 +18,10 @@ const SD_VAE_FT_MSE: Published = Published::new(
 /// name yet.
 #[test]
 fn autoencoder_is_refused_until_its_root_exists() {
-    match Decoder::<Storage>::from_checkpoint(&SD_VAE_FT_MSE.checkpoint(), decoder::Options::new())
-    {
+    match Decoder::<host::Storage>::from_checkpoint(
+        &SD_VAE_FT_MSE.checkpoint(),
+        decoder::Options::new(),
+    ) {
         Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, "AutoencoderKL");
             assert_eq!(reason, "no model type is implemented");

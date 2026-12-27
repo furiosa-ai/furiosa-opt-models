@@ -1,11 +1,11 @@
 //! Decoder roots (`Decoder`, `CausalLM`): models that run batches on a cache.
 
-use super::{CausalModel, Checkpoint, DecoderModel, Load, ModelMemory};
+use super::{CausalModel, Checkpoint, DecoderModel, Load, ModelMemory, Updates};
 use crate::Error;
 use crate::decoder::{self, AdapterSpec, Batch, Cache, CacheSpec, OpenAdapter, Output, Run};
 use crate::tensor::{Device, Element, Tensor};
 use furiosa_opt_models as models;
-use furiosa_opt_std::prelude::{Device as NpuDevice, HbmBuffer};
+use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyRange, PyRangeMethods};
@@ -42,7 +42,7 @@ macro_rules! map_root {
     };
 }
 
-impl AnyDecoder<models::Storage> {
+impl AnyDecoder<models::host::Storage> {
     /// Open the root whose output `checkpoint`'s architecture returns.
     fn from_checkpoint(
         checkpoint: &models::Checkpoint,
@@ -53,29 +53,39 @@ impl AnyDecoder<models::Storage> {
             models::Error::Unsupported { name, .. } => name == "kind",
             _ => false,
         };
-        match models::CausalLM::<models::Storage>::from_checkpoint(checkpoint, options.clone()) {
+        match models::CausalLM::<models::host::Storage>::from_checkpoint(
+            checkpoint,
+            options.clone(),
+        ) {
             Err(error) if another(&error) => {}
             opened => return opened.map(Self::Causal),
         }
-        match models::Classifier::<models::Storage>::from_checkpoint(checkpoint, options.clone()) {
+        match models::Classifier::<models::host::Storage>::from_checkpoint(
+            checkpoint,
+            options.clone(),
+        ) {
             Err(error) if another(&error) => {}
             opened => return opened.map(Self::Score),
         }
-        models::Decoder::<models::Storage>::from_checkpoint(checkpoint, options).map(Self::Hidden)
+        models::Decoder::<models::host::Storage>::from_checkpoint(checkpoint, options)
+            .map(Self::Hidden)
     }
 
-    pub(super) fn to_host(&self) -> Load<AnyDecoder<models::Host>> {
+    pub(super) fn to_host(&self) -> Load<AnyDecoder<models::host::Dram>> {
         map_root!(self, root => root.to_host())
     }
 
-    pub(super) fn to_hbm(&self, device: &mut NpuDevice) -> Load<AnyDecoder<models::Hbm>> {
-        map_root!(self, root => root.to_hbm(device))
+    pub(super) fn to_device(
+        &self,
+        device: &mut NpuDevice,
+    ) -> Load<AnyDecoder<models::device::Dram>> {
+        map_root!(self, root => root.to_device(device))
     }
 }
 
 impl<M> AnyDecoder<M> {
-    pub(super) fn config(&self) -> &models::decoder::Config {
-        with_root!(self, root => root.config())
+    pub(super) fn spec(&self) -> &models::decoder::Spec {
+        with_root!(self, root => root.spec())
     }
 
     fn output(&self) -> Output {
@@ -94,57 +104,56 @@ impl<M> AnyDecoder<M> {
     }
 }
 
-impl AnyDecoder<models::Host> {
-    pub(super) fn to_hbm(&self, device: &mut NpuDevice) -> Load<AnyDecoder<models::Hbm>> {
-        map_root!(self, root => root.to_hbm(device))
+impl AnyDecoder<models::host::Dram> {
+    pub(super) fn to_device(
+        &self,
+        device: &mut NpuDevice,
+    ) -> Load<AnyDecoder<models::device::Dram>> {
+        map_root!(self, root => root.to_device(device))
     }
 
-    pub(super) fn replace(&self, delta: &models::Checkpoint) -> Load<Self> {
-        map_root!(self, root => root.replace(delta))
+    pub(super) fn replace(&self, updates: &Updates) -> Load<Self> {
+        map_root!(self, root => root.replace(updates))
     }
 
-    pub(super) fn overwrite(&mut self, delta: &models::Checkpoint) -> Load<()> {
-        with_root!(self, root => root.overwrite(delta))
+    pub(super) fn overwrite(&mut self, updates: &Updates) -> Load<()> {
+        with_root!(self, root => root.overwrite(updates))
     }
 }
 
-impl AnyDecoder<models::Hbm> {
-    pub(super) fn to_host(&self, device: &mut NpuDevice) -> Load<AnyDecoder<models::Host>> {
+impl AnyDecoder<models::device::Dram> {
+    pub(super) fn to_host(&self, device: &mut NpuDevice) -> Load<AnyDecoder<models::host::Dram>> {
         map_root!(self, root => root.to_host(device))
     }
 
-    pub(super) fn replace(&self, device: &mut NpuDevice, delta: &models::Checkpoint) -> Load<Self> {
-        map_root!(self, root => root.replace(device, delta))
+    pub(super) fn replace(&self, device: &mut NpuDevice, updates: &Updates) -> Load<Self> {
+        map_root!(self, root => root.replace(device, updates))
     }
 
-    pub(super) fn overwrite(
-        &mut self,
-        device: &mut NpuDevice,
-        delta: &models::Checkpoint,
-    ) -> Load<()> {
-        with_root!(self, root => root.overwrite(device, delta))
+    pub(super) fn overwrite(&mut self, device: &mut NpuDevice, updates: &Updates) -> Load<()> {
+        with_root!(self, root => root.overwrite(device, updates))
     }
 }
 
-impl Run for AnyDecoder<models::Hbm> {
+impl Run for AnyDecoder<models::device::Dram> {
     async fn run(
         &self,
         device: &mut NpuDevice,
         cache: &models::decoder::Cache,
         batch: &models::decoder::Batch,
-    ) -> Load<models::Tensor<HbmBuffer>> {
+    ) -> Load<models::Tensor> {
         with_root!(self, root => root.forward(device, cache, batch).await)
     }
 }
 
-/// Opens adapters for the root that `checkpoint` and `options` selected, `None` if its `config` runs
+/// Opens adapters for the root that `checkpoint` and `options` selected, `None` if its `spec` runs
 /// none. It keeps a root without weights, so an `AdapterSpec` holds none of its model's memory.
 pub(super) fn adapter_source(
     checkpoint: &models::Checkpoint,
     options: models::decoder::Options,
-    config: &models::decoder::Config,
+    spec: &models::decoder::Spec,
 ) -> Result<Option<OpenAdapter>, Error> {
-    if config.limits.adapters == 0 {
+    if spec.limits.adapters == 0 {
         return Ok(None);
     }
     // Selection reads the config and a score head's label count; the other tensors' names only pick
@@ -155,7 +164,10 @@ pub(super) fn adapter_source(
         .filter(|(name, _)| name.ends_with("score.weight"))
         .map(|(name, head)| (name.clone(), head.detach()))
         .collect();
-    let bare = models::Checkpoint::from_tensors(heads).with_config(checkpoint.config.clone());
+    let bare = models::Checkpoint {
+        config: checkpoint.config.clone(),
+        tensors: heads,
+    };
     let root = AnyDecoder::from_checkpoint(&bare, options)?;
     let open: OpenAdapter = Arc::new(
         move |adapter: &models::Checkpoint| with_root!(&root, root => root.adapter(adapter)),
@@ -220,7 +232,7 @@ impl Decoder {
             adapters,
         )?;
         let inner = AnyDecoder::from_checkpoint(&checkpoint.0, opts.clone())?;
-        let adapters = adapter_source(&checkpoint.0, opts, inner.config())?;
+        let adapters = adapter_source(&checkpoint.0, opts, inner.spec())?;
         Ok(Self {
             model: ModelMemory::Storage(inner),
             adapters,
@@ -437,9 +449,11 @@ impl CausalLM {
             quantization,
             adapters,
         )?;
-        let inner =
-            models::CausalLM::<models::Storage>::from_checkpoint(&checkpoint.0, opts.clone())?;
-        let adapters = adapter_source(&checkpoint.0, opts, inner.config())?;
+        let inner = models::CausalLM::<models::host::Storage>::from_checkpoint(
+            &checkpoint.0,
+            opts.clone(),
+        )?;
+        let adapters = adapter_source(&checkpoint.0, opts, inner.spec())?;
         Ok(Self {
             model: ModelMemory::Storage(inner),
             adapters,

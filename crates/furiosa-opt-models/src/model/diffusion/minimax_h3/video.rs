@@ -8,16 +8,17 @@ mod stitch;
 use stitch::{FrameCount, Stitch};
 
 use super::flight::{self, Flight};
+use crate::Error;
 use crate::checkpoint::{borrow, download, host_to_hbm};
 use crate::model::diffusion::block_on;
 use crate::model::forward;
 use crate::tensor::{Staged, alias};
-use crate::{Error, Hbm};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rows as TileRows,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{embeddings::Chips, video};
 use furiosa_opt_kernels::ops::attention::{flash::Span, single};
+use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
 use half::f16;
 use std::sync::Arc;

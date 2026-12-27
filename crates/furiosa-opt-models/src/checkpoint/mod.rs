@@ -166,9 +166,9 @@ pub(crate) fn load_at<T: Load>(source: View<'_>, scope: &str) -> Result<T, Error
     Loader::new(source).field("", scope, |l| l.strict(T::load))
 }
 
-/// Stage 1: parses a partial `delta` checkpoint under prefix `scope` into `T`.
-pub(crate) fn load_delta_at<T: Load>(delta: View<'_>, scope: &str) -> Result<T, Error> {
-    Loader::delta(delta).field("", scope, |l| l.strict(T::load))
+/// Stage 1: parses the tensors of `updates`, a part of a checkpoint, under prefix `scope` into `T`.
+pub(crate) fn load_delta_at<T: Load>(updates: View<'_>, scope: &str) -> Result<T, Error> {
+    Loader::delta(updates).field("", scope, |l| l.strict(T::load))
 }
 
 /// Stage 2: materializes `Lazy` leaves into shared `Staged` tensors (`Arc<HostTensor>`).

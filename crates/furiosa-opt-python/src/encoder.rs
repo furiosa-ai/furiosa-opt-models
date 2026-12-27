@@ -12,7 +12,6 @@
 use super::tensor::Tensor;
 use super::{Error, Shared};
 use furiosa_opt_models::{self as models, Dtype, encoder};
-use furiosa_opt_std::prelude::HbmBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -112,7 +111,7 @@ fn rows(tensor: &Bound<'_, Tensor>, count: usize) -> PyResult<()> {
 }
 
 /// The engine's view of `tensor`, refused unless it lies on the device of `context`.
-fn media(tensor: &Py<Tensor>, context: &Shared) -> Result<models::Tensor<HbmBuffer>, Error> {
+fn media(tensor: &Py<Tensor>, context: &Shared) -> Result<models::Tensor, Error> {
     let tensor = tensor.get();
     let (_, _, _, device) = tensor.as_hbm()?;
     if !Arc::ptr_eq(device, context) {

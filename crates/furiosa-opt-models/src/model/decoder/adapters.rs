@@ -11,10 +11,10 @@
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
 use crate::Error;
-use crate::Hbm;
 use crate::checkpoint::{self, Checkpoint, Load, Transfer};
-use crate::tensor::{Dtype, Host, Lazy, Staged, Storage, Tensor, alias};
+use crate::tensor::{Dtype, Lazy, Staged, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
+use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
 use serde_json::Value;
 use std::any::Any;
@@ -188,7 +188,10 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
             .collect();
         *stored = Tensor::from_bytes(bytes, shape.to_vec(), Dtype::F32)?;
     }
-    Ok(Checkpoint::from_tensors(tensors))
+    Ok(Checkpoint {
+        tensors,
+        ..Default::default()
+    })
 }
 
 fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, Error>
@@ -208,7 +211,7 @@ trait ErasedAdapter: Send + Sync {
 
     fn load_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
+    fn to_device(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
 
     fn to_host(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
 
@@ -258,7 +261,7 @@ where
         Ok(Arc::new(Self(AdapterState::Hbm(tree))))
     }
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
+    fn to_device(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
         let AdapterState::Host(tree) = &self.0 else {
             unreachable!("host memory holds host weights");
         };
@@ -296,7 +299,7 @@ impl<A: Send + Sync + 'static> ErasedAdapter for OpaqueHbm<A> {
         unreachable!("storage memory holds a checkpoint")
     }
 
-    fn to_hbm(&self, _: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
+    fn to_device(&self, _: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
         unreachable!("host memory holds host weights")
     }
 
@@ -312,8 +315,8 @@ impl<A: Send + Sync + 'static> ErasedAdapter for OpaqueHbm<A> {
     }
 }
 
-/// A LoRA adapter parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
-pub struct Adapter<M = Hbm> {
+/// A LoRA adapter in memory `M`, which requests of its model type run with once on a device.
+pub struct Adapter<M = device::Dram> {
     backing: Arc<dyn ErasedAdapter>,
     _memory: PhantomData<fn() -> M>,
 }
@@ -344,7 +347,7 @@ impl<M> PartialEq for Adapter<M> {
 
 impl<M> Eq for Adapter<M> {}
 
-impl Adapter<Storage> {
+impl Adapter<host::Storage> {
     /// The adapter tree `T` that `checkpoint` holds, once its LoRA config is one the terms serve.
     pub(super) fn from_checkpoint<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
     where
@@ -360,15 +363,15 @@ impl Adapter<Storage> {
     }
 
     /// Stage this adapter's terms from its checkpoint into host memory.
-    pub fn to_host(&self) -> Result<Adapter<Host>, Error> {
+    pub fn to_host(&self) -> Result<Adapter<host::Dram>, Error> {
         Ok(Adapter {
             backing: self.backing.load_host()?,
             _memory: PhantomData,
         })
     }
 
-    /// Load this adapter's terms from its checkpoint into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Adapter<Hbm>, Error> {
+    /// Load this adapter's terms from its checkpoint into the memory of `device`.
+    pub fn to_device(&self, device: &mut Device) -> Result<Adapter<device::Dram>, Error> {
         Ok(Adapter {
             backing: self.backing.load_hbm(device)?,
             _memory: PhantomData,
@@ -376,17 +379,17 @@ impl Adapter<Storage> {
     }
 }
 
-impl Adapter<Host> {
-    /// Upload this adapter's host-staged terms into HBM of `device`.
-    pub fn to_hbm(&self, device: &mut Device) -> Result<Adapter<Hbm>, Error> {
+impl Adapter<host::Dram> {
+    /// Upload this adapter's host-staged terms into the memory of `device`.
+    pub fn to_device(&self, device: &mut Device) -> Result<Adapter<device::Dram>, Error> {
         Ok(Adapter {
-            backing: self.backing.to_hbm(device)?,
+            backing: self.backing.to_device(device)?,
             _memory: PhantomData,
         })
     }
 }
 
-impl Adapter<Hbm> {
+impl Adapter<device::Dram> {
     /// Wraps any value as an adapter, for tests that bind adapters without weights.
     #[cfg(test)]
     pub(super) fn new<A: Send + Sync + 'static>(tree: A) -> Self {
@@ -396,8 +399,8 @@ impl Adapter<Hbm> {
         }
     }
 
-    /// Download this adapter's HBM terms into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Adapter<Host>, Error> {
+    /// Download this adapter's terms into host memory.
+    pub fn to_host(&self, device: &mut Device) -> Result<Adapter<host::Dram>, Error> {
         Ok(Adapter {
             backing: self.backing.to_host(device)?,
             _memory: PhantomData,
@@ -508,45 +511,46 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
-    /// Adapters transition across `Storage`, `Host`, and `Hbm`, preserve handle
-    /// identity under `PartialEq`, and refuse invalid configs or mismatched model downcasts.
+    /// Adapters transition across every memory, preserve handle identity under `PartialEq`, and
+    /// refuse invalid configs or mismatched model downcasts.
     #[test]
     fn transitions_adapter_across_memories() -> Result<(), Error> {
-        assert_send_sync::<Adapter<Storage>>();
-        assert_send_sync::<Adapter<Host>>();
-        assert_send_sync::<Adapter<Hbm>>();
+        assert_send_sync::<Adapter<host::Storage>>();
+        assert_send_sync::<Adapter<host::Dram>>();
+        assert_send_sync::<Adapter<device::Dram>>();
 
-        let lora = |rank: usize| {
-            Checkpoint::default().with_config(serde_json::json!({
+        let lora = |rank: usize| Checkpoint {
+            config: serde_json::json!({
                 "peft_type": "LORA",
                 "r": rank,
                 "lora_alpha": 8,
-            }))
+            }),
+            ..Default::default()
         };
         let (valid, invalid) = (lora(4), lora(64));
         assert!(matches!(
-            Adapter::<Storage>::from_checkpoint::<MockTree>(&invalid),
+            Adapter::<host::Storage>::from_checkpoint::<MockTree>(&invalid),
             Err(Error::Unsupported { name, .. }) if name == "adapter_config.json:r"
         ));
 
-        let storage = Adapter::<Storage>::from_checkpoint::<MockTree>(&valid).unwrap();
+        let storage = Adapter::<host::Storage>::from_checkpoint::<MockTree>(&valid).unwrap();
         assert_eq!(storage, storage.clone());
         let host = storage.to_host().unwrap();
         assert_eq!(host, host.clone());
 
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let hbm = host.to_hbm(&mut device).unwrap();
+        let hbm = host.to_device(&mut device).unwrap();
         assert_eq!(hbm.of::<MockTree>()?.0, 7);
         assert!(matches!(hbm.of::<u32>(), Err(Error::InvalidInput(_))));
         let roundtrip = hbm
             .to_host(&mut device)
             .unwrap()
-            .to_hbm(&mut device)
+            .to_device(&mut device)
             .unwrap();
         assert_eq!(roundtrip.of::<MockTree>()?.0, 7);
         assert_ne!(hbm, roundtrip);
 
-        let direct = storage.to_hbm(&mut device).unwrap();
+        let direct = storage.to_device(&mut device).unwrap();
         assert_eq!(direct.of::<MockTree>()?.0, 7);
 
         let opaque = Adapter::new(42u32);

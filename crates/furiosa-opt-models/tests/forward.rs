@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, HbmBuffer, Storage, Tensor};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, device, host};
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
 use tracing::Instrument;
 
@@ -50,11 +50,11 @@ forward! {
 fn measure((repo, revision): (&str, &str)) {
     let checkpoint = Checkpoint::from_dir(snapshot((repo, revision))).unwrap();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = CausalLM::<Storage>::from_checkpoint(&checkpoint, decoder::Options::new())
+    let model = CausalLM::<host::Storage>::from_checkpoint(&checkpoint, decoder::Options::new())
         .unwrap()
-        .to_hbm(&mut device)
+        .to_device(&mut device)
         .unwrap();
-    let limits = &model.config().limits;
+    let limits = &model.spec().limits;
     let (chunk, block) = (
         limits.rows,
         limits.cache.pools[limits.cache.groups[0].pool].block,
@@ -102,7 +102,7 @@ fn measure((repo, revision): (&str, &str)) {
             let total = count * tokens;
             let buffer = ids.alias(0..total * size_of::<i32>()).unwrap();
             let input =
-                Input::Ids(Tensor::<HbmBuffer>::new(buffer, vec![total], Dtype::I32).unwrap());
+                Input::Ids(Tensor::<device::Dram>::new(buffer, vec![total], Dtype::I32).unwrap());
             let sequences = (0..count)
                 .map(|row| Sequence {
                     len: tokens.try_into().unwrap(),
