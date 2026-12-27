@@ -165,7 +165,7 @@ mod tests {
         device: &mut Device,
         residual: &Operand,
         partial: &Operand,
-        count: &Value<Chips>,
+        count: &Value<m![4]>,
     ) -> Operand {
         let work = BlockPrefix::<(), Capacity, Tile>::read(count);
         PackedAdd.forward(device, &work.with((residual, partial)))
@@ -202,7 +202,8 @@ mod tests {
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
-            let count = HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![tiles as i32; 4])
+            // One count for all chips: they must take the same passes to exchange in pairs.
+            let count: Value<m![4]> = HostTensor::<i32, m![1]>::from_vec([tiles as i32])
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();

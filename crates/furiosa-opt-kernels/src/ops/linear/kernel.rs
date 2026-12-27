@@ -256,12 +256,29 @@ impl<D: Scalar> AxisName for Step<D> {
 type Replicated<In, Out, Rows, X = m![1]> =
     DmTensor<bf16, X, Cluster<In, Out>, ProjectionSlices<In, Out>, m![Rows, { Chunked<In, Out> }]>;
 
+/// A part's inputs rounded up to whole packets.
+#[derive(Clone, Debug)]
+struct Whole<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Whole<In, Out, Rows> {
+    const NAME: Ident = Ident::new("Whole");
+    const SIZE: usize = <Chunked<In, Out> as M>::SIZE.next_multiple_of(<Packet<Rows> as M>::SIZE);
+}
+
+/// A part's inputs in whole packets. The compiler checks this mapping for every tiling, though
+/// only a part that needs no padding routes transposed.
+type Packeted<In, Out, Rows> = m![{ Chunked<In, Out> } # ({ Symbol<Whole<In, Out, Rows>> })];
+
 type Transposed<In, Out, Rows, X = m![1]> = DmTensor<
     bf16,
     X,
     Cluster<In, Out>,
-    m![{ Parts<In, Out> }, { Layout<Rows>::Lanes }, { Chunked<In, Out> } / ({ Packet<Rows> })],
-    m![1, { Groups<Rows> }, In % ({ Packet<Rows> })],
+    m![
+        { Parts<In, Out> },
+        { Layout<Rows>::Lanes },
+        { Packeted<In, Out, Rows> } / ({ Packet<Rows> })
+    ],
+    m![1, { Groups<Rows> }, { Packeted<In, Out, Rows> } % ({ Packet<Rows> })],
 >;
 
 type Ring<In, Out, Rows, X = m![1]> =
@@ -396,19 +413,19 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M, B: AxisName> Module<(usi
 
             Self::Transposed(input) => device
                 .sub
-                .begin(input.view().tile::<
-                    Layout<Rows>::Groups,
+                .begin(input.view().tile::<Layout<Rows>::Groups, 1, m![
                     1,
-                    m![1, { Layout<Rows>::Selected }, In % ({ Packet<Rows> })],
-                >(at))
-                .fetch::<m![1], m![In % ({ Packet<Rows> })]>()
+                    { Layout<Rows>::Selected },
+                    { Packeted<In, Out, Rows> } % ({ Packet<Rows> })
+                ]>(at))
+                .fetch::<m![1], m![{ Packeted<In, Out, Rows> } % ({ Packet<Rows> })]>()
                 .switch::<ProjectionSlices<In, Out>, m![
                     { Layout<Rows>::Lanes },
                     { Count<Rows, B> },
-                    { Chunked<In, Out> } / ({ Packet<Rows> })
+                    { Packeted<In, Out, Rows> } / ({ Packet<Rows> })
                 ]>(SwitchConfig::TransposedBroadcast1 {
                     slice1: <Parts<In, Out> as M>::SIZE,
-                    slice0: <Chunk<In, Out> as M>::SIZE / 16,
+                    slice0: <Packeted<In, Out, Rows> as M>::SIZE / 16,
                 })
                 .collect::<
                     m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }, { Chunked<In, Out> } / 16],
@@ -521,11 +538,11 @@ where
                     for at in 0..live.count::<axis::Lanes<Rows>>() {
                         group(at).copy(
                             &mut *device,
-                            rows.view_mut().tile::<
-                                Layout<Rows>::Groups,
+                            rows.view_mut().tile::<Layout<Rows>::Groups, 1, m![
                                 1,
-                                m![1, { Layout<Rows>::SelectedMut }, In % ({ Packet<Rows> })],
-                            >(at),
+                                { Layout<Rows>::SelectedMut },
+                                { Packeted<In, Out, Rows> } % ({ Packet<Rows> })
+                            ]>(at),
                         );
                     }
                     Staged::<In, Out, Rows>::Transposed(rows)
