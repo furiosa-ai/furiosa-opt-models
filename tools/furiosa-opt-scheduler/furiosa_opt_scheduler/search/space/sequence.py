@@ -63,7 +63,7 @@ class Frontier:
         joint = Joint(tasks, ())
         while result := joint.solve():
             yield tuple(g[i] for g, i in zip(groups, result.choice, strict=True))
-            if not joint.exclude(result.choice):
+            if not joint.exclude(result):
                 break
 
     def schedules(
@@ -135,6 +135,6 @@ class Frontier:
                 if ceiling and result.lower_ps >= ceiling():
                     self.counts["closed"] += 1
                     return
-            if not joint.exclude(result.choice):
+            if not joint.exclude(result):
                 break
             self.counts["cuts"] += 1

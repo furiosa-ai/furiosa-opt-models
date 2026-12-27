@@ -115,10 +115,27 @@ class Joint:
         if self.cost is not None:
             model.minimize(self.cost)
         self.bound = 1 << 61
+        self.orders: dict[tuple[str, str, int], cp.IntVar] = {}
         self.constrain()
 
-    def exclude(self, choice: MasterChoice) -> bool:
-        return self.master.add_nogood(choice)
+    def exclude(self, result: Solution) -> bool:
+        """Cut one periodic order, ignoring free literals for nonconflicting alternatives."""
+        choice, clock, _ = result
+        picked = {t.name: t.alternatives[j] for t, j in zip(self.tasks, choice, strict=True)}
+        literals = [p.negated() for p in self.master.decision_lits(choice)]
+        starts = {n: p.start(clock.ii) for n, p in clock.positions.items()}
+        for (a, b, k), order in self.orders.items():
+            if not picked[a].locks & picked[b].locks:
+                continue
+            gap = (starts[a] - starts[b]) // clock.ii
+            if k == gap:
+                literals.append(order)
+            elif k == gap + 1:
+                literals.append(order.negated())
+        if not literals:
+            return False
+        self.master.model.add_bool_or(literals)
+        return True
 
     def solve(self, ceiling: int = 1 << 60) -> Solution | None:
         model = self.master.model
@@ -187,6 +204,7 @@ class Joint:
                             model.add_bool_or([p.negated(), q.negated(), active])
                     for k in range(-self.depth - 1, self.depth + 2):
                         order = model.new_bool_var("")
+                        self.orders[name, other, k] = order
                         left = model.add(ends[name] <= starts[other] + k * ii)
                         right = model.add(ends[other] + k * ii <= starts[name])
                         enforce_if(left, active)

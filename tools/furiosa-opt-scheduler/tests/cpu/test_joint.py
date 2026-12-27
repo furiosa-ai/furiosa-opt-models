@@ -46,7 +46,7 @@ def test_tied_launches() -> None:
     seen: set[int] = set()
     while result := joint.solve():
         seen.add(result.choice[0])
-        assert joint.exclude(result.choice)
+        assert joint.exclude(result)
     assert seen == set(range(len(choices)))
 
 
@@ -55,6 +55,18 @@ def test_endpoint_backlog() -> None:
     task = Task("body", [Alternative(1000, 1, {}, endpoints=(800, 1200))], {})
     result = Joint([task], (), launch=Launch(3)).solve()
     assert result and result.lower_ps == (2800 + 3600) // 2
+
+
+def test_alternate_clock() -> None:
+    """A rejected issue order leaves the reverse order of the same binding feasible."""
+    tasks = [Task(n, [Alternative(500, 1, {})], {}) for n in ("a", "b")]
+    joint = Joint(tasks, (), launch=Launch(2))
+    first = joint.solve()
+    assert first and joint.exclude(first)
+    second = joint.solve(2001)
+    assert second and second.choice == first.choice
+    assert second.clock.positions["a"] == first.clock.positions["b"]
+    assert joint.exclude(second) and joint.solve(2001) is None
 
 
 def test_joint_period() -> None:
@@ -78,7 +90,7 @@ def test_joint_period() -> None:
     assert result and result.choice == (2, 1)
     assert result.clock.ii == 1500
     assert result.clock.positions["produce"].slots == 2
-    assert problem.exclude(result.choice)
+    assert problem.master.add_nogood(result.choice)
     second = problem.solve()
     assert second and second.clock.ii == 2500
 
