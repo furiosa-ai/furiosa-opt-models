@@ -904,6 +904,12 @@ pub fn upload<'a>(
     Box::pin(device.pdma.to_hbm(pairs).submit())
 }
 
+/// The host memory `tensor` holds, without a copy unless another owner shares it.
+#[doc(hidden)]
+pub fn into_host(tensor: Tensor<host::Dram>) -> HostBuffer {
+    Arc::unwrap_or_clone(tensor.buffer)
+}
+
 /// The bytes `shape` elements of `dtype` span.
 fn byte_size(dtype: Dtype, shape: &[usize]) -> Result<usize, Error> {
     shape

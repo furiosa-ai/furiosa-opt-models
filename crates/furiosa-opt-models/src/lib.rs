@@ -57,5 +57,5 @@ pub use model::encoder::{Audio, Vision};
 pub use model::{decoder, diffusion, encoder};
 pub use tensor::{
     Dtype, HostMemory, Memory, PreparedExt, Tensor, ToDevice, ToHost, copy, device, download, host,
-    upload,
+    into_host, upload,
 };

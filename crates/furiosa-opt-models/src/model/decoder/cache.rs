@@ -11,7 +11,7 @@
 //!   one call at a time.
 
 use crate::Error;
-use crate::tensor::{Dtype, Tensor};
+use crate::tensor::{Dtype, Tensor, device};
 use furiosa_opt_std::prelude::Device;
 use std::any::Any;
 use std::fmt;
