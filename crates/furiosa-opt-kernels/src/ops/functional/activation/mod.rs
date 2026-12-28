@@ -196,58 +196,6 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sig
     }
 }
 
-/// Elementwise `exp(x)` in FP32 over any common DM layout.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct Exp;
-
-impl<'a, D: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C, S, E>>
-    for Target<Silu, DmTensor<f32, X, C, S, E>, Direct<Main>>
-{
-    type Output = DmTensor<f32, X, C, S, E>;
-
-    fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
-        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-        // SAFETY: flattening preserves slice ownership and contiguous element order.
-        let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
-        let output =
-            Map::<DmTensor<f32, X, C, S, FlatE<E>>>::on(Main, |x| x.silu()).forward(device, flat);
-        // SAFETY: inverse of the local flattening above.
-        unsafe { output.reshape() }
-    }
-}
-
-impl<'a, D: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C, S, E>>
-    for Target<Sigmoid, DmTensor<f32, X, C, S, E>, Direct<Main>>
-{
-    type Output = DmTensor<f32, X, C, S, E>;
-
-    fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
-        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-        // SAFETY: flattening preserves slice ownership and contiguous element order.
-        let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
-        let output = Map::<DmTensor<f32, X, C, S, FlatE<E>>>::on(Main, |x| x.sigmoid())
-            .forward(device, flat);
-        // SAFETY: inverse of the local flattening above.
-        unsafe { output.reshape() }
-    }
-}
-
-impl<'a, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<f32, X, C, S, E>>
-    for Target<Exp, DmTensor<f32, X, C, S, E>, Direct<Main>>
-{
-    type Output = DmTensor<f32, X, C, S, E>;
-
-    fn forward(&self, device: &mut Device, input: &'a DmTensor<f32, X, C, S, E>) -> Self::Output {
-        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-        // SAFETY: flattening preserves slice ownership and contiguous element order.
-        let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
-        let output =
-            Map::<DmTensor<f32, X, C, S, FlatE<E>>>::on(Main, |x| x.exp()).forward(device, flat);
-        // SAFETY: inverse of the local flattening above.
-        unsafe { output.reshape() }
-    }
-}
-
 /// Hyperbolic tangent on a single-chip tensor.
 #[derive(Default, Clone, Copy, DeviceSend)]
 pub struct Tanh;

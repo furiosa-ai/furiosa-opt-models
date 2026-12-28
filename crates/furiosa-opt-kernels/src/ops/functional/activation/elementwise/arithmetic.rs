@@ -15,91 +15,6 @@ use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::map::ConstMapping;
 use furiosa_opt_std::prelude::*;
 
-/// Elementwise quotient of two tensors in a common DM layout or DM by VRF.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct Divide;
-
-impl<'a, 'b, const T: Tu, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static, Unit>
-    Module<(&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>)>
-    for Target<Divide, DmTensor<DstD, X, C, S, E>, Direct<Unit>>
-where
-    Unit: TensorUnit<Context = TuContext<T>>,
-{
-    type Output = DmTensor<DstD, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>),
-    ) -> Self::Output {
-        streamed::<{ Op::Divide }, T, Unit, _, _, _, _, _, _>(device, lhs, rhs)
-    }
-}
-
-impl<'a, 'b, const T: Tu, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static, Y: M, Unit>
-    Module<(&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>)>
-    for Target<Divide, DmTensor<DstD, X, C, S, E>, Direct<Unit>>
-where
-    Unit: TensorUnit<Context = TuContext<T>>,
-{
-    type Output = DmTensor<DstD, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>),
-    ) -> Self::Output {
-        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-        Map::<Self::Output, Packets<m![{ E } / 8], m![{ E } % 8]>>::on(Unit::default(), |x| {
-            x.narrow().div(rhs).widen()
-        })
-        .forward(device, lhs.view())
-    }
-}
-
-/// The padding of a row's columns is not read.
-impl<
-    'a,
-    'b,
-    const T: Tu,
-    D: Float,
-    DstD: Float,
-    X: M,
-    C: M,
-    S: M,
-    RowE: M + 'static,
-    ColE: M + 'static,
-    Pad: Count + 'static,
-    const KIND: PaddingKind,
-    Y: M,
-    Unit,
->
-    Module<(
-        DmTensorView<'a, D, X, C, S, Pair<RowE, Padding<ColE, Pad, KIND>>>,
-        &'b VrfTensor<f32, X, C, S, Y>,
-    )> for Target<Divide, DmTensor<DstD, X, C, S, Pair<RowE, ColE>>, Direct<Unit>>
-where
-    Unit: TensorUnit<Context = TuContext<T>>,
-{
-    type Output = DmTensor<DstD, X, C, S, Pair<RowE, ColE>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            DmTensorView<'a, D, X, C, S, Pair<RowE, Padding<ColE, Pad, KIND>>>,
-            &'b VrfTensor<f32, X, C, S, Y>,
-        ),
-    ) -> Self::Output {
-        const { assert!(ColE::SIZE > 0 && ColE::SIZE.is_multiple_of(8)) };
-        Map::<Self::Output, Packets<m![{ RowE }, { ColE } / 8], m![{ ColE } % 8]>>::on(
-            Unit::default(),
-            |x| x.narrow().div(rhs).widen(),
-        )
-        .forward(device, lhs)
-    }
-}
-
 /// Fused elementwise `a * scale + b` with a VRF scale operand, widened to FP32 and rounded once.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct ScaleAdd;
@@ -218,9 +133,6 @@ impl<D: super::Float, R: AxisName, W: AxisName, C: M, B: AxisName>
 #[derive(Clone, Copy, Debug, PartialEq, Eq, core::marker::ConstParamTy)]
 pub(super) enum Op {
     Add,
-    Subtract,
-    Multiply,
-    Divide,
 }
 
 /// `OP` of two tensors that both stream from data memory.
@@ -249,9 +161,6 @@ where
             let pair = pair.narrow();
             match OP {
                 Op::Add => pair.zip_add(),
-                Op::Subtract => pair.zip_sub(),
-                Op::Multiply => pair.zip_mul(),
-                Op::Divide => pair.zip_div(),
             }
             .widen()
         },
@@ -279,20 +188,12 @@ where
     Unit: TensorUnit<Context = TuContext<T>>,
 {
     const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-    const {
-        assert!(
-            !matches!(OP, Op::Divide),
-            "`Divide` divides by registers itself"
-        )
-    };
     Map::<DmTensor<f32, X, C, S, E>, Packets<m![{ E } / 8], m![{ E } % 8]>>::on(
         Unit::default(),
         |x| {
             let x = x.narrow();
             match OP {
                 Op::Add => x.add(rhs),
-                Op::Subtract => x.sub(rhs),
-                Op::Multiply | Op::Divide => x.mul(rhs),
             }
             .widen()
         },
