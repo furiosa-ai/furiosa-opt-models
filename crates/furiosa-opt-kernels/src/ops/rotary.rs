@@ -2770,8 +2770,12 @@ pub mod group {
                     .view()
                     .tile::<m![All], { Tile::SIZE }, m![All = { Tile::SIZE } # All]>(start);
                 // SAFETY: the window's rows are the wave's, in order.
+                let window = unsafe { positions.reshape::<Chip, m![Tile # All]>() };
+                // Each slice reads its position from a whole HBM burst of its own.
+                let mut positions = HbmTensor::<i32, Chip, m![Tile, 1 # 8]>::new();
+                window.to_hbm_view(&mut context.tdma, positions.view_mut());
                 let positions: DmTensor<i32, Chip, Halves, Copies, m![1 # 2]> =
-                    unsafe { positions.reshape::<Chip, m![Tile # All]>() }.to_dm(&mut context.tdma);
+                    positions.to_dm(&mut context.tdma);
                 let coefficients: DmTensor<
                     bf16,
                     Chip,

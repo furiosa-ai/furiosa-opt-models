@@ -51,7 +51,7 @@ const DIRECT_MAX_ROWS: usize = 32;
 axes![Owner = 8];
 type Cl = m![Owner / 4];
 type Sl<H> = m![Owner % 4, H / 64];
-/// Exactly one representation is populated, selected at the prefetch boundary.
+/// Consumers read one representation, selected at the prefetch boundary.
 pub(crate) struct Weight<H: AxisName, O: AxisName> {
     packed: Staged<H, O>,
     restored: Restored<H, O>,
@@ -95,19 +95,19 @@ pub(crate) fn prepared<H: AxisName, O: AxisName, const INVARIANT: bool>(
     packed: Staged<H, O>,
     rows: usize,
 ) -> Weight<H, O> {
-    let restore = |device: &mut Device, packed: Staged<H, O>| Weight {
-        packed: (DmTensor::new(), DmTensor::new()),
-        restored: block::restore(device, packed.0, packed.1),
-    };
     if const { INVARIANT } {
-        restore(device, packed)
-    } else if rows <= DIRECT_MAX_ROWS {
         Weight {
-            packed,
-            restored: DmTensor::new(),
+            packed: (DmTensor::new(), DmTensor::new()),
+            restored: block::restore(device, packed.0, packed.1),
         }
     } else {
-        restore(device, packed)
+        // The packed weight stays outside the branch, which would copy it to return it.
+        let restored = if rows <= DIRECT_MAX_ROWS {
+            DmTensor::new()
+        } else {
+            block::restore_view(device, packed.0.view(), packed.1.view())
+        };
+        Weight { packed, restored }
     }
 }
 pub(crate) fn prepare<H: AxisName, O: AxisName, const INVARIANT: bool>(

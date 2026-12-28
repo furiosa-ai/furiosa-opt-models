@@ -401,7 +401,19 @@ trait Unit<Pairs: AxisName> {
         tokens: &Tokens<Spans, Pairs, Chips>,
         unit: usize,
         span: usize,
-    ) -> Key<Chips, Groups, Head, K, KEYS>;
+    ) -> Key<Chips, Groups, Head, K, KEYS> {
+        let mut in_dm = Key::new();
+        Self::to_dm::<_, _, _, KEYS, WIDTH>(device, tokens, (unit, span), &mut in_dm);
+        in_dm
+    }
+
+    /// [`Self::tokens`] of `(unit, span)`, written over `in_dm`.
+    fn to_dm<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+        device: &mut Device,
+        tokens: &Tokens<Spans, Pairs, Chips>,
+        at: (usize, usize),
+        in_dm: &mut Key<Chips, Groups, Head, K, KEYS>,
+    );
 
     /// Unit `unit`'s attended rows into the tile from row `to` of `output`, given as
     /// `(output, to)`.
@@ -434,12 +446,12 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
             .to_dm(&mut device.tdma)
     }
 
-    fn tokens<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+    fn to_dm<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
         device: &mut Device,
         tokens: &Tokens<Spans, Pairs, Chips>,
-        pair: usize,
-        span: usize,
-    ) -> Key<Chips, Groups, Head, K, KEYS> {
+        (pair, span): (usize, usize),
+        in_dm: &mut Key<Chips, Groups, Head, K, KEYS>,
+    ) {
         const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
         let keys = tokens
             .view()
@@ -456,10 +468,13 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
         let keys = unsafe {
             keys.reshape::<Chips, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head]>()
         };
-        let in_dm: DmTensor<bf16, Chips, Cluster, Copies<K, KEYS>, m![K % { KEYS }, Head]> =
-            keys.to_dm(&mut device.tdma);
-        // SAFETY: every query group holds the same keys; only the broadcast axis is named.
-        unsafe { in_dm.reshape() }
+        // SAFETY: every query group holds the same keys; only the broadcast axis is unnamed.
+        let in_dm = unsafe {
+            in_dm
+                .view_mut()
+                .reshape::<Chips, Cluster, Copies<K, KEYS>, m![K % { KEYS }, Head]>()
+        };
+        keys.to_dm_view(&mut device.tdma, in_dm);
     }
 
     fn store<O: AxisName, Chips: M>(
@@ -506,12 +521,12 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         tile.to_dm(&mut device.tdma)
     }
 
-    fn tokens<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+    fn to_dm<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
         device: &mut Device,
         tokens: &Tokens<Spans, Pairs, Chips>,
-        unit: usize,
-        span: usize,
-    ) -> Key<Chips, Groups, Head, K, KEYS> {
+        (unit, span): (usize, usize),
+        in_dm: &mut Key<Chips, Groups, Head, K, KEYS>,
+    ) {
         const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
         let pairs = tokens
             .view()
@@ -534,15 +549,16 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         let keys = unsafe {
             keys.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head]>()
         };
-        let in_dm: DmTensor<
-            bf16,
-            Chips,
-            Cluster,
-            m![Rows / 1024, 2, K / { KEYS }],
-            m![K % { KEYS }, Head],
-        > = keys.to_dm(&mut device.tdma);
-        // SAFETY: a pair's two query groups hold the same keys; only the broadcast axis is named.
-        unsafe { in_dm.reshape() }
+        // SAFETY: a pair's two query groups hold the same keys; only the broadcast axis is unnamed.
+        let in_dm = unsafe {
+            in_dm.view_mut().reshape::<
+                Chips,
+                Cluster,
+                m![Rows / 1024, 2, K / { KEYS }],
+                m![K % { KEYS }, Head],
+            >()
+        };
+        keys.to_dm_view(&mut device.tdma, in_dm);
     }
 
     fn store<O: AxisName, Chips: M>(
@@ -647,7 +663,7 @@ impl<
             }
         };
         // Every tile but the last: its last pair writes the next tile's first.
-        for tile in 0..tiles - 1 {
+        let mut attend = |device: &mut Device, mut ready: Ready<Chips>, tile: usize| {
             let (from, next) = (first_row(tile), first_row(tile + 1));
             #[unroll]
             for pair in 0..pairs {
@@ -671,6 +687,22 @@ impl<
                         },
                     ),
                 );
+            }
+            ready
+        };
+        // A lone pair writes the next tile's rows while its own are read, so a trip takes two tiles.
+        if const { Pairs::SIZE == 1 } {
+            for two in 0..(tiles - 1) / 2 {
+                let first = attend(device, ready, 2 * two);
+                ready = attend(device, first, 2 * two + 1);
+            }
+            #[unroll]
+            for _ in 0..(tiles - 1) % 2 {
+                ready = attend(device, ready, tiles - 2);
+            }
+        } else {
+            for tile in 0..tiles - 1 {
+                ready = attend(device, ready, tile);
             }
         }
         let from = first_row(tiles - 1);
@@ -815,29 +847,43 @@ impl<
             values,
             softmax,
         };
-        // The trips after the loop read the carried tensors where an even count of trips leaves
-        // them; after an odd count the loop's end copies them back.
-        for step in 0..live - 3 {
+        // A trip leaves its results apart from what it reads: trips run in pairs, the second writing
+        // where the first read, and an odd last trip's results are copied there.
+        let trips = live - 3;
+        let mut run = |device: &mut Device,
+                       trip: Trip<Chips>,
+                       mut values: Key<Chips>,
+                       step: usize| {
             let span = (step + 2).min(Spans::SIZE - 1);
-            let in_dm = (
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, span),
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, span),
-            );
+            let keys = U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, span);
+            U::to_dm::<_, _, Span, 64, { Span::SIZE }>(device, value, (unit, span), &mut values);
             let staged = (visible, step + 1, &mut *transposed);
-            trip = self.1.forward(&mut *device, (trip, (&rows, staged), in_dm));
+            self.1
+                .forward(device, (trip, (&rows, staged), (keys, values)))
+        };
+        for pair in 0..trips / 2 {
+            let (first, read) = run(device, trip, Key::new(), 2 * pair);
+            (trip, _) = run(device, first, read, 2 * pair + 1);
+        }
+        for _ in 0..trips % 2 {
+            let (last, _) = run(device, trip, Key::new(), trips - 1);
+            trip = last.copied(device);
         }
         // The last span's first `WIDTH` keys, which hold its live ones.
         let in_dm = (
             U::tokens::<_, _, L, LAST, WIDTH>(device, key, unit, live - 1),
             U::tokens::<_, _, L, LAST, WIDTH>(device, value, unit, live - 1),
         );
-        let Trip {
-            score,
-            scored,
-            previous,
-            values,
-            softmax,
-        } = self.1.forward(
+        let (
+            Trip {
+                score,
+                scored,
+                previous,
+                values,
+                softmax,
+            },
+            _,
+        ) = self.1.forward(
             &mut *device,
             (trip, (&rows, (visible, live - 2, &mut *transposed)), in_dm),
         );
@@ -1143,8 +1189,24 @@ struct Trip<Chips: M, K: AxisName = Span, const KEYS: usize = 64> {
     softmax: OnlineSoftmax<Peak<Chips>, Product<Chips>>,
 }
 
-/// Trip `c`: span c + 1's scores and span c's values weighed into the sum, while `in_dm` holds
-/// span c + 2's keys and values and `staged` the buffers span c + 1 transposes into.
+impl<Chips: M> Trip<Chips> {
+    /// The same results, those in data memory in tensors of their own.
+    fn copied(self, device: &mut Device) -> Self {
+        let OnlineSoftmax { max, sum } = self.softmax;
+        Self {
+            scored: self.scored.to_dm(&mut device.tdma),
+            values: self.values.to_dm(&mut device.tdma),
+            softmax: OnlineSoftmax {
+                max: max.to_dm(&mut device.tdma),
+                sum: sum.to_dm(&mut device.tdma),
+            },
+            ..self
+        }
+    }
+}
+
+/// Trip `c`: span c + 1's scores, span c's values weighed into the sum and handed back; `in_dm`
+/// holds span c + 2's keys and values, `staged` the buffers span c + 1 transposes into.
 impl<
     Spans: AxisName,
     Pairs: AxisName,
@@ -1166,7 +1228,7 @@ impl<
         ),
     )> for Sweep<'_, Spans, Pairs, V, Chips, SCALE, L, LAST, WIDTH>
 {
-    type Output = Trip<Chips, K, KEYS>;
+    type Output = (Trip<Chips, K, KEYS>, Key<Chips>);
 
     fn forward(
         &self,
@@ -1200,18 +1262,16 @@ impl<
         let vreg = Register.forward(device, &*transposed);
         let mut product = Product::new();
         Multiply.forward(&mut *device, (weights, vreg, &mut product));
-        {
-            let values = values;
-            visible.stage(device, &values, span, transposed);
-        }
+        visible.stage(device, &values, span, transposed);
         let (softmax, previous, _sum) = Absorb.forward(device, (softmax, product));
-        Trip {
+        let results = Trip {
             score: LoadScore.forward(device, next_keys),
             scored: next,
             previous,
             values: next_values,
             softmax,
-        }
+        };
+        (results, values)
     }
 }
 

@@ -377,27 +377,27 @@ impl<
             values,
             softmax: OnlineSoftmax { max: held, sum },
         };
-        // The trips after the loop read the carried tensors where an even count of trips leaves
-        // them; after an odd count the loop's end copies them back.
-        for step in 0..live - 3 {
-            let landed = (
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-                    device,
-                    key,
-                    unit,
-                    (step + 2).min(Spans::SIZE - 1),
-                ),
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-                    device,
-                    value,
-                    unit,
-                    (step + 2).min(Spans::SIZE - 1),
-                ),
-            );
+        // A trip leaves its results apart from what it reads: trips run in pairs, the second writing
+        // where the first read, and an odd last trip's results are copied there.
+        let trips = live - 3;
+        let mut run = |device: &mut Device,
+                       trip: Trip<Chips>,
+                       mut values: Key<Chips>,
+                       step: usize| {
+            let span = (step + 2).min(Spans::SIZE - 1);
+            let keys = U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, span);
+            U::to_dm::<_, _, Span, 64, { Span::SIZE }>(device, value, (unit, span), &mut values);
             let staged = (visible, step + 1, &mut *transposed);
-            trip = self
-                .1
-                .forward(&mut *device, (trip, (&rows, staged), landed));
+            self.1
+                .forward(device, (trip, (&rows, staged), (keys, values)))
+        };
+        for pair in 0..trips / 2 {
+            let (first, read) = run(device, trip, Key::new(), 2 * pair);
+            (trip, _) = run(device, first, read, 2 * pair + 1);
+        }
+        for _ in 0..trips % 2 {
+            let (last, _) = run(device, trip, Key::new(), trips - 1);
+            trip = last.copied(device);
         }
         if const { HALF } {
             return half::Finish::<U, _>(core::marker::PhantomData, self.1)
@@ -407,13 +407,16 @@ impl<
             U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, live - 1),
             U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, live - 1),
         );
-        let Trip {
-            score,
-            scored,
-            previous,
-            values,
-            softmax,
-        } = self.1.forward(
+        let (
+            Trip {
+                score,
+                scored,
+                previous,
+                values,
+                softmax,
+            },
+            _,
+        ) = self.1.forward(
             &mut *device,
             (trip, (&rows, (visible, live - 2, &mut *transposed)), landed),
         );
@@ -596,8 +599,24 @@ struct Trip<Chips: M> {
     softmax: OnlineSoftmax<Chips>,
 }
 
-/// Trip `c`: span c + 1's scores and span c's values weighed into the sum, while `landed` holds
-/// span c + 2's keys and values and `staged` the buffers span c + 1 transposes into.
+impl<Chips: M> Trip<Chips> {
+    /// The same results, those in data memory in tensors of their own.
+    fn copied(self, device: &mut Device) -> Self {
+        let OnlineSoftmax { max, sum } = self.softmax;
+        Self {
+            scored: self.scored.to_dm(&mut device.tdma),
+            values: self.values.to_dm(&mut device.tdma),
+            softmax: OnlineSoftmax {
+                max: max.to_dm(&mut device.tdma),
+                sum: sum.to_dm(&mut device.tdma),
+            },
+            ..self
+        }
+    }
+}
+
+/// Trip `c`: span c + 1's scores, span c's values weighed into the sum and handed back; `landed`
+/// holds span c + 2's keys and values, `staged` the buffers span c + 1 transposes into.
 impl<
     Spans: AxisName,
     Pairs: AxisName,
@@ -612,7 +631,7 @@ impl<
         (Key<Chips>, Key<Chips>),
     )> for Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
 {
-    type Output = Trip<Chips>;
+    type Output = (Trip<Chips>, Key<Chips>);
 
     fn forward(
         &self,
@@ -638,18 +657,16 @@ impl<
         let (weights, softmax) = Weigh.forward(device, (softmax, (scored, top), scale));
         let vreg = Register.forward(device, &*transposed);
         let product = Multiply.forward(device, (weights, vreg));
-        {
-            let values = values;
-            visible.stage(device, &values, span, transposed);
-        }
+        visible.stage(device, &values, span, transposed);
         let (softmax, previous, _sum) = Absorb.forward(device, (softmax, product));
-        Trip {
+        let results = Trip {
             score: LoadScore.forward(&mut device.main, next_keys),
             scored: next,
             previous,
             values: next_values,
             softmax,
-        }
+        };
+        (results, values)
     }
 }
 

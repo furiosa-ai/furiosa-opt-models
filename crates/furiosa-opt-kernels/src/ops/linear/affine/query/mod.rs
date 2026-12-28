@@ -165,13 +165,18 @@ mod tests {
                     let begin = Begin(launch.period::<TilePair>(&rows, 0));
                     value.forward(&mut *device, (begin, live));
                 }
-                for at in 0..pairs {
-                    let next = launch.period::<TilePair>(&rows, at);
-                    let period = value.forward(&mut *device, (next, live));
-                    project(
-                        &mut *device,
-                        live.tile::<Pair>(at).with(Either::Left(period)),
-                    );
+                // The pairs of each span in turn, in one launch.
+                for span in 0..live.count::<Span>() {
+                    let first = span * (Span::SIZE / Pair::SIZE);
+                    for at in 0..(pairs - first.min(pairs)).min(Span::SIZE / Pair::SIZE) {
+                        let at = first + at;
+                        let next = launch.period::<TilePair>(&rows, at);
+                        let period = value.forward(&mut *device, (next, live));
+                        project(
+                            &mut *device,
+                            live.tile::<Pair>(at).with(Either::Left(period)),
+                        );
+                    }
                 }
                 for _ in 0..live.count::<Tile>() % 2 {
                     let next = launch.period::<Single>(&rows, pairs);

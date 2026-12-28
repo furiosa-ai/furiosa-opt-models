@@ -848,7 +848,13 @@ where
                     (&mut own, &previous),
                 ),
             );
-            previous = own;
+            // Copied over what this group has read, for the next group or tile to read.
+            own.0
+                .view()
+                .to_dm_view(&mut context.tdma, previous.0.view_mut());
+            own.1
+                .view()
+                .to_dm_view(&mut context.tdma, previous.1.view_mut());
         }
         for r in 0..runs.records::<SingleTile>() {
             let mut own = (DmTensor::new(), DmTensor::new());

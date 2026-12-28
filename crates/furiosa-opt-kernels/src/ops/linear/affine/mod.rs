@@ -191,12 +191,12 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
                 if index < self.bias.len() {
                     // SAFETY: a bias row holds its value at element zero and zeros after it.
                     let bias = unsafe { self.bias[index].view().reshape::<m![1], m![1 # 4]>() };
-                    let bias: DmTensor<f32, m![1], Cluster, m![256], m![1 # 8]> =
+                    let bias: DmTensor<f32, m![1], Cluster, m![256], m![1 # 4]> =
                         bias.to_dm(&mut device.tdma);
                     let bias: VrfTensor<f32, m![1], Cluster, m![256], m![1 # 8]> = device
                         .sub
                         .begin(bias.view())
-                        .fetch::<m![1], m![1 # 8]>()
+                        .fetch::<m![1], m![1 # 4]>()
                         .collect::<m![1], m![1 # 8]>()
                         .to_vrf();
                     let biased: Sums<Rows> = device
