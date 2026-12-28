@@ -48,24 +48,21 @@ def test_converts_framework_metadata_to_typed_operands(
     transformer_kwargs: dict[str, object],
 ) -> None:
     inputs = transformer_inputs(**transformer_kwargs)
-    assert inputs.times == (0.75, 0.25)
-    assert inputs.bounds == [0, 3, 4]
-    assert (inputs.video_rows, inputs.audio_rows, inputs.text_rows) == ([0], [1], [2])
-    assert inputs.selected_video == [0]
+    assert inputs.time.numpy().tolist() == [0.75, 0.25]
+    assert inputs.video_indices == [0]
     assert inputs.video_mask == [False]
     assert inputs.audio_mask == [True]
-    assert inputs.prompt.dtype == "bfloat16"
+    assert inputs.condition.dtype == "bfloat16"
     np.testing.assert_array_equal(
-        inputs.video.numpy(), cast(np.ndarray, transformer_kwargs["x"])[0]
+        inputs.video.numpy(), cast(np.ndarray, transformer_kwargs["x"])[0, [0]]
     )
     np.testing.assert_array_equal(
-        inputs.audio.numpy(), cast(np.ndarray, transformer_kwargs["audio_x"])[0]
+        inputs.audio.numpy(), cast(np.ndarray, transformer_kwargs["audio_x"])[0, [1]]
     )
-    assert inputs.positions.numpy().tolist() == [
-        [0.0, 4.0, 8.0],
-        [1.0, 5.0, 9.0],
+    assert inputs.position.numpy().tolist() == [
         [2.0, 6.0, 10.0],
-        [3.0, 7.0, 11.0],
+        [1.0, 5.0, 9.0],
+        [0.0, 4.0, 8.0],
     ]
     transformer_kwargs["update_audio_mask"] = np.array([False], dtype=np.bool_)
     assert transformer_inputs(**transformer_kwargs).audio_mask == [False]
@@ -107,7 +104,7 @@ def test_refuses_invalid_operands(
 def test_request_count_defaults_only_when_absent(transformer_kwargs: dict[str, object]) -> None:
     packed = cast("dict[str, object]", transformer_kwargs["packed_seq_params"])
     del packed["num_requests"]
-    assert transformer_inputs(**transformer_kwargs).bounds == [0, 3, 4]
+    assert transformer_inputs(**transformer_kwargs).position.shape == [3, 3]
 
     class CorruptRequestCount:
         @property

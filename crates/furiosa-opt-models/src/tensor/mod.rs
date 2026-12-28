@@ -378,6 +378,16 @@ fn axis(at: usize, size: usize) -> Mapping {
     Mapping::Symbol { symbol, size }
 }
 
+/// Distinct chip shards `chip` addresses: `1` when broadcast across chips, or the shard count.
+fn chip_shards(chip: &Mapping) -> usize {
+    match chip {
+        Mapping::Broadcast { .. } => 1,
+        Mapping::Symbol { size, .. } => *size,
+        Mapping::Pair { left, right } => chip_shards(left) * chip_shards(right),
+        _ => 1,
+    }
+}
+
 /// `element` with `rows` cells of its leading axis.
 fn lead(element: &Mapping, rows: usize) -> Mapping {
     match element {
@@ -623,6 +633,11 @@ impl Tensor<device::Dram> {
 
     /// The rows `rows` of the leading axis, sharing this tensor's storage.
     pub fn slice(&self, rows: Range<usize>) -> Result<Self, Error> {
+        if chip_shards(&self.buffer.mapping.0) > 1 {
+            return Err(Error::InvalidInput(
+                "cannot slice rows of a chip-sharded tensor".into(),
+            ));
+        }
         let Some((&leading, inner)) = self.shape.split_first() else {
             return Err(Error::InvalidInput("a scalar has no rows".into()));
         };
@@ -642,6 +657,23 @@ impl Tensor<device::Dram> {
         Self::mapped(buffer, shape, self.dtype)
     }
 
+    /// Whether every chip holds the same elements (not sharded across chips).
+    pub(crate) fn is_replicated(&self) -> bool {
+        chip_shards(&self.buffer.mapping.0) == 1
+    }
+
+    /// Wraps a typed `HbmTensor`, preserving its exact chip and element mappings.
+    pub(crate) fn from_hbm<D: Scalar, C: M, E: M>(
+        tensor: HbmTensor<D, C, E>,
+        shape: Vec<usize>,
+    ) -> Result<Self, Error> {
+        let buffer = DeviceBuffer {
+            buffer: tensor.into_buffer(),
+            mapping: Arc::new((C::to_value(), E::to_value())),
+        };
+        Self::mapped(buffer, shape, dtype::<D>()?)
+    }
+
     /// The tensor `buffer` holds in row-major order on each chip of `device`, refused unless a
     /// chip's bytes are exactly `shape` of `dtype`.
     pub(crate) fn new(
@@ -654,9 +686,14 @@ impl Tensor<device::Dram> {
         Self::mapped(buffer, shape, dtype)
     }
 
-    /// The tensor `buffer` holds where its mappings say, refused as [`Self::new`] does.
+    /// The tensor `buffer` holds where its mappings say, refused unless its shards hold `shape`
+    /// elements of `dtype`.
     fn mapped(buffer: DeviceBuffer, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
-        let size = buffer.buffer.size();
+        let size = buffer
+            .buffer
+            .size()
+            .checked_mul(chip_shards(&buffer.mapping.0))
+            .ok_or_else(|| Error::InvalidInput("tensor size overflows".into()))?;
         Self::checked(buffer, size, shape, dtype)
     }
 
@@ -758,7 +795,8 @@ impl Work for ToHost<'_> {
             output: Returned,
         } = self;
         let copy = (|| {
-            let mut host = HostBuffer::zero(source.buffer().size());
+            let shards = chip_shards(source.mapping().0);
+            let mut host = HostBuffer::zero(source.buffer().size() * shards);
             let copy = Replicated(source).download(device, host.slice_mut(..)?)?;
             Ok::<_, prelude::Error>((copy, host))
         })();
@@ -882,7 +920,11 @@ impl<T: Borrow<Tensor>> Replicated<T> {
         if source.buffer().size() == 0 {
             return Ok(Box::pin(future::ready(Ok(()))));
         }
-        download(device, 0usize, [(source, host)])
+        if chip_shards(source.mapping().0) > 1 {
+            download(device, .., [(source, host)])
+        } else {
+            download(device, 0usize, [(source, host)])
+        }
     }
 
     /// Starts a copy of the values `host` holds to the tensor.
@@ -899,7 +941,13 @@ impl<T: Borrow<Tensor>> Replicated<T> {
             return Ok(Box::pin(future::ready(Ok(()))));
         }
         let chips = usize::from(device.topology().chips);
-        if chips == 1 {
+        let shards = chip_shards(target.mapping().0);
+        if shards > 1 && shards != chips {
+            return Err(prelude::Error::Invalid(
+                "sharded tensor chip count does not match device",
+            ));
+        }
+        if chips == 1 || shards == chips {
             return Ok(upload(device, [(host, target)]));
         }
         let copies = HostBuffer::from(host.bytes()?.repeat(chips).as_slice());

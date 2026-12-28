@@ -3,7 +3,9 @@
 use super::flight::{self, Flight};
 use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::TextEncoder;
-use crate::checkpoint::{borrow, clone_host, download, upload};
+use crate::checkpoint::{
+    borrow, clone_host, download, overwrite, overwrite_host, replace, replace_host, upload,
+};
 use crate::model::forward;
 use crate::tensor::{Staged, alias};
 use crate::work::block_on;
@@ -20,7 +22,7 @@ pub(crate) use budget::Limits;
 use text::launch::{
     ChunkRows, DiagonalMask, Embed, HiddenChunk, Layer, RotationTable, Tokens, rotation_table,
 };
-pub(crate) use weights::Weights;
+pub(crate) use weights::{Delta, Weights};
 
 mod budget;
 mod request;
@@ -31,8 +33,8 @@ type P = Parallel<4>;
 /// Text encoder owning an HBM prefix of layers and host copies of the remaining streamed layers.
 pub(crate) struct Encoder {
     embedding: text::Embedding<P, Hbm>,
-    rotation: RotationTable,
-    mask: DiagonalMask,
+    rotation: Arc<RotationTable>,
+    mask: Arc<DiagonalMask>,
     resident: Vec<text::Layer<P, Hbm>>,
     streamed: Vec<text::Layer<P, Staged>>,
     capacity: usize,
@@ -94,8 +96,8 @@ impl Encoder {
         let streamed = host_layers.split_off(fit.resident);
         Ok(Self {
             embedding,
-            rotation: (low, high),
-            mask,
+            rotation: Arc::new((low, high)),
+            mask: Arc::new(mask),
             resident,
             streamed,
             capacity,
@@ -104,12 +106,12 @@ impl Encoder {
     }
 
     /// Runs the embedding and all encoder layers over formatted prompt tokens, prefetching each
-    /// streamed layer into HBM, and returns one device row per token.
+    /// streamed layer into HBM, and returns the contiguous `[tokens, width]` device buffer.
     pub(crate) async fn encode(
         &self,
         device: &mut Device,
         tokens: &[i32],
-    ) -> Result<Vec<HbmBuffer>, Error> {
+    ) -> Result<HbmBuffer, Error> {
         let prepared = request::Prepared::new(tokens, self.capacity)?;
         let request = Arc::new(block_on(request::Request::upload(device, prepared))?);
         let mut flight = Flight::new(Arc::clone(&request), 1);
@@ -161,15 +163,49 @@ impl Encoder {
             }
             rows = flight.finish().await?;
         }
-        let row_bytes = text::Hidden::SIZE * size_of::<bf16>();
-        (0..request.rows())
-            .map(|at| {
-                let start = at * row_bytes;
-                rows[0]
-                    .alias(start..start + row_bytes)
-                    .map_err(Error::device("text encoder"))
+        let bytes = request.rows() * text::Hidden::SIZE * size_of::<bf16>();
+        rows[0]
+            .alias(0..bytes)
+            .map_err(Error::device("text encoder"))
+    }
+
+    pub(crate) fn replace(&self, delta: &Delta, device: &mut Device) -> Result<Self, Error> {
+        let embedding = replace::<text::Embedding<P>>(&self.embedding, &delta.embedding, device)?;
+        let resident = self
+            .resident
+            .iter()
+            .enumerate()
+            .map(|(at, layer)| replace::<text::Layer<P>>(layer, &delta.body[at], device))
+            .collect::<Result<Vec<_>, _>>()?;
+        let streamed = self
+            .streamed
+            .iter()
+            .enumerate()
+            .map(|(offset, layer)| {
+                replace_host::<text::Layer<P>>(layer, &delta.body[self.resident.len() + offset])
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            embedding,
+            rotation: Arc::clone(&self.rotation),
+            mask: Arc::clone(&self.mask),
+            resident,
+            streamed,
+            capacity: self.capacity,
+            fit: self.fit,
+        })
+    }
+
+    pub(crate) fn overwrite(&mut self, delta: &Delta, device: &mut Device) -> Result<(), Error> {
+        overwrite::<text::Embedding<P>>(&mut self.embedding, &delta.embedding, device)?;
+        for (at, layer) in self.resident.iter_mut().enumerate() {
+            overwrite::<text::Layer<P>>(layer, &delta.body[at], device)?;
+        }
+        let resident = self.resident.len();
+        for (offset, layer) in self.streamed.iter_mut().enumerate() {
+            overwrite_host::<text::Layer<P>>(layer, &delta.body[resident + offset])?;
+        }
+        Ok(())
     }
 
     /// Downloads the resident layers and shares the streamed ones, which host memory still holds.

@@ -1,7 +1,8 @@
-"""The H3 hook preserves the framework's policy over native cache statistics."""
+"""The H3 TeaCache hook runs as a pure framework policy over `Denoiser::{embed, blocks, head}`."""
+
+from __future__ import annotations
 
 import itertools
-from collections.abc import Callable
 from types import SimpleNamespace
 from typing import cast, final
 
@@ -14,18 +15,54 @@ from vllm_omni.diffusion.cache.teacache.state import TeaCacheState
 from vllm_omni.diffusion.hooks import HookRegistry
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.omni import components, teacache
+from furiosa_opt_vllm.omni import inputs as h3_inputs
+from furiosa_opt_vllm.omni import teacache
 from furiosa_opt_vllm.omni.components import TransformerAdapter
 
 
+@final
+class FakeTensor:
+    """Device-tier test double supporting `to_device(out=...)` and `to_host` without an NPU."""
+
+    def __init__(self, value: torch.Tensor, *, on: object | None = None) -> None:
+        self.value = value
+        self.on = on
+
+    def to_device(self, device: object, out: object = None) -> object:
+        if out is not None:
+            assert isinstance(out, FakeTensor) and out.on is device
+            _ = out.value.copy_(self.value)
+            return SimpleNamespace(wait=lambda: None)
+        return FakeTensor(self.value.clone(), on=device)
+
+    def to_host(self, device: object) -> engine.Tensor[engine.host.Dram]:
+        assert self.on is device
+        return engine.Tensor.from_dlpack(self.value)
+
+
+@final
+class FakeStep:
+    """Minimal `PreparedStep` stand-in returning the head's output directly."""
+
+    def to_device(self, _device: object) -> object:
+        return object()
+
+    def select(self, output: SimpleNamespace, device: object) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.from_dlpack(output.video.to_host(device)),
+            torch.from_dlpack(output.audio.to_host(device)),
+        )
+
+
 @pytest.fixture(autouse=True)
-def unchecked_operands(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The policy reads no operand, so its calls carry none for the H3 contract to check."""
-    monkeypatch.setattr(components, "transformer_inputs", dict)
+def fake_operands(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate the framework TeaCache policy from H3 metadata parsing and NPU transfers."""
+    monkeypatch.setattr(h3_inputs, "transformer_inputs", lambda **_: FakeStep())
+    monkeypatch.setattr(engine.Tensor, "from_dlpack", staticmethod(FakeTensor))
 
 
-def test_decisions_match_stock() -> None:
-    """BF16 means preserve every decision and accumulated distance of the original workload."""
+def test_decisions_match_stock_and_skip_tail_blocks() -> None:
+    """Pure framework TeaCache matches stock decisions and skips `blocks[1:]` on cached steps."""
     configuration = TeaCacheConfig(transformer_type="MiniMaxH3DiTModel")
     stock = TeaCacheHook(configuration)
     native = Component()
@@ -35,33 +72,36 @@ def test_decisions_match_stock() -> None:
     registry = HookRegistry.get_or_create(pipeline.transformer)
     hook = registry.get_hook("teacache")
     assert isinstance(hook, teacache.Hook)
+
     state = TeaCacheState()
-    base = torch.randn(24, 5376, generator=torch.Generator().manual_seed(5)).to(torch.bfloat16)
+    base = torch.randn(4, 6, 5376, generator=torch.Generator().manual_seed(5)).to(torch.bfloat16)
     steps = [0.01, 0.02, 0.03, 0.05, 0.08, 0.02, 0.03, 0.06, 0.1, 0.012, 0.04]
     scales = itertools.accumulate(steps, lambda scale, step: scale * (1 + step), initial=1.0)
-    previous = None
+    last_residual: torch.Tensor | None = None
     for scale in scales:
         probe = (base.float() * scale).to(torch.bfloat16)
-        # Compare against the pinned upstream policy entry, rather than restating its formula.
         expected = stock._should_compute_full_transformer(state, probe)  # pyright: ignore[reportPrivateUsage]
-        native.means = (
-            None
-            if previous is None
-            else (float((probe - previous).abs().mean()), float(previous.abs().mean()))
-        )
-        _ = pipeline.transformer()
-        assert native.decisions[-1] == expected
+        native.next_probe = probe
+        video, _ = pipeline.transformer()
+        ran_tail = native.tail_calls[-1]
+        assert ran_tail == expected
         assert (
             cast(TeaCacheState, hook.state_manager.get_state()).accumulated_rel_l1_distance
             == state.accumulated_rel_l1_distance
         )
-        state.previous_modulated_input = previous = probe
+        if expected:
+            last_residual = native.delta
+            torch.testing.assert_close(video, (probe + native.delta).float())
+        else:
+            assert last_residual is not None
+            torch.testing.assert_close(video, (probe + last_residual).float())
+        state.previous_modulated_input = probe
         state.cnt += 1
-    assert True in native.decisions[1:] and False in native.decisions[1:]
+    assert True in native.tail_calls[1:] and False in native.tail_calls[1:]
 
 
 def test_failure_and_new_generation() -> None:
-    """Failed native calls preserve the exception and count; invalid rows force a new anchor."""
+    """Mid-step failures keep `cnt` unchanged and invalidate the anchor; reset needs no engine."""
     native = Component()
     pipeline = MiniMaxH3Pipeline(native)
     configuration = TeaCacheConfig(transformer_type="MiniMaxH3DiTModel", rel_l1_thresh=1e9)
@@ -70,56 +110,80 @@ def test_failure_and_new_generation() -> None:
     registry = HookRegistry.get_or_create(pipeline.transformer)
     hook = registry.get_hook("teacache")
     assert isinstance(hook, teacache.Hook)
+
+    base = torch.ones((4, 2, 8), dtype=torch.bfloat16)
+    native.delta = torch.full_like(base, 0.25)
+    native.next_probe = base
     _ = pipeline.transformer()
-    native.means = (0.0, 1.0)
     _ = pipeline.transformer()
-    assert native.decisions == [True, False]
+    assert native.tail_calls == [True, False]
     state = cast(TeaCacheState, hook.state_manager.get_state())
     assert state.cnt == 2
-    native.fail = True
-    with pytest.raises(LookupError, match="native failure"):
+
+    # Force a full compute on step 3 that fails inside blocks[1].
+    configuration.rel_l1_thresh = 0.0
+    native.fail_tail = True
+    with pytest.raises(LookupError, match="tail block failure"):
         _ = pipeline.transformer()
     assert state.cnt == 2
-    native.fail = False
-    native.means = None
+
+    # Recovery must recompute full blocks because the failed step cleared the anchor.
+    configuration.rel_l1_thresh = 1e9
+    native.fail_tail = False
     _ = pipeline.transformer()
-    assert native.decisions[-1] is True
+    assert native.tail_calls[-1] is True
     assert state.cnt == 3
     assert state.accumulated_rel_l1_distance == 0.0
+
+    # Resetting the hook clears framework state with zero engine calls.
     registry.reset_hook("teacache")
-    assert native.resets == 1
     _ = pipeline.transformer()
-    assert native.decisions[-1] is True
+    assert native.tail_calls[-1] is True
     assert cast(TeaCacheState, hook.state_manager.get_state()).cnt == 1
 
 
 @final
 class Component:
-    """The native boundary: one completed-statistics callback per transformer call."""
+    """Stateless `Denoiser` test double exposing `embed()`, `blocks()`, and `head()`."""
 
     def __init__(self) -> None:
-        self.means: tuple[float, float] | None = None
-        self.decisions: list[bool] = []
-        self.fail = False
-        self.resets = 0
+        self.next_probe = torch.zeros((4, 6, 5376), dtype=torch.bfloat16)
+        self.delta = torch.full((4, 6, 5376), 0.5, dtype=torch.bfloat16)
+        self.fail_tail = False
+        self.tail_calls: list[bool] = []
+        self._ran_tail = False
 
-    def forward(self, _npu: object, _step: object) -> SimpleNamespace:
-        raise AssertionError("the installed cache hook must call forward_cached")
+    def forward(self, _npu: object, _input: object) -> object:
+        raise AssertionError("TeaCache hook must compose embed -> blocks -> head")
 
-    def forward_cached(
-        self,
-        _npu: object,
-        _step: object,
-        decide: Callable[[tuple[float, float] | None], bool],
-    ) -> SimpleNamespace:
-        self.decisions.append(decide(self.means))
-        if self.fail:
-            raise LookupError("native failure")
-        return SimpleNamespace(video=engine.Tensor([1.0]), audio=engine.Tensor([2.0]))
+    def embed(self) -> SimpleNamespace:
+        def _embed(device: object, _step: object) -> tuple[FakeTensor, object]:
+            self._ran_tail = False
+            return FakeTensor(torch.zeros_like(self.next_probe), on=device), object()
 
-    def reset_cache(self) -> None:
-        self.resets += 1
-        self.means = None
+        return SimpleNamespace(forward=_embed)
+
+    def blocks(self) -> list[SimpleNamespace]:
+        def _block0(device: object, _hidden: FakeTensor, _ctx: object) -> FakeTensor:
+            return FakeTensor(self.next_probe.clone(), on=device)
+
+        def _block1(device: object, hidden: FakeTensor, _ctx: object) -> FakeTensor:
+            if self.fail_tail:
+                raise LookupError("tail block failure")
+            self._ran_tail = True
+            return FakeTensor((hidden.value + self.delta).to(torch.bfloat16), on=device)
+
+        return [SimpleNamespace(forward=_block0), SimpleNamespace(forward=_block1)]
+
+    def head(self) -> SimpleNamespace:
+        def _head(device: object, hidden: FakeTensor, _ctx: object) -> SimpleNamespace:
+            self.tail_calls.append(self._ran_tail)
+            return SimpleNamespace(
+                video=FakeTensor(hidden.value.float(), on=device),
+                audio=FakeTensor(torch.tensor([[2.0]], dtype=torch.float32), on=device),
+            )
+
+        return SimpleNamespace(forward=_head)
 
 
 class MiniMaxH3DiTModel(nn.Module):

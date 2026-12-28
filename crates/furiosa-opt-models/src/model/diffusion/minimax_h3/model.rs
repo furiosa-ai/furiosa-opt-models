@@ -1,36 +1,37 @@
 //! Framework component calls sharing one H3 pipeline, prompt memo and pinned media staging.
 //!
-//! Tokenization, schedules, solver steps and media packaging belong to the framework. This
-//! adapter delegates encoding, denoising and decoding to the core. Component views must retain
-//! an `Arc<Model>` and use this same owner.
+//! Tokenization, schedules, solver steps, TeaCache, and media packaging belong to the framework.
+//! Component views retain an `Arc<Model>` and execute strictly `Tensor<device::Dram>` inputs and
+//! outputs.
 
-use super::{audio, cache, components, denoiser, layout::Layout, text, video, weights};
+use super::{audio, components, denoiser, layout, text, video, weights};
 use crate::checkpoint::View;
-use crate::model::diffusion::VideoTarget;
+use crate::model::HbmWeights;
+use crate::model::diffusion::{Input, Latent, Output};
+use crate::tensor::alias;
 use crate::work::block_on;
-use crate::{Dtype, Error, Tensor, host};
+use crate::{Dtype, Error, Tensor, device, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    embeddings::{Chips, Condition, Latent, Patch, Width},
-    packing::{Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality},
+    denoiser::DEPTH,
+    embeddings::{Chips, Condition, Latent as AudioLatent, Patch, Width},
+    packing::{
+        AUDIO_TOKENS, Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality, Plan, VIDEO_TOKENS,
+    },
+    video as video_kernel,
 };
 use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_std::prelude::*;
-use std::{
-    sync::{Arc, PoisonError},
-    thread::{self, ThreadId},
-};
-use tokio::sync::{Mutex, MutexGuard};
+use std::{fmt, sync::Arc};
+use tokio::sync::Mutex;
 
 impl weights::Prepared {
     /// Prime component entries and measure their allocations before sizing the encoder.
     /// The caller has checked `device` with [`Model::check_placement`].
     pub(crate) fn place(self, device: &mut Device) -> Result<Arc<Model>, Error> {
-        // Allocate staging before device placement so a page-lock refusal leaves no placed
-        // core behind. It remains the same storage for every component call's lifetime.
         let state = State {
             memo: None,
             video: Staging::new::<VideoRows, Patch>()?,
-            audio: Staging::new::<AudioRows, Latent>()?,
+            audio: Staging::new::<AudioRows, AudioLatent>()?,
         };
         let core = Core::from_prepared(
             self,
@@ -41,19 +42,32 @@ impl weights::Prepared {
             },
         )?;
         Ok(Arc::new(Model {
-            core,
+            core: HbmWeights::new(core),
             state: Mutex::new(state),
-            decision: Decision::default(),
         }))
+    }
+}
+
+/// Per-step conditioning and embedded timesteps shared across `Embedder`, `Layer`, and `Head`.
+pub(crate) struct StepContext {
+    state: Arc<Request>,
+    time: Arc<denoiser::TimeBuffer>,
+}
+
+impl fmt::Debug for StepContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StepContext")
+            .field("plan", &self.state.request.plan)
+            .field("time", &self.time)
+            .finish()
     }
 }
 
 /// Framework component facade retaining the complete four-chip core.
 pub(crate) struct Model {
-    core: Core,
-    // A cache reset borrows no device, so this lock orders it against the running step.
+    core: HbmWeights<Core>,
     state: Mutex<State>,
-    decision: Decision,
 }
 
 impl Model {
@@ -62,8 +76,9 @@ impl Model {
 
     pub(crate) const CHIPS: usize = Chips::SIZE;
 
-    /// The prefix this pipeline reads the tensors of any checkpoint of its architecture under; its
-    /// documents are checked once it is chosen.
+    pub(crate) const DEPTH: usize = DEPTH;
+
+    /// The prefix this pipeline reads the tensors of any checkpoint of its architecture under.
     pub(crate) fn match_checkpoint(_: View<'_>) -> Result<&'static str, Error> {
         Ok("")
     }
@@ -81,193 +96,290 @@ impl Model {
 
     /// Downloads the weights of every component into host memory.
     pub(crate) fn to_host(&self, device: &mut Device) -> Result<weights::Prepared, Error> {
-        self.core.to_host(device)
+        self.core.check()?.to_host(device)
     }
 
-    /// Runs one denoising step. With `decide`, the step retains its rows for the next one and
-    /// `decide` chooses whether to compute every block.
-    pub(crate) async fn denoise<F>(
+    /// Builds a new placed model from `updates`, aliasing every unchanged HBM leaf zero-copy.
+    pub(crate) fn replace(
         &self,
         device: &mut Device,
-        input: Input,
-        decide: Option<F>,
-    ) -> Result<Output, Error>
-    where
-        F: FnMut(Option<(f32, f32)>) -> Result<bool, Error> + Send,
-    {
-        let mut state = self.state().await?;
-        let State { memo, video, audio } = &mut *state;
-        let step = Checked::new(input)?;
-        let layout = &step.layout;
-        // Release the prior retained region BEFORE preparing its replacement. Preparation
-        // can fail or be cancelled with the memo empty; it never contains a partial entry.
+        updates: View<'_>,
+    ) -> Result<Arc<Self>, Error> {
+        let state = State {
+            memo: None,
+            video: Staging::new::<VideoRows, Patch>()?,
+            audio: Staging::new::<AudioRows, AudioLatent>()?,
+        };
+        let core = self.core.replace(|core| {
+            let delta = core.parse_delta(updates)?;
+            core.replace(device, &delta)
+        })?;
+        Ok(Arc::new(Self {
+            core,
+            state: Mutex::new(state),
+        }))
+    }
+
+    /// Overwrites this placed model's weights in place, refusing shared or torn weights.
+    pub(crate) fn overwrite(
+        &mut self,
+        device: &mut Device,
+        updates: View<'_>,
+    ) -> Result<(), Error> {
+        self.core.check_exclusive()?;
+        let delta = self.core.check()?.parse_delta(updates)?;
+        self.core.overwrite(|core| core.overwrite(device, &delta))?;
+        self.state.get_mut().memo = None;
+        Ok(())
+    }
+
+    /// Runs one complete denoising step over device tensors.
+    pub(crate) async fn denoise(
+        &self,
+        device: &mut Device,
+        input: &Input,
+    ) -> Result<Output, Error> {
+        let core = self.core.check()?;
+        let mut state = self.state.lock().await;
+        let (request, sample) = Self::prepare_step(core, &mut state, device, input).await?;
+        let plan = request.request.plan;
+        let rows = core
+            .denoiser()
+            .forward(core.denoiser_weights(), device, request, sample)
+            .await?;
+        Self::finish_velocities(device, &mut state, plan, rows).await
+    }
+
+    /// Runs the embedding stage over device tensors, returning joint hidden rows and step context.
+    pub(crate) async fn embed(
+        &self,
+        device: &mut Device,
+        input: &Input,
+    ) -> Result<(Tensor, Arc<StepContext>), Error> {
+        let core = self.core.check()?;
+        let mut state = self.state.lock().await;
+        let (request, sample) = Self::prepare_step(core, &mut state, device, input).await?;
+        let (hidden, time) = core
+            .denoiser()
+            .embed(
+                core.denoiser_weights(),
+                device,
+                Arc::clone(&request),
+                sample,
+            )
+            .await?;
+        let tensor = Tensor::from_hbm(hidden, vec![Chips::SIZE, JointRows::SIZE, Width::SIZE])?;
+        Ok((
+            tensor,
+            Arc::new(StepContext {
+                state: request,
+                time,
+            }),
+        ))
+    }
+
+    /// Runs one transformer block over sharded hidden rows and step context.
+    pub(crate) async fn block(
+        &self,
+        device: &mut Device,
+        index: usize,
+        hidden: &Tensor,
+        context: &StepContext,
+    ) -> Result<Tensor, Error> {
+        let core = self.core.check()?;
+        let input = checked_hidden(hidden)?;
+        let output = core
+            .denoiser()
+            .block(
+                core.denoiser_weights(),
+                device,
+                index,
+                Arc::clone(&context.state),
+                Arc::clone(&context.time),
+                input,
+            )
+            .await?;
+        Tensor::from_hbm(output, vec![Chips::SIZE, JointRows::SIZE, Width::SIZE])
+    }
+
+    /// Runs the final velocity heads over sharded hidden rows and step context.
+    pub(crate) async fn head(
+        &self,
+        device: &mut Device,
+        hidden: &Tensor,
+        context: &StepContext,
+    ) -> Result<Output, Error> {
+        let core = self.core.check()?;
+        let input = checked_hidden(hidden)?;
+        let mut state = self.state.lock().await;
+        let plan = context.state.request.plan;
+        let rows = core
+            .denoiser()
+            .head(
+                core.denoiser_weights(),
+                device,
+                Arc::clone(&context.state),
+                Arc::clone(&context.time),
+                input,
+            )
+            .await?;
+        Self::finish_velocities(device, &mut state, plan, rows).await
+    }
+
+    /// Encodes 1D I32 device token IDs `[tokens]` into `[tokens, Condition::SIZE]` BF16 on device.
+    pub(crate) async fn encode(
+        &self,
+        device: &mut Device,
+        tokens: &Tensor,
+    ) -> Result<Tensor, Error> {
+        let core = self.core.check()?;
+        if !tokens.is_replicated() {
+            return Err(invalid("tokens must be replicated across chips"));
+        }
+        let count = match (tokens.dtype(), tokens.shape()) {
+            (Dtype::I32, &[count]) => count,
+            (dtype, shape) => {
+                return Err(invalid(format!(
+                    "tokens must be I32 [tokens], not {dtype} {shape:?}"
+                )));
+            }
+        };
+        if !(1..=DEFAULT_MAX_TEXT).contains(&count) {
+            return Err(invalid(format!(
+                "token count {count} must be in 1..={DEFAULT_MAX_TEXT}"
+            )));
+        }
+        let host = tokens
+            .to_host(device)
+            .await
+            .map_err(Error::device("text encoder"))?;
+        let ids: Vec<i32> = bytemuck::pod_collect_to_vec(host.bytes()?);
+        core.encode(device, &ids).await
+    }
+
+    /// Decodes FP32 `[1, 24, 37, 48, 84]` device latents into `[1, 3, 124, 768, 1344]` FP32 on
+    /// device.
+    pub(crate) async fn decode_video(
+        &self,
+        device: &mut Device,
+        latents: &Tensor,
+    ) -> Result<Tensor, Error> {
+        let core = self.core.check()?;
+        if !latents.is_replicated()
+            || latents.dtype() != Dtype::F32
+            || latents.shape() != video_kernel::tiling::LATENT_SHAPE
+        {
+            return Err(invalid(
+                "video decoding requires float32 [1,24,37,48,84] latents",
+            ));
+        }
+        let host = latents
+            .to_host(device)
+            .await
+            .map_err(Error::device("video decoder"))?;
+        let input = video::Input::new(&host)?;
+        let shape = input.output_shape();
+        let frames = core.video().decode(device, input).await?;
+        upload_replicated(device, frames, &shape, Dtype::F32, "video decoder")
+    }
+
+    /// Decodes FP32 `[2, 32, 207]` device latents into `[2, 1, 165600]` FP32 waveform on device.
+    pub(crate) async fn decode_audio(
+        &self,
+        device: &mut Device,
+        latents: &Tensor,
+    ) -> Result<Tensor, Error> {
+        let core = self.core.check()?;
+        if !latents.is_replicated()
+            || latents.dtype() != Dtype::F32
+            || latents.shape() != audio::INPUT_SHAPE
+        {
+            return Err(invalid(
+                "audio decode requires contiguous float32 [2,32,207]",
+            ));
+        }
+        let host = latents
+            .to_host(device)
+            .await
+            .map_err(Error::device("audio decoder"))?;
+        let latents = audio::Latents::new(&host)?;
+        let samples = core.audio().decode(device, latents).await?;
+        let host = host_tensor(f32::to_buf(&samples), &audio::OUTPUT_SHAPE, Dtype::F32)?;
+        host.to_device(device)
+            .await
+            .map_err(Error::device("audio decoder"))
+    }
+
+    async fn prepare_step(
+        core: &Core,
+        state: &mut State,
+        device: &mut Device,
+        input: &Input,
+    ) -> Result<(Arc<Request>, denoiser::Sample<AudioRows, VideoRows>), Error> {
+        let step = Checked::new(device, input).await?;
+        let State { memo, video, audio } = state;
         let current = match memo.take().filter(|memo| memo.key == step.key) {
             Some(current) => current,
             None => Memo {
-                request: self
-                    .core
-                    .prepare(device, layout.plan(), &step.positions, &step.prompt)
+                request: core
+                    .prepare(device, step.plan, &step.positions, &input.condition)
                     .await?,
                 key: step.key,
-                cache: None,
             },
         };
         let memo = memo.insert(current);
-        video.split::<VideoRows>(layout, &step.video, Modality::Video, Patch::SIZE)?;
-        audio.split::<AudioRows>(layout, &step.audio, Modality::Audio, Latent::SIZE)?;
+        video.split::<VideoRows>(step.plan, &step.video, Modality::Video, Patch::SIZE)?;
+        audio.split::<AudioRows>(step.plan, &step.audio, Modality::Audio, AudioLatent::SIZE)?;
         let sample = denoiser::Sample {
             times: upload_times(device, step.times)?,
             video: video.upload::<VideoRows, Patch>(device)?,
-            audio: audio.upload::<AudioRows, Latent>(device)?,
+            audio: audio.upload::<AudioRows, AudioLatent>(device)?,
         };
-        let request = Arc::clone(&memo.request);
-        // Once numerical cache work begins, only a completed step publishes its replacement.
-        let previous = memo.cache.take();
-        let (rows, cache) = match decide {
-            Some(mut decide) => {
-                let elements = layout.sequence() * Width::SIZE;
-                let (rows, cache) = self
-                    .core
-                    .denoiser()
-                    .forward_cached(device, request, previous, sample, |statistics| {
-                        self.decision
-                            .call(|| decide(statistics.map(|s| s.means(elements))))
-                    })
-                    .await?;
-                (rows, Some(cache))
-            }
-            None => {
-                drop(previous);
-                let rows = self
-                    .core
-                    .denoiser()
-                    .forward(device, request, sample)
-                    .await?;
-                (rows, None)
-            }
-        };
+        Ok((Arc::clone(&memo.request), sample))
+    }
+
+    async fn finish_velocities(
+        device: &mut Device,
+        state: &mut State,
+        plan: Plan,
+        rows: Vec<HbmBuffer>,
+    ) -> Result<Output, Error> {
         let [video_rows, audio_rows]: [HbmBuffer; 2] = rows.try_into().map_err(|_| {
             Error::Internal("H3 heads returned an invalid media output count".into())
         })?;
-        video.download(
+        state.video.download(
             device,
             denoiser::Video::<VideoRows>::try_from(video_rows)
                 .map_err(Error::device("pipeline"))?,
         )?;
-        audio.download(
+        state.audio.download(
             device,
             denoiser::Audio::<AudioRows>::try_from(audio_rows)
                 .map_err(Error::device("pipeline"))?,
         )?;
-        let video = layout.gather::<VideoRows>(
-            video.values()?,
-            Modality::Video,
-            Patch::SIZE,
-            &step.video_mask,
-        )?;
-        let audio = layout.gather::<AudioRows>(
-            audio.values()?,
+        let video =
+            layout::gather::<VideoRows>(plan, state.video.values()?, Modality::Video, Patch::SIZE)?;
+        let audio = layout::gather::<AudioRows>(
+            plan,
+            state.audio.values()?,
             Modality::Audio,
-            Latent::SIZE,
-            &step.audio_mask,
+            AudioLatent::SIZE,
         )?;
-        let output = Output {
-            video: host_tensor(
-                f32::to_buf(&video),
-                &[layout.selected_video().len(), Patch::SIZE],
-                Dtype::F32,
-            )?,
-            audio: host_tensor(
-                f32::to_buf(&audio),
-                &[layout.rows(Modality::Audio).len(), Latent::SIZE],
-                Dtype::F32,
-            )?,
-        };
-        memo.cache = cache;
-        Ok(output)
-    }
-
-    /// Encodes formatted token IDs, first releasing the retained cache rows.
-    pub(crate) async fn encode(
-        &self,
-        device: &mut Device,
-        tokens: &[i32],
-    ) -> Result<Tensor<host::Dram>, Error> {
-        self.reset_cache().await?;
-        let rows = self.core.encode(device, tokens).await?;
-        host_tensor(rows, &[tokens.len(), Condition::SIZE], Dtype::Bf16)
-    }
-
-    /// Shape and frame-count refusals precede the first group's upload.
-    pub(crate) async fn decode_video(
-        &self,
-        device: &mut Device,
-        latents: &Tensor<host::Dram>,
-        target: VideoTarget,
-    ) -> Result<Tensor<host::Dram>, Error> {
-        let input = video::Input::new(latents, target)?;
-        let shape = input.output_shape();
-        let frames = self.core.video().decode(device, input).await?;
-        host_tensor(frames, &shape, Dtype::F32)
-    }
-
-    /// Checks waveform latents before any upload or decoder launch.
-    pub(crate) async fn decode_audio(
-        &self,
-        device: &mut Device,
-        latents: &Tensor<host::Dram>,
-    ) -> Result<Tensor<host::Dram>, Error> {
-        let latents = audio::Latents::new(latents)?;
-        let samples = self.core.audio().decode(device, latents).await?;
-        host_tensor(f32::to_buf(&samples), &audio::OUTPUT_SHAPE, Dtype::F32)
-    }
-
-    /// Release retained cache rows at a new generation boundary, keeping prepared prompt data.
-    pub(crate) async fn reset_cache(&self) -> Result<(), Error> {
-        let mut state = self.state().await?;
-        if let Some(memo) = &mut state.memo {
-            memo.cache = None;
-        }
-        Ok(())
-    }
-
-    /// Other threads queue normally; the synchronous policy must not wait on its own call.
-    async fn state(&self) -> Result<MutexGuard<'_, State>, Error> {
-        self.decision.check()?;
-        Ok(self.state.lock().await)
-    }
-}
-
-/// The policy runs synchronously while `Model::state` is held. Keep its thread separately
-/// so checking reentry never waits for that state. A caller on another thread still queues on
-/// the ordinary async mutex. Clear the owner on success, error or unwind.
-#[derive(Default)]
-struct Decision {
-    owner: std::sync::Mutex<Option<ThreadId>>,
-}
-
-impl Decision {
-    fn check(&self) -> Result<(), Error> {
-        if *self.owner.lock().unwrap_or_else(PoisonError::into_inner)
-            == Some(thread::current().id())
-        {
-            return Err(Error::Internal(
-                "H3 component calls cannot reenter the same pipeline from its TeaCache decision callback".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn call<T>(&self, decide: impl FnOnce() -> T) -> T {
-        struct Clear<'a>(&'a std::sync::Mutex<Option<ThreadId>>);
-        impl Drop for Clear<'_> {
-            fn drop(&mut self) {
-                *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            }
-        }
-        *self.owner.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread::current().id());
-        let _clear = Clear(&self.owner);
-        decide()
+        let video = upload_replicated(
+            device,
+            f32::to_buf(&video),
+            &[VIDEO_TOKENS, Patch::SIZE],
+            Dtype::F32,
+            "pipeline",
+        )?;
+        let audio = upload_replicated(
+            device,
+            f32::to_buf(&audio),
+            &[AUDIO_TOKENS, AudioLatent::SIZE],
+            Dtype::F32,
+            "pipeline",
+        )?;
+        Ok(Output::AudioVideo { video, audio })
     }
 }
 
@@ -280,54 +392,15 @@ struct State {
 struct Memo {
     key: Key,
     request: Arc<Request>,
-    cache: Option<Arc<cache::Retained<JointRows>>>,
 }
 
-/// Prompt equality compares BF16 bits, including NaNs. Finite positions use FP64 value
-/// equality, including +0 == -0; padding positions participate in the key.
-/// The validated prompt length determines canonical modality rows, so need no second copy.
+/// Prompt equality compares BF16 bits, including NaNs. Finite positions use FP64 value equality.
 #[derive(PartialEq)]
 struct Key {
     prompt: Vec<u16>,
     positions: Vec<[f64; 3]>,
 }
 
-/// Host operands of one denoising step, whose times and masks already express the operation asked
-/// for. The pipeline checks each field against its compiled geometry before it uploads any.
-#[derive(Clone, Debug)]
-pub struct Input {
-    /// BF16 `[tokens, width]`, one row for each valid text token.
-    pub prompt: Tensor<host::Dram>,
-    /// FP32 `[sequence, patch]`, a row for each row of the packed sequence.
-    pub video: Tensor<host::Dram>,
-    /// FP32 `[sequence, latent]`, a row for each row of the packed sequence.
-    pub audio: Tensor<host::Dram>,
-    /// FP64 `[sequence, 3]`, the coordinates of each row of the packed sequence.
-    pub positions: Tensor<host::Dram>,
-    /// The effective timesteps of the video, then of the audio.
-    pub times: [f32; 2],
-    /// The sequence rows that hold the text, the audio and the video.
-    pub text_rows: Vec<usize>,
-    pub audio_rows: Vec<usize>,
-    pub video_rows: Vec<usize>,
-    /// The video rows whose velocities the step returns, in order.
-    pub selected_video: Vec<usize>,
-    /// The packed `[0, live rows, sequence]`.
-    pub bounds: Vec<usize>,
-    /// Whether each selected video row, and each audio row, takes its velocity or stays zero.
-    pub video_mask: Vec<bool>,
-    pub audio_mask: Vec<bool>,
-}
-
-/// Completed FP32 velocities `[rows, width]` in exactly the framework's selected order.
-#[derive(Clone, Debug)]
-pub struct Output {
-    pub video: Tensor<host::Dram>,
-    pub audio: Tensor<host::Dram>,
-}
-
-// One compiled profile; runtime valid counts and geometry still belong to the generic core.
-// The core's checked constructor verifies these allocations against the maximum packing plan.
 type JointRows = Rows<{ DEFAULT_GATHER_ROWS }>;
 type KeySpans = Rows<20>;
 type TextRows = Rows<512>;
@@ -343,81 +416,125 @@ type Core = components::Components<
 >;
 type Request = denoiser::State<JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
 
-/// All host contracts are checked before preparation can upload even the prompt. The core
-/// checks FP32 rotary phases with the checkpoint's theta before its first transfer as well.
 struct Checked {
-    layout: Layout,
+    plan: Plan,
     times: [f32; 2],
-    prompt: Vec<bf16>,
     positions: Vec<[f64; 3]>,
     video: Vec<f32>,
     audio: Vec<f32>,
-    video_mask: Vec<bool>,
-    audio_mask: Vec<bool>,
     key: Key,
 }
 
 impl Checked {
-    fn new(input: Input) -> Result<Self, Error> {
-        let sequence = rows(&input.video, "video", Dtype::F32, Patch::SIZE)?;
-        if rows(&input.audio, "audio", Dtype::F32, Latent::SIZE)? != sequence
-            || rows(&input.positions, "positions", Dtype::F64, 3)? != sequence
-        {
-            return Err(invalid(
-                "video, audio and positions must cover one upstream sequence",
-            ));
+    fn validate_shapes(input: &Input) -> Result<(Plan, &Tensor, &Tensor, &Tensor), Error> {
+        check_replicated(&input.time, "time")?;
+        if input.time.dtype() != Dtype::F32 || input.time.shape() != [2] {
+            return Err(invalid(format!(
+                "time must be F32 [2], not {} {:?}",
+                input.time.dtype(),
+                input.time.shape()
+            )));
         }
-        let layout = Layout::parse(
-            Capacity::default(),
-            (
-                input.text_rows,
-                input.audio_rows,
-                input.video_rows,
-                input.selected_video,
-            ),
-            &input.bounds,
-            sequence,
-        )?;
-        if rows(&input.prompt, "prompt", Dtype::Bf16, Condition::SIZE)?
-            != layout.plan().text_tokens()
-        {
-            return Err(invalid("prompt must contain one row per valid text token"));
+        check_replicated(&input.condition, "condition")?;
+        let tokens = rows(&input.condition, "condition", Dtype::Bf16, Condition::SIZE)?;
+        let plan = Capacity::default().plan(tokens)?;
+        let Latent::AudioVideo {
+            video,
+            audio,
+            position,
+        } = &input.latent
+        else {
+            return Err(Error::Unsupported {
+                name: "latent".into(),
+                reason: "H3 denoiser requires AudioVideo latents".into(),
+            });
+        };
+        check_replicated(video, "video")?;
+        check_replicated(audio, "audio")?;
+        check_replicated(position, "position")?;
+        if rows(video, "video", Dtype::F32, Patch::SIZE)? != VIDEO_TOKENS {
+            return Err(invalid(format!(
+                "video must be F32 [{VIDEO_TOKENS}, {}], not {} {:?}",
+                Patch::SIZE,
+                video.dtype(),
+                video.shape()
+            )));
         }
-        if input.times.iter().any(|time| !time.is_finite()) {
+        if rows(audio, "audio", Dtype::F32, AudioLatent::SIZE)? != AUDIO_TOKENS {
+            return Err(invalid(format!(
+                "audio must be F32 [{AUDIO_TOKENS}, {}], not {} {:?}",
+                AudioLatent::SIZE,
+                audio.dtype(),
+                audio.shape()
+            )));
+        }
+        if rows(position, "position", Dtype::F64, 3)? != plan.key_count() {
+            return Err(invalid(format!(
+                "position must be F64 [{}, 3], not {} {:?}",
+                plan.key_count(),
+                position.dtype(),
+                position.shape()
+            )));
+        }
+        Ok((plan, video, audio, position))
+    }
+
+    async fn new(device: &mut Device, input: &Input) -> Result<Self, Error> {
+        let (plan, video, audio, position) = Self::validate_shapes(input)?;
+        let time_host = input
+            .time
+            .to_host(device)
+            .await
+            .map_err(Error::device("pipeline"))?;
+        let times: Vec<f32> = bytemuck::pod_collect_to_vec(time_host.bytes()?);
+        let times: [f32; 2] = times
+            .try_into()
+            .expect("validated [2] F32 time tensor holds two values");
+        if times.iter().any(|time| !time.is_finite()) {
             return Err(invalid("video and audio timesteps must be finite FP32"));
         }
-        if input.video_mask.len() != layout.selected_video().len()
-            || input.audio_mask.len() != layout.rows(Modality::Audio).len()
-        {
-            return Err(invalid(
-                "effective update masks must cover exactly the selected media rows",
-            ));
-        }
+        let cond_host = input
+            .condition
+            .to_host(device)
+            .await
+            .map_err(Error::device("pipeline"))?;
+        let pos_host = position
+            .to_host(device)
+            .await
+            .map_err(Error::device("pipeline"))?;
+        let raw_positions: Vec<[f64; 3]> = bytemuck::pod_collect_to_vec(pos_host.bytes()?);
+        let positions = layout::positions(plan, &raw_positions)?;
+        let video_host = video
+            .to_host(device)
+            .await
+            .map_err(Error::device("pipeline"))?;
+        let audio_host = audio
+            .to_host(device)
+            .await
+            .map_err(Error::device("pipeline"))?;
         let key = Key {
-            prompt: bytemuck::pod_collect_to_vec(input.prompt.bytes()?),
-            positions: bytemuck::pod_collect_to_vec(input.positions.bytes()?),
+            prompt: bytemuck::pod_collect_to_vec(cond_host.bytes()?),
+            positions: raw_positions,
         };
         Ok(Self {
-            times: input.times,
-            prompt: key.prompt.iter().copied().map(bf16::from_bits).collect(),
-            positions: layout.positions(&key.positions)?,
-            video: bytemuck::pod_collect_to_vec(input.video.bytes()?),
-            audio: bytemuck::pod_collect_to_vec(input.audio.bytes()?),
-            video_mask: input.video_mask,
-            audio_mask: input.audio_mask,
-            layout,
+            plan,
+            times,
+            positions,
+            video: bytemuck::pod_collect_to_vec(video_host.bytes()?),
+            audio: bytemuck::pod_collect_to_vec(audio_host.bytes()?),
             key,
         })
     }
 }
 
-/// The rows of `tensor`, refused unless it is `dtype` `[rows, width]`.
-fn rows(
-    tensor: &Tensor<host::Dram>,
-    name: &str,
-    dtype: Dtype,
-    width: usize,
-) -> Result<usize, Error> {
+fn check_replicated(tensor: &Tensor, name: &str) -> Result<(), Error> {
+    if !tensor.is_replicated() {
+        return Err(invalid(format!("{name} must be replicated across chips")));
+    }
+    Ok(())
+}
+
+fn rows(tensor: &Tensor, name: &str, dtype: Dtype, width: usize) -> Result<usize, Error> {
     match tensor.shape() {
         &[rows, held] if held == width && tensor.dtype() == dtype => Ok(rows),
         shape => Err(invalid(format!(
@@ -427,11 +544,48 @@ fn rows(
     }
 }
 
-/// One modality's fixed, page-locked four-part input and output storage. No full media image is
-/// allocated or copied through a temporary pageable buffer on each step.
+fn checked_hidden(hidden: &Tensor) -> Result<denoiser::Hidden<JointRows>, Error> {
+    let expected = [Chips::SIZE, JointRows::SIZE, Width::SIZE];
+    if hidden.dtype() != Dtype::Bf16 || hidden.shape() != expected {
+        return Err(invalid(format!(
+            "hidden must be BF16 {expected:?}, not {} {:?}",
+            hidden.dtype(),
+            hidden.shape()
+        )));
+    }
+    let want = (<Chips>::to_value(), <m![JointRows, Width]>::to_value());
+    let (chip, element) = hidden.mapping();
+    if *chip != want.0 || *element != want.1 {
+        return Err(invalid(format!(
+            "hidden mapping ({chip}, {element}) does not match ({}, {})",
+            want.0, want.1
+        )));
+    }
+    alias(hidden.buffer(), ..).map_err(Error::from)
+}
+
+/// Uploads `bytes` to every chip of `device` without repeating the host buffer across chips.
+fn upload_replicated(
+    device: &mut Device,
+    bytes: Vec<u8>,
+    shape: &[usize],
+    dtype: Dtype,
+    path: &'static str,
+) -> Result<Tensor<device::Dram>, Error> {
+    let host = HostBuffer::from_vec(bytes);
+    let mut target = HbmBuffer::alloc(device, host.len()).map_err(Error::device(path))?;
+    for chip in 0..usize::from(device.topology().chips) {
+        let source = host.slice(..).map_err(Error::device(path))?;
+        let slice = target.slice_mut(chip, ..).map_err(Error::device(path))?;
+        block_on(device.pdma.to_hbm([(source, slice)]).into_future())
+            .map_err(Error::device(path))?;
+    }
+    Tensor::<device::Dram>::new(device, target, shape.to_vec(), dtype)
+}
+
+/// One modality's fixed, page-locked four-part input and output storage.
 struct Staging {
     rows: HostBuffer,
-    // Failed reads discard their potentially poisoned target; a later call pins a replacement.
     velocities: Option<HostBuffer>,
 }
 
@@ -445,22 +599,20 @@ impl Staging {
 
     fn split<R: AxisName>(
         &mut self,
-        layout: &Layout,
+        plan: Plan,
         source: &[f32],
         modality: Modality,
         width: usize,
     ) -> Result<(), Error> {
         let target = bytemuck::try_cast_slice_mut::<u8, f32>(&mut self.rows)
             .map_err(|error| Error::Internal(format!("pinned FP32 staging: {error:?}")))?;
-        layout.split_into::<R>(source, modality, width, target)
+        layout::split_into::<R>(plan, source, modality, width, target)
     }
 
     fn upload<R: AxisName, W: AxisName>(
         &self,
         device: &mut Device,
     ) -> Result<HbmTensor<f32, Chips, m![R, W]>, Error> {
-        // Allocate the device target before copying from the reusable pinned host rows.
-        // DMA completes synchronously with both source and target owners still alive.
         let mut target = HbmTensor::<f32, Chips, m![R, W]>::alloc(device)
             .map_err(Error::device("pipeline"))?
             .into_buffer();
@@ -513,8 +665,6 @@ fn pinned<R: AxisName, W: AxisName>() -> Result<HostBuffer, Error> {
 }
 
 fn upload_times(device: &mut Device, times: [f32; 2]) -> Result<denoiser::Times, Error> {
-    // In the [64,8] time table, video and audio occupy column zero of rows 0 and 1.
-    // All other cells are zero.
     let mut values = vec![0.0_f32; 64 * 8];
     values[0] = times[0];
     values[8] = times[1];
@@ -529,94 +679,10 @@ fn upload_times(device: &mut Device, times: [f32; 2]) -> Result<denoiser::Times,
     Ok(target)
 }
 
-/// The host tensor that takes little-endian `bytes` without a copy.
 fn host_tensor(bytes: Vec<u8>, shape: &[usize], dtype: Dtype) -> Result<Tensor<host::Dram>, Error> {
     Tensor::<host::Dram>::new(HostBuffer::from_vec(bytes), shape.to_vec(), dtype)
 }
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidInput(message.into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{AUDIO_TOKENS, VIDEO_TOKENS};
-
-    /// A step's tensors are refused unless each has its dtype and width and all agree on the
-    /// sequence; the canonical ones pass with the caller's values.
-    #[test]
-    fn checks_step_tensors() {
-        let tensor = |shape: [usize; 2], dtype: Dtype| {
-            let bytes = vec![0; shape.into_iter().product::<usize>() * dtype.size()];
-            host_tensor(bytes, &shape, dtype).unwrap()
-        };
-        let audio = 2..2 + AUDIO_TOKENS;
-        let video = audio.end..audio.end + VIDEO_TOKENS;
-        let sequence = video.end;
-        let valid = Input {
-            prompt: tensor([2, Condition::SIZE], Dtype::Bf16),
-            video: host_tensor(
-                f32::to_buf(&vec![0.5_f32; sequence * Patch::SIZE]),
-                &[sequence, Patch::SIZE],
-                Dtype::F32,
-            )
-            .unwrap(),
-            audio: tensor([sequence, Latent::SIZE], Dtype::F32),
-            positions: tensor([sequence, 3], Dtype::F64),
-            times: [0.25, 0.75],
-            text_rows: vec![0, 1],
-            audio_rows: audio.collect(),
-            selected_video: vec![video.start],
-            video_rows: video.collect(),
-            bounds: vec![0, sequence, sequence],
-            video_mask: vec![true],
-            audio_mask: vec![true; AUDIO_TOKENS],
-        };
-        let step = Checked::new(valid.clone()).unwrap();
-        assert_eq!(step.layout.sequence(), sequence);
-        assert_eq!(step.prompt.len(), 2 * Condition::SIZE);
-        assert_eq!(step.video, vec![0.5_f32; sequence * Patch::SIZE]);
-        for refused in [
-            Input {
-                prompt: tensor([2, Condition::SIZE], Dtype::F16),
-                ..valid.clone()
-            },
-            Input {
-                prompt: tensor([3, Condition::SIZE], Dtype::Bf16),
-                ..valid.clone()
-            },
-            Input {
-                video: tensor([Patch::SIZE, sequence], Dtype::F32),
-                ..valid.clone()
-            },
-            Input {
-                audio: tensor([sequence - 1, Latent::SIZE], Dtype::F32),
-                ..valid.clone()
-            },
-            Input {
-                positions: tensor([sequence, 3], Dtype::I64),
-                ..valid.clone()
-            },
-            Input {
-                positions: tensor([sequence + 1, 3], Dtype::F64),
-                ..valid.clone()
-            },
-        ] {
-            assert!(matches!(Checked::new(refused), Err(Error::InvalidInput(_))));
-        }
-    }
-
-    /// A decision callback cannot reenter its own pipeline; other threads and later calls can.
-    #[test]
-    fn refuses_reentry_during_decision() {
-        let decision = Decision::default();
-        decision.call(|| {
-            assert!(decision.check().is_err());
-            thread::scope(|scope| {
-                scope.spawn(|| assert!(decision.check().is_ok()));
-            });
-        });
-        assert!(decision.check().is_ok());
-    }
 }

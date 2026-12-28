@@ -13,8 +13,7 @@
 //! - The first three share one engine and differ in what a call returns: hidden values, token IDs
 //!   or scores. Each refuses a checkpoint of another.
 //! - `to_device` loads a root's weights onto a device and returns a root whose `forward` calls
-//!   launch compiled device work and return once the runtime accepted it. A component of a
-//!   [`Diffusion`] pipeline instead returns finished values in host memory.
+//!   run compiled device work over [`device::Dram`] tensors.
 //! - A [`Tensor`]'s `to_device`, and its `to_host` from a device, return [`Prepared`] work:
 //!   `.await` runs it, `.submit()` starts it and returns [`Submitted`], and
 //!   [`output`](PreparedExt::output) writes it into an existing tensor.

@@ -37,7 +37,7 @@ It is the same before the weights load, so a caller can allocate a large contigu
 No model or tensor keeps its `Device`: every call and transfer takes the device, and the caller keeps it for as long as anything lies on it.
 Dropping `model` frees its device memory while `stored` stays reusable for later loads.
 
-All six roots (`CausalLM`, `Decoder`, `Classifier`, `Vision`, `Audio` and `Diffusion`) share a constructor over a checkpoint and options, `spec`, `to_host` and `to_device`.
+All six roots (`CausalLM`, `Decoder`, `Classifier`, `Vision`, `Audio` and `Diffusion`) share a constructor over a checkpoint and options, `spec`, `to_host`, `to_device`, `replace` and `overwrite`.
 
 ## Run a prompt
 

@@ -125,9 +125,9 @@ Batch planning and root wiring belong here too.
 - **Cache:** one `Cache` stores the layers of one `cache::Spec`: paged blocks of keys and values, or recurrent states. A hybrid model lists several specs, and a call takes one cache for each.
   A cache allocates its layers or shares tensors the framework owns (`from_layers`), and exposes them for offload and RDMA. Physical lane packing stays private.
 - **Media and diffusion:** `Vision` and `Audio` validate domain inputs (`Image`, `Clip`) into hidden rows.
-  `Diffusion` validates, stages, and places a multi-component pipeline whose component views retain the shared owner.
-  A component's `forward` takes the device and `host::Dram` tensors and returns finished `host::Dram` tensors: a denoiser a `StepInput` for a `StepOutput`, and a video decoder latents and a `VideoTarget`.
-  The plugin turns its framework's own call metadata into these types before the call.
+  `Diffusion` validates, stages, updates (`replace`, `overwrite`), and places a multi-component pipeline whose component views retain the shared owner.
+  Every component's `forward` takes the device and `device::Dram` tensors and returns `device::Dram` tensors: a stateless `Denoiser` maps `Input` (`time`, `condition`, `Latent`) to `Output` and exposes `embed`, `blocks`, and `head` views; `Text` embeds device token IDs; and `Vae` decodes video or audio latents.
+  The plugin adapts framework metadata, solver steps, and caching hooks over these primitives.
 
 #### Python surface
 

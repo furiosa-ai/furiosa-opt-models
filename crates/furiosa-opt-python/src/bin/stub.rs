@@ -14,7 +14,14 @@ use pyo3_stub_gen::type_info::ParameterKind;
 use std::{env, fs, io, path::Path, process::Command};
 
 /// The model roots whose weights `replace` and `overwrite` update.
-const ROOTS: [&str; 5] = ["Audio", "CausalLM", "Classifier", "Decoder", "Vision"];
+const ROOTS: [&str; 6] = [
+    "Audio",
+    "CausalLM",
+    "Classifier",
+    "Decoder",
+    "Diffusion",
+    "Vision",
+];
 
 const UPDATES: &str = "dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]]";
 
@@ -137,7 +144,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
             );
         }
         if name == "engine.diffusion" {
-            text = declare_memory(text, "AudioVae", "engine.device.Dram");
+            text = declare_memory(text, "Denoiser", "engine.device.Dram");
         }
         let path = directory.join(file);
         fs::create_dir_all(path.parent().expect("a stub lies in the package"))?;
@@ -279,7 +286,7 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
         receivers.push(Receivers::new("Tensor", method, overloads));
     }
 
-    for name in ROOTS.into_iter().chain(["Adapter", "Diffusion"]) {
+    for name in ROOTS.into_iter().chain(["Adapter"]) {
         let root = class(module, name);
         parametrize(root);
         let to_host = method(root, "to_host").clone();
@@ -308,8 +315,10 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
             overload(root, [staged, loaded]);
             receivers.push(Receivers::new(name, update, &[&[HOST], &[DEVICE]]));
         }
-        for call in ["forward", "__call__"] {
-            receivers.push(Receivers::new(name, call, &[&[DEVICE]]));
+        if name != "Diffusion" {
+            for call in ["forward", "__call__"] {
+                receivers.push(Receivers::new(name, call, &[&[DEVICE]]));
+            }
         }
     }
     receivers
@@ -318,13 +327,9 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
 /// Types the components of a diffusion pipeline by the memory its weights lie in.
 fn type_components(module: &mut Module) -> Vec<Receivers> {
     let mut receivers = Vec::new();
-    for name in ["AudioVae", "Denoiser", "Text", "VideoVae"] {
+    for name in ["Denoiser", "Embedder", "Head", "Layer", "Text", "Vae"] {
         parametrize(class(module, name));
-        let cached: &[&str] = match name {
-            "Denoiser" => &["forward_cached", "reset_cache"],
-            _ => &[],
-        };
-        for &method in ["forward", "__call__"].iter().chain(cached) {
+        for method in ["forward", "__call__"] {
             receivers.push(Receivers::new(name, method, &[&["engine.device.Dram"]]));
         }
     }

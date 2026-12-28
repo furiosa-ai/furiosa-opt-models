@@ -211,22 +211,38 @@ def test_downloads_weights_from_the_preflight_snapshot(
     assert config.model == "test-org/checkpoint" and config.revision == revision
 
 
-def test_text_encoder_refuses_media() -> None:
-    """The engine's text encoder takes token IDs alone, so a prompt's images are never dropped."""
+def test_text_encoder_refuses_media(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine's text encoder takes device token IDs alone, so images are never dropped."""
     import torch
     from torch import nn
 
     import furiosa_opt_models as engine
     from furiosa_opt_vllm.omni.components import TextEncoderAdapter
 
+    device = object()
     rows = torch.tensor([[1.5, -2.0]], dtype=torch.bfloat16)
 
-    class Component:
-        def forward(self, _npu: object, tokens: list[int]) -> engine.Tensor[engine.host.Dram]:
-            assert tokens == [3, 4]
-            return engine.Tensor.from_dlpack(rows)
+    class FakeTensor:
+        def __init__(self, value: torch.Tensor, *, on: object | None = None) -> None:
+            self.value = value
+            self.on = on
 
-    encoder = TextEncoderAdapter(Component(), nn.Identity(), object())
+        def to_device(self, target: object) -> "FakeTensor":
+            return FakeTensor(self.value.clone(), on=target)
+
+        def to_host(self, target: object) -> engine.Tensor[engine.host.Dram]:
+            assert self.on is target
+            return engine.Tensor.from_dlpack(self.value)
+
+    monkeypatch.setattr(engine.Tensor, "from_dlpack", staticmethod(FakeTensor))
+
+    class Component:
+        def forward(self, npu: object, tokens: FakeTensor) -> FakeTensor:
+            assert npu is device and tokens.on is device
+            assert tokens.value.dtype == torch.int32 and tokens.value.tolist() == [3, 4]
+            return FakeTensor(rows, on=npu)
+
+    encoder = TextEncoderAdapter(Component(), nn.Identity(), device)
     ids = torch.tensor([3, 4])
     encoded = encoder.encode_ids(ids, pixel_values=None)
     assert isinstance(encoded, torch.Tensor) and torch.equal(encoded, rows)
@@ -301,12 +317,24 @@ def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.Monkey
 
     device = object()
 
+    class FakeTensor:
+        def __init__(self, value: torch.Tensor, *, on: object | None = None) -> None:
+            self.value = value
+            self.on = on
+
+        def to_device(self, target: object) -> "FakeTensor":
+            return FakeTensor(self.value.clone(), on=target)
+
+        def to_host(self, target: object) -> engine.Tensor[engine.host.Dram]:
+            assert self.on is target
+            return engine.Tensor.from_dlpack(self.value)
+
+    monkeypatch.setattr(engine.Tensor, "from_dlpack", staticmethod(FakeTensor))
+
     class Component:
-        def forward(
-            self, npu: object, latents: object, **_kwargs: object
-        ) -> engine.Tensor[engine.host.Dram]:
-            assert npu is device and isinstance(latents, engine.Tensor)
-            return engine.Tensor.from_dlpack(torch.full((1, 3, 20, 2, 2), 0.5))
+        def forward(self, npu: object, latents: FakeTensor) -> FakeTensor:
+            assert npu is device and latents.on is device
+            return FakeTensor(torch.full((1, 3, 20, 2, 2), 0.5), on=npu)
 
     class Wrapper(nn.Module):
         chunk_value_range = (0.0, 1.0)

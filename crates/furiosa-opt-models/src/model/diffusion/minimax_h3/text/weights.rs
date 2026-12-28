@@ -3,8 +3,10 @@
 use super::{DEFAULT_MAX_TEXT, P, text};
 use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::Inputs;
-use crate::checkpoint::{Load, Loader, clone_host, to_host};
+use crate::checkpoint::{Load, Loader, clone_host, replace_host, to_host};
 use crate::tensor::{Lazy, Staged};
+
+pub(crate) type Delta = text::Body<P, crate::tensor::Delta>;
 
 pub(crate) struct Weights {
     pub(super) body: text::Body<P, Staged>,
@@ -21,9 +23,42 @@ impl Clone for Weights {
     }
 }
 
+fn ignore_unused(loader: &mut Loader<'_>, checkpoint_layers: usize) {
+    for prefix in [
+        "model.visual",
+        "visual",
+        "lm_head",
+        "model.language_model.norm",
+    ] {
+        loader.ignore(prefix);
+    }
+    for at in text::LAYERS..checkpoint_layers {
+        loader.ignore(&format!("model.language_model.layers.{at}"));
+    }
+}
+
 impl Weights {
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    pub(crate) fn replace(&self, delta: &Delta) -> Result<Self, Error> {
+        Ok(Self {
+            body: replace_host::<text::Body<P>>(&self.body, delta)?,
+            capacity: self.capacity,
+        })
+    }
+
+    /// Parses a partial weight update without requiring config documents.
+    pub(crate) fn load_delta(loader: &mut Loader<'_>, inputs: &Inputs) -> Result<Delta, Error> {
+        let config = inputs.text_encoder();
+        let component = inputs.layout().text_encoder();
+        loader.field("text_encoder", component.tensor_prefix(), |l| {
+            l.strict(|l| {
+                ignore_unused(l, config.checkpoint_layers());
+                l.field("body", "model.language_model", Delta::load)
+            })
+        })
     }
 
     /// Called at the pipeline root. The component scope remains strict even when used alone;
@@ -52,17 +87,7 @@ impl Weights {
             l.config(if nested { "text_config" } else { "" }, |l| {
                 l.field("text_encoder", component.tensor_prefix(), |l| {
                     l.strict(|l| {
-                        for prefix in [
-                            "model.visual",
-                            "visual",
-                            "lm_head",
-                            "model.language_model.norm",
-                        ] {
-                            l.ignore(prefix);
-                        }
-                        for at in text::LAYERS..config.checkpoint_layers() {
-                            l.ignore(&format!("model.language_model.layers.{at}"));
-                        }
+                        ignore_unused(l, config.checkpoint_layers());
                         l.field("body", "model.language_model", text::Body::<P, Lazy>::load)
                     })
                 })

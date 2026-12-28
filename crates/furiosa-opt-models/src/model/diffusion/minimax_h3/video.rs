@@ -9,10 +9,9 @@ use stitch::{FrameCount, Stitch};
 
 use super::flight::{self, Flight};
 use crate::Error;
-use crate::checkpoint::{borrow, download, host_to_hbm};
-use crate::model::diffusion::VideoTarget;
+use crate::checkpoint::{borrow, download, host_to_hbm, overwrite, replace};
 use crate::model::forward;
-use crate::tensor::{Dtype, Staged, Tensor, alias, host};
+use crate::tensor::{Delta, Dtype, Staged, Tensor, alias, host};
 use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rows as TileRows,
@@ -24,25 +23,17 @@ use furiosa_opt_std::prelude::*;
 use half::f16;
 use std::sync::Arc;
 
-/// Checked framework video options owning one fixed-profile latent payload.
+/// Checked framework video input owning one fixed-profile latent payload.
 pub(super) struct Input {
     latents: video::tiling::Latents,
     frames: FrameCount,
 }
 
 impl Input {
-    /// Validate raw layout, payload and options before admission or device work.
-    pub(super) fn new(latents: &Tensor<host::Dram>, target: VideoTarget) -> Result<Self, Error> {
-        let VideoTarget::Video { frames } = target else {
-            return Err(Error::Unsupported {
-                name: "video_vae".into(),
-                reason: "image decoding is not supported".into(),
-            });
-        };
+    /// Validate raw layout and payload before device work.
+    pub(super) fn new(latents: &Tensor<host::Dram>) -> Result<Self, Error> {
         let invalid = || {
-            Error::InvalidInput(
-                "video decoding requires float32 [1,24,37,48,84] and frames in 1..=124".into(),
-            )
+            Error::InvalidInput("video decoding requires float32 [1,24,37,48,84] latents".into())
         };
         if latents.dtype() != Dtype::F32 || latents.shape() != video::tiling::LATENT_SHAPE {
             return Err(invalid());
@@ -50,16 +41,13 @@ impl Input {
         Ok(Self {
             latents: video::tiling::Latents::new(bytemuck::pod_collect_to_vec(latents.bytes()?))
                 .map_err(|_| invalid())?,
-            frames: FrameCount::try_from(frames.unwrap_or(video::tiling::OUTPUT_SHAPE[2]))
-                .map_err(|_| invalid())?,
+            frames: FrameCount::try_from(video::tiling::OUTPUT_SHAPE[2])
+                .expect("compiled video output frame count is valid"),
         })
     }
 
-    /// The returned channel-first shape with the checked tail-frame count.
     pub(super) fn output_shape(&self) -> [usize; 5] {
-        let mut shape = video::tiling::OUTPUT_SHAPE;
-        shape[2] = self.frames.get();
-        shape
+        video::tiling::OUTPUT_SHAPE
     }
 }
 
@@ -67,14 +55,14 @@ type DecoderState = [video::LayerState; video::DEPTH];
 
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
-    model: Arc<video::Decoder<Chips, Hbm>>,
+    model: video::Decoder<Chips, Hbm>,
     context: Arc<video::Context>,
 }
 
 impl Decoder {
     /// Primes the four-chip video decoder entry and uploads tile rotation metadata on `device`.
     pub(super) fn new(
-        model: Arc<video::Decoder<Chips, Hbm>>,
+        model: video::Decoder<Chips, Hbm>,
         device: &mut Device,
     ) -> Result<Self, Error> {
         Loadable::<(
@@ -149,12 +137,32 @@ impl Decoder {
         download::<video::Decoder>(&self.model, device)
     }
 
-    /// Size the actual queued workspace with both input slots and both pixel groups held.
-    /// Those are the buffers that can coexist during decode's download/prefetch overlap.
-    pub(super) fn workspace_bytes(&self, device: &mut Device) -> Result<usize, Error> {
-        super::memory::measure(device, |device| {
-            Workspace::allocate(device, Arc::clone(&self.context))
+    pub(super) fn replace(
+        &self,
+        delta: &video::Decoder<Chips, Delta>,
+        device: &mut Device,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            model: replace::<video::Decoder>(&self.model, delta, device)?,
+            context: Arc::clone(&self.context),
         })
+    }
+
+    pub(super) fn overwrite(
+        &mut self,
+        delta: &video::Decoder<Chips, Delta>,
+        device: &mut Device,
+    ) -> Result<(), Error> {
+        overwrite::<video::Decoder>(&mut self.model, delta, device)
+    }
+
+    /// Size the actual queued workspace or the returned device frame tensor, whichever is larger.
+    pub(super) fn workspace_bytes(&self, device: &mut Device) -> Result<usize, Error> {
+        let workspace = super::memory::measure(device, |device| {
+            Workspace::allocate(device, Arc::clone(&self.context))
+        })?;
+        let output = video::tiling::OUTPUT_SHAPE.into_iter().product::<usize>() * size_of::<f32>();
+        Ok(workspace.max(output))
     }
 
     async fn submit(
@@ -321,7 +329,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_video_decode_options_before_device_work() {
+    fn validates_video_decode_input_before_device_work() {
         let latents = |shape: [usize; 5], dtype: Dtype| {
             let bytes = vec![0; shape.into_iter().product::<usize>() * dtype.size()];
             Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), dtype)
@@ -329,33 +337,17 @@ mod tests {
                 .unwrap()
         };
         let valid = latents(video::tiling::LATENT_SHAPE, Dtype::F32);
-        for frames in [None, Some(1), Some(124)] {
-            let input = Input::new(&valid, VideoTarget::Video { frames }).unwrap();
-            assert_eq!(
-                input.output_shape(),
-                [1, 3, frames.unwrap_or(124), 768, 1344]
-            );
-        }
+        let input = Input::new(&valid).unwrap();
+        assert_eq!(input.output_shape(), [1, 3, 124, 768, 1344]);
         let transposed = latents([1, 24, 37, 84, 48], Dtype::F32);
         let narrow = latents(video::tiling::LATENT_SHAPE, Dtype::Bf16);
-        for (latents, frames) in [
-            (&transposed, None),
-            (&narrow, None),
-            (&valid, Some(0)),
-            (&valid, Some(125)),
-        ] {
-            let error = Input::new(latents, VideoTarget::Video { frames })
-                .err()
-                .unwrap();
+        for bad in [&transposed, &narrow] {
+            let error = Input::new(bad).err().unwrap();
             assert!(matches!(error, Error::InvalidInput(_)));
             assert_eq!(
                 error.to_string(),
-                "video decoding requires float32 [1,24,37,48,84] and frames in 1..=124"
+                "video decoding requires float32 [1,24,37,48,84] latents"
             );
         }
-        assert!(matches!(
-            Input::new(&valid, VideoTarget::Image),
-            Err(Error::Unsupported { name, .. }) if name == "video_vae"
-        ));
     }
 }

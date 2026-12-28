@@ -385,6 +385,7 @@ impl_placed!(CausalModel, CausalLM, "causal language model");
 impl_placed!(ClassifierModel, Classifier, "sequence classifier");
 impl_placed!(VisionModel, Vision, "vision encoder");
 impl_placed!(AudioModel, Audio, "audio encoder");
+impl_placed!(DiffusionModel, Diffusion, "diffusion pipeline");
 
 #[cfg(test)]
 mod tests {

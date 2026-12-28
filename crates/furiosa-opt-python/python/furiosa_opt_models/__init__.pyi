@@ -778,6 +778,48 @@ class Diffusion(typing.Generic[_M]):
             NotImplementedError: `device` does not match the pipeline's required placement.
             RuntimeError: The device fails.
         """
+    @typing.overload
+    def replace(
+        self: Diffusion[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> Diffusion[host.Dram]: ...
+    @typing.overload
+    def replace(
+        self: Diffusion[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> Diffusion[device.Dram]:
+        r"""
+        Build a new diffusion pipeline in the same memory from the tensors of `updates`, by their
+        checkpoint names, sharing every other leaf zero-copy.
+
+        Raises:
+            TypeError: This diffusion pipeline is in `host.Storage`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: An update is malformed or incomplete.
+            RuntimeError: The device fails.
+        """
+    @typing.overload
+    def overwrite(
+        self: Diffusion[host.Dram],
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> None: ...
+    @typing.overload
+    def overwrite(
+        self: Diffusion[device.Dram],
+        device: Device,
+        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+    ) -> None:
+        r"""
+        Overwrite this diffusion pipeline's weights in place with the tensors of `updates`, by their
+        checkpoint names.
+
+        Raises:
+            TypeError: This diffusion pipeline is in `host.Storage`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: An update is malformed, incomplete, or shared with another handle.
+            RuntimeError: The device fails.
+        """
     def text(self) -> diffusion.Text[_M]:
         r"""
         Text encoder view retaining this pipeline.
@@ -786,11 +828,11 @@ class Diffusion(typing.Generic[_M]):
         r"""
         Named denoiser expert views retaining this pipeline.
         """
-    def video(self) -> diffusion.VideoVae[_M]:
+    def video(self) -> diffusion.Vae[_M]:
         r"""
         Video VAE decoder view retaining this pipeline.
         """
-    def audio(self) -> diffusion.AudioVae[_M] | None:
+    def audio(self) -> diffusion.Vae[_M] | None:
         r"""
         Optional audio VAE decoder view retaining this pipeline.
         """

@@ -85,15 +85,10 @@ A decoder root's `adapter(checkpoint)` validates a PEFT checkpoint, and `to_devi
 ## Diffusion pipelines
 
 `Diffusion.to_device(device)` loads the pipeline, whose `text()`, `experts()`, `video()` and `audio()` return component views that retain it.
-A component's `forward`, or calling the component, takes the device and operands in `host.Dram`, checks them against the pipeline, runs them to completion, and returns tensors in `host.Dram`, which `torch.from_dlpack` shares without a copy.
-A `Denoiser` takes one `StepInput` and returns a `StepOutput` with the `video` and `audio` velocities; a `VideoVae` takes the `VideoTarget` to decode, by default every video frame.
-A running `forward` holds the device, so calls on that device from other threads wait until it returns.
-
-`Denoiser.forward_cached(device, step, decide)` evaluates `step` as `forward` does and calls `decide` once while it runs.
-A call into the same pipeline from `decide` raises `RuntimeError`.
-Return from `decide` before waiting for a call on another thread, since that call waits for `decide` to finish.
-The running call holds the device, so using that device, or any tensor, cache or model on it, inside `decide` blocks forever.
-`Denoiser.reset_cache()` discards the retained rows before a new generation.
+`Diffusion.replace` and `Diffusion.overwrite` update staged or placed weights from tensors by checkpoint name, matching the other model roots.
+Every component's `forward`, or calling the component, takes the device and operands in `device.Dram`, checks them against the pipeline, and returns tensors in `device.Dram`.
+A `Denoiser` takes an `Input` (`time`, `condition`, and `Latent`) and returns an `Output` (`video` and optional `audio` velocities), and exposes stateless `embed()`, `blocks()`, and `head()` views over device tensors for framework hooks such as TeaCache or layer skipping.
+`Vae` decodes video or audio latents into media samples in `device.Dram`.
 
 See [Diffusion serving](../serving/diffusion.md) for the supported serving profile.
 
@@ -103,17 +98,23 @@ See [Diffusion serving](../serving/diffusion.md) for the supported serving profi
 
 ::: furiosa_opt_models.diffusion.Denoiser
 
-::: furiosa_opt_models.diffusion.StepInput
+::: furiosa_opt_models.diffusion.Embedder
 
-::: furiosa_opt_models.diffusion.StepOutput
+::: furiosa_opt_models.diffusion.Layer
+
+::: furiosa_opt_models.diffusion.Head
+
+::: furiosa_opt_models.diffusion.Context
+
+::: furiosa_opt_models.diffusion.Input
+
+::: furiosa_opt_models.diffusion.Latent
+
+::: furiosa_opt_models.diffusion.Output
 
 ::: furiosa_opt_models.diffusion.Text
 
-::: furiosa_opt_models.diffusion.VideoVae
-
-::: furiosa_opt_models.diffusion.VideoTarget
-
-::: furiosa_opt_models.diffusion.AudioVae
+::: furiosa_opt_models.diffusion.Vae
 
 ## Batches and caches
 

@@ -1,14 +1,14 @@
-//! Denoising stages for uncached and TeaCache steps, with bounded accepted work.
+//! Denoising stages for full-step and composable submodule execution, with bounded accepted work.
 
 use super::{
-    cache, condition,
+    condition,
     flight::{self, Flight},
     request,
 };
 use crate::Error;
-use crate::checkpoint::{borrow, download};
+use crate::checkpoint::borrow;
 use crate::model::forward;
-use crate::tensor::{Staged, alias};
+use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{self as model, DEPTH, launch as kernel},
     embeddings::{Chips, Latent, Patch, Width},
@@ -16,11 +16,13 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
+use std::fmt;
 use std::sync::Arc;
 
 pub(super) type Times = HbmTensor<f32, Chips, m![{ Symbol<Rows<64>> }, 1 # 8]>;
 pub(super) type Video<V> = HbmTensor<f32, Chips, m![V, Patch]>;
 pub(super) type Audio<A> = HbmTensor<f32, Chips, m![A, Latent]>;
+pub(super) type Hidden<R> = HbmTensor<bf16, Chips, m![R, Width]>;
 
 /// Uploaded timesteps and noisy media rows of one denoising step.
 pub(super) struct Sample<A: AxisName, V: AxisName> {
@@ -38,7 +40,6 @@ impl<A: AxisName, V: AxisName> Sample<A, V> {
         })
     }
 
-    /// Waits for the uploads of every operand.
     pub(super) async fn ready(&self) -> Result<(), Error> {
         self.times
             .ready()
@@ -53,7 +54,6 @@ impl<A: AxisName, V: AxisName> Sample<A, V> {
 }
 
 /// Conditioning and numerical metadata retained together for repeated denoising steps.
-/// Construction rejects different request geometry before any numerical launch.
 pub(super) struct State<R: AxisName, K: AxisName, T: AxisName, A, V> {
     pub(super) request: request::Request<R, K, T, A, V>,
     pub(super) text: condition::Text<T>,
@@ -73,18 +73,25 @@ impl<R: AxisName, K: AxisName, T: AxisName, A, V> State<R, K, T, A, V> {
     }
 }
 
+/// Stateless denoising launcher; weights are borrowed from the pipeline owner on each call.
+#[derive(Clone, Copy)]
 pub(super) struct Denoiser<R, K, T, A, V> {
-    model: Arc<model::Denoiser<Hbm>>,
     shape: std::marker::PhantomData<(R, K, T, A, V)>,
 }
 
-type Hidden<R> = HbmTensor<bf16, Chips, m![R, Width]>;
-
-/// Caller-owned embedded timesteps, kept live by the step's workspace.
+/// Caller-owned embedded timesteps, kept live by the step workspace or step context.
 pub(super) struct TimeBuffer(HbmBuffer);
 
+impl fmt::Debug for TimeBuffer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TimeBuffer")
+            .field("size", &self.0.size())
+            .finish_non_exhaustive()
+    }
+}
+
 impl TimeBuffer {
-    /// Allocate FP32 storage for the two embedded timesteps on the pipeline's chips.
     pub(super) fn allocate(device: &mut Device) -> Result<Self, Error> {
         Ok(Self(
             kernel::EmbeddedTime::alloc(device)
@@ -93,48 +100,31 @@ impl TimeBuffer {
         ))
     }
 
-    /// Borrow the allocation for a fresh per-launch typed alias.
     pub(super) fn buffer(&self) -> &HbmBuffer {
         &self.0
     }
 }
 
-/// Borrowed operands and destinations for the embedding launch.
-pub(super) struct EmbeddingSlots<'a, S, A: AxisName, V: AxisName> {
-    /// Request metadata and conditioned text retained by the flight.
-    pub(super) state: &'a S,
-    /// Timesteps and media rows to project into the hidden representation.
-    pub(super) sample: &'a Sample<A, V>,
-    /// Destination for the joined text, audio and video hidden rows.
-    pub(super) output: &'a mut HbmBuffer,
-    /// Destination for the two embedded timesteps shared by blocks and heads.
-    pub(super) time: &'a mut TimeBuffer,
+struct EmbeddingSlots<'a, S, A: AxisName, V: AxisName> {
+    state: &'a S,
+    sample: &'a Sample<A, V>,
+    output: &'a mut HbmBuffer,
+    time: &'a TimeBuffer,
 }
 
-/// Borrowed row slots for one block.
-pub(super) struct BlockSlots<'a, S> {
-    /// Request metadata retained by the flight.
-    pub(super) state: &'a S,
-    /// Hidden rows read by this block.
-    pub(super) input: &'a HbmBuffer,
-    /// Embedded timesteps read by this block.
-    pub(super) time: &'a TimeBuffer,
-    /// Separate hidden-row destination reused by the ordered block chain.
-    pub(super) output: &'a mut HbmBuffer,
+struct BlockSlots<'a, S> {
+    state: &'a S,
+    input: &'a HbmBuffer,
+    time: &'a TimeBuffer,
+    output: &'a mut HbmBuffer,
 }
 
-/// Borrowed final rows and media destinations for the heads launch.
-pub(super) struct HeadSlots<'a, S> {
-    /// Request metadata retained by the flight.
-    pub(super) state: &'a S,
-    /// Final hidden rows selected by the computed or cached path.
-    pub(super) input: &'a HbmBuffer,
-    /// Embedded timesteps shared with the block chain.
-    pub(super) time: &'a TimeBuffer,
-    /// Destination for video velocities.
-    pub(super) video: &'a mut HbmBuffer,
-    /// Destination for audio velocities.
-    pub(super) audio: &'a mut HbmBuffer,
+struct HeadSlots<'a, S> {
+    state: &'a S,
+    input: &'a HbmBuffer,
+    time: &'a TimeBuffer,
+    video: &'a mut HbmBuffer,
+    audio: &'a mut HbmBuffer,
 }
 
 impl<
@@ -145,11 +135,8 @@ impl<
     V: AxisName + Send + Sync,
 > Denoiser<R, K, T, A, V>
 {
-    /// Primes common and TeaCache denoising entries on `device` for already uploaded weights.
-    pub(super) fn new(
-        model: Arc<model::Denoiser<Hbm>>,
-        device: &mut Device,
-    ) -> Result<Self, Error> {
+    /// Primes denoising entries on `device`.
+    pub(super) fn new(device: &mut Device) -> Result<Self, Error> {
         Loadable::<(
             &mut Device,
             &kernel::Embed<'_, '_>,
@@ -177,20 +164,15 @@ impl<
             ),
         )>::load(forward, device)
         .map_err(Error::device("denoiser"))?;
-        cache::prime::<R, K, T, A, V>(device)?;
         Ok(Self {
-            model,
             shape: std::marker::PhantomData,
         })
     }
 
-    /// Queue embeddings, all blocks in order and heads through two caller-owned
-    /// local row slots. Ordered launches reuse those slots; no shared returned intermediate or
-    /// host wait is inserted between blocks. The flight drains every accepted reader before
-    /// releasing the workspace on success, partial submission failure or cancellation. Returns
-    /// the completed video rows, then the audio rows.
+    /// Queue embeddings, all blocks in order, and heads through two reusable local row slots.
     pub(super) async fn forward(
         &self,
+        weights: &model::Denoiser<Hbm>,
         device: &mut Device,
         state: Arc<State<R, K, T, A, V>>,
         sample: Sample<A, V>,
@@ -203,15 +185,14 @@ impl<
             .await
             .map_err(Error::device("denoiser"))?;
         let workspace = Workspace::allocate(device, state, sample)?;
-        // One embedding, DEPTH blocks and one completion retained with each of two head outputs.
         let mut flight = Flight::new(workspace, DEPTH + 3);
-        self.submit_embeddings(device, &mut flight, |work| EmbeddingSlots {
+        self.submit_embeddings(weights, device, &mut flight, |work| EmbeddingSlots {
             state: work.state.as_ref(),
             sample: &work.sample,
             output: &mut work.hidden[0],
-            time: &mut work.time,
+            time: &work.time,
         })?;
-        self.submit_blocks(device, &mut flight, |at, work| {
+        self.submit_blocks(weights, device, &mut flight, |at, work| {
             let [even, odd] = &mut work.hidden;
             let (input, output) = if at % 2 == 0 {
                 (&*even, odd)
@@ -225,7 +206,7 @@ impl<
                 output,
             }
         })?;
-        self.submit_heads(device, &mut flight, |work| HeadSlots {
+        self.submit_heads(weights, device, &mut flight, |work| HeadSlots {
             state: work.state.as_ref(),
             input: &work.hidden[DEPTH % 2],
             time: &work.time,
@@ -235,19 +216,139 @@ impl<
         flight.finish().await
     }
 
-    /// Downloads the denoiser's weights into host memory.
-    pub(super) fn to_host(&self, device: &mut Device) -> Result<model::Denoiser<Staged>, Error> {
-        download::<model::Denoiser>(&self.model, device)
+    /// Run only the embedding stage and return the joint hidden rows and embedded timesteps.
+    pub(super) async fn embed(
+        &self,
+        weights: &model::Denoiser<Hbm>,
+        device: &mut Device,
+        state: Arc<State<R, K, T, A, V>>,
+        sample: Sample<A, V>,
+    ) -> Result<(Hidden<R>, Arc<TimeBuffer>), Error> {
+        sample.ready().await?;
+        state
+            .text
+            .rows
+            .ready()
+            .await
+            .map_err(Error::device("denoiser"))?;
+        let hidden = Hidden::<R>::alloc(device)
+            .map(HbmTensor::into_buffer)
+            .map_err(Error::device("denoiser"))?;
+        let time = Arc::new(TimeBuffer::allocate(device)?);
+        let mut flight = Flight::new((state, sample, hidden, Arc::clone(&time)), 1);
+        let model = borrow::<model::Embeddings>(&weights.embeddings);
+        let (output, accepted) = {
+            let (state, sample, hidden, time) = flight.held_mut();
+            let mut out: (Hidden<R>, kernel::EmbeddedTime) =
+                (alias(hidden, ..)?, alias(time.buffer(), ..)?);
+            let accepted = flight::submit_into(
+                device,
+                kernel::Embed { model: &model },
+                forward,
+                (
+                    (
+                        &sample.times,
+                        (&sample.video, &sample.audio),
+                        &state.text.rows,
+                    ),
+                    &state.request.inputs,
+                ),
+                &mut out,
+            )?;
+            (out.0.into_buffer(), accepted)
+        };
+        flight.accepted(output, accepted);
+        let [hidden]: [HbmBuffer; 1] = flight.finish().await?.try_into().map_err(|_| {
+            Error::Internal("H3 embedding stage returned an invalid output count".into())
+        })?;
+        let hidden = Hidden::<R>::try_from(hidden).map_err(Error::device("denoiser"))?;
+        Ok((hidden, time))
     }
 
-    /// Submit embeddings into joined rows and timestep slots before the block chain.
-    pub(super) fn submit_embeddings<W>(
+    /// Run one transformer block over `input` and return the next hidden state.
+    pub(super) async fn block(
         &self,
+        weights: &model::Denoiser<Hbm>,
+        device: &mut Device,
+        index: usize,
+        state: Arc<State<R, K, T, A, V>>,
+        time: Arc<TimeBuffer>,
+        input: Hidden<R>,
+    ) -> Result<Hidden<R>, Error> {
+        if index >= DEPTH {
+            return Err(Error::InvalidInput(format!(
+                "block index {index} out of range 0..{DEPTH}"
+            )));
+        }
+        input.ready().await.map_err(Error::device("denoiser"))?;
+        let output = Hidden::<R>::alloc(device)
+            .map(HbmTensor::into_buffer)
+            .map_err(Error::device("denoiser"))?;
+        let mut flight = Flight::new((state, time, input.into_buffer(), output), 1);
+        let model = borrow::<model::Block>(&weights.blocks[index]);
+        let (result, accepted) = {
+            let (state, time, input, output) = flight.held_mut();
+            let input: Hidden<R> = alias(input, ..)?;
+            let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
+            let mut out: Hidden<R> = alias(output, ..)?;
+            let accepted = flight::submit_into(
+                device,
+                kernel::Block { model: &model },
+                forward,
+                ((input, &time), &state.request.inputs),
+                &mut out,
+            )?;
+            (out.into_buffer(), accepted)
+        };
+        flight.accepted(result, accepted);
+        let [hidden]: [HbmBuffer; 1] = flight
+            .finish()
+            .await?
+            .try_into()
+            .map_err(|_| Error::Internal("H3 block returned an invalid output count".into()))?;
+        Hidden::<R>::try_from(hidden).map_err(Error::device("denoiser"))
+    }
+
+    /// Run the output heads over final `input` hidden rows, returning video then audio buffers.
+    pub(super) async fn head(
+        &self,
+        weights: &model::Denoiser<Hbm>,
+        device: &mut Device,
+        state: Arc<State<R, K, T, A, V>>,
+        time: Arc<TimeBuffer>,
+        input: Hidden<R>,
+    ) -> Result<Vec<HbmBuffer>, Error> {
+        input.ready().await.map_err(Error::device("denoiser"))?;
+        let video = Video::<V>::alloc(device)
+            .map(HbmTensor::into_buffer)
+            .map_err(Error::device("denoiser"))?;
+        let audio = Audio::<A>::alloc(device)
+            .map(HbmTensor::into_buffer)
+            .map_err(Error::device("denoiser"))?;
+        let mut flight = Flight::new((state, time, input.into_buffer(), video, audio), 2);
+        self.submit_heads(
+            weights,
+            device,
+            &mut flight,
+            |(state, time, input, video, audio)| HeadSlots {
+                state: state.as_ref(),
+                input,
+                time,
+                video,
+                audio,
+            },
+        )?;
+        flight.finish().await
+    }
+
+    fn submit_embeddings<W>(
+        &self,
+        weights: &model::Denoiser<Hbm>,
         device: &mut Device,
         flight: &mut Flight<W>,
         slots: impl for<'a> FnOnce(&'a mut W) -> EmbeddingSlots<'a, State<R, K, T, A, V>, A, V>,
     ) -> Result<(), Error> {
-        let model = borrow::<model::Embeddings>(&self.model.embeddings);
+        let model = borrow::<model::Embeddings>(&weights.embeddings);
         let accepted = {
             let EmbeddingSlots {
                 state,
@@ -276,15 +377,15 @@ impl<
         Ok(())
     }
 
-    /// Submit all blocks in layer order using their selected input, time and output slots.
-    pub(super) fn submit_blocks<W>(
+    fn submit_blocks<W>(
         &self,
+        weights: &model::Denoiser<Hbm>,
         device: &mut Device,
         flight: &mut Flight<W>,
         mut slots: impl for<'a> FnMut(usize, &'a mut W) -> BlockSlots<'a, State<R, K, T, A, V>>,
     ) -> Result<(), Error> {
         for at in 0..DEPTH {
-            let model = borrow::<model::Block>(&self.model.blocks[at]);
+            let model = borrow::<model::Block>(&weights.blocks[at]);
             let accepted = {
                 let BlockSlots {
                     state,
@@ -308,14 +409,14 @@ impl<
         Ok(())
     }
 
-    /// Submit media heads from the selected final rows and retain both velocity outputs.
-    pub(super) fn submit_heads<W>(
+    fn submit_heads<W>(
         &self,
+        weights: &model::Denoiser<Hbm>,
         device: &mut Device,
         flight: &mut Flight<W>,
         slots: impl for<'a> FnOnce(&'a mut W) -> HeadSlots<'a, State<R, K, T, A, V>>,
     ) -> Result<(), Error> {
-        let model = borrow::<model::Heads>(&self.model.heads);
+        let model = borrow::<model::Heads>(&weights.heads);
         let (video, audio, accepted) = {
             let HeadSlots {
                 state,
@@ -343,13 +444,7 @@ impl<
         Ok(())
     }
 
-    /// The first block, whose modulation and norm TeaCache probes.
-    pub(super) fn first_block(&self) -> model::Block<&Hbm> {
-        borrow::<model::Block>(&self.model.blocks[0])
-    }
-
-    /// Measure call storage beside the separately retained request state. Allocate the same
-    /// sample, row ring, time embedding and output types as `forward`, without launching them.
+    /// Measure call storage beside the separately retained request state.
     pub(super) fn workspace_bytes(
         &self,
         device: &mut Device,
@@ -362,8 +457,6 @@ impl<
     }
 }
 
-/// Own all step buffers and request state while individual launches borrow typed aliases.
-/// The flight retains this workspace until every accepted reader has finished.
 struct Workspace<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> {
     state: Arc<State<R, K, T, A, V>>,
     sample: Sample<A, V>,

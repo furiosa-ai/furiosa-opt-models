@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from copy import copy
 from functools import partial
 from pathlib import Path
@@ -28,19 +28,16 @@ from vllm_omni.diffusion.registry import initialize_model
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.omni.inputs import transformer_inputs
 
-
-def velocities(output: engine.diffusion.StepOutput) -> tuple[torch.Tensor, torch.Tensor]:
-    """The video and audio velocities of `output` as PyTorch tensors that share its memory."""
-    return torch.from_dlpack(output.video), torch.from_dlpack(output.audio)
+_MAX_VIDEO_FRAMES = 124
 
 
 class Component(Protocol):
-    """An engine component, which runs host operands on a device to finished host values."""
+    """An engine component, which runs device operands on a device to device outputs."""
 
     @property
     def forward(
         self,
-    ) -> Callable[..., engine.Tensor[engine.host.Dram] | engine.diffusion.StepOutput]: ...
+    ) -> Callable[..., engine.Tensor[engine.device.Dram] | engine.diffusion.Output]: ...
 
 
 class Pretrained(Protocol):
@@ -70,7 +67,10 @@ class Adapter(nn.Module):
 
     @override
     def forward(self, *args: object, **kwargs: object) -> object:
-        return torch.from_dlpack(self.component.forward(self.npu, *args, **kwargs))
+        output = cast(
+            "engine.Tensor[engine.device.Dram]", self.component.forward(self.npu, *args, **kwargs)
+        )
+        return torch.from_dlpack(output.to_host(self.npu))
 
     # The engine answers architecture calls; the skeleton keeps host state such as a processor.
     @override
@@ -96,7 +96,8 @@ class TextEncoderAdapter(Adapter):
             raise NotImplementedError(
                 "the engine encodes text; image and video inputs are not served"
             )
-        return super().forward(input_ids.tolist())
+        ids = input_ids.to(dtype=torch.int32).reshape(-1).contiguous()
+        return super().forward(engine.Tensor.from_dlpack(ids).to_device(self.npu))
 
     def encode_ids(self, input_ids: torch.Tensor, **media: object) -> object:
         return self.forward(input_ids, **media)
@@ -109,9 +110,16 @@ class VideoDecoderAdapter(Adapter):
     def forward(
         self, z: torch.Tensor, *, frame_num: int | None = None, process_image: bool = False
     ) -> object:
-        targets = engine.diffusion.VideoTarget
-        target = targets.Image() if process_image else targets.Video(frames=frame_num)
-        return super().forward(engine.Tensor.from_dlpack(z), target=target)
+        if process_image:
+            raise NotImplementedError("image decoding is not supported")
+        if frame_num is not None and not 1 <= frame_num <= _MAX_VIDEO_FRAMES:
+            raise ValueError(f"video frame_num must be in 1..={_MAX_VIDEO_FRAMES}")
+        frames = cast(
+            "torch.Tensor", super().forward(engine.Tensor.from_dlpack(z).to_device(self.npu))
+        )
+        if frame_num is not None:
+            return frames[:, :, -frame_num:].contiguous()
+        return frames
 
     def decode_base(
         self, z: torch.Tensor, frame_num: int | None = None, process_image: bool = False
@@ -142,38 +150,23 @@ class AudioDecoderAdapter(Adapter):
 
     @override
     def forward(self, z: torch.Tensor) -> object:
-        return super().forward(engine.Tensor.from_dlpack(z))
+        return super().forward(engine.Tensor.from_dlpack(z).to_device(self.npu))
 
     def decode(self, z: torch.Tensor) -> object:
         return self.forward(z)
 
 
 class TransformerAdapter(Adapter):
-    """Expose the denoiser call and cache contract supported by its framework module."""
+    """Expose the denoiser call contract supported by its framework module."""
 
     @override
     def forward(self, *args: object, **kwargs: object) -> object:
         if args:
             raise TypeError("transformer takes forward keyword arguments")
+        step = transformer_inputs(**kwargs)
         component = cast("engine.diffusion.Denoiser", self.component)
-        return velocities(component.forward(self.npu, transformer_inputs(**kwargs)))
-
-    def cached_forward(
-        self, decide: Callable[[tuple[float, float] | None], bool], /, **kwargs: object
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        component = cast("engine.diffusion.Denoiser", self.component)
-        output = component.forward_cached(self.npu, transformer_inputs(**kwargs), decide)
-        try:
-            return velocities(output)
-        except BaseException:
-            # The framework conversion follows native cache publication. Clear those rows if
-            # conversion fails, preserving the original exception.
-            with suppress(Exception):
-                component.reset_cache()
-            raise
-
-    def reset_cache(self) -> None:
-        cast("engine.diffusion.Denoiser", self.component).reset_cache()
+        output = component.forward(self.npu, step.to_device(self.npu))
+        return step.select(output, self.npu)
 
 
 def construct(od_config: OmniDiffusionConfig, directory: Path, names: Iterable[str]) -> nn.Module:

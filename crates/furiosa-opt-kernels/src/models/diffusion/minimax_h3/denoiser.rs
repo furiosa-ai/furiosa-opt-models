@@ -12,7 +12,6 @@ use furiosa_opt_std::prelude::DeviceSend;
 
 pub use spans::WithSpans;
 
-pub mod cache;
 pub mod launch;
 mod spans;
 
@@ -80,8 +79,8 @@ impl<T> TiedHeads<T> {
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// Owning composition of the stages; all weight names stay relative to the transformer root.
-/// Callers borrow the children for separately launched embeddings, blocks and heads,
-/// including TeaCache's first-block probe, from this one weight tree.
+/// Callers borrow the children for separately launched embeddings, blocks and heads from this one
+/// weight tree.
 #[derive(Debug, DeviceSend)]
 pub struct Model<Embeddings, Refiner, Blocks, Heads> {
     pub embeddings: Embeddings,

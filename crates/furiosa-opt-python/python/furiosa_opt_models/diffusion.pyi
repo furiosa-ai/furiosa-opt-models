@@ -2,7 +2,6 @@
 # ruff: noqa: E501, F401, F403, F405
 
 import builtins
-import collections.abc
 import typing
 
 import typing_extensions
@@ -10,98 +9,242 @@ import typing_extensions
 import furiosa_opt_models as engine
 
 __all__ = [
-    "AudioVae",
+    "Context",
     "Denoiser",
+    "Embedder",
+    "Head",
+    "Input",
+    "Latent",
+    "Layer",
+    "Output",
     "Spec",
-    "StepInput",
-    "StepOutput",
     "Text",
-    "VideoTarget",
-    "VideoVae",
+    "Vae",
 ]
+
+@typing.final
+class Context:
+    r"""
+    Per-step conditioning and embedded-timestep context produced by `Embedder` and consumed by
+    `Layer` and `Head`.
+    """
+
+    ...
 
 _M = typing_extensions.TypeVar("_M", default=engine.device.Dram)
 
 @typing.final
-class AudioVae(typing.Generic[_M]):
+class Denoiser(typing.Generic[_M]):
     r"""
-    Audio VAE decoder, returning channel-major FP32 waveform samples.
+    Stateless denoiser expert view in memory `M`, with composable `embed`, `blocks`, and `head`
+    stages.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
-    def forward(
-        self: AudioVae[engine.device.Dram],
-        device: engine.Device,
-        latents: engine.Tensor[engine.host.Dram],
-    ) -> engine.Tensor[engine.host.Dram]:
+    def embed(self) -> Embedder[_M]:
         r"""
-        Decode FP32 `latents` on `device` into FP32 waveform samples for each audio channel.
+        Embedding stage view retaining this pipeline.
+        """
+    def blocks(self) -> builtins.list[Layer[_M]]:
+        r"""
+        Ordered transformer block views retaining this pipeline.
+        """
+    def head(self) -> Head[_M]:
+        r"""
+        Output head stage view retaining this pipeline.
+        """
+    def forward(self: Denoiser[engine.device.Dram], device: engine.Device, input: Input) -> Output:
+        r"""
+        Evaluate one denoising step on `device`, computing every block.
 
         Raises:
-            TypeError: This audio decoder is not in `device.Dram`, or `latents` not in `host.Dram`.
-            ValueError: The pipeline refuses `latents`, or lies on another device.
+            TypeError: This denoiser is not in `device.Dram`.
+            ValueError: The pipeline refuses an operand of `input`, or lies on another device.
+            NotImplementedError: The pipeline does not serve `input.latent`.
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
-    def __call__(
-        self: AudioVae[engine.device.Dram],
-        device: engine.Device,
-        latents: engine.Tensor[engine.host.Dram],
-    ) -> engine.Tensor[engine.host.Dram]:
+    def __call__(self: Denoiser[engine.device.Dram], device: engine.Device, input: Input) -> Output:
         r"""
-        Alias for `forward(device, latents)`.
+        Alias for `forward(device, input)`.
         """
 
 @typing.final
-class Denoiser(typing.Generic[_M]):
+class Embedder(typing.Generic[_M]):
     r"""
-    Denoiser evaluations and optional retained rows, with solver updates in the framework.
+    Embedding stage view of a `Denoiser` in memory `M`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
-        self: Denoiser[engine.device.Dram], device: engine.Device, step: StepInput
-    ) -> StepOutput:
+        self: Embedder[engine.device.Dram], device: engine.Device, input: Input
+    ) -> tuple[engine.Tensor[engine.device.Dram], Context]:
         r"""
-        Evaluate one denoising step on `device`, computing every block and retaining no rows.
+        Run the denoiser's embedding stage on `device`, returning `(hidden, context)`.
 
         Raises:
-            TypeError: This denoiser is not in `device.Dram`.
-            ValueError: The pipeline refuses an operand of `step`, or lies on another device.
+            TypeError: This embedder is not in `device.Dram`.
+            ValueError: The pipeline refuses an operand of `input`, or lies on another device.
+            NotImplementedError: The pipeline does not serve `input.latent`.
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def __call__(
-        self: Denoiser[engine.device.Dram], device: engine.Device, step: StepInput
-    ) -> StepOutput:
+        self: Embedder[engine.device.Dram], device: engine.Device, input: Input
+    ) -> tuple[engine.Tensor[engine.device.Dram], Context]:
         r"""
-        Alias for `forward(device, step)`.
+        Alias for `forward(device, input)`.
         """
-    def forward_cached(
-        self: Denoiser[engine.device.Dram],
-        device: engine.Device,
-        step: StepInput,
-        decide: collections.abc.Callable[[tuple[float, float] | None], bool],
-    ) -> StepOutput:
-        r"""
-        Evaluate one denoising step as `forward` does, retaining its rows for the next cached step.
 
-        `decide` runs once, on this thread, with the mean distance to the prior step's probe and
-        that probe's mean norm, or `None` without a prior step. `True` computes every block and
-        `False` reuses the residual. An exception it raises reaches the caller unchanged and
-        discards the retained rows.
+@typing.final
+class Head(typing.Generic[_M]):
+    r"""
+    Output head stage view of a `Denoiser` in memory `M`.
+    """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
+    def forward(
+        self: Head[engine.device.Dram],
+        device: engine.Device,
+        hidden: engine.Tensor[engine.device.Dram],
+        context: Context,
+    ) -> Output:
+        r"""
+        Project final `hidden` rows with `context` into velocity outputs on `device`.
 
         Raises:
-            TypeError: This denoiser is not in `device.Dram`, or `decide` is not callable.
-            ValueError: The pipeline refuses an operand of `step`, or lies on another device.
+            TypeError: This head is not in `device.Dram`, or `hidden` is not in `device.Dram`.
+            ValueError: `hidden` has another shape, dtype, or mapping, or lies on another device.
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
-    def reset_cache(self: Denoiser[engine.device.Dram]) -> None:
+    def __call__(
+        self: Head[engine.device.Dram],
+        device: engine.Device,
+        hidden: engine.Tensor[engine.device.Dram],
+        context: Context,
+    ) -> Output:
         r"""
-        Discard the rows `forward_cached` retained, once a running step ends, for a new generation.
+        Alias for `forward(device, hidden, context)`.
+        """
+
+@typing.final
+class Input:
+    r"""
+    Device operands of one denoising step.
+    """
+    @property
+    def time(self) -> engine.Tensor[engine.device.Dram]:
+        r"""
+        Timestep tensor in `device.Dram`.
+        """
+    @property
+    def condition(self) -> engine.Tensor[engine.device.Dram]:
+        r"""
+        Conditioning tensor in `device.Dram`.
+        """
+    @property
+    def latent(self) -> Latent:
+        r"""
+        Noisy latent operand in `device.Dram`.
+        """
+    def __new__(
+        cls,
+        *,
+        time: engine.Tensor[engine.device.Dram],
+        condition: engine.Tensor[engine.device.Dram],
+        latent: Latent,
+    ) -> Input:
+        r"""
+        Hold the device-resident operands of one denoising step.
 
         Raises:
-            TypeError: This denoiser is not in `device.Dram`.
-            RuntimeError: `decide` of a running step called this.
+            TypeError: `time` or `condition` is not in `device.Dram`.
         """
+
+@typing.final
+class Latent:
+    r"""
+    Noisy latent operand of one denoising step, in device memory.
+    """
+    @staticmethod
+    def video(latent: engine.Tensor[engine.device.Dram]) -> Latent:
+        r"""
+        Single video latent tensor in `device.Dram`.
+
+        Raises:
+            TypeError: `latent` is not in `device.Dram`.
+        """
+    @staticmethod
+    def guided(
+        latent: engine.Tensor[engine.device.Dram],
+        image: engine.Tensor[engine.device.Dram],
+        reference: engine.Tensor[engine.device.Dram],
+    ) -> Latent:
+        r"""
+        Video latent conditioned on `image` and `reference` tensors in `device.Dram`.
+
+        Raises:
+            TypeError: A tensor is not in `device.Dram`.
+        """
+    @staticmethod
+    def audio_video(
+        video: engine.Tensor[engine.device.Dram],
+        audio: engine.Tensor[engine.device.Dram],
+        position: engine.Tensor[engine.device.Dram],
+    ) -> Latent:
+        r"""
+        Joint `video` and `audio` latents with packed `position` coordinates in `device.Dram`.
+
+        Raises:
+            TypeError: A tensor is not in `device.Dram`.
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class Layer(typing.Generic[_M]):
+    r"""
+    One transformer block view of a `Denoiser` in memory `M`.
+    """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
+    def forward(
+        self: Layer[engine.device.Dram],
+        device: engine.Device,
+        hidden: engine.Tensor[engine.device.Dram],
+        context: Context,
+    ) -> engine.Tensor[engine.device.Dram]:
+        r"""
+        Run this transformer block on `device` over `hidden` and `context`.
+
+        Raises:
+            TypeError: This layer is not in `device.Dram`, or `hidden` is not in `device.Dram`.
+            ValueError: `hidden` has another shape, dtype, or mapping, or lies on another device.
+            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+        """
+    def __call__(
+        self: Layer[engine.device.Dram],
+        device: engine.Device,
+        hidden: engine.Tensor[engine.device.Dram],
+        context: Context,
+    ) -> engine.Tensor[engine.device.Dram]:
+        r"""
+        Alias for `forward(device, hidden, context)`.
+        """
+
+@typing.final
+class Output:
+    r"""
+    Velocity outputs of one denoising step, in device memory.
+    """
+    @property
+    def video(self) -> engine.Tensor[engine.device.Dram]:
+        r"""
+        Video velocity tensor in `device.Dram`.
+        """
+    @property
+    def audio(self) -> engine.Tensor[engine.device.Dram] | None:
+        r"""
+        Audio velocity tensor in `device.Dram`, or `None` for video-only pipelines.
+        """
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Spec:
@@ -137,112 +280,6 @@ class Spec:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
-class StepInput:
-    r"""
-    Host operands of one denoising step, whose times and masks already express the operation asked
-    for.
-    """
-    @property
-    def times(self) -> tuple[builtins.float, builtins.float]:
-        r"""
-        The effective timesteps of the video, then of the audio.
-        """
-    @property
-    def text_rows(self) -> builtins.list[builtins.int]:
-        r"""
-        The sequence rows that hold the text.
-        """
-    @property
-    def audio_rows(self) -> builtins.list[builtins.int]:
-        r"""
-        The sequence rows that hold the audio.
-        """
-    @property
-    def video_rows(self) -> builtins.list[builtins.int]:
-        r"""
-        The sequence rows that hold the video.
-        """
-    @property
-    def selected_video(self) -> builtins.list[builtins.int]:
-        r"""
-        The video rows whose velocities the step returns, in order.
-        """
-    @property
-    def bounds(self) -> builtins.list[builtins.int]:
-        r"""
-        The packed `[0, live rows, sequence]`.
-        """
-    @property
-    def video_mask(self) -> builtins.list[builtins.bool]:
-        r"""
-        Whether each selected video row takes its velocity or stays zero.
-        """
-    @property
-    def audio_mask(self) -> builtins.list[builtins.bool]:
-        r"""
-        Whether each audio row takes its velocity or stays zero.
-        """
-    @property
-    def prompt(self) -> engine.Tensor[engine.host.Dram]:
-        r"""
-        BF16 `[tokens, width]`, one row for each valid text token.
-        """
-    @property
-    def video(self) -> engine.Tensor[engine.host.Dram]:
-        r"""
-        FP32 `[sequence, patch]`, a row for each row of the packed sequence.
-        """
-    @property
-    def audio(self) -> engine.Tensor[engine.host.Dram]:
-        r"""
-        FP32 `[sequence, latent]`, a row for each row of the packed sequence.
-        """
-    @property
-    def positions(self) -> engine.Tensor[engine.host.Dram]:
-        r"""
-        FP64 `[sequence, 3]`, the coordinates of each row of the packed sequence.
-        """
-    def __new__(
-        cls,
-        *,
-        prompt: engine.Tensor[engine.host.Dram],
-        video: engine.Tensor[engine.host.Dram],
-        audio: engine.Tensor[engine.host.Dram],
-        positions: engine.Tensor[engine.host.Dram],
-        times: tuple[builtins.float, builtins.float],
-        text_rows: typing.Sequence[builtins.int],
-        audio_rows: typing.Sequence[builtins.int],
-        video_rows: typing.Sequence[builtins.int],
-        selected_video: typing.Sequence[builtins.int],
-        bounds: typing.Sequence[builtins.int],
-        video_mask: typing.Sequence[builtins.bool],
-        audio_mask: typing.Sequence[builtins.bool],
-    ) -> StepInput:
-        r"""
-        Hold the operands of one step, which `Denoiser` checks against its pipeline and copies when
-        a call runs.
-
-        Raises:
-            TypeError: A tensor is not in `host.Dram`.
-        """
-
-@typing.final
-class StepOutput:
-    r"""
-    Finished velocities of one denoising step.
-    """
-    @property
-    def video(self) -> engine.Tensor[engine.host.Dram]:
-        r"""
-        FP32 `[rows, patch]`, a row for each row of `StepInput.selected_video`, in order.
-        """
-    @property
-    def audio(self) -> engine.Tensor[engine.host.Dram]:
-        r"""
-        FP32 `[rows, latent]`, a row for each row of `StepInput.audio_rows`, in order.
-        """
-
-@typing.final
 class Text(typing.Generic[_M]):
     r"""
     Text encoder layers of the pipeline.
@@ -250,82 +287,53 @@ class Text(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
-        self: Text[engine.device.Dram], device: engine.Device, tokens: typing.Sequence[builtins.int]
-    ) -> engine.Tensor[engine.host.Dram]:
+        self: Text[engine.device.Dram],
+        device: engine.Device,
+        tokens: engine.Tensor[engine.device.Dram],
+    ) -> engine.Tensor[engine.device.Dram]:
         r"""
-        Encode formatted prompt `tokens` on `device` into BF16 rows before final normalization,
-        `[tokens, width]`, one for each token in order. This discards the rows a cached denoising
-        step retained.
+        Encode 1D I32 prompt `tokens` (`[tokens]`) on `device` into BF16 rows `[tokens, width]` in
+        `device.Dram`, one for each token in order.
 
         Raises:
-            TypeError: This text encoder is not in `device.Dram`.
+            TypeError: This text encoder is not in `device.Dram`, or `tokens` not in `device.Dram`.
             ValueError: The pipeline refuses `tokens`, or lies on another device.
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def __call__(
-        self: Text[engine.device.Dram], device: engine.Device, tokens: typing.Sequence[builtins.int]
-    ) -> engine.Tensor[engine.host.Dram]:
+        self: Text[engine.device.Dram],
+        device: engine.Device,
+        tokens: engine.Tensor[engine.device.Dram],
+    ) -> engine.Tensor[engine.device.Dram]:
         r"""
         Alias for `forward(device, tokens)`.
         """
 
-@typing_extensions.disjoint_base
-class VideoTarget:
-    r"""
-    What a `VideoVae` decodes latents into.
-    """
-    def __repr__(self) -> builtins.str: ...
-    @typing.final
-    class Video(VideoTarget):
-        r"""
-        Video frames, the last `frames` of them when given.
-        """
-
-        __match_args__ = ("frames",)
-        @property
-        def frames(self) -> builtins.int | None: ...
-        def __new__(cls, frames: builtins.int | None = None) -> VideoTarget.Video: ...
-
-    @typing.final
-    class Image(VideoTarget):
-        r"""
-        A single still image.
-        """
-
-        __match_args__ = ()
-        def __new__(cls) -> VideoTarget.Image: ...
-
 @typing.final
-class VideoVae(typing.Generic[_M]):
+class Vae(typing.Generic[_M]):
     r"""
-    Video VAE decoder, tile order, and stitching, with optional last-frame trimming.
+    VAE decoder view in memory `M`, returning decoded media samples in `device.Dram`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
-        self: VideoVae[engine.device.Dram],
+        self: Vae[engine.device.Dram],
         device: engine.Device,
-        latents: engine.Tensor[engine.host.Dram],
-        *,
-        target: VideoTarget | None = None,
-    ) -> engine.Tensor[engine.host.Dram]:
+        latents: engine.Tensor[engine.device.Dram],
+    ) -> engine.Tensor[engine.device.Dram]:
         r"""
-        Decode FP32 `latents` on `device` into channel-first FP32 frames
-        `[batch, channel, frame, row, column]`, as `target` asks, by default every video frame.
+        Decode FP32 `latents` on `device` into FP32 media samples in `device.Dram`.
 
         Raises:
-            TypeError: This video decoder is not in `device.Dram`, or `latents` not in `host.Dram`.
-            ValueError: The pipeline refuses an operand, or lies on another device.
-            NotImplementedError: The pipeline does not decode `target`.
+            TypeError: This decoder is not in `device.Dram`, or `latents` not in `device.Dram`.
+            ValueError: The pipeline refuses `latents`, or lies on another device.
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def __call__(
-        self: VideoVae[engine.device.Dram],
+        self: Vae[engine.device.Dram],
         device: engine.Device,
-        latents: engine.Tensor[engine.host.Dram],
-        *,
-        target: VideoTarget | None = None,
-    ) -> engine.Tensor[engine.host.Dram]:
+        latents: engine.Tensor[engine.device.Dram],
+    ) -> engine.Tensor[engine.device.Dram]:
         r"""
-        Alias for `forward(device, latents, target=target)`.
+        Alias for `forward(device, latents)`.
         """
