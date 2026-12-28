@@ -226,17 +226,15 @@ fn hbm_addr<D: MaterializableScalar, C: M, S: M>(tensor: &HbmTensor<D, C, S>) ->
     alias_hbm(tensor).into_buffer().addr()
 }
 
-fn copy_hbm_into<D: MaterializableScalar, C: M, S: M>(
-    src: &HbmTensor<D, C, S>,
-    dst: &mut HbmTensor<D, C, S>,
+/// Copies the bytes of `src` into `dst` on every chip, without the host.
+fn copy_hbm_into(
+    src: &HbmBuffer,
+    dst: &mut HbmBuffer,
     device: &mut Device,
     path: &str,
 ) -> Result<(), Error> {
-    let transfer = async {
-        let host = src.to_host::<m![{ C }, { S }]>(&mut device.pdma).await?;
-        host.to_hbm::<C, S>(&mut device.pdma).output(dst).await
-    };
-    block_on(task::unconstrained(transfer)).map_err(|source| Error::Device {
+    let copy = src.copy(&mut device.pdma).output(dst).into_future();
+    block_on(task::unconstrained(copy)).map_err(|source| Error::Device {
         path: path.into(),
         source,
     })
@@ -555,7 +553,7 @@ impl<'a> PatchOp<'a, Hbm, Delta> for ReplaceHbm<'_> {
             match delta {
                 Some(source) => source.write_hbm(&mut dst, self.upload.device, &layer_path)?,
                 None => {
-                    let src = target.layer(layer);
+                    let (src, mut dst) = (target.layer(layer).into_buffer(), dst.into_buffer());
                     copy_hbm_into(&src, &mut dst, self.upload.device, &layer_path)?;
                 }
             }
@@ -665,7 +663,7 @@ mod tests {
     use super::{hbm_addr, hbm_to_host};
     use crate::Error;
     use crate::checkpoint::{
-        Children, Load, Loader, View, download, load, to_hbm, to_host, upload,
+        Children, Load, Loader, View, download, load, replace, to_hbm, to_host, upload,
     };
     use crate::tensor::{Dtype, Source, StagedTensor, Tensor, host};
     use furiosa_opt_kernels::tensor::memory::StackedTensor;
@@ -778,6 +776,35 @@ mod tests {
             assert!(host.table.shared().is_some());
             assert_eq!(host.table.shared(), host.head.shared());
             assert_eq!([bytes(&host.layers[0]), bytes(&host.layers[1])], expected);
+        }
+        Ok(())
+    }
+
+    /// A stack with one changed layer becomes a new one that holds the other layer's bytes too; the
+    /// old stack keeps its own.
+    #[test]
+    fn replaces_one_layer_of_a_stack() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let stored = stored();
+        let [first, second] =
+            ["layers.0.weight", "layers.1.weight"].map(|name| padded(&stored[name]));
+        let sources = load::<Sources>(View::from_tensors(&stored))?;
+        let base = to_hbm::<Resident>(&sources, &mut device)?;
+        let [changed, _] = sources.layers;
+        let delta = Tree {
+            table: None,
+            layers: [None, Some(changed)],
+            head: None,
+        };
+        let replaced = replace::<Resident>(&base, &delta, &mut device)?;
+        for (resident, expected) in [(&base, [&first, &second]), (&replaced, [&first, &first])] {
+            for (at, expected) in expected.into_iter().enumerate() {
+                let layer = resident.layers.layer(at);
+                assert_eq!(
+                    &bytes(&hbm_to_host(&layer, &mut device, "layer")?),
+                    expected
+                );
+            }
         }
         Ok(())
     }
