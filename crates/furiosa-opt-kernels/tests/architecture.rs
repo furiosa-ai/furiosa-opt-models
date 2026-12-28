@@ -87,7 +87,6 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/attention/gqa/shard.rs",
     "src/ops/functional/attention/output.rs",
     "src/ops/functional/convolution/mod.rs",
-    "src/ops/functional/linear/fp8/block.rs",
     "src/ops/functional/linear/nvfp4/rows.rs",
     "src/ops/functional/linear/nvfp4/summed.rs",
     "src/ops/functional/linear/stream.rs",

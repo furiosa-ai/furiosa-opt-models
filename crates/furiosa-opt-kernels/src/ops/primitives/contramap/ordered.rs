@@ -219,3 +219,29 @@ where
             .commit()
     }
 }
+
+impl<'a, D, V: VeScalar, To: M, Chip: M, Cluster: M, Slice: M, Source: M, Elem: M, O, Route>
+    Module<(DmTensorView<'a, D, Chip, Cluster, Slice, Source>, Route)>
+    for Contramap<VrfTensor<V, Chip, Cluster, To, Elem>, Routed<O, Sub>>
+where
+    D: MaterializableScalar + FetchCast<V>,
+    O: Fetching<D>,
+    Route: Switched<O>,
+{
+    type Output = VrfTensor<V, Chip, Cluster, To, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (source, route): (DmTensorView<'a, D, Chip, Cluster, Slice, Source>, Route),
+    ) -> Self::Output {
+        device
+            .sub
+            .begin(source)
+            .fetch::<O::FetchTime, O::Fetch>()
+            .fetch_cast::<V>()
+            .switch::<To, Route::Time>(route.config())
+            .collect::<O::Time, O::Packet>()
+            .to_vrf()
+    }
+}

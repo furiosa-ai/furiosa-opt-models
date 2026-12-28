@@ -56,8 +56,8 @@ pub struct Everywhere;
 pub struct Dense;
 
 /// An axis held a value a slice, read in `Order`: the slices that the destination does not tell
-/// apart combine theirs.
-pub struct Slices<Order>(PhantomData<fn() -> Order>);
+/// apart combine theirs. With [`Dense`], the rows' values lie one after another.
+pub struct Slices<Order, Kept = ()>(PhantomData<fn() -> (Order, Kept)>);
 
 /// The stage functions of a fold: `f` before it, of a source read as `As`, and `g` after it, of
 /// folded values `Mid`.
@@ -798,12 +798,14 @@ where
     }
 }
 
-impl<const BY: Monoid, Dst: Destination, O: Order> Fold<BY, Dst, Slices<O>> {
+impl<const BY: Monoid, Dst: Destination, O: Order, Kept> Fold<BY, Dst, Slices<O, Kept>> {
     /// Folds the values as they are.
-    pub const fn new<Unit: TensorUnit>(unit: Unit) -> Fold<BY, Dst, Slices<O>, Unit> {
+    pub const fn new<Unit: TensorUnit>(unit: Unit) -> Fold<BY, Dst, Slices<O, Kept>, Unit> {
         Fold(unit, (), PhantomData)
     }
+}
 
+impl<const BY: Monoid, Dst: Destination, O: Order> Fold<BY, Dst, Slices<O>> {
     /// Folds `f` of a stream of what the lanes of `Dst` hold.
     pub const fn on<const T: Tu, Slice: M, Unit, F, Stage, Stashed>(
         unit: Unit,
@@ -936,5 +938,46 @@ where
         let stream = read::<T, O, _, Out::Lane, _, _, _, _>(Unit::context(device), input);
         let folded = Out::Lane::first_across::<BY, T, _, _, _, To, _, _>(stream);
         sink.store(Out::trim::<_, _, _, _, _, _, O::Kept>(folded))
+    }
+}
+
+impl<
+    'a,
+    const T: Tu,
+    const BY: Monoid,
+    Args,
+    S,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    To,
+    Source,
+    Elem,
+    O,
+    Unit,
+> Module<Args> for Fold<BY, DmTensor<Out, Chip, Cluster, To, Elem>, Slices<O, Dense>, Unit>
+where
+    Args: Call<Alone, Inputs = DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Sink = S>,
+    S: Sink<T, Out, Chip, Cluster, To, Elem>,
+    In: MaterializableScalar + FetchCast<Out::Lane>,
+    Out: Stored,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Source: M,
+    Elem: M,
+    O: Fetching<In> + Order<Packet = m![1 # 8]>,
+    Unit: TensorUnit<Context = TuContext<T>>,
+{
+    type Output = S::Output;
+
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let (input, sink) = args.split();
+        let stream = read::<T, O, _, Out::Lane, _, _, _, _>(Unit::context(device), input);
+        let folded = Out::Lane::first_across::<BY, T, _, _, _, To, _, _>(stream);
+        sink.store(Out::pack(folded))
     }
 }

@@ -5,14 +5,13 @@ use super::super::projection::{Block, Cluster, Reduced, Slices};
 use super::Vector;
 use crate::Module;
 use crate::ops::functional::activation::elementwise::cast::Finite;
-use crate::ops::primitives::Contramap;
-use crate::ops::primitives::fold::dot::rounded::Rounded;
-use crate::ops::primitives::method::{Direct, Sub, VRF};
+use crate::ops::primitives::fold::dot::products::{Products, Stay};
+use crate::ops::primitives::method::{Direct, Main, Sub, VRF};
+use crate::ops::primitives::{Along, Contramap, Dense, Fold, Map, Monoid, Packets, fold};
 use crate::tensor::memory::Memory;
 use crate::tensor::quant::BlockScaled;
 use crate::tensor::quant::fp8::{self, Blocks, GROUP, Group, Scales};
 use core::borrow::Borrow;
-use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// Multiplying by the reciprocal, not dividing, rounds each scale as the reference quantizer does.
@@ -20,9 +19,6 @@ const RECIPROCAL: f32 = 1.0 / f8e4m3::LARGEST;
 
 /// The scale of a group whose magnitudes all stay below 1e-10.
 const FLOOR: f32 = 1e-10 * RECIPROCAL;
-
-/// Clears an FP32 sign bit.
-const MAGNITUDE: f32 = f32::from_bits(0x7fff_ffff);
 
 /// The four output rows of a slice that one tile contracts.
 type Elements<O> = m![O % ({ Block<O> }) = 4];
@@ -37,144 +33,13 @@ type Input<I, O, D, Chips> = DmTensor<D, Chips, Cluster, Slices<I, O>, m![I % (I
 type Grouped<I, O, D, Chips> = DmTensor<D, Chips, Cluster, Slices<I, O>, m![{ Half<I> }, Group]>;
 type Register<I, O, Chips> = VrfTensor<f32, Chips, Cluster, Slices<I, O>, m![{ Half<I> }, 1 # 8]>;
 
-/// The quantization passes over BF16 activations in DM, read in `Fetched` packets of 16, `Eighths`
-/// of eight and `Fourths` of four: each of the `Units` 128-input groups takes one scale.
-pub(super) struct Activations<Units, Fetched, Eighths, Fourths>(
-    PhantomData<(Units, Fetched, Eighths, Fourths)>,
-);
-
-impl<Units: M, Fetched: M, Eighths: M, Fourths: M> Activations<Units, Fetched, Eighths, Fourths> {
-    /// Each group's scale, its largest magnitude times [`RECIPROCAL`] and at least [`FLOOR`], in
-    /// the first of eight lanes, as the stream a caller lays out.
-    pub(super) fn scales<'l, X: M, C: M, S: M, E: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
-        input: DmTensorView<'l, bf16, X, C, S, E>,
-    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, X, C, S, Units, m![1 # 8]> {
-        main.begin(input)
-            .fetch::<Fetched, m![Group % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<Eighths, m![Group % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
-            .vector_narrow_split::<Fourths, m![Group % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), RECIPROCAL)
-            .vector_intra_slice_reduce::<Group, Units, m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, FLOOR)
-            .vector_final()
-    }
-
-    /// The activations over their groups' `scale` in E4M3, as the stream a caller commits.
-    pub(super) fn quantized<'l, X: M, C: M, S: M, E: M, Scale: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
-        input: DmTensorView<'l, bf16, X, C, S, E>,
-        scale: &VrfTensor<f32, X, C, S, Scale>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, f8e4m3, X, C, S, Eighths, m![Group % 8]> {
-        main.begin(input)
-            .fetch::<Fetched, m![Group % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<Eighths, m![Group % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Fourths, m![Group % 4]>()
-            .vector_fp_div(scale)
-            .vector_widen_concat::<Eighths, m![Group % 8]>()
-            .vector_final()
-            .cast::<f8e4m3, m![Group % 8 # 32]>()
-            .commit_trim::<m![Group % 8]>()
-    }
-}
-
-/// A slice's sums of `Rows` weight rows over `Blocks` 128-input blocks of `In` against `Lanes`
-/// activations, fetched as `Fetched`, split as `Narrow`/`Half`, reduced into `Reduced`.
-pub(super) struct Sums<In, Rows, Blocks, Lanes, Fetched, Narrow, Half, Reduced = Rows>(
-    PhantomData<(In, Rows, Blocks, Lanes, Fetched, Narrow, Half, Reduced)>,
-);
-
-impl<In: AxisName, Rows: M, Blocks: M, Lanes: M, Fetched: M, Narrow: M, Half: M, Reduced: M>
-    Sums<In, Rows, Blocks, Lanes, Fetched, Narrow, Half, Reduced>
-{
-    /// Each block's FP32 sum of `weight` against `lanes`, times its `activation` scale, then its
-    /// weight `scale`, added over the slice's blocks, as the stream a caller commits.
-    pub(super) fn of<'l, X: M, C: M, S: M, E: M, L: M, T: M, A: M, W: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
-        weight: DmTensorView<'l, f8e4m3, X, C, S, E>,
-        lanes: &'l TrfTensor<f8e4m3, X, C, S, L, T>,
-        (activation, scale): (&VrfTensor<f32, X, C, S, A>, &VrfTensor<f32, X, C, S, W>),
-    ) -> CommitTrimTensor<'l, { Tu::Main }, f32, X, C, S, Rows, Lanes> {
-        let sums = main
-            .begin(weight)
-            .fetch::<Fetched, m![In % 32]>()
-            .collect::<Fetched, m![In % 32]>()
-            .contract_outer::<m![{ Rows }, { Blocks }, In % 128 / 64], m![In % 64], _, _, _>(lanes)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![{ Rows }, { Blocks }]>()
-            .contract_lane::<m![{ Rows }, { Blocks }], Lanes>(LaneMode::Interleaved)
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero);
-        if const { Narrow::SIZE == Rows::SIZE * Blocks::SIZE } {
-            sums.vector_narrow_trim::<Half>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), activation)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), scale)
-                .vector_intra_slice_reduce::<In, Rows, Half>(IntraSliceReduceOpF32::Add)
-                .vector_widen_pad::<Lanes>()
-                .vector_final()
-                .commit_trim::<Lanes>()
-        } else {
-            sums.vector_narrow_split::<Narrow, Half>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), activation)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), scale)
-                .vector_intra_slice_reduce::<In, Reduced, Half>(IntraSliceReduceOpF32::Add)
-                .vector_widen_concat::<Rows, Lanes>()
-                .vector_final()
-                .commit_trim::<Lanes>()
-        }
-    }
-}
-
-/// The slices' FP32 sums of `Rows` outputs, `Lane` lanes each, added over the slices into
-/// `Reduced` and rounded once to BF16, four outputs of `Out` a packet in `Grouped` order.
-pub(super) struct Totals<Out, Rows, Lane, Reduced, Grouped>(
-    PhantomData<(Out, Rows, Lane, Reduced, Grouped)>,
-);
-
-impl<Out: AxisName, Rows: M, Lane: M, Reduced: M, Grouped: M>
-    Totals<Out, Rows, Lane, Reduced, Grouped>
-{
-    /// The `sums` added over the slices and rounded, as the stream a caller commits.
-    pub(super) fn of<'l, X: M, C: M, S: M, E: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
-        sums: DmTensorView<'l, f32, X, C, S, E>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, bf16, X, C, Reduced, Grouped, m![Out % 4]> {
-        let sums = main
-            .begin(sums)
-            .fetch::<Rows, m![{ Lane } # 8]>()
-            .collect::<Rows, m![{ Lane } # 8]>()
-            .vector_init()
-            .vector_inter_slice_reduce::<Reduced, Rows>(InterSliceReduceOpF32::Add)
-            .vector_final();
-        Rounded::rounded::<bf16, _, _, _, _, Lane, Grouped, m![Out % 4], _>(sums)
-    }
-}
-
-/// A slice's block sums of one four-row tile.
-type Tile<I, O> = Sums<
-    I,
-    Elements<O>,
-    Half<I>,
-    m![1 # 8],
-    m![{ Elements<O> }, I % (I / 2) / 32],
-    m![{ Elements<O> }, { Half<I> }],
-    m![1 # 4],
->;
-
-/// The quantization of a slice's input half.
-type Halves<I> = Activations<
-    Half<I>,
-    m![{ Half<I> }, Group / 16],
+/// The activations of a half, eight a packet.
+type Eighths<I> = Packets<
     m![{ Half<I> }, Group / 8],
-    m![{ Half<I> }, Group / 4],
+    m![Group % 8],
+    m![Group % 8],
+    m![{ Half<I> }, Group / 16],
+    m![Group % 16],
 >;
 
 impl<I: AxisName, O: AxisName, Chips: M + 'static, X: Memory>
@@ -205,15 +70,24 @@ where
             input.to_dm(&mut device.tdma);
         let input: Input<I, O, bf16, Chips> = unsafe { input.reshape() };
         let input: Grouped<I, O, bf16, Chips> = unsafe { input.reshape() };
-        let scales: DmTensor<f32, Chips, Cluster, Slices<I, O>, m![{ Half<I> }, 1 # 8]> =
-            Halves::<I>::scales(&mut device.main, input.view())
-                .commit_trim::<m![1 # 8]>()
-                .commit();
+        let scales: DmTensor<f32, Chips, Cluster, Slices<I, O>, m![{ Half<I> }, 1 # 8]> = Fold::<
+            { Monoid::Max },
+            DmTensor<f32, _, _, _, _>,
+            Along<Group, Eighths<I>, Half<I>>,
+        >::on(
+            Main,
+            |x| x.abs().narrow().mul(RECIPROCAL),
+            |largest| largest.pad().max(FLOOR),
+        )
+        .forward(&mut *device, input.view());
         let activation: Register<I, O, Chips> =
             Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
                 .forward(device, scales.view());
         let quantized: Grouped<I, O, f8e4m3, Chips> =
-            Halves::<I>::quantized(&mut device.main, input.view(), &activation).commit();
+            Map::<DmTensor<f8e4m3, _, _, _, _>, Eighths<I>>::on(Main, |x| {
+                x.narrow().div(&activation).widen()
+            })
+            .forward(&mut *device, input.view());
         let quantized: Input<I, O, f8e4m3, Chips> = unsafe { quantized.reshape() };
         let quantized: TrfTensor<f8e4m3, Chips, Cluster, Slices<I, O>, m![1], m![I % (I / 2)]> =
             Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
@@ -253,22 +127,40 @@ where
                 );
             // The two scale products sit in one vector chain with the block sum; the halves add up
             // after the loop, as a chain that also reduces across slices does not lower.
-            Tile::<I, O>::of(
-                &mut device.main,
-                weight.view(),
-                &quantized,
-                (&activation, &scale),
+            Fold::<
+                { Monoid::Sum },
+                DmTensor<f32, Chips, Cluster, Slices<I, O>, m![1]>,
+                Products<
+                    Packets<m![{ Elements<O> }, I % (I / 2) / 32], m![I % 32]>,
+                    Packets<m![{ Elements<O> }, I % (I / 2) / 32], m![I % 32]>,
+                    Packets<m![{ Elements<O> }, { Half<I> }, I % 128 / 64], m![I % 64]>,
+                    Packets<m![{ Elements<O> }, { Half<I> }], m![1]>,
+                    Packets<m![{ Elements<O> }, { Half<I> }], m![1 # 8]>,
+                >,
+            >::folded::<I, Elements<O>, m![(1 # 8) % 4], _, _, _, _, _, _, _, _, _, _>(
+                Stay,
+                LaneMode::Interleaved,
+                |x| x.first().mul(&activation).mul1(&scale),
+                |sum| sum.pad(),
             )
-            .commit_view(halves.view_mut().tile::<m![O % ({ Block<O> })], 4, m![
-                { Elements<O> } #{!} ({ Block<O> }), 1 # 8
-            ]>(4 * tile));
+            .forward(
+                &mut *device,
+                (
+                    weight.view(),
+                    &quantized,
+                    halves.view_mut().tile::<m![O % ({ Block<O> })], 4, m![
+                        { Elements<O> } #{!} ({ Block<O> }), 1 # 8
+                    ]>(4 * tile),
+                ),
+            );
         }
         let output: DmTensor<bf16, Chips, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
-            Totals::<O, m![O % ({ Block<O> })], m![1], Reduced<O>, m![O % ({ Block<O> }) / 4]>::of(
-                &mut device.main,
-                halves.view(),
-            )
-            .commit();
+            Fold::<
+                { Monoid::Sum },
+                _,
+                fold::Slices<Packets<m![O % ({ Block<O> })], m![1 # 8]>, Dense>,
+            >::new(Main)
+            .forward(&mut *device, halves.view());
         output.to_hbm(&mut device.tdma)
     }
 }

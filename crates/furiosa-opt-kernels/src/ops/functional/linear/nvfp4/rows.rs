@@ -16,9 +16,9 @@ use crate::ops::functional::linear::kernel::Contraction;
 use crate::ops::functional::linear::quantize::{Group, Quantization};
 use crate::ops::functional::linear::tiling;
 use crate::ops::functional::normalization::Spread;
-use crate::ops::primitives::Contramap;
 use crate::ops::primitives::fold::dot::rounded::Rounded;
 use crate::ops::primitives::method::{Direct, Sub, VRF};
+use crate::ops::primitives::{Contramap, Packets, Routed};
 use crate::tensor::axis::Tile;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Memory;
@@ -422,13 +422,13 @@ fn broadcast(
     value: &Scale,
 ) -> VrfTensor<f32, Chip, m![2], m![256], m![1 # 8]> {
     let in_dm: DmTensor<f32, Chip, m![2], m![1 # 256], m![1 # 8]> = value.to_dm(&mut device.tdma);
-    device
-        .sub
-        .begin(in_dm.view())
-        .fetch::<m![1], m![1 # 8]>()
-        .switch::<m![256], m![1]>(SwitchConfig::CustomBroadcast { ring_size: 256 })
-        .collect::<m![1], m![1 # 8]>()
-        .to_vrf()
+    Contramap::<VrfTensor<_, _, _, _, _>, Routed<Packets<m![1], m![1 # 8]>, Sub>>::new().forward(
+        device,
+        (
+            in_dm.view(),
+            SwitchConfig::CustomBroadcast { ring_size: 256 },
+        ),
+    )
 }
 
 #[cfg(test)]

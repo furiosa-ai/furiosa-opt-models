@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::primitives::float::Float;
-use crate::ops::primitives::fold::{Fold, Monoid};
+use crate::ops::primitives::fold::{Fold, Monoid, Reduced};
 use crate::ops::primitives::method::Main;
 use crate::ops::primitives::pass::{Eight, Order, Packets, Sink};
 use crate::ops::primitives::stream::Lanes;
@@ -355,6 +355,97 @@ where
     }
 }
 
+/// The sums of each slice folded over `Axis` to `RowTime` packets of `RowLane`: `f` of them before
+/// the fold and `g` after it.
+pub struct Folding<Axis, RowTime, RowLane, F, G>(F, G, PhantomData<(Axis, RowTime, RowLane)>);
+
+impl<
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Sums: Order,
+    Out,
+    Axis: AxisName,
+    RowTime: M,
+    RowLane: M,
+    F,
+    G,
+    First,
+    Last,
+    FourTime,
+    Four,
+    Rows,
+    RowPacket,
+    Stashed,
+> Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Folding<Axis, RowTime, RowLane, F, G>
+where
+    F: for<'l> Fn(
+        Eight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, Sums::Time, Sums::Packet>,
+    ) -> Lanes<
+        'l,
+        { Tu::Main },
+        First,
+        Chip,
+        Cluster,
+        Slice,
+        FourTime,
+        Four,
+        f32,
+        Stashed,
+    >,
+    G: for<'l> Fn(
+        Lanes<
+            'l,
+            { Tu::Main },
+            stage::IntraSliceReduce,
+            Chip,
+            Cluster,
+            Slice,
+            RowTime,
+            RowLane,
+            f32,
+            Stashed,
+        >,
+    ) -> Eight<
+        'l,
+        { Tu::Main },
+        Last,
+        Chip,
+        Cluster,
+        Slice,
+        Rows,
+        RowPacket,
+        f32,
+        Stashed,
+    >,
+    First: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
+    Last: stage::Stage,
+    FourTime: M,
+    Four: M,
+    Rows: M,
+    RowPacket: M,
+    Stashed: StashState,
+{
+    type Time = Rows;
+    type Packet = RowPacket;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, Slice, Rows, RowPacket>
+    where
+        Out: Float,
+    {
+        let stream = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero));
+        let folded =
+            f32::within::<{ Monoid::Sum }, _, _, _, _, _, _, _, _, Axis, RowTime, RowLane>((self
+                .0)(
+                stream,
+            ));
+        Out::trim((self.1)(folded).0.vector_final())
+    }
+}
+
 /// How a contraction reads, sums its lanes and finishes.
 pub struct Contracted<Route, End> {
     route: Route,
@@ -433,6 +524,88 @@ impl<Out: Float, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, Ad
         Stashed: StashState,
     {
         Self::products(route, lanes, Turned::new(Then(f, PhantomData)))
+    }
+
+    /// As [`products`](Self::products), the sums of each slice then folded over `Axis`: `f` of
+    /// them before the fold and `g` after it.
+    pub const fn folded<
+        Axis,
+        RowTime,
+        RowLane,
+        Route,
+        F,
+        G,
+        First,
+        Last,
+        FourTime,
+        Four,
+        Rows,
+        RowPacket,
+        Stashed,
+    >(
+        route: Route,
+        lanes: LaneMode,
+        f: F,
+        g: G,
+    ) -> Fold<
+        { Monoid::Sum },
+        DmTensor<Out, Chip, Cluster, To, Elem>,
+        Products<Fetches, Stream, Steps, Added, Sums>,
+        Main,
+        Contracted<Route, Folding<Axis, RowTime, RowLane, F, G>>,
+    >
+    where
+        Axis: AxisName,
+        RowTime: M,
+        RowLane: M,
+        F: for<'l> Fn(
+            Eight<'l, { Tu::Main }, Tag, Chip, Cluster, To, Sums::Time, Sums::Packet>,
+        ) -> Lanes<
+            'l,
+            { Tu::Main },
+            First,
+            Chip,
+            Cluster,
+            To,
+            FourTime,
+            Four,
+            f32,
+            Stashed,
+        >,
+        G: for<'l> Fn(
+            Lanes<
+                'l,
+                { Tu::Main },
+                stage::IntraSliceReduce,
+                Chip,
+                Cluster,
+                To,
+                RowTime,
+                RowLane,
+                f32,
+                Stashed,
+            >,
+        ) -> Eight<
+            'l,
+            { Tu::Main },
+            Last,
+            Chip,
+            Cluster,
+            To,
+            Rows,
+            RowPacket,
+            f32,
+            Stashed,
+        >,
+        First: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
+        Last: stage::Stage,
+        FourTime: M,
+        Four: M,
+        Rows: M,
+        RowPacket: M,
+        Stashed: StashState,
+    {
+        Self::products(route, lanes, Folding(f, g, PhantomData))
     }
 
     /// As [`products`](Self::products), with `f` of the sums of each slice.
