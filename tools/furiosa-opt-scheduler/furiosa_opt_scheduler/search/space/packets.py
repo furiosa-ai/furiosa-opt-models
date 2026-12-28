@@ -49,13 +49,15 @@ def orders(
         and all(p.space == dst.space and p.tensor.dtype == dst.tensor.dtype for p in operands)
     ):
         packets = (body.slice_ops or 0) // width
+        if packets and op.carry and op.packets in (None, "Sequential"):
+            yield "Sequential", items
         for run in runs(packets):
             if op.packets in (None, run):
                 issued = replace(
                     body, run=run, packets=packets, fetch_bytes=sum(p.per_slice for p in operands)
                 )
                 yield run, (*items[:-1], issued)
-        if packets and not op.carry:
+        if packets:
             return
     if op.packets in (None, "Sequential"):
         yield "Sequential", items
