@@ -13,6 +13,7 @@ from ...ir.work import MemorySpace as Mem
 from .contraction import Contraction
 from .fold import exchange
 from .legality import Limits, Placement
+from .operands import joins
 from .packets import orders, vector
 from .projection import operand
 from .resources import Candidate, Resources, Service
@@ -157,7 +158,6 @@ class Choices:
             for p in (outputs[:1] if packed else outputs)
         ):
             raise PlanError(f"{op.id}: output axes do not match operation")
-        offers: list[dict[Method, tuple[work.Item, ...]]] = []
         if any(p.space.chip != out.space.chip for p in outputs[1:]):
             return
         for p in inputs:
@@ -165,14 +165,9 @@ class Choices:
             if not target:
                 return
             ports[p.tensor.id] = target
-            offers.append(routes(p, target))
-        consumers = tuple(ports[n] for n in op.inputs)
-        if op.kind == Kind.REDUCE and any(
-            not self.limits.reduces(p, out, op.reduce_axes, op.local)
-            for p in consumers
-            if not p.tensor.axes.keys().isdisjoint(op.reduce_axes)
-        ):
+        if not joins(op, tuple(ports[n] for n in op.inputs), outputs, self.limits):
             return
+        offers = [routes(p, ports[p.tensor.id]) for p in inputs]
         chips = max(p.tensor.volume // p.volume for p in ports.values())
         count = (
             out.tensor.elements if op.kind in (Kind.GATHER, Kind.ROUTE) else prod(sizes.values())

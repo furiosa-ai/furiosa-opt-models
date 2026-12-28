@@ -6,6 +6,7 @@ from ...ir.plan import Kind, Op, Undecided
 from ...ir.work import MemorySpace as Mem
 from ...machine import Chip
 from .legality import Placement
+from .operands import Operands
 
 __all__ = ["orders", "runs", "vector"]
 
@@ -19,7 +20,7 @@ def vector(
 ) -> work.Ve:
     inputs = [ports[n] for n in op.inputs]
     out = ports[op.outputs[0]]
-    owners = max(p.owners(op.reduce_axes) for p in inputs) if op.reduce_axes else 1
+    owners = Operands.of(inputs).owners(op.reduce_axes)
     return work.Ve(
         op.id,
         count,

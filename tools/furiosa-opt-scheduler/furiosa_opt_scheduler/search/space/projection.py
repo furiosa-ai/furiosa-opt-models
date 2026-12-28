@@ -12,6 +12,7 @@ from ...ir.plan import Collective, Factors, Kind, Layout, Op, Partition, Plan, T
 from ...ir.work import MemorySpace as Mem
 from .fold import distribute_results
 from .legality import DM_ALIGNMENT_BYTES, Limits, Placement
+from .ports import align
 
 __all__ = ["Projection", "project", "splits", "extents", "operand"]
 
@@ -217,31 +218,7 @@ class Projection:
                     sl = {}
             part = Partition(chip=split, cluster=cluster, slice=sl, lane=lane)
             partition[t.id] = part
-        ops = list(plan.ops)
-        for i, op in enumerate(ops):
-            ports: dict[str, Partition] = {}
-            dst = partition.get(op.outputs[0])
-            if dst and op.kind in (Kind.CONTRACT, Kind.POINTWISE):
-                for name in op.inputs:
-                    src = partition.get(name)
-                    if not src or not src.slice or not dst.slice or name in regs:
-                        continue
-                    broadcast = {a: n for a, n in dst.slice.items() if a not in tensors[name].axes}
-                    if (
-                        broadcast
-                        and prod(src.slice.values()) == prod(dst.slice.values())
-                        and src.cluster == dst.cluster
-                        and src.slice.keys() <= dst.slice.keys()
-                        and not src.slice.keys() & set(op.reduce_axes)
-                    ):
-                        parts = {a: n for a, n in dst.slice.items() if a not in broadcast}
-                        ports[name] = Partition(
-                            chip=src.chip,
-                            cluster=src.cluster,
-                            slice=parts | {"_": prod(broadcast.values())},
-                        )
-            if ports:
-                ops[i] = op.model_copy(update={"port_partitions": ports})
+        ops = align(plan, partition, regs)
         distribute_results(ops, partition, chip.cluster.pe.slices)
         vectors = {Kind.POINTWISE, Kind.REDUCE, Kind.GATHER, Kind.ROUTE, Kind.SCATTER}
         flexible = {
