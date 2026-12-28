@@ -435,9 +435,7 @@ mod tests {
     fn refuses_media_that_are_not_rows() -> Result<(), Error> {
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let hold = |shape: &[usize], dtype: Dtype| {
-            let bytes = shape.iter().product::<usize>() * dtype.size();
-            let buffer = HbmBuffer::alloc(&device, bytes).map_err(Error::device("encoder"))?;
-            Tensor::<device::Dram>::new(buffer, shape.to_vec(), dtype)
+            Tensor::<device::Dram>::empty(&device, shape.to_vec(), dtype)
         };
         let rows = hold(&[2, 4], Dtype::Bf16)?;
         let image = Image::new(rows.clone(), vec![[0, 0], [1, 0]])?;

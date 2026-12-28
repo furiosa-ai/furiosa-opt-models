@@ -426,7 +426,8 @@ pub(super) mod tests {
             })
         };
         let scope = |config: Value, names: &[&str]| {
-            let stored = Tensor::from_bytes(vec![0; 2], vec![1], Dtype::Bf16).unwrap();
+            let stored =
+                Tensor::<host::Storage>::from_bytes(vec![0; 2], vec![1], Dtype::Bf16).unwrap();
             let tensors = names.iter().map(|&name| (name.to_owned(), stored.clone()));
             let source = Checkpoint {
                 configs: [("config.json".into(), config)].into(),

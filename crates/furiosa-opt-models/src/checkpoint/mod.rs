@@ -19,7 +19,7 @@ pub use store::{Checkpoint, configs, tensors};
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::{Device, M, MaterializableScalar};
 
-pub(crate) use leaf::{TieCache, alias_hbm, hbm_to_host, host_to_hbm, lay_out, write_hbm};
+pub(crate) use leaf::{host_to_hbm, lay_out};
 pub(crate) use loader::{Loader, Reader};
 pub(crate) use quantization::{Quantization, precision, read_quantized};
 pub(crate) use view::View;

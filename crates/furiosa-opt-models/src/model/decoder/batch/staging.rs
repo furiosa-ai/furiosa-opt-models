@@ -233,7 +233,7 @@ mod tests {
     use super::super::super::cache::{Spec, Table, Window};
     use super::super::super::{Batch, Cache, Input, Keep, Limits, Mask, Position, Sequence};
     use super::*;
-    use crate::tensor::{Dtype, Tensor, device};
+    use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::tensor::parallel::Chip;
     use std::num::NonZeroUsize;
 
@@ -272,17 +272,11 @@ mod tests {
             };
             let cache = Cache::new(&device, &limits.cache[0], 4)?;
             let ids = [11i32, 12, 13, 21, 22];
-            let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-            let tokens = (HostBufferSlice::from(&bytes[..])
-                .to_hbm(&mut device.pdma)
-                .await)
-                .map_err(Error::device("batch"))?;
+            let bytes = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            let stored = Tensor::<host::Storage>::from_bytes(bytes, vec![ids.len()], Dtype::I32)?;
+            let tokens = stored.to_device(&mut device).await?;
             let batch = Batch::new(
-                Input::Ids(Tensor::<device::Dram>::new(
-                    tokens,
-                    vec![ids.len()],
-                    Dtype::I32,
-                )?),
+                Input::Ids(tokens),
                 Position::Sequential,
                 vec![
                     Sequence {

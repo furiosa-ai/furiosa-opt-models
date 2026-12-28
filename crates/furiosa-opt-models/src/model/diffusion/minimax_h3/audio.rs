@@ -121,7 +121,7 @@ impl Latents {
             ));
         }
         Ok(Self {
-            values: bytemuck::pod_collect_to_vec(latents.bytes()),
+            values: bytemuck::pod_collect_to_vec(latents.bytes()?),
         })
     }
 

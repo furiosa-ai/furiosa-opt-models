@@ -3,15 +3,16 @@
 //!
 //! - A `Spec` is layers that share one entry format: an entry is a block of positions in a paged
 //!   cache, and a state in a recurrent one. A decoder lists a spec for each cache its calls take.
-//! - A `Cache` holds `count` entries of every layer of one spec. The layers it allocates occupy
+//! - A `Cache` holds `count` entries of every layer of one spec, a U8 `[count, entry_bytes]` tensor
+//!   each. The layers it allocates occupy
 //!   consecutive memory, in spec order; a paged cache on the caller's storage requires the same.
 //! - A `Table` names the entries of one cache that a sequence reads and writes.
 //! - A decoder's first call builds its views of a cache's layers; every later call borrows them,
 //!   one call at a time.
 
 use crate::Error;
-use crate::tensor::DramBuffer;
-use furiosa_opt_std::prelude::{Device, HbmBuffer};
+use crate::tensor::{Dtype, Tensor};
+use furiosa_opt_std::prelude::Device;
 use std::any::Any;
 use std::fmt;
 use std::mem;
@@ -108,8 +109,8 @@ impl Spec {
         Err(invalid(reason))
     }
 
-    /// Bytes one layer of `count` entries spans; refuses none, and more than `capacity`.
-    fn size(&self, count: usize) -> Result<usize, Error> {
+    /// Refuses no entry a layer, and more than `capacity`.
+    fn admit(&self, count: usize) -> Result<(), Error> {
         self.check()?;
         if count == 0 {
             return Err(invalid("a cache holds at least one entry"));
@@ -117,14 +118,14 @@ impl Spec {
         if count > self.capacity() {
             return Err(invalid("cache entries pass I32 byte offsets"));
         }
-        Ok(count * self.entry_bytes())
+        Ok(())
     }
 }
 
 /// The storage of one [`Spec`], with the views one decoder keeps of it.
 pub struct Cache {
-    /// Each layer's entries back to back, in spec order.
-    layers: Vec<HbmBuffer>,
+    /// Each layer's entries, in spec order.
+    layers: Vec<Tensor>,
     /// Entries per layer.
     count: usize,
     spec: Spec,
@@ -158,37 +159,42 @@ impl Cache {
     /// The layers are slices of one allocation in spec order, so each starts `count` entries after
     /// the one before it.
     pub fn new(device: &Device, spec: &Spec, count: usize) -> Result<Self, Error> {
-        let size = spec.size(count)?;
-        let bytes = (size.checked_mul(spec.layers().len()))
+        spec.admit(count)?;
+        let entries = (count.checked_mul(spec.layers().len()))
             .ok_or_else(|| invalid("cache size overflows usize"))?;
-        let backing = HbmBuffer::alloc(device, bytes).map_err(device_error)?;
-        let layers = (0..bytes)
-            .step_by(size)
-            .map(|start| backing.alias(start..start + size))
-            .collect::<Result<Vec<_>, _>>();
-        Self::from_layers(spec, layers.map_err(device_error)?)
+        let backing =
+            Tensor::<device::Dram>::empty(device, vec![entries, spec.entry_bytes()], Dtype::U8)?;
+        let layers = (0..entries)
+            .step_by(count)
+            .map(|start| backing.slice(start..start + count))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::from_layers(spec, layers)
     }
 
-    /// A cache on the caller's storage: `layers` holds a buffer for each layer of `spec`, in its
-    /// order, all of one size that is a whole number of entries.
+    /// A cache on the caller's storage: `layers` holds a U8 `[count, entry_bytes]` tensor for each
+    /// layer of `spec`, in its order, all of one `count`.
     ///
-    /// A device addresses every layer of a paged cache from the first one, so their buffers must
-    /// follow one another in memory, as slices of one allocation do.
-    pub fn from_layers(spec: &Spec, layers: Vec<DramBuffer>) -> Result<Self, Error> {
+    /// A device addresses every layer of a paged cache from the first one, so they must follow one
+    /// another in memory, as slices of one tensor do.
+    pub fn from_layers(spec: &Spec, layers: Vec<Tensor>) -> Result<Self, Error> {
         spec.check()?;
         if layers.len() != spec.layers().len() {
-            return Err(invalid("a cache holds a buffer for each layer of its spec"));
+            return Err(invalid("a cache holds a tensor for each layer of its spec"));
         }
-        let size = layers[0].size();
-        if layers.iter().any(|layer| layer.size() != size) {
-            return Err(invalid("cache layers have unequal sizes"));
+        let entries = |layer: &Tensor| match (layer.dtype(), layer.shape()) {
+            (Dtype::U8, &[count, bytes]) if bytes == spec.entry_bytes() => Ok(count),
+            _ => Err(invalid("a cache layer is a U8 tensor of whole entries")),
+        };
+        let count = entries(&layers[0])?;
+        for layer in &layers {
+            if entries(layer)? != count {
+                return Err(invalid("cache layers have unequal sizes"));
+            }
         }
-        if !size.is_multiple_of(spec.entry_bytes()) {
-            return Err(invalid("cache layers hold a partial entry"));
-        }
-        let count = size / spec.entry_bytes();
-        spec.size(count)?;
-        let apart = |pair: &[DramBuffer]| pair[0].addr() + size != pair[1].addr();
+        spec.admit(count)?;
+        let apart = |pair: &[Tensor]| {
+            pair[0].buffer().addr() + pair[0].buffer().size() != pair[1].buffer().addr()
+        };
         if matches!(spec, Spec::Paged { .. }) && layers.windows(2).any(apart) {
             return Err(invalid("paged cache layers do not follow one another"));
         }
@@ -212,17 +218,17 @@ impl Cache {
 
     /// HBM bytes of all layers together, on each chip.
     pub fn bytes(&self) -> usize {
-        self.layers.iter().map(HbmBuffer::size).sum()
+        self.layers.len() * self.count * self.spec.entry_bytes()
     }
 
-    /// Each layer's storage, in spec order: its entries back to back.
-    pub fn layers(&self) -> &[DramBuffer] {
+    /// Each layer's entries as U8 `[count, entry_bytes]`, in spec order.
+    pub fn layers(&self) -> &[Tensor] {
         &self.layers
     }
 
-    /// The storage of model layer `id`, or `None` when the spec does not list it.
-    pub fn layer(&self, id: usize) -> Option<&DramBuffer> {
-        let at = (self.spec.layers().iter()).position(|&layer| layer == id)?;
+    /// The entries of model layer `layer_id`, or `None` when the spec does not list it.
+    pub fn layer(&self, layer_id: usize) -> Option<&Tensor> {
+        let at = (self.spec.layers().iter()).position(|&layer| layer == layer_id)?;
         self.layers.get(at)
     }
 
@@ -230,7 +236,7 @@ impl Cache {
     /// for views of type `V` builds them, and they stay until a call asks for another type.
     pub(super) fn lend<V: Send + 'static>(
         &self,
-        build: impl FnOnce(&[HbmBuffer]) -> Result<V, Error>,
+        build: impl FnOnce(&[Tensor]) -> Result<V, Error>,
     ) -> Result<Lent<'_, V>, Error> {
         let mut slot = self.views.lock().unwrap_or_else(PoisonError::into_inner);
         let views = match mem::replace(&mut *slot, Views::Lent) {
@@ -251,13 +257,6 @@ impl Cache {
 
 fn invalid(message: &str) -> Error {
     Error::InvalidInput(message.into())
-}
-
-pub(super) fn device_error(source: furiosa_opt_std::Error) -> Error {
-    Error::Device {
-        path: "cache".into(),
-        source,
-    }
 }
 
 /// A cache's views lent to one call; they return to the cache when the loan drops.
@@ -344,12 +343,16 @@ mod tests {
             assert_eq!((cache.count(), cache.bytes()), (3, 3 * size));
             assert_eq!(cache.spec(), &spec);
             for (id, layer) in (2..5).zip(cache.layers()) {
-                assert_eq!(layer.size(), size);
-                assert_eq!(cache.layer(id).unwrap().addr(), layer.addr());
+                assert_eq!(layer.shape(), [3, spec.entry_bytes()]);
+                assert_eq!(layer.dtype(), Dtype::U8);
+                assert_eq!(
+                    cache.layer(id).unwrap().buffer().addr(),
+                    layer.buffer().addr()
+                );
             }
             assert!(cache.layer(0).is_none() && cache.layer(5).is_none());
             for pair in cache.layers().windows(2) {
-                assert_eq!(pair[0].addr() + size, pair[1].addr());
+                assert_eq!(pair[0].buffer().addr() + size, pair[1].buffer().addr());
             }
         }
         Ok(())
@@ -377,45 +380,40 @@ mod tests {
             let error = Cache::new(&device, &spec, count).expect_err(message);
             assert!(matches!(&error, Error::InvalidInput(reason) if reason == message));
         }
-        assert_eq!(paged(64, 0..1).size(1 << 25).ok(), Some(1 << 31));
+        assert!(paged(64, 0..1).admit(1 << 25).is_ok());
     }
 
-    /// A cache on the caller's buffers shares them and counts their entries; buffers that are not
+    /// A cache on the caller's tensors shares them and counts their entries; tensors that are not
     /// its spec's layers are refused, each rule with its own message.
     #[test]
     fn holds_the_callers_layers() -> Result<(), Error> {
         let device = device();
-        let backing = HbmBuffer::alloc(&device, 512).map_err(device_error)?;
-        let slices = |starts: &[usize], size: usize| {
-            (starts.iter())
-                .map(|&start| backing.alias(start..start + size))
+        let backing = Tensor::<device::Dram>::empty(&device, vec![8, 64], Dtype::U8)?;
+        let slices = |rows: &[Range<usize>]| {
+            (rows.iter())
+                .map(|rows| backing.slice(rows.clone()))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(device_error)
         };
-        let cache = Cache::from_layers(&paged(64, 0..2), slices(&[128, 256], 128)?)?;
+        let cache = Cache::from_layers(&paged(64, 0..2), slices(&[2..4, 4..6])?)?;
         assert_eq!((cache.count(), cache.bytes()), (2, 256));
-        assert_eq!(cache.layer(1).unwrap().addr(), backing.addr() + 256);
-        Cache::from_layers(&recurrent(64, 0..2), slices(&[256, 0], 128)?)?;
+        let layer = cache.layer(1).unwrap().buffer();
+        assert_eq!(layer.addr(), backing.buffer().addr() + 256);
+        Cache::from_layers(&recurrent(64, 0..2), slices(&[4..6, 0..2])?)?;
 
-        let mut unequal = slices(&[0], 128)?;
-        unequal.extend(slices(&[128], 64)?);
+        let words = Tensor::<device::Dram>::empty(&device, vec![2, 16], Dtype::I32)?;
+        let partial = Tensor::<device::Dram>::empty(&device, vec![2, 96], Dtype::U8)?;
+        let missing = "a cache holds a tensor for each layer of its spec";
+        let whole = "a cache layer is a U8 tensor of whole entries";
+        let apart = "paged cache layers do not follow one another";
         for (layers, message) in [
-            (vec![], "a cache holds a buffer for each layer of its spec"),
-            (
-                slices(&[0], 128)?,
-                "a cache holds a buffer for each layer of its spec",
-            ),
-            (unequal, "cache layers have unequal sizes"),
-            (slices(&[0, 96], 96)?, "cache layers hold a partial entry"),
-            (slices(&[0, 0], 0)?, "a cache holds at least one entry"),
-            (
-                slices(&[0, 256], 128)?,
-                "paged cache layers do not follow one another",
-            ),
-            (
-                slices(&[128, 0], 128)?,
-                "paged cache layers do not follow one another",
-            ),
+            (vec![], missing),
+            (slices(&[0..2])?, missing),
+            (slices(&[0..2, 2..3])?, "cache layers have unequal sizes"),
+            (vec![words.clone(), words], whole),
+            (vec![partial.clone(), partial], whole),
+            (slices(&[0..0, 0..0])?, "a cache holds at least one entry"),
+            (slices(&[0..2, 4..6])?, apart),
+            (slices(&[2..4, 0..2])?, apart),
         ] {
             let error = Cache::from_layers(&paged(64, 0..2), layers).expect_err(message);
             assert!(
@@ -438,7 +436,7 @@ mod tests {
         };
         assert_eq!(reason, "cache is already borrowed");
         drop(lent);
-        let built = |_: &[HbmBuffer]| -> Result<u8, Error> { unreachable!("the views exist") };
+        let built = |_: &[Tensor]| -> Result<u8, Error> { unreachable!("the views exist") };
         assert_eq!(*cache.lend(built)?, 8);
         assert_eq!(*cache.lend(|_| Ok(3u16))?, 3);
         assert_eq!(*cache.lend(|_| Ok(1u8))?, 1);

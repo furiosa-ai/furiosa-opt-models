@@ -106,7 +106,8 @@ impl Published {
                     other => panic!("{name} is stored as {other:?}"),
                 };
                 let bytes = vec![0; dtype.size() * info.shape.iter().product::<usize>()];
-                let zeros = Tensor::from_bytes(bytes, info.shape.clone(), dtype).unwrap();
+                let zeros =
+                    Tensor::<host::Storage>::from_bytes(bytes, info.shape.clone(), dtype).unwrap();
                 checkpoint.tensors.insert(name, zeros);
             }
         }

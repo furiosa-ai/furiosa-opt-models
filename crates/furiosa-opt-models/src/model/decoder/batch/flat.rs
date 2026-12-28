@@ -4,7 +4,6 @@
 use super::super::{Batch, Input, Keep, Mask, Position, Sequence, cache::Table};
 use crate::Error;
 use crate::tensor::{Dtype, Tensor};
-use furiosa_opt_std::prelude::*;
 use std::ops::Range;
 
 impl Batch {
@@ -83,18 +82,17 @@ impl Batch {
         }
         if let Input::Mixed { overrides, .. } = &input {
             let mut covered = Vec::with_capacity(overrides.len());
-            for item in overrides {
-                let end = item
-                    .offset
-                    .checked_add(embedded(&item.embeddings)?)
+            for &(offset, ref embeddings) in overrides {
+                let end = offset
+                    .checked_add(embedded(embeddings)?)
                     .ok_or_else(|| invalid("override range overflows usize"))?;
                 let span = spans
-                    .get(spans.partition_point(|span| span.end <= item.offset))
+                    .get(spans.partition_point(|span| span.end <= offset))
                     .ok_or_else(|| invalid("override lies outside batch tokens"))?;
                 if end > span.end {
                     return Err(invalid("override crosses sequence boundary"));
                 }
-                covered.push(item.offset..end);
+                covered.push(offset..end);
             }
             covered.sort_unstable_by_key(|rows| rows.start);
             if covered.windows(2).any(|pair| pair[1].start < pair[0].end) {
@@ -151,9 +149,9 @@ fn invalid(message: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::EmbeddingOverride;
     use super::*;
     use crate::device;
+    use furiosa_opt_std::prelude::{Device, Topology};
     use std::num::NonZeroUsize;
 
     fn device() -> Device {
@@ -161,11 +159,7 @@ mod tests {
     }
 
     fn hbm(device: &Device, shape: &[usize], dtype: Dtype) -> Result<Tensor, Error> {
-        let bytes = shape.iter().product::<usize>() * dtype.size();
-        let buffer = HbmBuffer::alloc(device, bytes.max(1))
-            .and_then(|buffer| buffer.alias(..bytes))
-            .map_err(Error::device("batch"))?;
-        Tensor::<device::Dram>::new(buffer, shape.to_vec(), dtype)
+        Tensor::<device::Dram>::empty(device, shape.to_vec(), dtype)
     }
 
     fn sequence(len: usize) -> Sequence {
@@ -185,11 +179,8 @@ mod tests {
     #[test]
     fn pairs_operands_with_their_sequences() -> Result<(), Error> {
         let device = device();
-        let rows = |offset: usize| -> Result<EmbeddingOverride, Error> {
-            Ok(EmbeddingOverride {
-                offset,
-                embeddings: hbm(&device, &[2, 16], Dtype::Bf16)?,
-            })
+        let rows = |offset: usize| -> Result<_, Error> {
+            Ok((offset, hbm(&device, &[2, 16], Dtype::Bf16)?))
         };
         let ranged = Sequence {
             keep: Keep::Range(0..3),
@@ -233,10 +224,9 @@ mod tests {
         let device = device();
         let ids = |shape: &[usize], dtype| Ok::<_, Error>(Input::Ids(hbm(&device, shape, dtype)?));
         let mixed = |overrides: &[(usize, &[usize], Dtype)]| {
-            let overrides = overrides.iter().map(|&(offset, shape, dtype)| {
-                let embeddings = hbm(&device, shape, dtype)?;
-                Ok(EmbeddingOverride { offset, embeddings })
-            });
+            let overrides = overrides
+                .iter()
+                .map(|&(offset, shape, dtype)| Ok((offset, hbm(&device, shape, dtype)?)));
             Ok::<_, Error>(Input::Mixed {
                 ids: hbm(&device, &[7], Dtype::I32)?,
                 overrides: overrides.collect::<Result<_, Error>>()?,

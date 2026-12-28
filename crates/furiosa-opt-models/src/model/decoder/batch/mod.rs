@@ -316,7 +316,7 @@ fn layout(lens: impl Iterator<Item = usize> + Clone) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::super::cache::Window;
-    use super::super::{AdapterLimits, EmbeddingOverride, Sequence};
+    use super::super::{AdapterLimits, Sequence};
     use super::*;
     use crate::{Dtype, Tensor, device};
     use std::num::NonZeroUsize;
@@ -351,9 +351,7 @@ mod tests {
 
     /// `count` token IDs on the device; a plan reads none of them.
     fn ids(device: &Device, count: usize) -> Result<Tensor, Error> {
-        let bytes = count * size_of::<i32>();
-        let buffer = HbmBuffer::alloc(device, bytes).map_err(Error::device("batch"))?;
-        Tensor::<device::Dram>::new(buffer, vec![count], Dtype::I32)
+        Tensor::<device::Dram>::empty(device, vec![count], Dtype::I32)
     }
 
     /// One sequence appending `count` tokens after `cached` positions in `blocks`, keeping the last.
@@ -590,17 +588,7 @@ mod tests {
         let limits = limits(16);
         let cache = Cache::new(&device, &limits.cache[0], 8)?;
         let plain = || sequence(&[7], 0, 1);
-        let hbm = |device: &Device,
-                   bytes: usize,
-                   shape: Vec<usize>,
-                   dtype: Dtype|
-         -> Result<Tensor, Error> {
-            Tensor::<device::Dram>::new(
-                HbmBuffer::alloc(device, bytes).map_err(Error::device("batch"))?,
-                shape,
-                dtype,
-            )
-        };
+        let hbm = |shape, dtype| Tensor::<device::Dram>::empty(&device, shape, dtype);
         let adapted = batch(
             &device,
             vec![Sequence {
@@ -610,23 +598,20 @@ mod tests {
         )?;
         let explicit_pos = Batch::new(
             Input::Ids(ids(&device, 1)?),
-            Position::Explicit(hbm(&device, 4, vec![1], Dtype::I32)?),
+            Position::Explicit(hbm(vec![1], Dtype::I32)?),
             vec![plain()],
         )?;
         let custom_mask = batch(
             &device,
             vec![Sequence {
-                mask: Mask::Custom(hbm(&device, 1, vec![1, 1], Dtype::U8)?),
+                mask: Mask::Custom(hbm(vec![1, 1], Dtype::U8)?),
                 ..plain()
             }],
         )?;
         let embedding_override = Batch::new(
             Input::Mixed {
                 ids: ids(&device, 1)?,
-                overrides: vec![EmbeddingOverride {
-                    offset: 0,
-                    embeddings: hbm(&device, 32, vec![1, 16], Dtype::Bf16)?,
-                }],
+                overrides: vec![(0, hbm(vec![1, 16], Dtype::Bf16)?)],
             },
             Position::Sequential,
             vec![plain()],

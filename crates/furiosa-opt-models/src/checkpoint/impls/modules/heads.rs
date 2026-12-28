@@ -684,7 +684,8 @@ mod tests {
         let read = |tokens: &[&str], tokenizer: Option<serde_json::Value>| {
             let config = json!({"classifier_from_token": tokens, "tie_word_embeddings": true});
             let values = (0..8u8).flat_map(|value| f32::from(value).to_le_bytes());
-            let table = Tensor::from_bytes(values.collect(), vec![4, 2], Dtype::F32)?;
+            let table =
+                Tensor::<host::Storage>::from_bytes(values.collect(), vec![4, 2], Dtype::F32)?;
             let documents = [("config.json", Some(config)), (TOKENIZER, tokenizer)];
             let checkpoint = Checkpoint {
                 configs: documents

@@ -3,7 +3,7 @@ use furiosa_opt_models::decoder::{
     self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, device, host};
-use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
+use furiosa_opt_std::prelude::Topology;
 use std::process::{Command, Stdio};
 
 const REPO: &str = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic";
@@ -64,17 +64,14 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
             ] {
                 let count = (prompt.len() + expected.len()).div_ceil(16);
                 let blocks: Vec<u32> = (0..count as u32).rev().collect();
-                let cache = Cache::new(&device, &model.spec().limits.cache[0], count).unwrap();
+                let cache = Cache::new(&device, &model.spec().cache[0], count).unwrap();
                 let (mut ids, mut cached, mut generated) = (prompt, 0, Vec::new());
                 for _ in expected {
                     let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-                    let buffer = HostBufferSlice::from(&bytes[..])
-                        .to_hbm(&mut device.pdma)
-                        .await
-                        .unwrap();
-                    let input = Input::Ids(
-                        Tensor::<device::Dram>::new(buffer, vec![ids.len()], Dtype::I32).unwrap(),
-                    );
+                    let stored =
+                        Tensor::<host::Storage>::from_bytes(bytes, vec![ids.len()], Dtype::I32)
+                            .unwrap();
+                    let input = Input::Ids(stored.to_device(&mut device).await.unwrap());
                     let sequence = Sequence {
                         len: ids.len().try_into().unwrap(),
                         past: cached,
@@ -85,14 +82,8 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
                     };
                     let batch = Batch::new(input, Position::Sequential, vec![sequence]).unwrap();
                     let output = model.forward(&mut device, &[&cache], &batch).await.unwrap();
-                    let mut bytes = [0; 4];
-                    output
-                        .buffer()
-                        .to_host(&mut device.pdma)
-                        .output(&mut bytes[..])
-                        .await
-                        .unwrap();
-                    let selected = i32::from_le_bytes(bytes);
+                    let output = output.to_host(&mut device).await.unwrap();
+                    let selected = i32::from_le_bytes(output.bytes().unwrap().try_into().unwrap());
                     cached += ids.len();
                     generated.push(selected);
                     ids = vec![selected];

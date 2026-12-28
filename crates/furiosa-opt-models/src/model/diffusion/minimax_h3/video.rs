@@ -48,7 +48,7 @@ impl Input {
             return Err(invalid());
         }
         Ok(Self {
-            latents: video::tiling::Latents::new(bytemuck::pod_collect_to_vec(latents.bytes()))
+            latents: video::tiling::Latents::new(bytemuck::pod_collect_to_vec(latents.bytes()?))
                 .map_err(|_| invalid())?,
             frames: FrameCount::try_from(frames.unwrap_or(video::tiling::OUTPUT_SHAPE[2]))
                 .map_err(|_| invalid())?,

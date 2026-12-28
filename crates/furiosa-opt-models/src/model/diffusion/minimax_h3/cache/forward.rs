@@ -84,7 +84,7 @@ impl<
                 flight::submit_into(
                     device,
                     kernel::Norm {
-                        model: &first.0.norm.0,
+                        model: &first.0.norm,
                     },
                     forward,
                     (

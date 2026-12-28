@@ -628,7 +628,7 @@ mod tests {
     fn a_refused_delta_does_not_poison_hbm_weights() -> Result<(), Error> {
         let checkpoint = |len: usize| {
             let bytes = vec![0; len * size_of::<f32>()];
-            let weight = Tensor::from_bytes(bytes, vec![len], Dtype::F32)?;
+            let weight = Tensor::<host::Storage>::from_bytes(bytes, vec![len], Dtype::F32)?;
             let tensors = [("weight".to_owned(), weight)].into();
             Ok::<_, Error>(Checkpoint {
                 tensors,

@@ -721,7 +721,7 @@ mod tests {
     fn values(first: u16) -> Tensor<host::Storage> {
         let bits = first..first + (Out::SIZE * In::SIZE) as u16;
         let bytes = bits.flat_map(u16::to_le_bytes).collect();
-        Tensor::from_bytes(bytes, vec![Out::SIZE, In::SIZE], Dtype::Bf16).unwrap()
+        Tensor::<host::Storage>::from_bytes(bytes, vec![Out::SIZE, In::SIZE], Dtype::Bf16).unwrap()
     }
 
     fn stored() -> Stored {

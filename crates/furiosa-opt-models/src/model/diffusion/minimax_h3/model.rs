@@ -394,15 +394,15 @@ impl Checked {
             ));
         }
         let key = Key {
-            prompt: bytemuck::pod_collect_to_vec(input.prompt.bytes()),
-            positions: bytemuck::pod_collect_to_vec(input.positions.bytes()),
+            prompt: bytemuck::pod_collect_to_vec(input.prompt.bytes()?),
+            positions: bytemuck::pod_collect_to_vec(input.positions.bytes()?),
         };
         Ok(Self {
             times: input.times,
             prompt: key.prompt.iter().copied().map(bf16::from_bits).collect(),
             positions: layout.positions(&key.positions)?,
-            video: bytemuck::pod_collect_to_vec(input.video.bytes()),
-            audio: bytemuck::pod_collect_to_vec(input.audio.bytes()),
+            video: bytemuck::pod_collect_to_vec(input.video.bytes()?),
+            audio: bytemuck::pod_collect_to_vec(input.audio.bytes()?),
             video_mask: input.video_mask,
             audio_mask: input.audio_mask,
             layout,
@@ -531,8 +531,7 @@ fn upload_times(device: &mut Device, times: [f32; 2]) -> Result<denoiser::Times,
 
 /// The host tensor that takes little-endian `bytes` without a copy.
 fn host_tensor(bytes: Vec<u8>, shape: &[usize], dtype: Dtype) -> Result<Tensor<host::Dram>, Error> {
-    let buffer = crate::HostBuffer::new(HostBuffer::from_vec(bytes));
-    Tensor::<host::Dram>::new(buffer, shape.to_vec(), dtype)
+    Tensor::<host::Dram>::new(HostBuffer::from_vec(bytes), shape.to_vec(), dtype)
 }
 
 fn invalid(message: impl Into<String>) -> Error {

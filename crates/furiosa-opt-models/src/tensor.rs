@@ -6,8 +6,8 @@
 //! - [`Staged`] weight trees keep shared, kernel-laid-out host bytes, one image of each leaf that
 //!   every chip replicates ([`StagedTensor`]).
 //! - [`Delta`] weight trees keep optional [`Source`] leaves of a partial update checkpoint.
-//! - [`Tensor`] gives a runtime [`Dtype`] and shape to a buffer of its memory: a
-//!   [`StorageBuffer`], a [`HostBuffer`] or a [`DramBuffer`], each cloned without copying bytes.
+//! - [`Tensor`] gives a runtime [`Dtype`] and shape to bytes of its memory, which its clones and
+//!   slices share.
 //! - A read of a stored tensor goes through a [`TensorView`] of its dtype, shape and bytes.
 //! - A copy between a host and a device is [`Prepared`] work: `.await` runs it, `.submit()` only
 //!   starts it, and [`PreparedExt::output`] writes it into an existing tensor.
@@ -24,8 +24,8 @@ use std::sync::Arc;
 use furiosa_opt_kernels::ops::index;
 use furiosa_opt_kernels::tensor::memory;
 use furiosa_opt_std::prelude::{
-    self, Device, HbmBuffer, HbmTensor, HostTensor, M, MaterializableScalar, Pair, Scalar, bf16,
-    f8e4m3, m,
+    self, Chips, Device, HbmBuffer, HbmTensor, HostBuffer, HostBufferSlice, HostBufferSliceMut,
+    HostTensor, M, MaterializableScalar, Pair, Scalar, bf16, f8e4m3, m,
 };
 use furiosa_opt_std::runtime::{Prepared, Returned, Submitted, Work};
 
@@ -239,7 +239,7 @@ impl memory::Memory for Staged {
 /// The host bytes of one leaf for the chips `C`, which every clone shares.
 pub(crate) enum StagedTensor<D: MaterializableScalar, C: M, S: M> {
     /// The image `S` that each of several chips holds, kept once.
-    Replicated(Arc<prelude::HostBuffer>),
+    Replicated(Arc<HostBuffer>),
     /// Each chip's own image, chip after chip.
     Sharded(Arc<HostTensor<D, m![{ C }, { S }]>>),
 }
@@ -253,7 +253,7 @@ impl<D: MaterializableScalar, C: M, S: M> StagedTensor<D, C, S> {
         let images = host.into_buffer();
         let (first, rest) = images.split_at(images.len() / C::SIZE);
         if rest.chunks(first.len().max(1)).all(|image| image == first) {
-            return Self::Replicated(Arc::new(prelude::HostBuffer::from_vec(first.to_vec())));
+            return Self::Replicated(Arc::new(HostBuffer::from_vec(first.to_vec())));
         }
         Self::Sharded(Arc::new(
             HostTensor::try_from(images).expect("the buffer is the tensor's own"),
@@ -267,7 +267,7 @@ impl<D: MaterializableScalar, C: M, S: M> StagedTensor<D, C, S> {
     ) -> R {
         match self {
             Self::Replicated(image) => {
-                let images = prelude::HostBuffer::from_vec(image.repeat(C::SIZE));
+                let images = HostBuffer::from_vec(image.repeat(C::SIZE));
                 copy(&HostTensor::try_from(images).expect("one image for each chip"))
             }
             Self::Sharded(host) => copy(host),
@@ -304,141 +304,84 @@ impl memory::Memory for Delta {
 
 /// The bytes of a stored tensor: a range of a mapped checkpoint file, or of host memory.
 #[derive(Clone)]
-pub struct StorageBuffer {
+pub(crate) struct StorageBuffer {
     bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
     range: Range<usize>,
-}
-
-impl StorageBuffer {
-    pub fn as_slice(&self) -> &[u8] {
-        &(*self.bytes).as_ref()[self.range.clone()]
-    }
-
-    pub fn len(&self) -> usize {
-        self.range.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.range.is_empty()
-    }
-
-    /// A copy in host memory, which no later change to the mapped file reaches.
-    pub fn detach(&self) -> Self {
-        let bytes = self.as_slice().to_vec();
-        Self {
-            range: 0..bytes.len(),
-            bytes: Arc::new(bytes),
-        }
-    }
 }
 
 impl fmt::Debug for StorageBuffer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("StorageBuffer")
-            .field("len", &self.len())
+            .field("len", &self.range.len())
             .finish_non_exhaustive()
     }
 }
 
-/// Bytes in host memory, page-locked where the system provides it, that every clone shares.
-#[derive(Clone, Debug)]
-pub struct HostBuffer(Arc<prelude::HostBuffer>);
-
-impl HostBuffer {
-    pub fn new(inner: prelude::HostBuffer) -> Self {
-        Self(Arc::new(inner))
-    }
-
-    pub fn from_arc(inner: Arc<prelude::HostBuffer>) -> Self {
-        Self(inner)
-    }
-
-    /// The bytes, once no transfer uses them.
-    ///
-    /// # Panics
-    ///
-    /// Panics if failed device work left the bytes unknown.
-    pub fn as_slice(&self) -> &[u8] {
-        &self.0
-    }
-
-    /// The bytes, once no transfer writes them; refused if failed device work left them unknown.
-    pub fn bytes(&self) -> Result<&[u8], Error> {
-        (self.0.slice(..))
-            .and_then(|bytes| bytes.bytes().map(drop))
-            .map_err(device_error)?;
-        // A transfer writes only memory it borrows mutably, so none starts during this borrow.
-        Ok(&self.0)
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Whether the memory is page-locked, so transfers use it directly and asynchronously.
-    pub fn is_pinned(&self) -> bool {
-        self.0.is_pinned()
-    }
-
-    /// The runtime's buffer, for a transfer to read.
-    pub fn as_std(&self) -> &prelude::HostBuffer {
-        &self.0
-    }
-
-    pub fn into_arc(self) -> Arc<prelude::HostBuffer> {
-        self.0
-    }
-}
-
-/// Bytes in a device's memory.
-pub type DramBuffer = HbmBuffer;
-
-mod sealed {
-    pub trait Sealed {}
-
-    impl Sealed for super::host::Storage {}
-    impl Sealed for super::host::Dram {}
-    impl Sealed for super::device::Dram {}
-}
-
-/// A memory a [`Tensor`] lies in, and the buffer that holds its bytes there.
-pub trait Memory: sealed::Sealed + 'static {
+/// What holds a tensor's bytes in a memory; private, so no other crate adds a memory.
+pub(crate) trait Backing {
     type Buffer: fmt::Debug + Send + Sync;
+
+    /// Another owner of the same bytes.
+    fn share(buffer: &Self::Buffer) -> Self::Buffer;
 }
 
-impl Memory for host::Storage {
+impl Backing for host::Storage {
     type Buffer = StorageBuffer;
+
+    fn share(buffer: &StorageBuffer) -> StorageBuffer {
+        buffer.clone()
+    }
 }
 
-impl Memory for host::Dram {
-    type Buffer = HostBuffer;
+/// Page-locked where the system provides it.
+impl Backing for host::Dram {
+    type Buffer = Arc<HostBuffer>;
+
+    fn share(buffer: &Arc<HostBuffer>) -> Arc<HostBuffer> {
+        Arc::clone(buffer)
+    }
 }
 
-impl Memory for device::Dram {
-    type Buffer = DramBuffer;
+impl Backing for device::Dram {
+    type Buffer = HbmBuffer;
+
+    fn share(buffer: &HbmBuffer) -> HbmBuffer {
+        share(buffer)
+    }
 }
 
-/// A memory whose bytes the host reads without a device.
-pub trait HostMemory: Memory<Buffer: Clone> {
+/// A buffer whose bytes the host reads without a device.
+pub(crate) trait HostBacking: Backing {
     fn bytes(buffer: &Self::Buffer) -> &[u8];
 }
 
-impl HostMemory for host::Storage {
+impl HostBacking for host::Storage {
     fn bytes(buffer: &StorageBuffer) -> &[u8] {
-        buffer.as_slice()
+        &(*buffer.bytes).as_ref()[buffer.range.clone()]
     }
 }
 
-impl HostMemory for host::Dram {
-    fn bytes(buffer: &HostBuffer) -> &[u8] {
-        buffer.as_slice()
+impl HostBacking for host::Dram {
+    fn bytes(buffer: &Arc<HostBuffer>) -> &[u8] {
+        buffer
     }
 }
+
+/// A memory a [`Tensor`] lies in: [`host::Storage`], [`host::Dram`] or [`device::Dram`].
+#[allow(private_bounds, reason = "the crate alone defines memories")]
+pub trait Memory: Backing + 'static {}
+
+impl Memory for host::Storage {}
+impl Memory for host::Dram {}
+impl Memory for device::Dram {}
+
+/// A memory whose bytes the host reads without a device.
+#[allow(private_bounds, reason = "the crate alone defines memories")]
+pub trait HostMemory: Memory + HostBacking {}
+
+impl HostMemory for host::Storage {}
+impl HostMemory for host::Dram {}
 
 /// The element type and shape of a tensor, without its values.
 #[cfg(test)]
@@ -448,8 +391,7 @@ pub(crate) struct TensorMeta {
     pub(crate) shape: Vec<usize>,
 }
 
-/// A runtime-typed tensor in memory `M`: the buffer that holds its values, its shape, and its
-/// dtype.
+/// A runtime-typed tensor in memory `M`: its values, its shape, and its dtype.
 #[derive(Debug)]
 pub struct Tensor<M: Memory = device::Dram> {
     buffer: M::Buffer,
@@ -458,16 +400,9 @@ pub struct Tensor<M: Memory = device::Dram> {
 }
 
 /// Another owner of the same bytes.
-impl<M: HostMemory> Clone for Tensor<M> {
+impl<M: Memory> Clone for Tensor<M> {
     fn clone(&self) -> Self {
-        self.with(self.buffer.clone())
-    }
-}
-
-/// Another owner of the same device storage.
-impl Clone for Tensor<device::Dram> {
-    fn clone(&self) -> Self {
-        self.with(share(&self.buffer))
+        self.with(M::share(&self.buffer))
     }
 }
 
@@ -480,11 +415,11 @@ impl<M: Memory> Tensor<M> {
         self.dtype
     }
 
-    pub fn buffer(&self) -> &M::Buffer {
+    pub(crate) fn buffer(&self) -> &M::Buffer {
         &self.buffer
     }
 
-    pub fn into_buffer(self) -> M::Buffer {
+    pub(crate) fn into_buffer(self) -> M::Buffer {
         self.buffer
     }
 
@@ -525,16 +460,11 @@ impl<M: Memory> Tensor<M> {
 }
 
 impl<M: HostMemory> Tensor<M> {
-    /// The tensor's little-endian bytes.
-    pub fn bytes(&self) -> &[u8] {
-        M::bytes(&self.buffer)
-    }
-
     pub(crate) fn view(&self) -> TensorView<'_> {
         TensorView {
             dtype: self.dtype,
             shape: self.shape.clone(),
-            data: self.bytes(),
+            data: M::bytes(&self.buffer),
         }
     }
 }
@@ -547,21 +477,28 @@ impl Tensor<host::Storage> {
         Ok(Self::from_mapped(dtype, shape, Arc::new(bytes), range))
     }
 
-    /// This tensor with its bytes copied into host memory, apart from its checkpoint file.
-    pub fn detach(&self) -> Self {
-        self.with(self.buffer.detach())
+    /// The tensor's little-endian bytes.
+    pub fn bytes(&self) -> &[u8] {
+        host::Storage::bytes(&self.buffer)
     }
 
-    /// Copies bytes into a page-locked [`HostBuffer`].
+    /// This tensor with its bytes copied into host memory, which no later change to its checkpoint
+    /// file reaches.
+    pub fn detach(&self) -> Self {
+        let bytes = self.bytes().to_vec();
+        let range = 0..bytes.len();
+        Self::from_mapped(self.dtype, self.shape.clone(), Arc::new(bytes), range)
+    }
+
+    /// Copies the bytes into page-locked memory.
     pub fn to_host(&self) -> Result<Tensor<host::Dram>, Error> {
-        let host = HostBuffer::new(prelude::HostBuffer::from(self.bytes()));
-        Tensor::<host::Dram>::new(host, self.shape.clone(), self.dtype)
+        Tensor::<host::Dram>::from_bytes(self.bytes(), self.shape.clone(), self.dtype)
     }
 
     /// Stages the bytes in page-locked memory and prepares their copy to every chip of `device`.
     pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a>> {
         Prepared::new(ToDevice {
-            source: Cow::Owned(prelude::HostBuffer::from(self.bytes())),
+            source: Cow::Owned(HostBuffer::from(self.bytes())),
             shape: &self.shape,
             dtype: self.dtype,
             device,
@@ -584,16 +521,42 @@ impl Tensor<host::Storage> {
 }
 
 impl Tensor<host::Dram> {
+    /// A zeroed tensor of `shape`, page-locked where the system provides it.
+    pub fn empty(shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
+        let size = byte_size(dtype, &shape)?;
+        Self::new(HostBuffer::zero(size), shape, dtype)
+    }
+
+    /// A copy of little-endian `bytes`, refused unless they are exactly `shape` of `dtype`.
+    pub fn from_bytes(bytes: &[u8], shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
+        Self::new(HostBuffer::from(bytes), shape, dtype)
+    }
+
     /// The tensor `buffer` holds, refused unless its bytes are exactly `shape` of `dtype`.
-    pub fn new(buffer: HostBuffer, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
+    pub(crate) fn new(buffer: HostBuffer, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
         let size = buffer.len();
-        Self::checked(buffer, size, shape, dtype)
+        Self::checked(Arc::new(buffer), size, shape, dtype)
+    }
+
+    /// The tensor's little-endian bytes, once no transfer writes them; refused if failed device
+    /// work left them unknown.
+    pub fn bytes(&self) -> Result<&[u8], Error> {
+        (self.buffer.slice(..))
+            .and_then(|bytes| bytes.bytes().map(drop))
+            .map_err(device_error)?;
+        // A transfer writes only memory it borrows mutably, so none starts during this borrow.
+        Ok(&self.buffer)
+    }
+
+    /// Whether the memory is page-locked, so transfers use it directly and asynchronously.
+    pub fn is_pinned(&self) -> bool {
+        self.buffer.is_pinned()
     }
 
     /// Prepares a copy of this tensor to every chip of `device`.
     pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a>> {
         Prepared::new(ToDevice {
-            source: Cow::Borrowed(self.buffer.as_std()),
+            source: Cow::Borrowed(&*self.buffer),
             shape: &self.shape,
             dtype: self.dtype,
             device,
@@ -603,9 +566,35 @@ impl Tensor<host::Dram> {
 }
 
 impl Tensor<device::Dram> {
+    /// An uninitialized tensor of `shape` on each chip of `device`.
+    pub fn empty(device: &Device, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
+        let size = byte_size(dtype, &shape)?;
+        // The runtime allocates whole words, also for a tensor without elements.
+        let buffer = HbmBuffer::alloc(device, size.max(size_of::<u64>()))
+            .and_then(|buffer| buffer.alias(..size))
+            .map_err(device_error)?;
+        Self::new(buffer, shape, dtype)
+    }
+
+    /// The rows `rows` of the leading axis, sharing this tensor's storage.
+    pub fn slice(&self, rows: Range<usize>) -> Result<Self, Error> {
+        let Some((&leading, inner)) = self.shape.split_first() else {
+            return Err(Error::InvalidInput("a scalar has no rows".into()));
+        };
+        if rows.start > rows.end || rows.end > leading {
+            return Err(Error::InvalidInput(format!(
+                "rows {rows:?} are outside a tensor of {leading} rows"
+            )));
+        }
+        let row = byte_size(self.dtype, inner)?;
+        let buffer = self.buffer.alias(rows.start * row..rows.end * row);
+        let shape = [&[rows.len()], inner].concat();
+        Self::new(buffer.map_err(device_error)?, shape, self.dtype)
+    }
+
     /// The tensor `buffer` holds on each chip, refused unless a chip's bytes are exactly `shape` of
     /// `dtype`.
-    pub fn new(buffer: DramBuffer, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
+    pub(crate) fn new(buffer: HbmBuffer, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
         let size = buffer.size();
         Self::checked(buffer, size, shape, dtype)
     }
@@ -629,8 +618,9 @@ impl Tensor<device::Dram> {
 
 /// A copy of a host tensor to every chip of a device, as a [`Prepared`] holds it: into a new
 /// tensor, or into `output` once [`PreparedExt::output`] names it.
+#[doc(hidden)]
 pub struct ToDevice<'a, Output = Returned> {
-    source: Cow<'a, prelude::HostBuffer>,
+    source: Cow<'a, HostBuffer>,
     shape: &'a [usize],
     dtype: Dtype,
     device: &'a mut Device,
@@ -692,6 +682,7 @@ impl Work for ToDevice<'_, &mut Tensor<device::Dram>> {
 
 /// A copy of a device tensor's first chip to host memory, as a [`Prepared`] holds it: into a new
 /// tensor, or into `output` once [`PreparedExt::output`] names it.
+#[doc(hidden)]
 pub struct ToHost<'a, Output = Returned> {
     source: &'a Tensor<device::Dram>,
     device: &'a mut Device,
@@ -708,9 +699,9 @@ impl Work for ToHost<'_> {
             device,
             output: Returned,
         } = self;
-        let copy = (|| -> Result<Running<prelude::HostBuffer>, prelude::Error> {
+        let copy = (|| -> Result<Running<HostBuffer>, prelude::Error> {
             if source.buffer.size() == 0 {
-                return Ok(Box::pin(future::ready(Ok(prelude::HostBuffer::zero(0)))));
+                return Ok(Box::pin(future::ready(Ok(HostBuffer::zero(0)))));
             }
             let copy = source.buffer.slice(0, ..)?.to_host(&mut device.pdma);
             Ok(Box::pin(copy.submit()))
@@ -718,7 +709,7 @@ impl Work for ToHost<'_> {
         let (shape, dtype) = (source.shape.clone(), source.dtype);
         submitted(async move {
             Ok::<_, prelude::Error>(Tensor::<host::Dram> {
-                buffer: HostBuffer::new(copy?.await?),
+                buffer: Arc::new(copy?.await?),
                 shape,
                 dtype,
             })
@@ -741,7 +732,7 @@ impl Work for ToHost<'_, &mut Tensor<host::Dram>> {
             if source.buffer.size() == 0 {
                 return Ok(Box::pin(future::ready(Ok(()))));
             }
-            let host = Arc::get_mut(&mut output.buffer.0).ok_or(prelude::Error::Invalid(
+            let host = Arc::get_mut(&mut output.buffer).ok_or(prelude::Error::Invalid(
                 "another owner shares the target tensor's host memory",
             ))?;
             let source = source.buffer.slice(0, ..)?;
@@ -813,27 +804,29 @@ fn submitted<T>(
 
 /// The bytes of `host` once for each of `chips`, as a copy to a device gives each chip its own.
 fn replicate(
-    host: Cow<'_, prelude::HostBuffer>,
+    host: Cow<'_, HostBuffer>,
     chips: usize,
-) -> Result<Cow<'_, prelude::HostBuffer>, prelude::Error> {
+) -> Result<Cow<'_, HostBuffer>, prelude::Error> {
     if chips == 1 {
         return Ok(host);
     }
     let bytes = host.slice(..)?;
     let copies = bytes.bytes()?.repeat(chips);
-    Ok(Cow::Owned(prelude::HostBuffer::from(copies.as_slice())))
+    Ok(Cow::Owned(HostBuffer::from(copies.as_slice())))
 }
 
-/// Copies each `(source, target)` pair on `device` as if in turn and returns once submitted; a
-/// later read of a target waits for its copy.
+/// Copies the bytes of each `(source, target)` pair on `device` as if in turn and returns once
+/// submitted; a later read of a target waits for its copy.
 ///
-/// Refuses the whole batch when a pair's lengths differ, its bytes are not whole aligned 4-byte
+/// Refuses the whole batch when a pair's byte lengths differ, its bytes are not whole aligned 4-byte
 /// words, its target overlaps its own source, or `device` has more than one chip.
 pub fn copy<'a>(
     device: &mut Device,
-    pairs: impl IntoIterator<Item = (&'a DramBuffer, &'a mut DramBuffer)>,
+    pairs: impl IntoIterator<Item = (&'a Tensor, &'a mut Tensor)>,
 ) -> Result<(), Error> {
-    let pairs: Vec<_> = pairs.into_iter().collect();
+    let pairs: Vec<(&HbmBuffer, &mut HbmBuffer)> = (pairs.into_iter())
+        .map(|(source, target)| (&source.buffer, &mut target.buffer))
+        .collect();
     if pairs.is_empty() {
         return Ok(());
     }
@@ -885,12 +878,44 @@ pub fn copy<'a>(
     Ok(())
 }
 
+/// Copies the bytes of each tensor on `chips`, chip after chip, to its host bytes in one batch, for
+/// a host memory that is no [`Tensor`].
+#[doc(hidden)]
+pub fn download<'a>(
+    device: &'a mut Device,
+    chips: impl Into<Chips> + Copy,
+    pairs: impl IntoIterator<Item = (&'a Tensor, HostBufferSliceMut<'a>)>,
+) -> Result<Running<()>, prelude::Error> {
+    let pairs = (pairs.into_iter())
+        .map(|(source, host)| Ok((source.buffer.slice(chips, ..)?, host)))
+        .collect::<Result<Vec<_>, prelude::Error>>()?;
+    Ok(Box::pin(device.pdma.to_host(pairs).submit()))
+}
+
+/// Copies host bytes, every chip's share in turn, to each tensor in one batch; the reverse of
+/// [`download`] from every chip.
+#[doc(hidden)]
+pub fn upload<'a>(
+    device: &'a mut Device,
+    pairs: impl IntoIterator<Item = (HostBufferSlice<'a>, &'a mut Tensor)>,
+) -> Running<()> {
+    let pairs = pairs.into_iter();
+    let pairs = pairs.map(|(host, target)| (host, &mut target.buffer));
+    Box::pin(device.pdma.to_hbm(pairs).submit())
+}
+
+/// The bytes `shape` elements of `dtype` span.
+fn byte_size(dtype: Dtype, shape: &[usize]) -> Result<usize, Error> {
+    shape
+        .iter()
+        .try_fold(dtype.size(), |bytes, &axis| bytes.checked_mul(axis))
+        .filter(|&bytes| isize::try_from(bytes).is_ok())
+        .ok_or_else(|| Error::InvalidInput("tensor size overflows".into()))
+}
+
 /// Refuses `size` bytes that do not hold exactly `shape` elements of `dtype`.
 fn check_size(dtype: Dtype, shape: &[usize], size: usize) -> Result<(), Error> {
-    let bytes = shape
-        .iter()
-        .try_fold(dtype.size(), |bytes, &axis| bytes.checked_mul(axis));
-    if bytes != Some(size) {
+    if byte_size(dtype, shape).ok() != Some(size) {
         return Err(Error::InvalidInput(format!(
             "{size} bytes do not hold {dtype} elements of shape {shape:?}"
         )));
@@ -938,7 +963,7 @@ pub(crate) fn alias<D: Scalar, Chips: M, E: M>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Dtype, HostBuffer, PreparedExt, Tensor, copy, device, device_error, host};
+    use super::{Dtype, PreparedExt, Tensor, copy, device, host};
     use crate::Error;
     use furiosa_opt_std::prelude::{self, Device, HbmBuffer, Topology};
     use std::io;
@@ -971,12 +996,7 @@ mod tests {
             Ok::<_, Error>([
                 Tensor::<host::Storage>::from_bytes(vec![0u8; bytes], shape.to_vec(), dtype)
                     .map(drop),
-                Tensor::<host::Dram>::new(
-                    HostBuffer::new(prelude::HostBuffer::from(vec![0u8; bytes])),
-                    shape.to_vec(),
-                    dtype,
-                )
-                .map(drop),
+                Tensor::<host::Dram>::from_bytes(&vec![0; bytes], shape.to_vec(), dtype).map(drop),
                 Tensor::<device::Dram>::new(hbm, shape.to_vec(), dtype).map(drop),
             ])
         };
@@ -1022,16 +1042,15 @@ mod tests {
     async fn copies_pairs_in_turn() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let bytes: Vec<u8> = (0..64).collect();
-        let stored = Tensor::from_bytes(bytes.clone(), vec![bytes.len()], Dtype::U8)?;
+        let stored =
+            Tensor::<host::Storage>::from_bytes(bytes.clone(), vec![bytes.len()], Dtype::U8)?;
         let submit =
             |device: &mut Device, values: &Tensor, batch: &[(Range<usize>, Range<usize>)]| {
-                let part = |range: &Range<usize>| {
-                    let part = values.buffer().alias(range.clone());
-                    part.map_err(device_error)
-                };
                 let mut pairs = batch
                     .iter()
-                    .map(|(source, target)| Ok((part(source)?, part(target)?)))
+                    .map(|(source, target)| {
+                        Ok((values.slice(source.clone())?, values.slice(target.clone())?))
+                    })
                     .collect::<Result<Vec<_>, Error>>()?;
                 copy(
                     device,
@@ -1053,7 +1072,7 @@ mod tests {
                 expected.copy_within(source.clone(), target.start);
             }
             let copied = values.to_host(&mut device).await?;
-            assert_eq!(copied.bytes(), expected, "{batch:?}");
+            assert_eq!(copied.bytes()?, expected, "{batch:?}");
         }
 
         let values = stored.to_device(&mut device).await?;
@@ -1069,7 +1088,7 @@ mod tests {
                 "{refused:?}"
             );
         }
-        assert_eq!(values.to_host(&mut device).await?.bytes(), bytes);
+        assert_eq!(values.to_host(&mut device).await?.bytes()?, bytes);
         Ok(())
     }
 
@@ -1078,21 +1097,21 @@ mod tests {
     #[tokio::test]
     async fn copies_into_new_and_existing_tensors() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let stored = Tensor::from_bytes((0..16).collect(), vec![4], Dtype::I32)?;
+        let stored = Tensor::<host::Storage>::from_bytes((0..16).collect(), vec![4], Dtype::I32)?;
         let mut placed = stored.to_device(&mut device).await?;
         placed.ready().await?;
         let submitted = placed.to_host(&mut device).submit();
         let mut host = submitted.await?;
-        assert_eq!(host.buffer().bytes()?, stored.bytes());
+        assert_eq!(host.bytes()?, stored.bytes());
         assert_eq!((host.dtype(), host.shape()), (Dtype::I32, &[4][..]));
 
-        let ones = Tensor::from_bytes(vec![1; 16], vec![4], Dtype::I32)?;
+        let ones = Tensor::<host::Storage>::from_bytes(vec![1; 16], vec![4], Dtype::I32)?;
         ones.to_device(&mut device).output(&mut placed).await?;
         placed.to_host(&mut device).output(&mut host).await?;
-        assert_eq!(host.bytes(), ones.bytes());
+        assert_eq!(host.bytes()?, ones.bytes());
 
         let copied = host.to_device(&mut device).submit().await?;
-        assert_eq!(copied.to_host(&mut device).await?.bytes(), ones.bytes());
+        assert_eq!(copied.to_host(&mut device).await?.bytes()?, ones.bytes());
         Ok(())
     }
 
@@ -1101,25 +1120,25 @@ mod tests {
     #[tokio::test]
     async fn refuses_unfit_targets() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let values = Tensor::from_bytes(vec![1; 16], vec![4], Dtype::I32)?;
+        let values = Tensor::<host::Storage>::from_bytes(vec![1; 16], vec![4], Dtype::I32)?;
         let placed = values.to_device(&mut device).await?;
-        let zeros = |shape, dtype| Tensor::from_bytes(vec![0; 16], shape, dtype);
+        let zeros = |shape, dtype| Tensor::<host::Storage>::from_bytes(vec![0; 16], shape, dtype);
         for other in [zeros(vec![2, 2], Dtype::I32)?, zeros(vec![4], Dtype::F32)?] {
             let mut target = other.to_device(&mut device).await?;
             let refused = values.to_device(&mut device).output(&mut target).await;
             assert!(matches!(refused, Err(prelude::Error::Invalid(_))));
-            assert_eq!(target.to_host(&mut device).await?.bytes(), other.bytes());
+            assert_eq!(target.to_host(&mut device).await?.bytes()?, other.bytes());
 
             let mut target = other.to_host()?;
             let refused = placed.to_host(&mut device).output(&mut target).await;
             assert!(matches!(refused, Err(prelude::Error::Invalid(_))));
-            assert_eq!(target.bytes(), other.bytes());
+            assert_eq!(target.bytes()?, other.bytes());
         }
         let mut shared = zeros(vec![4], Dtype::I32)?.to_host()?;
         let owner = shared.clone();
         let refused = placed.to_host(&mut device).output(&mut shared).await;
         assert!(matches!(refused, Err(prelude::Error::Invalid(_))));
-        assert_eq!(owner.bytes(), [0; 16]);
+        assert_eq!(owner.bytes()?, [0; 16]);
         Ok(())
     }
 
@@ -1127,11 +1146,34 @@ mod tests {
     #[tokio::test]
     async fn copies_empty_tensors_to_the_host() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let buffer = HbmBuffer::alloc(&device, 64)?.alias(..0)?;
-        let empty = Tensor::<device::Dram>::new(buffer, vec![0, 4], Dtype::Bf16)?;
+        let empty = Tensor::<device::Dram>::empty(&device, vec![0, 4], Dtype::Bf16)?;
         let mut host = empty.to_host(&mut device).await?;
-        assert_eq!((host.bytes().len(), host.shape()), (0, &[0, 4][..]));
+        assert_eq!((host.bytes()?.len(), host.shape()), (0, &[0, 4][..]));
         empty.to_host(&mut device).output(&mut host).await?;
+        Ok(())
+    }
+
+    /// A slice holds its rows of the leading axis and shares the storage, so a write through it
+    /// changes the tensor; rows past the axis and those of a scalar are refused.
+    #[tokio::test]
+    async fn slices_share_the_storage() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let mut whole = Tensor::<device::Dram>::empty(&device, vec![3, 2], Dtype::I32)?;
+        let zeros = Tensor::<host::Dram>::empty(vec![3, 2], Dtype::I32)?;
+        zeros.to_device(&mut device).output(&mut whole).await?;
+        let mut rows = whole.slice(1..3)?;
+        assert_eq!((rows.shape(), rows.dtype()), (&[2, 2][..], Dtype::I32));
+        let ones = Tensor::<host::Dram>::from_bytes(&[1; 16], vec![2, 2], Dtype::I32)?;
+        ones.to_device(&mut device).output(&mut rows).await?;
+        let expected = [vec![0; 8], vec![1; 16]].concat();
+        assert_eq!(whole.to_host(&mut device).await?.bytes()?, expected);
+        let scalar = Tensor::<device::Dram>::empty(&device, vec![], Dtype::I64)?;
+        for refused in [whole.slice(2..4), scalar.slice(0..1)] {
+            assert!(
+                matches!(refused, Err(Error::InvalidInput(_))),
+                "{refused:?}"
+            );
+        }
         Ok(())
     }
 }
