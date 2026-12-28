@@ -135,7 +135,7 @@ def _propose_parallel_drafts(
             )
         case _:
             raise TypeError("tokenizer loading must return a pretrained tokenizer")
-    rows = drafter.decoder.rows
+    rows = drafter.decoder.model.spec.rows
     prompts = {
         "short": text,
         "long": (text * (rows // len(text) + 2))[: rows + 3],

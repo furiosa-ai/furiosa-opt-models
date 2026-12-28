@@ -134,7 +134,7 @@ def test_proposes_greedy_drafts(
             )
         case _:
             raise TypeError("tokenizer loading must return a pretrained tokenizer")
-    rows = drafter.decoder.rows
+    rows = drafter.decoder.model.spec.rows
     prompts = {"short": text, "long": (text * (rows // len(text) + 2))[: rows + 3]}
     tables = {"short": list(range(128)), "long": list(range(128, 256))}
     for req_id, prompt in prompts.items():
