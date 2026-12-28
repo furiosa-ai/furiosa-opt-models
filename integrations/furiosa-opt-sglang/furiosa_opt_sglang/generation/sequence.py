@@ -87,7 +87,7 @@ def paged(
                 keep = engine.decoder.Keep.NONE
             if (token := feed.get(i)) is not None:
                 fed.append((row, token))
-            table = engine.decoder.Table.paged(values(blocks))
+            table = engine.decoder.cache.Table.paged(values(blocks))
             sequences.append(engine.decoder.Sequence(len(offsets), past, [table], keep=keep))
             row += len(offsets)
         if len(fed) == len(rows):
@@ -97,9 +97,7 @@ def paged(
             ids = [0 if i in feed else inputs[i][offset] for i, offset in rows]
             tokens = upload(ids, decoder.vocabulary, device)
             if fed:
-                _ = device.copy(
-                    [(token.buffer, tokens[row : row + 1].buffer) for row, token in fed]
-                )
+                _ = device.copy([(token, tokens[row : row + 1]) for row, token in fed])
         call = engine.decoder.Batch(engine.decoder.Input.ids(tokens), sequences)
         output = loaded.forward(device, [storage], call)
         # --8<-- [end:forward]

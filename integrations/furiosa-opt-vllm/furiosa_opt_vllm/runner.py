@@ -47,7 +47,7 @@ class Weights:
 class Storage:
     """KV caches sleep mode released: the specs and the block count of each waking allocates."""
 
-    specs: Sequence[engine.decoder.CacheSpec]
+    specs: Sequence[engine.decoder.cache.Spec]
     blocks: int
 
 

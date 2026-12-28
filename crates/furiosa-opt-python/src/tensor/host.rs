@@ -226,7 +226,7 @@ impl Submitted {
     ///
     /// Raises:
     ///     RuntimeError: The copy failed.
-    fn done(&self, py: Python<'_>) -> PyResult<bool> {
+    pub(super) fn done(&self, py: Python<'_>) -> PyResult<bool> {
         self.ask().map_or(Ok(false), |state| state.ended(py))
     }
 

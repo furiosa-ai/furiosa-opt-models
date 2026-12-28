@@ -4,6 +4,7 @@
 import builtins
 import collections.abc
 import dataclasses
+import enum
 import os
 import pathlib
 import typing
@@ -23,10 +24,8 @@ __all__ = [
     "Decoder",
     "Device",
     "Diffusion",
-    "DramBuffer",
-    "HostBuffer",
     "Placement",
-    "StorageBuffer",
+    "Quantization",
     "Submitted",
     "Tensor",
     "Vision",
@@ -215,7 +214,7 @@ class CausalLM(typing.Generic[_M]):
         architecture: builtins.str | None = None,
         layers: range | None = None,
         batch_invariant: builtins.bool = False,
-        quantization: builtins.str | None = None,
+        quantization: Quantization | None = None,
         adapters: builtins.bool = False,
     ) -> CausalLM[host.Storage]:
         r"""
@@ -237,7 +236,7 @@ class CausalLM(typing.Generic[_M]):
             ValueError: The configuration is malformed.
             NotImplementedError: This causal language model runs no adapters, or the configuration
                 asks for an update no term holds, such as DoRA, a bias or a rank past
-                `spec.limits.adapters.rank`.
+                `spec.adapters.rank`.
         """
     @typing.overload
     def to_host(self: CausalLM[host.Storage], device: None = None) -> CausalLM[host.Dram]: ...
@@ -314,7 +313,7 @@ class CausalLM(typing.Generic[_M]):
         batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
-        Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
+        Run `batch` on `caches`, one for each of `spec.cache` in order, returning the kept
         rows' greedy token IDs, one-dimensional I32 in sequence order and then position order, once
         the device accepted the call; reading them waits for it.
 
@@ -381,7 +380,7 @@ class Classifier(typing.Generic[_M]):
         architecture: builtins.str | None = None,
         layers: range | None = None,
         batch_invariant: builtins.bool = False,
-        quantization: builtins.str | None = None,
+        quantization: Quantization | None = None,
         adapters: builtins.bool = False,
     ) -> Classifier[host.Storage]:
         r"""
@@ -403,7 +402,7 @@ class Classifier(typing.Generic[_M]):
             ValueError: The configuration is malformed.
             NotImplementedError: This sequence classifier runs no adapters, or the configuration
                 asks for an update no term holds, such as DoRA, a bias or a rank past
-                `spec.limits.adapters.rank`.
+                `spec.adapters.rank`.
         """
     @typing.overload
     def to_host(self: Classifier[host.Storage], device: None = None) -> Classifier[host.Dram]: ...
@@ -480,7 +479,7 @@ class Classifier(typing.Generic[_M]):
         batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
-        Run `batch` on `caches`, one for each of the limits' `cache` in order, returning
+        Run `batch` on `caches`, one for each of `spec.cache` in order, returning
         `[rows, columns]` FP32 scores of the kept rows with the label columns first once the device
         accepted the call; reading them waits for it.
 
@@ -522,7 +521,7 @@ class Decoder(typing.Generic[_M]):
         architecture: builtins.str | None = None,
         layers: range | None = None,
         batch_invariant: builtins.bool = False,
-        quantization: builtins.str | None = None,
+        quantization: Quantization | None = None,
         adapters: builtins.bool = False,
     ) -> Decoder[host.Storage]:
         r"""
@@ -544,7 +543,7 @@ class Decoder(typing.Generic[_M]):
             ValueError: The configuration is malformed.
             NotImplementedError: This decoder runs no adapters, or the configuration asks for an
                 update no term holds, such as DoRA, a bias or a rank past
-                `spec.limits.adapters.rank`.
+                `spec.adapters.rank`.
         """
     @typing.overload
     def to_host(self: Decoder[host.Storage], device: None = None) -> Decoder[host.Dram]: ...
@@ -620,7 +619,7 @@ class Decoder(typing.Generic[_M]):
         batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
-        Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
+        Run `batch` on `caches`, one for each of `spec.cache` in order, returning the kept
         rows' hidden values, `[rows, hidden]` BF16 in sequence order and then position order, once
         the device accepted the call; reading them waits for it.
 
@@ -645,7 +644,7 @@ class Decoder(typing.Generic[_M]):
 class Device:
     r"""
     An opened device, which every transfer and call on it takes; its memory sizes are bytes per
-    chip. No tensor, buffer or model keeps it, so its chips close once nothing refers to it.
+    chip. No tensor or model keeps it, so its chips close once nothing refers to it.
     """
     @property
     def placement(self) -> Placement:
@@ -676,36 +675,47 @@ class Device:
         Raises:
             RuntimeError: The device failed.
         """
-    def to_host(self, pairs: collections.abc.Sequence[tuple[DramBuffer, HostBuffer]]) -> Submitted:
+    def to_host(
+        self, pairs: collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[host.Dram]]]
+    ) -> Submitted:
         r"""
-        Copy each `(source, host)` pair on this device in one batch; return once submitted.
+        Copy each `(source, host)` pair on this device in one batch; return once submitted. A `host`
+        holds the bytes of its `source` on every chip in turn, so `source.nbytes` times the chip
+        count.
 
         Raises:
-            BufferError: A `memoryview` or another export of a host buffer's memory is held.
-            ValueError: A buffer lies on another device, a pair has unequal chip and host lengths,
-                or two destinations overlap in the same `HostBuffer`.
+            TypeError: A `source` is not in `device.Dram`, or a `host` not in `host.Dram`.
+            BufferError: A `memoryview` or another export of a host tensor's memory is held.
+            ValueError: A tensor lies on another device, a pair has unequal chip and host lengths,
+                or two host tensors overlap.
             RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
                 the `Submitted` handle raises a later failure.
         """
     def to_device(
-        self, pairs: collections.abc.Sequence[tuple[HostBuffer, DramBuffer]]
+        self, pairs: collections.abc.Sequence[tuple[Tensor[host.Dram], Tensor[device.Dram]]]
     ) -> Submitted:
         r"""
-        Copy each `(host, target)` pair on this device in one batch; return once submitted.
+        Copy each `(host, target)` pair on this device in one batch; return once submitted. A `host`
+        holds the bytes of its `target` on every chip in turn, so `target.nbytes` times the chip
+        count.
 
         Raises:
-            BufferError: A `memoryview` or another export of a host buffer's memory is held.
-            ValueError: A buffer lies on another device, or a pair has unequal host and chip lengths.
+            TypeError: A `host` is not in `host.Dram`, or a `target` not in `device.Dram`.
+            BufferError: A `memoryview` or another export of a host tensor's memory is held.
+            ValueError: A tensor lies on another device, or a pair has unequal host and chip lengths.
             RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
                 later failure.
         """
-    def copy(self, pairs: collections.abc.Sequence[tuple[DramBuffer, DramBuffer]]) -> Submitted:
+    def copy(
+        self, pairs: collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[device.Dram]]]
+    ) -> Submitted:
         r"""
         Copy each `(source, target)` pair on this device as if in turn, without the host; return
         once submitted.
 
         Raises:
-            ValueError: A buffer lies on another device, a pair has unequal lengths or bytes that
+            TypeError: A tensor is not in `device.Dram`.
+            ValueError: A tensor lies on another device, a pair has unequal lengths or bytes that
                 are not whole aligned 4-byte words, or a target overlaps its own source.
             NotImplementedError: The device has more than one chip.
             RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
@@ -787,155 +797,6 @@ class Diffusion(typing.Generic[_M]):
         """
 
 @typing.final
-class DramBuffer:
-    r"""
-    Device memory of `len` bytes on each chip, freed once no object refers to it; a copy moves every
-    chip's bytes in chip order, so its host buffer holds `len(buffer)` times the chip count.
-    """
-    @property
-    def addr(self) -> builtins.int:
-        r"""
-        Device HBM base address in bytes.
-        """
-    def __new__(cls, device: Device, size: builtins.int) -> DramBuffer:
-        r"""
-        Allocate device memory.
-
-        Args:
-            device: Device to allocate on.
-            size: Bytes per chip.
-
-        Raises:
-            RuntimeError: The allocation fails.
-        """
-    def __len__(self) -> builtins.int:
-        r"""
-        Size in bytes per chip.
-        """
-    def slice(self, offset: builtins.int, size: builtins.int) -> DramBuffer:
-        r"""
-        Return a view of a byte range that shares this storage; the range starts and ends on 8-byte
-        boundaries, as every device operand does.
-
-        Args:
-            offset: Start of the range in bytes per chip.
-            size: Length of the range in bytes per chip.
-
-        Raises:
-            ValueError: `offset` or `size` is not a multiple of 8, or the range is outside the
-                allocation.
-        """
-    @typing.overload
-    def to_host(self, device: Device, out: None = None) -> HostBuffer: ...
-    @typing.overload
-    def to_host(self, device: Device, out: HostBuffer) -> Submitted:
-        r"""
-        Copy the bytes on every chip of `device`, which holds this buffer, to host memory, chip
-        after chip; return a new `HostBuffer` when `out` is `None`, or a `Submitted` handle once
-        submitted into `out`.
-
-        Raises:
-            BufferError: A `memoryview` or another export of the memory of `out` is held.
-            ValueError: This buffer lies on another device, or `len(out)` is not this buffer's `len`
-                times the chip count.
-            RuntimeError: The transfer, or a call that writes the bytes, failed before this
-                returns; the `Submitted` handle raises a later failure.
-        """
-    def wait(self) -> None:
-        r"""
-        Wait for the calls and copies submitted before this one that write the bytes, without
-        copying them.
-
-        Raises:
-            RuntimeError: One of them failed.
-        """
-    def done(self) -> builtins.bool:
-        r"""
-        Whether the calls and copies that `wait` waits for ended, without waiting for them.
-
-        Raises:
-            RuntimeError: One of them failed.
-        """
-
-@typing.final
-class HostBuffer:
-    r"""
-    Host memory that copies read and write, page-locked where the system provides it; a `slice`
-    shares it, so one buffer holds the bytes of many copies. The buffer protocol lets `memoryview`,
-    NumPy and PyTorch read and change its bytes in place.
-
-    Exporting waits for the copies already submitted on the bytes, and only for those. A copy
-    through any view of the memory is refused with `BufferError` until every export is released.
-    """
-    def __new__(cls, source: int | typing_extensions.Buffer) -> HostBuffer:
-        r"""
-        `source` zeroed bytes, or a copy of the bytes of a C-contiguous buffer such as `bytes` or a
-        NumPy array.
-
-        Raises:
-            OverflowError: `source` is a negative integer.
-            TypeError: `source` is neither an integer nor a C-contiguous buffer.
-        """
-    def __len__(self) -> builtins.int:
-        r"""
-        Size in bytes.
-        """
-    def slice(self, offset: builtins.int, size: builtins.int) -> HostBuffer:
-        r"""
-        Return a view of a byte range that shares this memory; views may overlap, and of two copies
-        that write the same bytes, the one submitted later lands last.
-
-        Args:
-            offset: Start of the range in bytes.
-            size: Length of the range in bytes.
-
-        Raises:
-            ValueError: `size` is zero, or the range is outside the buffer.
-        """
-    @typing.overload
-    def to_device(self, device: Device, out: None = None) -> DramBuffer: ...
-    @typing.overload
-    def to_device(self, device: Device, out: DramBuffer) -> Submitted:
-        r"""
-        Copy the bytes to the memory of `device`, chip after chip: allocate and return a new
-        `DramBuffer` when `out` is `None`, or return a `Submitted` handle once submitted into `out`.
-
-        Raises:
-            BufferError: A `memoryview` or another export of this memory is held.
-            ValueError: `out` lies on another device, or the byte length does not match `len(out)`
-                times the chip count or does not split evenly across the chips.
-            RuntimeError: The transfer failed before this returns; the `Submitted` handle raises a
-                later failure.
-        """
-    def read_from_file(
-        self,
-        path: builtins.str | os.PathLike | pathlib.Path,
-        offset: builtins.int,
-        size: builtins.int,
-    ) -> None:
-        r"""
-        Read `size` bytes at `offset` from `path` into this host buffer.
-
-        Raises:
-            ValueError: `size` does not match the buffer length.
-            OSError: Opening, seeking, or reading `path` fails.
-        """
-    def wait(self) -> None:
-        r"""
-        Wait for every copy submitted before this call that reads or writes these bytes.
-
-        Raises:
-            RuntimeError: One of them failed.
-        """
-    def done(self) -> builtins.bool:
-        r"""
-        Whether every copy that `wait` waits for ended, without waiting for them.
-
-        Raises:
-            RuntimeError: One of them failed.
-        """
-
-@typing.final
 class Placement:
     r"""
     Physical chips, in rank order, and the PEs used on each: where a `Device` opens.
@@ -976,21 +837,6 @@ class Placement:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
-class StorageBuffer:
-    r"""
-    The bytes of a stored tensor: a range of a mapped checkpoint file, or of host memory. The buffer
-    protocol lets `memoryview` and NumPy read them without a copy.
-    """
-    def __len__(self) -> builtins.int:
-        r"""
-        Size in bytes.
-        """
-    def detach(self) -> StorageBuffer:
-        r"""
-        A copy in host memory, which no later change to the mapped file reaches.
-        """
-
-@typing.final
 class Submitted:
     r"""
     A submitted copy between host and device memory, or within device memory. It runs to its end
@@ -1017,6 +863,10 @@ class Tensor(typing.Generic[_M]):
     Runtime-typed tensor in the memory its type names, of dtype `bool`, `uint8`, `int8`, `int16`,
     `int32`, `int64`, `float16`, `bfloat16`, `float32`, `float64`, `float8_e4m3fn` or
     `float8_e5m2`.
+
+    `memoryview` and NumPy read the bytes of a tensor in host memory without a copy, and change those
+    of one in `host.Dram`. A copy of its memory is refused with `BufferError` until every such export
+    is released.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
@@ -1031,10 +881,17 @@ class Tensor(typing.Generic[_M]):
         Element type name.
         """
     @property
-    def buffer(self) -> StorageBuffer | HostBuffer | DramBuffer:
+    def nbytes(self) -> builtins.int:
         r"""
-        The buffer of this tensor's memory that holds its values, sharing them: a `StorageBuffer` in
-        `host.Storage`, a `HostBuffer` in `host.Dram` and a `DramBuffer` in `device.Dram`.
+        Bytes the values span, on each chip.
+        """
+    @property
+    def is_pinned(self) -> builtins.bool:
+        r"""
+        Whether the memory is page-locked, so transfers use it directly and asynchronously.
+
+        Raises:
+            TypeError: This tensor is not in `host.Dram`.
         """
     def __new__(
         cls,
@@ -1050,10 +907,21 @@ class Tensor(typing.Generic[_M]):
             ValueError: The nesting is ragged, a value does not fit `dtype`, or `dtype` is
                 `float8_e4m3fn` or `float8_e5m2` (use `from_dlpack`).
         """
+    @typing.overload
     @staticmethod
-    def empty(shape: list[int], *, dtype: builtins.str) -> Tensor[host.Dram]:
+    def empty(
+        shape: list[int], dtype: builtins.str, *, device: None = None
+    ) -> Tensor[host.Dram]: ...
+    @typing.overload
+    @staticmethod
+    def empty(shape: list[int], dtype: builtins.str, *, device: Device) -> Tensor[device.Dram]:
         r"""
-        Return a zero-filled host tensor.
+        A tensor of `shape` on each chip of `device`, whose values are undefined until written, or a
+        zeroed one in host memory, page-locked where the system provides it.
+
+        Raises:
+            ValueError: The size of `shape` overflows, or `dtype` is unsupported.
+            RuntimeError: The allocation on `device` fails.
         """
     @staticmethod
     def from_dlpack(value: object) -> Tensor[host.Dram]:
@@ -1111,16 +979,6 @@ class Tensor(typing.Generic[_M]):
         Raises:
             TypeError: This tensor is not in `host.Storage`.
         """
-    @staticmethod
-    def from_buffer(
-        buffer: DramBuffer, shape: list[int], dtype: builtins.str
-    ) -> Tensor[device.Dram]:
-        r"""
-        View `buffer` as a device tensor of `shape` and `dtype` on each chip.
-
-        Raises:
-            ValueError: The buffer is too small for `shape` and `dtype`.
-        """
     def write(self: Tensor[host.Dram], bytes: bytes) -> None:
         r"""
         Overwrite a host tensor's contents with raw little-endian `bytes`.
@@ -1128,6 +986,20 @@ class Tensor(typing.Generic[_M]):
         Raises:
             TypeError: This tensor is not in `host.Dram`.
             ValueError: `len(bytes)` differs from the tensor size.
+        """
+    def read_from_file(
+        self: Tensor[host.Dram],
+        path: builtins.str | os.PathLike | pathlib.Path,
+        offset: builtins.int,
+        size: builtins.int,
+    ) -> None:
+        r"""
+        Read `size` bytes at `offset` of the file `path` into this host tensor.
+
+        Raises:
+            TypeError: This tensor is not in `host.Dram`.
+            ValueError: `size` is not the tensor's `nbytes`.
+            OSError: Opening, seeking or reading `path` fails.
         """
     def numpy(self: Tensor[host.Dram]) -> numpy.typing.NDArray[numpy.generic]:
         r"""
@@ -1197,12 +1069,12 @@ class Tensor(typing.Generic[_M]):
             OSError: Reading a stored tensor fails.
             RuntimeError: The transfer fails.
         """
-    def __getitem__(self: Tensor[device.Dram], rows: slice, /) -> Tensor[device.Dram]:
+    def __getitem__(self: Tensor[host.Dram] | Tensor[device.Dram], rows: slice, /) -> Tensor[_M]:
         r"""
-        The rows `start:stop` of a device tensor's leading axis, sharing storage.
+        The rows `start:stop` of the leading axis, sharing this tensor's memory.
 
         Raises:
-            TypeError: This tensor is not in `device.Dram`.
+            TypeError: This tensor is in `host.Storage`.
             ValueError: The tensor has no axes, or the slice steps by other than one row.
         """
 
@@ -1322,3 +1194,19 @@ class Vision(typing.Generic[_M]):
         r"""
         Alias for `forward(device, inputs)`.
         """
+
+@typing.final
+class Quantization(enum.Enum):
+    r"""
+    The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
+    codes, restored to BF16 before each contraction.
+    """
+
+    FP8_PER_TENSOR = ...
+    r"""
+    One scale per projection, shared by the projections of one input that vLLM fuses.
+    """
+    FP8_PER_CHANNEL = ...
+    r"""
+    One scale per output channel.
+    """

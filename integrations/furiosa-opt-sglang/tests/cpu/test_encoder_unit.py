@@ -109,22 +109,15 @@ def test_encoder_model_preserves_adapter_item_order_without_device() -> None:
         def wait(self) -> None:
             pass
 
-    class Buffer:
-        def __init__(self, values: torch.Tensor) -> None:
-            self.raw = values.to(torch.bfloat16).view(torch.uint8).numpy().tobytes()
-
-        def __len__(self) -> int:
-            return len(self.raw)
-
-        def to_host(self, device: object, host: engine.HostBuffer) -> Transfer:
-            assert device is accelerator
-            memoryview(host)[:] = self.raw
-            return Transfer()
-
     class Rows:
         def __init__(self, values: list[int]) -> None:
-            self.shape = (len(values), 1)
-            self.buffer = Buffer(torch.tensor(values).reshape(-1, 1))
+            self.values: torch.Tensor = torch.tensor(values, dtype=torch.bfloat16).reshape(-1, 1)
+            self.shape = [len(values), 1]
+
+        def to_host(self, device: object, host: engine.Tensor[engine.host.Dram]) -> Transfer:
+            assert device is accelerator
+            _ = torch.from_dlpack(host).copy_(self.values)
+            return Transfer()
 
     class Encoder:
         spec = SimpleNamespace(input=1, output=1)

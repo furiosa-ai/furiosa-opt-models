@@ -66,7 +66,7 @@ def forward(
     )
     if model.loaded is None:
         raise RuntimeError(RELEASED)
-    limits = model.model.spec.limits
+    limits = model.model.spec
     pending = dict(scheduled)
     sampled: dict[str, list[Token]] = {}
     logits: dict[str, list[torch.Tensor]] = {}

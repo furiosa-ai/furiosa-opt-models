@@ -59,10 +59,10 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
             raise ValueError("a sequence score head requires vLLM classification conversion")
         case _:
             pass
-    limits = model.spec.limits
+    limits = model.spec
     for cache in limits.cache:
         match cache:
-            case engine.decoder.CacheSpec.Paged(block_size=size) if (
+            case engine.decoder.cache.Spec.Paged(block_size=size) if (
                 size != config.cache_config.block_size
             ):
                 raise ValueError(f"the compiled cache uses block_size={size}")

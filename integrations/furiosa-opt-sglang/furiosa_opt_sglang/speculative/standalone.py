@@ -133,7 +133,7 @@ class Draft:
         # follow the target's is refused before a device opens or a weight is read.
         try:
             draft_model = engine.CausalLM(mapped, **loads)
-            validate_draft_decoder(target_spec.limits, draft_model.spec.limits, context)
+            validate_draft_decoder(target_spec, draft_model.spec, context)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
         requested = options.draft_placement
@@ -160,7 +160,7 @@ class Draft:
     def allocate(self, blocks: int) -> None:
         """Allocate a shared draft session with the target token pool's block capacity."""
         self._session = DraftSession(
-            self._decoder.model.spec.limits.cache,
+            self._decoder.model.spec.cache,
             self._decoder.device,
             blocks,
             self._decoder.vocabulary,

@@ -121,7 +121,7 @@ class Host(HostKVCache):
         self.layers = cache.storage.layers
         self.accelerator = cache.accelerator
         # Bytes one page of each layer takes on each chip.
-        self.sizes = [len(layer) // cache.storage.count for layer in self.layers]
+        self.sizes = [cache.storage.spec.entry_bytes] * len(self.layers)
         self.chips = cache.pages.chips
         # SGLang's pool reads these while it allocates the pages.
         self.device_pool = cache
@@ -145,8 +145,10 @@ class Host(HostKVCache):
         return self.size_per_token
 
     @override
-    def init_kv_buffer(self) -> list[engine.HostBuffer]:
-        return [engine.HostBuffer(self.page_num * size * self.chips) for size in self.sizes]
+    def init_kv_buffer(self) -> list[engine.Tensor[engine.host.Dram]]:
+        return [
+            engine.Tensor.empty([self.page_num, size * self.chips], "uint8") for size in self.sizes
+        ]
 
     @override
     def backup_from_device_all_layer(
@@ -158,12 +160,10 @@ class Host(HostKVCache):
     ) -> None:
         device, host = pages(device_indices, self.page_size), pages(host_indices, self.page_size)
         moved = runs(device, host, self.chips)
-        for layer, size, buffer in zip(self.layers, self.sizes, self.buffers, strict=True):
-            # Bytes of one host page.
-            stride = size * self.chips
+        for layer, held in zip(self.layers, self.buffers, strict=True):
             for block, page, length in moved:
-                _ = layer.slice(block * size, length * size).to_host(
-                    self.accelerator, buffer.slice(page * stride, length * stride)
+                _ = self.accelerator.to_host(
+                    [(layer[block : block + length], held[page : page + length])]
                 )
 
     @override
@@ -177,12 +177,11 @@ class Host(HostKVCache):
         *,
         is_draft: bool = False,
     ) -> None:
-        layer, size, buffer = self.layers[layer_id], self.sizes[layer_id], self.buffers[layer_id]
+        layer, held = self.layers[layer_id], self.buffers[layer_id]
         device, host = pages(device_indices, self.page_size), pages(host_indices, self.page_size)
-        stride = size * self.chips
         for block, page, length in runs(device, host, self.chips):
-            _ = buffer.slice(page * stride, length * stride).to_device(
-                self.accelerator, layer.slice(block * size, length * size)
+            _ = self.accelerator.to_device(
+                [(held[page : page + length], layer[block : block + length])]
             )
 
     @override
@@ -198,9 +197,9 @@ class Host(HostKVCache):
         raise NotImplementedError("the engine's host pool serves no storage backend")
 
     @property
-    def buffers(self) -> list[engine.HostBuffer]:
+    def buffers(self) -> list[engine.Tensor[engine.host.Dram]]:
         """Each layer's pages, as `init_kv_buffer` allocated them."""
-        return cast("list[engine.HostBuffer]", self.kv_buffer)
+        return cast("list[engine.Tensor[engine.host.Dram]]", self.kv_buffer)
 
 
 # The dtypes in which SGLang's pools name token slots.

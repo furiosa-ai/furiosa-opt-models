@@ -30,10 +30,10 @@ def draft_device(
     return engine.Device(requested)
 
 
-def paged_blocks(caches: Sequence[engine.decoder.CacheSpec], role: str) -> tuple[int, ...]:
+def paged_blocks(caches: Sequence[engine.decoder.cache.Spec], role: str) -> tuple[int, ...]:
     """The block size of each paged cache, refusing any other kind of cache."""
     sizes = tuple(
-        cache.block_size for cache in caches if isinstance(cache, engine.decoder.CacheSpec.Paged)
+        cache.block_size for cache in caches if isinstance(cache, engine.decoder.cache.Spec.Paged)
     )
     if not sizes or len(sizes) != len(caches):
         raise ValueError(f"{role} decoder requires paged attention caches")
@@ -41,7 +41,9 @@ def paged_blocks(caches: Sequence[engine.decoder.CacheSpec], role: str) -> tuple
 
 
 def validate_draft_decoder(
-    target: engine.decoder.Limits, draft: engine.decoder.Limits, context: int
+    target: engine.decoder.Spec | engine.decoder.ClassifierSpec,
+    draft: engine.decoder.Spec,
+    context: int,
 ) -> None:
     """Require matching paged-cache blocks and a draft window of at least `context` positions."""
     target_blocks = paged_blocks(target.cache, "target")

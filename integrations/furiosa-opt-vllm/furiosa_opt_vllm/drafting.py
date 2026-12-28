@@ -153,7 +153,7 @@ class Drafter:
         `blocks` is target capacity at `target_bytes_per_block`. Colocation splits that resolved
         budget; disjoint placement applies the framework's utilization headroom to the draft cache.
         """
-        caches = self.decoder.model.spec.limits.cache
+        caches = self.decoder.model.spec.cache
         device = self.decoder.device
         if device.placement == self.target_device.placement:
             shared = blocks * target_bytes_per_block
@@ -173,7 +173,7 @@ class Drafting:
     ) -> None:
         self.drafter = drafter
         self._requests = requests
-        self._specs = drafter.decoder.model.spec.limits.cache
+        self._specs = drafter.decoder.model.spec.cache
         self._blocks = blocks
         # None while sleep mode released the cache.
         self.session: DraftSession | None = None

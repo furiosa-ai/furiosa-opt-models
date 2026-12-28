@@ -145,23 +145,9 @@ def _host_rows(
     items: Sequence[engine.Tensor[engine.device.Dram]], device: engine.Device
 ) -> list[torch.Tensor]:
     """Expose BF16 host rows without widening through NumPy, overlapping multi-item transfers."""
-    buffers: list[tuple[tuple[int, ...], engine.HostBuffer | None]] = []
-    transfers: list[engine.Submitted] = []
-    for rows in items:
-        shape = tuple(rows.shape)
-        buffer = rows.buffer
-        if (size := len(buffer)) == 0:
-            buffers.append((shape, None))
-            continue
-        host = engine.HostBuffer(size)
-        buffers.append((shape, host))
-        transfers.append(buffer.to_host(device, host))
+    hosts = [engine.Tensor.empty(rows.shape, "bfloat16") for rows in items]
+    transfers = [rows.to_host(device, host) for rows, host in zip(items, hosts, strict=True)]
     for transfer in transfers:
         transfer.wait()
-    # PyTorch retains each buffer owner while the encoder cache connector consumes the tensor.
-    return [
-        torch.empty(shape, dtype=torch.bfloat16)
-        if host is None
-        else torch.frombuffer(memoryview(host), dtype=torch.bfloat16).reshape(shape)
-        for shape, host in buffers
-    ]
+    # PyTorch shares each host tensor's memory while the encoder cache connector consumes it.
+    return [torch.from_dlpack(host) for host in hosts]

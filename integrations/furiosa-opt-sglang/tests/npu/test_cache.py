@@ -104,7 +104,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
             engine.decoder.Input.ids(tokens),
             [
                 engine.decoder.Sequence(
-                    len(ids), past, [engine.decoder.Table.paged(blocks)], keep=keep
+                    len(ids), past, [engine.decoder.cache.Table.paged(blocks)], keep=keep
                 )
             ],
         )

@@ -25,7 +25,7 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
         case Encoder():
             return {}
         case Decoder(model=loaded):
-            caches = loaded.spec.limits.cache
+            caches = loaded.spec.cache
         case _:
             assert_never(runner.model)
     config = runner.vllm_config.model_config
@@ -34,8 +34,8 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
     specs: dict[str, KVCacheSpec] = {}
     for cache in caches:
         match cache:
-            case engine.decoder.CacheSpec.Paged(
-                layers, block_size, page, engine.decoder.Window.Full()
+            case engine.decoder.cache.Spec.Paged(
+                layers, block_size, page, engine.decoder.cache.Window.Full()
             ):
                 spec = FullAttentionSpec(
                     block_size=block_size,
@@ -58,7 +58,7 @@ def available(runner: Runner) -> int:
         case Encoder():
             return 0
         case Decoder(model=loaded, device=device):
-            caches = loaded.spec.limits.cache
+            caches = loaded.spec.cache
         case _:
             assert_never(runner.model)
     config = runner.vllm_config.cache_config
@@ -113,7 +113,7 @@ def initialize(runner: Runner, config: KVCacheConfig) -> None:
                 raise ValueError("the encoder has no persistent cache")
         case Decoder(model=loaded, device=device):
             expected = describe(runner)
-            caches = loaded.spec.limits.cache
+            caches = loaded.spec.cache
             # A request names its blocks cache by cache, as vLLM's block tables list its groups.
             if [set(group.layer_names) for group in config.kv_cache_groups] != [
                 {f"layers.{index}" for index in cache.layers} for cache in caches

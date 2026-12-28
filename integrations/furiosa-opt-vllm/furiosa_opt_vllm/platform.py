@@ -143,7 +143,7 @@ class FuriosaPlatform(Platform):
                     "model",
                     lambda ckpt: root(ckpt, decoder_loads),
                 )
-                adapters(vllm_config, model.spec.limits.adapters)
+                adapters(vllm_config, model.spec.adapters)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
 

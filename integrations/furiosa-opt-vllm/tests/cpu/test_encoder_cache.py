@@ -24,25 +24,17 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
         def wait(self) -> None:
             events.append(("wait", self.value))
 
-    class Buffer:
+    class Rows:
+        shape = [1, 2]
+
         def __init__(self, value: int) -> None:
             self.value: int = value
 
-        def __len__(self) -> int:
-            return 4
-
-        def to_host(self, actual: object, host: engine.HostBuffer) -> Transfer:
+        def to_host(self, actual: object, host: engine.Tensor[engine.host.Dram]) -> Transfer:
             assert actual is device
             events.append(("submit", self.value))
-            raw = torch.tensor([[self.value, self.value + 1]], dtype=torch.bfloat16)
-            memoryview(host)[:] = raw.view(torch.uint8).numpy().tobytes()
+            _ = torch.from_dlpack(host).copy_(torch.tensor([[self.value, self.value + 1]]))
             return Transfer(self.value)
-
-    class Rows:
-        shape = (1, 2)
-
-        def __init__(self, value: int) -> None:
-            self.buffer = Buffer(value)
 
     class Vision:
         def __init__(self) -> None:
@@ -177,26 +169,18 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
         def wait(self) -> None:
             pass
 
-    class Buffer:
+    class Rows:
+        shape = [1, 2]
+
         def __init__(self, fail_transfer: bool) -> None:
             self.fail_transfer = fail_transfer
 
-        def __len__(self) -> int:
-            return 4
-
-        def to_host(self, actual: object, host: engine.HostBuffer) -> Transfer:
+        def to_host(self, actual: object, host: engine.Tensor[engine.host.Dram]) -> Transfer:
             assert actual is device
             if self.fail_transfer:
                 raise RuntimeError("host transfer failed")
-            raw = torch.tensor([[1, 2]], dtype=torch.bfloat16)
-            memoryview(host)[:] = raw.view(torch.uint8).numpy().tobytes()
+            _ = torch.from_dlpack(host).copy_(torch.tensor([[1, 2]]))
             return Transfer()
-
-    class Rows:
-        shape = (1, 2)
-
-        def __init__(self, fail_transfer: bool) -> None:
-            self.buffer = Buffer(fail_transfer)
 
     class Vision:
         fail_transfer = True
