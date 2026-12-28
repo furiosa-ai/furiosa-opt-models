@@ -2,12 +2,12 @@ use super::{Chip, geometry};
 use crate::Module;
 use crate::ops::functional::linear;
 use crate::ops::functional::normalization::{Lanes, RmsNorm, Root, Scale, Squares};
-use crate::ops::primitives::Contramap;
 use crate::ops::primitives::Fold;
 use crate::ops::primitives::Monoid;
 use crate::ops::primitives::Packets;
 use crate::ops::primitives::fold::dot::products::{Between, Plain, Products, Stay, Turned};
 use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::{Contramap, Routed};
 use crate::tensor::Weight;
 use crate::tensor::mapping::RowGroups as Layout;
 use furiosa_opt_std::prelude::*;
@@ -88,27 +88,26 @@ fn contract_query<KvHeads: AxisName, Head: AxisName, Rows: AxisName>(
         QuerySlice<KvHeads, Head>,
         m![{ Layout<Rows>::Lanes }],
         m![{ linear::Groups<Rows> }, Hidden % 1024],
-    > = device
-        .sub
-        // SAFETY: both clusters carry the same hidden values; each projection borrows that owner.
-        .begin(unsafe { input.clone().reshape::<
-            Chip,
-            Cluster<KvHeads>,
-            m![Hidden / 16],
-            m![Rows, Hidden % 16],
-        >() })
-        .fetch::<m![{ Layout<Rows>::Lanes }, { linear::Groups<Rows> }], m![Hidden % 16]>()
-        .switch::<
-            QuerySlice<KvHeads, Head>,
-            m![{ Layout<Rows>::Lanes }, { linear::Groups<Rows> }, Hidden % 1024 / 16],
-        >(
+    > = // SAFETY: both clusters carry the same hidden values; each projection borrows that owner.
+Contramap::<
+        TrfTensor<_, _, _, QuerySlice<KvHeads, Head>, _, _>,
+        Routed<
+            Packets<
+                m![{ Layout<Rows>::Lanes }, { linear::Groups<Rows> }, Hidden % 1024 / 16],
+                m![Hidden % 16],
+                m![Hidden % 16],
+                m![{ Layout<Rows>::Lanes }, { linear::Groups<Rows> }],
+                m![Hidden % 16],
+            >,
+            Sub,
+        >,
+    >::new().forward(
+        &mut *device,
+        (
+            unsafe { input.clone().reshape::< Chip, Cluster<KvHeads>, m![Hidden / 16], m![Rows, Hidden % 16], >() },
             SwitchConfig::TransposedBroadcast1 { slice1: 4, slice0: 64 },
-        )
-        .collect::<
-            m![{ Layout<Rows>::Lanes }, { linear::Groups<Rows> }, Hidden % 1024 / 16],
-            m![Hidden % 16],
-        >()
-        .to_trf();
+        ),
+    );
     Fold::<
         { Monoid::Sum },
         DmTensor<bf16, _, _, QueryReduced<KvHeads, Head>, _>,

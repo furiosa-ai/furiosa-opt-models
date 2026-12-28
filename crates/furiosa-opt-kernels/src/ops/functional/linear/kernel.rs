@@ -1,5 +1,6 @@
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::Routed;
+use crate::ops::primitives::fold::dot::products::Through;
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::mapping;
 use core::borrow::Borrow;
@@ -413,27 +414,45 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M, B: AxisName> Module<(usi
                     .tile::<m![Rows / B], 1, m![Rows / B = 1 # (Rows / B), Rows % B, { Chunked<In, Out> }]>(at),
             ),
 
-            Self::Transposed(input) => device
-                .sub
-                .begin(input.view().tile::<Layout<Rows>::Groups, 1, m![
-                    1,
-                    { Layout<Rows>::Selected },
-                    { Packeted<In, Out, Rows> } % ({ Packet<Rows> })
-                ]>(at))
-                .fetch::<m![1], m![{ Packeted<In, Out, Rows> } % ({ Packet<Rows> })]>()
-                .switch::<ProjectionSlices<In, Out>, m![
-                    { Layout<Rows>::Lanes },
-                    { Count<Rows, B> },
-                    { Packeted<In, Out, Rows> } / ({ Packet<Rows> })
-                ]>(SwitchConfig::TransposedBroadcast1 {
-                    slice1: <Parts<In, Out> as M>::SIZE,
-                    slice0: <Packeted<In, Out, Rows> as M>::SIZE / 16,
-                })
-                .collect::<
-                    m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }, { Chunked<In, Out> } / 16],
-                    m![In % 16],
-                >()
-                .to_trf(),
+            Self::Transposed(input) => Contramap::<
+                TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>,
+                Routed<
+                    Packets<
+                        m![
+                            { Layout<Rows>::Lanes },
+                            { Count<Rows, B> },
+                            { Chunked<In, Out> } / 16
+                        ],
+                        m![In % 16],
+                        m![In % 16],
+                        m![1],
+                        m![{ Packeted<In, Out, Rows> } % ({ Packet<Rows> })],
+                    >,
+                    Sub,
+                >,
+            >::new().forward(
+                &mut *device,
+                (
+                    input.view().tile::<
+                        Layout<Rows>::Groups,
+                        1,
+                        m![
+                            1,
+                            { Layout<Rows>::Selected },
+                            { Packeted<In, Out, Rows> } % ({ Packet<Rows> })
+                        ],
+                    >(at),
+                    Through::<
+                        m![
+                            { Layout<Rows>::Lanes },
+                            { Count<Rows, B> },
+                            { Packeted<In, Out, Rows> } / ({ Packet<Rows> })
+                        ],
+                    >::new(
+                        SwitchConfig::TransposedBroadcast1 { slice1: <Parts<In, Out> as M>::SIZE, slice0: <Packeted<In, Out, Rows> as M>::SIZE / 16, },
+                    ),
+                ),
+            ),
 
             Self::Ring(input) => Contramap::<
                 TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>,

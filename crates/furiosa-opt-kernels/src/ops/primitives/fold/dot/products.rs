@@ -30,7 +30,7 @@ pub struct Products<Fetches, Stream, Steps, Added, Sums>(
 pub struct Stay;
 
 /// The streamed tensor passes the switch, in `Time` packets of the fetch behind it.
-pub struct Through<Time>(SwitchConfig, PhantomData<Time>);
+pub struct Through<Time>(pub(crate) SwitchConfig, PhantomData<Time>);
 
 impl<Time> Through<Time> {
     pub const fn new(config: SwitchConfig) -> Self {

@@ -3,10 +3,11 @@ use crate::Module;
 use crate::ops::functional::linear::vector;
 use crate::ops::functional::linear::{self, Groups, Linear};
 use crate::ops::functional::normalization::{self, Spread};
-use crate::ops::primitives::Fold;
 use crate::ops::primitives::Monoid;
 use crate::ops::primitives::Packets;
-use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Turned};
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Through, Turned};
+use crate::ops::primitives::method::Sub;
+use crate::ops::primitives::{Contramap, Fold, Routed};
 use crate::tensor::axis::{self, Lanes};
 use crate::tensor::live::Live;
 use crate::tensor::mapping::RowGroups as Layout;
@@ -148,24 +149,42 @@ where
                             { linear::Groups<Tile<Rows>> } # 2,
                             InputWidth % 32
                         ],
-                    > = device
-                        .sub
-                        .begin(input)
-                        .fetch::<m![{ Layout<Tile<Rows>>::Lanes }], m![InputWidth % 32]>()
-                        .switch::<ProjectionSlices, m![
-                            { Layout<Tile<Rows>>::Lanes },
-                            InputWidth % 1024 / 32,
-                            { linear::Groups<Tile<Rows>> } # 2
-                        ]>(SwitchConfig::TransposedBroadcast1 {
-                            slice1: 2,
-                            slice0: 64,
-                        })
-                        .collect::<m![
-                            { Layout<Tile<Rows>>::Lanes }, InputWidth % 1024 / 32,
-                            { linear::Groups<Tile<Rows>> } # 2,
-                            InputWidth % 32 / 16,
-                        ], m![InputWidth % 16]>()
-                        .to_trf();
+                    > = Contramap::<
+                        TrfTensor<_, _, _, ProjectionSlices, _, _>,
+                        Routed<
+                            Packets<
+                                m![
+                                    { Layout<Tile<Rows>>::Lanes },
+                                    InputWidth % 1024 / 32,
+                                    { linear::Groups<Tile<Rows>> } # 2,
+                                    InputWidth % 32 / 16
+                                ],
+                                m![InputWidth % 16],
+                                m![InputWidth % 16],
+                                m![{ Layout<Tile<Rows>>::Lanes }],
+                                m![InputWidth % 32],
+                            >,
+                            Sub,
+                        >,
+                    >::new()
+                    .forward(
+                        &mut *device,
+                        (
+                            input,
+                            Through::<
+                                m![
+                                    { Layout<Tile<Rows>>::Lanes },
+                                    InputWidth % 1024 / 32,
+                                    { linear::Groups<Tile<Rows>> } # 2
+                                ],
+                            >::new(
+                                SwitchConfig::TransposedBroadcast1 {
+                                    slice1: 2,
+                                    slice0: 64,
+                                },
+                            ),
+                        ),
+                    );
                     let output = partial.view_mut().tile::<Tiles<Rows>, 1, m![
                         Rows / ({ Symbol<Part<Rows>> }),
                         { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }),

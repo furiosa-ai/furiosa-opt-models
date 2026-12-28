@@ -1,12 +1,12 @@
 use super::*;
 use crate::Module;
 use crate::ops::functional::linear::Groups;
-use crate::ops::primitives::Contramap;
 use crate::ops::primitives::Fold;
 use crate::ops::primitives::Monoid;
 use crate::ops::primitives::Packets;
-use crate::ops::primitives::fold::dot::products::{Between, Products, Stay};
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Through};
 use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::{Contramap, Routed};
 use crate::tensor::mapping::RowGroups as Layout;
 use std::marker::PhantomData;
 
@@ -87,22 +87,32 @@ pub(super) fn project<KvHeads: AxisName, Head: AxisName, Rows: AxisName>(
 ) {
     const { assert!(Rows::SIZE > 0 && Rows::SIZE <= 64) };
     let mut staged: Input<KvHeads, Rows> = DmTensor::new();
-    device
-        .main
-        // Both clusters contain the complete hidden input before head ownership is selected.
-        .begin(unsafe {
-            input.reshape::<Chip, Cluster<KvHeads>, m![Hidden / 16], m![Rows, Hidden % 16]>()
-        })
-        .fetch::<m![Rows], m![Hidden % 16]>()
-        .switch::<ProjectionSlices<KvHeads>, m![Rows, Hidden % 32 / 16]>(
+    // Both clusters contain the complete hidden input before head ownership is selected.
+    Contramap::<
+        DmTensor<_, _, _, ProjectionSlices<KvHeads>, m![1]>,
+        Routed<
+            Packets<
+                m![Rows, Hidden % 32 / 16],
+                m![Hidden % 16],
+                m![Hidden % 16],
+                m![Rows],
+                m![Hidden % 16],
+            >,
+        >,
+    >::new()
+    .forward(
+        &mut *device,
+        (
+            unsafe {
+                input.reshape::<Chip, Cluster<KvHeads>, m![Hidden / 16], m![Rows, Hidden % 16]>()
+            },
             SwitchConfig::TransposedBroadcast1 {
                 slice1: 128,
                 slice0: 2,
             },
-        )
-        .collect::<m![Rows, Hidden % 32 / 16], m![Hidden % 16]>()
-        .commit_trim::<m![Hidden % 16]>()
-        .commit_view(staged.view_mut());
+            staged.view_mut(),
+        ),
+    );
     let lanes: Lanes<KvHeads, Rows> =
         Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, staged.view());
     let mut result: Projected<KvHeads, Head, Rows> = DmTensor::new();
@@ -176,19 +186,29 @@ pub(super) fn load<KvHeads: AxisName, Head: AxisName>(
         >()
     };
     let mut weight: Weight<KvHeads, Head> = DmTensor::new();
-    device
-        .main
-        .begin(in_dm.view())
-        .fetch::<m![Head % 64, Hidden % 128 / 32], m![Hidden % 32]>()
-        .switch::<ProjectionSlices<KvHeads>, m![Head % 64, KvHeads % 2, Head / 64]>(
-            SwitchConfig::InterTranspose {
+    Contramap::<
+        DmTensor<_, _, _, ProjectionSlices<KvHeads>, m![1]>,
+        Routed<
+            Packets<
+                m![Head % 64, KvHeads % 2, Head / 64, Hidden % 32 / 16],
+                m![Hidden % 16],
+                m![Hidden % 16],
+                m![Head % 64, Hidden % 128 / 32],
+                m![Hidden % 32],
+            >,
+        >,
+    >::new()
+    .forward(
+        &mut *device,
+        (
+            in_dm.view(),
+            Through::<m![Head % 64, KvHeads % 2, Head / 64]>::new(SwitchConfig::InterTranspose {
                 slice1: 4,
                 slice0: 1,
                 time0: 1,
-            },
-        )
-        .collect::<m![Head % 64, KvHeads % 2, Head / 64, Hidden % 32 / 16], m![Hidden % 16]>()
-        .commit_trim::<m![Hidden % 16]>()
-        .commit_view(weight.view_mut());
+            }),
+            weight.view_mut(),
+        ),
+    );
     weight
 }

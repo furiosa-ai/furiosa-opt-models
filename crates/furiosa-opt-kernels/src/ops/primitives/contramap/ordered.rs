@@ -6,7 +6,9 @@ use furiosa_opt_std::prelude::*;
 use super::{Contramap, Prefix};
 use crate::Module;
 use crate::ops::primitives::method::{Sub, TensorUnit};
-use crate::ops::primitives::pass::{Alone, Beside, Call, Fetching, Ordered, Routed, Sink};
+use crate::ops::primitives::pass::{
+    Alone, Beside, Call, Fetching, Ordered, Routed, Sink, Switched,
+};
 
 impl<'a, const T: Tu, Args, S, D, V, Chip: M, Cluster: M, Slice: M, Source: M, Elem: M, O, Unit>
     Module<Args> for Contramap<DmTensor<V, Chip, Cluster, Slice, Elem>, Ordered<O, Unit>>
@@ -132,18 +134,14 @@ impl<
     Elem: M,
     O,
     Unit,
+    Route,
 > Module<Args> for Contramap<DmTensor<D, Chip, Cluster, To, Elem>, Routed<O, Unit>>
 where
-    Args: Call<
-            Beside,
-            Inputs = (
-                DmTensorView<'a, D, Chip, Cluster, Slice, Source>,
-                SwitchConfig,
-            ),
-            Sink = S,
-        >,
+    Args:
+        Call<Beside, Inputs = (DmTensorView<'a, D, Chip, Cluster, Slice, Source>, Route), Sink = S>,
     S: Sink<T, D, Chip, Cluster, To, Elem>,
     O: Fetching<D>,
+    Route: Switched<O>,
     Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = S::Output;
@@ -154,7 +152,7 @@ where
             Unit::context(device)
                 .begin(source)
                 .fetch::<O::FetchTime, O::Fetch>()
-                .switch::<To, O::Time>(route)
+                .switch::<To, Route::Time>(route.config())
                 .collect::<O::Time, O::Packet>()
                 .commit_trim::<O::Kept>(),
         )
@@ -172,29 +170,25 @@ impl<
     Source: M,
     Elem: M,
     O,
->
-    Module<(
-        DmTensorView<'a, D, Chip, Cluster, Slice, Source>,
-        SwitchConfig,
-    )> for Contramap<TrfTensor<D, Chip, Cluster, To, Lane, Elem>, Routed<O, Sub>>
+    Route,
+> Module<(DmTensorView<'a, D, Chip, Cluster, Slice, Source>, Route)>
+    for Contramap<TrfTensor<D, Chip, Cluster, To, Lane, Elem>, Routed<O, Sub>>
 where
     O: Fetching<D>,
+    Route: Switched<O>,
 {
     type Output = TrfTensor<D, Chip, Cluster, To, Lane, Elem>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (source, route): (
-            DmTensorView<'a, D, Chip, Cluster, Slice, Source>,
-            SwitchConfig,
-        ),
+        (source, route): (DmTensorView<'a, D, Chip, Cluster, Slice, Source>, Route),
     ) -> Self::Output {
         device
             .sub
             .begin(source)
             .fetch::<O::FetchTime, O::Fetch>()
-            .switch::<To, O::Time>(route)
+            .switch::<To, Route::Time>(route.config())
             .collect::<O::Time, O::Packet>()
             .to_trf()
     }

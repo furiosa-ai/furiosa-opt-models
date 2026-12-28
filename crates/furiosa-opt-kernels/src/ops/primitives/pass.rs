@@ -13,6 +13,7 @@ use furiosa_opt_std::prelude::stage::{
 use furiosa_opt_std::prelude::*;
 
 use super::float::Stored;
+use super::fold::dot::products::Through;
 use super::method::{Main, TensorUnit, TransferMethod, sealed};
 use super::stream::Bare;
 use super::{Fetched, Lanes, Prefix};
@@ -111,6 +112,30 @@ impl<Order, Unit: TensorUnit> TransferMethod for Ordered<Order, Unit> {}
 /// [`Ordered`], through the switch on a route that the caller names, where the mappings do not decide
 /// it. The packets of a fetch leave the switch as those of `Order`.
 pub struct Routed<Order, Unit: TensorUnit = Main>(PhantomData<fn() -> (Order, Unit)>);
+
+/// A route of [`Routed`]: a configuration whose packets leave the switch as those of `O`, or
+/// [`Through`], which names them where a packet of the switch is wider.
+pub trait Switched<O> {
+    type Time: M;
+
+    fn config(&self) -> SwitchConfig;
+}
+
+impl<O: Order> Switched<O> for SwitchConfig {
+    type Time = O::Time;
+
+    fn config(&self) -> SwitchConfig {
+        *self
+    }
+}
+
+impl<O, Time: M> Switched<O> for Through<Time> {
+    type Time = Time;
+
+    fn config(&self) -> SwitchConfig {
+        self.0
+    }
+}
 
 impl<Order, Unit: TensorUnit> Clone for Routed<Order, Unit> {
     fn clone(&self) -> Self {
