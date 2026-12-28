@@ -120,6 +120,7 @@ class Joint:
         self.orders: dict[tuple[str, str, int], cp.IntVar] = {}
         self.constrain()
         self.cost = launch.objective(self) if launch else None
+        self.overlap = launch.overlap(self) if launch else 0
         if self.cost is not None:
             model.minimize(self.cost)
         self.bound = 1 << 61
@@ -137,7 +138,7 @@ class Joint:
             for load in self.loads:
                 model.add(load < ceiling)
             if self.cost is not None:
-                model.add(self.cost < ceiling)
+                model.add(self.cost - self.overlap < ceiling)
             self.bound = ceiling
         solver = configure_solver(len(self.jobs), float("inf"))
         status = solver.solve(model)

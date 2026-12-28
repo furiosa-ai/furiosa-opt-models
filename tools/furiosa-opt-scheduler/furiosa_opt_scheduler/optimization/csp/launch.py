@@ -19,6 +19,9 @@ class Launch(NamedTuple):
     outer: int = 1
     boundary: Literal["Drain", "Pipeline"] | None = None
 
+    def overlap(self, joint: Joint) -> int:
+        return self.outer * sum(max(a.before for a, _ in row) for row in joint.rows.values())
+
     def objective(self, joint: Joint) -> cp.IntVar:
         model = joint.master.model
         boundary = sum(max(a.before + a.after for a, _ in row) for row in joint.rows.values())

@@ -232,7 +232,7 @@ class Frontier:
                 yield Scheduled(pipe, memory)
                 if not self.policy.enumerate_bindings():
                     return
-                if ceiling and result.lower_ps >= ceiling():
+                if ceiling and result.lower_ps - joint.overlap >= ceiling():
                     self.counts["closed"] += 1
                     return
             if not joint.exclude(result):

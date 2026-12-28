@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from furiosa_opt_scheduler.ir.graph import Graph
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.optimization.csp.benders import SearchError
+from furiosa_opt_scheduler.search.certificate import Certificate
 from furiosa_opt_scheduler.search.solve import solve
 from furiosa_opt_scheduler.search.space.legality import Limits
 from furiosa_opt_scheduler.search.space.period import dependencies
@@ -86,3 +87,41 @@ def test_external_view() -> None:
     )
     with pytest.raises(SearchError):
         solve(graph)
+
+
+def test_overlapping_prologue() -> None:
+    """An independent load can overlap work in the first trip."""
+    tensors = [
+        dict(id=n, axes=list(a), dtype="bf16", memory=m)
+        for n, a, m in (
+            ("x", "MK", "Dm"),
+            ("z", "MK", None),
+            ("w", "K", "Hbm"),
+            ("v", "MK", None),
+            ("y", "M", "Dm"),
+        )
+    ]
+    ops = [
+        dict(id="f", kind="Map", inputs=["x"], outputs=["z"], dtype="bf16", linear=16),
+        dict(id="add", kind="ZipWith", inputs=["z", "w"], outputs=["v"], dtype="bf16"),
+        dict(
+            id="sum",
+            kind="Fold",
+            inputs=["v"],
+            outputs=["y"],
+            dtype="bf16",
+            reduce_axes=["K"],
+            monoid=dict(op="+", identity=0),
+        ),
+    ]
+    graph = Graph.model_validate_json(
+        json.dumps(dict(chips=1, axes=dict(M=8192, K=8192), tensors=tensors, ops=ops))
+    )
+    result = solve(graph)
+    assert isinstance(result, Certificate)
+    Certificate.model_validate_json(result.model_dump_json()).verify(graph)
+    budget = round(result.proof.upper_us * 1e6) + 1
+    limits = Limits(Machine(chips=1))
+    region = Region.cut(graph, graph.bind({}).ops, limits, {})
+    assert region and Search(graph, {}, limits, {}).price(region, budget)
+    assert Search(graph, {}, limits, {}).winner(budget)
