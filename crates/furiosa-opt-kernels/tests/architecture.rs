@@ -87,7 +87,6 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/attention/gqa/shard.rs",
     "src/ops/functional/attention/output.rs",
     "src/ops/functional/convolution/mod.rs",
-    "src/ops/functional/linear/stream.rs",
     "src/ops/functional/linear/vector.rs",
     "src/ops/functional/rotary/mod.rs",
 ];
@@ -97,8 +96,6 @@ const PASSES: &[&str] = &[
     "src/ops/functional/attention/producer/mod.rs",
     "src/ops/functional/convolution/output.rs",
     "src/ops/functional/convolution/transpose.rs",
-    "src/ops/functional/linear/kernel.rs",
-    "src/ops/functional/linear/rows.rs",
 ];
 
 /// Every Rust file of the crate's `folder`, by its path from the crate.

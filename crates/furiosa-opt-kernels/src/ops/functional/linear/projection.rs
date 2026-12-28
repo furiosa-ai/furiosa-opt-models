@@ -5,7 +5,7 @@ use super::{Affine, Matrix};
 use crate::Module;
 use crate::ops::functional::normalization::Spread;
 use crate::ops::primitives::Contramap;
-use crate::ops::primitives::fold::dot::rounded::Rounded;
+use crate::ops::primitives::fold::dot::products::{Between, Turned};
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::live::Live;
 pub(super) use crate::tensor::mapping::BroadcastClusters as Cluster;
@@ -89,8 +89,10 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>
         for block in 0..(O::SIZE / 256) {
             let index = 4 * block;
             let tile = self.weight.tile::<OneRow<I, O>>(device, index);
-            Rounded::join::<_, _, Reduced<O>, _, _, m![1], Elements<O>, _, _>(
-                Contraction::<I, O>::sums(device, &tile, &input),
+            Contraction::<I, O>::contract::<_, _, _, _, _, _, _, _, _, Reduced<O>, m![1], _, _>(
+                &mut *device,
+                (&tile, &input),
+                Turned::<_, m![1], Elements<O>>::new(Between::<m![{ Elements<O> }, 1]>::new()),
                 output
                     .view_mut()
                     .tile::<m![O % ({ Block<O> })], 4, m![{ Elements<O> } #{!} ({ Block<O> })]>(

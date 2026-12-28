@@ -1,6 +1,6 @@
-use crate::ops::primitives::Contramap;
-use crate::ops::primitives::Routed;
-use crate::ops::primitives::fold::dot::products::Through;
+use crate::ops::primitives::fold::dot::products::{
+    Before, Between, Finish, Products, Stay, Through, Turned,
+};
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::mapping;
 use core::borrow::Borrow;
@@ -8,15 +8,12 @@ use core::marker::PhantomData;
 
 use super::tiling::{self, BAND, Routing};
 use crate::Module;
-use crate::ops::primitives::Main;
-use crate::ops::primitives::Map;
-use crate::ops::primitives::Packets;
+use crate::ops::primitives::{Contramap, Float, Fold, Main, Map, Monoid, Packets, Routed, Sink};
 use furiosa_opt_std::prelude;
 use furiosa_opt_std::prelude::*;
 
 use crate::ops::functional::linear::Groups;
 use crate::ops::functional::linear::{Affine, Linear, Matrix};
-use crate::ops::primitives::fold::dot::rounded::Rounded;
 use crate::tensor::axis;
 use crate::tensor::live::Live;
 use crate::tensor::mapping::RowGroups as Layout;
@@ -627,12 +624,7 @@ where
             let weight = self.weight.tile::<Contraction<In, Out>>(device, slab);
             for group in 0..live.count::<axis::Lanes<Rows>>() {
                 let lanes = rows.forward(&mut *device, (group, PhantomData::<axis::Lanes<Rows>>));
-                Rounded.store(
-                    Contraction::<In, Out>::sums(device, &weight, &lanes),
-                    &mut result,
-                    slab,
-                    group,
-                );
+                Rounded.store(&mut *device, (&weight, &lanes), &mut result, (slab, group));
             }
         }
         result
@@ -947,25 +939,13 @@ impl<In: AxisName, Out: AxisName> AxisName for RestoredRows<In, Out> {
 /// The restorations of a slice's block.
 type Restorations<In, Out> = m![Out % ({ Block<In, Out> }) / ({ Symbol<RestoredRows<In, Out>> })];
 
-/// One pass's FP32 sums of a batch of `B` of the `Rows`: every output of each slice's block for
-/// every row lane, before the contraction parts meet.
-type Sums<'l, In, Out, Rows, B, X> = ContractTensor<
-    'l,
-    { Tu::Main },
-    f32,
-    X,
-    Cluster<In, Out>,
-    ProjectionSlices<In, Out>,
-    m![Out % ({ Block<In, Out> }), { Count<Rows, B> }],
-    m![{ Layout<Rows>::Lanes } # 8],
->;
-
 impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     /// A weight slab against one batch's lanes: each slice's `Rows` outputs for each `Time` group
-    /// of `Lane` lanes before the parts meet, streamed a `D` packet and contracted two at a time.
-    pub(crate) fn sums<
-        'l,
-        D: MaterializableScalar + ContractionCast<Output = f32>,
+    /// of `Lane` lanes, streamed a `D` packet and contracted two at a time, then stored in `sink`
+    /// as `end` leaves them.
+    pub(crate) fn contract<
+        D,
+        T,
         C: M,
         S: M,
         Rows: M,
@@ -973,27 +953,42 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         Time: M,
         Lane: M,
         X: M,
+        To: M,
+        Elem: M,
+        End,
+        K,
     >(
-        device: &'l mut Device,
-        weight: &'l DmTensor<D, X, C, S, m![{ Rows }, { Inputs }]>,
-        lanes: &'l TrfTensor<D, X, C, S, Lane, m![{ Time }, { Inputs }]>,
-    ) -> ContractTensor<'l, { Tu::Main }, f32, X, C, S, m![{ Rows }, { Time }], m![{ Lane } # 8]>
+        device: &mut Device,
+        (weight, lanes): (
+            &DmTensor<D, X, C, S, m![{ Rows }, { Inputs }]>,
+            &TrfTensor<D, X, C, S, Lane, m![{ Time }, { Inputs }]>,
+        ),
+        end: End,
+        sink: K,
+    ) -> K::Output
+    where
+        D: MaterializableScalar + ContractionCast<Output = f32> + ContractionWeight<D> + Cast<f32>,
+        T: Float,
+        End: Finish<X, C, S, To, Packets<m![{ Rows }, { Time }], m![{ Lane } # 8]>, T>,
+        K: Sink<{ Tu::Main }, T, X, C, To, Elem>,
     {
-        device
-            .main
-            .begin(weight.view())
-            .fetch::<m![{ Rows }, { Inputs } / ({ Word<D> })], m![In % ({ Word<D> })]>()
-            .collect::<m![{ Rows }, { Inputs } / ({ Word<D> })], m![In % ({ Word<D> })]>()
-            .contract_outer::<
-                m![{ Rows }, { Inputs } / ({ Symbol<Step<D>> }), { Time }],
-                m![In % ({ Symbol<Step<D>> })],
-                _,
-                _,
-                _,
-            >(lanes)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![{ Rows }, { Time }]>()
-            .contract_lane::<m![{ Rows }, { Time }], m![{ Lane } # 8]>(LaneMode::Interleaved)
+        type Words<D, Rows, Inputs, In> =
+            Packets<m![{ Rows }, { Inputs } / ({ Word<D> })], m![In % ({ Word<D> })]>;
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<T, X, C, To, Elem>,
+            Products<
+                Words<D, Rows, Inputs, In>,
+                Words<D, Rows, Inputs, In>,
+                Packets<
+                    m![{ Rows }, { Inputs } / ({ Symbol<Step<D>> }), { Time }],
+                    m![In % ({ Symbol<Step<D>> })],
+                >,
+                Packets<m![{ Rows }, { Time }], m![1]>,
+                Packets<m![{ Rows }, { Time }], m![{ Lane } # 8]>,
+            >,
+        >::products(Stay, LaneMode::Interleaved, end)
+        .forward(device, (weight.view(), lanes, sink))
     }
 
     /// Every batch of `B` of the staged rows against weight slab `slab`, each pass's sums written
@@ -1009,7 +1004,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         #[unroll]
         for at in 0..<m![Rows / ({ Symbol<B> })] as M>::SIZE {
             let lanes = rows.forward(&mut *device, (at, PhantomData::<B>));
-            epilogue.store(Self::sums(device, weight, &lanes), result, slab, at);
+            epilogue.store(device, (weight, &lanes), result, (slab, at));
         }
     }
 
@@ -1051,64 +1046,22 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     }
 }
 
-/// What a pass does with its sums: sum them over the contraction parts and write them in its
-/// result.
+/// How a pass writes its sums over the contraction parts in its result.
 trait Epilogue<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> {
     type Result;
 
-    /// Writes the sums of slab `slab` and batch `at`.
+    /// Contracts a weight slab with a batch's lanes into the cells of slab `slab` and batch `at`.
     fn store(
         &self,
-        sums: Sums<'_, In, Out, Rows, B, X>,
+        device: &mut Device,
+        operands: (&Resident<In, Out, X>, &Lanes<In, Out, Rows, B, X>),
         result: &mut Self::Result,
-        slab: usize,
-        at: usize,
+        at: (usize, usize),
     );
 }
 
-impl Rounded {
-    /// The table's reduced sums rounded into the cells of slab `slab` and batch `at`, four outputs
-    /// a packet.
-    fn round<
-        In: AxisName,
-        Out: AxisName,
-        Rows: AxisName,
-        B: AxisName,
-        X: M,
-        const O: stage::VeOrder,
-    >(
-        reduced: VectorInterSliceReduceTensor<
-            '_,
-            { Tu::Main },
-            f32,
-            X,
-            Cluster<In, Out>,
-            Reduced<In, Out>,
-            m![Out % ({ Block<In, Out> }), { Count<Rows, B> }],
-            m![{ Layout<Rows>::Lanes } # 8],
-            O,
-        >,
-        result: &mut Result<In, Out, Rows, X>,
-        slab: usize,
-        at: usize,
-    ) {
-        Self::finish::<
-            _,
-            _,
-            _,
-            _,
-            _,
-            m![Out % ({ Block<In, Out> }) / 4, { Count<Rows, B> }, { Layout<Rows>::Lanes }],
-            m![Out % 4],
-            _,
-            _,
-            O,
-        >(
-            reduced,
-            Contraction::<In, Out>::cells::<Rows, B, bf16, X, 4>(result.view_mut(), slab, at),
-        );
-    }
-}
+/// The sums rounded once to BF16, four outputs a packet.
+struct Rounded;
 
 impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In, Out, Rows, B, X>
     for Rounded
@@ -1117,21 +1070,21 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
 
     fn store(
         &self,
-        sums: Sums<'_, In, Out, Rows, B, X>,
+        device: &mut Device,
+        operands: (&Resident<In, Out, X>, &Lanes<In, Out, Rows, B, X>),
         result: &mut Self::Result,
-        slab: usize,
-        at: usize,
+        (slab, at): (usize, usize),
     ) {
-        Self::round(
-            sums.vector_init()
-                .vector_inter_slice_reduce::<
-                    Reduced<In, Out>,
-                    m![Out % ({ Block<In, Out> }), { Count<Rows, B> }],
-                >(InterSliceReduceOpF32::Add),
-            result,
-            slab,
-            at,
-        );
+        Contraction::<In, Out>::contract::<_, _, _, _, _, _, _, _, _, Reduced<In, Out>, m![1], _, _>(
+            device,
+            operands,
+            Turned::<
+                _,
+                m![Out % ({ Block<In, Out> }) / 4, { Count<Rows, B> }, { Layout<Rows>::Lanes }],
+                m![Out % 4],
+            >::new(Between::<m![Out % ({ Block<In, Out> }), { Count<Rows, B> }]>::new()),
+            Contraction::<In, Out>::cells::<Rows, B, bf16, X, 4>(result.view_mut(), slab, at),
+        )
     }
 }
 
@@ -1145,71 +1098,29 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
 
     fn store(
         &self,
-        sums: Sums<'_, In, Out, Rows, B, X>,
+        device: &mut Device,
+        operands: (&Resident<In, Out, X>, &Lanes<In, Out, Rows, B, X>),
         result: &mut Self::Result,
-        slab: usize,
-        at: usize,
+        (slab, at): (usize, usize),
     ) {
-        Rounded::round(
-            sums.vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_clip(ClipBinaryOpF32::Add, &self.0)
-                .vector_inter_slice_reduce::<
-                    Reduced<In, Out>,
-                    m![Out % ({ Block<In, Out> }), { Count<Rows, B> }],
-                >(InterSliceReduceOpF32::Add),
-            result,
-            slab,
-            at,
-        );
+        Contraction::<In, Out>::contract::<_, _, _, _, _, _, _, _, _, Reduced<In, Out>, m![1], _, _>(
+            device,
+            operands,
+            Turned::<
+                _,
+                m![Out % ({ Block<In, Out> }) / 4, { Count<Rows, B> }, { Layout<Rows>::Lanes }],
+                m![Out % 4],
+            >::new(Before::<
+                m![Out % ({ Block<In, Out> }), { Count<Rows, B> }],
+                _,
+            >::new(&self.0)),
+            Contraction::<In, Out>::cells::<Rows, B, bf16, X, 4>(result.view_mut(), slab, at),
+        )
     }
 }
 
 /// The FP32 sums, two outputs a packet.
-pub(crate) struct Unrounded;
-
-impl Unrounded {
-    /// Sums reduced over the parts, `Packet` outputs a packet in `Grouped` order, ready to commit.
-    pub(crate) fn finish<
-        'l,
-        C: M,
-        S: M,
-        Reduced: M,
-        Rows: M,
-        Time: M,
-        Lane: M,
-        Grouped: M,
-        Packet: M,
-        X: M,
-    >(
-        sums: ContractTensor<
-            'l,
-            { Tu::Main },
-            f32,
-            X,
-            C,
-            S,
-            m![{ Rows }, { Time }],
-            m![{ Lane } # 8],
-        >,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, f32, X, C, Reduced, Grouped, Packet> {
-        Self::tail(
-            sums.vector_init()
-                .vector_inter_slice_reduce::<Reduced, m![{ Rows }, { Time }]>(
-                    InterSliceReduceOpF32::Add,
-                )
-                .vector_final(),
-        )
-    }
-
-    /// Final FP32 sums, `Packet` outputs a packet in `Grouped` order, ready to commit.
-    pub(crate) fn tail<'l, C: M, S: M, Time: M, P: M, Grouped: M, Packet: M, X: M>(
-        sums: VectorFinalTensor<'l, { Tu::Main }, f32, X, C, S, Time, P>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, f32, X, C, S, Grouped, Packet> {
-        sums.transpose::<Grouped, m![{ Packet } # 8]>()
-            .commit_trim::<Packet>()
-    }
-}
+struct Unrounded;
 
 impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In, Out, Rows, B, X>
     for Unrounded
@@ -1218,27 +1129,21 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
 
     fn store(
         &self,
-        sums: Sums<'_, In, Out, Rows, B, X>,
+        device: &mut Device,
+        operands: (&Resident<In, Out, X>, &Lanes<In, Out, Rows, B, X>),
         result: &mut Self::Result,
-        slab: usize,
-        at: usize,
+        (slab, at): (usize, usize),
     ) {
-        Self::finish::<
-            _,
-            _,
-            Reduced<In, Out>,
-            _,
-            _,
-            _,
-            m![Out % ({ Block<In, Out> }) / 2, { Count<Rows, B> }, { Layout<Rows>::Lanes }],
-            m![Out % 2],
-            _,
-        >(sums)
-        .commit_view(Contraction::<In, Out>::cells::<Rows, B, f32, X, 2>(
-            result.view_mut(),
-            slab,
-            at,
-        ));
+        Contraction::<In, Out>::contract::<_, _, _, _, _, _, _, _, _, Reduced<In, Out>, m![1], _, _>(
+            device,
+            operands,
+            Turned::<
+                _,
+                m![Out % ({ Block<In, Out> }) / 2, { Count<Rows, B> }, { Layout<Rows>::Lanes }],
+                m![Out % 2],
+            >::new(Between::<m![Out % ({ Block<In, Out> }), { Count<Rows, B> }]>::new()),
+            Contraction::<In, Out>::cells::<Rows, B, f32, X, 2>(result.view_mut(), slab, at),
+        )
     }
 }
 

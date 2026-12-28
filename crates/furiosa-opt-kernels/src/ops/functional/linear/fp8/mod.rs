@@ -4,6 +4,7 @@ use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Reduced, Slices};
 use crate::Module;
 use crate::ops::functional::activation::elementwise::cast::convert;
+use crate::ops::primitives::fold::dot::products::Plain;
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::scalar;
 use crate::ops::primitives::{Contramap, Fold, Monoid, Parts, ZipWith};
@@ -157,9 +158,7 @@ where
                 Cluster,
                 Slices<I, Out>,
                 m![{ Elements<Out, ROWS> }, 1 # 8],
-            > = Contraction::<I, Out>::sums(device, &weight, &input)
-                .commit_trim::<m![1 # 8]>()
-                .commit();
+            > = Contraction::<I, Out>::contract(&mut *device, (&weight, &input), Plain, ());
             let value: DmTensor<T, Chips, Cluster, Reduced<Out>, Elements<Out, ROWS>> =
                 Fold::<{ Monoid::Sum }, DmTensor<_, _, _, _, Elements<Out, ROWS>>, Parts>::on(
                     Main,

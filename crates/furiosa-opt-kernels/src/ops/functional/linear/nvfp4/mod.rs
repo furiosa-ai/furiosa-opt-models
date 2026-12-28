@@ -6,6 +6,7 @@ use super::kernel::{Contraction, Tiling};
 use super::projection::{Block, Cluster, OneRow, Reduced, Slices};
 use super::quantize::{Group, Quantization};
 use crate::Module;
+use crate::ops::primitives::fold::dot::products::Plain;
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::scalar;
 use crate::ops::primitives::{Contramap, Fold, Monoid, Parts};
@@ -129,9 +130,7 @@ where
         for index in 0..(O::SIZE / 256) {
             let tile = read(device, 4 * index);
             let partial: DmTensor<f32, Chip, Cluster, Slices<I, O>, m![{ Elements<O> }, 1 # 8]> =
-                Contraction::<I, O>::sums(device, &tile, &input)
-                    .commit_trim::<m![1 # 8]>()
-                    .commit();
+                Contraction::<I, O>::contract(&mut *device, (&tile, &input), Plain, ());
             let value: DmTensor<bf16, Chip, Cluster, Reduced<O>, Elements<O>> =
                 Fold::<{ Monoid::Sum }, DmTensor<_, _, _, _, Elements<O>>, Parts>::on(
                     Main,

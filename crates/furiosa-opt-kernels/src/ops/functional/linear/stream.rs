@@ -10,12 +10,13 @@
 use crate::Module;
 use crate::ops::functional::embedding::gather;
 use crate::ops::functional::linear::argmax::Candidates;
-use crate::ops::functional::linear::kernel::{self, Unrounded};
+use crate::ops::functional::linear::kernel;
 use crate::ops::functional::linear::{Affine, Groups};
 use crate::ops::functional::normalization::{self, FeatureSlices, Spread};
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::Packets;
 use crate::ops::primitives::Routed;
+use crate::ops::primitives::fold::dot::products::{After, Turned};
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::axis::Tile;
 use crate::tensor::mapping::RowGroups as Layout;
@@ -167,11 +168,12 @@ where
         let bias = self.bias.borrow();
         let lanes = stage::<Hidden, V, Rows, Groups<Rows>, _, _>(device, input.view());
         stream(device, self.weight.borrow(), |device, weight, pass| {
-            let logits: Logits<Hidden, V, Rows, Chips> =
-                biased(device, (weight, &lanes, bias), pass, |sums| {
-                    sums.commit_trim::<m![{ Layout<Rows>::Lanes } # 8]>()
-                        .commit()
-                });
+            let logits: Logits<Hidden, V, Rows, Chips> = {
+                let bias = offsets(device, bias, pass);
+                let end =
+                    After::<m![V % ({ PassRows<Hidden, V> }), { Groups<Rows> }], _>::new(&bias);
+                kernel::Contraction::<Hidden, V>::contract(&mut *device, (weight, &lanes), end, ())
+            };
             candidates.push(device, &logits, pass);
         });
     }
@@ -212,24 +214,26 @@ where
                     &mut *device,
                     input,
                 );
+                let bias = offsets(&mut *device, bias, pass);
                 let logits: DmTensor<
                     f32,
                     Chips,
                     Cluster<V>,
                     Reduced<Hidden, V>,
                     m![Rows % ({ RowTile<Rows> }), V % ({ PassRows<Hidden, V> })],
-                > = biased(&mut *device, (weight, &lanes, bias), pass, |sums| {
-                    Unrounded::tail::<
-                        _,
-                        _,
-                        _,
+                > = kernel::Contraction::<Hidden, V>::contract(
+                    &mut *device,
+                    (weight, &lanes),
+                    Turned::<
                         _,
                         m![V % ({ PassRows<Hidden, V> }) / 2, Rows % ({ RowTile<Rows> })],
                         m![V % 2],
+                    >::new(After::<
+                        m![V % ({ PassRows<Hidden, V> }), Rows % ({ RowTile<Rows> }) / 8],
                         _,
-                    >(sums)
-                    .commit()
-                });
+                    >::new(&bias)),
+                    (),
+                );
                 logits.view().to_hbm_view(
                     &mut device.tdma,
                     scores
@@ -332,59 +336,18 @@ fn stream<Hidden: AxisName, V: AxisName, Chips: M + 'static>(
     }
 }
 
-/// One pass's FP32 logits of `Count` lane groups of the rows, each plus its bias, finished by
-/// `finish`.
-fn biased<Hidden: AxisName, V: AxisName, Rows: AxisName, Count: M, T, Chips: M + 'static>(
+/// The bias of pass `at`'s outputs.
+fn offsets<Hidden: AxisName, V: AxisName, Chips: M + 'static>(
     device: &mut Device,
-    (weight, lanes, bias): (
-        &Weights<Chips, Hidden, V>,
-        &Lanes<Chips, Hidden, V, Rows, Count>,
-        &Columns<Hidden, V, f32, Chips>,
-    ),
+    bias: &Columns<Hidden, V, f32, Chips>,
     at: usize,
-    finish: impl FnOnce(
-        VectorFinalTensor<
-            '_,
-            { Tu::Main },
-            f32,
-            Chips,
-            Cluster<V>,
-            Reduced<Hidden, V>,
-            m![V % ({ PassRows<Hidden, V> }), { Count }],
-            m![{ Layout<Rows>::Lanes } # 8],
-        >,
-    ) -> T,
-) -> T {
-    let bias: VrfTensor<
-        f32,
-        Chips,
-        Cluster<V>,
-        Reduced<Hidden, V>,
-        m![V % ({ PassRows<Hidden, V> })],
-    > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, bias.view()
+) -> VrfTensor<f32, Chips, Cluster<V>, Reduced<Hidden, V>, m![V % ({ PassRows<Hidden, V> })]> {
+    Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, bias.view()
                 .tile::<
                     m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })],
                     1,
                     Column<Hidden, V>,
-                >(at));
-    let sums = kernel::Contraction::<Hidden, V>::sums(device, weight, lanes)
-        .vector_init()
-        .vector_inter_slice_reduce::<
-            Reduced<Hidden, V>,
-            m![V % ({ PassRows<Hidden, V> }), { Count }],
-        >(InterSliceReduceOpF32::Add)
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![V % ({ PassRows<Hidden, V> }), { Count }, { Layout<Rows>::Lanes } # 8 / 4],
-            m![{ Layout<Rows>::Lanes } # 8 % 4],
-        >()
-        .vector_fp_binary(FpBinaryOp::AddF, &bias)
-        .vector_widen_concat::<
-            m![V % ({ PassRows<Hidden, V> }), { Count }],
-            m![{ Layout<Rows>::Lanes } # 8],
-        >()
-        .vector_final();
-    finish(sums)
+                >(at))
 }
 
 /// `Count` lane groups of the input rows as the tensor-register lanes of every slice, each slice

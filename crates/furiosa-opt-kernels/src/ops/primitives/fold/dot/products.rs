@@ -539,6 +539,92 @@ where
     }
 }
 
+/// Registers added to each slice's sums, and then the sums of the slices that the destination does
+/// not tell apart, together, in `Rows` packets.
+pub struct Before<'a, Rows, Held>(&'a Held, PhantomData<Rows>);
+
+impl<'a, Rows, Held> Before<'a, Rows, Held> {
+    pub const fn new(held: &'a Held) -> Self {
+        Self(held, PhantomData)
+    }
+}
+
+impl<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, Out, Held: M, Rows: M, Time: M, Kept: M>
+    Finish<Chip, Cluster, Slice, To, Sums, Out>
+    for Turned<Before<'_, Rows, VrfTensor<f32, Chip, Cluster, Slice, Held>>, Time, Kept>
+{
+    type Time = Time;
+    type Packet = Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Time, Kept>
+    where
+        Out: Float,
+    {
+        let sums = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero)).plus(self.0.0);
+        Out::turn(
+            sums.0
+                .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
+                .vector_final(),
+        )
+    }
+}
+
+/// The sums [`Between`] slices in `Rows` packets, and then registers added to them.
+pub struct After<'a, Rows, Held>(&'a Held, PhantomData<Rows>);
+
+impl<'a, Rows, Held> After<'a, Rows, Held> {
+    pub const fn new(held: &'a Held) -> Self {
+        Self(held, PhantomData)
+    }
+}
+
+impl<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, Out, Held: M, Rows: M>
+    Finish<Chip, Cluster, Slice, To, Sums, Out>
+    for After<'_, Rows, VrfTensor<f32, Chip, Cluster, To, Held>>
+{
+    type Time = Rows;
+    type Packet = Sums::Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Rows, Sums::Kept>
+    where
+        Out: Float,
+    {
+        let sums = sums
+            .vector_init()
+            .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
+            .vector_intra_slice_tag(TagMode::Zero);
+        Out::trim(Lanes(sums).narrow().add(self.0).widen().0.vector_final())
+    }
+}
+
+impl<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, Out, Held: M, Rows: M, Time: M, Kept: M>
+    Finish<Chip, Cluster, Slice, To, Sums, Out>
+    for Turned<After<'_, Rows, VrfTensor<f32, Chip, Cluster, To, Held>>, Time, Kept>
+{
+    type Time = Time;
+    type Packet = Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Time, Kept>
+    where
+        Out: Float,
+    {
+        let sums = sums
+            .vector_init()
+            .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
+            .vector_intra_slice_tag(TagMode::Zero);
+        Out::turn(Lanes(sums).narrow().add(self.0.0).widen().0.vector_final())
+    }
+}
+
 /// How a contraction reads, sums its lanes and finishes.
 pub struct Contracted<Route, End> {
     route: Route,

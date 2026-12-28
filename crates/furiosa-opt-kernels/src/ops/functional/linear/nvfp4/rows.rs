@@ -16,6 +16,7 @@ use crate::ops::functional::linear::kernel::Contraction;
 use crate::ops::functional::linear::quantize::{Group, Quantization};
 use crate::ops::functional::linear::tiling;
 use crate::ops::functional::normalization::Spread;
+use crate::ops::primitives::fold::dot::products::Plain;
 use crate::ops::primitives::method::{Direct, Sub, VRF};
 use crate::ops::primitives::{Contramap, Fold, Monoid, Packets, Routed, Slices};
 use crate::tensor::axis::Tile;
@@ -268,19 +269,18 @@ where
                         lanes: &Operand<I, O, R>,
                         sums: &mut Sums<I, O, R>,
                         (index, batch): (usize, usize)| {
-            Contraction::<I, O>::sums(device, tile, lanes)
-                .commit_trim::<m![{ Lanes<R> }]>()
-                .commit_view(
-                    sums.view_mut()
-                        .tile::<Tiles<I, O>, 1, m![{ Elements<I, O> } #{!} ({ Block<I, O> }), R]>(
-                            index,
-                        )
-                        .tile::<Index<R>, 1, m![
-                            { Elements<I, O> } #{!} ({ Block<I, O> }),
-                            { Index<R> } = 1 #{!} ({ Index<R> }),
-                            { Lanes<R> }
-                        ]>(batch),
-                );
+            Contraction::<I, O>::contract::<_, _, _, _, _, _, _, _, _, _, m![1], _, _>(
+                device,
+                (tile, lanes),
+                Plain,
+                sums.view_mut()
+                    .tile::<Tiles<I, O>, 1, m![{ Elements<I, O> } #{!} ({ Block<I, O> }), R]>(index)
+                    .tile::<Index<R>, 1, m![
+                        { Elements<I, O> } #{!} ({ Block<I, O> }),
+                        { Index<R> } = 1 #{!} ({ Index<R> }),
+                        { Lanes<R> }
+                    ]>(batch),
+            );
         };
         // Weight tile `tile` of each slice's block over its input part.
         let load = |device: &mut Device,

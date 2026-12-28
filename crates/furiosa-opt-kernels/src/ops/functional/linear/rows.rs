@@ -10,16 +10,14 @@
 //! - A bias adds `bias / parts` to every K group's partial sums before the reduction, so each
 //!   output still rounds once; FP32 outputs hold the reduced sums unrounded.
 
-use super::kernel::{Tiling, Unrounded};
+use super::kernel::Tiling;
 use super::{Matrix, tiling};
 use crate::Module;
-use crate::ops::primitives::Contramap;
-use crate::ops::primitives::Main;
-use crate::ops::primitives::Map;
-use crate::ops::primitives::Packets;
-use crate::ops::primitives::fold::dot::rounded::Rounded;
-use crate::ops::primitives::fold::dot::rows::packets;
+use crate::ops::primitives::fold::dot::products::{
+    Before, Between, Finish, Products, Stay, Turned,
+};
 use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::{Contramap, Float, Fold, Main, Map, Monoid, Packets};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 pub(crate) use live::Projection as LiveProjection;
@@ -520,55 +518,25 @@ pub(crate) trait Offset<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     );
 }
 
-/// The reduced FP32 sums of a block, one stream a slice of eight rows by its kept outputs.
-type Reduced<'l, I, O, R, C> = VectorFinalTensor<
-    'l,
-    { Tu::Main },
-    f32,
-    C,
-    Cluster<R>,
-    Kept<I, O, R>,
-    m![O % ({ Nr<I, O, R> }) / 8, O % 8],
-    m![{ B<R> } % 8],
->;
-
 /// How a block's FP32 sums are stored: rounded once to BF16, or as they are.
-pub(crate) trait Rounding: MaterializableScalar {
-    fn to_dm<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
-        sums: Reduced<'_, I, O, R, Chips>,
-        kept: &mut Result<Self, I, O, R, Chips, E>,
-    );
+pub(crate) trait Rounding: Float {
+    /// The outputs of a stored packet.
+    type Packet<O: AxisName>: M;
+
+    /// A slice's stored packets of eight rows.
+    type Grouped<I: AxisName, O: AxisName, R: AxisName>: M;
 }
 
 impl Rounding for bf16 {
-    fn to_dm<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
-        sums: Reduced<'_, I, O, R, Chips>,
-        kept: &mut Result<bf16, I, O, R, Chips, E>,
-    ) {
-        Rounded::tail::<
-            _,
-            _,
-            _,
-            _,
-            m![{ B<R> } % 8],
-            m![O % ({ Nr<I, O, R> }) / 4, { B<R> } % 8],
-            m![O % 4],
-            _,
-            _,
-        >(sums, kept.view_mut());
-    }
+    type Packet<O: AxisName> = m![O % 4];
+    type Grouped<I: AxisName, O: AxisName, R: AxisName> =
+        m![O % ({ Nr<I, O, R> }) / 4, { B<R> } % 8];
 }
 
 impl Rounding for f32 {
-    fn to_dm<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
-        sums: Reduced<'_, I, O, R, Chips>,
-        kept: &mut Result<f32, I, O, R, Chips, E>,
-    ) {
-        Unrounded::tail::<_, _, _, _, m![O % ({ Nr<I, O, R> }) / 2, { B<R> } % 8], m![O % 2], _>(
-            sums,
-        )
-        .commit_view(kept.view_mut());
-    }
+    type Packet<O: AxisName> = m![O % 2];
+    type Grouped<I: AxisName, O: AxisName, R: AxisName> =
+        m![O % ({ Nr<I, O, R> }) / 2, { B<R> } % 8];
 }
 
 // The outputs stay one stream digit until the lane fold: the accumulator check reads a split
@@ -580,41 +548,18 @@ type Folded<I, O, R> = m![
     O % 8
 ];
 
-impl<I: AxisName, O: AxisName, R: AxisName> Chunked<I, O, R> {
-    /// A pass's weight against one block's register: every output of each slice for the
-    /// cluster's rows, eight outputs by four features a packet, before the K groups meet.
-    fn packets<'l, Chips: M>(
-        device: &'l mut Device,
-        weight: &'l Weight<I, O, R, Chips>,
-        register: &'l Register<I, O, R, Chips>,
-    ) -> ContractTensor<
-        'l,
-        { Tu::Main },
-        f32,
-        Chips,
-        Cluster<R>,
-        Slices<I, O, R>,
-        Folded<I, O, R>,
-        m![{ B<R> } % 8],
-    > {
-        packets::<
-            I,
-            m![O % ({ Ns<I, O, R> }) / 8],
-            m![I % ({ Ks<I, O, R> }) / 4],
-            m![O % 8],
-            m![{ B<R> } % ({ Hr<R> }) / 8],
-            Folded<I, O, R>,
-            m![{ B<R> } % 8],
-            4,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-        >(device, weight, register)
-    }
-}
+/// The FP32 sums of a pass as they leave the contraction.
+type Sums<I, O, R> = Packets<Folded<I, O, R>, m![{ B<R> } % 8]>;
+
+/// A pass's outputs' bias divided by the K groups, which is exact, in every K group's slices: the
+/// groups' sums carry the whole bias once they are reduced.
+type Offsets<I, O, R, Chips> = VrfTensor<
+    f32,
+    Chips,
+    Cluster<R>,
+    Slices<I, O, R>,
+    m![O % ({ Ns<I, O, R> }) / ({ Nr<I, O, R> }), O % ({ Nr<I, O, R> }) / 8, O % 8],
+>;
 
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips> for () {
     type Pass = ();
@@ -627,25 +572,14 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips> for
         register: &Register<I, O, R, Chips>,
         kept: &mut Result<D, I, O, R, Chips, E>,
     ) {
-        let sums = Chunked::<I, O, R>::packets(device, weight, register)
-            .vector_init()
-            .vector_inter_slice_reduce::<Kept<I, O, R>, m![O % ({ Nr<I, O, R> }) / 8, O % 8]>(
-                InterSliceReduceOpF32::Add,
-            )
-            .vector_final();
-        D::to_dm(sums, kept);
+        contract(
+            device,
+            (weight, register),
+            Between::<m![O % ({ Nr<I, O, R> }) / 8, O % 8]>::new(),
+            kept,
+        );
     }
 }
-
-/// A pass's outputs' bias divided by the K groups, which is exact, in every K group's slices: the
-/// groups' sums carry the whole bias once they are reduced.
-type Offsets<I, O, R, Chips> = VrfTensor<
-    f32,
-    Chips,
-    Cluster<R>,
-    Slices<I, O, R>,
-    m![O % ({ Ns<I, O, R> }) / ({ Nr<I, O, R> }), O % ({ Nr<I, O, R> }) / 8, O % 8],
->;
 
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
     for HbmTensor<f32, Chips, m![O]>
@@ -673,15 +607,12 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
         register: &Register<I, O, R, Chips>,
         kept: &mut Result<D, I, O, R, Chips, E>,
     ) {
-        let sums = Chunked::<I, O, R>::packets(device, weight, register)
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Add, offsets)
-            .vector_inter_slice_reduce::<Kept<I, O, R>, m![O % ({ Nr<I, O, R> }) / 8, O % 8]>(
-                InterSliceReduceOpF32::Add,
-            )
-            .vector_final();
-        D::to_dm(sums, kept);
+        contract(
+            device,
+            (weight, register),
+            Before::<m![O % ({ Nr<I, O, R> }) / 8, O % 8], _>::new(offsets),
+            kept,
+        );
     }
 }
 
@@ -775,4 +706,35 @@ where
             ]>(block);
         kept.view().to_hbm_view(&mut device.tdma, tile);
     }
+}
+
+/// A pass's weight against one block's register into `kept`: every output of each slice for the
+/// cluster's rows, eight outputs by four features a packet, the K groups met as `end` says.
+fn contract<I: AxisName, O: AxisName, R: AxisName, Chips: M, D: Rounding, E: M, End>(
+    device: &mut Device,
+    (weight, register): (&Weight<I, O, R, Chips>, &Register<I, O, R, Chips>),
+    end: End,
+    kept: &mut Result<D, I, O, R, Chips, E>,
+) where
+    Turned<End, D::Grouped<I, O, R>, D::Packet<O>>:
+        Finish<Chips, Cluster<R>, Slices<I, O, R>, Kept<I, O, R>, Sums<I, O, R>, D>,
+{
+    type Reads<I, O, R> = m![O % ({ Ns<I, O, R> }) / 8, I % ({ Ks<I, O, R> }) / 4];
+    type Groups<R> = m![{ B<R> } % ({ Hr<R> }) / 8];
+    Fold::<
+        { Monoid::Sum },
+        DmTensor<D, Chips, Cluster<R>, Kept<I, O, R>, m![1]>,
+        Products<
+            Packets<Reads<I, O, R>, m![O % 8, I % 4]>,
+            Packets<m![{ Reads<I, O, R> }, O % 8 / 4], m![O % 4, I % 4]>,
+            Packets<m![{ Reads<I, O, R> }, { Groups<R> }], m![O % 8, I % 4]>,
+            Packets<m![O % ({ Ns<I, O, R> }) / 8, { Groups<R> }], m![O % 8]>,
+            Sums<I, O, R>,
+        >,
+    >::products(
+        Stay,
+        LaneMode::Interleaved,
+        Turned::<_, D::Grouped<I, O, R>, D::Packet<O>>::new(end),
+    )
+    .forward(device, (weight.view(), register, kept.view_mut()));
 }
