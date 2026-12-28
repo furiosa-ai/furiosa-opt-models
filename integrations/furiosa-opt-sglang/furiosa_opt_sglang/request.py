@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Final, Literal, assert_never, cast
 
@@ -13,15 +14,15 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 
 from furiosa_opt_engine.batch import admit
 from furiosa_opt_sglang.load import is_sequence_classifier
-from furiosa_opt_sglang.platform import Served, Unset
+from furiosa_opt_sglang.platform import SCORES, Served, Unset
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from transformers import PretrainedConfig
 
 
-# Every generation request reads its tokens from a decoder call, which returns no scores.
-GREEDY: Final = "serves only greedy decoding, without logprobs or logit changes"
+# A model whose calls return no vocabulary scores selects every token on the device.
+GREEDY: Final = "serves only greedy decoding for this model, without logprobs or logit changes"
 EMBEDS: Final = "takes token IDs, not input embeddings"
 OVERRIDES: Final = "takes token IDs, without embedding overrides"
 
@@ -40,14 +41,19 @@ class Generation(Served):
     positional_embed_overrides: None = Field(description=OVERRIDES)
     image_data: Unset
     video_data: Unset
+
+
+class Unscored(Served):
+    """The fields of a generation request that read scores."""
+
     return_logprob: Unset = Field(description=GREEDY)
     return_sampling_mask: Unset = Field(description=GREEDY)
     custom_logit_processor: Unset = Field(description=GREEDY)
 
 
 class Greedy(Served):
-    """The sampling parameters the plugin serves: plain greedy decoding, the token a decoder call
-    selects on the device."""
+    """The sampling parameters served without scores: plain greedy decoding, the token a decoder
+    call selects on the device."""
 
     # SGLang turns a zero temperature into top_k 1.
     top_k: Literal[1] = Field(description=f"requires temperature 0 or top_k 1: {GREEDY}")
@@ -61,8 +67,13 @@ class Greedy(Served):
     json_schema: Unset = Field(description=GREEDY)
     ebnf: Unset = Field(description=GREEDY)
     structural_tag: Unset = Field(description=GREEDY)
-    beam_width: Unset = Field(description=GREEDY)
     watermark: Unset = Field(description=GREEDY)
+
+
+class Sampling(Served):
+    """The sampling parameters no model serves."""
+
+    beam_width: Literal[1] | None = Field(description="serves no beam search")
 
 
 class Embedding(Served):
@@ -92,7 +103,11 @@ def validate_request(
             # preferred ones, which it declares a string and parses from JSON, as tokenization does.
             sampling = cast("Callable[..., SamplingParams]", SamplingParams)
             preferred = cast("dict[str, object] | None", manager.preferred_sampling_params) or {}
-            _ = Greedy.parse(sampling(**(preferred | generation.sampling_params)))
+            params = sampling(**(preferred | generation.sampling_params))
+            _ = Sampling.parse(params)
+            if os.environ.get(SCORES) != "1":
+                _ = Unscored.parse(obj)
+                _ = Greedy.parse(params)
         case EmbeddingReqInput():
             audio = None
             _ = Embedding.parse(obj)
@@ -118,6 +133,21 @@ def validate_request(
     # runs a step; audio requests carry SGLang's placeholder IDs instead.
     if input_ids and not audio:
         admit(input_ids, manager.model_config.vocab_size)
+
+
+def validate_sampling_mask_batch(_result: object, request: GenerateReqInput) -> None:
+    """Check per-request mask flags after native batch normalization and before indexing."""
+    masks = request.return_sampling_mask
+    if not isinstance(masks, list):
+        return
+    expected = 1 if request.is_single else request.batch_size * request.parallel_sample_num
+    if len(masks) != expected:
+        raise ValueError(
+            f"return_sampling_mask has {len(masks)} flags for expanded batch size {expected}."
+        )
+    if request.is_single:
+        # Single-request tokenization expects a scalar; SGLang leaves a one-item list unchanged.
+        request.return_sampling_mask = masks[0]
 
 
 def render(

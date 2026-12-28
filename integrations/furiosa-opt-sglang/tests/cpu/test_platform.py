@@ -1,6 +1,7 @@
 """The plugin rejects unsupported server options before a scheduler loads the model."""
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from transformers import AutoConfig
 import furiosa_opt_engine as engine
 from furiosa_opt_sglang.platform import (
     DRAFT_PLACEMENT_ENV,
+    SCORES,
     DraftPlacement,
     Hierarchical,
     Platform,
@@ -85,6 +87,17 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         (["--attention-backend", "flashinfer"], "attention_backend"),
         (["--prefill-attention-backend", "flashinfer"], "prefill_attention_backend"),
         (["--decode-attention-backend", "flashinfer"], "decode_attention_backend"),
+        (["--model-impl", "transformers"], "model_impl"),
+        (["--cpu-offload-gb", "4"], "cpu_offload_gb"),
+        (["--offload-group-size", "2"], "offload_group_size"),
+        (["--kt-weight-path", "/nonexistent"], "kt_weight_path"),
+        (["--modelopt-quant", "fp8"], "modelopt_quant"),
+        (["--enable-fp32-lm-head"], "enable_fp32_lm_head"),
+        (["--enable-torch-compile"], "enable_torch_compile"),
+        (["--enable-two-batch-overlap"], "enable_two_batch_overlap"),
+        (["--enable-pdmux"], "enable_pdmux"),
+        (["--uno-lora-path", "/nonexistent"], "uno_lora_path"),
+        (["--page-size", "64"], "page_size"),
         (["--startup-weight-load-mode", "overlap"], "startup_weight_load_mode"),
         pytest.param(
             ["--disaggregation-mode", "prefill"],
@@ -99,18 +112,6 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         (["--ple-offload-embedding"], "ple_offload_embedding"),
         (["--return-hidden-states-mode", "last"], "enable_return_hidden_states"),
         (["--language-only"], "language_only"),
-        pytest.param(
-            ["--enable-watermark"],
-            "enable_watermark",
-            marks=pytest.mark.feature("Watermarking", when="unsupported"),
-            id="watermark",
-        ),
-        pytest.param(
-            ["--reasoning-parser", "qwen3", "--enable-strict-thinking"],
-            "enable_strict_thinking",
-            marks=pytest.mark.feature("Tool calling and reasoning outputs"),
-            id="strict-thinking",
-        ),
     ],
 )
 def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
@@ -126,6 +127,53 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     )
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
+    assert error.value.option == option
+
+
+# Servers with and without vocabulary scores, and the options that need them.
+BF16 = ("Qwen/Qwen3-1.7B", [])
+FP8 = ("RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", ["--disable-radix-cache"])
+SPECULATIVE = (
+    "Qwen/Qwen3-1.7B",
+    ["--speculative-algorithm", "NGRAM", "--speculative-ngram-max-bfs-breadth", "1"],
+)
+STRICT = ["--reasoning-parser", "qwen3", "--enable-strict-thinking"]
+
+
+def resolve(served: tuple[str, list[str]], flags: list[str]) -> None:
+    model, own = served
+    revision = INVENTORY.revisions[model]
+    prepare_server_args(
+        ["--model-path", model, "--revision", revision, *own, *flags]
+    ).resolve_once()
+
+
+@pytest.mark.parametrize("served", [BF16, FP8], ids=["bf16", "fp8"])
+@pytest.mark.parametrize("flags", [[], ["--enable-watermark"], STRICT])
+def test_reads_scores(served: tuple[str, list[str]], flags: list[str]) -> None:
+    """A causal model's steps read vocabulary scores, for requests and for the options that need
+    them."""
+    resolve(served, flags)
+    assert os.environ[SCORES] == "1"
+
+
+@pytest.mark.parametrize(
+    ("flags", "option"),
+    [(["--enable-watermark"], "enable_watermark"), (STRICT, "enable_strict_thinking")],
+    ids=["watermark", "strict-thinking"],
+)
+def test_refuses_options_without_scores(
+    flags: list[str],
+    option: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A speculative server reads no scores: its requests stay greedy, and an option that changes
+    the scores stops startup."""
+    monkeypatch.setenv(SCORES, "1")
+    resolve(SPECULATIVE, [])
+    assert os.environ[SCORES] == "0"
+    with pytest.raises(Refused) as error:
+        resolve(SPECULATIVE, flags)
     assert error.value.option == option
 
 
@@ -392,6 +440,21 @@ def test_accepts_embedding_offload_options_without_the_offload() -> None:
 
 def test_uses_host_device_name() -> None:
     assert Platform().get_device() == "cpu"
+
+
+@pytest.mark.feature("Watermarking")
+def test_accepts_watermarking() -> None:
+    """The platform admits SGLang's host-side TextSeal selector."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--enable-watermark",
+            "--watermark-config",
+            '{"key":"1"}',
+        ]
+    )
+    arguments.resolve_once()
 
 
 def test_reports_host_memory_and_process_backend() -> None:

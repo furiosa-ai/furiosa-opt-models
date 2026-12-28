@@ -20,11 +20,21 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict, assert_never, final
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    TypeAlias,
+    TypedDict,
+    TypeVar,
+    assert_never,
+    final,
+)
 
 import torch
 from typing_extensions import override
 from vllm import envs
+from vllm.exceptions import VLLMValidationError
 
 if TYPE_CHECKING:
     from vllm.config import (
@@ -38,6 +48,9 @@ if TYPE_CHECKING:
 
     import furiosa_opt_engine as engine
     from furiosa_opt_vllm.additional import Placement, Section
+
+# What a checkpoint is built into to verify it.
+Built = TypeVar("Built")
 
 # The engine's name of the quantization a load gives a BF16 checkpoint's projections.
 Quantization: TypeAlias = Literal["fp8_per_tensor"]
@@ -92,6 +105,15 @@ class Refused(ValueError):
     @override
     def __str__(self) -> str:
         return f"furiosa-opt-vllm {self.requirement}"
+
+
+@final
+class RefusedRequest(VLLMValidationError):
+    """A request the plugin cannot serve: vLLM answers its validation error with HTTP 400 and this
+    message, where any other exception becomes an HTTP 500 without one."""
+
+    def __init__(self, field: str, requirement: str) -> None:
+        super().__init__(f"furiosa-opt-vllm {requirement}", parameter=field)
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,6 +407,31 @@ CONTRACTS: Final = (
         lambda c: c.offload_config.prefetch.offload_group_size == 0,
         "keeps every weight on the device, so it takes no --offload-group-size",
     ),
+    # vLLM would hand these to a model, kernel or loader of its own, which the engine replaces.
+    Contract(
+        "model_impl",
+        lambda c: not c.model_config or c.model_config.model_impl in ("auto", "vllm"),
+        "runs the engine's model implementation, so it takes only --model-impl auto or vllm",
+    ),
+    Contract(
+        "attention_backend",
+        # vLLM itself names a backend for some media encoders' configs.
+        lambda c: c.attention_config.backend is None or c.is_mm_encoder_only,
+        "runs attention in the engine; omit --attention-backend",
+    ),
+    Contract(
+        "linear_backend",
+        lambda c: (
+            c.kernel_config.linear_backend == "auto"
+            and not c.kernel_config.linear_backend_per_quant
+        ),
+        "runs linear layers in the engine; omit --linear-backend",
+    ),
+    Contract(
+        "ignore_patterns",
+        lambda c: c.load_config.ignore_patterns in (["original/**/*"], "original/**/*", [], ""),
+        "finds the checkpoint's weight files itself; omit --ignore-patterns",
+    ),
     Contract(
         "load_format",
         lambda c: c.load_config.load_format == "auto",
@@ -677,16 +724,16 @@ def verify_checkpoint(
     model: ModelConfig,
     load: LoadConfig,
     option: str,
-    build: Callable[[engine.Checkpoint], object],
-) -> None:
-    """Refuse under `option` the checkpoint of `model`, where `load` finds it, if `build` cannot
-    construct a stateless engine model from it. The config alone decides first, so a refused
-    checkpoint downloads no weight."""
+    build: Callable[[engine.Checkpoint], Built],
+) -> Built:
+    """The stateless engine model `build` constructs from the checkpoint of `model`, where `load`
+    finds it. A checkpoint `build` refuses is refused under `option`. The config alone decides
+    first, so a refused checkpoint downloads no weight."""
     from furiosa_opt_vllm import checkpoint
 
     try:
         _ = build(checkpoint.configured(model, load.download_dir))
-        _ = build(checkpoint.located(model, load.download_dir).mapped())
+        return build(checkpoint.located(model, load.download_dir).mapped())
     except (NotImplementedError, ValueError) as error:
         raise Refused(option, str(error)) from None
 

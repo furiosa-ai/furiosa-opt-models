@@ -1,6 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Final, Literal, TypedDict, get_args
+from typing import Any, Final, Literal, TypedDict, get_args
 
 import pytest
 import torch
@@ -29,6 +29,7 @@ from vllm.config.cache import CacheDType, KVOffloadingBackend
 from vllm.config.speculative import DraftSampleMethod, RejectionSampleMethod, SpeculativeMethod
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.engine.arg_utils import EngineArgs
+from vllm.exceptions import VLLMClientError
 from vllm.inputs import EngineInput, embeds_input, tokens_input
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.models import ModelRegistry
@@ -38,8 +39,15 @@ from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm import offload
 from furiosa_opt_vllm.additional import Placement, Section
-from furiosa_opt_vllm.admission import Draft, Method, Refused, encoder_options, quantization
-from furiosa_opt_vllm.platform import FuriosaPlatform
+from furiosa_opt_vllm.admission import (
+    Draft,
+    Method,
+    Refused,
+    RefusedRequest,
+    encoder_options,
+    quantization,
+)
+from furiosa_opt_vllm.platform import SCORES, FuriosaPlatform
 
 # Every speculative method vLLM names.
 UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
@@ -101,10 +109,35 @@ def test_opens_visible_chips(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_refuses_unserved_requests(
     inputs: EngineInput, params: SamplingParams, option: str
 ) -> None:
-    """A request that needs vocabulary scores or takes embeddings is refused before it is queued."""
-    with pytest.raises(Refused) as error:
+    """A request that needs vocabulary scores or takes embeddings is refused before it is queued, as
+    the client error vLLM answers with HTTP 400 and its message."""
+    with pytest.raises(VLLMClientError, match="furiosa-opt-vllm") as error:
         FuriosaPlatform.validate_request(inputs, params)
-    assert error.value.option == option
+    assert isinstance(error.value, RefusedRequest)
+    assert error.value.parameter == option
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(
+    ("settings", "option"),
+    [
+        ({"model_impl": "transformers"}, "model_impl"),
+        ({"attention_backend": "FLASH_ATTN"}, "attention_backend"),
+        ({"linear_backend": "triton"}, "linear_backend"),
+        (
+            {"kernel_config": {"linear_backend_per_quant": {"nvfp4_w4a16": "humming"}}},
+            "linear_backend",
+        ),
+        ({"ignore_patterns": "*.bin"}, "ignore_patterns"),
+    ],
+    ids=["model-impl", "attention", "linear", "linear-per-quant", "ignore-patterns"],
+)
+def test_refuses_replaced_options(settings: dict[str, Any], option: str, served: Path) -> None:
+    """Startup refuses an option of the vLLM model, kernels or loader that the engine replaces."""
+    arguments = EngineArgs(
+        model=str(served), dtype="bfloat16", skip_tokenizer_init=True, **settings
+    )
+    assert refusal(arguments) == option
 
 
 def test_refuses_tensor_parallel_encoder_only() -> None:
@@ -780,6 +813,22 @@ def test_keeps_quantization(named: QuantizationMethods | None, tmp_path: Path) -
         model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, quantization=named
     )
     assert arguments.create_engine_config().model_config.quantization == "fp8"
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize("quantization", [None, "fp8_per_tensor"], ids=["bf16", "fp8"])
+def test_samples_with_scores(
+    quantization: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A causal model's calls return vocabulary scores, quantized at load or not, so its requests
+    may sample."""
+    monkeypatch.setenv(SCORES, "0")
+    model = "Qwen/Qwen3-1.7B"
+    AutoConfig.from_pretrained(model, revision=INVENTORY.revisions[model]).save_pretrained(tmp_path)
+    _ = EngineArgs(
+        model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, quantization=quantization
+    ).create_engine_config()
+    FuriosaPlatform.validate_request(tokens_input([1, 2]), SamplingParams(temperature=1.0))
 
 
 @pytest.mark.usefixtures("platform_env")

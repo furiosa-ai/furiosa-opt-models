@@ -4,24 +4,25 @@
 - A greedy step whose causal model selects tokens on the device (`Sampled`) leaves them there: the
   plugin's hook reads them as SGLang processes the step (`Sampled.collect`), and each request's next
   decode row takes its token on the device, so the next step need not wait for this one.
-- Any other step reads scores for SGLang's sampler, which a decoder's calls do not return, so it
-  raises.
+- Any other step reads its rows' vocabulary scores for SGLang's own logits processor and sampler,
+  so it waits for the device. Its tokens are on the host as SGLang's relay expects.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, assert_never, cast, final
 
 import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 import furiosa_opt_engine as engine
 from furiosa_opt_engine.batch import Batch
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
-from furiosa_opt_sglang.generation import sequence
+from furiosa_opt_sglang.generation import scores, sequence
 from furiosa_opt_sglang.generation.model import Model
 
 if TYPE_CHECKING:
@@ -37,49 +38,13 @@ if TYPE_CHECKING:
 integers = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
 
 
-@dataclass(frozen=True, slots=True)
-class Schedule:
-    """Copy scheduler framing and score selection before device execution."""
-
-    inputs: Batch
-    extend: bool
-    logprob: bool
-    starts: tuple[int, ...]
-    top: tuple[int, ...]
-    ids: tuple[tuple[int, ...], ...]
-    targets: tuple[tuple[int, ...], ...]
-
-    @property
-    def lengths(self) -> tuple[int, ...]:
-        return tuple(len(tokens) for tokens in self.inputs.tokens)
-
-    @classmethod
-    def parse(cls, batch: ScheduleBatch) -> Schedule:
-        extend = batch.forward_mode.is_extend()
-        if not (extend or batch.forward_mode.is_decode()):
-            raise ValueError(f"unsupported forward mode {batch.forward_mode}")
-        lengths = batch.extend_lens if extend else [1] * len(batch.reqs)
-        inputs = Batch.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
-        sources = batch.encoder_lens_cpu or [0] * len(lengths)
-        return cls(
-            inputs,
-            extend,
-            batch.return_logprob,
-            tuple(batch.extend_logprob_start_lens) if extend else (),
-            tuple(batch.top_logprobs_nums or [0] * len(lengths)),
-            tuple(tuple(ids or ()) for ids in (batch.token_ids_logprobs or [()] * len(lengths))),
-            tuple(
-                tuple(
-                    request.full_untruncated_fill_ids[position]
-                    if position < len(request.full_untruncated_fill_ids)
-                    else 0
-                    for position in range(cached + source + 1, cached + source + length + 1)
-                )
-                for request, cached, source, length in zip(
-                    batch.reqs, inputs.cached, sources, lengths, strict=True
-                )
-            ),
-        )
+def parse(batch: ScheduleBatch) -> Batch:
+    """The token rows SGLang scheduled, copied before device execution."""
+    extend = batch.forward_mode.is_extend()
+    if not (extend or batch.forward_mode.is_decode()):
+        raise ValueError(f"unsupported forward mode {batch.forward_mode}")
+    lengths = batch.extend_lens if extend else [1] * len(batch.reqs)
+    return Batch.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,9 +85,11 @@ class Sampled(GenerationBatchResult):
         self.calls = ()
 
 
-def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) -> Sampled:
-    """Submit the step's engine calls and return its result without waiting for them; with
-    `overlap`, SGLang processes the step before this one while the device runs."""
+def issue(
+    runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool
+) -> GenerationBatchResult:
+    """Submit the step's engine calls and return its result, which a greedy step does not wait for;
+    with `overlap`, SGLang processes the step before this one while the device runs."""
     issued = runner.issued
     # SGLang processes a step before it issues the second one after it, or the next one without
     # overlap, and the plugin's hook collects a greedy step's tokens as SGLang processes it.
@@ -130,9 +97,9 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
         match issued.popleft():
             case Sampled(calls=calls) if calls:
                 raise RuntimeError("SGLang processed a greedy step without collecting its tokens")
-            case Sampled():
+            case _:
                 pass
-    schedule = Schedule.parse(batch)
+    inputs = parse(batch)
     sampling = batch.sampling_info
     # SGLang fills the step's grammars as it builds a ForwardBatch, which the engine call skips.
     sampling.grammars = [request.grammar for request in batch.reqs] if batch.has_grammar else None
@@ -140,10 +107,7 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
     # own, which keeps changing.
     if sampling.penalizer_orchestrator is not None:
         sampling = sampling.copy_for_forward()
-    if device_argmax(model, sampling, logprob=schedule.logprob) is None:
-        raise NotImplementedError(
-            "sampling and scoring read scores the engine's calls do not return"
-        )
+    greedy = device_argmax(model, sampling, logprob=batch.return_logprob) is not None
     selected = runner.selected
     slots = integers(batch.req_pool_indices)
     # A decoding request's one row is the token its last step selected.
@@ -153,13 +117,60 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
         for i, request in enumerate(batch.reqs)
         if (decode or request in running) and (token := selected.get(slots[i])) is not None
     }
-    outputs = sequence.forward(runner, batch, schedule.inputs, every=schedule.logprob, feed=feed)
+    if not greedy:
+        result = scored(runner, batch, inputs, feed, overlap=overlap)
+        # The rows' next tokens are on the host, where SGLang relays them.
+        for slot in slots:
+            _ = selected.pop(slot, None)
+        issued.append(result)
+        return result
+    outputs = sequence.forward(runner, batch, inputs, every=False, feed=feed)
     calls = tuple((kept, tokens) for kept, tokens in outputs if kept)
     for kept, tokens in calls:
         selected.update((slots[i], Token(tokens, row)) for row, (i, _) in enumerate(kept))
     result = Sampled(calls, len(slots))
     issued.append(result)
     return result
+
+
+def scored(
+    runner: Runner,
+    batch: ScheduleBatch,
+    inputs: Batch,
+    feed: Mapping[int, engine.HbmTensor],
+    *,
+    overlap: bool,
+) -> GenerationBatchResult:
+    """Run the step's engine calls for scores and select its tokens and logprobs with SGLang's
+    sampler, as SGLang's own worker does after its model ran."""
+    forward = ForwardBatch.init_new(batch, runner, return_hidden_states_before_norm=False)
+    lengths = [len(tokens) for tokens in inputs.tokens]
+    every = (
+        batch.return_logprob
+        and batch.forward_mode.is_extend()
+        and scores.every(batch.extend_logprob_start_lens, lengths)
+    )
+    calls = sequence.forward(runner, batch, inputs, every=every, feed=feed, logits=True)
+    rows = scores.Rows(calls, lengths, runner.model_config.vocab_size)
+    output = runner.processor.process(rows, forward)
+    result = GenerationBatchResult(logits_output=output, can_run_cuda_graph=False)
+    if forward.is_prefill_only:
+        # A request that generates nothing takes the logprobs alone.
+        result.next_token_ids = torch.zeros(len(lengths), dtype=torch.int64)
+        if forward.return_logprob and output.next_token_logits is not None:
+            runner.compute_logprobs_only(output, forward)
+        return result
+
+    def sample() -> GenerationBatchResult:
+        result.next_token_ids = runner.sample(output, forward)
+        return result
+
+    if overlap and forward.sampling_info.grammars is not None:
+        # A grammar masks the scores by the tokens before, which SGLang gives it as it processes
+        # the step before this one; it samples this one after that.
+        result.delay_sample_func = sample
+        return result
+    return sample()
 
 
 def device_argmax(

@@ -106,6 +106,14 @@ type Lanes<Chips, Hidden, V, Rows, Count> = TrfTensor<
 /// A tile of at most 32 rows, the most lanes a transposition of the logits takes.
 type RowTile<Rows> = Symbol<Tile<Rows, 32>>;
 
+type ScoreTileValues<Hidden, V, Rows, Chips> = DmTensor<
+    f32,
+    Chips,
+    Cluster<V>,
+    Reduced<Hidden, V>,
+    m![Rows % ({ RowTile<Rows> }), V % ({ PassRows<Hidden, V> })],
+>;
+
 /// One per-vocabulary vector, every pass of each slice's block resident at once.
 pub(crate) type Columns<Hidden, V, D, Chips = Chip> = DmTensor<
     D,
@@ -194,24 +202,19 @@ where
                     &mut *device,
                     input,
                 );
-                let logits: DmTensor<
-                    f32,
-                    Chips,
-                    Cluster<V>,
-                    Reduced<Hidden, V>,
-                    m![Rows % ({ RowTile<Rows> }), V % ({ PassRows<Hidden, V> })],
-                > = biased(&mut *device, (weight, &lanes, bias), pass, |sums| {
-                    Unrounded::tail::<
-                        _,
-                        _,
-                        _,
-                        _,
-                        m![V % ({ PassRows<Hidden, V> }) / 2, Rows % ({ RowTile<Rows> })],
-                        m![V % 2],
-                        _,
-                    >(sums)
-                    .commit()
-                });
+                let logits: ScoreTileValues<Hidden, V, Rows, Chips> =
+                    biased(&mut *device, (weight, &lanes, bias), pass, |sums| {
+                        Unrounded::tail::<
+                            _,
+                            _,
+                            _,
+                            _,
+                            m![V % ({ PassRows<Hidden, V> }) / 2, Rows % ({ RowTile<Rows> })],
+                            m![V % 2],
+                            _,
+                        >(sums)
+                        .commit()
+                    });
                 logits.view().to_hbm_view(
                     &mut device.tdma,
                     scores
@@ -314,8 +317,7 @@ fn stream<Hidden: AxisName, V: AxisName, Chips: M + 'static>(
     }
 }
 
-/// One pass's FP32 logits of `Count` lane groups of the rows, each plus its bias, finished by
-/// `finish`.
+/// One pass's logits of `Count` lane groups of the rows, each plus its bias, finished by `finish`.
 fn biased<Hidden: AxisName, V: AxisName, Rows: AxisName, Count: M, T, Chips: M + 'static>(
     device: &mut Device,
     (weight, lanes, bias): (
@@ -392,30 +394,9 @@ fn stage<
 ) -> Lanes<Chips, Hidden, V, Rows, Count> {
     type C<Hidden> = Chunk<Hidden>;
     type Slices<Hidden, V> = Slice<Hidden, V>;
-    if const { Hidden::SIZE == 16 * 256 } {
-        // Every slice holds sixteen features in both clusters, preserving the source addresses.
-        let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16], Element>() };
-        device
-            .sub
-            .begin(input)
-            .fetch::<m![{ Layout<Rows>::Lanes }, { Count }], m![Hidden % 16]>()
-            .switch::<Slices<Hidden, V>, m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ C<Hidden> }) / 16
-            ]>(SwitchConfig::TransposedBroadcast1 {
-                slice1: Hidden::SIZE / <C<Hidden> as M>::SIZE,
-                slice0: <C<Hidden> as M>::SIZE / 16,
-            })
-            .collect::<m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ C<Hidden> }) / 16
-            ], m![Hidden % 16]>()
-            .to_trf()
-    } else if const { Hidden::SIZE > 16 * 256 } {
-        // A slice holds several switch packets, delivered with other slices' parts innermost, so
-        // the parts are written in DM before their lanes fill in feature order.
+    if const { Hidden::SIZE >= 16 * 256 } {
+        // The 4096-wide projection sits at the transposed route's lane-group boundary. Stage it
+        // through DM just like wider projections so every row tile uses the same broadcast map.
         let input = unsafe { input.reshape::<Chips, Cluster<V>, FeatureSlices<Hidden>, Element>() };
         let mut staged: DmTensor<
             bf16,
@@ -462,7 +443,7 @@ fn stage<
             .to_trf()
     } else {
         // Both physical clusters already hold every row; only the logical cluster axis changes.
-        let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>() };
+        let input = unsafe { input.reshape::<Chips, Cluster<V>, FeatureSlices<Hidden>, Element>() };
         device
             .sub
             .begin(input)
@@ -489,34 +470,108 @@ mod tests {
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
-    axes![Vocabulary = 8192];
+    axes![Vocabulary = 8192, PaddedVocabulary = 152064];
 
+    /// Projects into an owned tile, then publishes it to caller storage. Inspect caller storage
+    /// only after this writer launch completes because its argument is write-only inside the task.
     #[device(chip = 1)]
-    fn scored<H: AxisName, V: AxisName, R: AxisName>(
+    fn scored_tile_write<H: AxisName, V: AxisName, R: AxisName>(
         device: &mut Device,
         head: &Biased<H, V>,
         input: &HbmTensor<bf16, Chip, m![R, H]>,
+        output: &mut HbmBuffer,
     ) -> HbmTensor<f32, Chip, m![R, V]> {
         let input: Spread<H, R> = input.to_dm(&mut device.tdma);
         let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
-        let mut scores = HbmTensor::new();
-        Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
-        scores
+        let mut owned = HbmTensor::new();
+        Affine::new(&head.weight, bias).forward(device, (&input, &mut owned));
+        let scores = HbmTensorViewMut::<f32, Chip, m![R, V]>::new(output, 0);
+        owned.view().to_hbm_view(&mut device.tdma, scores);
+        owned
     }
 
     /// Each row's scores are its features' products with each token's weights plus the token's
-    /// bias, exactly, whether a slice holds sixteen features of a row or more.
+    /// bias, exactly.
     #[tokio::test(flavor = "current_thread")]
     async fn scores_each_row_at_any_hidden_width() {
         let _lease = DEVICE.lock().await;
-        scores_each_row::<Hidden<1024>>().await;
-        scores_each_row::<Hidden<5120>>().await;
+        scores_each_row::<Hidden<1024>, Rows<16>, Vocabulary>().await;
+        scores_each_row::<Hidden<4096>, Rows<8>, Vocabulary>().await;
+        scores_each_row::<Hidden<4096>, Rows<16>, Vocabulary>().await;
+        scores_each_row::<Hidden<4096>, Rows<32>, Vocabulary>().await;
+        scores_each_row::<Hidden<5120>, Rows<16>, Vocabulary>().await;
     }
 
-    /// Row `r` holds 1 at the last feature of slice `r` and 2 near the row's end; weights are
+    /// The production padded vocabulary takes 18 streamed projection passes, unlike `Vocabulary`
+    /// above. Compare every score on the shared 1024-wide Qwen path across those passes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn scores_each_row_across_padded_vocabulary_passes() {
+        let _lease = DEVICE.lock().await;
+        scores_each_row::<Hidden<1024>, Rows<8>, PaddedVocabulary>().await;
+    }
+
+    /// A non-power-of-two pass geometry publishes every padded-vocabulary score to caller storage,
+    /// matching the owned projection after the launch completes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn direct_score_tile_matches_owned_scores_at_padded_vocabulary() {
+        let _lease = DEVICE.lock().await;
+        type H = Hidden<1024>;
+        type R = Rows<8>;
+
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let weight = HostTensor::<bf16, m![PaddedVocabulary, H]>::zero()
+            .to_hbm::<Chip, m![PaddedVocabulary, H]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let bias = HostTensor::<f32, m![PaddedVocabulary]>::from_vec(
+            (0..PaddedVocabulary::SIZE).map(|token| (token + 1) as f32),
+        )
+        .to_hbm::<Chip, m![PaddedVocabulary]>(&mut device.pdma)
+        .await
+        .unwrap();
+        let head = Biased::<H, PaddedVocabulary>::new(weight, bias);
+        let input = HostTensor::<bf16, m![R, H]>::zero()
+            .to_hbm::<Chip, m![R, H]>(&mut device.pdma)
+            .await
+            .unwrap();
+
+        let sentinel = -1000.0;
+        let mut direct = HostTensor::<f32, m![R, PaddedVocabulary]>::from_vec(vec![
+            sentinel;
+            R::SIZE * PaddedVocabulary::SIZE
+        ])
+        .to_hbm::<Chip, m![R, PaddedVocabulary]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_buffer();
+        let owned = launch(scored_tile_write, (&mut device, &head, &input, &mut direct))
+            .await
+            .unwrap()
+            .to_host::<m![R, PaddedVocabulary]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let direct = HbmTensor::<f32, Chip, m![R, PaddedVocabulary]>::try_from(direct)
+            .unwrap()
+            .to_host::<m![R, PaddedVocabulary]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+
+        for (index, (&owned, &direct)) in owned.iter().zip(&direct).enumerate() {
+            let token = index % PaddedVocabulary::SIZE;
+            let expected = (token + 1) as f32;
+            assert_eq!(owned, expected, "owned index {index}");
+            assert_eq!(
+                direct, expected,
+                "post-launch direct ScoreTile index {index}"
+            );
+        }
+    }
+
+    /// Row `r` holds 1 at the last feature of slice `r` and 2 near the row's end. Weights are
     /// sixteenths and biases carry bits BF16 drops, so every score is exact in FP32.
-    async fn scores_each_row<H: AxisName>() {
-        type R = Rows<16>;
+    async fn scores_each_row<H: AxisName, R: AxisName, V: AxisName>() {
         let slice = <Symbol<normalization::Chunk<H>> as M>::SIZE;
         let features = |row: usize| [row * slice + slice - 1, H::SIZE - 1 - row * (slice + 1)];
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -526,10 +581,10 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let weight: Vec<bf16> = (0..Vocabulary::SIZE * H::SIZE)
+        let weight: Vec<bf16> = (0..V::SIZE * H::SIZE)
             .map(|_| bf16::from_f32((next() >> 60) as f32 / 16.0 - 0.5))
             .collect();
-        let bias: Vec<f32> = (0..Vocabulary::SIZE)
+        let bias: Vec<f32> = (0..V::SIZE)
             .map(|_| (next() >> 54) as f32 / 1024.0 - 0.5)
             .collect();
         let mut input = vec![bf16::from_f32(0.0); R::SIZE * H::SIZE];
@@ -539,12 +594,12 @@ mod tests {
             input[row * H::SIZE + second] = bf16::from_f32(2.0);
         }
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        let head = Biased::<H, Vocabulary>::new(
-            HostTensor::<bf16, m![Vocabulary, H]>::from_vec(weight.clone())
+        let head = Biased::<H, V>::new(
+            HostTensor::<bf16, m![V, H]>::from_vec(weight.clone())
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            HostTensor::<f32, m![Vocabulary]>::from_vec(bias.clone())
+            HostTensor::<f32, m![V]>::from_vec(bias.clone())
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
@@ -553,24 +608,56 @@ mod tests {
             .to_hbm::<Chip, m![R, H]>(&mut device.pdma)
             .await
             .unwrap();
-        let scores = launch(scored, (&mut device, &head, &input))
+        let sentinel = -1000.0;
+        let mut direct = HostTensor::<f32, m![R, V]>::from_vec(vec![sentinel; R::SIZE * V::SIZE])
+            .to_hbm::<Chip, m![R, V]>(&mut device.pdma)
             .await
             .unwrap()
-            .to_host::<m![R, Vocabulary]>(&mut device.pdma)
-            .await
+            .into_buffer();
+        let mut previous: Option<Vec<f32>> = None;
+        for repetition in 0..2 {
+            let owned = launch(scored_tile_write, (&mut device, &head, &input, &mut direct))
+                .await
+                .unwrap()
+                .to_host::<m![R, V]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let direct_scores = HostTensor::<f32, m![R, V]>::try_from(
+                direct.to_host(&mut device.pdma).await.unwrap(),
+            )
             .unwrap()
             .into_vec();
-        for row in 0..R::SIZE {
-            let [first, second] = features(row);
-            for token in 0..Vocabulary::SIZE {
-                let coefficient = |feature: usize| weight[token * H::SIZE + feature].to_f32();
+            if let Some(previous) = previous.as_ref() {
                 assert_eq!(
-                    scores[row * Vocabulary::SIZE + token],
-                    coefficient(first) + 2.0 * coefficient(second) + bias[token],
-                    "width {}, row {row}, token {token}",
-                    H::SIZE,
+                    &direct_scores, previous,
+                    "repeated production-geometry readback {repetition}"
                 );
             }
+
+            for row in 0..R::SIZE {
+                let [first, second] = features(row);
+                for token in 0..V::SIZE {
+                    let coefficient = |feature: usize| weight[token * H::SIZE + feature].to_f32();
+                    let expected = coefficient(first) + 2.0 * coefficient(second) + bias[token];
+                    let index = row * V::SIZE + token;
+                    assert_eq!(
+                        owned[index],
+                        expected,
+                        "owned width {}, vocabulary {}, row {row}, token {token}",
+                        H::SIZE,
+                        V::SIZE,
+                    );
+                    assert_eq!(
+                        direct_scores[index],
+                        expected,
+                        "direct width {}, vocabulary {}, row {row}, token {token}, repetition {repetition}",
+                        H::SIZE,
+                        V::SIZE,
+                    );
+                }
+            }
+            previous = Some(direct_scores);
         }
     }
 }

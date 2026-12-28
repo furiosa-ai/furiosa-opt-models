@@ -211,6 +211,14 @@ impl Decoder {
         Ok(self.inner.num_labels(&weights.inner)?)
     }
 
+    /// Columns of the vocabulary scores `logits` returns, or `None` for a model without them.
+    /// The compiled vocabulary may be wider than the checkpoint's; the columns past it hold the
+    /// lowest finite value.
+    #[getter]
+    fn vocabulary(&self) -> Option<usize> {
+        self.inner.vocabulary()
+    }
+
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
     fn adapters(&self) -> Option<AdapterSpec> {
@@ -264,6 +272,38 @@ impl Decoder {
         adapters: Option<Vec<Option<PyRef<'_, Adapter>>>>,
     ) -> Result<HbmTensor, Error> {
         decoder::forward(
+            py,
+            &self.inner,
+            weights,
+            cache,
+            requests,
+            adapters.unwrap_or_default(),
+        )
+    }
+
+    /// The FP32 vocabulary scores `[rows, vocabulary]` of the rows `requests` keep, in the order of
+    /// `forward`, returned once the launch completed. A row's maximum is the token `forward`
+    /// returns for it. The scores hold `4 * vocabulary` bytes of device memory a row, in rows
+    /// padded to a multiple of eight. A sequence classifier's label scores come from `forward`.
+    ///
+    /// Raises:
+    ///     ValueError: A request or adapter is invalid, or lies on another device or model.
+    ///     NotImplementedError: The model has no causal vocabulary head.
+    ///     RuntimeError: The device refuses the call.
+    #[pyo3(signature = (weights, cache, requests, adapters=None))]
+    fn logits(
+        &self,
+        py: Python<'_>,
+        weights: &Weights,
+        cache: &Cache,
+        requests: Vec<PyRef<'_, Request>>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[decoder.Adapter | None] | None",
+            imports = ("collections.abc",)
+        ))]
+        adapters: Option<Vec<Option<PyRef<'_, Adapter>>>>,
+    ) -> Result<HbmTensor, Error> {
+        decoder::logits(
             py,
             &self.inner,
             weights,

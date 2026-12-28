@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from transformers import PretrainedConfig
 
+    import furiosa_opt_engine as engine
     from furiosa_opt_sglang.generation.model import Model
     from furiosa_opt_sglang.platform import Standalone
 
@@ -97,16 +98,17 @@ def options(
     return loads
 
 
-def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) -> None:
-    """Refuse under `option` the checkpoint of `model_config` if the engine cannot construct its
-    decoder with `loads`, or would load as BF16 what SGLang found quantized. The config alone
-    decides, so a refused checkpoint downloads no weight."""
+def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) -> engine.Decoder:
+    """The stateless decoder of the checkpoint of `model_config` with `loads`. Refuses under
+    `option` a checkpoint the engine cannot construct a decoder of, or would load as BF16 what
+    SGLang found quantized. The config alone decides, so a refused checkpoint downloads no
+    weight."""
     import furiosa_opt_engine as engine
     from furiosa_opt_sglang.checkpoint import configured
 
     overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
     try:
-        _ = engine.Decoder(
+        decoder = engine.Decoder(
             configured(model_config.model_path, model_config.revision, overrides), **loads
         )
     except (NotImplementedError, ValueError) as error:
@@ -117,6 +119,7 @@ def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) ->
         raise Refused(
             option, f"reads a quantization only from config.json, which declares no {method}"
         )
+    return decoder
 
 
 def verify_draft(options: Standalone, tensor: int, *, trust_remote_code: bool) -> None:
@@ -140,7 +143,7 @@ def verify_draft(options: Standalone, tensor: int, *, trust_remote_code: bool) -
             f"{method} is not the draft checkpoint's own quantization, {stored}; "
             "the engine quantizes no draft at load, so omit it or pass unquant",
         )
-    verify_checkpoint(draft, {"chips": tensor}, "speculative_draft_model_path")
+    _ = verify_checkpoint(draft, {"chips": tensor}, "speculative_draft_model_path")
 
 
 def bind(model_config: ModelConfig, first: int) -> Model:

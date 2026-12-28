@@ -4,7 +4,7 @@ does not serve."""
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, Final, final
 
 import psutil
 import torch
@@ -16,6 +16,7 @@ from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import (
     CONTRACTS,
     Refused,
+    RefusedRequest,
     adapters,
     decoder_options,
     encoder_options,
@@ -33,6 +34,11 @@ if TYPE_CHECKING:
     from vllm.utils.argparse_utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
+
+
+# Whether the configured model's calls return vocabulary scores, which `validate_request` reads: the
+# API servers that vLLM spawns inherit the environment, not the platform's state.
+SCORES: Final = "FURIOSA_OPT_VLLM_SCORES"
 
 
 @final
@@ -135,12 +141,13 @@ class FuriosaPlatform(Platform):
                 )
             else:
                 decoder_loads = decoder_options(vllm_config)
-                verify_checkpoint(
+                decoder = verify_checkpoint(
                     model_config,
                     vllm_config.load_config,
                     "model",
                     lambda ckpt: engine.Decoder(ckpt, **decoder_loads),
                 )
+                os.environ[SCORES] = "0" if decoder.vocabulary is None else "1"
             adapters(vllm_config)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
@@ -219,17 +226,23 @@ class FuriosaPlatform(Platform):
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        # The engine's calls take token IDs and return each row's greedy token, not its scores.
+        # The engine's calls take token IDs. A step samples from its rows' vocabulary scores, which
+        # some models' calls do not return.
         from vllm.sampling_params import SamplingParams
 
         from furiosa_opt_vllm.generation import greedy
 
-        if isinstance(params, SamplingParams) and not greedy(params):
-            raise Refused(
-                "sampling_params", "serves only greedy decoding, without logprobs or logit changes"
+        if (
+            isinstance(params, SamplingParams)
+            and not greedy(params)
+            and os.environ.get(SCORES) != "1"
+        ):
+            raise RefusedRequest(
+                "sampling_params",
+                "serves only greedy decoding for this model, without logprobs or logit changes",
             )
         if processed_inputs["type"] == "embeds":
-            raise Refused("prompt_embeds", "takes token IDs, not prompt embeddings")
+            raise RefusedRequest("prompt_embeds", "takes token IDs, not prompt embeddings")
 
 
 def recurrent_state(model: ModelConfig, cache: CacheConfig) -> None:

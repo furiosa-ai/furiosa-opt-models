@@ -110,3 +110,20 @@ def test_generates_as_the_checkpoint_quantized_by_vllm(
         # BF16 rounding can tie the two highest scores; compare each chosen probability.
         chosen = expected[torch.arange(len(generated)), torch.tensor(generated)]
         assert ((chosen - expected.max(-1).values).exp() >= 0.95).all(), (prompt, generated)
+
+
+@pytest.mark.feature("Online quantization")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
+def test_samples_a_quantized_model(llm: LLM) -> None:
+    """A model quantized at load returns vocabulary scores: a sampled answer reports the logprob of
+    each token, and keeping only the best score samples the greedy answer."""
+    prompt = "The capital of France is"
+    greedy = SamplingParams(temperature=0, max_tokens=TOKENS, ignore_eos=True)
+    best = SamplingParams(temperature=1, top_k=1, max_tokens=TOKENS, ignore_eos=True, logprobs=1)
+    (expected,) = llm.generate([prompt], greedy)
+    (actual,) = llm.generate([prompt], best)
+    output = actual.outputs[0]
+    assert output.token_ids == expected.outputs[0].token_ids
+    assert output.logprobs is not None and len(output.logprobs) == TOKENS
+    for token, scores in zip(output.token_ids, output.logprobs, strict=True):
+        assert scores[token].rank == 1

@@ -16,6 +16,8 @@ from furiosa_opt_vllm.generation import Sampled, Scored, paged
 from furiosa_opt_vllm.runner import Argmax, Logits, Runner
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from numpy.typing import NDArray
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ModelRunnerOutput
@@ -49,6 +51,32 @@ def prompt_prefix(ids: list[str], slots: int | None) -> int:
     return start
 
 
+def settled_prefix(
+    rows: Sequence[tuple[str, int, bool]],
+    blocks: Mapping[str, Sequence[Sequence[int]]],
+    sizes: Sequence[int],
+) -> int:
+    """Length of the prefix of `rows` whose requests read no cache block another one of the same
+    call writes, since a call attends the cache as it was before the call.
+
+    A row is its request, its position and whether its token is still on the device; `blocks` are
+    each request's block IDs by cache group, whose blocks hold `sizes` positions. A request reads
+    such a block where vLLM shares a prefix that an earlier request of the step fills, or at a token
+    on the device after rows of its own, because a call takes that token as another request."""
+    written: list[set[int]] = [set() for _ in sizes]
+    for sequence, run in groupby(range(len(rows)), key=lambda row: rows[row][0]):
+        held = list(run)
+        first, last = rows[held[0]][1], rows[held[-1]][1]
+        groups = list(zip(written, blocks[sequence], sizes, strict=True))
+        if not all(filled.isdisjoint(ids[: -(-first // size)]) for filled, ids, size in groups):
+            return held[0]
+        if len(held) > 1 and rows[held[-1]][2]:
+            return held[-1]
+        for filled, ids, size in groups:
+            filled.update(ids[first // size : last // size + 1])
+    return len(rows)
+
+
 def forward(
     runner: Runner,
     model: Decoder,
@@ -66,6 +94,8 @@ def forward(
     if model.weights is None:
         raise RuntimeError(RELEASED)
     prompt_slots = model.model.prompt_slots
+    pools = model.model.cache.pools
+    sizes = [pools[group.pool].block for group in model.model.cache.groups]
     pending = dict(scheduled)
     sampled: dict[str, list[tuple[engine.HbmTensor, int]]] = {}
     logits: dict[str, list[torch.Tensor]] = {}
@@ -102,7 +132,20 @@ def forward(
         embedded, group = next(groupby(queries, key=lambda row: row[2] is not None))
         rows = list(islice(group, runner.state.rows))
         ids = [row[0] for row in rows]
-        end = prompt_prefix(ids, prompt_slots)
+        settled = settled_prefix(
+            [
+                (
+                    req_id,
+                    position,
+                    position >= runner.requests[req_id].num_tokens
+                    and (req_id, position) not in drafts,
+                )
+                for req_id, position, _ in rows
+            ],
+            {req_id: runner.requests[req_id].block_ids for req_id in ids},
+            sizes,
+        )
+        end = prompt_prefix(ids[:settled], prompt_slots)
         del rows[end:], ids[end:]
         positions = [row[1] for row in rows]
         requests = [runner.requests[req_id] for req_id in ids]
@@ -149,10 +192,13 @@ def forward(
                 hidden = paged.forward(runner, model, call, feed)
             case engine.decoder.Output.TOKENS:
                 if scoring or (final and greedy is None):
-                    raise NotImplementedError(
-                        "sampling and scoring read scores the engine's calls do not return"
-                    )
-                read = Sampled(paged.forward(runner, model, call, feed))
+                    # vLLM's sampler and logprobs read every token's score on the host. The
+                    # compiled vocabulary pads the checkpoint's.
+                    scores = paged.forward(runner, model, call, feed, logits=True)
+                    vocabulary = torch.as_tensor(scores.to_host().numpy())[:, : model.vocabulary]
+                    read = Scored(vocabulary)
+                else:
+                    read = Sampled(paged.forward(runner, model, call, feed))
             case engine.decoder.Output.SCORES:
                 scores = paged.forward(runner, model, call, feed)
                 num_labels = model.num_labels

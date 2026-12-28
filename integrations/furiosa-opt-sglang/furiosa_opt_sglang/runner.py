@@ -26,13 +26,15 @@ from furiosa_opt_sglang.speculative.standalone import Draft
 
 if TYPE_CHECKING:
     from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+    from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner_components.weight_exporter import WeightExporter
     from sglang.srt.model_executor.model_runner_components.weight_updater import WeightUpdater
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.model_executor.runner.base_runner import BaseRunner
 
-    from furiosa_opt_sglang.generation import Sampled, Token
+    from furiosa_opt_sglang.generation import Token
+    from furiosa_opt_sglang.generation.scores import Processor
 
     # The memory SGLang's memory saver releases, by the tag SGLang names it with.
     Tag: TypeAlias = Literal["weights", "kv_cache"]
@@ -80,10 +82,12 @@ class Runner(ModelRunner):
     # releases the row; SGLang's own relay holds a placeholder for these rows.
     selected: dict[int, Token]
     # The steps issued since the last one SGLang has certainly processed, oldest first.
-    issued: deque[Sampled]
+    issued: deque[GenerationBatchResult]
     canary_manager: CanaryManager | None = None
     prefill_aware_swa = False
     speculative: Speculative | None = None
+    # SGLang's selection of the rows to sample and report logprobs of, over the engine's scores.
+    processor: Processor
 
     @property
     @override
@@ -133,7 +137,10 @@ class Runner(ModelRunner):
         self.model = Module(initialize(self, loaded))
         from sglang.srt.layers.sampler import create_sampler
 
+        from furiosa_opt_sglang.generation.scores import Processor
+
         self.sampler = create_sampler()
+        self.processor = Processor(self.model_config.hf_text_config)
         self.maybe_init_watermark_state()
         self.init_kv_index_translator()
         self.init_attention_backends()
