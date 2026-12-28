@@ -114,3 +114,21 @@ class Geometry:
                 lower = max(lower, traffic * outer * 1e6 / chip.hbm.peak)
             estimates.append(Estimate(deferred, cost, traffic * outer, loop, int(lower * 1e6)))
         return sorted(estimates)
+
+    def array_bound(self, stage: Plan[Undecided]) -> int:
+        loop = stage.loops[0]
+        dims = {a: n for t in stage.tensors for a, n in t.axes.items()}
+        tile = {a: n for a, n in loop.tile.items() if n}
+        outer = prod(ceil(dims[a] / n) for a, n in tile.items() if a != loop.axis)
+        trips = ceil(dims[loop.axis] / tile[loop.axis])
+        tensors = {t.id: t for t in stage.tensors}
+        chip = self.region.limits.machine.chip
+        dpe = chip.cluster.pe.tu.dpe
+        costs = 0.0
+        for op in stage.ops:
+            if op.kind == Kind.CONTRACT:
+                axes = {a for n in op.inputs for a in tensors[n].axes}
+                work = prod(tile.get(a, dims[a]) for a in axes)
+                cols = dpe.fp8_cols if tensors[op.inputs[0]].dtype.bits <= 8 else dpe.bf16_cols
+                costs += work * (trips if op.phase == "body" else 1) / (cols * dpe.mac_rows)
+        return int(costs * outer * 1e12 / (stage.chips * chip.slices * chip.tcp_clock))

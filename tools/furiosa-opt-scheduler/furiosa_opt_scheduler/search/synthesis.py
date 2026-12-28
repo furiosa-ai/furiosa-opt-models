@@ -52,6 +52,9 @@ class Search:
                 if loop.axis in shortest and count >= shortest[loop.axis]:
                     continue
                 for stage in region.stages(loop):
+                    if region.carries and geometry.array_bound(stage) >= ceiling():
+                        self.frontier.counts["bounded"] += 1
+                        continue
                     carried = any(o.carry for o in stage.ops)
                     policy = Policy.CANONICAL if carried or whole else Policy.EARLIEST
                     frontier = replace(self.frontier, policy=policy)
