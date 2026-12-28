@@ -1,7 +1,7 @@
 use super::*;
 use crate::Module;
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, Map, ZipWith};
+use crate::ops::primitives::{Contramap, Map, Packets, Routed, ZipWith};
 
 axes![Term = 2];
 
@@ -94,16 +94,25 @@ where
         let broadcast_q = |context: &mut Device,
                            staged: &Self::SlotsQueries<Chips, J>|
          -> Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]> {
-            context
-                .main
-                .begin(staged.view())
-                .fetch::<m![J, KvHeads, Groups, Head / 16], m![Head % 16]>()
-                .switch::<ColumnSlices<m![Block]>, m![J, KvHeads, Groups, Head / 16]>(
+            Contramap::<
+                DmTensor<_, _, _, ColumnSlices<m![Block]>, _>,
+                Routed<
+                    Packets<
+                        m![J, KvHeads, Groups, Head / 16],
+                        m![Head % 16],
+                        m![Head % 16],
+                        m![J, KvHeads, Groups, Head / 16],
+                        m![Head % 16],
+                    >,
+                >,
+            >::new()
+            .forward(
+                &mut *context,
+                (
+                    staged.view(),
                     SwitchConfig::CustomBroadcast { ring_size: 16 },
-                )
-                .collect::<m![J, KvHeads, Groups, Head / 16], m![Head % 16]>()
-                .commit_trim::<m![Head % 16]>()
-                .commit()
+                ),
+            )
         };
         let (any, rest) = (shape.groups.min(1), shape.waves.max(1) - 1);
         for _ in 0..any {

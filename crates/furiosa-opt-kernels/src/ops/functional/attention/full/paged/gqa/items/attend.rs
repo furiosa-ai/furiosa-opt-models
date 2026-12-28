@@ -6,7 +6,7 @@ use crate::ops::primitives::Packets;
 use crate::ops::primitives::Prefix;
 use crate::ops::primitives::fold::dot::products::{Products, Scaled, Stay, Turned};
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, Map, ZipWith};
+use crate::ops::primitives::{Contramap, Map, Routed, ZipWith};
 
 /// Keys and values as the pool stores them, and the schedule that fits their fetch rate.
 pub trait ItemKvScalar: MaterializableScalar + FetchCast<f32> {
@@ -398,18 +398,19 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         ),
         switch: SwitchConfig,
     ) -> Self::ItemDm<S, bf16, m![{ R }, Head], Chips> {
-        context
-            .main
-            .begin(
+        Contramap::<
+            DmTensor<_, _, _, S, _>,
+            Routed<Packets<W, m![Head % 16], m![Head % 16], F, m![Head % 16]>>,
+        >::new()
+        .forward(
+            &mut *context,
+            (
                 queries
                     .view()
                     .tile::<m![Waves % 4], 1, m![1 # 4, { Q }]>(wave % 4),
-            )
-            .fetch::<F, m![Head % 16]>()
-            .switch::<S, W>(switch)
-            .collect::<W, m![Head % 16]>()
-            .commit_trim::<m![Head % 16]>()
-            .commit()
+                switch,
+            ),
+        )
     }
 
     /// Wave `wave`'s chain on slices `S`: query lanes scored over `in_dm`'s first `units` units

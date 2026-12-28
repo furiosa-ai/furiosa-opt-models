@@ -154,21 +154,29 @@ fn switch_keys<KvHeads: AxisName, Head: AxisName>(
     device: &mut Device,
     keys: WinKeys<KvHeads, Head>,
 ) -> SwitchedWinKeys<KvHeads, Head> {
-    device
-        .main
-        .begin(keys.view())
-        .fetch::<m![Panels4, Cache % 2, Head / 16], m![Head % 16]>()
-        .switch::<
-            fresh::Switched<KvHeads, Head>,
-            m![Panels4, Cache % 2, Head % 32 / 16, Cache / 2 % 4],
-        >(SwitchConfig::InterTranspose {
-            slice1: 4,
-            slice0: 1,
-            time0: 2,
-        })
-        .collect::<m![Panels4, Cache % 2, Head % 32 / 16, Cache / 2 % 4], m![Head % 16]>()
-        .commit_trim::<m![Head % 16]>()
-        .commit()
+    Contramap::<
+        DmTensor<_, _, _, fresh::Switched<KvHeads, Head>, _>,
+        Routed<
+            Packets<
+                m![Panels4, Cache % 2, Head % 32 / 16, Cache / 2 % 4],
+                m![Head % 16],
+                m![Head % 16],
+                m![Panels4, Cache % 2, Head / 16],
+                m![Head % 16],
+            >,
+        >,
+    >::new()
+    .forward(
+        &mut *device,
+        (
+            keys.view(),
+            SwitchConfig::InterTranspose {
+                slice1: 4,
+                slice0: 1,
+                time0: 2,
+            },
+        ),
+    )
 }
 
 fn broadcast_key_panel<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(

@@ -444,28 +444,36 @@ fn stage<
             Slices<Hidden, V>,
             m![{ Count }, { Layout<Rows>::Lanes }, Hidden % ({ C<Hidden> })],
         > = DmTensor::new();
-        device
-            .sub
-            .begin(input)
-            .fetch::<m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ Feature<Hidden> }) / 16
-            ], m![Hidden % 16]>()
-            .switch::<Slices<Hidden, V>, m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ Feature<Hidden> }) / 16,
-                Hidden % ({ C<Hidden> }) / ({ Feature<Hidden> })
-            ]>(SwitchConfig::CustomBroadcast { ring_size: 256 })
-            .collect::<m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ Feature<Hidden> }) / 16,
-                Hidden % ({ C<Hidden> }) / ({ Feature<Hidden> })
-            ], m![Hidden % 16]>()
-            .commit_trim::<m![Hidden % 16]>()
-            .commit_view(staged.view_mut());
+        Contramap::<
+            DmTensor<_, _, _, Slices<Hidden, V>, m![1]>,
+            Routed<
+                Packets<
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { Count },
+                        Hidden % ({ Feature<Hidden> }) / 16,
+                        Hidden % ({ C<Hidden> }) / ({ Feature<Hidden> })
+                    ],
+                    m![Hidden % 16],
+                    m![Hidden % 16],
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { Count },
+                        Hidden % ({ Feature<Hidden> }) / 16
+                    ],
+                    m![Hidden % 16],
+                >,
+                Sub,
+            >,
+        >::new()
+        .forward(
+            &mut *device,
+            (
+                input,
+                SwitchConfig::CustomBroadcast { ring_size: 256 },
+                staged.view_mut(),
+            ),
+        );
         Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, staged.view())
     } else {
         // Both physical clusters already hold every row; only the logical cluster axis changes.

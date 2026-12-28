@@ -289,20 +289,30 @@ impl<KvHeads: AxisName, Head: AxisName, V: M, O: M>
             ValueStage<KvHeads>,
             m![Cache % 2, Head],
         > = values.to_dm(&mut context.tdma);
-        context
-            .main
-            .begin(values.view())
-            .fetch::<m![Cache % 2, Head / 16], m![Head % 16]>()
-            .switch::<ValueSlice<KvHeads, Head>, m![Cache % 2, Cache % 16 / 2]>(
+        Contramap::<
+            DmTensor<_, _, _, ValueSlice<KvHeads, Head>, m![1]>,
+            Routed<
+                Packets<
+                    m![Cache % 2, Cache % 16 / 2],
+                    m![Head % 16],
+                    m![Head % 16],
+                    m![Cache % 2, Head / 16],
+                    m![Head % 16],
+                >,
+            >,
+        >::new()
+        .forward(
+            &mut *context,
+            (
+                values.view(),
                 SwitchConfig::InterTranspose {
                     slice1: 8,
                     slice0: 8,
                     time0: 1,
                 },
-            )
-            .collect::<m![Cache % 2, Cache % 16 / 2], m![Head % 16]>()
-            .commit_trim::<m![Head % 16]>()
-            .commit_view(output);
+                output,
+            ),
+        );
     }
 }
 

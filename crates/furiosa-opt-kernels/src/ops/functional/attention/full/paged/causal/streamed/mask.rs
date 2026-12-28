@@ -1,7 +1,7 @@
 //! Which keys a query sees, as tags the vector engine reads.
 
 use crate::ops::primitives::method::Main;
-use crate::ops::primitives::{Map, ZipWith};
+use crate::ops::primitives::{Contramap, Map, Routed, ZipWith};
 use std::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -24,18 +24,30 @@ impl<Chips: M + 'static, KvHeads: AxisName>
         device: &mut Device,
         (spaced, positions): (&Spaced<Chips, KvHeads>, &mut Positions<Chips, KvHeads>),
     ) -> Self::Output {
-        device
-            .main
-            .begin(spaced.view())
-            .fetch::<m![1], m![{ K<KvHeads> } % 4]>()
-            .switch::<Slices<KvHeads>, m![{ K<KvHeads> } / 4]>(SwitchConfig::Broadcast01 {
-                slice1: HeadSlices::<KvHeads>::SIZE,
-                slice0: 1,
-                time0: 1,
-            })
-            .collect::<m![{ K<KvHeads> } / 4], m![{ K<KvHeads> } % 4 # 8]>()
-            .commit_trim::<m![{ K<KvHeads> } % 4]>()
-            .commit_view(positions.view_mut());
+        Contramap::<
+            DmTensor<_, _, _, Slices<KvHeads>, m![1]>,
+            Routed<
+                Packets<
+                    m![{ K<KvHeads> } / 4],
+                    m![{ K<KvHeads> } % 4 # 8],
+                    m![{ K<KvHeads> } % 4],
+                    m![1],
+                    m![{ K<KvHeads> } % 4],
+                >,
+            >,
+        >::new()
+        .forward(
+            &mut *device,
+            (
+                spaced.view(),
+                SwitchConfig::Broadcast01 {
+                    slice1: HeadSlices::<KvHeads>::SIZE,
+                    slice0: 1,
+                    time0: 1,
+                },
+                positions.view_mut(),
+            ),
+        );
     }
 }
 /// Writes the plane under which every key of a span is visible.

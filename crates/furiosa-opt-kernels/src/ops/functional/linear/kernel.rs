@@ -1,4 +1,5 @@
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::Routed;
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::mapping;
 use core::borrow::Borrow;
@@ -434,42 +435,65 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M, B: AxisName> Module<(usi
                 >()
                 .to_trf(),
 
-            Self::Ring(input) => device
-                .sub
-                .begin(input.view().tile::<m![Rows / B], 1, m![
-                    1, Rows / B = 1 # (Rows / B), Rows % B, In % 16
-                ]>(at))
-                .fetch::<m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }], m![In % 16]>()
-                .switch::<ProjectionSlices<In, Out>, m![
-                    { Layout<Rows>::Lanes },
-                    { Count<Rows, B> },
-                    { Chunked<In, Out> } / 16
-                ]>(SwitchConfig::CustomBroadcast { ring_size: 256 })
-                .collect::<
-                    m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }, { Chunked<In, Out> } / 16],
-                    m![In % 16],
-                >()
-                .to_trf(),
+            Self::Ring(input) => Contramap::<
+                TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>,
+                Routed<
+                    Packets<
+                        m![
+                            { Layout<Rows>::Lanes },
+                            { Count<Rows, B> },
+                            { Chunked<In, Out> } / 16
+                        ],
+                        m![In % 16],
+                        m![In % 16],
+                        m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }],
+                        m![In % 16],
+                    >,
+                    Sub,
+                >,
+            >::new().forward(
+                &mut *device,
+                (
+                    input.view().tile::<
+                        m![Rows / B],
+                        1,
+                        m![ 1, Rows / B = 1 # (Rows / B), Rows % B, In % 16 ],
+                    >(at),
+                    SwitchConfig::CustomBroadcast { ring_size: 256 },
+                ),
+            ),
 
-            Self::Chunk(input) => device
-                .sub
-                .begin(input.view().tile::<m![Rows / B], 1, m![
-                    1, Rows / B = 1 # (Rows / B), Rows % B, { Chunked<In, Out> }
-                ]>(at))
-                .fetch::<
-                    m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }, { Chunked<In, Out> } / 16],
-                    m![In % 16],
-                >()
-                .switch::<ProjectionSlices<In, Out>, m![
-                    { Layout<Rows>::Lanes },
-                    { Count<Rows, B> },
-                    { Chunked<In, Out> } / 16
-                ]>(SwitchConfig::CustomBroadcast { ring_size: 256 })
-                .collect::<
-                    m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }, { Chunked<In, Out> } / 16],
-                    m![In % 16],
-                >()
-                .to_trf(),
+            Self::Chunk(input) => Contramap::<
+                TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>,
+                Routed<
+                    Packets<
+                        m![
+                            { Layout<Rows>::Lanes },
+                            { Count<Rows, B> },
+                            { Chunked<In, Out> } / 16
+                        ],
+                        m![In % 16],
+                        m![In % 16],
+                        m![
+                            { Layout<Rows>::Lanes },
+                            { Count<Rows, B> },
+                            { Chunked<In, Out> } / 16
+                        ],
+                        m![In % 16],
+                    >,
+                    Sub,
+                >,
+            >::new().forward(
+                &mut *device,
+                (
+                    input.view().tile::<
+                        m![Rows / B],
+                        1,
+                        m![ 1, Rows / B = 1 # (Rows / B), Rows % B, { Chunked<In, Out> } ],
+                    >(at),
+                    SwitchConfig::CustomBroadcast { ring_size: 256 },
+                ),
+            ),
         }
     }
 }

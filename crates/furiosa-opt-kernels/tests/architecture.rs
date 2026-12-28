@@ -107,9 +107,7 @@ const OPERATORS: &[&str] = &[
 /// Files that still run their own passes, and name no operator.
 const PASSES: &[&str] = &[
     "src/ops/functional/activation/swiglu/spans/fp8/contract.rs",
-    "src/ops/functional/attention/full/paged/causal/streamed/mask.rs",
     "src/ops/functional/attention/producer/key_value.rs",
-    "src/ops/functional/attention/producer/leaves.rs",
     "src/ops/functional/attention/producer/mod.rs",
     "src/ops/functional/convolution/output.rs",
     "src/ops/functional/convolution/transpose.rs",

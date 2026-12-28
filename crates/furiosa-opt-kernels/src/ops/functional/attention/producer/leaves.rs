@@ -12,6 +12,7 @@ use crate::ops::functional::attention::{Split, split};
 use crate::ops::functional::linear::{self, Affine};
 use crate::ops::functional::normalization::Spread;
 use crate::ops::functional::rotary::{Rotary, Rotation};
+use crate::ops::primitives::Routed;
 use crate::tensor::axis::{self, Lanes, Single};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Hbm;
@@ -262,16 +263,17 @@ impl<KvHeads: AxisName, Head: AxisName, R: AxisName>
             &Rotation<Head, Chip, R>,
         ),
     ) -> Self::Output {
-        let whole: QueryRotated<KvHeads, Head, R> = device
-            .main
-            .begin(query.value().view())
-            .fetch::<m![R], m![Head % 8]>()
-            .switch::<m![KvHeads % 4, Groups, 1 # 16], m![R, Head / 8]>(
+        let whole: QueryRotated<KvHeads, Head, R> = Contramap::<
+            DmTensor<_, _, _, m![KvHeads % 4, Groups, 1 # 16], _>,
+            Routed<Packets<m![R, Head / 8], m![Head % 8 # 16], m![Head % 8], m![R], m![Head % 8]>>,
+        >::new()
+        .forward(
+            &mut *device,
+            (
+                query.value().view(),
                 SwitchConfig::CustomBroadcast { ring_size: 16 },
-            )
-            .collect::<m![R, Head / 8], m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit();
+            ),
+        );
         let mut queries = DmTensor::new();
         rotate::<Head, R, _, _, _>(device, &whole, rotation.low.view(), rotation.high.view())
             .view()
@@ -290,14 +292,15 @@ fn gathered<KvHeads: AxisName, Head: AxisName, R: AxisName>(
     device: &mut Device,
     input: &Key<KvHeads, Head, R>,
 ) -> KeyRotated<KvHeads, Head, R> {
-    device
-        .main
-        .begin(input.view())
-        .fetch::<m![R], m![Head % 4]>()
-        .switch::<m![KvHeads, 1 # 32], m![R, Head / 4]>(SwitchConfig::CustomBroadcast {
-            ring_size: 32,
-        })
-        .collect::<m![R, Head / 4], m![Head % 4 # 16]>()
-        .commit_trim::<m![Head % 4]>()
-        .commit()
+    Contramap::<
+        DmTensor<_, _, _, m![KvHeads, 1 # 32], _>,
+        Routed<Packets<m![R, Head / 4], m![Head % 4 # 16], m![Head % 4], m![R], m![Head % 4]>>,
+    >::new()
+    .forward(
+        &mut *device,
+        (
+            input.view(),
+            SwitchConfig::CustomBroadcast { ring_size: 32 },
+        ),
+    )
 }

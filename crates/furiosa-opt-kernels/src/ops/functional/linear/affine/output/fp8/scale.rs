@@ -2,6 +2,7 @@ use super::*;
 use crate::Module;
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::{Packets, Routed};
 
 /// The row scales, gathered into the slices that rescale the partial sums.
 pub(super) struct Gather<P>(pub(super) PhantomData<P>);
@@ -29,23 +30,32 @@ impl<
                 m![Capacity % (Capacity / 4)]>()
         };
         let mut gathered = Scales::<Hidden, QWidth, Capacity, D>::new();
-        context
-            .main
-            .begin(quarters)
-            .fetch::<m![Capacity % (Capacity / 4) / ({ P })], m![Capacity % ({ P })]>()
-            .switch::<m![Hidden / 16], m![
-                Capacity % (Capacity / 4) / ({ P }),
-                Capacity / (Capacity / 4)
-            ]>(SwitchConfig::Broadcast1 {
-                slice1: 4,
-                slice0: 16,
-            })
-            .collect::<m![
-                Capacity % (Capacity / 4) / ({ P }),
-                Capacity / (Capacity / 4)
-            ], m![Capacity % ({ P })]>()
-            .commit_trim::<m![Capacity % ({ P })]>()
-            .commit_view(gathered.view_mut());
+        Contramap::<
+            DmTensor<_, _, _, m![Hidden / 16], m![1]>,
+            Routed<
+                Packets<
+                    m![
+                        Capacity % (Capacity / 4) / ({ P }),
+                        Capacity / (Capacity / 4)
+                    ],
+                    m![Capacity % ({ P })],
+                    m![Capacity % ({ P })],
+                    m![Capacity % (Capacity / 4) / ({ P })],
+                    m![Capacity % ({ P })],
+                >,
+            >,
+        >::new()
+        .forward(
+            &mut *context,
+            (
+                quarters,
+                SwitchConfig::Broadcast1 {
+                    slice1: 4,
+                    slice0: 16,
+                },
+                gathered.view_mut(),
+            ),
+        );
         gathered
     }
 }
