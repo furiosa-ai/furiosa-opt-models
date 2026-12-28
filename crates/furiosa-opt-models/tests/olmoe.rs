@@ -4,7 +4,7 @@
 
 mod common;
 
-use furiosa_opt_models::{Dtype, Error, Tensor};
+use furiosa_opt_models::{Dtype, Error, Tensor, host};
 
 use common::{Published, size};
 

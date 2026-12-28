@@ -2,7 +2,7 @@
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, device, host};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, host};
 use furiosa_opt_std::prelude::Topology;
 use std::process::{Command, Stdio};
 

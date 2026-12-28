@@ -158,6 +158,7 @@ pub(crate) trait Transfer {
 }
 
 /// Stage 1: parses `source` strictly into `T`, copying no weight bytes and using no device.
+#[cfg(test)]
 pub(crate) fn load<T: Load>(source: View<'_>) -> Result<T, Error> {
     Loader::new(source).strict(T::load)
 }

@@ -95,15 +95,6 @@ impl Spectrum {
         })
     }
 
-    /// The positions a checkpoint declaring `trained` serves, as vLLM and SGLang derive them:
-    /// `factor` times more under linear scaling; a YaRN or Llama 3 one declares its extension.
-    pub(crate) fn context(&self, trained: NonZeroUsize) -> usize {
-        match self.kind {
-            Kind::Linear { factor } => (trained.get() as f64 * factor) as usize,
-            _ => trained.get(),
-        }
-    }
-
     /// The frequencies of a `Head`-wide head's `Rotated` coordinates, at the spectrum's
     /// amplitude.
     pub(crate) fn bind<Head: AxisName, Rotated: AxisName>(
@@ -1192,23 +1183,6 @@ mod tests {
                     .into()
             )
         );
-    }
-
-    /// A checkpoint serves `factor` times its trained context under linear scaling, as vLLM and
-    /// SGLang derive their context length, and its trained context under any other spectrum.
-    #[test]
-    fn serves_the_context_frameworks_derive() {
-        let trained = NonZeroUsize::new(8192).unwrap();
-        for (parameters, context) in [
-            (json!({"rope_type": "linear", "factor": 4.0}), 32768),
-            (json!({"rope_type": "linear", "factor": 2.5}), 20480),
-            (json!({"rope_type": "default"}), 8192),
-            (llama3(), 8192),
-            (yarn(), 8192),
-        ] {
-            let spectrum: Spectrum = parse(nested(parameters.clone(), 5e5)).unwrap();
-            assert_eq!(spectrum.context(trained), context, "{parameters}");
-        }
     }
 
     /// A spectrum binds the frequency of every pair, an unscaled one the progression of its base

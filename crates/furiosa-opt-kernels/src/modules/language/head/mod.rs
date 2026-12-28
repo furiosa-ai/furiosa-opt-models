@@ -13,7 +13,7 @@ use crate::ops::normalization::{Blocked, Spread};
 use crate::ops::reduction::{self, Argmax};
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Hbm, Memory};
-use crate::tensor::{axis::Tile, parallel::Chip};
+use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
@@ -341,8 +341,6 @@ impl<X: MaterializableScalar + FetchCast<f32>, H: AxisName, R: AxisName>
         self.0.forward(device, context);
     }
 }
-
-type RowTile<R> = Symbol<Tile<R, 16>>;
 
 #[cfg(test)]
 mod tests {

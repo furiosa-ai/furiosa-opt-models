@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Quantization, Tensor, device, host};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Quantization, Tensor, host};
 use furiosa_opt_std::prelude::*;
 
 /// The hub revision of Qwen/Qwen3-0.6B these tests read.

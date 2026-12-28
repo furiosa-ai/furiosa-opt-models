@@ -9,7 +9,7 @@ use std::time::Instant;
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, device, host};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, host};
 use furiosa_opt_std::prelude::{Device, Topology};
 
 /// The hub repository and revision of Llama-3-8B this test reads.

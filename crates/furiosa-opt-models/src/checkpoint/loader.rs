@@ -109,11 +109,6 @@ impl<'a> Loader<'a> {
         Self::join(&self.cursor.path)
     }
 
-    /// The tree path of the current position.
-    pub(crate) fn path(&self) -> String {
-        Self::join(&self.cursor.tree)
-    }
-
     /// The checkpoint name `name` beside the current name, under the same parent.
     pub(crate) fn sibling(&self, name: &str) -> String {
         match self.name().rsplit_once('.') {
