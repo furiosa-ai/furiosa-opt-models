@@ -195,6 +195,32 @@ pub(crate) type Eight<
     { Way8 },
 >;
 
+pub(crate) type InterEight<
+    'l,
+    const T: Tu,
+    Stage,
+    Chip,
+    Cluster,
+    Slice,
+    Time,
+    Packet,
+    Stashed = Fresh,
+> = Lanes<
+    'l,
+    T,
+    Stage,
+    Chip,
+    Cluster,
+    Slice,
+    Time,
+    Packet,
+    f32,
+    Stashed,
+    Standalone,
+    { stage::VeOrder::InterFirst },
+    { Way8 },
+>;
+
 /// A call on one tensor, whose stage function takes its stream alone.
 pub struct Alone;
 
