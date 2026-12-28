@@ -87,6 +87,9 @@ for path in paths:
     assert result.returncode == 0, result.stderr
 
 
+_REAL_FROM_DLPACK = engine.Tensor.from_dlpack
+
+
 class _FakeTensor:
     def __init__(self, value: torch.Tensor, *, on: object | None = None) -> None:
         self.value = value
@@ -97,7 +100,7 @@ class _FakeTensor:
 
     def to_host(self, device: object) -> engine.Tensor[engine.host.Dram]:
         assert self.on is device
-        return engine.Tensor.from_dlpack(self.value)
+        return _REAL_FROM_DLPACK(self.value)
 
 
 class _Component:

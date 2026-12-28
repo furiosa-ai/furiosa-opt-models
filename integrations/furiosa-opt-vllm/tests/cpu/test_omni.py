@@ -221,6 +221,7 @@ def test_text_encoder_refuses_media(monkeypatch: pytest.MonkeyPatch) -> None:
 
     device = object()
     rows = torch.tensor([[1.5, -2.0]], dtype=torch.bfloat16)
+    real_from_dlpack = engine.Tensor.from_dlpack
 
     class FakeTensor:
         def __init__(self, value: torch.Tensor, *, on: object | None = None) -> None:
@@ -232,7 +233,7 @@ def test_text_encoder_refuses_media(monkeypatch: pytest.MonkeyPatch) -> None:
 
         def to_host(self, target: object) -> engine.Tensor[engine.host.Dram]:
             assert self.on is target
-            return engine.Tensor.from_dlpack(self.value)
+            return real_from_dlpack(self.value)
 
     monkeypatch.setattr(engine.Tensor, "from_dlpack", staticmethod(FakeTensor))
 
@@ -316,6 +317,7 @@ def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.Monkey
     from furiosa_opt_vllm.omni.components import ModuleDiscovery, compose
 
     device = object()
+    real_from_dlpack = engine.Tensor.from_dlpack
 
     class FakeTensor:
         def __init__(self, value: torch.Tensor, *, on: object | None = None) -> None:
@@ -327,7 +329,7 @@ def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.Monkey
 
         def to_host(self, target: object) -> engine.Tensor[engine.host.Dram]:
             assert self.on is target
-            return engine.Tensor.from_dlpack(self.value)
+            return real_from_dlpack(self.value)
 
     monkeypatch.setattr(engine.Tensor, "from_dlpack", staticmethod(FakeTensor))
 

@@ -19,6 +19,8 @@ from furiosa_opt_vllm.omni import inputs as h3_inputs
 from furiosa_opt_vllm.omni import teacache
 from furiosa_opt_vllm.omni.components import TransformerAdapter
 
+_REAL_FROM_DLPACK = engine.Tensor.from_dlpack
+
 
 @final
 class FakeTensor:
@@ -37,7 +39,7 @@ class FakeTensor:
 
     def to_host(self, device: object) -> engine.Tensor[engine.host.Dram]:
         assert self.on is device
-        return engine.Tensor.from_dlpack(self.value)
+        return _REAL_FROM_DLPACK(self.value)
 
 
 @final
