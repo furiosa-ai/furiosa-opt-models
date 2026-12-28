@@ -1951,12 +1951,12 @@ mod tests {
         };
         let blocks = 256;
         let physical = |logical: usize| (logical * 17 + 7) % blocks;
-        let mut allocation = Blocks::<KvHeads, Head> {
-            tokens: (0..blocks)
-                .map(|_| HbmTensor::alloc(&mut *context))
-                .collect::<Result<_, _>>()
-                .unwrap(),
-        };
+        let mut allocation = Blocks::<KvHeads, Head>::from_buffers([HbmBuffer::alloc(
+            &mut *context,
+            blocks * Blocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
+        )
+        .unwrap()])
+        .unwrap();
         let mut data: Vec<bf16> = (0..blocks * 16 * 2 * 8 * 128)
             .map(|at| bf16::from_f32([f32::NAN, f32::INFINITY, f32::NEG_INFINITY][at % 3]))
             .collect();
