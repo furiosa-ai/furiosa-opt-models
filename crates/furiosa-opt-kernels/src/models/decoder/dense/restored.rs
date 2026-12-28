@@ -6,7 +6,7 @@ pub(super) use super::head_gains;
 use super::{
     Body, DownIn, DownPart, DownTile, GatePad, HeadsIn, HeadsPad, HiddenHalf, InterHalf, InterPart,
     InterTile, KeysIn, KeysPad, KvWidth, MlpIn, OPart, OutputIn, OutputPad, Size, slice_layer,
-    stack::{ClInter, ClO, ClQ, Groups, Hidden, Intermediate, Multiply, QWidth, layers::Kind},
+    stack::{ClInter, ClO, ClQ, Groups, Hidden, Intermediate, Multiply, QWidth, layer::Kind},
 };
 use crate::Module;
 use crate::models::decoder::{

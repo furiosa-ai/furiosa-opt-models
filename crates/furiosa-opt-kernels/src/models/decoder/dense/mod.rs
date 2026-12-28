@@ -1,4 +1,4 @@
-//! A decoder whose contractions multiply BF16 weights: the layer [`layers`] and the launch that
+//! A decoder whose contractions multiply BF16 weights: the layer [`layer`] and the launch that
 //! runs it.
 //!
 //! - Each model's module includes this one by path, so device code is compiled for that model's
@@ -26,8 +26,8 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 pub use serve::*;
 
-#[path = "layers.rs"]
-pub mod layers;
+#[path = "layer.rs"]
+pub mod layer;
 #[path = "../serve.rs"]
 pub mod serve;
 

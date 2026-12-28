@@ -63,7 +63,7 @@ const LAYERS: &[&str] = &["tensor", "ops", "modules", "models"];
 
 /// Files that still compile a decoder's layers for one size by including them by path.
 const INCLUDES: &[&str] = &[
-    "src/models/decoder/dense/layers.rs",
+    "src/models/decoder/dense/layer.rs",
     "src/models/decoder/dense/mod.rs",
     "src/models/decoder/llama/dense.rs",
     "src/models/decoder/llama/fp8.rs",
