@@ -8,8 +8,12 @@ Each concept has one owner. For API details, see the [models reference](../refer
 A serving call enters at the top and descends one layer at a time.
 Weights take the same path once, at load.
 
-![Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; Furiosa LLM, coming soon, runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](../assets/stack-light.svg#only-light)
-![Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; Furiosa LLM, coming soon, runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](../assets/stack-dark.svg#only-dark)
+| Layer | Components | Serving call | Weight load |
+| --- | --- | --- | --- |
+| Framework integrations | `furiosa-opt-vllm`, `furiosa-opt-sglang` | Schedules requests, packs device batches, samples outputs | Opens `Checkpoint`, chooses model root, allocates `Cache` |
+| Host serving | `furiosa-opt-models`, `furiosa-opt-python` | Plans batch & cache views, submits compiled device launches | Validates configs, stages & shards leaves (`Storage` → `Dram`) |
+| Device kernels | `furiosa-opt-kernels` | Runs compiled `Module<Args>` graphs on `device::Dram` | Defines typed weight trees (`Memory`, `StackedTensor`) |
+| Accelerator | RNGD (`furiosa-opt-std`) | Executes scheduled vISA kernels & PDMA transfers | Holds device HBM allocations |
 
 Dependencies point down only. No layer calls up, and each layer below works without the layers above it.
 A Rust caller can drive host serving directly, and a device kernel runs with no checkpoint at all.
