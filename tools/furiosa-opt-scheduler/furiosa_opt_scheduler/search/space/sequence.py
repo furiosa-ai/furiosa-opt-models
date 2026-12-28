@@ -188,7 +188,8 @@ class Frontier:
                     name = p.tensor.id
                     domain = labels.setdefault(name, {})
                     indices[name] = domain.setdefault(Binding(p.memory, p.space), len(domain))
-                sizes = Storage.of(list(row.outputs) if op.kind != Kind.VIEW else [])
+                copies = 1 if edge else base.buffers(row.op)
+                sizes = Storage.of(list(row.outputs) * copies if op.kind != Kind.VIEW else [])
                 fixed = Storage.of([p for p in row.inputs if p.tensor.id not in owned])
                 repeat = demand.trips if op.phase == "body" else 1
                 service = demand.services.get(row.items, ())
@@ -221,12 +222,11 @@ class Frontier:
         self.counts["models"] += 1
         while result := joint.solve(ceiling() if ceiling else 1 << 60):
             rows = tuple(g[i] for g, i in zip(groups, result.choice, strict=True))
-            pipe = replace(base, rows=rows)
-            if edges and (cycle := cycle_of(pipe)):
-                cycle.verify(result.clock)
-                self.counts["cycles"] += 1
-                pipe = replace(pipe, clock=result.clock)
+            pipe = replace(base, rows=rows, clock=result.clock if edges else None)
             if memory := pipe.memory():
+                if edges and (cycle := cycle_of(pipe)):
+                    cycle.verify(result.clock)
+                    self.counts["cycles"] += 1
                 yield Scheduled(pipe, memory)
                 if not self.policy.enumerate_bindings():
                     return
