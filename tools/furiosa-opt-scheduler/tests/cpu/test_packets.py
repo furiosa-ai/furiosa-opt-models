@@ -148,3 +148,27 @@ def test_interleaved_fetch() -> None:
     assert isinstance(item, Ve)
     assert (item.run, item.packets, item.registers, item.fetch_bytes) == (7, 7, (range(21),), 224)
     assert PRICE.price(item).lower.microseconds == pytest.approx(0.16 + 98 / 2000)
+
+
+def test_interleaved_work() -> None:
+    operand = {"Symbol": {"symbol": "Operand", "size": 2}}
+    order = {"Pair": {"left": operand, "right": {"Broadcast": {"size": 8}}}}
+    shape = {"region": "Sram", "mappings": {"InSlice": {"Symbol": {"symbol": "N", "size": 64}}}}
+    fetch = dict(
+        fs_output_shape={"mappings": {"InSlice": order}},
+        sram_input_shape=shape,
+        sram_input_element_type="Bfloat16",
+        interleave_label="Operand",
+    )
+    axes = [{"Axis": {"axis": {"size": n}}} for n in (2, 64)]
+    vau = dict(
+        split_layer="Buffering",
+        input_shape=dict(shape=[["InSlice", axes]]),
+        float_cluster=[dict(op="MulF"), dict(op="AddF")],
+    )
+    op = RawTensorOp.model_validate_json(
+        json.dumps(dict(args=dict(fetch_args=fetch, ve_args=dict(vau=vau))))
+    )
+    (item,) = lower_tu(op, "zip")
+    assert isinstance(item, Ve)
+    assert (item.slice_ops, item.linear_stages, item.fetch_bytes) == (64, 2, 256)

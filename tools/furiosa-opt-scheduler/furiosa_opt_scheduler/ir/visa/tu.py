@@ -156,7 +156,11 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
             factors = (to_factors(order, order.axis_sizes()) or ()) if order else ()
             access = mapping.get(VisaAxisLevel.ACCESS)
             if fsrc.interleave_label and va.vau and va.vau.split_layer == "Buffering":
-                packets = (shape.elements()[1] + 7) // 8
+                elements = shape.elements()[1]
+                packets = (elements + 7) // 8
+                operands = prod(f.extent for f in factors if f.axis == fsrc.interleave_label)
+                if v_sl == elements * operands:
+                    v_tot, v_sl = v_tot // operands, elements
                 run = next(
                     (
                         prod(x.extent for x in factors[i + 1 :])
