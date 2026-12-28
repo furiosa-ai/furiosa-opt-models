@@ -70,7 +70,7 @@ class Views:
     layouts: dict[int, Layout] = field(default_factory=dict)
 
     def record(self, op: RawTensorOp, roots: Roots) -> Indirect | None:
-        args, out = op.args, op.output_var()
+        args, out = op.args, op.output_id()
         shape = op.output_shape or args.output_shape
         if out is not None and shape is not None and shape.region == "Dram":
             layout = Layout.of(shape, args.row_stride)

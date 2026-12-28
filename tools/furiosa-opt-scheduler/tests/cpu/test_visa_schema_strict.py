@@ -245,11 +245,11 @@ def test_dma_engine() -> None:
             "output": {"var": 7, "shape": dram_shape(64), "element_type": "BFloat16"},
         }
     )
-    assert buf_select.output_var() == 7
+    assert buf_select.output_id() == 7
     assert vl.lower_op(vs.VisaOpKind.BUFFER_SELECT, buf_select, "op:6", chips=1).items == ()
 
     buf_write = vs.RawTensorOp.model_validate({"table": 7, "update": 8, "result": 9})
-    assert buf_write.output_var() == 9
+    assert buf_write.output_id() == 9
     assert vl.lower_op(vs.VisaOpKind.BUFFER_WRITE, buf_write, "op:7", chips=1).items == ()
 
 

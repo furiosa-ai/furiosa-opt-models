@@ -160,7 +160,7 @@ class Parser:
             op = op.model_copy(update={"args": args})
         if isinstance(items := lower_op_strict(tag, op, cmd.origin, self.chips), Err):
             return items
-        out = op.output_var()
+        out = op.output_id()
         if tag in VIEW_OPS:
             source = op.candidates.tensors() if op.candidates is not None else (op.input, op.table)
             if out is None or not (roots := rooted(self.roots, source)):

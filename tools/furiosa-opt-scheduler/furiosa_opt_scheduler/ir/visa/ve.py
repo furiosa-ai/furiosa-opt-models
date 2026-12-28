@@ -205,7 +205,7 @@ class RawOutputSpec(InputModel):
     write_view: RawWriteView | None = Field(default=None, alias="WriteView")
     var: int | None = None
 
-    def output_var(self) -> int | None:
+    def output_id(self) -> int | None:
         if isinstance(self.fresh, int):
             return self.fresh
         if self.fresh is not None:

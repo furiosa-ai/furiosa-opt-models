@@ -169,7 +169,7 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
         and op.write_view_target() is None
         and (alloc := output_allocation(op, origin)) is not None
     ):
-        out_v = op.output_var()
+        out_v = op.output_id()
         defined = DefinedAlloc(out_v, alloc) if out_v is not None else None
         return LoweredOp(items, alloc, defined, ax_sizes, scratch)
     return LoweredOp(items, axes=ax_sizes, scratch=scratch)

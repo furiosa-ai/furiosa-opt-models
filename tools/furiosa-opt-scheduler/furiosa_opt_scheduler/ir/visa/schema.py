@@ -176,9 +176,9 @@ class RawTensorOp(InputModel):
     output: int | RawOutputSpec | None = None
     result: int | RawOutputSpec | None = None
 
-    def output_var(self) -> int | None:
+    def output_id(self) -> int | None:
         out = self.output if self.output is not None else self.result
-        return out if isinstance(out, int) else (out.output_var() if out is not None else None)
+        return out if isinstance(out, int) else (out.output_id() if out is not None else None)
 
     def write_view_target(self) -> int | None:
         out = self.output if self.output is not None else self.result
