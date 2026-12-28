@@ -125,23 +125,8 @@ class Joint:
         self.bound = 1 << 61
 
     def exclude(self, result: Solution) -> bool:
-        """Cut one periodic order, ignoring free literals for nonconflicting alternatives."""
-        choice, clock, _ = result
-        picked = {t.name: t.alternatives[j] for t, j in zip(self.tasks, choice, strict=True)}
-        literals = [p.negated() for p in self.master.decision_lits(choice)]
-        starts = {n: p.start(clock.ii) for n, p in clock.positions.items()}
-        for (a, b, k), order in self.orders.items():
-            if not picked[a].locks & picked[b].locks:
-                continue
-            gap = (starts[a] - starts[b]) // clock.ii
-            if k == gap:
-                literals.append(order)
-            elif k == gap + 1:
-                literals.append(order.negated())
-        if not literals:
-            return False
-        self.master.model.add_bool_or(literals)
-        return True
+        """Visit one clock per binding, not every replay-distinct issue order."""
+        return self.master.add_nogood(result.choice)
 
     def solve(self, ceiling: int = 1 << 60) -> Solution | None:
         model = self.master.model
@@ -163,12 +148,14 @@ class Joint:
             lower = solver.value(self.cost)
             fixed = model.clone()
             fixed.add(self.cost == lower)
-            fixed.clear_objective()
+            fixed.add(self.ii == solver.value(self.ii))
+            fixed.minimize(sum(self.starts.values()))
             for lit in self.master.decision_lits(choice):
                 fixed.add(lit == 1)
             tie = configure_solver(1, float("inf"))
-            if tie.solve(fixed) == cp.OPTIMAL:
-                solver = tie
+            if tie.solve(fixed) != cp.OPTIMAL:
+                raise Unresolved("joint issue delay")
+            solver = tie
         picked = {t.name: t.alternatives[j] for t, j in zip(self.tasks, choice, strict=True)}
         times = {n: solver.value(s) * TICK for n, s in self.starts.items()}
         period = solver.value(self.ii) * TICK

@@ -152,16 +152,20 @@ def test_clique_consumer() -> None:
     assert joint.solve(5600) is None
 
 
-def test_alternate_clock() -> None:
-    """A rejected issue order leaves the reverse order of the same binding feasible."""
-    tasks = [Task(n, [Alternative(500, 1, {})], {}) for n in ("a", "b")]
+def test_canonical_clock() -> None:
+    """Tied launches issue the short job first and visit each binding once."""
+    tasks = [
+        Task("a", [Alternative(1000, 1, {"x": i}) for i in range(2)], {}),
+        Task("b", [Alternative(500, 1, {})], {}),
+    ]
     joint = Joint(tasks, (), launch=Launch(2))
     first = joint.solve()
     assert first and joint.exclude(first)
-    second = joint.solve(2001)
-    assert second and second.choice == first.choice
-    assert second.clock.positions["a"] == first.clock.positions["b"]
-    assert joint.exclude(second) and joint.solve(2001) is None
+    second = joint.solve(3001)
+    assert second and second.choice != first.choice
+    for result in (first, second):
+        assert result.clock.positions["b"].start(result.clock.ii) == 0
+    assert joint.exclude(second) and joint.solve() is None
 
 
 def test_joint_period() -> None:

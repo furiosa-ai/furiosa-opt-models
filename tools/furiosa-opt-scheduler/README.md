@@ -14,7 +14,9 @@ defines the wire fields. The output `plan` can be submitted again to price the f
 
 The certificate covers the generated finite domain, not arbitrary kernels or silicon time.
 Only `price` accepts a compiler dump. `solve` requires a logical plan.
-Verification replays every assignment, so the cost grows as the product of the domain sizes.
+For a logical graph, verification checks the selected plan against the graph and replays its cost.
+Search uses a canonical clock per binding. Other issue orders at the same period can replay faster.
+For a plan with undecided slots, verification replays the generated assignments.
 The objective is the fluid midpoint rounded to picoseconds. Rate uncertainty is separate.
 The array floor assumes the selected output sharding and full utilization, not a feasible schedule.
 For a dump with named branches, supply `--arm` bits in declaration order.
