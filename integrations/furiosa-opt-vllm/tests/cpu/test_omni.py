@@ -26,7 +26,8 @@ def remote_checkpoint(
     repository = tmp_path / "repository"
     snapshot = tmp_path / "hub" / "snapshots" / REVISION
     files = {
-        "model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
+        "model_index.json": json.dumps({"_class_name": "MiniMaxH3ModularPipeline"}),
+        "modular_model_index.json": json.dumps({"_class_name": "MiniMaxH3ModularPipeline"}),
         "FL2VA/model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
         "Ref2VA/model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
         "FL2VA/transformer/model.safetensors.index.json": json.dumps(
@@ -168,10 +169,12 @@ def moving_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
     snapshots = {commit: tmp_path / "snapshots" / commit for commit in ("a" * 40, "b" * 40)}
     for snapshot in snapshots.values():
         (snapshot / "FL2VA").mkdir(parents=True)
-        for path in (snapshot, snapshot / "FL2VA"):
-            _ = (path / "model_index.json").write_text(
-                json.dumps({"_class_name": "MiniMaxH3Pipeline"})
-            )
+        for name, pipeline in {
+            "model_index.json": "MiniMaxH3ModularPipeline",
+            "modular_model_index.json": "MiniMaxH3ModularPipeline",
+            "FL2VA/model_index.json": "MiniMaxH3Pipeline",
+        }.items():
+            _ = (snapshot / name).write_text(json.dumps({"_class_name": pipeline}))
     head = "a" * 40
 
     def download(
@@ -191,6 +194,17 @@ def moving_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
 
     monkeypatch.setattr(weight_utils, "snapshot_download", download)
     return snapshots["a" * 40], snapshots["b" * 40]
+
+
+@pytest.mark.parametrize("selected", ["", "FL2VA"], ids=["repository", "partition"])
+def test_selects_the_partition_of_a_local_snapshot(
+    moving_checkpoint: tuple[Path, Path], selected: str
+) -> None:
+    snapshot, _ = moving_checkpoint
+    config = OmniDiffusionConfig(
+        model=str(snapshot / selected), model_class_name="MiniMaxH3Pipeline", task_type="t2va"
+    )
+    assert directory(config) == snapshot / "FL2VA"
 
 
 @pytest.mark.parametrize("revision", [None, "main", "release", "a" * 40])
@@ -275,9 +289,6 @@ def test_framework_uses_the_preflight_snapshot(
     revision: str | None,
 ) -> None:
     from torch import nn
-    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
-        resolve_minimax_h3_diffusion_model_path,
-    )
 
     from furiosa_opt_vllm.diffusion import adapter
 
@@ -291,13 +302,7 @@ def test_framework_uses_the_preflight_snapshot(
 
     def initialize(resolved: OmniDiffusionConfig) -> nn.Module:
         assert resolved.model is not None
-        loaded.append(
-            Path(
-                resolve_minimax_h3_diffusion_model_path(
-                    resolved.model, resolved.revision, resolved.task_type
-                )
-            )
-        )
+        loaded.append(Path(resolved.model))
         return nn.Identity()
 
     monkeypatch.setattr(adapter, "initialize_model", initialize)

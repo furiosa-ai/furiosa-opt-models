@@ -80,39 +80,15 @@ def normalize_and_validate_options(od_config: OmniDiffusionConfig) -> None:
 def directory(od_config: OmniDiffusionConfig) -> Path:
     """Resolve the framework's pipeline path using only remote JSON metadata.
 
-    Run path resolvers against the local snapshot so they select the same partition without
-    fetching component weights themselves. Nested configs and sidecars retain their paths.
+    An H3 repository holds one pipeline a partition, which the task selects as the framework does.
     """
-    from vllm.utils.import_utils import resolve_obj_by_qualname
-    from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
-    from vllm_omni.config.stage_config import PipelineConfig, StageExecutionType
-    from vllm_omni.diffusion.registry import DiffusionModelRegistry
     from vllm_omni.model_executor.model_loader.weight_utils import (
         download_weights_from_hf_specific,
     )
+    from vllm_omni.model_executor.models.minimax_h3.checkpoint import resolve_minimax_h3_partition
 
     if od_config.model is None:
         raise ValueError("a pipeline checkpoint is required")
-    classes = DiffusionModelRegistry.models
-    served = classes.get(od_config.model_class_name or "")
-    resolvers = {
-        stage.model_path_resolver
-        for pipeline in OMNI_PIPELINES.values()
-        if isinstance(pipeline, PipelineConfig)
-        for stage in pipeline.stages
-        if stage.execution_type == StageExecutionType.DIFFUSION
-        and served is not None
-        and classes.get(stage.model_arch or "") == served
-        and stage.model_path_resolver is not None
-    }
-    resolve: Callable[[str, str | None, str | None], str] | None = None
-    match sorted(resolvers):
-        case []:
-            pass
-        case [qualname]:
-            resolve = resolve_obj_by_qualname(qualname)
-        case several:
-            raise ValueError(f"{od_config.model_class_name}: several path resolvers {several}")
     path = Path(od_config.model)
     if not path.is_dir():
         path = Path(
@@ -126,11 +102,13 @@ def directory(od_config: OmniDiffusionConfig) -> Path:
                 require_all=True,
             )
         )
-    return (
-        Path(resolve(str(path), od_config.revision, od_config.task_type))
-        if resolve is not None
-        else path
-    )
+    if od_config.model_class_name != "MiniMaxH3Pipeline":
+        return path
+    # The framework's path resolver keeps the root, which also holds a modular pipeline.
+    partitions = {"fl2va": "FL2VA", "ref2va": "Ref2VA"}
+    selected = resolve_minimax_h3_partition(str(path), od_config.task_type, auto_partition="fl2va")
+    root = path.parent if path.name in partitions.values() else path
+    return root / partitions[selected]
 
 
 def fetch(od_config: OmniDiffusionConfig, path: Path) -> None:
