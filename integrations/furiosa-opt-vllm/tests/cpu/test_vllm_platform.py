@@ -36,9 +36,10 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import offload
-from furiosa_opt_vllm.additional import Placement, Section
-from furiosa_opt_vllm.admission import Draft, Method, Refused, encoder_options, quantization
+from furiosa_opt_vllm import Refused, checkpoint
+from furiosa_opt_vllm.decoder import offload
+from furiosa_opt_vllm.decoder.admit import Draft, Method, Placement, Section, quantization
+from furiosa_opt_vllm.encoder import admit as encoder
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
 # Every speculative method vLLM names.
@@ -111,7 +112,7 @@ def test_refuses_tensor_parallel_encoder_only() -> None:
     """The encoder-only loader uses rank 0's chip and refuses tensor parallelism it cannot honor."""
     config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=2))
     with pytest.raises(Refused) as error:
-        encoder_options(config)
+        encoder.options(config)
     assert error.value.option == "tensor_parallel_size"
 
 
@@ -725,7 +726,6 @@ def test_refuses_an_unquantizable_checkpoint_before_its_download(
 ) -> None:
     """A Hub checkpoint whose size the engine does not quantize is refused from its config alone,
     before the plugin downloads any weight."""
-    from furiosa_opt_vllm import checkpoint
 
     def download(model: str, *_: object) -> str:
         raise AssertionError(f"{model} downloaded for a refused quantization")

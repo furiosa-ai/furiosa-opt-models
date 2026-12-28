@@ -15,8 +15,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_schedule
 from typing_extensions import override
 
-from furiosa_opt_sglang import embedding, generation
-from furiosa_opt_sglang.runner import Runner
+from furiosa_opt_sglang.decoder.runner import Causal, Pooling, Runner
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import (
@@ -32,7 +31,8 @@ class Worker(TpModelWorker):
 
     @override
     def _init_model_runner(self) -> None:
-        self._model_runner: ModelRunner = Runner(
+        kind = Causal if self.model_config.is_generation else Pooling
+        self._model_runner: ModelRunner = kind(
             model_config=self.model_config,
             # SGLang's runtime schedule bag leaves its fields untyped.
             mem_fraction_static=cast("float", get_schedule().mem_fraction_static),
@@ -47,9 +47,10 @@ class Worker(TpModelWorker):
         self, batch: ScheduleBatch
     ) -> tuple[EmbeddingPoolerOutput | SparseEmbeddingOutput, bool]:
         runner = self.runner
+        assert isinstance(runner, Pooling), "SGLang embeds with its embedding models only"
         # SGLang's forward batch of the request, keeping normalized hidden rows.
         prepared = ForwardBatch.init_new(batch, runner, return_hidden_states_before_norm=False)
-        return embedding.pool(runner, runner.model.loaded, batch, prepared), False
+        return runner.pool(batch, prepared), False
 
     @override
     def forward_batch_generation(
@@ -75,7 +76,8 @@ class Worker(TpModelWorker):
         ):
             raise ValueError("furiosa-opt-sglang requires ordinary scheduled generation")
         runner = self.runner
-        return generation.issue(runner, runner.model.loaded, batch, overlap=self.enable_overlap)
+        assert isinstance(runner, Causal), "SGLang generates with its generation models only"
+        return runner.issue(batch, overlap=self.enable_overlap)
 
     @property
     def runner(self) -> Runner:

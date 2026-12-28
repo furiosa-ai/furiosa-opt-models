@@ -18,10 +18,7 @@ if TYPE_CHECKING:
 
     import torch
 
-    from furiosa_opt_sglang.cache import Cache, Pages
-    from furiosa_opt_sglang.decoder import Decoder
-    from furiosa_opt_sglang.paging import Limits
-    from furiosa_opt_sglang.runner import Runner
+    from furiosa_opt_sglang.decoder.cache import Cache
 
 SCRATCH: Final = 1 << 30
 
@@ -44,26 +41,20 @@ class Recorder:
 
 
 def register() -> None:
-    from furiosa_opt_sglang import offload, paging
+    from furiosa_opt_sglang.decoder import offload
 
     log = Path(__file__).with_name("allocations.jsonl")
     # Host page -> the transfers of the copies into it since it was last allocated.
     written: dict[int, list[engine.Submitted]] = {}
-    # The device of each token pool lent, which its host tier's scratch copies run on.
-    devices: list[engine.Device] = []
     scratch: list[tuple[engine.Tensor[engine.device.Dram], engine.Tensor[engine.host.Dram]]] = []
-    host, tokens = offload.Host, paging.tokens
+    host = offload.Host
     init, alloc, backup = host.__init__, host.alloc, host.backup_from_device_all_layer
-
-    def lend(runner: Runner, limits: Limits, decoder: Decoder, pages: Pages) -> Cache:
-        devices.append(decoder.device)
-        return tokens(runner, limits, decoder, pages)
 
     def initialize(
         self: offload.Host, cache: Cache, ratio: float, size: int, page_size: int
     ) -> None:
         init(self, cache, ratio, size, page_size)
-        source = engine.Tensor.empty([SCRATCH], "uint8", device=devices[-1])
+        source = engine.Tensor.empty([SCRATCH], "uint8", device=cache.accelerator)
         scratch.append((source, engine.Tensor.empty([SCRATCH * cache.pages.chips], "uint8")))
 
     def watched(
@@ -105,7 +96,6 @@ def register() -> None:
                 print(json.dumps(allocation), file=lines)
         return indices
 
-    paging.tokens = lend
     host.__init__ = initialize
     host.alloc = allocate
     host.backup_from_device_all_layer = watched

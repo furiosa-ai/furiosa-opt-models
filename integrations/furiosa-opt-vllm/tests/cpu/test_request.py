@@ -12,18 +12,16 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
-from furiosa_opt_vllm.generation import draw, record, report
-from furiosa_opt_vllm.generation.sequence import prompt_prefix
-from furiosa_opt_vllm.request import update
-from furiosa_opt_vllm.runner import Runner
-from furiosa_opt_vllm.selection import Sampling
+from furiosa_opt_vllm.decoder.runner import Causal
+from furiosa_opt_vllm.decoder.sampling import Sampling
+from furiosa_opt_vllm.decoder.step import prompt_prefix, update
 
 
 @pytest.fixture
-def runner(served: Path) -> Runner:
+def runner(served: Path) -> Causal:
     """A runner of a served checkpoint's configuration with the selection and batch that loading
     and cache initialization, which the tests stand in for, bind."""
-    runner = Runner(
+    runner = Causal(
         EngineArgs(
             model=str(served), dtype="bfloat16", skip_tokenizer_init=True
         ).create_engine_config()
@@ -43,7 +41,7 @@ def runner(served: Path) -> Runner:
 
 
 def schedule(
-    runner: Runner,
+    runner: Causal,
     new: Mapping[str, list[int]],
     cached: Mapping[str, int],
     drafts: Mapping[str, list[int]],
@@ -90,7 +88,7 @@ def schedule(
     )
 
 
-def test_refills_emptied_batch(runner: Runner) -> None:
+def test_refills_emptied_batch(runner: Causal) -> None:
     """Finished requests leave an empty batch ready to admit a new request."""
     update(runner, schedule(runner, {"old": [1, 2]}, {}, {}))
     update(runner, replace(schedule(runner, {}, {}, {}), finished_req_ids={"old"}))
@@ -101,7 +99,7 @@ def test_refills_emptied_batch(runner: Runner) -> None:
     assert set(runner.requests) == {"new"}
 
 
-def test_keeps_tokens(runner: Runner) -> None:
+def test_keeps_tokens(runner: Causal) -> None:
     """Known request tokens survive rejection, row movement, rollback and batch reentry."""
     update(runner, schedule(runner, {"b": [4, 5], "a": [1, 2, 3]}, {}, {}))
     runner.extend(runner.requests["b"], [7])
@@ -161,7 +159,7 @@ def resent(
 
 
 @pytest.mark.parametrize("later", [True, False], ids=["later", "next-step"])
-def test_keeps_resent(runner: Runner, later: bool) -> None:
+def test_keeps_resent(runner: Causal, later: bool) -> None:
     """Resent requests retain scheduler-confirmed tokens and discard dropped outputs."""
     update(runner, schedule(runner, {"a": [1, 2]}, {}, {}))
     runner.extend(runner.requests["a"], [7, 9])
@@ -241,7 +239,7 @@ def test_retires_draft_prefix_when_vllm_replaces_blocks(
 
     request = RequestState()
     runner = cast(
-        Runner,
+        Causal,
         cast(
             object,
             SimpleNamespace(
@@ -285,7 +283,7 @@ def test_retires_draft_prefix_when_vllm_replaces_blocks(
     assert cast(Selection, cast(object, runner.selection)).retired == expected_retired
 
 
-def test_continues_stream(runner: Runner) -> None:
+def test_continues_stream(runner: Causal) -> None:
     """A seeded request draws the same token after preemption as an equal request that ran on."""
     params = SamplingParams(temperature=1, seed=7)
 
@@ -294,7 +292,7 @@ def test_continues_stream(runner: Runner) -> None:
         stream's alone."""
         update(runner, step)
         even = {req_id: [torch.zeros(32)] for req_id in step.num_scheduled_tokens}
-        drawn, _, _ = draw(runner, even, step, None)
+        drawn, _, _ = runner.draw(even, step, None)
         return {req_id: tokens[0] for req_id, tokens in drawn.items()}
 
     first = sampled(resent({"a": ([1, 2], []), "b": ([1, 2], [])}, params))
@@ -308,22 +306,22 @@ def test_continues_stream(runner: Runner) -> None:
     assert resumed == ran_on
 
 
-def test_scores_prompt(runner: Runner) -> None:
+def test_scores_prompt(runner: Causal) -> None:
     """The first output reports requested token scores from the named prompt row onward."""
     params = SamplingParams(temperature=0, prompt_logprob_token_ids=[3, 5], prompt_logprob_start=1)
     update(runner, resent({"a": ([1, 2, 3, 4], [])}, params))
     # Each prompt row but the last scores the vocabulary differently.
     rows = torch.arange(32, dtype=torch.float32) * torch.arange(1, 4, dtype=torch.float32)[:, None]
     for position, scores in enumerate(rows):
-        record(runner, runner.requests["a"], position, scores[None])
+        runner.record(runner.requests["a"], position, scores[None])
 
-    output = report(runner, {"a": [7]}, None, None)
+    output = runner.report({"a": [7]}, None, None)
 
     expected = rows[1:].log_softmax(-1)[:, [3, 5]]
     assert torch.equal(output.prompt_token_id_logprobs_dict["a"], expected)
 
 
-def test_omits_cached(runner: Runner) -> None:
+def test_omits_cached(runner: Causal) -> None:
     """A prefix hit past the requested start omits prompt scores, as vLLM does."""
     params = SamplingParams(
         temperature=0,
@@ -335,43 +333,43 @@ def test_omits_cached(runner: Runner) -> None:
     step.scheduled_new_reqs[0].num_computed_tokens = 2
     update(runner, step)
 
-    output = report(runner, {"a": [7]}, None, None)
+    output = runner.report({"a": [7]}, None, None)
 
     assert output.prompt_token_id_logprobs_dict == {}
 
 
 @pytest.mark.parametrize("resend", [True, False], ids=["new", "cached"])
-def test_restores_draw(runner: Runner, resend: bool) -> None:
+def test_restores_draw(runner: Causal, resend: bool) -> None:
     """A scheduler rollback repeats the random draw at the dropped logical position."""
     params = SamplingParams(temperature=1, seed=7)
     step = resent({"a": ([1, 2], [])}, params)
     update(runner, step)
-    first, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
-    _ = report(runner, first, None, None)
+    first, _, _ = runner.draw({"a": [torch.zeros(32)]}, step, None)
+    _ = runner.report(first, None, None)
     step = resent({"a": ([1, 2], [])}, params) if resend else schedule(runner, {}, {"a": 0}, {})
 
     update(runner, step)
-    resumed, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
+    resumed, _, _ = runner.draw({"a": [torch.zeros(32)]}, step, None)
 
     assert resumed == first
 
 
-def test_restores_pending(runner: Runner) -> None:
+def test_restores_pending(runner: Causal) -> None:
     """Rollback repeats outstanding draws; scheduler confirmation and completion release them."""
     params = SamplingParams(temperature=1, seed=7)
     step = resent({"a": ([1, 2], [])}, params)
     update(runner, step)
     expected = []
     for _ in range(3):
-        drawn, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
-        report(runner, drawn, None, None)
+        drawn, _, _ = runner.draw({"a": [torch.zeros(32)]}, step, None)
+        runner.report(drawn, None, None)
         expected.extend(drawn["a"])
 
     update(runner, resent({"a": ([1, 2], expected[:1])}, params))
     resumed = []
     for _ in range(2):
-        drawn, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
-        report(runner, drawn, None, None)
+        drawn, _, _ = runner.draw({"a": [torch.zeros(32)]}, step, None)
+        runner.report(drawn, None, None)
         resumed.extend(drawn["a"])
     assert resumed == expected[1:]
     update(runner, schedule(runner, {}, {"a": 3}, {}))

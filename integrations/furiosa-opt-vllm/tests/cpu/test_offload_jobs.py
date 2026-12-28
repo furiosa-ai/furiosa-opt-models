@@ -6,8 +6,7 @@ from typing import TYPE_CHECKING, final
 
 import pytest
 
-from furiosa_opt_vllm import cache
-from furiosa_opt_vllm.offload import worker
+from furiosa_opt_vllm.decoder import cache, offload
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -34,9 +33,9 @@ class Copies:
         self.ended = True
 
 
-def jobs(*copies: Copies) -> worker.Jobs:
+def jobs(*copies: Copies) -> offload.Jobs:
     """Jobs 0, 1, ... each running one of `copies`, of 64 bytes."""
-    running = worker.Jobs()
+    running = offload.Jobs()
     for job_id, transfer in enumerate(copies):
         running.submit(job_id, [transfer], 64)
     return running
@@ -59,7 +58,7 @@ def test_reports_each_job_once_it_ends() -> None:
 def test_reports_job_once_every_copy_ends() -> None:
     """A job's copies end in any order, and the job ends with the last of them."""
     first, middle, last = Copies(), Copies(), Copies()
-    running = worker.Jobs()
+    running = offload.Jobs()
     running.submit(0, [first, middle, last], 192)
     last.ended = True
     assert running.finished() == []
@@ -81,7 +80,7 @@ def test_waits_only_for_named_jobs() -> None:
 def test_waits_for_each_copy_of_a_failed_job() -> None:
     """A wait that finds a failed copy waits for later copies, then raises the first failure."""
     copies = (Copies(RuntimeError("first")), Copies(), Copies(RuntimeError("third")))
-    running = worker.Jobs()
+    running = offload.Jobs()
     running.submit(0, copies, 192)
     with pytest.raises(RuntimeError, match="first"):
         running.wait({0})
@@ -97,7 +96,7 @@ def test_failed_submission_waits_for_submitted_copies() -> None:
         yield second
         raise RuntimeError("submission failed")
 
-    running = worker.Jobs()
+    running = offload.Jobs()
     with pytest.raises(RuntimeError, match="submission failed"):
         running.submit(0, submitted(), 192)
     assert (first.waited, second.waited) == (True, True)

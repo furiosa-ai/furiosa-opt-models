@@ -7,8 +7,8 @@ import pytest
 from integrations.conftest import Inventory
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
-from furiosa_opt_vllm.omni.components import construct
-from furiosa_opt_vllm.omni.pipeline import build, directory, fetch
+from furiosa_opt_vllm.diffusion.adapter import construct
+from furiosa_opt_vllm.diffusion.pipeline import build, directory, fetch
 
 REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
@@ -217,7 +217,7 @@ def test_text_encoder_refuses_media(monkeypatch: pytest.MonkeyPatch) -> None:
     from torch import nn
 
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm.omni.components import TextEncoderAdapter
+    from furiosa_opt_vllm.diffusion.adapter import TextEncoderAdapter
 
     device = object()
     rows = torch.tensor([[1.5, -2.0]], dtype=torch.bfloat16)
@@ -279,7 +279,7 @@ def test_framework_uses_the_preflight_snapshot(
         resolve_minimax_h3_diffusion_model_path,
     )
 
-    from furiosa_opt_vllm.omni import components
+    from furiosa_opt_vllm.diffusion import adapter
 
     config = OmniDiffusionConfig(
         model="test-org/checkpoint",
@@ -300,7 +300,7 @@ def test_framework_uses_the_preflight_snapshot(
         )
         return nn.Identity()
 
-    monkeypatch.setattr(components, "initialize_model", initialize)
+    monkeypatch.setattr(adapter, "initialize_model", initialize)
     _ = construct(config, directory(config), [])
     first, _ = moving_checkpoint
     assert loaded == [first / "FL2VA"]
@@ -314,7 +314,7 @@ def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.Monkey
     from torch import nn
 
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm.omni.components import ModuleDiscovery, compose
+    from furiosa_opt_vllm.diffusion.adapter import ModuleDiscovery, compose
 
     device = object()
     real_from_dlpack = engine.Tensor.from_dlpack

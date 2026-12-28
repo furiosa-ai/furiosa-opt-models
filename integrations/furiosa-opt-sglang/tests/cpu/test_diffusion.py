@@ -13,16 +13,16 @@ import torch
 from integrations.conftest import Inventory
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.minimax_h3 import config as h3_config
-from furiosa_opt_sglang.minimax_h3 import modules as h3_modules
-from furiosa_opt_sglang.minimax_h3 import pipeline as h3_pipeline
-from furiosa_opt_sglang.minimax_h3.config import normalize_and_validate_options
-from furiosa_opt_sglang.minimax_h3.modules import (
+from furiosa_opt_sglang.diffusion import adapter as h3_modules
+from furiosa_opt_sglang.diffusion import config as h3_config
+from furiosa_opt_sglang.diffusion import pipeline as h3_pipeline
+from furiosa_opt_sglang.diffusion.adapter import (
     _AudioDecoderModule,
     _TextEncoderModule,
     _TransformerModule,
     _VideoDecoderModule,
 )
+from furiosa_opt_sglang.diffusion.config import normalize_and_validate_options
 
 
 def test_h3_registration(tmp_path: Path) -> None:
@@ -31,7 +31,7 @@ import json, os
 from pathlib import Path
 from types import SimpleNamespace
 from sglang.multimodal_gen.registry import get_model_info
-from furiosa_opt_sglang.minimax_h3 import FuriosaMiniMaxH3Pipeline, FuriosaMiniMaxH3PipelineConfig
+from furiosa_opt_sglang.diffusion import FuriosaMiniMaxH3Pipeline, FuriosaMiniMaxH3PipelineConfig
 
 root = Path(os.environ["H3_TEST_ROOT"])
 paths = ["MiniMaxAI/MiniMax-H3", "MiniMax/MiniMax-H3"]
@@ -78,7 +78,7 @@ for path in paths:
         assert pipeline.model_path == str(expected)
 """
     environment = os.environ | {
-        "SGLANG_EXTERNAL_MODEL_PACKAGE": "furiosa_opt_sglang.minimax_h3",
+        "SGLANG_EXTERNAL_MODEL_PACKAGE": "furiosa_opt_sglang.diffusion",
         "H3_TEST_ROOT": str(tmp_path),
     }
     result = subprocess.run(
@@ -228,7 +228,7 @@ def test_transformer_adapter(
 
 
 def test_t2va_task_refusal() -> None:
-    from furiosa_opt_sglang.minimax_h3.pipeline import _T2VAProfileStage
+    from furiosa_opt_sglang.diffusion.pipeline import _T2VAProfileStage
 
     batch = SimpleNamespace(
         sampling_params=SimpleNamespace(
@@ -363,7 +363,7 @@ def test_vae_config_without_weights(
 ) -> None:
     from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
 
-    from furiosa_opt_sglang.minimax_h3.config import configure_vaes
+    from furiosa_opt_sglang.diffusion.config import configure_vaes
 
     loaded_paths: list[str] = []
 
@@ -453,7 +453,7 @@ def test_shape_precedes_encoding(
 
 
 def test_video_postprocessor_config() -> None:
-    from furiosa_opt_sglang.minimax_h3.config import video_processor
+    from furiosa_opt_sglang.diffusion.config import video_processor
 
     options = SimpleNamespace(
         pipeline_config=SimpleNamespace(

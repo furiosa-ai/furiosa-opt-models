@@ -1,18 +1,23 @@
-"""Resolve a framework model's checkpoint and map it for the engine."""
+"""Resolve a framework model's checkpoint, map it for the engine and refuse one it cannot load."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 import huggingface_hub
 
 import furiosa_opt_models as engine
+from furiosa_opt_vllm import Refused
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig
+    from collections.abc import Callable
+
+    from vllm.config import LoadConfig, ModelConfig
+
+Stored = TypeVar("Stored")
 
 
 def checkout(model: str, revision: str | None, download_dir: str | None) -> str:
@@ -71,8 +76,22 @@ def located(model: ModelConfig, download_dir: str | None) -> Location:
 
 
 def overrides(model: ModelConfig) -> dict[str, object]:
-    """The user's Hugging Face overrides of `model`'s checkpoint config."""
-    # The engine reads the checkpoint's format; vLLM's resolved config is Transformers' form of it,
-    # with fields renamed and set for vLLM's loader.
-    # A callable override rewrites a config for vLLM's own model classes, such as a draft's MTP.
+    """The user's Hugging Face overrides of `model`'s own config, which vLLM's resolved config
+    renames; a callable override rewrites it for vLLM's model classes alone."""
     return {} if callable(model.hf_overrides) else model.hf_overrides
+
+
+def verify(
+    model: ModelConfig,
+    load: LoadConfig,
+    option: str,
+    build: Callable[[engine.Checkpoint], Stored],
+) -> Stored:
+    """The stored engine model `build` constructs from the checkpoint of `model`, where `load`
+    finds it, refused under `option` if it cannot. The config alone decides first, so a refused
+    checkpoint downloads no weight."""
+    try:
+        _ = build(configured(model, load.download_dir))
+        return build(located(model, load.download_dir).mapped())
+    except (NotImplementedError, ValueError) as error:
+        raise Refused(option, str(error)) from None

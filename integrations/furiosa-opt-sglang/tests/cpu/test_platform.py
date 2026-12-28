@@ -10,18 +10,16 @@ from sglang.srt.server_args import ServerArgs, prepare_server_args
 from transformers import AutoConfig
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.platform import (
+from furiosa_opt_sglang import Refused
+from furiosa_opt_sglang.decoder.admit import (
     DRAFT_PLACEMENT_ENV,
     DraftPlacement,
     Hierarchical,
-    Platform,
     Recurrent,
-    Refused,
-    Requested,
-    Resolved,
     Speculations,
     Standalone,
 )
+from furiosa_opt_sglang.platform import Platform, Requested, Resolved
 
 
 @pytest.mark.parametrize("shared", [True, False])

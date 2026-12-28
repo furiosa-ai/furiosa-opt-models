@@ -20,11 +20,9 @@ from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.watermarker import RandomSampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-from furiosa_opt_vllm.additional import Section
-from furiosa_opt_vllm.admission import speculative
-from furiosa_opt_vllm.generation import greedy, report, sample
-from furiosa_opt_vllm.runner import Logits, Runner
-from furiosa_opt_vllm.selection import Sampling, Speculation, accepted, choose
+from furiosa_opt_vllm.decoder.admit import Section, greedy, speculative
+from furiosa_opt_vllm.decoder.runner import Causal, Logits
+from furiosa_opt_vllm.decoder.sampling import Replay, Sampling, Speculation, accepted, choose
 
 
 @pytest.mark.parametrize(
@@ -133,7 +131,7 @@ def test_scores_tokens(speculation: Speculation) -> None:
 @pytest.mark.usefixtures("platform_env")
 def test_reports_order(served: Path) -> None:
     """Step output preserves request order and extends only live requests."""
-    runner = Runner(
+    runner = Causal(
         EngineArgs(
             model=str(served), dtype="bfloat16", skip_tokenizer_init=True
         ).create_engine_config()
@@ -142,7 +140,7 @@ def test_reports_order(served: Path) -> None:
     live.output_token_ids.append(3)
     runner.input_batch = batch([live], {})
     runner.requests["live"] = live
-    output = report(runner, {"live": [7], "gone": [9], "idle": []}, None, None)
+    output = runner.report({"live": [7], "gone": [9], "idle": []}, None, None)
     assert output.sampled_token_ids == [[7], [9], []]
     assert live.output_token_ids == [3, 7]
 
@@ -163,8 +161,6 @@ def test_matches_fp64(variant: Literal["plain", "rejection", "dual-key"], served
         if variant == "dual-key"
         else None,
     ).create_engine_config()
-    from furiosa_opt_vllm.replay import Replay
-
     params = SamplingParams(temperature=1, seed=0 if variant == "plain" else 1)
     requests = [admitted("a", [1], params, generated=[0])]
     drafted = batch(requests, {})
@@ -245,9 +241,9 @@ def test_tokens_match_logits() -> None:
 
 def step(
     checkpoint: Path, requests: Sequence[CachedRequestState], mode: LogprobsMode, masks: bool
-) -> Runner:
+) -> Causal:
     """A pending step scores only its first request, with optional V2 sampling masks."""
-    runner = Runner(
+    runner = Causal(
         EngineArgs(
             model=str(checkpoint),
             dtype="bfloat16",
@@ -274,7 +270,7 @@ def test_scores_trace(served: Path) -> None:
     traced.output_token_ids.append(5)
     runner = step(served, [traced], "raw_logprobs", masks=False)
 
-    output = sample(runner, None)
+    output = runner.sample_tokens(None)
 
     assert isinstance(output, ModelRunnerOutput) and output.logprobs is not None
     distribution = torch.arange(8, dtype=torch.float32).log_softmax(0)
@@ -292,7 +288,7 @@ def test_reports_support(served: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     drawing, waiting = admitted("drawing", [1], params), admitted("waiting", [1], params)
     runner = step(served, [drawing, waiting], "processed_logprobs", masks=True)
 
-    output = sample(runner, None)
+    output = runner.sample_tokens(None)
 
     assert isinstance(output, ModelRunnerOutput) and output.sampling_masks is not None
     assert output.sampling_masks.to_nested_list() == [[5, 6, 7], []]

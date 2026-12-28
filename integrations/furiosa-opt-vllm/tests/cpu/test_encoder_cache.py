@@ -12,7 +12,7 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
     import torch
 
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm import encoder as encoder_module
+    from furiosa_opt_vllm.encoder import runner as encoder_module
 
     device = object()
     events: list[tuple[str, int]] = []
@@ -82,7 +82,7 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
     vision = Vision()
     audio = Audio()
     adapter = Adapter()
-    model = encoder_module.Encoder(vision, audio, device, adapter)
+    model = encoder_module.Media(vision, audio, device, adapter)
     model.transfers.update(
         kept=torch.tensor([[90, 91]], dtype=torch.bfloat16),
         evicted=torch.tensor([[91, 92]], dtype=torch.bfloat16),
@@ -91,16 +91,14 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
         free_encoder_mm_hashes=["evicted"],
         scheduled_encoder_inputs={"request": [0, 1, 2, 3, 4]},
     )
-    requests = {
-        "request": SimpleNamespace(
-            mm_features=[
-                feature("fresh"),
-                feature("other"),
-                feature("audio-one", "audio"),
-                feature("audio-two", "audio"),
-                feature("data-less", has_data=False),
-            ]
-        )
+    features = {
+        "request": [
+            feature("fresh"),
+            feature("other"),
+            feature("audio-one", "audio"),
+            feature("audio-two", "audio"),
+            feature("data-less", has_data=False),
+        ]
     }
     connector_caches: list[dict[str, torch.Tensor]] = []
     saved: list[str] = []
@@ -126,7 +124,7 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
     )
     monkeypatch.setattr(encoder_module, "make_empty_encoder_model_runner_output", lambda _: "empty")
 
-    output = encoder_module.step(model, scheduler, requests)
+    output = encoder_module.step(model, scheduler, features)
 
     assert output == "empty"
     assert "evicted" not in connector_caches[0]
@@ -161,7 +159,7 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
     import torch
 
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm import encoder as encoder_module
+    from furiosa_opt_vllm.encoder import runner as encoder_module
 
     device = object()
 
@@ -202,22 +200,20 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
         yield
 
     vision = Vision()
-    model = encoder_module.Encoder(vision, None, device, Adapter())
+    model = encoder_module.Media(vision, None, device, Adapter())
     scheduler = SimpleNamespace(
         free_encoder_mm_hashes=[],
         scheduled_encoder_inputs={"request": [0]},
     )
-    requests = {
-        "request": SimpleNamespace(
-            mm_features=[
-                SimpleNamespace(
-                    identifier="fresh",
-                    modality="image",
-                    data=object(),
-                    mm_position=SimpleNamespace(get_num_embeds=lambda: 1),
-                )
-            ]
-        )
+    features = {
+        "request": [
+            SimpleNamespace(
+                identifier="fresh",
+                modality="image",
+                data=object(),
+                mm_position=SimpleNamespace(get_num_embeds=lambda: 1),
+            )
+        ]
     }
 
     monkeypatch.setattr(
@@ -233,12 +229,12 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
     monkeypatch.setattr(encoder_module, "make_empty_encoder_model_runner_output", lambda _: "empty")
 
     with pytest.raises(RuntimeError, match="host transfer failed"):
-        encoder_module.step(model, scheduler, requests)
+        encoder_module.step(model, scheduler, features)
 
     assert model.transfers == {}
 
     vision.fail_transfer = False
-    assert encoder_module.step(model, scheduler, requests) == "empty"
+    assert encoder_module.step(model, scheduler, features) == "empty"
 
     assert vision.calls == 2
     assert set(model.transfers) == {"fresh"}

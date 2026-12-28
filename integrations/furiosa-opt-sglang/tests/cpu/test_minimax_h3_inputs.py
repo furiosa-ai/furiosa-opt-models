@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.minimax_h3 import inputs as h3_inputs
-from furiosa_opt_sglang.minimax_h3.inputs import transformer_inputs
+from furiosa_opt_sglang.diffusion import inputs as h3_inputs
+from furiosa_opt_sglang.diffusion.inputs import transformer_inputs
 
 
 @pytest.fixture

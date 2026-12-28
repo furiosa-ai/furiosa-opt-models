@@ -78,7 +78,7 @@ Each framework uses one control worker to drive four selected chips; replace the
     ```bash
     SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
     FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
-    SGLANG_EXTERNAL_MODEL_PACKAGE=furiosa_opt_sglang.minimax_h3 \
+    SGLANG_EXTERNAL_MODEL_PACKAGE=furiosa_opt_sglang.diffusion \
     python - <<'PY'
     from sglang.multimodal_gen import DiffGenerator
 

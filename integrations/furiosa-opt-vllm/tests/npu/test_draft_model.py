@@ -19,11 +19,11 @@ from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.additional import Section
-from furiosa_opt_vllm.admission import Draft, Refused, speculative
-from furiosa_opt_vllm.decoder import Decoder
-from furiosa_opt_vllm.drafting import Drafter, Drafting
-from furiosa_opt_vllm.runner import Runner
+from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.decoder.admit import Draft, Section, speculative
+from furiosa_opt_vllm.decoder.runner import Causal
+from furiosa_opt_vllm.decoder.speculative import Drafter
+from furiosa_opt_vllm.decoder.step import Decoder
 
 TARGET = "Qwen/Qwen3-1.7B"
 TEXT = "The quick brown fox jumps over the lazy dog. " * 8
@@ -111,7 +111,7 @@ def test_proposes_greedy_drafts(
     assert isinstance(cache, engine.decoder.cache.Spec.Paged)
     block = cache.block_size
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
-    runner = Runner(config)
+    runner = Causal(config)
     runner.input_batch = InputBatch(
         max_num_reqs=2,
         max_model_len=2048,
@@ -124,7 +124,7 @@ def test_proposes_greedy_drafts(
     )
     drafter = Drafter.load(draft, target, config.model_config)
     assert drafter.decoder.loaded is not None
-    drafting = Drafting(drafter, 256, runner.requests)
+    drafter.allocate(256, runner.requests)
     match AutoTokenizer.from_pretrained(
         "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
     ):
@@ -165,16 +165,16 @@ def test_proposes_greedy_drafts(
             # Reuse request IDs with the other requests' old cache blocks; retirement must force
             # the draft cache to rebuild each known prefix there.
             for req_id in prompts:
-                drafting.retire(req_id)
+                drafter.retire(req_id)
             runner.requests["short"].block_ids = (tables["long"],)
             runner.requests["long"].block_ids = (tables["short"],)
         elif step == 2:
             # Clearing the session must also invalidate prefixes before block tables move again.
-            assert drafting.session is not None
-            drafting.session.reset()
+            assert drafter.session is not None
+            drafter.session.reset()
             runner.requests["short"].block_ids = (tables["short"],)
             runner.requests["long"].block_ids = (tables["long"],)
-        drafts = drafting.propose(runner.input_batch, list(sampled.values()), 3)
+        drafts = drafter.propose(runner.input_batch, list(sampled.values()), 3)
         proposed = dict(zip(prompts, drafts, strict=True))
         for req_id, prompt in prompts.items():
             known = [*prompt, *runner.requests[req_id].output_token_ids]
@@ -192,7 +192,7 @@ def test_stops_at_request_block_table_end(
     assert isinstance(cache, engine.decoder.cache.Spec.Paged)
     block = cache.block_size
     capacity = 2 * block
-    runner = Runner(config)
+    runner = Causal(config)
     runner.input_batch = InputBatch(
         max_num_reqs=1,
         max_model_len=capacity,
@@ -216,16 +216,17 @@ def test_stops_at_request_block_table_end(
     )
     runner.requests[req_id] = request
     _ = runner.input_batch.add_request(request)
-    drafting = Drafting(Drafter.load(draft, target, config.model_config), 2, runner.requests)
+    drafter = Drafter.load(draft, target, config.model_config)
+    drafter.allocate(2, runner.requests)
 
     runner.extend(request, [13])
-    proposed = drafting.propose(runner.input_batch, [[13]], 3)[0]
+    proposed = drafter.propose(runner.input_batch, [[13]], 3)[0]
     assert len(proposed) == 2, proposed
     known = [*request.prompt_token_ids, *request.output_token_ids]
     Reference.verify_greedy(reference, known, proposed)
 
     runner.extend(request, [13])
-    proposed = drafting.propose(runner.input_batch, [[13]], 3)[0]
+    proposed = drafter.propose(runner.input_batch, [[13]], 3)[0]
     assert len(proposed) == 1, proposed
     known = [*request.prompt_token_ids, *request.output_token_ids]
     Reference.verify_greedy(reference, known, proposed)

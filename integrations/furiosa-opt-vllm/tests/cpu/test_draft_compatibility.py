@@ -11,11 +11,10 @@ from vllm import tokenizers
 from vllm.engine.arg_utils import EngineArgs
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import checkpoint
-from furiosa_opt_vllm.additional import Section
-from furiosa_opt_vllm.admission import Draft, Refused, speculative
-from furiosa_opt_vllm.decoder import Decoder
-from furiosa_opt_vllm.drafting import Drafter
+from furiosa_opt_vllm import Refused, checkpoint
+from furiosa_opt_vllm.decoder.admit import Draft, Section, speculative
+from furiosa_opt_vllm.decoder.speculative import Drafter
+from furiosa_opt_vllm.decoder.step import Decoder
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig

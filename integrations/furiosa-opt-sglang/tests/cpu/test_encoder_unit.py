@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from furiosa_opt_sglang.encoder import EncoderModel
-from furiosa_opt_sglang.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
+from furiosa_opt_sglang.encoder.adapt import Positioned
+from furiosa_opt_sglang.encoder.runner import Media
 
 
 def test_encoder_load_uses_decoder_checkpoint_location(
@@ -19,15 +19,17 @@ def test_encoder_load_uses_decoder_checkpoint_location(
     from sglang.srt import runtime_context
 
     import furiosa_opt_models as engine
-    from furiosa_opt_sglang import checkpoint, decoder, encoder
+    from furiosa_opt_sglang import checkpoint
+    from furiosa_opt_sglang.encoder import runner
 
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     (model_dir / "config.json").write_text('{"model_type": "test"}')
-    settings = SimpleNamespace(model_path="model-id", revision="revision")
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["Gemma4UnifiedForConditionalGeneration"]),
         model_override_args={"override": True},
+        model_path="model-id",
+        revision="revision",
     )
     device_config = SimpleNamespace(gpu_id=3)
     loaded_vision = object()
@@ -42,6 +44,8 @@ def test_encoder_load_uses_decoder_checkpoint_location(
             return "mapped-checkpoint"
 
     class Placement:
+        PE_COUNT = 8
+
         @staticmethod
         def visible(chips: list[int], pes: range) -> object:
             return chips, pes
@@ -70,15 +74,14 @@ def test_encoder_load_uses_decoder_checkpoint_location(
             return loaded_audio
 
     monkeypatch.setattr(runtime_context, "get_disagg", lambda: SimpleNamespace(encoder_only=True))
-    monkeypatch.setattr(runtime_context, "get_model", lambda: settings)
     monkeypatch.setattr(checkpoint, "checkout", lambda *_args: str(model_dir))
-    monkeypatch.setattr(decoder, "Location", Location)
+    monkeypatch.setattr(checkpoint, "Location", Location)
     monkeypatch.setattr(engine, "Placement", Placement)
     monkeypatch.setattr(engine, "Device", Device)
     monkeypatch.setattr(engine, "Vision", Vision)
     monkeypatch.setattr(engine, "Audio", Audio)
 
-    loaded = encoder.load_encoder_model(
+    loaded = runner.load(
         lambda **_kwargs: pytest.fail("should not delegate"),
         model_config=model_config,
         load_config=object(),
@@ -88,17 +91,17 @@ def test_encoder_load_uses_decoder_checkpoint_location(
     assert calls["location"] == (str(model_dir), {"model_type": "test", "override": True})
     device = calls["device"]
     assert isinstance(device, Device)
-    assert device.placement == ([3], decoder.PES)
+    assert device.placement == ([3], range(8))
     assert isinstance(calls["vision"], Vision)
     assert isinstance(calls["audio"], Audio)
     assert calls["vision_checkpoint"] == "mapped-checkpoint"
     assert calls["audio_checkpoint"] == "mapped-checkpoint"
     assert calls["vision_to_device"] is device
     assert calls["audio_to_device"] is device
-    assert isinstance(loaded, EncoderModel)
+    assert isinstance(loaded, Media)
     assert loaded.vision is loaded_vision
     assert loaded.audio is loaded_audio
-    assert isinstance(loaded.adapter, PositionedEncoderAdapter)
+    assert isinstance(loaded.adapter, Positioned)
 
 
 def test_encoder_model_preserves_adapter_item_order_without_device() -> None:
@@ -136,7 +139,7 @@ def test_encoder_model_preserves_adapter_item_order_without_device() -> None:
             return item.audio_rows
 
     accelerator = object()
-    model = EncoderModel(Encoder(), Encoder(), accelerator, Adapter())
+    model = Media(Encoder(), Encoder(), accelerator, Adapter())
     first = SimpleNamespace(vision_rows=[2, 3], audio_rows=[7, 8])
     second = SimpleNamespace(vision_rows=[5], audio_rows=[9])
 
@@ -153,7 +156,7 @@ def test_encoder_disaggregation_allowlist_bypasses_only_registered_architecture(
     """The hook skips SGLang's allowlist refusal without swallowing unrelated errors."""
     from sglang.srt.arg_groups import pd_disaggregation_hook
 
-    from furiosa_opt_sglang.encoder import allow_encoder_disaggregation
+    from furiosa_opt_sglang.encoder.admit import allow
 
     server_args = object()
     monkeypatch.setattr(
@@ -175,10 +178,10 @@ def test_encoder_disaggregation_allowlist_bypasses_only_registered_architecture(
             "for encoder disaggregation. Supported architectures: Qwen3VL, Qwen3.5."
         )
 
-    assert allow_encoder_disaggregation(rejected_by_architecture, server_args) is None
+    assert allow(rejected_by_architecture, server_args) is None
 
     def rejected_for_another_reason(_arguments: object) -> None:
         raise ValueError("encoder transfer backend is unsupported")
 
     with pytest.raises(ValueError, match="encoder transfer backend is unsupported"):
-        allow_encoder_disaggregation(rejected_for_another_reason, server_args)
+        allow(rejected_for_another_reason, server_args)

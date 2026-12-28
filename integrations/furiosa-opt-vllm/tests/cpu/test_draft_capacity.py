@@ -8,12 +8,12 @@ from typing import TYPE_CHECKING, NoReturn, cast
 import pytest
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import draft_session
-from furiosa_opt_vllm.additional import Placement, Section
-from furiosa_opt_vllm.admission import Draft, Refused, speculative
-from furiosa_opt_vllm.decoder import Decoder
-from furiosa_opt_vllm.drafting import Drafter, Drafting, draft_device
-from furiosa_opt_vllm.selection import RejectionSampler, Speculation
+from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.decoder import speculative as drafting
+from furiosa_opt_vllm.decoder.admit import Draft, Placement, Section, speculative
+from furiosa_opt_vllm.decoder.sampling import RejectionSampler, Speculation
+from furiosa_opt_vllm.decoder.speculative import Drafter, draft_device
+from furiosa_opt_vllm.decoder.step import Decoder
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -133,26 +133,23 @@ def test_reallocates_draft_cache_for_live_request_mapping(monkeypatch: pytest.Mo
             cache=engine.decoder.cache,
         )
     )
-    monkeypatch.setattr(draft_session, "engine", fake)
+    monkeypatch.setattr(drafting, "engine", fake)
     cache = [engine.decoder.cache.Spec.paged([0], 16, 16)]
     model = SimpleNamespace(spec=SimpleNamespace(cache=cache))
     decoder = SimpleNamespace(model=model, device=None, vocabulary=32)
-    prior = Drafting(
-        Drafter(
-            cast(Decoder, cast(object, decoder)),
-            cast(engine.Device, cast(object, None)),
-            cast(Draft, cast(object, SimpleNamespace(mask=None))),
-        ),
-        64,
-        {},
+    drafter = Drafter(
+        cast(Decoder, cast(object, decoder)),
+        cast(engine.Device, cast(object, None)),
+        cast(Draft, cast(object, SimpleNamespace(mask=None))),
     )
+    drafter.allocate(64, {})
+    prior = drafter.session
     requests: dict[str, CachedRequestState] = {}
-    speculation = Speculation(cast(RejectionSampler, cast(object, None)), prior)
+    speculation = Speculation(cast(RejectionSampler, cast(object, None)), drafter)
 
     speculation.allocate(128, requests)
 
-    assert isinstance(speculation.proposer, Drafting)
-    assert speculation.proposer.session is not prior.session
-    assert speculation.proposer.session is not None
-    assert [cache.count for cache in speculation.proposer.session._caches] == [128]
-    assert speculation.proposer._requests is requests
+    assert drafter.session is not None
+    assert drafter.session is not prior
+    assert [cache.count for cache in drafter.session._caches] == [128]
+    assert drafter.requests is requests

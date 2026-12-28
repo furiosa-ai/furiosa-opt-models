@@ -27,20 +27,13 @@ def register() -> None:
     from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
     from transformers import AutoConfig
 
-    from furiosa_opt_sglang import speculative
-    from furiosa_opt_sglang.encoder import (
-        allow_encoder_disaggregation,
-        load_encoder_model,
-        preprocess_media,
-    )
-    from furiosa_opt_sglang.generation import Sampled
-    from furiosa_opt_sglang.offload import Strategy
-    from furiosa_opt_sglang.paging import assign
-    from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
-    from furiosa_opt_sglang.request import render, validate_request
-    from furiosa_opt_sglang.residency import Adapter
-    from furiosa_opt_sglang.speculative.standalone import pinned
-    from furiosa_opt_sglang.weights import Controls
+    from furiosa_opt_sglang.decoder import speculative
+    from furiosa_opt_sglang.decoder.admit import render, validate_request
+    from furiosa_opt_sglang.decoder.cache import BambaConfig, Config, Mamba2Config, assign
+    from furiosa_opt_sglang.decoder.offload import Strategy
+    from furiosa_opt_sglang.decoder.runner import Controls, Saver
+    from furiosa_opt_sglang.decoder.step import Sampled
+    from furiosa_opt_sglang.encoder import admit, runner
     from furiosa_opt_sglang.worker import Worker
 
     def unbound(*, device: str) -> None:
@@ -68,7 +61,7 @@ def register() -> None:
     def saver(
         create: Callable[[bool], TorchMemorySaverAdapter], enable: bool
     ) -> TorchMemorySaverAdapter:
-        return Adapter() if enable else create(False)
+        return Saver() if enable else create(False)
 
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
     ENCODERS_BY_TYPE[torch.Tensor] = cast(
@@ -89,7 +82,7 @@ def register() -> None:
         register_linear_attn_model(
             LinearAttnModelSpec(
                 config_class=config,
-                backend_class_name="furiosa_opt_sglang.runner.Attention",
+                backend_class_name="furiosa_opt_sglang.decoder.cache.Attention",
                 arch_names=[architecture],
                 support_mamba_cache_extra_buffer=False,
             )
@@ -115,20 +108,20 @@ def register() -> None:
         (
             "sglang.srt.disaggregation.encoder.server.load_model",
             HookType.AROUND,
-            load_encoder_model,
+            runner.load,
         ),
         # SGLang's EPD allowlist can lag the architectures exposed through engine adapters.
         (
             "sglang.srt.arg_groups.pd_disaggregation_hook.handle_encoder_disaggregation",
             HookType.AROUND,
-            allow_encoder_disaggregation,
+            admit.allow,
         ),
         # A model adapter can replace SGLang's generic media preprocessing when its processor
         # defines a different input or output-row contract.
         (
             "sglang.srt.disaggregation.encoder.preprocessor.EncoderPreprocessor.process_mm_items",
             HookType.AROUND,
-            preprocess_media,
+            runner.preprocess,
         ),
         # SGLang's speculative workers run torch draft models; the engine drafts and verifies.
         (
@@ -167,7 +160,7 @@ def register() -> None:
         (
             "sglang.srt.arg_groups.speculative_hook.handle_speculative_decoding",
             HookType.AROUND,
-            pinned,
+            speculative.pinned,
         ),
         # Watermarking keeps every other check SGLang makes of its options.
         (

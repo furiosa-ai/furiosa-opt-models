@@ -11,7 +11,7 @@ from transformers import AutoConfig
 from vllm.engine.arg_utils import EngineArgs
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.admission import Refused
+from furiosa_opt_vllm import Refused
 
 MODEL: Final = "Qwen/Qwen3-0.6B"
 NO_ADAPTER: Final = "adapters: unsupported, the Qwen3ForCausalLM {} implementation takes no adapter"

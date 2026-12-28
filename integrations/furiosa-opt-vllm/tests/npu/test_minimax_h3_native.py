@@ -27,7 +27,7 @@ from integrations.h3 import JIT_SCRIPT_DEPRECATION
 from integrations.h3 import checkpoint as resolve_checkpoint
 from torch import nn
 
-from furiosa_opt_vllm.omni.inputs import CHIPS, transformer_inputs
+from furiosa_opt_vllm.diffusion.inputs import CHIPS, transformer_inputs
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
@@ -188,7 +188,7 @@ def h3_distributed(
         initialize_model_parallel,
     )
 
-    from furiosa_opt_vllm.omni.platform import Platform
+    from furiosa_opt_vllm.diffusion.platform import Platform
 
     _ = resolve_checkpoint(local_checkpoint)  # Validate local inputs before model/device setup.
     rendezvous = tmp_path_factory.mktemp("h3-distributed") / "rendezvous"
@@ -229,8 +229,8 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     from vllm_omni.diffusion.vllm_config import create_base_diffusion_vllm_config
 
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm.omni.components import Adapter, compose, construct
-    from furiosa_opt_vllm.omni.pipeline import Runner, directory
+    from furiosa_opt_vllm.diffusion.adapter import Adapter, compose, construct
+    from furiosa_opt_vllm.diffusion.pipeline import Runner, directory
 
     del h3_distributed
     checkpoint = resolve_checkpoint(local_checkpoint)
