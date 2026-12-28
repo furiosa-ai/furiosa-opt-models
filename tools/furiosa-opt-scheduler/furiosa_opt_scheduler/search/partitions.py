@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from heapq import heappop, heappush
 from typing import NamedTuple
 
-from ..cost.logical import Floor
+from ..cost.logical import Floor, compulsory
 from ..ir.graph import Graph, Order
 from ..ir.plan import Factors, Kind, Plan, Undecided
 from ..ir.work import MemorySpace as Mem
@@ -44,16 +44,16 @@ class Edge:
     split: Factors
     lower: int
     block: Block | None = None
+    searched: int = 0
 
     def extend(self, path: Path, live: Boundary, budget: int, price: Price) -> Path | None:
         if self.lower >= budget:
             return None
-        if not self.block:
+        if not self.block and budget > self.searched:
             self.block = price(self.region, self.split, budget)
-            if not self.block:
-                self.lower = budget
-                return None
-            self.lower = self.block.cost
+            self.searched = budget
+        if not self.block or self.block.cost >= budget:
+            return None
         return path.connect(live, self.block, self.region.limits)
 
 
@@ -85,6 +85,7 @@ class Partitions:
             for o in members
             if o.kind == Kind.CONTRACT
         }
+        accesses = compulsory(plan)
         for split in splits(self.graph, self.point, plan):
             axis = next(iter(split), None)
             array = sum(
@@ -93,13 +94,15 @@ class Partitions:
                 if o.id in arrays
             )
             volume = sum(
-                t.volume // (plan.chips if axis in t.axes else 1)
-                for t in plan.tensors
-                if t.memory == Mem.HBM
+                t.volume // (plan.chips if axis in t.axes else 1) for t in accesses.values()
             )
             traffic = volume * 1e6 / self.limits.machine.chip.hbm.peak
-            if any(o.kind in (Kind.TRANSFER, Kind.GATHER, Kind.VIEW) or o.windows for o in members):
-                traffic = 0.0
+            if any(o.windows for o in members):
+                traffic = (
+                    sum(t.volume for t in accesses.values())
+                    * 1e6
+                    / (plan.chips * self.limits.machine.chip.hbm.peak)
+                )
             links = sum(tensors[o.outputs[0]].volume for o in members if axis in o.reduce_axes)
             remote = links * (plan.chips - 1) / plan.chips
             exchange = 2 * remote * 1e6 / self.limits.machine.interconnect.peak
@@ -154,14 +157,11 @@ class Partitions:
 
         lower = {full: 0}
 
-        def refresh() -> None:
-            for start in reversed(ordered[:-1]):
-                lower[start] = min(
-                    (e.lower + lower[end] for end, edges in outgoing[start].items() for e in edges),
-                    default=incumbent,
-                )
-
-        refresh()
+        for start in reversed(ordered[:-1]):
+            lower[start] = min(
+                (e.lower + lower[end] for end, edges in outgoing[start].items() for e in edges),
+                default=incumbent,
+            )
         pending: list[Pending] = []
 
         def enqueue(state: State, path: Path) -> None:
@@ -177,19 +177,13 @@ class Partitions:
         while pending:
             item = heappop(pending)
             if item.bound >= incumbent:
+                self.frontier.counts["cut_bound"] += 1 + len(pending)
                 break
             state, path, end = item.state, item.path, item.end
             if paths[state] is not path:
                 continue
             limit = incumbent - lower[end]
-            bound = path.cost + item.edge.lower + lower[end]
-            if bound > item.bound:
-                heappush(pending, Pending(bound, state, path, end, item.edge))
-                continue
-            fresh = not item.edge.block
             step = item.edge.extend(path, state.live, limit - path.cost, price)
-            if fresh:
-                refresh()
             if not step or step.cost >= limit:
                 continue
             target = advance(state, end, step)
