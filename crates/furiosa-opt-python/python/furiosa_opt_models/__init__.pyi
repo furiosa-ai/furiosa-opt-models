@@ -81,13 +81,13 @@ class Audio(typing.Generic[_M]):
     r"""
     Audio encoder root in the memory its type names, which embeds audio clips.
     """
-    @classmethod
-    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
     def spec(self) -> encoder.Spec:
         r"""
         Capabilities, topology, and input and output widths of this audio encoder.
         """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def __new__(
         cls,
         checkpoint: Checkpoint,
@@ -198,13 +198,13 @@ class CausalLM(typing.Generic[_M]):
     r"""
     Causal language model root in the memory its type names, whose calls return greedy token IDs.
     """
-    @classmethod
-    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
     def spec(self) -> decoder.Spec:
         r"""
         Capabilities and compiled limits of this causal language model.
         """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def __new__(
         cls,
         checkpoint: Checkpoint,
@@ -364,13 +364,13 @@ class Classifier(typing.Generic[_M]):
     r"""
     Sequence classifier root in the memory its type names, whose calls return scores.
     """
-    @classmethod
-    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
     def spec(self) -> decoder.ClassifierSpec:
         r"""
         Capabilities, compiled limits and labels of this sequence classifier.
         """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def __new__(
         cls,
         checkpoint: Checkpoint,
@@ -505,13 +505,13 @@ class Decoder(typing.Generic[_M]):
     r"""
     Base model root in the memory its type names, whose calls return hidden values.
     """
-    @classmethod
-    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
     def spec(self) -> decoder.Spec:
         r"""
         Capabilities and compiled limits of this decoder.
         """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def __new__(
         cls,
         checkpoint: Checkpoint,
@@ -728,13 +728,13 @@ class Diffusion(typing.Generic[_M]):
     Diffusion pipeline root in the memory its type names, which lends each of its components as a
     view in that memory.
     """
-    @classmethod
-    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
     def spec(self) -> diffusion.Spec:
         r"""
         Capabilities, topology, concurrency, and noise-schedule boundary of this pipeline.
         """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def __new__(
         cls,
         checkpoint: Checkpoint,
@@ -868,8 +868,6 @@ class Tensor(typing.Generic[_M]):
     of one in `host.Dram`. A copy of its memory is refused with `BufferError` until every such export
     is released.
     """
-    @classmethod
-    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
     def shape(self) -> builtins.list[builtins.int]:
         r"""
@@ -893,6 +891,8 @@ class Tensor(typing.Generic[_M]):
         Raises:
             TypeError: This tensor is not in `host.Dram`.
         """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def __new__(
         cls,
         values: list[object] | tuple[object, ...] | float,
@@ -1083,13 +1083,13 @@ class Vision(typing.Generic[_M]):
     r"""
     Vision encoder root in the memory its type names, which embeds images.
     """
-    @classmethod
-    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     @property
     def spec(self) -> encoder.Spec:
         r"""
         Capabilities, topology, and input and output widths of this vision encoder.
         """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def __new__(
         cls,
         checkpoint: Checkpoint,

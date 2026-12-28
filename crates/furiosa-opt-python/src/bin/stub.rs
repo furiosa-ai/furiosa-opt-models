@@ -1,6 +1,16 @@
 //! Write the engine's type stubs into its Python package.
+//!
+//! - The bindings' metadata takes the types of each memory before it is rendered: overloads,
+//!   parameters, return types and generic bases.
+//! - The rendered text takes only what the metadata cannot hold: annotations of `self`, decorators,
+//!   type variables, and the generator's own order and module names.
 
+use pyo3_stub_gen::TypeInfo;
+use pyo3_stub_gen::generate::{
+    ClassDef, MethodDef, MethodType, Module, Parameter, ParameterDefault, Parameters,
+};
 use pyo3_stub_gen::pyproject::PyProject;
+use pyo3_stub_gen::type_info::ParameterKind;
 use std::{env, fs, io, path::Path, process::Command};
 
 /// The model roots whose weights `replace` and `overwrite` update.
@@ -52,7 +62,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
             .into());
         }
     }
-    let info = furiosa_opt_python::stub_info()?;
+    let mut info = furiosa_opt_python::stub_info()?;
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let project = PyProject::parse_toml(manifest.join("pyproject.toml"))?;
     let (package, _) = project
@@ -64,16 +74,24 @@ fn main() -> pyo3_stub_gen::Result<()> {
         .ok_or_else(|| io::Error::other("maturin needs python-source"))?
         .join(package);
     let mut paths = Vec::new();
-    for (name, module) in &info.modules {
+    for (name, module) in &mut info.modules {
+        let receivers = match name.as_str() {
+            "engine" => type_package(module),
+            "engine.diffusion" => type_components(module),
+            _ => Vec::new(),
+        };
         // Attribute docstrings indent their blank lines too, which ruff refuses.
         let mut text: String = module
             .format_with_config(false)
             .lines()
             .flat_map(|line| [line.trim_end(), "\n"])
             .collect();
+        for receiver in &receivers {
+            text = receiver.annotate(text);
+        }
         // Native classes that permit subclasses are disjoint bases for type checkers.
         for class in module.class.values().filter(|class| class.subclass) {
-            text = import_extensions(text);
+            text = import(text, "typing_extensions");
             let suffix = if class.bases.is_empty() { ":" } else { "(" };
             let anchor = format!("\nclass {}{suffix}", class.name);
             let replacement = format!("\n@typing_extensions.disjoint_base{anchor}");
@@ -81,99 +99,12 @@ fn main() -> pyo3_stub_gen::Result<()> {
         }
         let file = match name.strip_prefix("engine.") {
             None => {
-                text = patch(
-                    text,
-                    "def __getitem__(self, rows: slice) -> Tensor[host.Dram] | Tensor[device.Dram]:",
-                    "def __getitem__(self, rows: slice, /) -> Tensor[_M]:",
-                );
-                text = patch(
-                    text,
-                    "\n    @staticmethod\n    def empty(shape: list[int], dtype: builtins.str, *, device: Device | None = None) -> Tensor[host.Dram] | Tensor[device.Dram]:\n",
-                    "\n    @typing.overload\n    @staticmethod\n    def empty(shape: list[int], dtype: builtins.str, *, device: None = None) -> Tensor[host.Dram]: ...\n    @typing.overload\n    @staticmethod\n    def empty(shape: list[int], dtype: builtins.str, *, device: Device) -> Tensor[device.Dram]:\n",
-                );
-                text = patch(
-                    text,
-                    "\n    def to_host(self, device: Device | None = None, out: Tensor[host.Dram] | None = None) -> Tensor[host.Dram] | Submitted:\n",
-                    "\n    @typing.overload\n    def to_host(self: Tensor[host.Storage], device: None = None, out: None = None) -> Tensor[host.Dram]: ...\n    @typing.overload\n    def to_host(self: Tensor[device.Dram], device: Device, out: None = None) -> Tensor[host.Dram]: ...\n    @typing.overload\n    def to_host(self: Tensor[device.Dram], device: Device, out: Tensor[host.Dram]) -> Submitted:\n",
-                );
-                text = patch(
-                    text,
-                    "\n    def to_device(self, device: Device, out: Tensor[device.Dram] | None = None) -> Tensor[device.Dram] | Submitted:\n",
-                    "\n    @typing.overload\n    def to_device(self: Tensor[host.Storage] | Tensor[host.Dram], device: Device, out: None = None) -> Tensor[device.Dram]: ...\n    @typing.overload\n    def to_device(self: Tensor[host.Storage] | Tensor[host.Dram], device: Device, out: Tensor[device.Dram]) -> Submitted:\n",
-                );
-                for class in ROOTS.iter().chain(&["Adapter", "Diffusion"]) {
-                    text = patch(
-                        text,
-                        &format!(
-                            "\n    def to_host(self, device: Device | None = None) -> {class}[host.Dram]:\n"
-                        ),
-                        &format!(
-                            "\n    @typing.overload\n    def to_host(self: {class}[host.Storage], device: None = None) -> {class}[host.Dram]: ...\n    @typing.overload\n    def to_host(self: {class}[device.Dram], device: Device) -> {class}[host.Dram]:\n"
-                        ),
-                    );
-                }
-                for class in ROOTS.iter().chain(&["Adapter", "Diffusion"]) {
-                    text = narrow(text, class, &["to_device"], &["host.Storage", "host.Dram"]);
-                }
-                for (methods, memories) in [
-                    (&["wait", "done"][..], &["host.Dram", "device.Dram"][..]),
-                    (
-                        &[
-                            "numpy",
-                            "write",
-                            "read_from_file",
-                            "__dlpack__",
-                            "__dlpack_device__",
-                        ][..],
-                        &["host.Dram"][..],
-                    ),
-                    (&["detach"][..], &["host.Storage"][..]),
-                    (&["__getitem__"][..], &["host.Dram", "device.Dram"][..]),
-                ] {
-                    text = narrow(text, "Tensor", methods, memories);
-                }
-                for class in ROOTS {
-                    text = narrow(text, class, &["forward", "__call__"], &["device.Dram"]);
-                    let updated = ["_M", "host.Dram", "device.Dram"];
-                    for (method, [any, host, device]) in [
-                        (
-                            "replace",
-                            updated.map(|memory| format!("{class}[{memory}]")),
-                        ),
-                        ("overwrite", updated.map(|_| "None".to_owned())),
-                    ] {
-                        text = edit_class(text, class, |body| {
-                            patch(
-                                body,
-                                &format!(
-                                    "\n    def {method}(self, *args: typing.Any, **kwargs: typing.Any) -> {any}:\n"
-                                ),
-                                &format!(
-                                    "\n    @typing.overload\n    def {method}(self: {class}[host.Dram], updates: {UPDATES}) -> {host}: ...\n    @typing.overload\n    def {method}(self: {class}[device.Dram], device: Device, updates: {UPDATES}) -> {device}:\n"
-                                ),
-                            )
-                        });
-                    }
-                }
                 // The package defines `Checkpoint` in Python, where no binding describes it.
                 text = patch(
-                    text,
-                    "    \"Classifier\",\n",
-                    "    \"Checkpoint\",\n    \"Classifier\",\n",
+                    import(text, "dataclasses"),
+                    "\n@typing.final\nclass Classifier(",
+                    &format!("{CHECKPOINT}\n@typing.final\nclass Classifier("),
                 );
-                text = patch(
-                    text,
-                    "\nimport typing\n",
-                    "\nimport dataclasses\nimport typing\n",
-                );
-                text = patch(
-                    text,
-                    "\n@typing.final\nclass Classifier:",
-                    &format!("{CHECKPOINT}\n@typing.final\nclass Classifier:"),
-                );
-                for class in ROOTS.iter().chain(&["Adapter", "Diffusion", "Tensor"]) {
-                    text = place_class(text, class);
-                }
                 text = declare_memory(text, "Adapter", "device.Dram");
                 "__init__.pyi".to_string()
             }
@@ -206,14 +137,6 @@ fn main() -> pyo3_stub_gen::Result<()> {
             );
         }
         if name == "engine.diffusion" {
-            for class in ["AudioVae", "Denoiser", "Text", "VideoVae"] {
-                let methods: &[&str] = match class {
-                    "Denoiser" => &["forward", "__call__", "forward_cached", "reset_cache"],
-                    _ => &["forward", "__call__"],
-                };
-                text = narrow(text, class, methods, &["engine.device.Dram"]);
-                text = place_class(text, class);
-            }
             text = declare_memory(text, "AudioVae", "engine.device.Dram");
         }
         let path = directory.join(file);
@@ -249,73 +172,262 @@ fn main() -> pyo3_stub_gen::Result<()> {
     Ok(())
 }
 
+/// The types of `self` in a method, one for each of its overloads.
+struct Receivers {
+    class: &'static str,
+    method: &'static str,
+    owners: Vec<String>,
+}
+
+impl Receivers {
+    /// `self` of `class` lies in one of the memories each of `overloads` lists.
+    fn new(class: &'static str, method: &'static str, overloads: &[&[&str]]) -> Self {
+        let owner = |memories: &&[&str]| {
+            let owners = memories.iter().map(|memory| format!("{class}[{memory}]"));
+            owners.collect::<Vec<_>>().join(" | ")
+        };
+        Self {
+            class,
+            method,
+            owners: overloads.iter().map(owner).collect(),
+        }
+    }
+
+    /// `text` with `self` of the method annotated.
+    fn annotate(&self, mut text: String) -> String {
+        let Self {
+            class,
+            method,
+            owners,
+        } = self;
+        let start = text
+            .find(&format!("\nclass {class}("))
+            .unwrap_or_else(|| panic!("stub class: {class}"));
+        let mut rest = text.split_off(start);
+        let anchor = format!("\n    def {method}(self");
+        for owner in owners {
+            let at = rest
+                .find(&anchor)
+                .filter(|&at| !rest[1..at].contains("\nclass "))
+                .unwrap_or_else(|| panic!("stub method: {class}.{method}"));
+            let tail = rest.split_off(at + anchor.len());
+            text.extend([rest.as_str(), ": ", owner]);
+            rest = tail;
+        }
+        text + &rest
+    }
+}
+
+/// Types the classes of the package by the memory their values lie in.
+fn type_package(module: &mut Module) -> Vec<Receivers> {
+    const STORAGE: &str = "host.Storage";
+    const HOST: &str = "host.Dram";
+    const DEVICE: &str = "device.Dram";
+    module.verbatim_all_entries.insert("Checkpoint".to_owned());
+    let mut receivers = Vec::new();
+
+    let tensor = class(module, "Tensor");
+    parametrize(tensor);
+    let getitem = method(tensor, "__getitem__");
+    getitem.r#return = TypeInfo::unqualified("Tensor[_M]");
+    let Parameters {
+        positional_only,
+        positional_or_keyword,
+        ..
+    } = &mut getitem.parameters;
+    positional_only.append(positional_or_keyword);
+    let empty = method(tensor, "empty").clone();
+    let forms = [
+        specialize(&empty, &[("device", "None")], "Tensor[host.Dram]"),
+        specialize(&empty, &[("device", "Device")], "Tensor[device.Dram]"),
+    ];
+    overload(tensor, forms);
+    let to_host = method(tensor, "to_host").clone();
+    let forms = [
+        (&[("device", "None"), ("out", "None")], "Tensor[host.Dram]"),
+        (
+            &[("device", "Device"), ("out", "None")],
+            "Tensor[host.Dram]",
+        ),
+        (
+            &[("device", "Device"), ("out", "Tensor[host.Dram]")],
+            "Submitted",
+        ),
+    ]
+    .map(|(parameters, output)| specialize(&to_host, parameters, output));
+    overload(tensor, forms);
+    let to_device = method(tensor, "to_device").clone();
+    let forms = [
+        specialize(&to_device, &[("out", "None")], "Tensor[device.Dram]"),
+        specialize(&to_device, &[("out", "Tensor[device.Dram]")], "Submitted"),
+    ];
+    overload(tensor, forms);
+    for (method, overloads) in [
+        ("detach", &[&[STORAGE][..]][..]),
+        ("numpy", &[&[HOST]]),
+        ("write", &[&[HOST]]),
+        ("read_from_file", &[&[HOST]]),
+        ("__dlpack__", &[&[HOST]]),
+        ("__dlpack_device__", &[&[HOST]]),
+        ("wait", &[&[HOST, DEVICE]]),
+        ("done", &[&[HOST, DEVICE]]),
+        ("__getitem__", &[&[HOST, DEVICE]]),
+        ("to_host", &[&[STORAGE], &[DEVICE], &[DEVICE]]),
+        ("to_device", &[&[STORAGE, HOST], &[STORAGE, HOST]]),
+    ] {
+        receivers.push(Receivers::new("Tensor", method, overloads));
+    }
+
+    for name in ROOTS.into_iter().chain(["Adapter", "Diffusion"]) {
+        let root = class(module, name);
+        parametrize(root);
+        let to_host = method(root, "to_host").clone();
+        let staged = format!("{name}[{HOST}]");
+        let forms =
+            ["None", "Device"].map(|device| specialize(&to_host, &[("device", device)], &staged));
+        overload(root, forms);
+        receivers.push(Receivers::new(name, "to_host", &[&[STORAGE], &[DEVICE]]));
+        receivers.push(Receivers::new(name, "to_device", &[&[STORAGE, HOST]]));
+    }
+    for name in ROOTS {
+        let root = class(module, name);
+        for update in ["replace", "overwrite"] {
+            let mut staged = method(root, update).clone();
+            staged.parameters = Parameters {
+                positional_or_keyword: vec![parameter("updates", UPDATES)],
+                ..Parameters::new()
+            };
+            let mut loaded = staged.clone();
+            let parameters = &mut loaded.parameters.positional_or_keyword;
+            parameters.insert(0, parameter("device", "Device"));
+            if update == "replace" {
+                staged.r#return = TypeInfo::unqualified(&format!("{name}[{HOST}]"));
+                loaded.r#return = TypeInfo::unqualified(&format!("{name}[{DEVICE}]"));
+            }
+            overload(root, [staged, loaded]);
+            receivers.push(Receivers::new(name, update, &[&[HOST], &[DEVICE]]));
+        }
+        for call in ["forward", "__call__"] {
+            receivers.push(Receivers::new(name, call, &[&[DEVICE]]));
+        }
+    }
+    receivers
+}
+
+/// Types the components of a diffusion pipeline by the memory its weights lie in.
+fn type_components(module: &mut Module) -> Vec<Receivers> {
+    let mut receivers = Vec::new();
+    for name in ["AudioVae", "Denoiser", "Text", "VideoVae"] {
+        parametrize(class(module, name));
+        let cached: &[&str] = match name {
+            "Denoiser" => &["forward_cached", "reset_cache"],
+            _ => &[],
+        };
+        for &method in ["forward", "__call__"].iter().chain(cached) {
+            receivers.push(Receivers::new(name, method, &[&["engine.device.Dram"]]));
+        }
+    }
+    receivers
+}
+
+fn class<'a>(module: &'a mut Module, name: &str) -> &'a mut ClassDef {
+    (module.class.values_mut())
+        .find(|class| class.name == name)
+        .unwrap_or_else(|| panic!("stub class: {name}"))
+}
+
+/// The one definition of the method `name`.
+fn method<'a>(class: &'a mut ClassDef, name: &str) -> &'a mut MethodDef {
+    match class.methods.get_mut(name).map(Vec::as_mut_slice) {
+        Some([method]) => method,
+        _ => panic!("stub method: {}.{name}", class.name),
+    }
+}
+
+fn parameter(name: &'static str, annotation: &str) -> Parameter {
+    Parameter {
+        name,
+        kind: ParameterKind::PositionalOrKeyword,
+        type_info: TypeInfo::unqualified(annotation),
+        default: ParameterDefault::None,
+    }
+}
+
+/// Makes `class` generic over `_M`, the memory its values lie in.
+fn parametrize(class: &mut ClassDef) {
+    let mut generic = TypeInfo::with_module("typing.Generic[_M]", "typing".into());
+    // `_M` is a type variable of `typing_extensions`.
+    generic.import.insert("typing_extensions".into());
+    class.bases.push(generic);
+    let getitem = MethodDef {
+        name: "__class_getitem__",
+        parameters: Parameters {
+            positional_or_keyword: vec![parameter("key", "typing.Any")],
+            ..Parameters::new()
+        },
+        r#return: TypeInfo::any(),
+        doc: "",
+        r#type: MethodType::Class,
+        is_async: false,
+        deprecated: None,
+        type_ignored: None,
+        is_overload: false,
+    };
+    (class.methods).shift_insert(0, getitem.name.to_owned(), vec![getitem]);
+}
+
+/// `method` with these types of its `parameters` and of its return; a parameter of another type
+/// than `None` loses its default.
+fn specialize(method: &MethodDef, parameters: &[(&str, &str)], output: &str) -> MethodDef {
+    let mut form = method.clone();
+    form.r#return = TypeInfo::unqualified(output);
+    for &(name, annotation) in parameters {
+        let Parameters {
+            positional_or_keyword,
+            keyword_only,
+            ..
+        } = &mut form.parameters;
+        let parameter = (positional_or_keyword.iter_mut().chain(keyword_only))
+            .find(|parameter| parameter.name == name)
+            .unwrap_or_else(|| panic!("stub parameter: {}({name})", method.name));
+        parameter.type_info = TypeInfo::unqualified(annotation);
+        if annotation != "None" {
+            parameter.default = ParameterDefault::None;
+        }
+    }
+    form
+}
+
+/// Declares `forms` as the overloads of their method in `class`; the last one keeps its docs.
+fn overload<const N: usize>(class: &mut ClassDef, mut forms: [MethodDef; N]) {
+    for form in &mut forms {
+        form.is_overload = true;
+    }
+    for form in &mut forms[..N - 1] {
+        form.doc = "";
+    }
+    class.methods.insert(forms[0].name.to_owned(), forms.into());
+}
+
 /// `text` with its one `anchor` replaced.
 fn patch(text: String, anchor: &str, replacement: &str) -> String {
     assert_eq!(text.matches(anchor).count(), 1, "stub anchor: {anchor}");
     text.replacen(anchor, replacement, 1)
 }
 
-/// `text` with `edit` applied to `class` alone, from its decorator to the next class.
-fn edit_class(text: String, class: &str, edit: impl FnOnce(String) -> String) -> String {
-    let header = format!("\n@typing.final\nclass {class}:\n");
-    let start = text
-        .find(&header)
-        .unwrap_or_else(|| panic!("stub class: {class}"));
-    let body = start + header.len();
-    let end = text[body..]
-        .find("\n@typing.final\nclass ")
-        .map_or(text.len(), |next| body + next);
-    let edited = edit(text[start..end].to_owned());
-    [&text[..start], &edited, &text[end..]].concat()
-}
-
-/// `text` whose `methods` of `class` take only a `self` in one of `memories`.
-fn narrow(text: String, class: &str, methods: &[&str], memories: &[&str]) -> String {
-    let owners: Vec<_> = memories
-        .iter()
-        .map(|memory| format!("{class}[{memory}]"))
-        .collect();
-    edit_class(text, class, |body| {
-        methods.iter().fold(body, |body, method| {
-            let anchor = format!("\n    def {method}(self");
-            patch(body, &anchor, &format!("{anchor}: {}", owners.join(" | ")))
-        })
-    })
-}
-
-/// `text` with `class` generic over `_M`, the memory its values lie in.
-fn place_class(text: String, class: &str) -> String {
-    edit_class(text, class, |body| {
-        let body = patch(
-            body,
-            &format!("\nclass {class}:\n"),
-            &format!("\nclass {class}(typing.Generic[_M]):\n"),
-        );
-        let end = "\n    \"\"\"";
-        body.replacen(
-            end,
-            &format!(
-                "{end}\n    @classmethod\n    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ..."
-            ),
-            1,
-        )
-    })
-}
-
 /// `text` with `_M` declared before its first generic class `first`, `default` its default.
 fn declare_memory(text: String, first: &str, default: &str) -> String {
     let anchor = format!("\n@typing.final\nclass {first}(");
     let memory = format!("\n_M = typing_extensions.TypeVar(\"_M\", default={default})\n{anchor}");
-    patch(import_extensions(text), &anchor, &memory)
+    patch(text, &anchor, &memory)
 }
 
-fn import_extensions(text: String) -> String {
-    if text.lines().any(|line| line == "import typing_extensions") {
+/// `text` importing `module`, which `ruff` sorts among its other imports.
+fn import(text: String, module: &str) -> String {
+    let import = format!("import {module}");
+    if text.lines().any(|line| line == import) {
         return text;
     }
-    patch(
-        text,
-        "\n__all__ = [",
-        "\nimport typing_extensions\n\n__all__ = [",
-    )
+    let anchor = "\n__all__ = [";
+    patch(text, anchor, &format!("\n{import}\n{anchor}"))
 }
