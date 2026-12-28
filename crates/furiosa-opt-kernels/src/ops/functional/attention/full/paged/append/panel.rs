@@ -1,7 +1,8 @@
 use super::*;
 use crate::Module;
+use crate::ops::primitives::fold::dot::products::{Products, Stay, Tagged, Turned};
 use crate::ops::primitives::method::Main;
-use crate::ops::primitives::{Map, ZipWith};
+use crate::ops::primitives::{Along, Fold, Map, Monoid, Packets, ZipWith};
 use furiosa_opt_std::prelude;
 
 /// Softmax over one row of `K` F32 scores: the probabilities and the row's log-sum-exp.
@@ -53,20 +54,14 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName>
                 .widen()
         })
         .forward(context, (scores.clone(), &maximum));
-        let total: Local<KvHeads, Groups> = context
-            .main
-            .begin(exponent.view())
-            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % 8, { Symbol<K> } / 4], m![{ Symbol<K> } % 4]>()
-            .vector_intra_slice_reduce::<K, m![Rows % 8], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, 1e-30f32)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let total: Local<KvHeads, Groups> = Fold::<
+            { Monoid::Sum },
+            Local<KvHeads, Groups>,
+            Along<K, Packets<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Rows % 8]>,
+        >::on(
+            Main, |x| x.narrow(), |s| s.pad().max(1e-30f32)
+        )
+        .forward(context, exponent.view());
         Module::forward(
             &Lse,
             &mut *context,
@@ -203,18 +198,12 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, Q: M>
         context: &mut Device,
         scores: DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
     ) -> Self::Output {
-        context
-            .main
-            .begin(scores)
-            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % 8, { Symbol<K> } / 4], m![{ Symbol<K> } % 4]>()
-            .vector_intra_slice_reduce::<K, m![Rows % 8], m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .to_vrf(&mut context.sub)
+        Fold::<
+            { Monoid::Max },
+            Scalar<KvHeads, Groups>,
+            Along<K, Packets<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Rows % 8]>,
+        >::on(Main, |x| x.narrow(), |m| m.pad())
+        .forward(context, scores)
     }
 }
 
@@ -239,25 +228,30 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName, Q: M>
             usize,
         ),
     ) {
-        context
-            .main
-            .begin(exponent)
-            .fetch::<m![Rows % 8, { Symbol<K> } / 16], m![{ Symbol<K> } % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % 8, { Symbol<K> } / 4], m![{ Symbol<K> } % 4]>()
-            .vector_intra_slice_reduce::<K, m![Rows % 8], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, 1e-30f32)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit_view(
+        Fold::<
+            { Monoid::Sum },
+            Local<KvHeads, Groups>,
+            Along<
+                K,
+                Packets<
+                    m![Rows % 8, { Symbol<K> } / 8],
+                    m![{ Symbol<K> } % 8],
+                    m![{ Symbol<K> } % 8],
+                    m![Rows % 8, { Symbol<K> } / 16],
+                    m![{ Symbol<K> } % 16],
+                >,
+                m![Rows % 8],
+            >,
+        >::on(Main, |x| x.narrow(), |s| s.pad().max(1e-30f32))
+        .forward(
+            context,
+            (
+                exponent,
                 total
                     .view_mut()
                     .tile::<m![{ Symbol<T> }], 1, TileStatisticSlot<T>>(t),
-            );
+            ),
+        );
     }
 }
 
@@ -399,26 +393,20 @@ impl<
         ])
         .forward(context, Self::prefix(mask, t));
         // Both passes mask the scores as they read them: a masked key's zero less infinity is −∞.
-        let top: Scalar<KvHeads, Groups> = context
-            .main
-            .begin(Self::prefix(scores.clone(), t))
-            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
-            .vector_init()
-            .vector_tagged(&visible)
-            .vector_logic(
-                LogicBinaryOpF32::BitAnd,
-                Branched::imm(state::PRESENT, 0.0f32),
-            )
-            .vector_narrow_split::<m![Rows % 8, { Symbol<K> } / 4], m![{ Symbol<K> } % 4]>()
-            .vector_fp_binary(
-                FpBinaryOp::AddF,
-                Branched::imm(state::PRESENT, f32::NEG_INFINITY),
-            )
-            .vector_intra_slice_reduce::<K, m![Rows % 8], m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .to_vrf(&mut context.sub);
+        let top: Scalar<KvHeads, Groups> = Fold::<
+            { Monoid::Max },
+            Scalar<KvHeads, Groups>,
+            Along<K, Packets<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Rows % 8]>,
+        >::on(
+            Main,
+            |x| {
+                x.and(Branched::imm(state::PRESENT, 0.0f32))
+                    .narrow()
+                    .add(Branched::imm(state::PRESENT, f32::NEG_INFINITY))
+            },
+            |m| m.pad(),
+        )
+        .forward(context, (Self::prefix(scores.clone(), t), &visible));
         ZipWith::<DmTensor<bf16, _, _, _, m![Rows % 8, { Symbol<K> }]>>::eights(
             Main,
             |x,
@@ -661,28 +649,28 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: M>
         ),
     ) -> Self::Output {
         let mut output = Partial::<KvHeads, Groups, Head>::new();
-        context.main.begin(probabilities)
-                .fetch::<m![Rows % 2, Head / 32, Cache / 8], m![Rows % 8 / 2, Cache % 8]>()
-                .collect::<
+        Fold::<
+            { Monoid::Sum },
+            Partial<KvHeads, Groups, Head>,
+            Products<
+                Packets<m![Rows % 2, Head / 32, Cache / 8], m![Rows % 8 / 2, Cache % 8]>,
+                Packets<
                     m![Rows % 2, Head / 32, Cache / 8, Rows % 8 / 4],
                     m![Rows % 4 / 2, Cache % 8],
-                >()
-                .contract_outer::<
+                >,
+                Packets<
                     m![Rows % 2, Head / 32, Cache / 8, Head % 32 / 8],
                     m![Rows % 8 / 2, Cache % 8],
-                    _,
-                    _,
-                    _,
-                >(value)
-                .contract_packet::<m![Rows % 8 / 2]>()
-                .contract_time::<m![Rows % 2, Head / 32, Head % 32 / 8]>()
-                .contract_lane::<
-                    m![Rows % 2, Head / 32, Head % 32 / 8, Head % 8],
-                    m![Rows % 8 / 2 # 8],
-                >(LaneMode::Sequential)
-                .vector_init().vector_intra_slice_tag(TagMode::Zero).vector_final()
-                .transpose::<m![Rows % 2, Head / 2, Rows % 8 / 2], m![Head % 2 # 8]>()
-                .commit_trim::<m![Head % 2]>().commit_view(output.view_mut());
+                >,
+                Packets<m![Rows % 2, Head / 32, Head % 32 / 8], m![Rows % 8 / 2]>,
+                Packets<m![Rows % 2, Head / 32, Head % 32 / 8, Head % 8], m![Rows % 8 / 2 # 8]>,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Sequential,
+            Turned::<_, m![Rows % 2, Head / 2, Rows % 8 / 2], m![Head % 2]>::new(Tagged),
+        )
+        .forward(context, (probabilities, value, output.view_mut()));
         output
     }
 }

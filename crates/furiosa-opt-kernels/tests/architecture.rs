@@ -73,13 +73,7 @@ const INCLUDES: &[&str] = &[
 ];
 
 /// Files that still name an operator, and run their own passes.
-const OPERATORS: &[&str] = &[
-    "src/ops/functional/attention/full/paged/append/history.rs",
-    "src/ops/functional/attention/full/paged/append/panel.rs",
-    "src/ops/functional/attention/full/paged/append/wide_causal.rs",
-    "src/ops/functional/attention/full/paged/gqa/items/attend.rs",
-    "src/ops/functional/attention/full/paged/gqa/items/slots/attend.rs",
-];
+const OPERATORS: &[&str] = &[];
 
 /// Files that still run their own passes, and name no operator.
 const PASSES: &[&str] = &[];

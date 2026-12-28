@@ -1440,6 +1440,85 @@ where
     }
 }
 
+impl<
+    'a,
+    const T: Tu,
+    const BY: Monoid,
+    Args,
+    S,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    Source,
+    Elem,
+    O,
+    Unit,
+    F,
+    Stage,
+    Stashed,
+> Module<Args>
+    for Fold<BY, DmTensor<Out, Chip, Cluster, Slice, Elem>, Slices<O, Span>, Unit, Rescaled<F>>
+where
+    Args: Call<Beside, Inputs = (DmTensorView<'a, In, Chip, Cluster, Slice, Source>, usize), Sink = S>,
+    S: Sink<T, Out, Chip, Cluster, Slice, Elem>,
+    In: MaterializableScalar + FetchCast<f32>,
+    Out: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Elem: M,
+    O: Fetching<In>,
+    Unit: TensorUnit<Context = TuContext<T>>,
+    F: for<'l> Fn(
+        Lanes<
+            'l,
+            T,
+            Tag,
+            Chip,
+            Cluster,
+            Slice,
+            O::Time,
+            O::Packet,
+            f32,
+            Fresh,
+            stage::Standalone,
+            { stage::VeOrder::InterFirst },
+            { stage::Way::Way8 },
+        >,
+    ) -> Lanes<
+        'l,
+        T,
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        O::Time,
+        O::Packet,
+        f32,
+        Stashed,
+        stage::Standalone,
+        { stage::VeOrder::InterFirst },
+        { stage::Way::Way8 },
+    >,
+    Stage: stage::Stage,
+    Stashed: StashState,
+{
+    type Output = S::Output;
+
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let ((input, depth), sink) = args.split();
+        let stream = read::<T, O, _, f32, _, _, _, _>(Unit::context(device), input)
+            .vector_inter_slice_reduce_span(const { BY.across() }, depth)
+            .vector_intra_slice_tag(TagMode::Zero);
+        sink.store(<Out as Float>::trim::<_, _, _, _, _, _, _, O::Kept>(
+            (self.1.0)(Lanes(stream)).0.vector_final(),
+        ))
+    }
+}
+
 impl<'a, const BY: Monoid, In, Chip, Cluster, Slice, To, Source, Elem, O, Rows, F, Stage, Stashed>
     Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
     for Fold<

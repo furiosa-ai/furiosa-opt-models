@@ -195,6 +195,31 @@ impl<Chip, Cluster, Slice, To, Sums: Order, Out: Float, Rows: M>
     }
 }
 
+/// The sums passed through the Vector Engine untagged, then turned.
+pub struct Tagged;
+
+impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float, Time: M, Kept: M>
+    Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Turned<Tagged, Time, Kept>
+{
+    type Pos = PositionCommitTrim;
+    type Time = Time;
+    type Packet = Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, Slice, Time, Kept>
+    where
+        Out: Stored,
+    {
+        Out::turn(
+            sums.vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final(),
+        )
+    }
+}
+
 /// The stage function of a contraction's sums, eight lanes wide.
 pub struct Mapped<F>(F);
 
@@ -308,6 +333,52 @@ where
 
 /// The sums times one number, on the unit before the vector engine's lanes.
 pub struct Scaled(pub f32);
+
+impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float>
+    Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Scaled
+{
+    type Pos = PositionCommitTrim;
+    type Time = Sums::Time;
+    type Packet = Sums::Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, Slice, Sums::Time, Sums::Kept>
+    where
+        Out: Stored,
+    {
+        <Out as Float>::trim(sums.vector_init().vector_scale(self.0).vector_final())
+    }
+}
+
+/// The sums times one number, plus registers added on the eight-lane clip unit.
+pub struct ScaledPlus<'a, Held>(pub f32, pub &'a Held);
+
+impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float, Held: M>
+    Finish<Chip, Cluster, Slice, Slice, Sums, Out>
+    for ScaledPlus<'_, VrfTensor<f32, Chip, Cluster, Slice, Held>>
+{
+    type Pos = PositionCommitTrim;
+    type Time = Sums::Time;
+    type Packet = Sums::Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, Slice, Sums::Time, Sums::Kept>
+    where
+        Out: Stored,
+    {
+        <Out as Float>::trim(
+            sums.vector_init()
+                .vector_scale(self.0)
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpF32::Add, self.1)
+                .vector_final(),
+        )
+    }
+}
 
 impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float, Time: M, Kept: M>
     Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Turned<Scaled, Time, Kept>

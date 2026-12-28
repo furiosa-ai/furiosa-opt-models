@@ -2,10 +2,9 @@ use super::*;
 use crate::Module;
 use crate::ops::functional::embedding::gather::Gather;
 use crate::ops::functional::embedding::gather::{Prefix, Read};
-use crate::ops::primitives::Packets;
-use crate::ops::primitives::Routed;
+use crate::ops::primitives::fold::dot::products::{Products, Stay, Tagged, Turned};
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, Map, Turn, ZipWith};
+use crate::ops::primitives::{Contramap, Fold, Map, Monoid, Packets, Routed, Turn, ZipWith};
 use std::marker::PhantomData;
 
 pub(super) type DmSlices<KvHeads> = m![KvHeads % 4, Cache / Block # 64];
@@ -393,18 +392,21 @@ impl<KvHeads: AxisName, Groups: AxisName, P: Panel, T: AxisName>
         > = Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
             .forward(context, ones.view());
         let mut total = state::Running::<KvHeads, Groups, T>::new();
-        context.main.begin(probabilities.view())
-            .fetch::<m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32], m![{ Keys<P> } % 32]>()
-            .collect::<m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32, { Keys<P> } % 32 / 16],
-                m![{ Keys<P> } % 16]>()
-            .contract_outer::<m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32], m![{ Keys<P> } % 32],
-                _, _, _>(&ones)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![{ Tiles<T> }, Rows % 8]>()
-            .contract_lane::<m![{ Tiles<T> }, Rows % 8], m![1 # 8]>(LaneMode::Sequential)
-            .vector_init().vector_intra_slice_tag(TagMode::Zero).vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit_view(total.view_mut());
+        Fold::<
+            { Monoid::Sum },
+            state::Running<KvHeads, Groups, T>,
+            Products<
+                Packets<m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32], m![{ Keys<P> } % 32]>,
+                Packets<
+                    m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32, { Keys<P> } % 32 / 16],
+                    m![{ Keys<P> } % 16],
+                >,
+                Packets<m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32], m![{ Keys<P> } % 32]>,
+                Packets<m![{ Tiles<T> }, Rows % 8], m![1]>,
+                Packets<m![{ Tiles<T> }, Rows % 8], m![1 # 8]>,
+            >,
+        >::mapped(Stay, LaneMode::Sequential, |x| x)
+        .forward(context, (probabilities.view(), &ones, total.view_mut()));
         total
     }
 }
@@ -653,34 +655,46 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
                           d: usize| {
             // Two rows of 16 keys a packet: the fetch reads 32 contiguous bytes a row, as fast as
             // the DPE consumes them, where 8-key pieces halve the rate.
-            context.main
-                .begin(probabilities.clone())
-                .fetch::<
-                    m![{ Tiles<T> }, Rows % 8 / 2, Span1024, Cache / 16],
-                    m![Rows % 2, Cache % 16],
-                >()
-                .collect::<m![{ Tiles<T> }, Rows % 8 / 2, Span1024, Cache / 16, Rows % 2],
-                    m![Cache % 16]>()
-                .contract_outer::<m![
-                    { Tiles<T> },
-                    Rows % 8 / 2,
-                    Span1024,
-                    Cache / 16,
-                    Head % 16 / 8
-                ],
-                    m![Rows % 2, Cache % 16], _, _, _>(value)
-                .contract_packet::<m![Rows % 2]>()
-                .contract_time::<m![{ Tiles<T> }, Rows % 8 / 2, Head % 16 / 8]>()
-                .contract_lane::<m![{ Tiles<T> }, Rows % 8 / 2, Head % 16 / 8, Head % 8],
-                    m![Rows % 2 # 8]>(LaneMode::Sequential)
-                .vector_init().vector_intra_slice_tag(TagMode::Zero).vector_final()
-                .transpose::<
+            Fold::<
+                { Monoid::Sum },
+                Weighted<KvHeads, Groups, Head, T>,
+                Products<
+                    Packets<
+                        m![{ Tiles<T> }, Rows % 8 / 2, Span1024, Cache / 16],
+                        m![Rows % 2, Cache % 16],
+                    >,
+                    Packets<
+                        m![{ Tiles<T> }, Rows % 8 / 2, Span1024, Cache / 16, Rows % 2],
+                        m![Cache % 16],
+                    >,
+                    Packets<
+                        m![{ Tiles<T> }, Rows % 8 / 2, Span1024, Cache / 16, Head % 16 / 8],
+                        m![Rows % 2, Cache % 16],
+                    >,
+                    Packets<m![{ Tiles<T> }, Rows % 8 / 2, Head % 16 / 8], m![Rows % 2]>,
+                    Packets<
+                        m![{ Tiles<T> }, Rows % 8 / 2, Head % 16 / 8, Head % 8],
+                        m![Rows % 2 # 8],
+                    >,
+                >,
+            >::products(
+                Stay,
+                LaneMode::Sequential,
+                Turned::<
+                    _,
                     m![{ Tiles<T> }, Rows % 8 / 2, Head % 16 / 2, Rows % 2],
-                    m![Head % 2 # 8],
-                >()
-                .commit_trim::<m![Head % 2]>()
-                .commit_view(weighted.view_mut().tile::<m![Head / 16], 1,
-                    m![{ Tiles<T> }, Span128, Rows % 8, Head / 16 = 1 #{!} 8, Head % 16]>(d));
+                    m![Head % 2],
+                >::new(Tagged),
+            )
+            .forward(
+                context,
+                (
+                    probabilities.clone(),
+                    value,
+                    weighted.view_mut().tile::<m![Head / 16], 1,
+                        m![{ Tiles<T> }, Span128, Rows % 8, Head / 16 = 1 #{!} 8, Head % 16]>(d),
+                ),
+            );
         };
         #[unroll]
         for d in 1..Head::SIZE / 16 {
@@ -766,27 +780,32 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, Q: M, E: 
             DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
         ),
     ) {
-        context.main.begin(query)
-        .fetch::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16],
-            m![Rows % 2, Head % 16]>()
-        .collect::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Rows % 2],
-            m![Head % 16]>()
-        .contract_outer::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Cache / 64],
-            m![Rows % 2, Head % 16], _, _, _>(key)
-        .contract_packet::<m![Rows % 2]>()
-        .contract_time::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64]>()
-        .contract_lane::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2],
-            m![Cache % 8]>(LaneMode::Interleaved)
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2,
-            Cache % 8 / 4], m![Cache % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), attention.scale)
-        .vector_widen_concat::<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2],
-            m![Cache % 8]>()
-        .vector_final()
-        .commit_trim::<m![Cache % 8]>()
-        .commit_view(scores);
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![1]>,
+            Products<
+                Packets<
+                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16],
+                    m![Rows % 2, Head % 16],
+                >,
+                Packets<
+                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Rows % 2],
+                    m![Head % 16],
+                >,
+                Packets<
+                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Cache / 64],
+                    m![Rows % 2, Head % 16],
+                >,
+                Packets<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64], m![Rows % 2]>,
+                Packets<
+                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2],
+                    m![Cache % 8],
+                >,
+            >,
+        >::mapped(Stay, LaneMode::Interleaved, |x| {
+            x.narrow().mul(attention.scale).widen()
+        })
+        .forward(context, (query, key, scores));
     }
 }
 
@@ -877,24 +896,36 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, Q: M, E: 
             DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
         ),
     ) {
-        context.main
-            .begin(probabilities)
-            .fetch::<
-                m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8],
-                m![Rows % 8 / 2, Cache % 8],
-            >()
-            .collect::<m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8, Rows % 8 / 4],
-                m![Rows % 4 / 2, Cache % 8]>()
-            .contract_outer::<m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8, Head % 32 / 8],
-                m![Rows % 8 / 2, Cache % 8], _, _, _>(value)
-            .contract_packet::<m![Rows % 8 / 2]>()
-            .contract_time::<m![{ Tiles<T> }, Rows % 2, Head / 32, Head % 32 / 8]>()
-            .contract_lane::<m![{ Tiles<T> }, Rows % 2, Head / 32, Head % 32 / 8, Head % 8],
-                m![Rows % 8 / 2 # 8]>(LaneMode::Sequential)
-            .vector_init().vector_intra_slice_tag(TagMode::Zero).vector_final()
-            .transpose::<m![{ Tiles<T> }, Rows % 2, Head / 2, Rows % 8 / 2], m![Head % 2 # 8]>()
-            .commit_trim::<m![Head % 2]>()
-            .commit_view(partials);
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![1]>,
+            Products<
+                Packets<
+                    m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8],
+                    m![Rows % 8 / 2, Cache % 8],
+                >,
+                Packets<
+                    m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8, Rows % 8 / 4],
+                    m![Rows % 4 / 2, Cache % 8],
+                >,
+                Packets<
+                    m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8, Head % 32 / 8],
+                    m![Rows % 8 / 2, Cache % 8],
+                >,
+                Packets<m![{ Tiles<T> }, Rows % 2, Head / 32, Head % 32 / 8], m![Rows % 8 / 2]>,
+                Packets<
+                    m![{ Tiles<T> }, Rows % 2, Head / 32, Head % 32 / 8, Head % 8],
+                    m![Rows % 8 / 2 # 8],
+                >,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Sequential,
+            Turned::<_, m![{ Tiles<T> }, Rows % 2, Head / 2, Rows % 8 / 2], m![Head % 2]>::new(
+                Tagged,
+            ),
+        )
+        .forward(context, (probabilities, value, partials));
     }
 }
 

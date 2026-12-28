@@ -1,9 +1,10 @@
 use super::*;
 use crate::Module;
+use crate::ops::primitives::fold::dot::products::{Products, Span as DotSpan, Stay};
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, Map, Packets, Routed, ZipWith};
-
-axes![Term = 2];
+use crate::ops::primitives::{
+    Along, Contramap, Fold, Interleave, Map, Monoid, Packets, Ring, Routed, Slices, Span, ZipWith,
+};
 
 impl<
     KvHeads: AxisName,
@@ -462,20 +463,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             &lanes,
             self.scale,
         );
-        let limit: Self::SlotsDm<Chips, i32, m![J, 1 # 8]> = context
-            .main
-            .begin(
+        let limit: Self::SlotsDm<Chips, i32, m![J, 1 # 8]> =
+            Contramap::<Self::SlotsDm<Chips, i32, m![J, 1 # 8]>, Ring<16, Main>>::new().forward(
+                context,
                 limits
                     .view()
                     .tile::<m![Waves], 1, m![Waves = 1 # Waves, J, 1 # 8]>(wave),
-            )
-            .fetch::<m![J], m![1 # 8]>()
-            .switch::<ColumnSlices<m![Block]>, m![J]>(SwitchConfig::CustomBroadcast {
-                ring_size: 16,
-            })
-            .collect::<m![J], m![1 # 8]>()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+            );
         let limit: Self::SlotsVrf<Chips, i32, m![J, 1 # 8]> =
             Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
                 .forward(context, limit.view());
@@ -509,36 +503,27 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                     (),
                 ),
             );
-        let local: Self::SlotsLocal<Chips, J> = context
-            .main
-            .begin(scores.view())
-            .fetch::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
-            .collect::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
-            .vector_init()
-            .vector_tagged(&present)
-            .vector_logic(LogicBinaryOpF32::BitAnd, Branched::imm(CLEARED, 0.0f32))
-            .vector_narrow_split::<m![{ Self::SlotsRows<J> }, T / 4], m![T % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, Branched::imm(CLEARED, f32::NEG_INFINITY))
-            .vector_intra_slice_reduce::<T, Self::SlotsRows<J>, m![1 # 4]>(
-                IntraSliceReduceOpF32::Max,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let local: Self::SlotsLocal<Chips, J> = Fold::<
+            { Monoid::Max },
+            Self::SlotsLocal<Chips, J>,
+            Along<T, Packets<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>, Self::SlotsRows<J>>,
+        >::on(
+            Main,
+            |x| {
+                x.and(Branched::imm(CLEARED, 0.0f32))
+                    .narrow()
+                    .add(Branched::imm(CLEARED, f32::NEG_INFINITY))
+            },
+            |m| m.pad(),
+        )
+        .forward(context, ((scores.view(), &present), ()));
         let before = Self::slots_operand::<J, Chips>(context, &old.peak);
-        context
-            .main
-            .begin(local.view())
-            .fetch::<Self::SlotsRows<J>, m![1 # 8]>()
-            .collect::<Self::SlotsRows<J>, m![1 # 8]>()
-            .vector_init()
-            .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Max, slices)
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Max, &before)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit_view(new.peak.view_mut());
+        Fold::<
+            { Monoid::Max },
+            Self::SlotsLocal<Chips, J>,
+            Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>, Span>,
+        >::after(Main, |x| x.max(&before))
+        .forward(context, (local.view(), slices, new.peak.view_mut()));
         let top = Self::slots_operand::<J, Chips>(context, &new.peak);
         ZipWith::<DmTensor<f32, _, _, _, m![{ Self::SlotsRows<J> }, 1 # 8]>>::eights(
             Main,
@@ -564,48 +549,31 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             m![J, KvHeads, T],
         > = Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
             .forward(context, probabilities.view());
-        let local: Self::SlotsLocal<Chips, J> = context
-            .main
-            .begin(probabilities.view())
-            .fetch::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Self::SlotsRows<J> }, T / 4], m![T % 4]>()
-            .vector_intra_slice_reduce::<T, Self::SlotsRows<J>, m![1 # 4]>(
-                IntraSliceReduceOpF32::Add,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let now: Self::SlotsLocal<Chips, J> = context
-            .main
-            .begin(local.view())
-            .fetch::<Self::SlotsRows<J>, m![1 # 8]>()
-            .collect::<Self::SlotsRows<J>, m![1 # 8]>()
-            .vector_init()
-            .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Add, slices)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let weighted: Self::SlotsPartial<Chips, J> = context
-            .main
-            .begin(values.view())
-            .fetch::<m![J, KvHeads, Head / 32, T], m![Head % 32]>()
-            .collect::<m![J, KvHeads, Head / 32, T, Head % 32 / 16], m![Head % 16]>()
-            .contract_outer::<m![J, KvHeads, Head / 32, T], m![Head % 32], _, _, _>(&weights)
-            .contract_packet::<m![Head % 32]>()
-            .contract_time::<m![J, KvHeads, Head / 32]>()
-            .contract_lane::<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>(
-                LaneMode::Sequential,
-            )
-            .vector_init()
-            .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Add, slices)
-            .vector_final()
-            .commit_trim::<m![Head % 8]>()
-            .commit();
+        let local: Self::SlotsLocal<Chips, J> = Fold::<
+            { Monoid::Sum },
+            Self::SlotsLocal<Chips, J>,
+            Along<T, Packets<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>, Self::SlotsRows<J>>,
+        >::on(Main, |x| x.narrow(), |s| s.pad())
+        .forward(context, probabilities.view());
+        let now: Self::SlotsLocal<Chips, J> = Fold::<
+            { Monoid::Sum },
+            Self::SlotsLocal<Chips, J>,
+            Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>, Span>,
+        >::new(Main)
+        .forward(context, (local.view(), slices));
+        let weighted: Self::SlotsPartial<Chips, J> =
+            Fold::<
+                { Monoid::Sum },
+                Self::SlotsPartial<Chips, J>,
+                Products<
+                    Packets<m![J, KvHeads, Head / 32, T], m![Head % 32]>,
+                    Packets<m![J, KvHeads, Head / 32, T, Head % 32 / 16], m![Head % 16]>,
+                    Packets<m![J, KvHeads, Head / 32, T], m![Head % 32]>,
+                    Packets<m![J, KvHeads, Head / 32], m![Head % 32]>,
+                    Packets<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>,
+                >,
+            >::products(Stay, LaneMode::Sequential, DotSpan(slices))
+            .forward(context, (values.view(), &weights, ()));
         let factor = Self::slots_operand::<J, Chips>(context, scale);
         // SAFETY: `1 # 8` and `Lane` lay out the same eight cells of each row.
         let (carried, wave_mass, mass): (
@@ -619,20 +587,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 new.mass.view_mut().reshape(),
             )
         };
-        context
-            .main
-            .begin_interleaved::<Term, _, _, _, _, _>(carried, wave_mass)
-            .fetch::<m![{ Self::SlotsRows<J> }, Term], m![Lane]>()
-            .collect::<m![{ Self::SlotsRows<J> }, Term], m![Lane]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Term, Self::SlotsRows<J>>()
-            .vector_narrow_split::<m![{ Self::SlotsRows<J> }, Lane / 4], m![Lane % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &factor, ())
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<Self::SlotsRows<J>, m![Lane]>()
-            .vector_final()
-            .commit_trim::<m![Lane]>()
-            .commit_view(mass);
+        ZipWith::<
+            Self::SlotsDm<Chips, f32, m![{ Self::SlotsRows<J> }, Lane]>,
+            Interleave<Self::SlotsRows<J>>,
+        >::on(Main, |pair, factor| pair.mul(factor, ()).zip_add())
+        .forward(context, (carried, wave_mass, &factor, mass));
         (weighted, factor)
     }
 
@@ -684,20 +643,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             &lanes,
             self.scale,
         );
-        let limit: Self::SlotsDm<Chips, i32, m![J, 1 # 8]> = context
-            .main
-            .begin(
+        let limit: Self::SlotsDm<Chips, i32, m![J, 1 # 8]> =
+            Contramap::<Self::SlotsDm<Chips, i32, m![J, 1 # 8]>, Ring<16, Main>>::new().forward(
+                context,
                 limits
                     .view()
                     .tile::<m![Waves], 1, m![Waves = 1 # Waves, J, 1 # 8]>(wave),
-            )
-            .fetch::<m![J], m![1 # 8]>()
-            .switch::<ColumnSlices<m![Block]>, m![J]>(SwitchConfig::CustomBroadcast {
-                ring_size: 16,
-            })
-            .collect::<m![J], m![1 # 8]>()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+            );
         let limit: Self::SlotsVrf<Chips, i32, m![J, 1 # 8]> =
             Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
                 .forward(context, limit.view());
@@ -731,33 +683,26 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                     (),
                 ),
             );
-        let local: Self::SlotsLocal<Chips, J> = context
-            .main
-            .begin(scores.view())
-            .fetch::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
-            .collect::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
-            .vector_init()
-            .vector_tagged(&present)
-            .vector_logic(LogicBinaryOpF32::BitAnd, Branched::imm(CLEARED, 0.0f32))
-            .vector_narrow_split::<m![{ Self::SlotsRows<J> }, T / 4], m![T % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, Branched::imm(CLEARED, f32::NEG_INFINITY))
-            .vector_intra_slice_reduce::<T, Self::SlotsRows<J>, m![1 # 4]>(
-                IntraSliceReduceOpF32::Max,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        context
-            .main
-            .begin(local.view())
-            .fetch::<Self::SlotsRows<J>, m![1 # 8]>()
-            .collect::<Self::SlotsRows<J>, m![1 # 8]>()
-            .vector_init()
-            .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Max, slices)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit_view(new.peak.view_mut());
+        let local: Self::SlotsLocal<Chips, J> = Fold::<
+            { Monoid::Max },
+            Self::SlotsLocal<Chips, J>,
+            Along<T, Packets<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>, Self::SlotsRows<J>>,
+        >::on(
+            Main,
+            |x| {
+                x.and(Branched::imm(CLEARED, 0.0f32))
+                    .narrow()
+                    .add(Branched::imm(CLEARED, f32::NEG_INFINITY))
+            },
+            |m| m.pad(),
+        )
+        .forward(context, ((scores.view(), &present), ()));
+        Fold::<
+            { Monoid::Max },
+            Self::SlotsLocal<Chips, J>,
+            Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>, Span>,
+        >::new(Main)
+        .forward(context, (local.view(), slices, new.peak.view_mut()));
         let top = Self::slots_operand::<J, Chips>(context, &new.peak);
         let probabilities: Self::SlotsWeights<Chips, T, J> =
             ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, (present, top)| {
@@ -778,32 +723,18 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             m![J, KvHeads, T],
         > = Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
             .forward(context, probabilities.view());
-        let local: Self::SlotsLocal<Chips, J> = context
-            .main
-            .begin(probabilities.view())
-            .fetch::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Self::SlotsRows<J> }, T / 4], m![T % 4]>()
-            .vector_intra_slice_reduce::<T, Self::SlotsRows<J>, m![1 # 4]>(
-                IntraSliceReduceOpF32::Add,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        context
-            .main
-            .begin(local.view())
-            .fetch::<Self::SlotsRows<J>, m![1 # 8]>()
-            .collect::<Self::SlotsRows<J>, m![1 # 8]>()
-            .vector_init()
-            .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Add, slices)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit_view(new.mass.view_mut());
+        let local: Self::SlotsLocal<Chips, J> = Fold::<
+            { Monoid::Sum },
+            Self::SlotsLocal<Chips, J>,
+            Along<T, Packets<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>, Self::SlotsRows<J>>,
+        >::on(Main, |x| x.narrow(), |s| s.pad())
+        .forward(context, probabilities.view());
+        Fold::<
+            { Monoid::Sum },
+            Self::SlotsLocal<Chips, J>,
+            Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>, Span>,
+        >::new(Main)
+        .forward(context, (local.view(), slices, new.mass.view_mut()));
         (values, weights)
     }
 
@@ -843,42 +774,32 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 tables,
                 (in_dm, (wave, new)),
             );
-            context
-                .main
-                .begin(values.view())
-                .fetch::<m![J, KvHeads, Head / 32, T], m![Head % 32]>()
-                .collect::<m![J, KvHeads, Head / 32, T, Head % 32 / 16], m![Head % 16]>()
-                .contract_outer::<m![J, KvHeads, Head / 32, T], m![Head % 32], _, _, _>(&weights)
-                .contract_packet::<m![Head % 32]>()
-                .contract_time::<m![J, KvHeads, Head / 32]>()
-                .contract_lane::<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>(
-                    LaneMode::Sequential,
-                )
-                .vector_init()
-                .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Add, tables.1)
-                .vector_final()
-                .commit_trim::<m![Head % 8]>()
-                .commit_view(new.sum.view_mut());
+            Fold::<
+                { Monoid::Sum },
+                Self::SlotsPartial<Chips, J>,
+                Products<
+                    Packets<m![J, KvHeads, Head / 32, T], m![Head % 32]>,
+                    Packets<m![J, KvHeads, Head / 32, T, Head % 32 / 16], m![Head % 16]>,
+                    Packets<m![J, KvHeads, Head / 32, T], m![Head % 32]>,
+                    Packets<m![J, KvHeads, Head / 32], m![Head % 32]>,
+                    Packets<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>,
+                >,
+            >::products(Stay, LaneMode::Sequential, DotSpan(tables.1))
+            .forward(context, (values.view(), &weights, new.sum.view_mut()));
         } else {
             let (weighted, factor) = self.slots_body::<D, T, J, Waves, Chips>(
                 context,
                 tables,
                 (in_dm, (wave, (old, new, scale))),
             );
-            context
-                .main
-                .begin_interleaved::<Term, _, _, _, _, _>(old.sum.view(), weighted.view())
-                .fetch::<m![{ Self::SlotsRows<J> }, Head / 8, Term], m![Head % 8]>()
-                .collect::<m![{ Self::SlotsRows<J> }, Head / 8, Term], m![Head % 8]>()
-                .vector_init()
-                .vector_intra_slice_unzip::<Term, m![{ Self::SlotsRows<J> }, Head / 8]>()
-                .vector_narrow_split::<m![{ Self::SlotsRows<J> }, Head / 4], m![Head % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &factor, ())
-                .vector_fp_zip(FpBinaryOp::AddF)
-                .vector_widen_concat::<m![{ Self::SlotsRows<J> }, Head / 8], m![Head % 8]>()
-                .vector_final()
-                .commit_trim::<m![Head % 8]>()
-                .commit_view(new.sum.view_mut());
+            ZipWith::<
+                Self::SlotsPartial<Chips, J>,
+                Interleave<m![{ Self::SlotsRows<J> }, Head / 8]>,
+            >::on(Main, |pair, factor| pair.mul(factor, ()).zip_add())
+            .forward(
+                context,
+                (old.sum.view(), weighted.view(), &factor, new.sum.view_mut()),
+            );
         }
     }
 
@@ -918,32 +839,25 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 tables,
                 (in_dm, (wave, new)),
             );
-            let weighted: Self::SlotsPartial<Chips, J> = context
-                .main
-                .begin(values.view())
-                .fetch::<m![J, KvHeads, Head / 32, T], m![Head % 32]>()
-                .collect::<m![J, KvHeads, Head / 32, T, Head % 32 / 16], m![Head % 16]>()
-                .contract_outer::<m![J, KvHeads, Head / 32, T], m![Head % 32], _, _, _>(&weights)
-                .contract_packet::<m![Head % 32]>()
-                .contract_time::<m![J, KvHeads, Head / 32]>()
-                .contract_lane::<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>(
-                    LaneMode::Sequential,
+            let weighted: Self::SlotsPartial<Chips, J> =
+                Fold::<
+                    { Monoid::Sum },
+                    Self::SlotsPartial<Chips, J>,
+                    Products<
+                        Packets<m![J, KvHeads, Head / 32, T], m![Head % 32]>,
+                        Packets<m![J, KvHeads, Head / 32, T, Head % 32 / 16], m![Head % 16]>,
+                        Packets<m![J, KvHeads, Head / 32, T], m![Head % 32]>,
+                        Packets<m![J, KvHeads, Head / 32], m![Head % 32]>,
+                        Packets<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>,
+                    >,
+                >::products(Stay, LaneMode::Sequential, DotSpan(tables.1))
+                .forward(context, (values.view(), &weights, ()));
+            let total: Self::SlotsOperand<Chips, J> =
+                Map::<Self::SlotsOperand<Chips, J>, Packets<Self::SlotsRows<J>, m![1 # 8]>>::on(
+                    Main,
+                    |x| x.plus(1e-6f32 / 2.0),
                 )
-                .vector_init()
-                .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Add, tables.1)
-                .vector_final()
-                .commit_trim::<m![Head % 8]>()
-                .commit();
-            let total: Self::SlotsOperand<Chips, J> = context
-                .main
-                .begin(new.mass.view())
-                .fetch::<Self::SlotsRows<J>, m![1 # 8]>()
-                .collect::<Self::SlotsRows<J>, m![1 # 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_clip(ClipBinaryOpF32::Add, 1e-6f32 / 2.0)
-                .vector_final()
-                .to_vrf(&mut context.sub);
+                .forward(context, new.mass.view());
             ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Main, |x, total| x.div(total))
                 .forward(context, (weighted.view(), &total))
         } else {
@@ -952,32 +866,22 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 tables,
                 (in_dm, (wave, (old, new, scale))),
             );
-            let total: Self::SlotsOperand<Chips, J> = context
-                .main
-                .begin(new.mass.view())
-                .fetch::<Self::SlotsRows<J>, m![1 # 8]>()
-                .collect::<Self::SlotsRows<J>, m![1 # 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_clip(ClipBinaryOpF32::Add, 1e-6f32 / 2.0)
-                .vector_final()
-                .to_vrf(&mut context.sub);
-            context
-                .main
-                .begin_interleaved::<Term, _, _, _, _, _>(old.sum.view(), weighted.view())
-                .fetch::<m![{ Self::SlotsRows<J> }, Head / 8, Term], m![Head % 8]>()
-                .collect::<m![{ Self::SlotsRows<J> }, Head / 8, Term], m![Head % 8]>()
-                .vector_init()
-                .vector_intra_slice_unzip::<Term, m![{ Self::SlotsRows<J> }, Head / 8]>()
-                .vector_narrow_split::<m![{ Self::SlotsRows<J> }, Head / 4], m![Head % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &factor, ())
-                .vector_fp_zip(FpBinaryOp::AddF)
-                .vector_fp_div(&total)
-                .vector_widen_concat::<m![{ Self::SlotsRows<J> }, Head / 8], m![Head % 8]>()
-                .vector_final()
-                .cast::<bf16, m![Head % 8 # 16]>()
-                .commit_trim::<m![Head % 8]>()
-                .commit()
+            let total: Self::SlotsOperand<Chips, J> =
+                Map::<Self::SlotsOperand<Chips, J>, Packets<Self::SlotsRows<J>, m![1 # 8]>>::on(
+                    Main,
+                    |x| x.plus(1e-6f32 / 2.0),
+                )
+                .forward(context, new.mass.view());
+            ZipWith::<
+                Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]>,
+                Interleave<m![{ Self::SlotsRows<J> }, Head / 8]>,
+            >::on(Main, |pair, (factor, total)| {
+                pair.mul(factor, ()).zip_add().div(total)
+            })
+            .forward(
+                context,
+                (old.sum.view(), weighted.view(), (&factor, &total)),
+            )
         }
     }
 

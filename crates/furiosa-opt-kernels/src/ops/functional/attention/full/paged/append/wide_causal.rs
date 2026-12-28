@@ -1,9 +1,10 @@
 use super::*;
 use crate::Module;
-use crate::ops::primitives::Packets;
-use crate::ops::primitives::Routed;
+use crate::ops::primitives::fold::dot::products::{Products, Scaled, ScaledPlus, Stay};
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, Map, Turn, ZipWith};
+use crate::ops::primitives::{
+    Along, Contramap, Fold, Interleave, Map, Monoid, Packets, Routed, Turn, ZipWith,
+};
 
 axes![
     Panels4 = 4,
@@ -281,55 +282,60 @@ fn weigh_dims_tile<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: A
     out: &mut AccF32<Tiles, KvHeads, Groups, Head>,
     d: usize,
 ) {
-    device
-        .main
-        .begin(weights.view())
-        .fetch::<m![{ Symbol<Tiles> }, Rows % 8 / 2, Panels4, Cache / 16], m![
-            Rows % 2,
-            Cache % 16
-        ]>()
-        .collect::<
-            m![{ Symbol<Tiles> }, Rows % 8 / 2, Panels4, Cache / 16, Rows % 2],
-            m![Cache % 16],
-        >()
-        .contract_outer::<
-            m![
+    Fold::<
+        { Monoid::Sum },
+        AccF32<Tiles, KvHeads, Groups, Head>,
+        Products<
+            Packets<
+                m![{ Symbol<Tiles> }, Rows % 8 / 2, Panels4, Cache / 16],
+                m![Rows % 2, Cache % 16],
+            >,
+            Packets<
+                m![{ Symbol<Tiles> }, Rows % 8 / 2, Panels4, Cache / 16, Rows % 2],
+                m![Cache % 16],
+            >,
+            Packets<
+                m![
+                    { Symbol<Tiles> },
+                    Rows % 8 / 2,
+                    Panels4,
+                    Cache / 16,
+                    Head % 32 / 16,
+                    Head % 16 / 8
+                ],
+                m![Rows % 2, Cache % 16],
+            >,
+            Packets<
+                m![{ Symbol<Tiles> }, Rows % 8 / 2, Head % 32 / 16, Head % 16 / 8],
+                m![Rows % 2],
+            >,
+            Packets<
+                m![
+                    { Symbol<Tiles> },
+                    Rows % 8 / 2,
+                    Head % 32 / 16,
+                    Head % 16 / 8,
+                    Rows % 2
+                ],
+                m![Head % 8],
+            >,
+        >,
+    >::mapped(Stay, LaneMode::Interleaved, |x| x)
+    .forward(
+        device,
+        (
+            weights.view(),
+            v_trf,
+            out.view_mut().tile::<m![Head / 32], 1, m![
                 { Symbol<Tiles> },
                 Rows % 8 / 2,
-                Panels4,
-                Cache / 16,
-                Head % 32 / 16,
-                Head % 16 / 8
-            ],
-            m![Rows % 2, Cache % 16],
-            _,
-            _,
-            _,
-        >(v_trf)
-        .contract_packet::<m![Rows % 2]>()
-        .contract_time::<m![{ Symbol<Tiles> }, Rows % 8 / 2, Head % 32 / 16, Head % 16 / 8]>()
-        .contract_lane::<
-            m![
-                { Symbol<Tiles> },
-                Rows % 8 / 2,
-                Head % 32 / 16,
-                Head % 16 / 8,
-                Rows % 2
-            ],
-            m![Head % 8],
-        >(LaneMode::Interleaved)
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_final()
-        .commit_trim::<m![Head % 8]>()
-        .commit_view(out.view_mut().tile::<m![Head / 32], 1, m![
-            { Symbol<Tiles> },
-            Rows % 8 / 2,
-            Head / 32 = 1 #{!} (Head / 32),
-            Head % 32 / 8,
-            Rows % 2,
-            Head % 8
-        ]>(d));
+                Head / 32 = 1 #{!} (Head / 32),
+                Head % 32 / 8,
+                Rows % 2,
+                Head % 8
+            ]>(d),
+        ),
+    );
 }
 
 fn weigh_window_dims<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
@@ -388,35 +394,27 @@ fn score_single_tile<
                 Cache
             ],
         >(p);
-    let base = device
-        .main
-        .begin(q_tile)
-        .fetch::<m![Rows % 8 / 2, Cache / 8 % 8, Head / 16], m![Rows % 2, Head % 16]>()
-        .collect::<m![Rows % 8 / 2, Cache / 8 % 8, Head / 16, Rows % 2], m![Head % 16]>()
-        .contract_outer::<
-            m![Rows % 8 / 2, Cache / 8 % 8, Head / 16, Cache / 64],
-            m![Rows % 2, Head % 16],
-            _,
-            _,
-            _,
-        >(k_trf)
-        .contract_packet::<m![Rows % 2]>()
-        .contract_time::<m![Rows % 8 / 2, Cache / 8 % 8, Cache / 64]>()
-        .contract_lane::<m![Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2], m![Cache % 8]>(
-            LaneMode::Interleaved,
-        )
-        .vector_init()
-        .vector_scale(scale);
+    type ScoreOrder<Head> = Products<
+        Packets<m![Rows % 8 / 2, Cache / 8 % 8, Head / 16], m![Rows % 2, Head % 16]>,
+        Packets<m![Rows % 8 / 2, Cache / 8 % 8, Head / 16, Rows % 2], m![Head % 16]>,
+        Packets<m![Rows % 8 / 2, Cache / 8 % 8, Head / 16, Cache / 64], m![Rows % 2, Head % 16]>,
+        Packets<m![Rows % 8 / 2, Cache / 8 % 8, Cache / 64], m![Rows % 2]>,
+        Packets<m![Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2], m![Cache % 8]>,
+    >;
     if let Some(bias) = diag_vrf {
-        base.vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Add, bias)
-            .vector_final()
-            .commit_trim::<m![Cache % 8]>()
-            .commit_view(dst);
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![1]>,
+            ScoreOrder<Head>,
+        >::products(Stay, LaneMode::Interleaved, ScaledPlus(scale, bias))
+        .forward(device, (q_tile, k_trf, dst));
     } else {
-        base.vector_final()
-            .commit_trim::<m![Cache % 8]>()
-            .commit_view(dst);
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![1]>,
+            ScoreOrder<Head>,
+        >::products(Stay, LaneMode::Interleaved, Scaled(scale))
+        .forward(device, (q_tile, k_trf, dst));
     }
 }
 
@@ -501,35 +499,30 @@ fn score_tail_tiles<
                 m![{ Symbol<R> } #{!} ({ Symbol<Tiles> }), Rows % 8, Panels4 = 1 #{!} Panels4, Cache],
             >()
     };
-    device
-        .main
-        .begin(q_slice)
-        .fetch::<m![{ Symbol<R> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16], m![
-            Rows % 2,
-            Head % 16
-        ]>()
-        .collect::<
-            m![{ Symbol<R> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Rows % 2],
-            m![Head % 16],
-        >()
-        .contract_outer::<
-            m![{ Symbol<R> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Cache / 64],
-            m![Rows % 2, Head % 16],
-            _,
-            _,
-            _,
-        >(k_trf)
-        .contract_packet::<m![Rows % 2]>()
-        .contract_time::<m![{ Symbol<R> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64]>()
-        .contract_lane::<
-            m![{ Symbol<R> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2],
-            m![Cache % 8],
-        >(LaneMode::Interleaved)
-        .vector_init()
-        .vector_scale(scale)
-        .vector_final()
-        .commit_trim::<m![Cache % 8]>()
-        .commit_view(dst);
+    Fold::<
+        { Monoid::Sum },
+        DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![1]>,
+        Products<
+            Packets<
+                m![{ Symbol<R> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16],
+                m![Rows % 2, Head % 16],
+            >,
+            Packets<
+                m![{ Symbol<R> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Rows % 2],
+                m![Head % 16],
+            >,
+            Packets<
+                m![{ Symbol<R> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Cache / 64],
+                m![Rows % 2, Head % 16],
+            >,
+            Packets<m![{ Symbol<R> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64], m![Rows % 2]>,
+            Packets<
+                m![{ Symbol<R> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2],
+                m![Cache % 8],
+            >,
+        >,
+    >::products(Stay, LaneMode::Interleaved, Scaled(scale))
+    .forward(device, (q_slice, k_trf, dst));
 }
 
 fn score_causal_8<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
@@ -765,26 +758,16 @@ fn softmax_safe<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
     Stat<Tiles, KvHeads, Groups>,
 ) {
     let flat: WinFlat<f32, Tiles, KvHeads, Groups> = unsafe { win_scores.reshape() };
-    let m: Stat<Tiles, KvHeads, Groups> = device
-        .main
-        .begin(flat.view())
-        .fetch::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
-        .collect::<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 4],
-            m![{ Keys<Half> } % 4],
-        >()
-        .vector_intra_slice_reduce::<
+    let m: Stat<Tiles, KvHeads, Groups> = Fold::<
+        { Monoid::Max },
+        Stat<Tiles, KvHeads, Groups>,
+        Along<
             <Half as Panel>::Keys,
+            Packets<m![{ Symbol<Tiles> }, Rows % 8, { Keys<Half> } / 8], m![{ Keys<Half> } % 8]>,
             m![{ Symbol<Tiles> }, Rows % 8],
-            m![1 # 4],
-        >(IntraSliceReduceOpF32::Max)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit();
+        >,
+    >::on(Main, |x| x.narrow(), |m| m.pad())
+    .forward(device, flat.view());
     let m_vrf: StatVrf<Tiles, KvHeads, Groups> =
         Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, m.view());
     let flat_w: WinFlat<bf16, Tiles, KvHeads, Groups> =
@@ -925,19 +908,12 @@ pub(super) fn attend_pair_fresh<
         >()
     }
     .tile::<m![{ Symbol<Halves> }], 1, HalfOf<m![1 # 8]>>(0);
-    let inv_l0_h0: StatVrf<TileGroup, KvHeads, Groups> = device
-        .sub
-        .begin(l0_h0)
-        .fetch::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .collect::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_trim::<m![1 # 4]>()
-        .vector_fp_binary(FpBinaryOp::AddF, 1e-30f32)
-        .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .to_vrf();
+    let inv_l0_h0: StatVrf<TileGroup, KvHeads, Groups> =
+        Map::<
+            StatVrf<TileGroup, KvHeads, Groups>,
+            Packets<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>,
+        >::on(Sub, |x| x.first().add(1e-30f32).rdiv(1.0f32).pad())
+        .forward(device, l0_h0);
     let pv0_h0 = unsafe {
         pv0.view().reshape::<
             Chip,
@@ -1019,30 +995,18 @@ pub(super) fn attend_pair_fresh<
         >()
     }
     .tile::<m![{ Symbol<Halves> }], 1, HalfOf<m![1 # 8]>>(1);
-    let w_new: StatVrf<TileGroup, KvHeads, Groups> = device
-        .sub
-        .begin(denom.view())
-        .fetch::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .collect::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_trim::<m![1 # 4]>()
-        .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .to_vrf();
-    let w_old: StatVrf<TileGroup, KvHeads, Groups> = device
-        .main
-        .begin(l0_h1)
-        .fetch::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .collect::<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_trim::<m![1 # 4]>()
-        .vector_fp_div_with_mode(BinaryArgMode::Mode10, &w_new)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .to_vrf(&mut device.sub);
+    let w_new: StatVrf<TileGroup, KvHeads, Groups> =
+        Map::<
+            StatVrf<TileGroup, KvHeads, Groups>,
+            Packets<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>,
+        >::on(Sub, |x| x.first().rdiv(1.0f32).pad())
+        .forward(device, denom.view());
+    let w_old: StatVrf<TileGroup, KvHeads, Groups> =
+        Map::<
+            StatVrf<TileGroup, KvHeads, Groups>,
+            Packets<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>,
+        >::on(Main, |x| x.first().rdiv(&w_new).pad())
+        .forward(device, l0_h1);
     drop(denom);
 
     let pv0_h1 = unsafe {
@@ -1068,27 +1032,19 @@ pub(super) fn attend_pair_fresh<
         >()
     }
     .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![Head]>>(1);
-    device
-        .main
-        .begin_interleaved::<Summand, _, _, _, _, _>(pv0_h1, pv1.view())
-        .fetch::<
-            m![{ Symbol<TileGroup> }, Rows % 8 / 2, Rows % 2, Head / 32, Head % 32 / 8, Summand],
-            m![Head % 8],
-        >()
-        .collect::<m![{ Symbol<TileGroup> }, Rows % 8, Head / 8, Summand], m![Head % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Summand, m![{ Symbol<TileGroup> }, Rows % 8, Head / 8]>()
-        .vector_narrow_split::<
-            m![{ Symbol<TileGroup> }, Rows % 8, Head / 8, Head % 8 / 4],
-            m![Head % 4],
-        >()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &w_old, ())
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), &w_new)
-        .vector_fp_zip(FpBinaryOp::AddF)
-        .vector_widen_concat::<m![{ Symbol<TileGroup> }, Rows % 8, Head / 8], m![Head % 8]>()
-        .vector_final()
-        .commit_trim::<m![Head % 8]>()
-        .commit_view(carry_h1_dst);
+    ZipWith::<
+        DmTensor<
+            f32,
+            Chip,
+            Cluster<KvHeads>,
+            Slice<KvHeads, Groups>,
+            m![{ Symbol<TileGroup> }, Rows % 8, Head],
+        >,
+        Interleave<m![{ Symbol<TileGroup> }, Rows % 8, Head / 8]>,
+    >::on(Main, |pair, (w_old, w_new)| {
+        pair.mul(w_old, ()).mul1((), w_new).zip_add()
+    })
+    .forward(device, (pv0_h1, pv1.view(), (&w_old, &w_new), carry_h1_dst));
     drop(w_old);
     drop(w_new);
 

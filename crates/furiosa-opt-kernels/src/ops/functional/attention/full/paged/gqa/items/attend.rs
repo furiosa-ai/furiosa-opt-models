@@ -1,12 +1,10 @@
 use super::*;
 use crate::Module;
-use crate::ops::primitives::Fold;
-use crate::ops::primitives::Monoid;
-use crate::ops::primitives::Packets;
-use crate::ops::primitives::Prefix;
-use crate::ops::primitives::fold::dot::products::{Products, Scaled, Stay, Turned};
+use crate::ops::primitives::fold::dot::products::{Products, Scaled, Split, Stay, Turned};
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, Map, Routed, ZipWith};
+use crate::ops::primitives::{
+    Along, Contramap, Fold, Looked, Map, Monoid, Packets, Prefix, Routed, Slices, Span, ZipWith,
+};
 
 /// Keys and values as the pool stores them, and the schedule that fits their fetch rate.
 pub trait ItemKvScalar: MaterializableScalar + FetchCast<f32> {
@@ -239,34 +237,38 @@ impl ItemKvScalar for f8e4m3 {
         units: usize,
         raw: DmTensorViewMut<'_, f32, Chips, Cluster, S, m![T / 8, { R }, T % 8]>,
     ) {
-        context
-            .main
-            .begin(keys)
-            .fetch::<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 16], m![Head % 16]>()
-            .fetch_table_lookup::<bf16>()
-            .collect::<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 16], m![Head % 16]>()
-            .contract_outer::<
-                m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 32],
-                m![Head % 32],
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, Chips, Cluster, S, m![T / 8, { R }, T % 8]>,
+            Products<
+                Looked<
+                    bf16,
+                    Packets<
+                        m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 16],
+                        m![Head % 16],
+                    >,
+                >,
+                Packets<
+                    m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 16],
+                    m![Head % 16],
+                >,
+                Packets<
+                    m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 32],
+                    m![Head % 32],
+                >,
+                Packets<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8], m![1]>,
+                Packets<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8], m![{ L } # 8]>,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Interleaved,
+            Turned::<
                 _,
-                _,
-                _,
-            >(lanes)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8]>()
-            .contract_lane::<
-                m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8],
-                m![{ L } # 8],
-            >(LaneMode::Interleaved)
-            .vector_init()
-            .vector_scale(scale)
-            .vector_final()
-            .transpose::<
                 m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8 / 2, { L }],
-                m![T % 2 # 8],
-            >()
-            .commit_trim::<m![T % 2]>()
-            .commit_prefix::<m![T / 8], _, _>(raw, units);
+                m![T % 2],
+            >::new(Scaled(scale)),
+        )
+        .forward(context, (keys, lanes, (raw, Prefix::<m![T / 8]>::new(units))));
     }
 
     fn prepare_values<
@@ -301,24 +303,23 @@ impl ItemKvScalar for f8e4m3 {
             S,
             m![T / 8, KvHeads % ({ Local<KvHeads> }), Head / 32, T % 8, Head % 32],
         > = DmTensor::new();
-        context
-            .main
-            .begin(vals)
-            .fetch::<
+        Map::<
+            DmTensor<
+                bf16,
+                Chips,
+                Cluster,
+                S,
+                m![T / 8, KvHeads % ({ Local<KvHeads> }), Head / 32, T % 8, Head % 32],
+            >,
+            Packets<
                 m![T / 8, KvHeads % ({ Local<KvHeads> }), Head / 32, T % 8, Head % 32 / 8],
                 m![Head % 8],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![T / 8, KvHeads % ({ Local<KvHeads> }), Head / 32, T % 8, Head % 32 / 8],
-                m![Head % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_final()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit_prefix::<m![T / 8], _, _>(out.view_mut(), units);
+            >,
+        >::on(Main, |x| x)
+        .forward(
+            context,
+            (vals, out.view_mut(), Prefix::<m![T / 8]>::new(units)),
+        );
         out
     }
 
@@ -337,22 +338,22 @@ impl ItemKvScalar for f8e4m3 {
         lanes: &TrfTensor<bf16, Chips, Cluster, S, m![Groups], m![J, KvHeads, Head]>,
         scale: f32,
     ) -> DmTensor<f32, Chips, Cluster, S, m![{ m![J, KvHeads, Groups] }, T]> {
-        context
-            .main
-            .begin(keys)
-            .fetch::<m![J, KvHeads, T, Head / 16], m![Head % 16]>()
-            .fetch_table_lookup::<bf16>()
-            .collect::<m![J, KvHeads, T, Head / 16], m![Head % 16]>()
-            .contract_outer::<m![J, KvHeads, T, Head / 32], m![Head % 32], _, _, _>(lanes)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![J, KvHeads, T]>()
-            .contract_lane::<m![J, KvHeads, T], m![Groups # 8]>(LaneMode::Interleaved)
-            .vector_init()
-            .vector_scale(scale)
-            .vector_final()
-            .transpose::<m![J, KvHeads, T / 2, Groups], m![T % 2 # 8]>()
-            .commit_trim::<m![T % 2]>()
-            .commit()
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, Chips, Cluster, S, m![{ m![J, KvHeads, Groups] }, T]>,
+            Products<
+                Looked<bf16, Packets<m![J, KvHeads, T, Head / 16], m![Head % 16]>>,
+                Packets<m![J, KvHeads, T, Head / 16], m![Head % 16]>,
+                Packets<m![J, KvHeads, T, Head / 32], m![Head % 32]>,
+                Packets<m![J, KvHeads, T], m![1]>,
+                Packets<m![J, KvHeads, T], m![Groups # 8]>,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Interleaved,
+            Turned::<_, m![J, KvHeads, T / 2, Groups], m![T % 2]>::new(Scaled(scale)),
+        )
+        .forward(context, (keys, lanes, ()))
     }
 }
 
@@ -445,22 +446,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             &mut Self::ItemDm<S, bf16, m![Waves % 2, { R }, Head], Chips>,
         ),
     ) -> Self::Kept<S, R, Chips> {
-        // `local`'s `op` over each row's group, on every slice of it.
-        let span = |context: &mut Device,
-                    local: &Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
-                    op: InterSliceReduceOpF32|
-         -> Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> {
-            context
-                .main
-                .begin(local.view())
-                .fetch::<R, m![1 # 8]>()
-                .collect::<R, m![1 # 8]>()
-                .vector_init()
-                .vector_inter_slice_reduce_span(op, depth)
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit()
-        };
         let operand = |context: &mut Device,
                        local: &Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>|
          -> Self::ItemVrf<S, f32, m![{ R }, 1 # 8], Chips> {
@@ -517,22 +502,26 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 units,
             );
         // Each row's largest score over its group, the scores masked as read.
-        let local: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> = context
-            .main
-            .begin(raw.view())
-            .fetch::<m![{ R }, T / 8], m![T % 8]>()
-            .collect::<m![{ R }, T / 8], m![T % 8]>()
-            .vector_init()
-            .vector_tagged(&present)
-            .vector_logic(LogicBinaryOpF32::BitAnd, Branched::imm(CLEARED, 0.0f32))
-            .vector_narrow_split::<m![{ R }, T / 4], m![T % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, Branched::imm(CLEARED, f32::NEG_INFINITY))
-            .vector_intra_slice_reduce::<T, R, m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let top = span(context, &local, InterSliceReduceOpF32::Max);
+        let local: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> = Fold::<
+            { Monoid::Max },
+            Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
+            Along<T, Packets<m![{ R }, T / 8], m![T % 8]>, R>,
+        >::on(
+            Main,
+            |x| {
+                x.and(Branched::imm(CLEARED, 0.0f32))
+                    .narrow()
+                    .add(Branched::imm(CLEARED, f32::NEG_INFINITY))
+            },
+            |m| m.pad(),
+        )
+        .forward(context, ((raw.view(), &present), ()));
+        let top: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> = Fold::<
+            { Monoid::Max },
+            Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
+            Slices<Packets<R, m![1 # 8]>, Span>,
+        >::new(Main)
+        .forward(context, (local.view(), depth));
         let top = operand(context, &top);
         // Unnormalized probabilities, so each row's largest is exactly one in bf16; a masked
         // key's zero less infinity is negative infinity, whose probability is zero.
@@ -548,22 +537,19 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             .forward(context, (raw.view(), (&present, &top)));
         // Each row's mass over its group, the rounded probabilities summed so the weights
         // divide to one; an empty row's mass is the epsilon, so its output is zero.
-        let local: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> = context
-            .main
-            .begin(probabilities.view())
-            .fetch::<m![{ R }, T / 8], m![T % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ R }, T / 8], m![T % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ R }, T / 4], m![T % 4]>()
-            .vector_intra_slice_reduce::<T, R, m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Add, 1e-6f32 / 2.0)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let mass = span(context, &local, InterSliceReduceOpF32::Add);
+        let local: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> =
+            Fold::<
+                { Monoid::Sum },
+                Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
+                Along<T, Packets<m![{ R }, T / 8], m![T % 8]>, R>,
+            >::on(Main, |x| x.narrow(), |s| s.pad().plus(1e-6f32 / 2.0))
+            .forward(context, probabilities.view());
+        let mass: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> = Fold::<
+            { Monoid::Sum },
+            Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
+            Slices<Packets<R, m![1 # 8]>, Span>,
+        >::new(Main)
+        .forward(context, (local.view(), depth));
         let total = operand(context, &mass);
         let weights: TrfTensor<
             bf16,
@@ -576,44 +562,30 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             .forward(context, probabilities.view());
         // Each row's attention in f32 on every slice of its group: the scored units' values
         // weighted by every lane, reduced over the group and divided by the mass in one pass.
-        let output: Self::ItemDm<S, f32, m![{ R }, Head], Chips> = context
-            .main
-            .begin(values.view())
-            .fetch::<m![Head / 32, KvHeads % ({ Local<KvHeads> }), T], m![Head % 32]>()
-            .collect::<
-                m![Head / 32, KvHeads % ({ Local<KvHeads> }), T, Head % 32 / 16],
-                m![Head % 16],
-            >()
-            .contract_outer::<
-                m![Head / 32, KvHeads % ({ Local<KvHeads> }), T],
-                m![Head % 32],
-                _,
-                _,
-                _,
-            >(&weights)
-            .contract_packet::<m![Head % 32]>()
-            .contract_time_prefix::<m![Head / 32, KvHeads % ({ Local<KvHeads> })], m![T / 8]>(units)
-            .contract_lane::<
-                m![Head / 32, KvHeads % ({ Local<KvHeads> }), { L }, Head % 32 / 8],
-                m![Head % 8],
-            >(
-                LaneMode::Sequential,
-            )
-            .vector_init()
-            .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Add, depth)
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![Head / 32, KvHeads % ({ Local<KvHeads> }), { L }, Head % 32 / 4],
-                m![Head % 4],
-            >()
-            .vector_fp_div(&total)
-            .vector_widen_concat::<
-                m![Head / 32, KvHeads % ({ Local<KvHeads> }), { L }, Head % 32 / 8],
-                m![Head % 8],
-            >()
-            .vector_final()
-            .commit_trim::<m![Head % 8]>()
-            .commit();
+        let output: Self::ItemDm<S, f32, m![{ R }, Head], Chips> =
+            Fold::<
+                { Monoid::Sum },
+                Self::ItemDm<S, f32, m![{ R }, Head], Chips>,
+                Products<
+                    Packets<m![Head / 32, KvHeads % ({ Local<KvHeads> }), T], m![Head % 32]>,
+                    Packets<
+                        m![Head / 32, KvHeads % ({ Local<KvHeads> }), T, Head % 32 / 16],
+                        m![Head % 16],
+                    >,
+                    Packets<m![Head / 32, KvHeads % ({ Local<KvHeads> }), T], m![Head % 32]>,
+                    Packets<
+                        Split<m![Head / 32, KvHeads % ({ Local<KvHeads> })], m![T / 8]>,
+                        m![Head % 32],
+                    >,
+                    Packets<
+                        m![Head / 32, KvHeads % ({ Local<KvHeads> }), { L }, Head % 32 / 8],
+                        m![Head % 8],
+                    >,
+                >,
+            >::span_prefix(Stay, LaneMode::Sequential, units, depth, |x| {
+                x.narrow().div(&total).widen()
+            })
+            .forward(context, (values.view(), &weights, ()));
         ZipWith::<DmTensor<bf16, _, _, _, m![{ R }, Head]>>::eights(Main, |x, ()| x.plain())
             .forward(
                 context,
