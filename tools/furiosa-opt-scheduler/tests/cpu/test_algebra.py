@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from furiosa_opt_scheduler.cost.fabric import simulate_fluid
 from furiosa_opt_scheduler.ir import work
 from furiosa_opt_scheduler.ir.graph import Contramap, Graph, Monoid
+from furiosa_opt_scheduler.ir.mapping import At, Broadcast, MappingNode, Modulo, Symbol
 from furiosa_opt_scheduler.ir.plan import Collective, Method, Plan, Undecided
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.result import Ok
@@ -24,6 +25,20 @@ def test_neutral_element() -> None:
     for op, identity in [("+", "-inf"), ("max", 0), ("OnlineSoftmax", [0, 0, 0])]:
         with pytest.raises(ValidationError):
             Monoid.model_validate_json(json.dumps(dict(op=op, identity=identity)))
+
+
+def test_unknown_mapping() -> None:
+    """An extent never defaults for a mapping node that the algebra does not define."""
+
+    class Opaque(MappingNode):
+        pass
+
+    for extent in (Opaque().allocated, Opaque().trips, Opaque().logical):
+        with pytest.raises(TypeError, match="unsupported mapping node: Opaque"):
+            extent()
+    symbol = Symbol(symbol="M", size=8)
+    for leaf in (At(index=3), Broadcast(size=4), Modulo(inner=symbol, modulo=4)):
+        assert leaf.trips() == 1
 
 
 def test_static_mapping() -> None:

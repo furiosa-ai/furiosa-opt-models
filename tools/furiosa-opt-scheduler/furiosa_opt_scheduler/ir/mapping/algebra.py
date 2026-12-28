@@ -49,7 +49,7 @@ def allocated(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> in
         case Modulo(modulo=n) | Resize(resize=n) | Broadcast(size=n):
             return n
         case _:
-            return 1
+            raise TypeError(f"unsupported mapping node: {type(node).__name__}")
 
 
 def logical(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> int:
@@ -109,7 +109,7 @@ def logical(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> int:
 
 def trips(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> int:
     """Evaluates ceil-divided loop trip multiplicity."""
-    from .nodes import Pair, Shift, Stride, Symbol
+    from .nodes import At, Broadcast, Modulo, Padding, Pair, Resize, Shift, Stride, Symbol
 
     match node:
         case Symbol(symbol=sym, size=sz):
@@ -120,8 +120,10 @@ def trips(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> int:
             return left.trips(sizes) * right.trips(sizes)
         case Shift(axis=ax):
             return ax.trips(sizes)
-        case _:
+        case Modulo() | Padding() | Resize() | Broadcast() | At():
             return 1
+        case _:
+            raise TypeError(f"unsupported mapping node: {type(node).__name__}")
 
 
 def rescale(node: MappingNode, axis: str, old: int, new: int) -> Mapping:
