@@ -1,7 +1,6 @@
 //! The decoder implementations, one per size, and the checkpoints each one serves.
 
 use super::{Entry, ErasedDecoder, Implementation, Matcher, PREFIX};
-use crate::Error;
 use crate::checkpoint::config::{
     Family,
     decoder::{Required, admits},
@@ -10,11 +9,12 @@ use crate::checkpoint::config::{
 use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
+use crate::{Dtype, Error};
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::decoder::llama::dense::{llama3_8b, mistral_7b};
 use furiosa_opt_kernels::models::decoder::qwen3::dense;
 use furiosa_opt_kernels::models::decoder::{
-    Base, Classifier, Model, Scheduled, Tiling, form, llama, qwen3,
+    Base, Classifier, Model, Scheduled, Tiling, form, llama, mistral, qwen3,
 };
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
@@ -28,10 +28,13 @@ pub(super) const LLAMA: &[Implementation] = &[
     ),
 ];
 
-pub(super) const MISTRAL: &[Implementation] = &[Implementation::of::<mistral_7b::ForCausalLM>(
-    <llama::Size<"Mistral-7B">>::SIZE,
-    root::<llama::Size<"Mistral-7B">, form::Affine>,
-)];
+pub(super) const MISTRAL: &[Implementation] = &[
+    Implementation::of::<mistral_7b::ForCausalLM>(
+        <llama::Size<"Mistral-7B">>::SIZE,
+        root::<llama::Size<"Mistral-7B">, form::Affine>,
+    ),
+    Implementation::of::<mistral::nemo::ForCausalLM>("Mistral-Nemo-12B", mistral_nemo),
+];
 
 pub(super) const QWEN3: &[Implementation] = &[
     Implementation::of::<dense::b0_6::ForCausalLM>(
@@ -130,12 +133,14 @@ impl Implementation {
         const {
             assert!(A::ADAPTERS == F::ADAPTERS);
             assert!(A::CHIPS == F::CHIPS);
+            assert!(A::CACHE as usize == F::CACHE as usize);
         }
         Self {
             size,
             match_checkpoint,
             entry: Entry::Decoder {
                 chips: A::CHIPS,
+                kv_cache: A::CACHE,
                 adapters: A::ADAPTERS,
                 serve: |tiling, _, checkpoint, scope, quantization| match tiling {
                     Tiling::Adaptive => {
@@ -165,6 +170,7 @@ impl Implementation {
             match_checkpoint,
             entry: Entry::Decoder {
                 chips: D::CHIPS,
+                kv_cache: D::CACHE,
                 adapters: D::ADAPTERS,
                 serve: |tiling, adapters, checkpoint, scope, quantization| match adapters {
                     true => decoder::serve::<D>(tiling, checkpoint, scope, quantization),
@@ -222,6 +228,14 @@ impl Implementation {
         }
     }
 
+    /// The element type of the decoder's cached keys and values.
+    pub(crate) fn kv_cache(&self) -> Dtype {
+        match self.entry {
+            Entry::Decoder { kv_cache, .. } => kv_cache,
+            _ => unreachable!("choose_decoder selects a decoder implementation"),
+        }
+    }
+
     /// Adapters a call of the decoder runs at most: none when its projections take none.
     pub(crate) fn adapters(&self) -> usize {
         match self.entry {
@@ -266,6 +280,14 @@ fn llama_nvfp4(source: View<'_>) -> Result<&'static str, Error> {
     root::<llama::nvfp4::Size, form::Nvfp4BlockScaled<W4A16>>(source)
 }
 
+fn mistral_nemo(source: View<'_>) -> Result<&'static str, Error> {
+    let config = <kinds::decoder::mistral::Config>::parse(source.config()).map_err(refusal_load)?;
+    config
+        .unscaled(mistral::nemo::THETA)
+        .map_err(refusal_load)?;
+    admits::<mistral::Quantized>(source).map(|()| "")
+}
+
 fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
     G::parse(config).map(drop).map_err(refusal_load)
 }
@@ -274,10 +296,9 @@ fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
 pub(super) mod tests {
     use super::{Implementation, base, llama_nvfp4};
     use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer, View};
-    use crate::model::decoder::{Output, Plan, Root, Rows};
+    use crate::model::decoder::{Cache, Limits, Output, Plan, Root, Rows};
     use crate::{Dtype, Error, Tensor};
-    use furiosa_opt_kernels::models::decoder::{Head, KvHeads, Tiling, form, qwen3};
-    use furiosa_opt_kernels::tensor::cache::Blocks;
+    use furiosa_opt_kernels::models::decoder::{Tiling, form, qwen3};
     use furiosa_opt_kernels::tensor::memory::Memory;
     use furiosa_opt_std::prelude::{Broadcast, Device, m};
     use serde_json::{Value, json};
@@ -342,10 +363,14 @@ pub(super) mod tests {
         };
         const CHIPS: usize = 2;
 
+        fn limits(_: Tiling) -> Limits {
+            unreachable!("a registry test plans no call")
+        }
+
         async fn call(
             &self,
             _: &mut Device,
-            _: &mut Blocks<KvHeads, Head>,
+            _: &[&Cache],
             _: Plan<'_, Infallible>,
             _: Tiling,
         ) -> Result<Rows<i32, m![1]>, Error> {

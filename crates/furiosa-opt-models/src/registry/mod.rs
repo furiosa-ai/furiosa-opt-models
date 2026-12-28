@@ -18,9 +18,9 @@ pub(crate) mod erased;
 
 pub(crate) use erased::{Decoder as ErasedDecoder, Encoder as ErasedEncoder};
 
-use crate::Error;
 use crate::checkpoint::{Checkpoint, Quantization, View};
 use crate::model::encoder::{Clip, Image};
+use crate::{Dtype, Error};
 use furiosa_opt_kernels::models::decoder::Tiling;
 use serde_json::Value;
 use std::num::NonZeroUsize;
@@ -780,6 +780,7 @@ pub(crate) struct Implementation {
 enum Entry {
     Decoder {
         chips: usize,
+        kv_cache: Dtype,
         adapters: usize,
         /// The decoder a tiling selects, in a load for adapters when the flag is set.
         serve: fn(

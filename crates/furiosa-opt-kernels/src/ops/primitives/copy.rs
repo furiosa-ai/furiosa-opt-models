@@ -2,7 +2,10 @@
 //! launches of fixed-length pieces rather than one copy a word.
 
 use crate::Module;
-use crate::tensor::{memory::alias, parallel::Chip};
+use crate::tensor::{
+    memory::alias,
+    parallel::{Chip, Parallel, Parallelism},
+};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
 use std::io;
@@ -29,39 +32,41 @@ const _: () = assert!(
 );
 
 /// Consecutive words, as many as `L` maps.
-type Piece<L> = HbmTensor<i32, Chip, L>;
+type Piece<L, C> = HbmTensor<i32, C, L>;
 
 /// One length's pieces.
-type Pieces<L> = Slice<Piece<L>>;
+type Pieces<L, C> = Slice<Piece<L, C>>;
 
 /// The pieces one launch copies from, by length, longest first: piece `i` of a length in the
 /// source is copied into piece `i` of that length in the destination.
-type Sources = (
-    Pieces<m![Words1024]>,
-    Pieces<m![Words64]>,
-    Pieces<m![Words16]>,
-    Pieces<m![Words4]>,
-    Pieces<m![1]>,
+type Sources<C> = (
+    Pieces<m![Words1024], C>,
+    Pieces<m![Words64], C>,
+    Pieces<m![Words16], C>,
+    Pieces<m![Words4], C>,
+    Pieces<m![1], C>,
 );
 
 /// The destinations of one launch's [`Sources`]: the single words' are [`PIECES`] views, those
 /// past the launch's single words naming spare words that no copy writes.
-type Targets = (
-    Pieces<m![Words1024]>,
-    Pieces<m![Words64]>,
-    Pieces<m![Words16]>,
-    Pieces<m![Words4]>,
-    [Piece<m![1]>; PIECES],
+type Targets<C> = (
+    Pieces<m![Words1024], C>,
+    Pieces<m![Words64], C>,
+    Pieces<m![Words16], C>,
+    Pieces<m![Words4], C>,
+    [Piece<m![1], C>; PIECES],
 );
 
 /// Copies `from[i]` into `to[i]` for each of `from`, at most `N` of them.
 #[derive(DeviceSend)]
 struct Copies<const N: usize>;
 
-impl<'a, L: M, const N: usize> Module<(&'a Pieces<L>, &'a mut Pieces<L>)> for Copies<N> {
+impl<'a, C: M + 'static, L: M, const N: usize> Module<(&'a Pieces<L, C>, &'a mut Pieces<L, C>)>
+    for Copies<N>
+{
     type Output = ();
 
-    fn forward(&self, context: &mut Device, (from, to): (&'a Pieces<L>, &'a mut Pieces<L>)) {
+    fn forward(&self, context: &mut Device, (from, to): (&'a Pieces<L, C>, &'a mut Pieces<L, C>)) {
         // A read of the length waits until every copy issued before it ends, so it is read once.
         let len = from.len();
         #[unroll]
@@ -76,13 +81,15 @@ impl<'a, L: M, const N: usize> Module<(&'a Pieces<L>, &'a mut Pieces<L>)> for Co
 }
 
 /// The single words, each into a destination of its own.
-impl<'a> Module<(&'a Pieces<m![1]>, &'a mut [Piece<m![1]>; PIECES])> for Copies<PIECES> {
+impl<'a, C: M + 'static> Module<(&'a Pieces<m![1], C>, &'a mut [Piece<m![1], C>; PIECES])>
+    for Copies<PIECES>
+{
     type Output = ();
 
     fn forward(
         &self,
         context: &mut Device,
-        (from, to): (&'a Pieces<m![1]>, &'a mut [Piece<m![1]>; PIECES]),
+        (from, to): (&'a Pieces<m![1], C>, &'a mut [Piece<m![1], C>; PIECES]),
     ) {
         let len = from.len();
         #[unroll]
@@ -104,11 +111,26 @@ pub fn copy<'a>(
     device: &mut Device,
     pairs: impl IntoIterator<Item = (&'a HbmBuffer, &'a mut HbmBuffer)>,
 ) -> io::Result<()> {
+    match device.topology().chips {
+        1 => submit::<Chip>(device, pairs),
+        2 => submit::<<Parallel<2> as Parallelism>::Chip>(device, pairs),
+        chips => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("device bytes are copied on one or two chips, not {chips}"),
+        )),
+    }
+}
+
+/// [`copy`] on the chips `C`, each within its own memory.
+fn submit<'a, C: M + 'static>(
+    device: &mut Device,
+    pairs: impl IntoIterator<Item = (&'a HbmBuffer, &'a mut HbmBuffer)>,
+) -> io::Result<()> {
     /// Launch `launch`'s share of one length's `(source, destination)` pieces.
-    fn views<L: M>(
+    fn views<C: M, L: M>(
         pieces: &[(HbmBuffer, HbmBuffer)],
         launch: usize,
-    ) -> io::Result<(Pieces<L>, Pieces<L>)> {
+    ) -> io::Result<(Pieces<L, C>, Pieces<L, C>)> {
         let share = || pieces.iter().skip(launch * PIECES).take(PIECES);
         Ok((
             share()
@@ -152,10 +174,10 @@ pub fn copy<'a>(
     // Single words copy into arguments of their own to issue back to back; `spare` pads the rest.
     let words = |pieces: &[(HbmBuffer, HbmBuffer)],
                  launch: usize|
-     -> io::Result<(Pieces<m![1]>, [Piece<m![1]>; PIECES])> {
+     -> io::Result<(Pieces<m![1], C>, [Piece<m![1], C>; PIECES])> {
         let share = || pieces.iter().skip(launch * PIECES).take(PIECES);
         let free = (share().len()..PIECES).map(|at| alias(&spare, at * word..(at + 1) * word));
-        let to: Vec<Piece<m![1]>> = share()
+        let to: Vec<Piece<m![1], C>> = share()
             .map(|(_, to)| alias(to, ..))
             .chain(free)
             .collect::<io::Result<_>>()?;
@@ -178,7 +200,7 @@ pub fn copy<'a>(
             );
             Ok(((a, b, c, d, e), (f, g, h, i, j)))
         })
-        .collect::<io::Result<Vec<(Sources, Targets)>>>()?;
+        .collect::<io::Result<Vec<(Sources<C>, Targets<C>)>>>()?;
     for (from, mut to) in launches {
         let few = [from.0.len(), from.1.len(), from.2.len(), from.3.len()]
             .into_iter()
@@ -196,12 +218,12 @@ pub fn copy<'a>(
 
 /// Copies every piece of `from` into its piece of `to`, at most `N` of each length but the single
 /// word.
-#[device(chip = 1)]
-fn place<const N: usize>(
+#[device(chip = <C as M>::SIZE)]
+fn place<C: M + 'static, const N: usize>(
     context: &mut Device,
     copies: &Copies<N>,
-    from: &Sources,
-    to: &mut Targets,
+    from: &Sources<C>,
+    to: &mut Targets<C>,
 ) {
     copies.forward(&mut *context, (&from.0, &mut to.0));
     copies.forward(&mut *context, (&from.1, &mut to.1));

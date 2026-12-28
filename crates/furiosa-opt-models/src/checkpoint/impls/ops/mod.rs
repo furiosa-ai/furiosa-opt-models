@@ -4,3 +4,5 @@
 mod conv_misc;
 mod linear;
 mod norm_attn;
+
+pub(super) use norm_attn::embedding_table;

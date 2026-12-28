@@ -25,6 +25,7 @@ mod decoder;
 mod encoder;
 mod minimax_h3;
 mod modules;
+mod nemo;
 mod ops;
 pub(crate) mod quant;
 
@@ -55,6 +56,10 @@ pub(super) fn ready_bytes<D: MaterializableScalar, E: M + 'static>(
 
 /// Lazy flat element-vector builder for leaves whose target memory order matches the vector.
 pub(super) type RawReader<D> = Arc<dyn Fn() -> Result<Vec<D>, Error> + Send + Sync>;
+
+fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
+    Arc::new(move || Ok(values.clone()))
+}
 
 /// Adapts single-layer checkpoint parsers across `Lazy`, `Delta`, `Layered<N, Lazy>`,
 /// `Layered<N, Delta>`, and layout-converting wrappers.

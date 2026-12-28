@@ -497,6 +497,18 @@ pub(crate) mod mistral {
         pub(crate) fn quantization(&self) -> Option<&Quantization> {
             self.quantization.as_ref()
         }
+
+        /// Refuses a rotation other than the unscaled one of base `theta`.
+        pub(crate) fn unscaled(&self, theta: f32) -> io::Result<()> {
+            type HeadOf<G> = <<G as Shape>::First as Attention>::Head;
+            match self.frequencies == PairFrequencies::unscaled::<HeadOf<G>>(theta)? {
+                true => Ok(()),
+                false => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("this composition rotates by the unscaled frequencies of base {theta}"),
+                )),
+            }
+        }
     }
 
     impl<G: Shape, F, const N: usize, const EPSILON: usize, const SCALE: usize, Q: Query, T, R>

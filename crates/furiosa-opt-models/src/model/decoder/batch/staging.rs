@@ -116,6 +116,20 @@ impl<A> Plan<'_, A> {
     }
 }
 
+/// Arrays a launch only reads, as values and capacities in words, in one transfer with a copy on
+/// each chip of `Chips`: a view of each.
+pub(in super::super) async fn place<Chips: M>(
+    device: &mut Device,
+    arrays: &[(Vec<i32>, usize)],
+) -> Result<Vec<HbmBuffer>, Error> {
+    let read = arrays.iter().map(|(values, words)| (&values[..], *words));
+    let staging = Staging::new([], read);
+    let buffer = staging.to_hbm::<Chips>(device, None).await?;
+    (staging.ranges.into_iter())
+        .map(|range| buffer.alias(range).map_err(Error::device("batch")))
+        .collect()
+}
+
 /// Bytes every array of a call's staging buffer starts at: a transfer from an array starting
 /// mid-burst runs several times slower than one from an aligned start.
 const ALIGNMENT: usize = 256;

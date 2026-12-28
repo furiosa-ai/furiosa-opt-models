@@ -261,25 +261,25 @@ impl<H: AxisName, V: AxisName, Head, Select> Greedy<H, V, Head, Select> {
 
 /// A greedy head with its bias and the argmax's indices in data memory, where each call's passes
 /// read them.
-pub(crate) type InDm<'a, H, V> = Greedy<
+pub(crate) type InDm<'a, H, V, Chips = Chip> = Greedy<
     H,
     V,
-    Affine<&'a HbmTensor<bf16, Chip, m![V, H]>, Columns<H, V, f32>>,
-    Argmax<V, Chip, Columns<H, V, i32>>,
+    Affine<&'a HbmTensor<bf16, Chips, m![V, H]>, Columns<H, V, f32, Chips>>,
+    Argmax<V, Chips, Columns<H, V, i32, Chips>>,
 >;
 
 /// A greedy head whose projection's weight, bias and argmax ranks are held as `W`, `B` and `I`:
 /// HBM tensors, or borrows of them in a borrowed tree.
-type Tree<H, V, W, B, I> = Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>>;
+type Tree<H, V, W, B, I, Chips = Chip> = Greedy<H, V, Affine<W, B>, Argmax<V, Chips, I>>;
 
-impl<H: AxisName, V: AxisName, W, B, I> Tree<H, V, W, B, I>
+impl<H: AxisName, V: AxisName, W, B, I, Chips: M + 'static> Tree<H, V, W, B, I, Chips>
 where
-    W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
-    B: Borrow<HbmTensor<f32, Chip, m![V]>>,
-    I: Borrow<HbmTensor<i32, Chip, m![V]>>,
+    W: Borrow<HbmTensor<bf16, Chips, m![V, H]>>,
+    B: Borrow<HbmTensor<f32, Chips, m![V]>>,
+    I: Borrow<HbmTensor<i32, Chips, m![V]>>,
 {
     /// This head with its bias and indices written in data memory.
-    pub(crate) fn to_dm(&self, device: &mut Device) -> InDm<'_, H, V> {
+    pub(crate) fn to_dm(&self, device: &mut Device) -> InDm<'_, H, V, Chips> {
         let columns = ToDm::<H>(PhantomData);
         Greedy::new(
             Affine::new(
@@ -292,10 +292,12 @@ where
 }
 
 /// Each row's token; every row of the envelope is projected.
-impl<H: AxisName, V: AxisName, R: AxisName> Module<&Spread<H, R>> for InDm<'_, H, V> {
-    type Output = argmax::Selected<R>;
+impl<H: AxisName, V: AxisName, R: AxisName, Chips: M + 'static> Module<&Spread<H, R, Chips>>
+    for InDm<'_, H, V, Chips>
+{
+    type Output = argmax::Selected<R, Chips>;
 
-    fn forward(&self, device: &mut Device, input: &Spread<H, R>) -> argmax::Selected<R> {
+    fn forward(&self, device: &mut Device, input: &Spread<H, R, Chips>) -> Self::Output {
         let mut candidates = self.argmax.candidates::<R>();
         self.head.forward(&mut *device, (input, &mut candidates));
         self.argmax.forward(device, candidates)

@@ -3,7 +3,6 @@
 
 use std::f64::consts::PI;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::functional::activation::SwiGlu;
 use furiosa_opt_kernels::ops::functional::activation::elementwise::abs::Abs;
@@ -42,13 +41,10 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::impls::{
-    HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, ready_vec,
+    HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, ready_raw,
+    ready_vec,
 };
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
-
-fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
-    Arc::new(move || Ok(values.clone()))
-}
 
 fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, Error> {
     let rows = shape[0];

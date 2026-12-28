@@ -368,7 +368,7 @@ fn stage<
     type Slices<Hidden, V> = Slice<Hidden, V>;
     if const { Hidden::SIZE == 16 * 256 } {
         // Every slice holds sixteen features in both clusters, preserving the source addresses.
-        let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16], Element>() };
+        let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>() };
         Contramap::<
             TrfTensor<_, _, _, _, _, _>,
             Routed<
