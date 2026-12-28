@@ -603,15 +603,8 @@ pub trait Order {
     const NORM_FIRST: bool;
 }
 
-/// Normalization, then SiLU gating.
-pub struct NormFirst;
-
 /// SiLU gating, then normalization.
 pub struct GateFirst;
-
-impl Order for NormFirst {
-    const NORM_FIRST: bool = true;
-}
 
 impl Order for GateFirst {
     const NORM_FIRST: bool = false;

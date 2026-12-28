@@ -8,7 +8,7 @@ use super::{
     kernel::{by_part, whole},
 };
 use crate::Module;
-use crate::ops::primitives::method::{Direct, Main, Sub, Target};
+use crate::ops::primitives::method::{Direct, Main, Target, TensorUnit};
 
 /// `Rows` rows, a `Part` of each in a slice, and `Rows` rows whole.
 type Parts<D, X, C, S, Rows, Width, Part> = DmTensor<D, X, C, S, m![{ Rows }, Width % ({ Part })]>;
@@ -117,6 +117,8 @@ impl<'a, Width: AxisName, const EPSILON: usize, X: M, C: M, S: M, Rows: M + 'sta
 
 impl<
     'a,
+    const T: Tu,
+    Unit,
     Width: AxisName,
     const EPSILON: usize,
     X: M,
@@ -133,39 +135,10 @@ impl<
     for Target<
         RmsNorm<Width, EPSILON, X, ()>,
         Parts<bf16, X, C, S, Rows, Width, Part>,
-        Direct<Main>,
+        Direct<Unit>,
     >
-{
-    type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        args: (
-            &'a Parts<bf16, X, C, S, Rows, Width, Part>,
-            &'a DmTensor<bf16, X, GC, S, m![Width % ({ Part })]>,
-        ),
-    ) -> Self::Output {
-        self.op.forward(device, args)
-    }
-}
-
-impl<
-    'a,
-    Width: AxisName,
-    const EPSILON: usize,
-    X: M,
-    C: M,
-    S: SliceReduce<Width, Part>,
-    Rows: M + 'static,
-    Part: Count + 'static,
-    GC: M,
->
-    Module<(
-        &'a Parts<bf16, X, C, S, Rows, Width, Part>,
-        &'a DmTensor<bf16, X, GC, S, m![Width % ({ Part })]>,
-    )>
-    for Target<RmsNorm<Width, EPSILON, X, ()>, Parts<bf16, X, C, S, Rows, Width, Part>, Direct<Sub>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
 
@@ -185,35 +158,27 @@ impl<
         }
         // SAFETY: as many clusters, each holding the gain its own rows take.
         let gain = unsafe { gain.view().reshape::<X, C, S, m![Width % ({ Part })]>() };
-        by_part::<_, Sub, EPSILON, _, _, _, _, _, _, _>(device, rows, &gain)
+        by_part::<T, Unit, EPSILON, _, _, _, _, _, _, _>(device, rows, &gain)
     }
 }
 
-impl<'a, Width: AxisName, const EPSILON: usize, X: M, C: M, S: M, Rows: M + 'static>
+impl<
+    'a,
+    const T: Tu,
+    Unit,
+    Width: AxisName,
+    const EPSILON: usize,
+    X: M,
+    C: M,
+    S: M,
+    Rows: M + 'static,
+>
     Module<(
         &'a Wholes<X, C, S, Rows, Width>,
         &'a DmTensor<bf16, X, C, S, m![Width]>,
-    )> for Target<RmsNorm<Width, EPSILON, X, ()>, Wholes<X, C, S, Rows, Width>, Direct<Main>>
-{
-    type Output = Wholes<X, C, S, Rows, Width>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        args: (
-            &'a Wholes<X, C, S, Rows, Width>,
-            &'a DmTensor<bf16, X, C, S, m![Width]>,
-        ),
-    ) -> Self::Output {
-        self.op.forward(device, args)
-    }
-}
-
-impl<'a, Width: AxisName, const EPSILON: usize, X: M, C: M, S: M, Rows: M + 'static>
-    Module<(
-        &'a Wholes<X, C, S, Rows, Width>,
-        &'a DmTensor<bf16, X, C, S, m![Width]>,
-    )> for Target<RmsNorm<Width, EPSILON, X, ()>, Wholes<X, C, S, Rows, Width>, Direct<Sub>>
+    )> for Target<RmsNorm<Width, EPSILON, X, ()>, Wholes<X, C, S, Rows, Width>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Wholes<X, C, S, Rows, Width>;
 
@@ -225,6 +190,6 @@ impl<'a, Width: AxisName, const EPSILON: usize, X: M, C: M, S: M, Rows: M + 'sta
             &'a DmTensor<bf16, X, C, S, m![Width]>,
         ),
     ) -> Self::Output {
-        whole::<_, Sub, EPSILON, _, _, _, _, _>(device, rows, gain)
+        whole::<T, Unit, EPSILON, _, _, _, _, _>(device, rows, gain)
     }
 }
