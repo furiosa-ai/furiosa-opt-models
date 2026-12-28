@@ -53,7 +53,7 @@ impl HostMemory {
 /// Exporting waits for the copies already submitted on the bytes, and only for those. A copy
 /// through any view of the memory is refused until every export is released.
 #[derive(Clone)]
-pub(super) struct HostView {
+pub(crate) struct HostView {
     pub(super) memory: Arc<HostMemory>,
     pub(super) bytes: Range<usize>,
 }
