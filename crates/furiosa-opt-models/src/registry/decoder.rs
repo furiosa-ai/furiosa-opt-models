@@ -243,7 +243,8 @@ fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
 pub(super) mod tests {
     use super::{Implementation, base, llama_nvfp4};
     use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer, View};
-    use crate::model::decoder::{Output, Plan, Root, Rows};
+    use crate::model::decoder::{Output, Plan, Root};
+    use crate::tensor::Rows;
     use crate::{Dtype, Error, Tensor, host};
     use furiosa_opt_kernels::models::decoder::{Head, KvHeads, Tiling, form, qwen3};
     use furiosa_opt_kernels::tensor::cache::Blocks;

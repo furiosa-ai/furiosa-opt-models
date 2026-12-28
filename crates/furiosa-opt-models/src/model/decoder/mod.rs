@@ -29,13 +29,13 @@ pub use cache::Cache;
 pub use kinds::{CausalLM, Classifier, Decoder};
 
 use adapters::{Binding, SLOTS};
-pub(crate) use batch::{Plan, Rows};
+pub(crate) use batch::Plan;
 
 use crate::Error;
 use crate::checkpoint::{self, Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::{HbmWeights, forward};
 use crate::registry::{self, ErasedDecoder, Implementation};
-use crate::tensor::{Delta, Dtype, Lazy, Staged, Tensor, alias, device, dtype, host};
+use crate::tensor::{Delta, Dtype, Lazy, Rows, Staged, Tensor, alias, device, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::decoder::qwen3::{LmHead, fp8};
@@ -207,19 +207,6 @@ pub struct Batch {
     input: Input,
     position: Position,
     sequences: Vec<Sequence>,
-}
-
-/// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
-impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor {
-    type Error = Error;
-
-    fn try_from(rows: Rows<T, Row>) -> Result<Self, Error> {
-        let shape = match Row::SIZE {
-            1 => vec![rows.len()],
-            width => vec![rows.len(), width],
-        };
-        Tensor::<device::Dram>::new(rows.into_buffer(), shape, dtype::<T>()?)
-    }
 }
 
 pub(crate) fn serve<D>(

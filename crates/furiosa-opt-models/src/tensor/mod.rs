@@ -8,9 +8,14 @@
 //! - [`Delta`] weight trees keep optional [`Source`] leaves of a partial update checkpoint.
 //! - [`Tensor`] gives a runtime [`Dtype`] and shape to bytes of its memory, which its clones and
 //!   slices share.
+//! - [`Rows`] types the rows a device tensor stores.
 //! - A read of a stored tensor goes through a [`TensorView`] of its dtype, shape and bytes.
 //! - A copy between a host and a device is [`Prepared`] work: `.await` runs it, `.submit()` only
 //!   starts it, and [`PreparedExt::output`] writes it into an existing tensor.
+
+mod rows;
+
+pub(crate) use rows::Rows;
 
 use std::any::TypeId;
 use std::borrow::Cow;

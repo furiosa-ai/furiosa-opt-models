@@ -1,9 +1,9 @@
 //! A call's operands in device buffers of its own: its compact history, live row count and
 //! extra read arrays in one buffer and one transfer, and its token rows at the compiled envelope.
 
-use super::{Plan, Rows};
+use super::Plan;
 use crate::Error;
-use crate::tensor::alias;
+use crate::tensor::{Rows, alias};
 use furiosa_opt_kernels::models::decoder::{FIELDS, History};
 use furiosa_opt_kernels::ops::index::copy;
 use furiosa_opt_kernels::tensor::scalar::Value;

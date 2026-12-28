@@ -18,8 +18,8 @@ pub(crate) use run::{CHIPS, serve_audio, serve_vision};
 
 use crate::Error;
 use crate::checkpoint::{self, Checkpoint, View};
-use crate::model::decoder::Rows;
 use crate::registry::{self, ErasedEncoder, Implementation};
+use crate::tensor::Rows;
 use crate::{Dtype, HostMemory, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
 use std::collections::BTreeMap;
