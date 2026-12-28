@@ -21,7 +21,6 @@ src/
     primitives/   The six device commands an operation is written in
     functional/   Operations over them, such as attention
   modules/        Reusable function structures
-    generic/      Layer stacks and choice wrappers
   models/         Model definitions, weight trees, and device entries
 ```
 

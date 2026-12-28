@@ -17,7 +17,6 @@ use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quant::split::{Sides, Stacked};
 use furiosa_opt_kernels::tensor::quant::{BlockScaled, ProjectionPart, nvfp4};
 use furiosa_opt_std::prelude::*;
-use rayon::prelude::*;
 
 use super::super::{
     HostReader, RawReader, Target, host_vec, load_host, load_host_const, load_pair, mapped, quant,

@@ -238,7 +238,7 @@ impl<'a, A> Plan<'a, A> {
     }
 
     /// Each request's appended rows in cache `cache`, in call row order, with its token IDs.
-    pub(in super::super) fn requests(
+    pub(super) fn requests(
         &self,
         cache: usize,
     ) -> impl Iterator<Item = (&Appended, &Rows<i32, m![1]>)> {

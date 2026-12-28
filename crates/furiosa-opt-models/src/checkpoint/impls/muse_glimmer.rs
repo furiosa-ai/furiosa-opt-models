@@ -92,11 +92,20 @@ leaves! {
 impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            for vision in ["vision_tower", "vision_adapter", "vision_projection"] {
-                l.ignore(&format!("model.{vision}"));
-            }
+            let nested = l
+                .source()
+                .names()
+                .any(|name| name.starts_with("model.language_model."));
+            let prefix = if nested {
+                for vision in ["vision_tower", "vision_adapter", "vision_projection"] {
+                    l.ignore(&format!("model.{vision}"));
+                }
+                "model.language_model"
+            } else {
+                "model"
+            };
             let mut children = Children::default();
-            let body = children.ask(l.field("model", "model.language_model", Body::load))?;
+            let body = children.ask(l.field("model", prefix, Body::load))?;
             let head = children.ask(l.field("lm_head", "lm_head", Head::load))?;
             children
                 .node(body.zip(head))

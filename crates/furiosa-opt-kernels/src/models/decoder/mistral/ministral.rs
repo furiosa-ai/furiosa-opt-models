@@ -51,8 +51,8 @@ impl Geometry for Size<"14B"> {
 
 impl Decode for Size<"14B"> {
     type Rows = axis::Limit<16, 64>;
-    // ponytail: half the declared 262144 positions, the longest context another size of this
-    // attention compiles; more windows take more tiles a row.
+    // Half the declared 262144 positions, the longest context another size of this attention
+    // compiles; more windows take more tiles a row.
     type Windows = Windows<256>;
     type Capacity = <qwen3::Size<"8B"> as Decode>::Capacity;
     type Reach = <qwen3::Size<"8B"> as Decode>::Reach;

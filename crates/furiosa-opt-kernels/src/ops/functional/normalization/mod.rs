@@ -108,6 +108,15 @@ pub(crate) type Tile<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = DmTen
     E,
 >;
 
+/// A [`Tile`]'s values in the registers of its slices.
+pub(crate) type Operand<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = VrfTensor<
+    D,
+    Chips,
+    m![R % ({ Symbol<TileRows<W, V>> }) / ({ Symbol<Lines<W, V>> })],
+    m![R % ({ Symbol<Lines<W, V>> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
+    E,
+>;
+
 #[cfg(test)]
 pub(crate) mod tests {
     use furiosa_opt_std::prelude::*;
@@ -153,12 +162,3 @@ pub(crate) mod tests {
         output
     }
 }
-
-/// A [`Tile`]'s values in the registers of its slices.
-pub(crate) type Operand<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = VrfTensor<
-    D,
-    Chips,
-    m![R % ({ Symbol<TileRows<W, V>> }) / ({ Symbol<Lines<W, V>> })],
-    m![R % ({ Symbol<Lines<W, V>> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
-    E,
->;

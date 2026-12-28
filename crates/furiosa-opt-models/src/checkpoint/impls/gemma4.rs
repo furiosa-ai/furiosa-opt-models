@@ -101,15 +101,25 @@ leaves! {
 
 impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        const TABLE: &str = "model.language_model.embed_tokens";
         loader.strict(|l| {
-            for vision in ["vision_tower", "embed_vision"] {
-                l.ignore(&format!("model.{vision}"));
+            let nested = l
+                .source()
+                .names()
+                .any(|name| name.starts_with("model.language_model."));
+            let (prefix, table) = if nested {
+                ("model.language_model", "model.language_model.embed_tokens")
+            } else {
+                ("model", "model.embed_tokens")
+            };
+            if nested {
+                for vision in ["vision_tower", "embed_vision"] {
+                    l.ignore(&format!("model.{vision}"));
+                }
             }
-            l.ties(&[TABLE], |l| {
+            l.ties(&[table], |l| {
                 let mut children = Children::default();
-                let body = children.ask(l.field("model", "model.language_model", Body::load))?;
-                let head = children.ask(l.tied("lm_head", "lm_head", TABLE, Head::load))?;
+                let body = children.ask(l.field("model", prefix, Body::load))?;
+                let head = children.ask(l.tied("lm_head", "lm_head", table, Head::load))?;
                 children
                     .node(body.zip(head))
                     .map(|(body, head)| Self(Readout(body, head)))
