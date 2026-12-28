@@ -3,16 +3,15 @@
 use crate::Module;
 use crate::ops::functional::attention;
 use crate::ops::functional::attention::table::{self, Access, Length, Offsets};
-use crate::ops::functional::embedding::gather::{PosDomain, RowStorage, check_dm, check_indexed};
+use crate::ops::functional::embedding::gather::RowStorage;
 use crate::ops::functional::linear::argmax::Selected;
 use crate::ops::functional::normalization::{Chunk, RowMajor, Spread};
 use crate::ops::primitives::contramap::InnerTile;
-use crate::ops::primitives::method::{Main, Target, Tdma};
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Contramap, Map, Packets, Routed};
 use crate::tensor::axis::{self, Lanes, Single, Tile};
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
 use crate::tensor::live::{BlockPrefix, Live};
-use crate::tensor::map::SizeOf;
 use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
@@ -952,281 +951,6 @@ where
     }
 }
 
-impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, L>
-    Module<(
-        HbmTensor<D, X, Pair<N, Payload>>,
-        &'a DmTensor<D, X, C, S, E>,
-        &'b HbmTensor<i32, IdxX, L>,
-    )> for Scatter
-where
-    D: MaterializableScalar,
-    X: M,
-    N: M,
-    Payload: M,
-    C: M,
-    S: M,
-    E: M,
-    IdxX: M,
-    L: M,
-{
-    type Output = HbmTensor<D, X, Pair<N, Payload>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (mut dst, updates, offsets): (
-            HbmTensor<D, X, Pair<N, Payload>>,
-            &'a DmTensor<D, X, C, S, E>,
-            &'b HbmTensor<i32, IdxX, L>,
-        ),
-    ) -> Self::Output {
-        const { check_indexed::<D, X, N, Payload, IdxX, L, true>() };
-        check_dm::<C, S>();
-        dst.view_mut()
-            .scatter::<N, Payload>()
-            .by_byte_offsets::<L>(offsets.view())
-            .from_dm_view(&mut device.tdma, updates.view());
-        dst
-    }
-}
-
-impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, Outer, L>
-    Module<(
-        HbmTensor<D, X, Pair<N, Payload>>,
-        &'a DmTensor<D, X, C, S, E>,
-        &'b HbmTensor<i32, IdxX, Pair<Outer, L>>,
-        usize,
-    )> for Scatter
-where
-    D: MaterializableScalar,
-    X: M,
-    N: M,
-    Payload: M,
-    C: M,
-    S: M,
-    E: M,
-    IdxX: M,
-    Outer: M + 'static,
-    L: M,
-{
-    type Output = HbmTensor<D, X, Pair<N, Payload>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (mut dst, updates, offsets, index): (
-            HbmTensor<D, X, Pair<N, Payload>>,
-            &'a DmTensor<D, X, C, S, E>,
-            &'b HbmTensor<i32, IdxX, Pair<Outer, L>>,
-            usize,
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(
-                Outer::SIZE > 0,
-                "Scatter offset bank outer axis must be non-empty"
-            );
-            check_indexed::<D, X, N, Payload, IdxX, L, true>();
-        }
-        check_dm::<C, S>();
-        let row = index % Outer::SIZE;
-        let offsets_row = offsets
-            .view()
-            .tile::<Outer, 1, m![1 # ({ Symbol<SizeOf<Outer>> }), { L }]>(row);
-        dst.view_mut()
-            .scatter::<N, Payload>()
-            .by_byte_offsets(offsets_row)
-            .from_dm_view(&mut device.tdma, updates.view());
-        dst
-    }
-}
-
-impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, IdxC, IdxPe, IdxE>
-    Module<(
-        HbmTensor<D, X, Pair<N, Payload>>,
-        &'a DmTensor<D, X, C, S, E>,
-        &'b SpmTensor<i32, IdxX, IdxC, IdxPe, IdxE>,
-    )> for Scatter
-where
-    D: MaterializableScalar,
-    X: M,
-    N: M,
-    Payload: M,
-    C: M,
-    S: M,
-    E: M,
-    IdxX: M,
-    IdxPe: PosDomain<IdxE>,
-    IdxC: PosDomain<IdxPe::Domain>,
-    IdxE: M,
-{
-    type Output = HbmTensor<D, X, Pair<N, Payload>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (mut dst, updates, positions): (
-            HbmTensor<D, X, Pair<N, Payload>>,
-            &'a DmTensor<D, X, C, S, E>,
-            &'b SpmTensor<i32, IdxX, IdxC, IdxPe, IdxE>,
-        ),
-    ) -> Self::Output {
-        const { check_indexed::<D, X, N, Payload, IdxX, IdxC::Domain, true>() };
-        check_dm::<C, S>();
-        dst.view_mut()
-            .scatter::<N, Payload>()
-            .by_positions::<IdxC::Domain>(positions)
-            .from_dm_view(&mut device.tdma, updates.view());
-        dst
-    }
-}
-
-impl<'d, 'a, 'b, D, X, N, Payload, DstE, C, S, E, IdxX, L>
-    Module<(
-        &'d mut HbmTensor<D, X, DstE>,
-        &'a DmTensor<D, X, C, S, E>,
-        &'b HbmTensor<i32, IdxX, L>,
-    )> for Target<Scatter, HbmTensor<D, X, Pair<N, Payload>>, Tdma>
-where
-    D: MaterializableScalar,
-    X: M,
-    N: M,
-    Payload: M,
-    DstE: M,
-    C: M,
-    S: M,
-    E: M,
-    IdxX: M,
-    L: M,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (dst, updates, offsets): (
-            &'d mut HbmTensor<D, X, DstE>,
-            &'a DmTensor<D, X, C, S, E>,
-            &'b HbmTensor<i32, IdxX, L>,
-        ),
-    ) {
-        const {
-            assert!(
-                DstE::SIZE == Pair::<N, Payload>::SIZE,
-                "in-place Scatter destination element count must match table shape"
-            );
-            check_indexed::<D, X, N, Payload, IdxX, L, true>();
-        }
-        check_dm::<C, S>();
-        // SAFETY: `DstE::SIZE == Pair::<N, Payload>::SIZE` is enforced above.
-        unsafe { dst.view_mut().reshape::<X, Pair<N, Payload>>() }
-            .scatter::<N, Payload>()
-            .by_byte_offsets::<L>(offsets.view())
-            .from_dm_view(&mut device.tdma, updates.view());
-    }
-}
-
-impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, L>
-    Module<(
-        HbmTensor<D, X, Pair<N, Payload>>,
-        &'a DmTensor<D, X, C, S, E>,
-        &'b HbmTensor<i32, IdxX, L>,
-    )> for Target<Scatter, HbmTensor<D, X, Pair<N, Payload>>, Tdma>
-where
-    D: MaterializableScalar,
-    X: M,
-    N: M,
-    Payload: M,
-    C: M,
-    S: M,
-    E: M,
-    IdxX: M,
-    L: M,
-{
-    type Output = HbmTensor<D, X, Pair<N, Payload>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        args: (
-            HbmTensor<D, X, Pair<N, Payload>>,
-            &'a DmTensor<D, X, C, S, E>,
-            &'b HbmTensor<i32, IdxX, L>,
-        ),
-    ) -> Self::Output {
-        self.op.forward(device, args)
-    }
-}
-
-impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, Outer, L>
-    Module<(
-        HbmTensor<D, X, Pair<N, Payload>>,
-        &'a DmTensor<D, X, C, S, E>,
-        &'b HbmTensor<i32, IdxX, Pair<Outer, L>>,
-        usize,
-    )> for Target<Scatter, HbmTensor<D, X, Pair<N, Payload>>, Tdma>
-where
-    D: MaterializableScalar,
-    X: M,
-    N: M,
-    Payload: M,
-    C: M,
-    S: M,
-    E: M,
-    IdxX: M,
-    Outer: M + 'static,
-    L: M,
-{
-    type Output = HbmTensor<D, X, Pair<N, Payload>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        args: (
-            HbmTensor<D, X, Pair<N, Payload>>,
-            &'a DmTensor<D, X, C, S, E>,
-            &'b HbmTensor<i32, IdxX, Pair<Outer, L>>,
-            usize,
-        ),
-    ) -> Self::Output {
-        self.op.forward(device, args)
-    }
-}
-
-impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, IdxC, IdxPe, IdxE>
-    Module<(
-        HbmTensor<D, X, Pair<N, Payload>>,
-        &'a DmTensor<D, X, C, S, E>,
-        &'b SpmTensor<i32, IdxX, IdxC, IdxPe, IdxE>,
-    )> for Target<Scatter, HbmTensor<D, X, Pair<N, Payload>>, Tdma>
-where
-    D: MaterializableScalar,
-    X: M,
-    N: M,
-    Payload: M,
-    C: M,
-    S: M,
-    E: M,
-    IdxX: M,
-    IdxPe: PosDomain<IdxE>,
-    IdxC: PosDomain<IdxPe::Domain>,
-    IdxE: M,
-{
-    type Output = HbmTensor<D, X, Pair<N, Payload>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        args: (
-            HbmTensor<D, X, Pair<N, Payload>>,
-            &'a DmTensor<D, X, C, S, E>,
-            &'b SpmTensor<i32, IdxX, IdxC, IdxPe, IdxE>,
-        ),
-    ) -> Self::Output {
-        self.op.forward(device, args)
-    }
-}
-
 #[derive(Clone, Debug)]
 struct KvPerSlice<Rows, Heads>(PhantomData<(Rows, Heads)>);
 
@@ -1395,25 +1119,11 @@ impl KvScatter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn level_fp8<
-        R: AxisName,
-        SlotsCap: AxisName,
-        T: AxisName,
-        const N: usize,
-        const PREV_N: usize,
-        Heads: AxisName,
-        Head: AxisName,
-        Chips: M + 'static,
-    >(
+    fn level<R: AxisName, const N: usize, const PREV_N: usize, Heads: AxisName, Head: AxisName>(
         device: &mut Device,
-        layer: &mut Blocks<Heads, Head, f8e4m3, Chips>,
-        entry: usize,
-        slots: &HbmTensor<i32, Chips, m![SlotsCap]>,
-        keys: &KvRows<Chips, R, Heads, Head>,
-        values: &KvRows<Chips, R, Heads, Head>,
         base: usize,
         live: usize,
+        mut emit: impl FnMut(&mut Device, usize),
     ) -> usize {
         if const { R::SIZE >= N && Self::fits(N, Heads::SIZE, Head::SIZE) } {
             let max_tiles = const {
@@ -1425,58 +1135,7 @@ impl KvScatter {
             };
             for tile in 0..max_tiles {
                 if base + (tile + 1) * N <= live {
-                    Self::chunk_fp8::<R, SlotsCap, T, N, Heads, Head, Chips>(
-                        device,
-                        layer,
-                        entry,
-                        slots,
-                        keys,
-                        values,
-                        base + tile * N,
-                    );
-                }
-            }
-            base + ((live - base) / N) * N
-        } else {
-            base
-        }
-    }
-
-    fn level<
-        R: AxisName,
-        T: AxisName,
-        const N: usize,
-        const PREV_N: usize,
-        Heads: AxisName,
-        Head: AxisName,
-        Chips: M + 'static,
-    >(
-        device: &mut Device,
-        layer: &mut Blocks<Heads, Head, bf16, Chips>,
-        slots: &HbmTensor<i32, Chips, m![R]>,
-        keys: &KvRows<Chips, R, Heads, Head>,
-        values: &KvRows<Chips, R, Heads, Head>,
-        base: usize,
-        live: usize,
-    ) -> usize {
-        if const { R::SIZE >= N && Self::fits(N, Heads::SIZE, Head::SIZE) } {
-            let max_tiles = const {
-                if PREV_N > 0 && R::SIZE >= PREV_N && Self::fits(PREV_N, Heads::SIZE, Head::SIZE) {
-                    PREV_N / N - 1
-                } else {
-                    R::SIZE / N
-                }
-            };
-            for tile in 0..max_tiles {
-                if base + (tile + 1) * N <= live {
-                    Self::chunk::<R, T, N, Heads, Head, Chips>(
-                        device,
-                        layer,
-                        slots,
-                        keys,
-                        values,
-                        base + tile * N,
-                    );
+                    emit(device, base + tile * N);
                 }
             }
             base + ((live - base) / N) * N
@@ -1523,21 +1182,31 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
             );
         }
         let live = if count > R::SIZE { R::SIZE } else { count };
-        let base = KvScatter::level::<R, axis::Rows<256>, 256, 0, Heads, Head, Chips>(
-            device, layer, slots, keys, values, 0, live,
-        );
-        let base = KvScatter::level::<R, axis::Rows<64>, 64, 256, Heads, Head, Chips>(
-            device, layer, slots, keys, values, base, live,
-        );
-        let base = KvScatter::level::<R, axis::Rows<16>, 16, 64, Heads, Head, Chips>(
-            device, layer, slots, keys, values, base, live,
-        );
-        let base = KvScatter::level::<R, axis::Rows<4>, 4, 16, Heads, Head, Chips>(
-            device, layer, slots, keys, values, base, live,
-        );
-        let _ = KvScatter::level::<R, Single, 1, 4, Heads, Head, Chips>(
-            device, layer, slots, keys, values, base, live,
-        );
+        let base = KvScatter::level::<R, 256, 0, Heads, Head>(device, 0, live, |d, row| {
+            KvScatter::chunk::<R, axis::Rows<256>, 256, Heads, Head, Chips>(
+                d, layer, slots, keys, values, row,
+            );
+        });
+        let base = KvScatter::level::<R, 64, 256, Heads, Head>(device, base, live, |d, row| {
+            KvScatter::chunk::<R, axis::Rows<64>, 64, Heads, Head, Chips>(
+                d, layer, slots, keys, values, row,
+            );
+        });
+        let base = KvScatter::level::<R, 16, 64, Heads, Head>(device, base, live, |d, row| {
+            KvScatter::chunk::<R, axis::Rows<16>, 16, Heads, Head, Chips>(
+                d, layer, slots, keys, values, row,
+            );
+        });
+        let base = KvScatter::level::<R, 4, 16, Heads, Head>(device, base, live, |d, row| {
+            KvScatter::chunk::<R, axis::Rows<4>, 4, Heads, Head, Chips>(
+                d, layer, slots, keys, values, row,
+            );
+        });
+        let _ = KvScatter::level::<R, 1, 4, Heads, Head>(device, base, live, |d, row| {
+            KvScatter::chunk::<R, Single, 1, Heads, Head, Chips>(
+                d, layer, slots, keys, values, row,
+            );
+        });
     }
 }
 
@@ -1677,56 +1346,61 @@ impl<
         }
         let entry = layer * pool.stride;
         let (start, live) = (live.start, live.end.min(R::SIZE));
-        let base = KvScatter::level_fp8::<R, SlotsCap, axis::Rows<256>, 256, 0, Heads, Head, Chips>(
-            device,
-            pool.blocks,
-            entry,
-            slots,
-            keys,
-            values,
-            start,
-            live,
-        );
-        let base = KvScatter::level_fp8::<R, SlotsCap, axis::Rows<64>, 64, 256, Heads, Head, Chips>(
-            device,
-            pool.blocks,
-            entry,
-            slots,
-            keys,
-            values,
-            base,
-            live,
-        );
-        let base = KvScatter::level_fp8::<R, SlotsCap, axis::Rows<16>, 16, 64, Heads, Head, Chips>(
-            device,
-            pool.blocks,
-            entry,
-            slots,
-            keys,
-            values,
-            base,
-            live,
-        );
-        let base = KvScatter::level_fp8::<R, SlotsCap, axis::Rows<4>, 4, 16, Heads, Head, Chips>(
-            device,
-            pool.blocks,
-            entry,
-            slots,
-            keys,
-            values,
-            base,
-            live,
-        );
-        let _ = KvScatter::level_fp8::<R, SlotsCap, Single, 1, 4, Heads, Head, Chips>(
-            device,
-            pool.blocks,
-            entry,
-            slots,
-            keys,
-            values,
-            base,
-            live,
-        );
+        let base = KvScatter::level::<R, 256, 0, Heads, Head>(device, start, live, |d, row| {
+            KvScatter::chunk_fp8::<R, SlotsCap, axis::Rows<256>, 256, Heads, Head, Chips>(
+                d,
+                pool.blocks,
+                entry,
+                slots,
+                keys,
+                values,
+                row,
+            );
+        });
+        let base = KvScatter::level::<R, 64, 256, Heads, Head>(device, base, live, |d, row| {
+            KvScatter::chunk_fp8::<R, SlotsCap, axis::Rows<64>, 64, Heads, Head, Chips>(
+                d,
+                pool.blocks,
+                entry,
+                slots,
+                keys,
+                values,
+                row,
+            );
+        });
+        let base = KvScatter::level::<R, 16, 64, Heads, Head>(device, base, live, |d, row| {
+            KvScatter::chunk_fp8::<R, SlotsCap, axis::Rows<16>, 16, Heads, Head, Chips>(
+                d,
+                pool.blocks,
+                entry,
+                slots,
+                keys,
+                values,
+                row,
+            );
+        });
+        let base = KvScatter::level::<R, 4, 16, Heads, Head>(device, base, live, |d, row| {
+            KvScatter::chunk_fp8::<R, SlotsCap, axis::Rows<4>, 4, Heads, Head, Chips>(
+                d,
+                pool.blocks,
+                entry,
+                slots,
+                keys,
+                values,
+                row,
+            );
+        });
+        let _ = KvScatter::level::<R, 1, 4, Heads, Head>(device, base, live, |d, row| {
+            KvScatter::chunk_fp8::<R, SlotsCap, Single, 1, Heads, Head, Chips>(
+                d,
+                pool.blocks,
+                entry,
+                slots,
+                keys,
+                values,
+                row,
+            );
+        });
         pool
     }
 }
