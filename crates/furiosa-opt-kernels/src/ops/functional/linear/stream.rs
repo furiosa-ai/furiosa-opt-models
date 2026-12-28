@@ -38,18 +38,22 @@ const ROWS: usize = 264;
 /// A pass's rows come eight at a time, since a per-vocabulary vector holds eight rows a word.
 const STEP: usize = 8;
 
-/// A slice's vocabulary rows one pass holds: the most rows, at most `ROWS` and whole
-/// multiples of `STEP`, that split the slice's `Block` of rows into passes.
+/// A slice's vocabulary rows one pass holds: the most rows, at most `ROWS`, whole multiples of
+/// `STEP` and two passes within `WEIGHTS`, that split the slice's block of rows into passes.
 #[derive(Clone, Debug)]
-pub(crate) struct Pass<Block>(PhantomData<Block>);
+pub(crate) struct Pass<Hidden, V>(PhantomData<(Hidden, V)>);
 
-impl<Block: M + 'static> AxisName for Pass<Block> {
+impl<Hidden: AxisName, V: AxisName> AxisName for Pass<Hidden, V> {
     const NAME: Ident = Ident::new("Pass");
 
-    const SIZE: usize = pass(<Block as M>::SIZE, ROWS, STEP);
+    const SIZE: usize = {
+        let fit = WEIGHTS / (2 * 2 * <Chunk<Hidden> as M>::SIZE);
+        let most = if fit < ROWS { fit } else { ROWS };
+        pass(<Block<Hidden, V> as M>::SIZE, most, STEP)
+    };
 }
 
-pub(crate) type PassRows<Hidden, V> = Symbol<Pass<Block<Hidden, V>>>;
+pub(crate) type PassRows<Hidden, V> = Symbol<Pass<Hidden, V>>;
 
 /// The hidden features each slice contracts, its block of every hidden row.
 #[derive(Clone, Debug)]
@@ -58,7 +62,10 @@ pub(crate) struct Contraction<Hidden>(PhantomData<Hidden>);
 impl<Hidden: AxisName> AxisName for Contraction<Hidden> {
     const NAME: Ident = Ident::new("Contraction");
 
-    const SIZE: usize = chunk(Hidden::SIZE);
+    const SIZE: usize = chunk(
+        Hidden::SIZE,
+        <normalization::Chunk<Hidden> as AxisName>::SIZE,
+    );
 }
 
 type Chunk<Hidden> = Symbol<Contraction<Hidden>>;
@@ -465,12 +472,17 @@ fn stage<
     }
 }
 
-/// Hidden features each slice contracts.
-const fn chunk(hidden: usize) -> usize {
-    match 2 * ROWS * (hidden / 16) * 2 <= WEIGHTS {
+/// Hidden features each slice contracts: whole runs of the `feature` ones a slice of the input
+/// rows holds.
+const fn chunk(hidden: usize, feature: usize) -> usize {
+    let mut chunk = match 2 * ROWS * (hidden / 16) * 2 <= WEIGHTS {
         true => hidden / 16,
         false => hidden / 32,
+    };
+    while !chunk.is_multiple_of(feature) {
+        chunk *= 2;
     }
+    chunk
 }
 
 /// The rows a pass holds: the most rows, at most `most` and a multiple of `step`, that split a

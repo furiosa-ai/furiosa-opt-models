@@ -1,16 +1,17 @@
 //! Gains of an RMS norm whose epsilon is data: a learned offset from one, or none.
 
 use super::{Chunk, Cluster, FeatureSlices, Rms, Spread, rms_norm};
+use crate::Module;
 use crate::ops::primitives::Map;
 use crate::ops::primitives::method::Sub;
-use crate::{Module, tensor::axis::Single};
+use crate::tensor::axis::{Single, Tile};
 use furiosa_opt_std::prelude::*;
 
 /// A learned gain stored as its offset from one: the norm multiplies by `1 + w`, summed in FP32.
 #[derive(Clone, Copy, Debug, DeviceSend)]
 pub struct Centered<W>(pub W);
 
-/// The FP32 epsilon of a norm whose type does not fix it, in every cell of a padded vector.
+/// The FP32 epsilon of a norm whose type does not fix it, in the first cell of a padded vector.
 pub type Epsilon<Chips = m![1]> = HbmTensor<f32, Chips, m![1 # 8]>;
 
 /// What multiplies each normalized feature, in FP32 before the one rounding to BF16.
@@ -74,6 +75,10 @@ impl<Width: AxisName, Chips: M, Weight: Gain<Width, Chips>>
     }
 }
 
+/// Rows normalized at a time: a row's inverse takes a register flit, beside those of the epsilon and
+/// the gain.
+type Batch<Rows> = Symbol<Tile<Rows, 128>>;
+
 impl<Width: AxisName, Rows: AxisName, Chips: M, Weight: Gain<Width, Chips>>
     Module<&HbmTensor<bf16, Chips, m![Rows, Width]>> for Rms<Weight, Epsilon<Chips>>
 {
@@ -84,10 +89,34 @@ impl<Width: AxisName, Rows: AxisName, Chips: M, Weight: Gain<Width, Chips>>
         device: &mut Device,
         input: &HbmTensor<bf16, Chips, m![Rows, Width]>,
     ) -> Self::Output {
-        let input: Spread<Width, Rows, Chips> = input.to_dm(&mut device.tdma);
-        self.weight
-            .normalize(&mut *device, &input, &self.epsilon)
-            .to_hbm(&mut device.tdma)
+        type Batched<Rows, Width> = m![Rows / ({ Batch<Rows> }), { Batch<Rows> }, Width];
+        let mut output: HbmTensor<bf16, Chips, Batched<Rows, Width>> = HbmTensor::new();
+        for at in 0..<m![Rows / ({ Batch<Rows> })] as M>::SIZE {
+            // SAFETY: the batches split the rows in order.
+            let rows = unsafe { input.view().reshape::<Chips, Batched<Rows, Width>>() };
+            let rows: Spread<Width, Tile<Rows, 128>, Chips> = rows
+                .tile::<m![Rows / ({ Batch<Rows> })], 1, m![
+                    Rows / ({ Batch<Rows> }) = 1 # (Rows / ({ Batch<Rows> })),
+                    { Batch<Rows> },
+                    Width
+                ]>(at)
+                .to_dm(&mut device.tdma);
+            self.weight
+                .normalize(&mut *device, &rows, &self.epsilon)
+                .view()
+                .to_hbm_view(
+                    &mut device.tdma,
+                    output
+                        .view_mut()
+                        .tile::<m![Rows / ({ Batch<Rows> })], 1, m![
+                            Rows / ({ Batch<Rows> }) = 1 #{!} (Rows / ({ Batch<Rows> })),
+                            { Batch<Rows> },
+                            Width
+                        ]>(at),
+                );
+        }
+        // SAFETY: the inverse of the split above.
+        unsafe { output.reshape() }
     }
 }
 

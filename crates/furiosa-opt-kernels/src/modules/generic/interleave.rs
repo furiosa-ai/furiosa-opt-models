@@ -59,8 +59,8 @@ impl<
 > Module<(X, (PEnv, QEnv), &'s mut ([PState; FIRST], [QState; SECOND]))>
     for Interleave<(P, Q), ORDER>
 where
-    P: Collection<(X, PEnv, &'s mut PState), Output = X>,
-    Q: Collection<(X, QEnv, &'s mut QState), Output = X>,
+    P: for<'t> Collection<(X, PEnv, &'t mut PState), Output = X>,
+    Q: for<'t> Collection<(X, QEnv, &'t mut QState), Output = X>,
 {
     type Output = X;
 
@@ -88,15 +88,14 @@ where
                 order.counts,
             )
         };
-        let (mut first, mut second) = (first.iter_mut(), second.iter_mut());
         for group in 0..groups {
             let (mut a, mut b) = (0, 0);
             #[unroll]
             for offset in 0..period {
                 match a < counts[0] && positions[a] == offset {
                     true => {
-                        let slot = first.next().expect("one slot for each first layer");
                         let index = group * counts[0] + a;
+                        let slot = &mut first[index];
                         hidden =
                             self.layers
                                 .0
@@ -104,8 +103,8 @@ where
                         a += 1;
                     }
                     false => {
-                        let slot = second.next().expect("one slot for each second layer");
                         let index = group * counts[1] + b;
+                        let slot = &mut second[index];
                         hidden =
                             self.layers
                                 .1
