@@ -915,7 +915,7 @@ impl<T: Borrow<Tensor>> Replicated<T> {
 pub fn copy<'a>(
     device: &mut Device,
     pairs: impl IntoIterator<Item = (&'a Tensor, &'a mut Tensor)>,
-) -> Result<Running<()>, Error> {
+) -> Result<Submitted<Running<()>>, Error> {
     let pairs: Vec<(&HbmBuffer, &mut HbmBuffer)> = (pairs.into_iter())
         .map(|(source, target)| (source.buffer(), &mut target.buffer.buffer))
         .collect();
@@ -954,11 +954,11 @@ pub fn copy<'a>(
         .map(|pairs| copy_buffers(device, pairs))
         .collect::<Result<Vec<_>, _>>()
         .map_err(Error::device("copy"))?;
-    Ok(Box::pin(async move {
+    Ok(submitted(async move {
         for copy in copies {
             copy.await?;
         }
-        Ok::<_, prelude::Error>(())
+        Ok(())
     }))
 }
 
