@@ -221,10 +221,7 @@ class Region:
             elif not self.scan and loop.axis not in t.axes:
                 before.append(move(name, aliases[name], "before"))
             else:
-                load = move(name, aliases[name], "body")
-                if self.scan and name in self.scan.feedback:
-                    load = load.model_copy(update={"carry": {name: self.scan.feedback[name]}})
-                loads[name] = load
+                loads[name] = move(name, aliases[name], "body")
         fills: dict[str, str] = {}
         for op in self.plan.ops:
             body.extend(loads.pop(n) for n in op.inputs if n in loads)
@@ -257,6 +254,10 @@ class Region:
                 )
             )
             body.extend(stores[n] for n in op.outputs if n in stores)
+        if self.scan:
+            for i, row in enumerate(body):
+                reads = {n: v for n, v in self.scan.feedback.items() if n in row.inputs}
+                body[i] = row.model_copy(update={"carry": row.carry | reads})
         return Plan[Undecided](
             chips=self.plan.chips,
             tensors=tuple(values.values()),

@@ -68,9 +68,21 @@ class Pipeline:
                         * count
                     )
             scratch = max(scratch, self.scratch(row))
+        # A command-free state may persist, but cannot rotate through an unclocked alias.
+        idle = {r.op.outputs[0]: r.op.inputs[0] for r in self.rows if not r.items}
         overwritten: set[str] = set()
         for row in self.rows:
             for initial, update in row.op.carry.items():
+                if self.tiles > 1 and places[update].memory != Mem.HBM:
+                    return None
+                if not row.items and update not in row.op.outputs:
+                    return None
+                if (
+                    update in idle
+                    and update not in aliases
+                    and (row.items or idle[update] != initial)
+                ):
+                    return None
                 # A carried slice must outlive the next write to its parent.
                 if update in aliases and aliases[update] in overwritten:
                     return None
@@ -117,7 +129,7 @@ class Pipeline:
         trips = self.trips // self.batch if op.phase == "window" else self.trips
         offset = abs(op.sequence.offset) if isinstance(op.sequence, mp.Shift) else 0
         if op.phase not in ("body", "window"):
-            return 1
+            return op.buffers
         return min(trips, max(op.buffers, 1 + offset))
 
     def graph(self, memory: work.Memory, groups: int = 1) -> tuple[EventGraph, tuple[int, ...]]:
@@ -130,7 +142,6 @@ class Pipeline:
         readers: dict[tuple[str, int], set[int]] = defaultdict(set)
         last: dict[str, tuple[str, int]] = {}
         count = len(self.rows)
-        prologue = sum(c.ps for r in self.rows if r.op.phase == "before" for c in r.commands)
         origin = (
             min((p.start(self.clock.ii) for p in self.clock.positions.values()), default=0)
             if self.clock
@@ -165,7 +176,7 @@ class Pipeline:
                 release = 0.0
                 if self.clock and op.id in self.clock.positions:
                     start = self.clock.positions[op.id].start(self.clock.ii)
-                    rank = prologue + time * self.clock.ii + start - origin
+                    rank = time * self.clock.ii + start - origin
                     release = rank / 1e6
                     issues[len(events)] = i
                 elif isinstance(seq, mp.Shift):
@@ -192,6 +203,8 @@ class Pipeline:
                     if slot is not None:
                         used.add(slot)
                 slot_index = (time // self.batch if window else time) % self.buffers(op)
+                if op.phase in ("before", "after"):
+                    slot_index = group % self.buffers(op)
                 if self.tiles > 1 and feedback.intersection(op.outputs):
                     slot_index = tile
                 for name in op.outputs:
