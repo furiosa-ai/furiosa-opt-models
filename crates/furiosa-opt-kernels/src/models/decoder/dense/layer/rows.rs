@@ -1,4 +1,4 @@
-//! The steps of a layer over one tile of `R` rows.
+//! How a layer's rows lie over clusters, slices and a slice's memory, `R` rows a tile.
 
 use super::*;
 
@@ -83,6 +83,23 @@ pub type DownTrf<D, R> = RowTrf<R, ClO<D>, DownWS<D>, DownInput<D>>;
 /// `Tiles` row tiles of the gated product.
 pub(super) type InterHbm<D, R, Tiles> =
     HbmTensor<bf16, Chip, m![{ Tiles }, R, { Symbol<Intermediate<D>> }]>;
+/// A row tile of it to read, and one to write an output tile at a time.
+pub(super) type InterRead<D, R, Tiles> =
+    m![{ Tiles } = 1 # ({ Tiles }), R, { Symbol<Intermediate<D>> }];
+pub(super) type InterRow<D, R, Tiles> =
+    m![{ Tiles } = 1 #{!} ({ Tiles }), R, { Symbol<Intermediate<D>> }];
+pub(super) type InterTiles<D> = m![
+    { Symbol<Intermediate<D>> } % ({ Symbol<<D as Spec>::InterPart> })
+        / ({ Symbol<<D as Spec>::InterTile> })
+];
+pub(super) type InterPlace<D, R, Tiles> = m![
+    { Tiles } = 1 #{!} ({ Tiles }),
+    R,
+    { Symbol<Intermediate<D>> } / ({ Symbol<<D as Spec>::InterPart> }),
+    { InterTiles<D> }
+        = 1 #{!} ({ Symbol<<D as Spec>::InterPart> } / ({ Symbol<<D as Spec>::InterTile> })),
+    { Symbol<Intermediate<D>> } % ({ Symbol<<D as Spec>::InterTile> })
+];
 /// One output tile of the gate, of the up projection, or of their gated product.
 pub type MlpOut<D, R> = DmTensor<
     bf16,
@@ -114,9 +131,26 @@ pub(super) type DownOut<D, R, Tiles> = DmTensor<
     ],
 >;
 
-type LoweredTile<D, R, Tiles> = m![
+/// A row tile of them to read, and one to write an output tile at a time.
+pub(super) type LoweredRead<D, R, Tiles> = m![
+    { Tiles } = 1 # ({ Tiles }),
+    { DownTiles<D> },
+    R % 8,
+    { Symbol<Hidden<D>> } % ({ Symbol<<D as Spec>::DownTile> })
+];
+pub(super) type LoweredRow<D, R, Tiles> = m![
     { Tiles } = 1 #{!} ({ Tiles }),
-    { Symbol<Hidden<D>> } % ({ Symbol<<D as Spec>::DownPart> }) / ({ Symbol<<D as Spec>::DownTile> })
+    { DownTiles<D> },
+    R % 8,
+    { Symbol<Hidden<D>> } % ({ Symbol<<D as Spec>::DownTile> })
+];
+pub(super) type DownTiles<D> = m![
+    { Symbol<Hidden<D>> } % ({ Symbol<<D as Spec>::DownPart> })
+        / ({ Symbol<<D as Spec>::DownTile> })
+];
+pub(super) type LoweredPlace<D, R, Tiles> = m![
+    { Tiles } = 1 #{!} ({ Tiles }),
+    { DownTiles<D> }
         = 1 #{!} ({ Symbol<<D as Spec>::DownPart> } / ({ Symbol<<D as Spec>::DownTile> })),
     R % 8,
     { Symbol<Hidden<D>> } % ({ Symbol<<D as Spec>::DownTile> })
@@ -130,7 +164,7 @@ pub type Lowered<D, R> = DmTensor<
     DownS<D, R>,
     m![R % 8, { Symbol<Hidden<D>> } % ({ Symbol<<D as Spec>::DownTile> })],
 >;
-type AddedRows<D, R> = VrfTensor<
+pub(super) type AddedRows<D, R> = VrfTensor<
     f32,
     Chip,
     ClRep,
@@ -138,172 +172,17 @@ type AddedRows<D, R> = VrfTensor<
     m![R % 8, { Symbol<Hidden<D>> } % ({ <D as Spec>::RowsIn })],
 >;
 
-/// Layer `layer`'s steps over a tile of `R` rows, and the constants that restore its weights.
-pub(super) struct Steps<'a, D: Spec, R, M, const DEPTH: usize, const EPSILON: usize> {
-    constants: &'a D::Constants,
-    layer: usize,
-    marker: PhantomData<fn() -> (R, M)>,
+/// The rows a tile of a launch of more than 16 holds, and the tiles of the capacity.
+pub(super) type Wide<D> = <D as Spec>::Wide;
+pub(super) type WideTiles<D> = m![{ Symbol<Capacity<D>> } / ({ Symbol<Wide<D>> })];
+
+/// The row tiles and one more, which the last down projection's last trip loads ahead in vain.
+#[derive(Clone, Debug)]
+pub(super) struct Places<C, W>(PhantomData<fn() -> (C, W)>);
+
+impl<C: AxisName, W: AxisName> AxisName for Places<C, W> {
+    const NAME: Ident = Ident::new("Places");
+    const SIZE: usize = C::SIZE / W::SIZE + 1;
 }
 
-impl<'a, D: Spec, R: AxisName, M: Mode<D>, const DEPTH: usize, const EPSILON: usize>
-    Steps<'a, D, R, M, DEPTH, EPSILON>
-{
-    pub(super) const fn new(constants: &'a D::Constants, layer: usize) -> Self {
-        Self {
-            constants,
-            layer,
-            marker: PhantomData,
-        }
-    }
-
-    /// Where the launch holds what restoring this layer's `kind` reads.
-    #[inline]
-    pub(super) fn entry(&self, kind: Kind) -> usize {
-        kind as usize * DEPTH + self.layer
-    }
-
-    /// The registers of a tile's rows that the head projections multiply.
-    #[inline]
-    pub(super) fn fill_heads(
-        &self,
-        device: &mut Device,
-        query: &QueryRows<D, R>,
-        key: &D::Apart<KeyRows<D, R>>,
-    ) -> (QueryTrf<D, R>, D::Apart<KeyTrf<D, R>>) {
-        let query = Fill::<QueryTrf<D, R>>::new().forward(device, query);
-        let key = D::apart_from(device, key, |device, rows| {
-            Fill::<KeyTrf<D, R>>::new().forward(device, rows)
-        });
-        (query, key)
-    }
-
-    /// A tile's query, key and value heads, the first two normalized and rotated.
-    #[inline]
-    pub(super) fn heads(
-        &self,
-        device: &mut Device,
-        (query, key): &(QueryTrf<D, R>, D::Apart<KeyTrf<D, R>>),
-        (w_q, w_k, w_v): &(M::ReadyQuery, M::ReadyKey, M::ReadyKey),
-        (gain_q, gain_k): &(D::HeadGain<QStoreS<D, R>>, D::HeadGain<KvStoreS<D, R>>),
-        ((low, high), tile): ((&RotHbm<D::Size>, &RotHbm<D::Size>), usize),
-    ) -> (QStore<D, R>, KvStore<D, R>, KvStore<D, R>) {
-        let key = D::key_register(query, key);
-        let q = M::mul_query(device, query, w_q, self.constants, self.entry(Kind::Query));
-        let q: QStore<D, R> = D::split_heads(device, q);
-        let k = M::mul_key(device, key, w_k, self.constants, self.entry(Kind::Key));
-        let v = M::mul_key(device, key, w_v, self.constants, self.entry(Kind::Value));
-        let q = D::normalize_head::<_, _, EPSILON>(device, q, gain_q);
-        let q = Rotary::<Head, Head>::new().forward(device, (&q, low, high, tile));
-        let k = D::normalize_head::<_, _, EPSILON>(device, k, gain_k);
-        let k = Rotary::<Head, Head>::new().forward(device, (&k, low, high, tile));
-        (q, k, v)
-    }
-
-    /// The attended rows projected to the hidden width.
-    #[inline]
-    pub(super) fn output(
-        &self,
-        device: &mut Device,
-        rows: &OutputTrf<D, R>,
-        weight: &M::ReadyOutput,
-    ) -> Act<D, R> {
-        let rows = M::mul_output(
-            device,
-            rows,
-            weight,
-            self.constants,
-            self.entry(Kind::Output),
-        );
-        Move::<Act<D, R>>::new().forward(device, &rows)
-    }
-
-    /// `residual + rows`.
-    #[inline]
-    pub(super) fn add(
-        &self,
-        device: &mut Device,
-        residual: &Residual<D, R>,
-        rows: &Act<D, R>,
-    ) -> Residual<D, R> {
-        let rows = Fill::<AddedRows<D, R>>::new().forward(device, rows);
-        Target::<Add, Residual<D, R>>::default().forward(device, (residual, &rows))
-    }
-
-    /// `silu(gate(rows)) * up(rows)` of one output tile.
-    #[inline]
-    pub(super) fn gated(
-        &self,
-        device: &mut Device,
-        rows: &GateTrf<D, R>,
-        (gate, up): &(M::ReadyGate, M::ReadyGate),
-    ) -> MlpOut<D, R> {
-        let gate = M::mul_gate(device, rows, gate, self.constants, self.entry(Kind::Gate));
-        let up = M::mul_gate(device, rows, up, self.constants, self.entry(Kind::Up));
-        SwiGlu.forward(device, (&gate, &up))
-    }
-
-    /// `down(rows)` of one output tile.
-    #[inline]
-    pub(super) fn down(
-        &self,
-        device: &mut Device,
-        rows: &DownTrf<D, R>,
-        weight: &M::ReadyDown,
-    ) -> Lowered<D, R> {
-        M::mul_down(device, rows, weight, self.constants, self.entry(Kind::Down))
-    }
-
-    /// Stores output tile `tile` of row tile `at` of the gated product.
-    #[inline]
-    pub(super) fn store_inter<Tiles: furiosa_opt_std::prelude::M + Count>(
-        &self,
-        device: &mut Device,
-        into: &mut InterHbm<D, R, Tiles>,
-        product: &MlpOut<D, R>,
-        (at, tile): (usize, usize),
-    ) {
-        let place = into
-            .view_mut()
-            .tile::<Tiles, 1, m![{ Tiles } = 1 #{!} ({ Tiles }), R, { Symbol<Intermediate<D>> }]>(
-                at,
-            )
-            .tile::<
-                m![{ Symbol<Intermediate<D>> } % ({ Symbol<D::InterPart> }) / ({ Symbol<D::InterTile> })],
-                1,
-                m![
-                    { Tiles } = 1 #{!} ({ Tiles }),
-                    R,
-                    { Symbol<Intermediate<D>> } / ({ Symbol<D::InterPart> }),
-                    { Symbol<Intermediate<D>> } % ({ Symbol<D::InterPart> }) / ({ Symbol<D::InterTile> })
-                        = 1 #{!} ({ Symbol<D::InterPart> } / ({ Symbol<D::InterTile> })),
-                    { Symbol<Intermediate<D>> } % ({ Symbol<D::InterTile> })
-                ],
-            >(tile);
-        product.view().to_hbm_view(&mut device.tdma, place);
-    }
-
-    /// Stores output tile `tile` of row tile `at` of the down projection.
-    #[inline]
-    pub(super) fn store_lowered<Tiles: furiosa_opt_std::prelude::M + Count>(
-        &self,
-        device: &mut Device,
-        into: &mut DownOut<D, R, Tiles>,
-        lowered: &Lowered<D, R>,
-        (at, tile): (usize, usize),
-    ) {
-        let place = into
-            .view_mut()
-            .tile::<Tiles, 1, m![
-                { Tiles } = 1 #{!} ({ Tiles }),
-                { Symbol<Hidden<D>> } % ({ Symbol<D::DownPart> }) / ({ Symbol<D::DownTile> }),
-                R % 8,
-                { Symbol<Hidden<D>> } % ({ Symbol<D::DownTile> })
-            ]>(at)
-            .tile::<
-                m![{ Symbol<Hidden<D>> } % ({ Symbol<D::DownPart> }) / ({ Symbol<D::DownTile> })],
-                1,
-                LoweredTile<D, R, Tiles>,
-            >(tile);
-        lowered.view().to_dm_view(&mut device.tdma, place);
-    }
-}
+pub(super) type WidePlaces<D> = m![{ Symbol<Places<Capacity<D>, Wide<D>>> }];
