@@ -995,6 +995,7 @@ pub(super) fn attend_pair_fresh<
     );
     drop(lse0_h1_vrf);
 
+    let l0_h1 = stat_half(&l0, 1);
     let w_new: StatVrf<TileGroup, KvHeads, Groups> =
         Map::<
             StatVrf<TileGroup, KvHeads, Groups>,
@@ -1006,7 +1007,7 @@ pub(super) fn attend_pair_fresh<
             StatVrf<TileGroup, KvHeads, Groups>,
             Packets<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>,
         >::on(Main, |x| x.first().rdiv(&w_new).pad())
-        .forward(device, stat_half(&l0, 1));
+        .forward(device, l0_h1);
     drop(denom);
 
     let pv0_h1 = pv_half(&pv0, 1)
