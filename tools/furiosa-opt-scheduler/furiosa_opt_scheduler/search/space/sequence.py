@@ -109,6 +109,8 @@ class Frontier:
         )
         labels: dict[str, dict[Binding, int]] = {}
         edges = dependencies(base) if base.trips > 1 else {}
+        if edges is None:
+            return
         if self.policy.greedy(base, groups):
             ready: dict[str, int] = {}
             free: dict[int, int] = {}

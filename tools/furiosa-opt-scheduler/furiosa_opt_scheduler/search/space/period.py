@@ -47,7 +47,7 @@ class Inputs(NamedTuple):
     previous: tuple[str, ...]
 
 
-def dependencies(pipeline: Pipeline) -> dict[str, Inputs]:
+def dependencies(pipeline: Pipeline) -> dict[str, Inputs] | None:
     rows = [r for r in pipeline.rows if r.op.phase == "body"]
     writers: dict[str, str] = {}
     for r in rows:
@@ -59,6 +59,8 @@ def dependencies(pipeline: Pipeline) -> dict[str, Inputs]:
     for r in rows:
         if not r.items:
             continue
+        if any(n not in writers for n in r.op.carry.values()):
+            return None
         previous = tuple(writers[n] for n in r.op.carry.values())
         deps = dict.fromkeys(previous, pipeline.tiles) | {
             writers[n]: 0 for n in r.op.inputs if n in writers
@@ -73,6 +75,8 @@ def cycle_of(pipeline: Pipeline) -> Cycle | None:
         return None
     machine = pipeline.limits.machine
     edges = dependencies(pipeline)
+    if edges is None:
+        return None
     rows = [r for r in pipeline.rows if r.op.id in edges]
     jobs = {
         r.op.id: Job(

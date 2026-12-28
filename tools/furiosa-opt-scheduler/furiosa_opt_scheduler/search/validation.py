@@ -50,7 +50,8 @@ def check_loop(source: Graph, local: Plan[Undecided]) -> None:
     if source.scan:
         for initial, update in source.scan.feedback.items():
             reads = [o for o in rows if initial in o.inputs]
-            if not reads or any(o.carry.get(initial) != update for o in reads):
+            expected = update if source.scan.count > 1 else None
+            if not reads or any(o.carry.get(initial) != expected for o in reads):
                 raise PlanError(f"{initial}: missing or incorrect scan feedback")
     if loop.clock or all(o.method == Method.IDENTITY for o in rows):
         return

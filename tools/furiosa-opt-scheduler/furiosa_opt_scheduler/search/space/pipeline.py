@@ -43,6 +43,9 @@ class Pipeline:
             return 0
         return max((i.slice_bytes or 0 for i in row.items if isinstance(i, work.Sram)), default=0)
 
+    def source(self, op: Op[Decided], name: str, trip: int) -> str:
+        return op.carry.get(name, name) if trip >= self.tiles else name
+
     def memory(self) -> work.Memory | None:
         slots: dict[str, int] = {}
         aliases: dict[str, str] = {}
@@ -62,14 +65,12 @@ class Pipeline:
                     slots[p.tensor.id] = count
                 if p.memory == Mem.HBM and op.kind != Kind.TRANSFER and not op.windows:
                     dm += p.volume * count
-                    local += (
-                        (p.volume + self.limits.machine.chip.slices - 1)
-                        // (self.limits.machine.chip.slices)
-                        * count
-                    )
+                    slices = self.limits.machine.chip.slices
+                    local += (p.volume + slices - 1) // slices * count
             scratch = max(scratch, self.scratch(row))
         # A command-free state may persist, but cannot rotate through an unclocked alias.
         idle = {r.op.outputs[0]: r.op.inputs[0] for r in self.rows if not r.items}
+        written = {n for r in self.rows if r.items and r.op.phase == "body" for n in r.op.outputs}
         overwritten: set[str] = set()
         for row in self.rows:
             for initial, update in row.op.carry.items():
@@ -84,7 +85,7 @@ class Pipeline:
                 ):
                     return None
                 # A carried slice must outlive the next write to its parent.
-                if update in aliases and aliases[update] in overwritten:
+                if update in aliases and aliases[update] not in written - overwritten:
                     return None
                 a, b = places[initial], places[update]
                 if a.space != b.space or a.memory != b.memory:
@@ -194,8 +195,8 @@ class Pipeline:
                 deps: set[int] = set()
                 used: set[tuple[str, int]] = set()
                 for name in op.inputs:
-                    carry = layer > 0 and name in op.carry
-                    source = op.carry[name] if carry else name
+                    source = self.source(op, name, trip)
+                    carry = source != name
                     deps.update((previous if carry else writers).get(source, ()))
                     slot = (old_slots if carry else last).get(source)
                     if carry and self.tiles > 1:

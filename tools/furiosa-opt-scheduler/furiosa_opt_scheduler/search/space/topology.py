@@ -254,7 +254,7 @@ class Region:
                 )
             )
             body.extend(stores[n] for n in op.outputs if n in stores)
-        if self.scan:
+        if self.scan and self.scan.count > 1:
             for i, row in enumerate(body):
                 reads = {n: v for n, v in self.scan.feedback.items() if n in row.inputs}
                 body[i] = row.model_copy(update={"carry": row.carry | reads})
