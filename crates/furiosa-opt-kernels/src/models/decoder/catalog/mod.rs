@@ -19,11 +19,6 @@ use crate::modules::{
 };
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
-#[doc(hidden)]
-pub use hybrid::*;
-
-#[doc(hidden)]
-pub mod hybrid;
 
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct NoPosition;
@@ -2135,116 +2130,6 @@ pub type IQuestLoopCoderForCausalLM<
     Head,
 >;
 
-/// Source: SGLang `python/sglang/srt/models/jet_nemotron.py`.
-pub type JetNemotronForCausalLM<
-    Embedding,
-    Qkv,
-    QueryNorm,
-    KeyNorm,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Mlp,
-    Router,
-    Experts,
-    Weighting,
-    SharedMlp,
-    Add,
-    Norm,
-    InputProjection,
-    Convolution,
-    QkNorm,
-    Recurrence,
-    OutputGate,
-    OutputProjection,
-    Head,
-    const ATTENTION_LAYERS: usize,
-    const RECURRENT_LAYERS: usize,
-    const ORDER: &'static [crate::modules::generic::Branch],
-> = OlmoHybridForCausalLM<
-    Embedding,
-    attention::NormalizedQkv<Qkv, QueryNorm, KeyNorm>,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Either<Mlp, feedforward::Moe<feedforward::Routed<Router, Experts, Weighting>, SharedMlp, Add>>,
-    Norm,
-    Add,
-    InputProjection,
-    Convolution,
-    QkNorm,
-    Recurrence,
-    OutputGate,
-    OutputProjection,
-    Head,
-    ATTENTION_LAYERS,
-    RECURRENT_LAYERS,
-    ORDER,
->;
-
-/// Source: vLLM `vllm/models/kimi_k3/__init__.py`.
-pub type KimiK3MTPModel<
-    Embedding,
-    Join,
-    DraftProjection,
-    Expand,
-    Projection,
-    Write,
-    Attend,
-    Project,
-    Mlp,
-    Router,
-    Experts,
-    Weighting,
-    SharedMlp,
-    Add,
-    Norm,
-    Merge,
-    InputProjection,
-    Convolution,
-    QkNorm,
-    Recurrence,
-    OutputGate,
-    OutputProjection,
-    Head,
-    const FIRST_LAYERS: usize,
-    const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::modules::generic::Branch],
-> = speculative::Indexed<
-    K3DSparkModel<
-        Embedding,
-        Join,
-        DraftProjection,
-        Expand,
-        Projection,
-        Write,
-        Attend,
-        Project,
-        Mlp,
-        Router,
-        Experts,
-        Weighting,
-        SharedMlp,
-        Add,
-        Norm,
-        Merge,
-        InputProjection,
-        Convolution,
-        QkNorm,
-        Recurrence,
-        OutputGate,
-        OutputProjection,
-        Head,
-        FIRST_LAYERS,
-        SECOND_LAYERS,
-        ORDER,
-    >,
->;
-
 /// Source: SGLang `python/sglang/srt/models/llama_embedding.py`.
 pub type LlamaEmbeddingModel<
     Embedding,
@@ -2485,59 +2370,6 @@ pub type NanbeigeForSequenceClassification<
     language::SequenceHead<Pool, Score>,
 >;
 
-/// Source: vLLM `vllm/model_executor/models/nemotron_h.py`.
-pub type NemotronHForCausalLM<
-    Embedding,
-    Norm,
-    Qkv,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Add,
-    InputProjection,
-    Convolution,
-    Selection,
-    Time,
-    Recurrence,
-    OutputGate,
-    OutputProjection,
-    Mlp,
-    Router,
-    Experts,
-    Weighting,
-    SharedMlp,
-    Head,
-    const ATTENTION_LAYERS: usize,
-    const RECURRENT_LAYERS: usize,
-    const FEEDFORWARD_LAYERS: usize,
-    const ORDER: &'static [crate::modules::generic::Branch],
-> = GraniteMoeHybridForCausalLM<
-    Embedding,
-    Norm,
-    Qkv,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Add,
-    InputProjection,
-    Convolution,
-    Selection,
-    Time,
-    Recurrence,
-    OutputGate,
-    OutputProjection,
-    Either<Mlp, feedforward::Moe<feedforward::Routed<Router, Experts, Weighting>, SharedMlp, Add>>,
-    Head,
-    ATTENTION_LAYERS,
-    RECURRENT_LAYERS,
-    FEEDFORWARD_LAYERS,
-    ORDER,
->;
-
 /// Source: SGLang `python/sglang/srt/models/olmo2.py`.
 pub type Olmo2ForCausalLM<
     Embedding,
@@ -2623,70 +2455,12 @@ pub type Qwen2ForCausalLM<
     Head,
 >;
 
-/// Source: vLLM `vllm/models/qwen4_exp/__init__.py`.
-pub type Qwen4ExpForCausalLM<
-    Embedding,
-    Ngram,
-    Add,
-    Expand,
-    Projection,
-    Write,
-    Select,
-    Attend,
-    Project,
-    Mlp,
-    Router,
-    Experts,
-    Weighting,
-    SharedMlp,
-    Norm,
-    Merge,
-    InputProjection,
-    Convolution,
-    QkNorm,
-    Recurrence,
-    OutputGate,
-    OutputProjection,
-    Head,
-    const FIRST_LAYERS: usize,
-    const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::modules::generic::Branch],
-> = Glm5NextForCausalLM<
-    language::NgramEmbedding<Embedding, Ngram, Add>,
-    Expand,
-    Projection,
-    Write,
-    Select,
-    Attend,
-    Project,
-    Mlp,
-    Router,
-    Experts,
-    Weighting,
-    SharedMlp,
-    Add,
-    Norm,
-    Merge,
-    InputProjection,
-    Convolution,
-    QkNorm,
-    Recurrence,
-    OutputGate,
-    OutputProjection,
-    Head,
-    FIRST_LAYERS,
-    SECOND_LAYERS,
-    ORDER,
->;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::vision_language::MuseGlimmerForConditionalGeneration;
     use crate::modules::attention::{Attention, Context, KeyValue, NormalizedQkv, Positioned};
     use crate::modules::generic::Branch;
     use crate::modules::language::{Backbone, Normalized, Readout};
-    use crate::modules::multimodal::InputEmbedding;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::{Device, Topology};
 
@@ -3085,71 +2859,5 @@ mod tests {
         ] {
             assert_ne!(logit, gated_reference(other));
         }
-    }
-
-    /// Media features merge into the normalized token embeddings, and the merged rows pass the
-    /// same layers as text.
-    #[tokio::test(flavor = "current_thread")]
-    async fn merges_media_into_normalized_tokens() {
-        let model: MuseGlimmerForConditionalGeneration<
-            Affine,
-            Affine,
-            (),
-            (),
-            (),
-            Merge,
-            Qkv,
-            Affine,
-            Affine,
-            Rotary,
-            Write,
-            (),
-            Attend,
-            Affine,
-            Affine,
-            Affine,
-            Multiply,
-            Affine,
-            Affine,
-            Affine,
-            Add,
-            Affine,
-            Affine,
-            1,
-            1,
-            ORDER,
-        > = Readout(
-            Normalized::new(
-                Backbone {
-                    embedding: InputEmbedding {
-                        tokens: Normalized::new(Affine(1, 10), Affine(2, 0)),
-                        encoder: ((), ()),
-                        projector: (),
-                        merge: Merge,
-                    },
-                    body: Interleave {
-                        layers: ([gated_layer(Rotary)], [gated_layer(NoPosition)]),
-                    },
-                },
-                Affine(1, -3),
-            ),
-            Affine(1, 0),
-        );
-        let _lease = DEVICE.lock().await;
-        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        let media = [(9, 1)];
-        let mut caches = Default::default();
-        let logit = model.forward(
-            &mut device,
-            ((&TOKEN, &media), ENV, &mut state(&mut caches)),
-        );
-        let merged = |embedded| {
-            gated_reference(Gating {
-                embedded,
-                ..UPSTREAM
-            })
-        };
-        assert_eq!(logit, merged(2 * (TOKEN + 10) + 9));
-        assert_ne!(logit, merged(2 * (TOKEN + 10 + 9)));
     }
 }

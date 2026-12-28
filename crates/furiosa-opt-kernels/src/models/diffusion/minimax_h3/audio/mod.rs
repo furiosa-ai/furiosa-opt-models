@@ -12,7 +12,7 @@
 
 use super::embeddings::Chips;
 use crate::Module;
-use crate::models::diffusion::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
+use crate::modules::audio::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use crate::modules::convolution::AntiAliased;
 use crate::modules::generic::Named;
 use crate::ops::functional::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};

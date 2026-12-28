@@ -8,7 +8,7 @@ The composition example is Mistral NeMo, and the later steps follow the Qwen3 fi
 |---|---|
 | Add missing leaf ops (if needed) | `crates/furiosa-opt-kernels/src/ops/`, see [Writing a kernel](kernel.md) |
 | Define the composition | `crates/furiosa-opt-kernels/src/models/<family>/<model type>.rs` |
-| Schedule it | [`models/decoder/schedule.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/schedule.rs) |
+| Schedule it | [`models/decoder/tokenwise.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/tokenwise.rs) |
 | Validate its config | [`checkpoint/config/kinds/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/kinds/mod.rs) |
 | Load its weights | [`checkpoint/impls/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/impls/mod.rs) |
 | Wire it into `furiosa-opt-models` | `crates/furiosa-opt-models/src/model/decoder/mod.rs` |
@@ -51,7 +51,7 @@ Keep two conventions in model and catalog files:
 
 ## Schedule it
 
-A decoder whose layer shape the schedule does not cut yet needs a `Cut` impl in [`models/decoder/schedule.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/schedule.rs): the steps its leaves take over one row tile, up to its attention's store and from its attention to its next input rows. The `Tokenwise` impls run those steps between the embedded rows and the final norm.
+A decoder whose layer shape the schedule does not cut yet needs a `Cut` impl in [`models/decoder/tokenwise.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/tokenwise.rs): the steps its leaves take over one row tile, up to its attention's store and from its attention to its next input rows. The `Tokenwise` impls run those steps between the embedded rows and the final norm.
 Reuse the leaves' own phases (a projection's landing, a cache stage's store and reads); a new phase belongs to the leaf, not to the schedule.
 A shape whose layers differ along the stack, such as a sliding-window layer between full ones, repeats one pattern of layer kinds; the loop runs the pattern unrolled and the periods rolled, so no branch picks a layer's kind at run time.
 

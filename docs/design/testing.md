@@ -61,7 +61,7 @@ Test each property at the lowest surface where a caller observes it, named for t
 
 | Contract | Surface |
 | --- | --- |
-| Device kernel | `launch` on a real device, in [`ops/functional/pointwise/add.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/functional/pointwise/add.rs) |
+| Device kernel | `launch` on a real device, in [`ops/functional/activation/elementwise/add.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/functional/activation/elementwise/add.rs) |
 | vLLM behavior | `LLM.generate`, in [`test_generation.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/tests/npu/test_generation.py) |
 | SGLang behavior | HTTP endpoints, in [`test_server.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/tests/npu/test_server.py) |
 | Parallelism limits | Startup, in [`test_parallelism_config.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/tests/cpu/test_parallelism_config.py) |
