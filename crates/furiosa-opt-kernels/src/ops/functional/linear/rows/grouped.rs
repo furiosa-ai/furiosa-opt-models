@@ -10,9 +10,11 @@ use super::{
     B, Blocked, Bs, Chunked, Cluster, Hr, KeptOutputs, Ks, Np, PassOutputs, Result, Rows, Sink,
     Weight,
 };
-use super::{InDm, Offset, Parts, Pass, Passes, Rounding, Source, tiled};
+use super::{InDm, Offset, Parts, Pass, Passes, Register, Rounding, Source};
 use crate::Module;
 use crate::ops::functional::linear::grouped::Layout;
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -261,7 +263,7 @@ where
             rows.to_dm(device, 1, &mut second);
         }
         let offsets = self.0.bias.pass(device, pass);
-        let (_, (last, block)) = tiled::trips(
+        let (_, (last, block)) = trips(
             device,
             (rows, |block| block, PhantomData::<Bs<R>>),
             (first, second),
@@ -271,5 +273,102 @@ where
             &mut store,
         );
         store(device, &last, block);
+    }
+}
+
+pub(super) trait Pending<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> {
+    fn store<Store>(self, device: &mut Device, store: &mut Store)
+    where
+        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, E>, usize);
+}
+
+impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D, I, O, R, Chips, E>
+    for ()
+{
+    fn store<Store>(self, _: &mut Device, _: &mut Store)
+    where
+        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, E>, usize),
+    {
+    }
+}
+
+impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D, I, O, R, Chips, E>
+    for (Result<D, I, O, R, Chips, E>, usize)
+{
+    fn store<Store>(self, device: &mut Device, store: &mut Store)
+    where
+        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, E>, usize),
+    {
+        let (result, block) = self;
+        store(device, &result, block);
+    }
+}
+
+/// Blocks `0..Blocks` of `rows`, blocks 0 and 1 landed in `first` and `second`: each block fills
+/// while the one before it contracts, and is stored at its block of the rows (`place`) while the
+/// one after it contracts. `pending` is stored once the first contraction is issued, and once the
+/// last is issued `next` lands blocks 0 and 1 of the rows that follow. Returns those two landings
+/// and the last result, not yet stored, with its block of the rows.
+fn trips<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contract, Store>(
+    device: &mut Device,
+    (rows, place, _): (&S, Place, PhantomData<Blocks>),
+    (mut first, mut second): (InDm<I, O, R, Chips, LE>, InDm<I, O, R, Chips, LE>),
+    pending: P,
+    mut next: Next,
+    mut contract: Contract,
+    store: &mut Store,
+) -> (
+    (InDm<I, O, R, Chips, LE>, InDm<I, O, R, Chips, LE>),
+    (Result<D, I, O, R, Chips, RE>, usize),
+)
+where
+    Blocks: M,
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    D: Scalar,
+    LE: M,
+    RE: M,
+    S: Source<I, O, R, Chips, Order = LE>,
+    Place: Fn(usize) -> usize,
+    P: Pending<D, I, O, R, Chips, RE>,
+    Next: FnMut(&mut Device, usize, &mut InDm<I, O, R, Chips, LE>),
+    Contract: FnMut(&mut Device, &Register<I, O, R, Chips>, &mut Result<D, I, O, R, Chips, RE>),
+    Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
+{
+    let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
+        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, landed.view())
+    };
+    let last = Blocks::SIZE - 1;
+    // Two results, so that a block contracts while the block before it is stored.
+    let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+    let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+    let register = fill(device, &first);
+    contract(device, &register, &mut kept);
+    pending.store(device, store);
+    rows.to_dm(device, 2.min(last), &mut first);
+    for pair in 0..last / 2 {
+        let block = 2 * pair + 1;
+        let next = fill(device, &second);
+        contract(device, &next, &mut held);
+        rows.to_dm(device, (block + 2).min(last), &mut second);
+        store(device, &kept, place(block - 1));
+        let register = fill(device, &first);
+        contract(device, &register, &mut kept);
+        rows.to_dm(device, (block + 3).min(last), &mut first);
+        store(device, &held, place(block));
+    }
+    if const { Blocks::SIZE % 2 == 0 } {
+        let register = fill(device, &second);
+        contract(device, &register, &mut held);
+        store(device, &kept, place(last - 1));
+        next(device, 0, &mut first);
+        next(device, 1, &mut second);
+        ((first, second), (held, place(last)))
+    } else {
+        next(device, 0, &mut first);
+        next(device, 1, &mut second);
+        ((first, second), (kept, place(last)))
     }
 }

@@ -2,7 +2,7 @@
 //! types, beside one file per norm.
 
 pub use adaptive::{FinalNorm, Shift, gated};
-pub use gain::{Centered, Epsilon};
+pub use gain::Epsilon;
 pub use group_norm::GroupNorm;
 pub use layer_norm::LayerNorm;
 pub use moments::{InvNorm, SquareSum};

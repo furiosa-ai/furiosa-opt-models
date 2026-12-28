@@ -15,7 +15,7 @@ use furiosa_opt_kernels::ops::functional::linear::Linear;
 use furiosa_opt_kernels::ops::functional::normalization::{
     FinalNorm, LayerNorm, PerRow, RmsNorm, UnitRmsNorm,
 };
-use furiosa_opt_kernels::ops::functional::rotary::{Coefficients, Component, Rotary, SplitHalf};
+use furiosa_opt_kernels::ops::functional::rotary::{Rotary, SplitHalf};
 use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
@@ -185,21 +185,6 @@ leaves! {
     [Frequency; Head: AxisName] SplitHalf<Head, Frequency>;
     In<X> = SplitHalf<Head, Frequency::In<X>>;
     { frequency: Frequency; head: PhantomData }
-}
-
-parameters! {
-    Component<T> { phase: T, sign: T }
-}
-
-parameters! {
-    [T; Rotated: AxisName, Chips: M] Coefficients<Rotated, Chips, T>;
-    In<X> = Coefficients<Rotated, Chips, T::In<X>>;
-    {
-        low: Component<T>,
-        high: Component<T>,
-        amplitude: T;
-        shape: PhantomData,
-    }
 }
 
 parameters! {

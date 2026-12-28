@@ -250,14 +250,6 @@ impl<const N: usize> AllReduce<Parallel<N>> {
 }
 
 /// The chips whose parts make up the rows, as an axis of the rows.
-#[derive(Clone, Debug)]
-pub(crate) struct Owners<const N: usize>;
-
-impl<const N: usize> AxisName for Owners<N> {
-    const NAME: Ident = Ident::new("Owners");
-    const SIZE: usize = N;
-}
-
 axes![Two = 2];
 
 pub(crate) type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];

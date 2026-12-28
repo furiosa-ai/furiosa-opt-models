@@ -26,7 +26,6 @@ pub(crate) mod grouped;
 mod live;
 pub(crate) mod panels;
 mod swiglu;
-mod tiled;
 
 /// Rows projected by `weight` plus `bias`, block by block, into `Out` rows.
 pub(crate) struct Projection<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out = bf16>

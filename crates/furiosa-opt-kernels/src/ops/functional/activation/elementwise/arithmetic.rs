@@ -19,23 +19,6 @@ use furiosa_opt_std::prelude::*;
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Divide;
 
-impl<'a, 'b, const T: Tu, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static, Unit>
-    Module<(&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>)>
-    for Target<Divide, DmTensor<DstD, X, C, S, E>, Direct<Unit>>
-where
-    Unit: TensorUnit<Context = TuContext<T>>,
-{
-    type Output = DmTensor<DstD, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>),
-    ) -> Self::Output {
-        streamed::<{ Op::Divide }, T, Unit, _, _, _, _, _, _>(device, lhs, rhs)
-    }
-}
-
 impl<'a, 'b, const T: Tu, D: Float, DstD: Float, X: M, C: M, S: M, E: M + 'static, Y: M, Unit>
     Module<(&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>)>
     for Target<Divide, DmTensor<DstD, X, C, S, E>, Direct<Unit>>
@@ -103,28 +86,6 @@ where
 /// Fused elementwise `a * scale + b` with a VRF scale operand, widened to FP32 and rounded once.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct ScaleAdd;
-
-impl<'a, 'b, 'c, D: Float, X: M, C: M, S: M, E: ConstMapping + 'static, Y: M>
-    Module<(
-        &'a DmTensor<D, X, C, S, E>,
-        &'b VrfTensor<f32, X, C, S, Y>,
-        &'c DmTensor<D, X, C, S, E>,
-    )> for ScaleAdd
-{
-    type Output = DmTensor<D, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (a, scale, b): (
-            &'a DmTensor<D, X, C, S, E>,
-            &'b VrfTensor<f32, X, C, S, Y>,
-            &'c DmTensor<D, X, C, S, E>,
-        ),
-    ) -> Self::Output {
-        Target::<Self, Self::Output>::default().forward(device, (a, scale, b))
-    }
-}
 
 impl<'a, 'b, 'c, const T: Tu, InD, DstD, X: M, C: M, S: M, E, Y: M, Unit>
     Module<(

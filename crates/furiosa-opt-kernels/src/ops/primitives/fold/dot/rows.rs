@@ -22,42 +22,6 @@ pub(crate) type RowRegister<X, C, S, Lane, Groups, In, Chunk> = TrfTensor<
     m![In % ({ Chunk }) / 4, { Groups } / 4, { Groups } % 4, In % 4],
 >;
 
-/// Loads a [`RowRegister`] from rows in any order of the same slices.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub(crate) struct FillRows<Register>(PhantomData<fn() -> Register>);
-
-impl<Register> FillRows<Register> {
-    pub(crate) const fn new() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<'a, X: M, C: M, S: M, E: M, Lane: M, Groups: M, In: AxisName, Chunk: Count>
-    Module<DmTensorView<'a, bf16, X, C, S, E>>
-    for FillRows<RowRegister<X, C, S, Lane, Groups, In, Chunk>>
-{
-    type Output = RowRegister<X, C, S, Lane, Groups, In, Chunk>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        rows: DmTensorView<'a, bf16, X, C, S, E>,
-    ) -> Self::Output {
-        device
-            .sub
-            .begin(rows)
-            .fetch::<
-                m![{ Lane }, In % ({ Chunk }) / 4, { Groups } / 4],
-                m![{ Groups } % 4, In % 4],
-            >()
-            .collect::<
-                m![{ Lane }, In % ({ Chunk }) / 4, { Groups } / 4],
-                m![{ Groups } % 4, In % 4],
-            >()
-            .to_trf()
-    }
-}
-
 /// Projects a [`RowRegister`] into `Kept` outputs a slice of `DstS` for each of its eight rows.
 /// A bias, held over the count of input groups that sum, joins their partials before the rounding.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]

@@ -90,56 +90,6 @@ impl<Width: AxisName> Module<&HbmTensor<f32, m![1], m![1]>> for Time<Width> {
     }
 }
 
-/// A step's packed rows and its timesteps' embedding: the timesteps embedded, then their rows
-/// trimmed; each media embedded, then its span taken; then the spans packed with the text rows.
-#[derive(DeviceSend)]
-pub struct PackedEmbedding<Time, Trim, Media, Spans, Join> {
-    pub time: Time,
-    pub trim: Trim,
-    pub media: Media,
-    pub spans: Spans,
-    pub join: Join,
-}
-
-/// The state holds the media embeddings' and the spans' slots.
-impl<'s, T, M, X, E, U, V, W, O, MediaState, SpansState, Time, Trim, Media, Spans, Join, Env: Copy>
-    Module<((T, M, X), Env, &'s mut (MediaState, SpansState))>
-    for PackedEmbedding<Time, Trim, Media, Spans, Join>
-where
-    Time: Module<T, Output = E>,
-    Trim: for<'e> Module<&'e E, Output = U>,
-    Media: Module<(M, Env, &'s mut MediaState), Output = (V, W)>,
-    Spans: for<'v> Module<((&'v V, &'v W), Env, &'s mut SpansState)>,
-    Join: for<'p, 'v> Module<
-            (
-                &'p <Spans as Module<((&'v V, &'v W), Env, &'s mut SpansState)>>::Output,
-                X,
-            ),
-            Output = O,
-        >,
-{
-    type Output = (O, U);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((times, media, text), env, (media_state, spans)): (
-            (T, M, X),
-            Env,
-            &'s mut (MediaState, SpansState),
-        ),
-    ) -> Self::Output {
-        let embedded = self.time.forward(&mut *device, times);
-        let time = self.trim.forward(&mut *device, &embedded);
-        let media = self.media.forward(&mut *device, (media, env, media_state));
-        let spans = self
-            .spans
-            .forward(&mut *device, ((&media.0, &media.1), env, spans));
-        let hidden = self.join.forward(device, (&spans, text));
-        (hidden, time)
-    }
-}
-
 /// Embeds a control input and emits a residual from each condition-bearing layer.
 #[derive(DeviceSend)]
 pub struct Control<Embedding, Projection, Add, Modules> {

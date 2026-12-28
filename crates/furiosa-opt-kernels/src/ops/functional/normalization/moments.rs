@@ -38,26 +38,6 @@ impl<const DIVISOR: usize, const EPS: usize, Dst, Exec> InvNorm<DIVISOR, EPS, Ds
     }
 }
 
-impl<'a, A: AxisName, X: M, C: M, S: M> Module<&'a DmTensor<bf16, X, C, S, Symbol<A>>>
-    for SquareSum<A, DmTensor<f32, X, C, S, m![1 # 8]>, Direct<Main>>
-{
-    type Output = DmTensor<f32, X, C, S, m![1 # 8]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'a DmTensor<bf16, X, C, S, Symbol<A>>,
-    ) -> Self::Output {
-        const { assert!(A::SIZE > 0 && A::SIZE.is_multiple_of(8)) };
-        Fold::<{ Monoid::Sum }, Self::Output, Along<A, Packets<m![A / 8], m![A % 8]>, m![1]>>::on(
-            Main,
-            |x| x.narrow().square(),
-            |sum| sum.pad(),
-        )
-        .forward(device, input.view())
-    }
-}
-
 impl<'a, A: AxisName, X: M, C: M, S: M, Lead: M>
     Module<&'a DmTensor<bf16, X, C, S, Pair<Lead, Symbol<A>>>>
     for SquareSum<A, DmTensor<f32, X, C, S, m![{ Lead }, 1 # 8]>, Direct<Main>>
@@ -109,54 +89,6 @@ impl<'a, A: AxisName, P: Count, X: M, C: M, SrcS: ConstMapping, DstS: ConstMappi
             >::on(Main, |x| x.narrow().square(), |sum| sum.pad())
             .forward(device, input.view())
         }
-    }
-}
-
-impl<'a, A: AxisName, X: M, C: M, S: M, Lead: M>
-    Module<&'a DmTensor<bf16, X, C, S, Pair<Lead, Symbol<A>>>>
-    for SquareSum<A, DmTensor<f32, X, C, S, Lead>, Direct<Main>>
-{
-    type Output = DmTensor<f32, X, C, S, Lead>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'a DmTensor<bf16, X, C, S, Pair<Lead, Symbol<A>>>,
-    ) -> Self::Output {
-        const {
-            assert!(A::SIZE > 0 && A::SIZE.is_multiple_of(8));
-            assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(8));
-        }
-        Fold::<{ Monoid::Sum }, Self::Output, Along<A, Parts<Lead, Symbol<A>>, Lead, Dense>>::on(
-            Main,
-            |x| x.narrow().square(),
-            |sum| sum.pad(),
-        )
-        .forward(device, input.view())
-    }
-}
-
-impl<'a, A: AxisName, P: Count, X: M, C: M, S: M, Lead: M>
-    Module<&'a DmTensor<bf16, X, C, S, Pair<Lead, Modulo<Symbol<A>, P>>>>
-    for SquareSum<A, DmTensor<f32, X, C, S, Lead>, Direct<Main>>
-{
-    type Output = DmTensor<f32, X, C, S, Lead>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'a DmTensor<bf16, X, C, S, Pair<Lead, Modulo<Symbol<A>, P>>>,
-    ) -> Self::Output {
-        const {
-            assert!(P::SIZE > 0 && P::SIZE.is_multiple_of(8));
-            assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(8));
-        }
-        Fold::<
-            { Monoid::Sum },
-            Self::Output,
-            Along<A, Parts<Lead, Modulo<Symbol<A>, P>>, Lead, Dense>,
-        >::on(Main, |x| x.narrow().square(), |sum| sum.pad())
-        .forward(device, input.view())
     }
 }
 

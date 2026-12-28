@@ -168,14 +168,12 @@ pub type AdalnLayout = m![
     LocalMod % 168,
     Time % 96
 ];
-pub type AdalnWeight = Hbm<AdalnLayout>;
 pub type NormLayout = m![Width];
 pub type NormWeight = Hbm<NormLayout>;
 /// The gains of the queries' and of the keys' norm.
 pub type HeadNormLayout = m![QueryKey, Head];
 pub type HeadNormWeight = Hbm<HeadNormLayout>;
 pub type QkvLayout = m![JointLanes / 672, Width / 168, JointLanes % 672, Width % 168];
-pub type QkvWeight = Hbm<QkvLayout>;
 pub type OutLayout = m![
     Width / 672,
     Source,
@@ -183,7 +181,6 @@ pub type OutLayout = m![
     Width % 672,
     LocalAttended % 224
 ];
-pub type OutWeight = Hbm<OutLayout>;
 pub type UpLayout = m![InterHalf / 448, Width / 168, InterHalf % 448, Width % 168];
 pub type UpWeight = Hbm<UpLayout>;
 pub type DownLayout = m![Width / 672, InterHalf / 224, Width % 672, InterHalf % 224];

@@ -10,7 +10,6 @@
 use crate::Module;
 use crate::ops::functional::attention::sequence::Sum;
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 pub use rows::{RowInputs, RowPlan};
 
@@ -20,17 +19,6 @@ axes![Group = 6, Timestep = 2, Modality = 3];
 
 /// Text, audio and video spans, in that order.
 pub type Packed<Text, Audio, Video> = Sum<Text, Sum<Audio, Video>>;
-
-impl<Text: AxisName, Audio: AxisName, Video: AxisName> Packed<Text, Audio, Video> {
-    /// Rows of the strips the spans come in: 64 when every span holds whole 64-row strips, else 16.
-    pub(crate) const STRIP: usize =
-        if Text::SIZE % 64 == 0 && Audio::SIZE % 64 == 0 && Video::SIZE % 64 == 0 {
-            64
-        } else {
-            assert!(Text::SIZE % 16 == 0 && Audio::SIZE % 16 == 0 && Video::SIZE % 16 == 0);
-            16
-        };
-}
 
 /// A modality's span: `LIVE` rows of tokens, then pad rows up to `ROWS`, a whole number of 16-row
 /// tiles.
@@ -170,21 +158,6 @@ impl<
         Span::<VIDEO_LIVE, VIDEO_ROWS>::new()
             .forward(&mut *device, (video, (&mut packed, TEXT_ROWS + AUDIO_ROWS)));
         packed
-    }
-}
-
-impl Join {
-    /// Each span's first strip, its strips and its table row, in packing order, in strips of
-    /// the sequence's strip rows.
-    pub(crate) const fn spans<T: AxisName, A: AxisName, V: AxisName>() -> [(usize, usize, usize); 3]
-    {
-        let unit = Packed::<T, A, V>::STRIP;
-        let (text, audio) = (T::SIZE / unit, A::SIZE / unit);
-        [
-            (0, text, 1),
-            (text, audio, 5),
-            (text + audio, V::SIZE / unit, 0),
-        ]
     }
 }
 
