@@ -95,6 +95,11 @@ def blocks(
     if extents.keys() != loop.sizes.keys():
         raise PlanError(f"{loop.id}: unbound tile axis")
     domains = [((fixed,) if (fixed := loop.tile[a]) else sizes) for a, sizes in loop.sizes.items()]
+    incumbent = 1 << 60
+
+    def cutoff() -> int:
+        return min(incumbent, ceiling()) if ceiling else incumbent
+
     for sizes in product(*domains):
         tile = dict(zip(loop.sizes, sizes, strict=True))
         counts = {a: (n + tile[a] - 1) // tile[a] for a, n in extents.items()}
@@ -172,7 +177,7 @@ def blocks(
             continue
 
         scheduled = (
-            combine.schedules(base, groups, demand, ceiling)
+            combine.schedules(base, groups, demand, cutoff)
             if combine and not loop.clock
             else replay(base, groups, loop.clock)
         )
@@ -185,8 +190,7 @@ def blocks(
                 costs = run.costs()
                 if not combine:
                     prices[key] = costs
-            rows = pipeline.rows
-            layout = {p.tensor.id: p for row in rows for p in (*row.inputs, *row.outputs)}
+            layout = {p.tensor.id: p for row in pipeline.rows for p in (*row.inputs, *row.outputs)}
             decided = {
                 t.id: Tensor[Decided](
                     id=t.id,
@@ -199,7 +203,10 @@ def blocks(
             }
             for variant, (timing, resources) in zip(variants, costs, strict=True):
                 chosen = variant.model_copy(update={"clock": pipeline.clock})
-                yield Block(chosen, rows, decided, timing, resources)
+                block = Block(chosen, pipeline.rows, decided, timing, resources)
+                if combine and not shared:
+                    incumbent = min(incumbent, block.cost)
+                yield block
 
 
 @dataclass(frozen=True, slots=True)
