@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 from functools import reduce
 from itertools import groupby
 from operator import or_
@@ -12,12 +13,13 @@ from ...ir.plan import Kind, Layout
 from ...ir.work import MemorySpace as Mem
 from ...optimization.csp.joint_modulo import Alternative, Joint, Task
 from ...optimization.csp.launch import Launch
+from ...structures.cycle import Clock, Position
 from .legality import Placement
 from .period import Scheduled, cycle_of, dependencies
 from .pipeline import Pipeline
 from .resources import Candidate, Demand
 
-__all__ = ["Frontier", "Binding", "Rows"]
+__all__ = ["Frontier", "Binding", "Rows", "Policy"]
 Rows = tuple[Candidate, ...]
 
 
@@ -43,9 +45,16 @@ class Storage(NamedTuple):
         )
 
 
+class Policy(Enum):
+    JOINT = auto()
+    CANONICAL = auto()
+    EARLIEST = auto()
+
+
 @dataclass(slots=True)
 class Frontier:
     counts: Counter[str] = field(default_factory=Counter)
+    policy: Policy = Policy.JOINT
 
     def sequences(self, groups: list[Rows]) -> Iterator[Rows]:
         labels: dict[str, dict[Binding, int]] = {}
@@ -82,6 +91,64 @@ class Frontier:
         )
         labels: dict[str, dict[Binding, int]] = {}
         edges = dependencies(base) if base.trips > 1 else {}
+        if (
+            self.policy is Policy.EARLIEST
+            and base.uniform(groups)
+            and not any(r.op.carry for r in base.rows)
+        ):
+            ready: dict[str, int] = {}
+            free: dict[int, int] = {}
+            starts: dict[str, int] = {}
+            chosen: list[Candidate] = []
+            for group in groups:
+                op = group[0].op
+                release = max((ready.get(n, 0) for n in op.inputs), default=0)
+
+                def finish(row: Candidate, release: int = release) -> int:
+                    locks = reduce(or_, (cmd.locks for cmd in row.commands), 0)
+                    start = max([release, *(v for k, v in free.items() if k & locks)])
+                    return start + sum(c.ps for c in row.commands)
+
+                row = min(group, key=finish)
+                chosen.append(row)
+                if op.phase != "body":
+                    continue
+                end = finish(row)
+                ready.update(dict.fromkeys(op.outputs, end))
+                if row.items:
+                    starts[op.id] = end - sum(c.ps for c in row.commands)
+                    free[reduce(or_, (cmd.locks for cmd in row.commands))] = end
+            pipe = replace(base, rows=tuple(chosen))
+            if edges and (cycle := cycle_of(pipe)):
+                ends = {n: t + cycle.jobs[n].duration for n, t in starts.items()}
+                # Translating by the widest lock span separates every pair of conflicting trips.
+                span = max(
+                    max(ends[n] for n in group) - min(starts[n] for n in group)
+                    for group in cycle.cliques
+                )
+                span = max(span, max(starts.values()) // (cycle.depth + 1) + 1)
+                last = ends.copy()
+                for name, job in cycle.jobs.items():
+                    for dep in job.deps:
+                        last[dep] = max(last[dep], ends[name])
+                for period in (span, max(ends.values())):
+                    slots = {n: (last[n] - t + period - 1) // period for n, t in starts.items()}
+                    if not all(pool.fits(slots) for pool in cycle.pools):
+                        continue
+                    clock = Clock(
+                        ii=period,
+                        positions={
+                            n: Position(stage=t // period, offset=t % period, slots=slots[n])
+                            for n, t in starts.items()
+                        },
+                    )
+                    cycle.verify(clock)
+                    pipe = replace(pipe, clock=clock)
+                    if pipe.memory():
+                        break
+            if memory := pipe.memory():
+                yield Scheduled(pipe, memory)
+                return
         if edges:
             # Packet runs share an engine binding. Prefer the least solo service before replay.
             groups = [
@@ -147,6 +214,8 @@ class Frontier:
                 pipe = replace(pipe, clock=result.clock)
             if memory := pipe.memory():
                 yield Scheduled(pipe, memory)
+                if self.policy is not Policy.JOINT:
+                    return
                 if ceiling and result.lower_ps >= ceiling():
                     self.counts["closed"] += 1
                     return
