@@ -342,24 +342,42 @@ fn short<H: AxisName, I: AxisName, R: AxisName, E: M, const G: usize, const T: u
         .slice_tile::<m![R / (R / 8)], G, m![{Blocks<I>}, R / (R / 8) = {G} #{!} 8]>(0)
         .tile::<m![R % (R / 8) / 8], 1,
             m![R % (R / 8) / 8 = 1 #{!} (R / 64), R % 8, Term = {T} #{!} 2, {Out<I>}]>(0);
-    let products = context.main.begin(weight)
-        .fetch::<m![R % (R / 4) / (R / 8) = {G}, Term = {T}, {Out<I>} / 2, {K<H>} / 32], m![{Out<I>} % 2, {K<H>} % 32]>()
-        .collect::<m![R % (R / 4) / (R / 8) = {G}, Term = {T}, {Out<I>} / 2, {K<H>} / 32, {Out<I>} % 2], m![{K<H>} % 32]>()
-        .contract_outer::<m![R % 16 / 8 = 1, R / (R / 4) = 1, R % (R / 4) / (R / 8) = {G}, Term = {T}, {Out<I>} / 2,
-            {K<H>} / 32], m![{Out<I>} % 2, {K<H>} % 32], _, _, _>(lanes)
-        .contract_packet::<m![{Out<I>} % 2]>()
-        .contract_time::<m![R % 16 / 8 = 1, R / (R / 4) = 1, R % (R / 4) / (R / 8) = {G}, Term = {T}, {Out<I>} / 2]>()
-        .contract_lane::<m![R % 16 / 8 = 1, R / (R / 4) = 1, R % (R / 4) / (R / 8) = {G}, Term = {T}, {Out<I>} / 2, {Out<I>} % 2], m![R % 8]>(LaneMode::Interleaved)
-        .vector_init()
-        .vector_inter_slice_reduce::<m![{Blocks<I>}, 1 # 8], m![R % (R / 4) / (R / 8) = {G}, Term = {T}, {Out<I>}]>(InterSliceReduceOpF32::Add)
-        .vector_final().cast::<bf16, m![R % 8 # 16]>()
-        .transpose::<m![R % (R / 4) / (R / 8) = {G}, Term = {T}, {Out<I>} / 4, R % 8], m![{Out<I>} % 4 # 16]>()
-        .commit_trim::<m![{Out<I>} % 4]>();
+    type Terms<I, R, const G: usize, const T: usize> =
+        m![R % (R / 4) / (R / 8) = { G }, Term = { T }, { Out<I> } / 2];
+    type Sums<I, R, const G: usize, const T: usize> =
+        m![R % 16 / 8 = 1, R / (R / 4) = 1, { Terms<I, R, G, T> }];
+    let products = Fold::<
+        { Monoid::Sum },
+        DmTensor<
+            bf16,
+            Chip,
+            Cluster<I>,
+            m![{ Blocks<I> }, 1 # 8],
+            m![R % (R / 4) / (R / 8) = { G }, R % 8, Term = { T }, { Out<I> }],
+        >,
+        Products<
+            Packets<m![{ Terms<I, R, G, T> }, { K<H> } / 32], m![{ Out<I> } % 2, { K<H> } % 32]>,
+            Packets<m![{ Terms<I, R, G, T> }, { K<H> } / 32, { Out<I> } % 2], m![{ K<H> } % 32]>,
+            Packets<m![{ Sums<I, R, G, T> }, { K<H> } / 32], m![{ Out<I> } % 2, { K<H> } % 32]>,
+            Packets<Sums<I, R, G, T>, m![{ Out<I> } % 2]>,
+            Packets<m![{ Sums<I, R, G, T> }, { Out<I> } % 2], m![R % 8]>,
+        >,
+    >::products(
+        Stay,
+        LaneMode::Interleaved,
+        Turned::<
+            _,
+            m![R % (R / 4) / (R / 8) = { G }, Term = { T }, { Out<I> } / 4, R % 8],
+            m![{ Out<I> } % 4],
+        >::new(Between::<
+            m![R % (R / 4) / (R / 8) = { G }, Term = { T }, { Out<I> }],
+        >::new()),
+    );
     // One eight-row group lands directly. For sixteen rows, keeping the groups local
     // avoids the compiler's unsupported partially occupied reduction slices. The DMA
     // only redistributes the BF16 slab result into its established row-owner layout.
     if const { G == 1 } {
-        products.commit_view(target);
+        products.forward(&mut *context, (weight, lanes, target));
     } else {
         let contracted: DmTensor<
             bf16,
@@ -367,7 +385,7 @@ fn short<H: AxisName, I: AxisName, R: AxisName, E: M, const G: usize, const T: u
             Cluster<I>,
             m![{Blocks<I>},1 # 8],
             m![R % (R / 4) / (R / 8) = {G},R % 8,Term = {T},{Out<I>}],
-        > = products.commit();
+        > = products.forward(&mut *context, (weight, lanes, ()));
         // SAFETY: rename the two row groups to the destination's slice-owner coordinate.
         let contracted = unsafe {
             contracted.view().reshape::<Chip,Cluster<I>,m![{Blocks<I>},1 # 8],m![R / (R / 8) = {G}, R % 8, Term = {T}, {Out<I>}]>()

@@ -1,10 +1,8 @@
 use super::*;
 use crate::Module;
-use crate::ops::primitives::Contramap;
-use crate::ops::primitives::Packets;
-use crate::ops::primitives::Routed;
-use crate::ops::primitives::Turn;
+use crate::ops::primitives::fold::dot::products::{Products, Stay};
 use crate::ops::primitives::method::{Main, Sub};
+use crate::ops::primitives::{Contramap, Fold, Map, Monoid, Packets, Routed, Turn};
 
 pub(crate) type ValueSlice<KvHeads, Head> = m![KvHeads % 4, Head / 16, Cache / 16];
 
@@ -201,36 +199,21 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Q: M, E: M>
             DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
         ),
     ) {
-        context.main.begin(projected)
-        .fetch::<m![Rows % 8 / 2, Cache / 8 % 8, Head / 16], m![Rows % 2, Head % 16]>()
-        .collect::<m![Rows % 8 / 2, Cache / 8 % 8, Head / 16, Rows % 2], m![Head % 16]>()
-        .contract_outer::<
-            m![Rows % 8 / 2, Cache / 8 % 8, Head / 16, Cache / 64],
-            m![Rows % 2, Head % 16],
-            _,
-            _,
-            _,
-        >(&key)
-        .contract_packet::<m![Rows % 2]>()
-        .contract_time::<m![Rows % 8 / 2, Cache / 8 % 8, Cache / 64]>()
-        .contract_lane::<
-            m![Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2],
-            m![Cache % 8],
-        >(LaneMode::Interleaved)
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2, Cache % 8 / 4],
-            m![Cache % 4],
-        >()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), attention.scale)
-        .vector_widen_concat::<
-            m![Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2],
-            m![Cache % 8],
-        >()
-        .vector_final()
-        .commit_trim::<m![Cache % 8]>()
-        .commit_view(output);
+        type Tiles = m![Rows % 8 / 2, Cache / 8 % 8];
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![1]>,
+            Products<
+                Packets<m![{ Tiles }, Head / 16], m![Rows % 2, Head % 16]>,
+                Packets<m![{ Tiles }, Head / 16, Rows % 2], m![Head % 16]>,
+                Packets<m![{ Tiles }, Head / 16, Cache / 64], m![Rows % 2, Head % 16]>,
+                Packets<m![{ Tiles }, Cache / 64], m![Rows % 2]>,
+                Packets<m![{ Tiles }, Cache / 64, Rows % 2], m![Cache % 8]>,
+            >,
+        >::mapped(Stay, LaneMode::Interleaved, |x| {
+            x.narrow().mul(attention.scale).widen()
+        })
+        .forward(context, (projected, key, output));
     }
 }
 
@@ -444,18 +427,11 @@ pub(crate) fn cut<KvHeads: AxisName, Head: AxisName, V: M>(
         unsafe { causal.view().reshape::<Chip, m![Rows, Cache]>() }
             .tile::<m![Rows], 1, m![Rows = 1 # Rows, Cache]>(last)
             .to_dm(&mut context.tdma);
-    let distance: history::Distance<KvHeads> = context
-        .main
-        .begin(past.view())
-        .fetch::<m![Cache % Block / 8], m![Cache % 8]>()
-        .fetch_cast::<i32>()
-        .collect::<m![Cache % Block / 8], m![Cache % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_fxp(FxpBinaryOp::SubFxpSat, 1i32)
-        .vector_final()
-        .commit_trim::<m![Cache % 8]>()
-        .commit();
+    let distance: history::Distance<KvHeads> = Map::<
+        DmTensor<i32, _, _, _, _>,
+        Packets<m![Cache % Block / 8], m![Cache % 8]>,
+    >::on(Main, |x| x.sub_sat(1i32))
+    .forward(&mut *context, past.view());
     let ended = Module::forward(&history::End::<Head>(PhantomData), &mut *context, &distance);
     Module::forward(&history::Zero, context, (&tokens, &ended))
 }

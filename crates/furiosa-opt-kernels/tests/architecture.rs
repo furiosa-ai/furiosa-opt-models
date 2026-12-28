@@ -78,7 +78,6 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/attention/flash.rs",
     "src/ops/functional/attention/flash/single_pass.rs",
     "src/ops/functional/attention/flash/single_pass/half.rs",
-    "src/ops/functional/attention/full/paged/append/fresh.rs",
     "src/ops/functional/attention/full/paged/append/history.rs",
     "src/ops/functional/attention/full/paged/append/panel.rs",
     "src/ops/functional/attention/full/paged/append/wide_causal.rs",
@@ -100,7 +99,6 @@ const OPERATORS: &[&str] = &[
 
 /// Files that still run their own passes, and name no operator.
 const PASSES: &[&str] = &[
-    "src/ops/functional/activation/swiglu/spans/fp8/contract.rs",
     "src/ops/functional/attention/producer/mod.rs",
     "src/ops/functional/convolution/output.rs",
     "src/ops/functional/convolution/transpose.rs",

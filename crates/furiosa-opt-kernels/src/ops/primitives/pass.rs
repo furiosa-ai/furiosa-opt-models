@@ -570,8 +570,8 @@ impl<const T: Tu, D: MaterializableScalar, Chip: M, Cluster: M, Slice: M, Elem: 
     }
 }
 
-impl<const T: Tu, D: MaterializableScalar, Chip: M, Cluster: M, Slice: M, Elem: M, Place: M>
-    Sink<T, D, Chip, Cluster, Slice, Elem> for DmTensorViewMut<'_, D, Chip, Cluster, Slice, Place>
+impl<const T: Tu, D: MaterializableScalar, Chip: M, Cluster: M, Slice: M, To: M, Elem: M, Place: M>
+    Sink<T, D, Chip, Cluster, Slice, Elem> for DmTensorViewMut<'_, D, Chip, Cluster, To, Place>
 {
     type Output = ();
 
