@@ -12,10 +12,11 @@ use furiosa_opt_std::prelude::*;
 use super::{Fold, Monoid, Reduced};
 use crate::Module;
 use crate::ops::primitives::Lanes;
-use crate::ops::primitives::float::Stored;
+use crate::ops::primitives::float::{Float, Stored};
 use crate::ops::primitives::method::{Main, TensorUnit};
 use crate::ops::primitives::pass::{
-    Alone, Call, Destination, Eight, Eights, Fetching, OfEights, Order, Sink, Tags, read, tagging,
+    Alone, Call, Destination, Eight, Eights, Fetching, OfEights, Order, Packets, Sink, Tags, read,
+    tagging,
 };
 
 /// Axis `Axis` folded to one value for each of `Rows`, the lanes of a packet too.
@@ -979,5 +980,149 @@ where
         let stream = read::<T, O, _, Out::Lane, _, _, _, _>(Unit::context(device), input);
         let folded = Out::Lane::first_across::<BY, T, _, _, _, To, _, _>(stream);
         sink.store(Out::pack(folded))
+    }
+}
+
+/// A stage function of what slices combined to, whose rows [`Slices`] then turns: `Kept` of the
+/// packets of each lane beside each other, in `Time` packets.
+pub struct Rescaled<F>(F);
+
+impl<const BY: Monoid, Out: Float, Chip: M, Cluster: M, To: M, Elem: M, O: Order, Time: M, Kept: M>
+    Fold<BY, DmTensor<Out, Chip, Cluster, To, Elem>, Slices<O, Packets<Time, Kept>>>
+{
+    /// Folds the values on `Main`, and turns `f` of the result.
+    pub const fn rescaled<F, Stage, Stashed>(
+        f: F,
+    ) -> Fold<
+        BY,
+        DmTensor<Out, Chip, Cluster, To, Elem>,
+        Slices<O, Packets<Time, Kept>>,
+        Main,
+        Rescaled<F>,
+    >
+    where
+        F: for<'l> Fn(
+            Lanes<
+                'l,
+                { Tu::Main },
+                Tag,
+                Chip,
+                Cluster,
+                To,
+                O::Time,
+                O::Packet,
+                f32,
+                Fresh,
+                stage::Standalone,
+                { stage::VeOrder::InterFirst },
+                { stage::Way::Way8 },
+            >,
+        ) -> Lanes<
+            'l,
+            { Tu::Main },
+            Stage,
+            Chip,
+            Cluster,
+            To,
+            O::Time,
+            O::Packet,
+            f32,
+            Stashed,
+            stage::Standalone,
+            { stage::VeOrder::InterFirst },
+            { stage::Way::Way8 },
+        >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Fold(Main, Rescaled(f), PhantomData)
+    }
+}
+
+impl<
+    'a,
+    const BY: Monoid,
+    Args,
+    S,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    To,
+    Source,
+    Elem,
+    O,
+    Time,
+    Kept,
+    F,
+    Stage,
+    Stashed,
+> Module<Args>
+    for Fold<
+        BY,
+        DmTensor<Out, Chip, Cluster, To, Elem>,
+        Slices<O, Packets<Time, Kept>>,
+        Main,
+        Rescaled<F>,
+    >
+where
+    Args: Call<Alone, Inputs = DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Sink = S>,
+    S: Sink<{ Tu::Main }, Out, Chip, Cluster, To, Elem>,
+    In: MaterializableScalar + FetchCast<f32>,
+    Out: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Source: M,
+    Elem: M,
+    O: Fetching<In>,
+    Time: M,
+    Kept: M,
+    F: for<'l> Fn(
+        Lanes<
+            'l,
+            { Tu::Main },
+            Tag,
+            Chip,
+            Cluster,
+            To,
+            O::Time,
+            O::Packet,
+            f32,
+            Fresh,
+            stage::Standalone,
+            { stage::VeOrder::InterFirst },
+            { stage::Way::Way8 },
+        >,
+    ) -> Lanes<
+        'l,
+        { Tu::Main },
+        Stage,
+        Chip,
+        Cluster,
+        To,
+        O::Time,
+        O::Packet,
+        f32,
+        Stashed,
+        stage::Standalone,
+        { stage::VeOrder::InterFirst },
+        { stage::Way::Way8 },
+    >,
+    Stage: stage::Stage,
+    Stashed: StashState,
+{
+    type Output = S::Output;
+
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let (input, sink) = args.split();
+        let stream = read::<_, O, _, f32, _, _, _, _>(&mut device.main, input)
+            .vector_inter_slice_reduce::<To, O::Time>(const { BY.across() })
+            .vector_intra_slice_tag(TagMode::Zero);
+        sink.store(Out::turn::<_, _, _, _, _, _, _, Time, Kept>(
+            (self.1.0)(Lanes(stream)).0.vector_final(),
+        ))
     }
 }

@@ -10,7 +10,7 @@ use crate::Module;
 use crate::ops::primitives::float::Float;
 use crate::ops::primitives::fold::{Fold, Monoid, Reduced};
 use crate::ops::primitives::method::Main;
-use crate::ops::primitives::pass::{Eight, Order, Packets, Sink};
+use crate::ops::primitives::pass::{Eight, Looked, Order, Packets, Sink};
 use crate::ops::primitives::stream::Lanes;
 
 /// How the products of a [`Fold`] are ordered, each a [`Packets`] of its packets in time and of one
@@ -446,6 +446,99 @@ where
     }
 }
 
+/// Those folds of the slices that the destination does not tell apart, together, and turned.
+impl<
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Time: M,
+    Kept: M,
+    Sums: Order,
+    Out,
+    Axis: AxisName,
+    RowTime: M,
+    RowLane: M,
+    F,
+    G,
+    First,
+    Last,
+    FourTime,
+    Four,
+    Rows,
+    RowPacket,
+    Stashed,
+> Finish<Chip, Cluster, Slice, To, Sums, Out>
+    for Turned<Folding<Axis, RowTime, RowLane, F, G>, Time, Kept>
+where
+    F: for<'l> Fn(
+        Eight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, Sums::Time, Sums::Packet>,
+    ) -> Lanes<
+        'l,
+        { Tu::Main },
+        First,
+        Chip,
+        Cluster,
+        Slice,
+        FourTime,
+        Four,
+        f32,
+        Stashed,
+    >,
+    G: for<'l> Fn(
+        Lanes<
+            'l,
+            { Tu::Main },
+            stage::IntraSliceReduce,
+            Chip,
+            Cluster,
+            Slice,
+            RowTime,
+            RowLane,
+            f32,
+            Stashed,
+        >,
+    ) -> Eight<
+        'l,
+        { Tu::Main },
+        Last,
+        Chip,
+        Cluster,
+        Slice,
+        Rows,
+        RowPacket,
+        f32,
+        Stashed,
+    >,
+    First: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
+    Last: stage::IntraSliceStage + stage::CanTransitionTo<stage::InterSliceReduce>,
+    FourTime: M,
+    Four: M,
+    Rows: M,
+    RowPacket: M,
+    Stashed: StashState,
+{
+    type Time = Time;
+    type Packet = Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Time, Kept>
+    where
+        Out: Float,
+    {
+        let stream = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero));
+        let Folding(f, g, _) = &self.0;
+        let folded = f32::within::<{ Monoid::Sum }, _, _, _, _, _, _, _, _, Axis, RowTime, RowLane>(
+            f(stream),
+        );
+        Out::turn(f32::across::<{ Monoid::Sum }, _, _, _, _, _, To, _, _, _>(
+            g(folded),
+        ))
+    }
+}
+
 /// How a contraction reads, sums its lanes and finishes.
 pub struct Contracted<Route, End> {
     route: Route,
@@ -608,6 +701,92 @@ impl<Out: Float, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, Ad
         Self::products(route, lanes, Folding(f, g, PhantomData))
     }
 
+    /// As [`products`](Self::products), the sums of each slice then folded over `Axis`: `f` of
+    /// them before the fold and `g` after it. The slices then combine theirs, [`Turned`].
+    pub const fn gathered<
+        Time,
+        Kept,
+        Slice,
+        Axis,
+        RowTime,
+        RowLane,
+        Route,
+        F,
+        G,
+        First,
+        Last,
+        FourTime,
+        Four,
+        Rows,
+        RowPacket,
+        Stashed,
+    >(
+        route: Route,
+        lanes: LaneMode,
+        f: F,
+        g: G,
+    ) -> Fold<
+        { Monoid::Sum },
+        DmTensor<Out, Chip, Cluster, To, Elem>,
+        Products<Fetches, Stream, Steps, Added, Sums>,
+        Main,
+        Contracted<Route, Turned<Folding<Axis, RowTime, RowLane, F, G>, Time, Kept>>,
+    >
+    where
+        Slice: M,
+        Axis: AxisName,
+        RowTime: M,
+        RowLane: M,
+        F: for<'l> Fn(
+            Eight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, Sums::Time, Sums::Packet>,
+        ) -> Lanes<
+            'l,
+            { Tu::Main },
+            First,
+            Chip,
+            Cluster,
+            Slice,
+            FourTime,
+            Four,
+            f32,
+            Stashed,
+        >,
+        G: for<'l> Fn(
+            Lanes<
+                'l,
+                { Tu::Main },
+                stage::IntraSliceReduce,
+                Chip,
+                Cluster,
+                Slice,
+                RowTime,
+                RowLane,
+                f32,
+                Stashed,
+            >,
+        ) -> Eight<
+            'l,
+            { Tu::Main },
+            Last,
+            Chip,
+            Cluster,
+            Slice,
+            Rows,
+            RowPacket,
+            f32,
+            Stashed,
+        >,
+        First: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
+        Last: stage::Stage,
+        FourTime: M,
+        Four: M,
+        Rows: M,
+        RowPacket: M,
+        Stashed: StashState,
+    {
+        Self::products(route, lanes, Turned::new(Folding(f, g, PhantomData)))
+    }
+
     /// As [`products`](Self::products), with `f` of the sums of each slice.
     pub const fn mapped<Route, F, Stage, Stashed>(
         route: Route,
@@ -721,6 +900,91 @@ where
             .fetch::<Fetches::Time, Fetches::Packet>();
         let sums = route
             .collect::<_, _, _, Fetches, Stream>(fetched)
+            .contract_outer::<Steps::Time, Steps::Packet, _, _, _>(held)
+            .contract_packet::<AddedPacket>()
+            .contract_time::<AddedTime>()
+            .contract_lane::<Sums::Time, Sums::Packet>(*lanes);
+        sink.store(end.finish(sums))
+    }
+}
+
+/// The streamed codes, which the fetch decodes, the registers, and where the sums go: `()` for a tensor of their own.
+impl<
+    'a,
+    'b,
+    D,
+    Code,
+    Held,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    To,
+    Source,
+    Lane,
+    Register,
+    Elem,
+    Fetches,
+    Stream,
+    Steps,
+    AddedTime,
+    AddedPacket,
+    Sums,
+    End,
+    S,
+>
+    Module<(
+        DmTensorView<'a, D, Chip, Cluster, Slice, Source>,
+        &'b TrfTensor<Held, Chip, Cluster, Slice, Lane, Register>,
+        S,
+    )>
+    for Fold<
+        { Monoid::Sum },
+        DmTensor<Out, Chip, Cluster, To, Elem>,
+        Products<Looked<Code, Fetches>, Stream, Steps, Packets<AddedTime, AddedPacket>, Sums>,
+        Main,
+        Contracted<Stay, End>,
+    >
+where
+    D: MaterializableScalar + TableLookupCast<Code>,
+    Code: MaterializableScalar + ContractionCast<Output = f32> + Cast<f32>,
+    Held: Scalar + ContractionWeight<Code> + Cast<f32>,
+    Out: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Source: M,
+    Lane: M,
+    Register: M,
+    Elem: M,
+    Fetches: Order,
+    Stream: Order,
+    Steps: Order,
+    AddedTime: M,
+    AddedPacket: M,
+    Sums: Order,
+    End: Finish<Chip, Cluster, Slice, To, Sums, Out>,
+    S: Sink<{ Tu::Main }, Out, Chip, Cluster, To, Elem>,
+{
+    type Output = S::Output;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, held, sink): (
+            DmTensorView<'a, D, Chip, Cluster, Slice, Source>,
+            &'b TrfTensor<Held, Chip, Cluster, Slice, Lane, Register>,
+            S,
+        ),
+    ) -> Self::Output {
+        let Contracted { lanes, end, .. } = &self.1;
+        let sums = device
+            .main
+            .begin(input)
+            .fetch::<Fetches::Time, Fetches::Packet>()
+            .fetch_table_lookup::<Code>()
+            .collect::<Stream::Time, Stream::Packet>()
             .contract_outer::<Steps::Time, Steps::Packet, _, _, _>(held)
             .contract_packet::<AddedPacket>()
             .contract_time::<AddedTime>()

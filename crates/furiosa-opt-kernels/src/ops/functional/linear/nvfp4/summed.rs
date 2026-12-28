@@ -12,9 +12,10 @@ use super::Vector;
 use crate::Module;
 use crate::ops::functional::linear::tiling::{self, SUMMED};
 use crate::ops::functional::normalization::Spread;
+use crate::ops::primitives::fold::dot::products::{Products, Stay};
 use crate::ops::primitives::method::{Direct, SLICES, Sub};
 use crate::ops::primitives::scalar;
-use crate::ops::primitives::{Contramap, Ordered, Packets};
+use crate::ops::primitives::{Contramap, Fold, Looked, Monoid, Ordered, Packets};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;
@@ -192,33 +193,33 @@ fn project<I: AxisName, O: AxisName>(
             .to_dm(&mut device.tdma);
         // A packet is one block of 16 BF16 values, which the packet reducer sums, so each block
         // sum meets its scale as a broadcast VRF read.
-        device
-            .main
-            .begin(codes.view())
-            .fetch::<m![{ Elements<I, O> }, { Part<I> } / 64], m![I % 64]>()
-            .fetch_table_lookup::<bf16>()
-            .collect::<m![{ Elements<I, O> }, { Part<I> } / 16], m![I % 16]>()
-            .contract_outer::<m![{ Elements<I, O> }, { Part<I> } / 16, 1], m![I % 16], _, _, _>(&input)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![{ Elements<I, O> }, { Part<I> } / 16, 1]>()
-            .contract_lane::<m![{ Elements<I, O> }, { Part<I> } / 16, 1], m![1 # 8]>(LaneMode::Sequential)
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale)
-            .vector_intra_slice_reduce::<I, m![{ Elements<I, O> }, 1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_fp_div(&global)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_inter_slice_reduce::<Reduced<I, O>, m![{ Elements<I, O> }, 1]>(InterSliceReduceOpF32::Add)
-            .vector_final()
-            .cast::<bf16, m![1 # 16]>()
-            .transpose::<m![1], m![{ Elements<I, O> } # 16]>()
-            .commit_trim::<Elements<I, O>>()
-            .commit_view(
+        type Sums<I, O> = m![{ Elements<I, O> }, { Part<I> } / 16, 1];
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<bf16, Chip, Cluster<O>, Reduced<I, O>, m![1]>,
+            Products<
+                Looked<bf16, Packets<m![{ Elements<I, O> }, { Part<I> } / 64], m![I % 64]>>,
+                Packets<m![{ Elements<I, O> }, { Part<I> } / 16], m![I % 16]>,
+                Packets<Sums<I, O>, m![I % 16]>,
+                Packets<Sums<I, O>, m![1]>,
+                Packets<Sums<I, O>, m![1 # 8]>,
+            >,
+        >::gathered::<m![1], Elements<I, O>, _, I, m![{ Elements<I, O> }, 1], m![(1 # 8) % 4], _, _, _, _, _, _, _, _, _, _>(
+            Stay,
+            LaneMode::Sequential,
+            |x| x.first().mul(&scale),
+            |sum| sum.div(&global).pad(),
+        )
+        .forward(
+            &mut *device,
+            (
+                codes.view(),
+                &input,
                 output
                     .view_mut()
                     .tile::<m![O % ({ Block<I, O> })], SUMMED, m![{ Elements<I, O> } #{!} ({ Block<I, O> })]>(at),
-            );
+            ),
+        );
     }
     output.to_hbm(&mut device.tdma)
 }

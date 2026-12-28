@@ -16,9 +16,8 @@ use crate::ops::functional::linear::kernel::Contraction;
 use crate::ops::functional::linear::quantize::{Group, Quantization};
 use crate::ops::functional::linear::tiling;
 use crate::ops::functional::normalization::Spread;
-use crate::ops::primitives::fold::dot::rounded::Rounded;
 use crate::ops::primitives::method::{Direct, Sub, VRF};
-use crate::ops::primitives::{Contramap, Packets, Routed};
+use crate::ops::primitives::{Contramap, Fold, Monoid, Packets, Routed, Slices};
 use crate::tensor::axis::Tile;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Memory;
@@ -370,32 +369,15 @@ where
         // SAFETY: every slice holds the same broadcast value, so any partition names it.
         let scale: VrfTensor<f32, Chip, Clusters<O>, Reduced<I, O>, m![1 # 8]> =
             unsafe { broadcast(device, self.contract.scale.borrow()).reshape() };
-        let scaled = device
-            .main
-            .begin(sums.view())
-            .fetch::<m![R / 8, O % ({ Block<I, O> })], m![R % 8]>()
-            .collect::<m![R / 8, O % ({ Block<I, O> })], m![R % 8]>()
-            .vector_init()
-            .vector_inter_slice_reduce::<Reduced<I, O>, m![R / 8, O % ({ Block<I, O> })]>(
-                InterSliceReduceOpF32::Add,
-            )
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R / 8, O % ({ Block<I, O> }), R % 8 / 4], m![R % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale)
-            .vector_widen_concat::<m![R / 8, O % ({ Block<I, O> })], m![R % 8]>()
-            .vector_final();
-        Rounded::rounded::<
-            bf16,
-            _,
-            _,
-            _,
-            _,
-            m![R % 8],
-            m![R / 8, O % ({ Block<I, O> }) / 4, R % 8],
-            m![O % 4],
-            _,
-        >(scaled)
-        .commit()
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<bf16, _, _, _, _>,
+            Slices<
+                Packets<m![R / 8, O % ({ Block<I, O> })], m![R % 8]>,
+                Packets<m![R / 8, O % ({ Block<I, O> }) / 4, R % 8], m![O % 4]>,
+            >,
+        >::rescaled(|x| x.narrow().mul(&scale).widen())
+        .forward(&mut *device, sums.view())
     }
 
     fn spread<R: AxisName>(
