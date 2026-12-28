@@ -66,7 +66,6 @@ class Pe:
     """One processing element owning slices, data SRAM, and tensor units."""
 
     slices: int = 64
-    instruction_size: int = 64
     sram: Sram = field(default_factory=lambda: Sram())
     tu: TensorUnit = field(default_factory=lambda: TensorUnit())
 
@@ -139,7 +138,6 @@ class Ve:
     sfu_ops_per_cycle: float = 4.0
     reduce_ops_per_cycle: float = 16.0
     vrf_slots: int = 2
-    reduce_width: int = 4
     reduction_latency: Overhead = field(
         default_factory=lambda: Overhead(Duration(0.19), Duration(0.03))
     )
@@ -195,7 +193,6 @@ class Te:
     bytes_per_cycle: int = 8
     narrow_rows: int = 8
     wide_rows: int = 2
-    reduce_rows: int = 64
     fill_overhead: Overhead = field(
         default_factory=lambda: Overhead(Duration(0.131), Duration(0.01))
     )
@@ -273,9 +270,6 @@ class Dma:
         default_factory=lambda: Overhead(Duration(0.00215), Duration(0.00015))
     )
     fifo_depth: int = 4
-    tdma_tags: int = 32
-    pdma_request_ids: int = 32
-    pdma_pert_queue: int = 36
     pdma_small_swap_threshold: int = 1_363_149
     pdma_small_swap_bw: Rate = field(default_factory=lambda: Rate(5.7e9, 0.05))
     pdma_hop_overhead_us: Overhead = field(
