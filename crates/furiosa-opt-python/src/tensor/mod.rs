@@ -112,6 +112,17 @@ impl Tensor {
         Ok(self.as_host()?.0.is_pinned(py))
     }
 
+    /// The mappings of the chips and of the elements each chip holds, as text: `("2", "(d0, d1)")`
+    /// is a two-dimensional tensor in row-major order, the same on both of two chips.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `device.Dram`.
+    #[getter]
+    fn mapping(&self) -> PyResult<(String, String)> {
+        let (chip, element) = self.as_device()?.mapping();
+        Ok((chip.to_string(), element.to_string()))
+    }
+
     /// Copy nested Python lists or tuples of numbers into a host tensor as `dtype`, by default
     /// int32, the engine's index type, when every value is an integer and float32 otherwise.
     ///
@@ -1001,6 +1012,8 @@ for call, reason in (
     (lambda: stored.done(), 'tensor is in host.Storage; no transfer uses it'),
     (lambda: stored[:1], 'expected a Tensor[host.Dram] or a Tensor[device.Dram]'),
     (lambda: placed.is_pinned, 'expected a Tensor[host.Dram]'),
+    (lambda: host.mapping, 'expected a Tensor[device.Dram]'),
+    (lambda: stored.mapping, 'expected a Tensor[device.Dram]'),
     (lambda: device.to_device([(stored, placed)]), 'expected a Tensor[host.Dram]'),
     (lambda: device.copy([(placed, host)]), 'expected a Tensor[device.Dram]'),
 ):
@@ -1010,6 +1023,22 @@ for call, reason in (
         assert str(error) == reason, error
     else:
         raise AssertionError(reason)
+",
+        );
+    }
+
+    /// A device tensor names its axes in row-major order on its one chip, also when a copy made it
+    /// or it is a slice of another; a scalar has none.
+    #[test]
+    fn names_the_axes_of_a_device_tensor() {
+        run_on_device(
+            c"
+empty = engine.Tensor.empty([3, 2], 'int32', device=device)
+placed = engine.Tensor([[1, 2], [3, 4], [5, 6]]).to_device(device)
+for tensor in (empty, placed, placed[1:]):
+    assert tensor.mapping == ('1', '(d0, d1)'), tensor.mapping
+assert engine.Tensor([1, 2]).to_device(device).mapping == ('1', 'd0')
+assert engine.Tensor(7).to_device(device).mapping == ('1', '1')
 ",
         );
     }

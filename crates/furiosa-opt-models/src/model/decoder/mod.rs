@@ -378,7 +378,7 @@ where
                 CacheBlocks::<KvHeads, Head>::from_buffers(layers).map_err(Error::from)
             })?;
             let rows = decoder.call(device, &mut blocks, plan, tiling).await?;
-            Tensor::<device::Dram>::try_from(rows)
+            rows.into_tensor::<Chip>()
         })
     }
 }
@@ -1265,7 +1265,12 @@ mod tests {
             let total: usize = sequences.iter().map(|s| s.len.get()).sum();
             let ids = HbmBuffer::alloc(&device, total * size_of::<i32>())
                 .map_err(Error::device("decoder"))?;
-            let input = Input::Ids(Tensor::<device::Dram>::new(ids, vec![total], Dtype::I32)?);
+            let input = Input::Ids(Tensor::<device::Dram>::new(
+                &device,
+                ids,
+                vec![total],
+                Dtype::I32,
+            )?);
             let batch = Batch::new(input, Position::Sequential, sequences)?;
             let planned = Plan::<Infallible>::new(&batch, &limits, &[&cache])?;
             planned.operands::<

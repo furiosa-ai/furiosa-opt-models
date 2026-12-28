@@ -18,6 +18,8 @@
 //! - A [`Tensor`]'s `to_device`, and its `to_host` from a device, return [`Prepared`] work:
 //!   `.await` runs it, `.submit()` starts it and returns [`Submitted`], and
 //!   [`output`](PreparedExt::output) writes it into an existing tensor.
+//! - A [`Tensor`] on a device names where its elements lie with [`Mapping`]s, as `mapping` returns
+//!   them.
 //! - [`copy`] moves bytes between tensors of one device without the host.
 //! - `replace` and `overwrite` update a loaded root's weights from tensors by name, without a
 //!   config.
@@ -50,6 +52,7 @@ pub(crate) mod work;
 
 pub use checkpoint::{Checkpoint, quantization::Quantization};
 pub use error::Error;
+pub use furiosa_opt_std::prelude::Mapping;
 pub use furiosa_opt_std::runtime::{Prepared, Submitted};
 pub use model::decoder::{Adapter, CausalLM, Classifier, Decoder};
 pub use model::diffusion::Diffusion;

@@ -891,6 +891,15 @@ class Tensor(typing.Generic[_M]):
         Raises:
             TypeError: This tensor is not in `host.Dram`.
         """
+    @property
+    def mapping(self: Tensor[device.Dram]) -> tuple[builtins.str, builtins.str]:
+        r"""
+        The mappings of the chips and of the elements each chip holds, as text: `("2", "(d0, d1)")`
+        is a two-dimensional tensor in row-major order, the same on both of two chips.
+
+        Raises:
+            TypeError: This tensor is not in `device.Dram`.
+        """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def __new__(

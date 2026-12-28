@@ -564,7 +564,7 @@ fn output_tensors<Text: M>(slots: Vec<OutputSlot>, counts: &[usize]) -> Result<V
                 OutputSlot::Single(buffer) => buffer.expect("an encoder item has no output rows"),
                 OutputSlot::Split(buffer) => buffer,
             };
-            <Tensor>::try_from(Rows::<bf16, Text>::new(&buffer, 0..count)?)
+            Rows::<bf16, Text>::new(&buffer, 0..count)?.into_tensor::<Chip>()
         })
         .collect()
 }

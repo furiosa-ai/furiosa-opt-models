@@ -37,6 +37,11 @@ A model, tensor or cache does not keep its `Device`: every call and transfer tak
 
 ::: furiosa_opt_models.Tensor
 
+`Tensor.mapping` spells a device tensor's layout as the [furiosa-opt SDK](https://github.com/furiosa-ai/furiosa-opt) writes mappings: the chips, then the elements each chip holds.
+`("2", "(d0, d1)")` repeats a row-major matrix on both of two chips; a chip mapping that names an axis splits that axis over the chips instead.
+Axes are `d0`, `d1` and so on in the order of `shape`, unless a model's output names its own.
+In Rust, `Tensor::mapping` returns the two as `Mapping` values.
+
 ## Loaded models
 
 The root names what a call returns of each kept row: `CausalLM` its greedy token ID, `Decoder` its hidden values and `Classifier` its scores.
