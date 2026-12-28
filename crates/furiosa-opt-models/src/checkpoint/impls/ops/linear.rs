@@ -340,40 +340,6 @@ leaves! {
     { weight: T, bias: B; shape: PhantomData }
 }
 
-// modulation::Projection
-
-impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B> Load
-    for modulation::Projection<In, W, Chips, L, T, B>
-where
-    T: Target<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, In] }]>>,
-    B: Target<HostReader<f32, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, 1 # 8] }]>>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "weight", |l| {
-                load_host(l, modulation_weight::<In, W, Chips, L>)
-            }))?;
-            let bias = children.ask(l.field("bias", "bias", |l| {
-                load_host(l, modulation_bias::<W, Chips, L>)
-            }))?;
-            let (weight, bias) = children.node(weight.zip(bias))?;
-            Ok(Self {
-                weight,
-                bias,
-                shape: PhantomData,
-            })
-        })
-    }
-}
-
-leaves! {
-    [T, B; In: AxisName, W: AxisName, Chips: M, L: AxisName]
-    modulation::Projection<In, W, Chips, L, T, B>;
-    In<X> = modulation::Projection<In, W, Chips, L, T::In<X>, B::In<X>>;
-    { weight: T, bias: B; shape: PhantomData }
-}
-
 fn tiled_blocks_reader<I: AxisName, O: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f8e4m3, m![O, I / 16]>, Error> {

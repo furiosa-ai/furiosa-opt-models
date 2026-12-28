@@ -13,7 +13,7 @@ use crate::ops::functional::normalization::{
     Cluster, Element, FeatureSlices, Offset, Operand, Spread, Tile, TileRows,
 };
 use crate::ops::primitives::method::{Direct, Main, Sub, Target, TensorUnit};
-use crate::ops::primitives::{Contramap, InOrder, Interleave, Map, Prefix, ZipWith};
+use crate::ops::primitives::{Contramap, InOrder, Interleave, Map, Prefix, Sink, ZipWith};
 use crate::tensor::{axis::Single, live::Live};
 use furiosa_opt_std::prelude::*;
 
@@ -44,6 +44,39 @@ type Elements<E> = m![{ Symbol<Flat<E>> }];
 /// Elementwise sum of two tensors in the same layout.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Add;
+
+impl Add {
+    /// `left + right` in FP32, rounded once to BF16, the terms read interleaved along `Inputs` in
+    /// `Time` packets of `Run` runs of `Packet` values, stored into `sink`.
+    pub(crate) fn of<
+        'l,
+        Time: M,
+        Run: M,
+        Packet: M,
+        Inputs: AxisName,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        Element: M,
+        Out,
+    >(
+        device: &mut Device,
+        (left, right): (
+            &'l DmTensor<bf16, Chip, Cluster, Slice, Element>,
+            &'l DmTensor<bf16, Chip, Cluster, Slice, Element>,
+        ),
+        sink: Out,
+    ) -> Out::Output
+    where
+        Out: Sink<{ Tu::Main }, bf16, Chip, Cluster, Slice, Element>,
+    {
+        ZipWith::<DmTensor<bf16, Chip, Cluster, Slice, Element>, Interleave<Time, Run>>::eights(
+            Main,
+            |pair, ()| pair.zip_add(),
+        )
+        .forward(device, (left.view(), right.view(), (), sink))
+    }
+}
 
 /// FP32 partial sums in any common DM layout, streamed together without a VRF-sized
 /// operand or a BF16 rounding. Flattening changes only local axis names.

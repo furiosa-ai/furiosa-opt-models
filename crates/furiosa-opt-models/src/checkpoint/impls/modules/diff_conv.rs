@@ -8,7 +8,7 @@ use furiosa_opt_kernels::modules::convolution::{
     AntiAliased, Branch, ConvNext, Normalized, Scale, Stack, Stage,
 };
 use furiosa_opt_kernels::modules::diffusion::{Adaptive, DropExtra, Head, PairedHead};
-use furiosa_opt_kernels::modules::parallel::{Exchanged, Gathered, RowParallel};
+use furiosa_opt_kernels::modules::parallel::RowParallel;
 use furiosa_opt_kernels::ops::functional::convolution::Convolution;
 use furiosa_opt_kernels::ops::functional::convolution::activation::Snake;
 use furiosa_opt_kernels::ops::functional::convolution::transpose::ConvolutionTranspose;
@@ -50,18 +50,6 @@ parameters! {
     [L; P: Parallelism] RowParallel<L, P>;
     In<X> = RowParallel<L::In<X>, P>;
     RowParallel::new { operation: L = "" }
-}
-
-parameters! {
-    [L; P: Parallelism, Strategy] Gathered<L, P, Strategy>;
-    In<X> = Gathered<L::In<X>, P, Strategy>;
-    Gathered::new { operation: L = "" }
-}
-
-parameters! {
-    [L; P: Parallelism] Exchanged<L, P>;
-    In<X> = Exchanged<L::In<X>, P>;
-    Exchanged::new { operation: L = "" }
 }
 
 parameters! {

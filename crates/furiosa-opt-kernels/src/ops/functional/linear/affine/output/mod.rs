@@ -7,20 +7,9 @@ use crate::ops::functional::linear::Affine;
 use crate::ops::functional::normalization::span::{Owned, Span};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
-use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub mod matrix;
-mod tiles;
-
-type Cluster<QWidth> = m![QWidth / 2048];
-
-pub(crate) struct ToDm<'a, QWidth: AxisName, Capacity: AxisName, Reach: AxisName> {
-    pub attended: &'a HbmTensor<bf16, Chip, m![Reach, QWidth]>,
-    pub start: usize,
-    pub live: (usize, usize),
-    pub capacity: PhantomData<Capacity>,
-}
 
 #[cfg(test)]
 mod tests {

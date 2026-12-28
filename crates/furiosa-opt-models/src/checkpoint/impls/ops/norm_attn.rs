@@ -9,7 +9,7 @@ use furiosa_opt_kernels::ops::functional::attention::full::{
     HeadNorm, Joined as FullJoined, Joint, Projection, QkvSource, UnitDivision, head,
 };
 use furiosa_opt_kernels::ops::functional::attention::gqa::causal::Causal;
-use furiosa_opt_kernels::ops::functional::attention::{Attention, Flash, Packed, Split, Strategy};
+use furiosa_opt_kernels::ops::functional::attention::{Attention, Flash, Packed, Strategy};
 use furiosa_opt_kernels::ops::functional::embedding::{Embedding, Factorized};
 use furiosa_opt_kernels::ops::functional::linear::Linear;
 use furiosa_opt_kernels::ops::functional::normalization::{
@@ -466,7 +466,6 @@ parameters! {
         const SCALE: usize,
     ]
     Causal<Placement, Query, LocalKv, Groups, Head, SCALE> => Self::default(),
-    [Width, KvHeads, Groups, Head] Split<Width, KvHeads, Groups, Head> => Self::new(),
 }
 
 fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(

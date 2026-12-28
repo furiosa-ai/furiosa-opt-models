@@ -8,8 +8,7 @@ use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-pub use mask::Causal;
-pub use split::{Packed, Split};
+pub use split::Packed;
 use std::marker::PhantomData;
 #[cfg(test)]
 pub(crate) use strategy::HISTORY_WAVES;
@@ -20,7 +19,6 @@ pub mod flash;
 pub mod full;
 pub mod gqa;
 pub mod latent;
-pub mod mask;
 mod output;
 pub mod packed;
 mod producer;
@@ -163,39 +161,12 @@ pub mod geometry {
         const SIZE: usize = N;
     }
 
-    /// Features of a head.
-    #[derive(Clone, Debug)]
-    pub struct Head<const N: usize>;
-
-    impl<const N: usize> AxisName for Head<N> {
-        const NAME: Ident = Ident::new("Head");
-        const SIZE: usize = N;
-    }
-
     /// Total feature width across all key heads, or all value heads.
     #[derive(Clone, Debug)]
     pub struct KvWidth<const N: usize>;
 
     impl<const N: usize> AxisName for KvWidth<N> {
         const NAME: Ident = Ident::new("KvWidth");
-        const SIZE: usize = N;
-    }
-
-    /// Leading features of a head that rotate.
-    #[derive(Clone, Debug)]
-    pub struct Rotated<const N: usize>;
-
-    impl<const N: usize> AxisName for Rotated<N> {
-        const NAME: Ident = Ident::new("Rotated");
-        const SIZE: usize = N;
-    }
-
-    /// Cache windows a layer's history spans.
-    #[derive(Clone, Debug)]
-    pub struct Windows<const N: usize>;
-
-    impl<const N: usize> AxisName for Windows<N> {
-        const NAME: Ident = Ident::new("Windows");
         const SIZE: usize = N;
     }
 

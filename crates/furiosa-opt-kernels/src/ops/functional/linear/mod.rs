@@ -38,7 +38,6 @@ pub mod sharded;
 pub mod split;
 pub(crate) mod stream;
 pub(crate) mod tiling;
-pub(crate) mod vector;
 
 /// Multiply BF16 input rows by retained [Out, In] coefficients transposed: its checkpoint's
 /// `weight`, held as `T`, a weight form or the ordinary HBM tensor, owned or borrowed.

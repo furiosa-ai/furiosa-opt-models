@@ -1,10 +1,8 @@
 //! Compressed attention retains one latent vector and a rotary key per cached token.
 
 use crate::Module;
-use crate::ops::functional::attention::table::Logical;
 use crate::tensor::axis::Single;
 use crate::tensor::cache::Block;
-use crate::tensor::{live::Live, parallel::Chip};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -61,75 +59,6 @@ pub struct History<Blocks: AxisName, B = ()> {
     pub length: Slot,
     /// Per-token additive mask, or `()` for an unmasked history.
     pub bias: B,
-}
-
-/// The latent geometry of a step's preparation: latent attention reads logical slots and block
-/// IDs, so it has no constants.
-#[derive(Default, DeviceSend)]
-pub struct Prepare;
-
-/// The latent read form of a one-row step from its logical rows and its history's flat table of
-/// block IDs: the row's logical position and slot, its visible length and its block IDs.
-impl<R: AxisName, B: AxisName> Module<(Live<(), R>, (&Logical<R>, &HbmTensor<i32, Chip, m![B]>))>
-    for Prepare
-{
-    type Output = (Slot, Slot, History<B>);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (tiles, (logical, table)): (Live<(), R>, (&Logical<R>, &HbmTensor<i32, Chip, m![B]>)),
-    ) -> Self::Output {
-        let mut positions: HbmTensor<i32, m![1], m![{ Symbol<R> }]> = HbmTensor::new();
-        let mut writes: HbmTensor<i32, m![1], m![{ Symbol<R> }]> = HbmTensor::new();
-        let mut lengths: HbmTensor<i32, m![1], m![{ Symbol<R> }]> = HbmTensor::new();
-        let mut blocks: HbmTensor<i32, m![1], m![{ Symbol<R> }, B]> = HbmTensor::new();
-        for row in 0..tiles.rows() {
-            let input = logical.row(device, row);
-            input.position.view().to_hbm_view(
-                &mut device.tdma,
-                positions
-                    .view_mut()
-                    .tile::<m![{ Symbol<R> }], 1, m![{ Symbol<R> } = 1 #{!} ({ Symbol<R> })]>(row),
-            );
-            input.write.view().to_hbm_view(
-                &mut device.tdma,
-                writes
-                    .view_mut()
-                    .tile::<m![{ Symbol<R> }], 1, m![{ Symbol<R> } = 1 #{!} ({ Symbol<R> })]>(row),
-            );
-            input.length.view().to_hbm_view(
-                &mut device.tdma,
-                lengths
-                    .view_mut()
-                    .tile::<m![{ Symbol<R> }], 1, m![{ Symbol<R> } = 1 #{!} ({ Symbol<R> })]>(row),
-            );
-            let start = input.table.extent::<m![B]>();
-            let visible = (input.length.extent::<m![B, Block]>() + Block::SIZE - 1) / Block::SIZE;
-            for block in 0..visible {
-                table.view().tile::<m![B], 1, m![B = 1 # B]>(start + block)
-                    .to_hbm_view(&mut device.tdma, blocks.view_mut()
-                        .tile::<m![{ Symbol<R> }], 1,
-                            m![{ Symbol<R> } = 1 #{!} ({ Symbol<R> }), B]>(row)
-                        .tile::<m![B], 1,
-                            m![{ Symbol<R> } = 1 #{!} ({ Symbol<R> }),
-                                B = 1 #{!} B]>(block));
-            }
-        }
-        // SAFETY: each reshape only drops a one-row axis, which keeps the wire order; another
-        // envelope fails to compile, since each reshape asserts its sizes.
-        unsafe {
-            (
-                positions.reshape(),
-                writes.reshape(),
-                History {
-                    blocks: blocks.reshape(),
-                    length: lengths.reshape(),
-                    bias: (),
-                },
-            )
-        }
-    }
 }
 
 /// Multiply each query's nonrotary channels by the corresponding key up-projection.

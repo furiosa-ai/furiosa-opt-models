@@ -11,7 +11,6 @@ pub use rms_norm::{
     EPSILON, InDm, IntraGain, Learned, Rms, RmsNorm, Scaled, SliceReduce, UnitRmsNorm,
 };
 pub use rows::PerRow;
-pub use standardize::Standardize;
 
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -26,7 +25,6 @@ pub mod panels;
 mod rms_norm;
 mod rows;
 pub(crate) mod span;
-pub mod standardize;
 pub(crate) mod tiling;
 
 /// Feature slices retain every row in both clusters for the projections that consume them.

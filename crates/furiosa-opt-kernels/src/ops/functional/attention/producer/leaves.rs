@@ -8,7 +8,7 @@
 use super::key_value::{Weight, load, order, project};
 use super::*;
 use crate::Module;
-use crate::ops::functional::attention::{Split, split};
+use crate::ops::functional::attention::split;
 use crate::ops::functional::linear::{self, Affine};
 use crate::ops::functional::normalization::Spread;
 use crate::ops::functional::rotary::{Rotary, Rotation};
@@ -153,32 +153,6 @@ impl<'x, 'w, KvHeads: AxisName, Head: AxisName, R: AxisName> Module<&'x Live<Spr
             }
         }
         live.with(projection)
-    }
-}
-
-/// The query and key heads stay in the slices their norms reduce over; each value head gathers
-/// into one slice, as the cache write reads it.
-impl<Width: AxisName, KvHeads: AxisName, Head: AxisName, R: AxisName>
-    Module<Live<Projection<R, KvHeads, Head>, R>> for Split<Width, KvHeads, Groups, Head>
-{
-    type Output = (
-        Live<Query<KvHeads, Head, R>, R>,
-        Live<Key<KvHeads, Head, R>, R>,
-        Live<Heads<R, KvHeads, Single, Head>, R>,
-    );
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: Live<Projection<R, KvHeads, Head>, R>,
-    ) -> Self::Output {
-        let live = input.with(());
-        let Projection { query, key, value } = input.into_value();
-        let mut values = DmTensor::new();
-        gathered(device, &value)
-            .view()
-            .to_dm_view(&mut device.tdma, values.view_mut());
-        (live.with(query), live.with(key), live.with(values))
     }
 }
 

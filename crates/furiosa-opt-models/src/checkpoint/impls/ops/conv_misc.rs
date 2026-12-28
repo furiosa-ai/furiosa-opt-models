@@ -20,7 +20,6 @@ use furiosa_opt_kernels::ops::functional::activation::softplus::Softplus;
 use furiosa_opt_kernels::ops::functional::activation::{
     Gelu, NewGelu, QuickGelu, Relu, Sigmoid, Silu, Tanh,
 };
-use furiosa_opt_kernels::ops::functional::attention::table::{Derive, Grid, Pairs};
 use furiosa_opt_kernels::ops::functional::convolution::activation::Snake;
 use furiosa_opt_kernels::ops::functional::convolution::input::Lift;
 use furiosa_opt_kernels::ops::functional::convolution::output::{Band, Lag, Lane, Term, Waveform};
@@ -431,57 +430,6 @@ leaves! {
 
 parameters! {
     Gather => Self,
-}
-
-// Derive
-
-impl<Rows: AxisName, Chips: M + 'static, X: Memory> Load for Derive<Rows, Chips, X>
-where
-    X::Tensor<i32, Chips, m![Rows, 1 # 8]>: Target<RawReader<i32>>,
-    X::Tensor<i32, Chips, Grid<Rows>>: Target<RawReader<i32>>,
-    X::Tensor<i32, Chips, Pairs<Rows>>: Target<RawReader<i32>>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let lanes = |count: usize, value: &dyn Fn(usize) -> Option<usize>| -> Vec<i32> {
-            let values = (0..count).map(|at| value(at).map_or(0, |index| index as i32));
-            values.collect::<Vec<_>>().repeat(Chips::SIZE)
-        };
-        let row = Rows::SIZE;
-        loader.strict(|l| {
-            let iota = l.field("iota", "iota", |l| {
-                load_raw_const(l, |_| {
-                    Ok(ready_raw(lanes(row * 8, &|at| {
-                        (at % 8 == 0).then_some(at / 8)
-                    })))
-                })
-            })?;
-            let grid = l.field("grid", "grid", |l| {
-                load_raw_const(l, |_| {
-                    Ok(ready_raw(lanes(row * row * 8, &|at| {
-                        (at % 8 == 0).then_some(at / 8 / row)
-                    })))
-                })
-            })?;
-            let pairs = l.field("pairs", "pairs", |l| {
-                load_raw_const(l, |_| {
-                    Ok(ready_raw(lanes(row * 8, &|at| {
-                        (at % 8 < 4).then_some(at % 8)
-                    })))
-                })
-            })?;
-            Ok(Self { iota, grid, pairs })
-        })
-    }
-}
-
-leaves! {
-    [; Rows: AxisName, Chips: M + 'static] Derive<Rows, Chips, Hbm>;
-    In<X> = Derive<Rows, Chips, X>;
-    {
-        iota: HbmTensor<i32, Chips, m![Rows, 1 # 8]>,
-        grid: HbmTensor<i32, Chips, Grid<Rows>>,
-        pairs: HbmTensor<i32, Chips, Pairs<Rows>>,
-    }
 }
 
 parameters! {

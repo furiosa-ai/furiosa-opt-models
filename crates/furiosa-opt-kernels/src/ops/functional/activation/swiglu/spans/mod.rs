@@ -1,33 +1,9 @@
 //! The span MLP's stages over a span's normalized tiles, run by the BF16 linear form ([`linear`]).
 
-use crate::tensor::parallel::Chip;
-use furiosa_opt_std::prelude::*;
-
-mod gate;
 mod linear;
-mod product;
-
-axes![Term = 2];
-/// A chip's two clusters, each projecting half of the intermediate features.
-type Cluster<Intermediate> = m![Intermediate / (Intermediate / 2)];
-/// A slice's output features: its cluster's half over the cluster's 32 output blocks.
-type Out<Intermediate> = m![Intermediate % (Intermediate / 64)];
-/// A cluster's output blocks.
-type Blocks<Intermediate> = m![Intermediate % (Intermediate / 2) / (Intermediate / 64)];
-type K<Hidden> = m![Hidden % 128];
-type Partition<Hidden, Intermediate> = m![{ Blocks<Intermediate> }, Hidden % 1024 / 128];
-type Slice<Intermediate, Rows> = m![{ Blocks<Intermediate> }, Rows / (Rows / 8)];
-type Projection<Intermediate, Rows> = DmTensor<
-    bf16,
-    Chip,
-    Cluster<Intermediate>,
-    Slice<Intermediate, Rows>,
-    m![Rows % (Rows / 8), { Out<Intermediate> }],
->;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::Module;
     use crate::ops::functional::activation::swiglu::{Down, GateUp, Intermediate, Mlp};
     use crate::ops::functional::attention::geometry::Hidden;
@@ -39,8 +15,10 @@ mod tests {
     };
     use crate::tensor::Weight;
     use crate::tensor::live::{Fill, Live, Spill, tests::count};
+    use crate::tensor::parallel::Chip;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 
     type Rows<H> = HbmTensor<bf16, Chip, Blocked<H, Span>>;
