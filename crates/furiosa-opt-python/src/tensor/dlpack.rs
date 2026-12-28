@@ -277,20 +277,23 @@ impl Tensor {
             // SAFETY: a non-null `strides` holds `ndim` axes, by this function's contract.
             unsafe { Self::axes(self.strides, ndim) }?
         };
-        // The last element's end bounds every element's offset, so the copies cannot overflow.
+        // The lowest and the highest element bound every offset, so the copies cannot overflow.
         shape
             .iter()
             .zip(strides)
-            .try_fold(0isize, |last, (&axis, &stride)| {
+            .try_fold((0isize, 0isize), |(low, high), (&axis, &stride)| {
                 let step = isize::try_from(stride)
                     .ok()?
                     .checked_mul(isize::try_from(axis).ok()? - 1)?;
-                last.checked_add(step).filter(|_| step >= 0)
+                Some((
+                    low.checked_add(step.min(0))?,
+                    high.checked_add(step.max(0))?,
+                ))
             })
-            .and_then(|last| {
-                last.checked_add(1)?
-                    .checked_mul(width as isize)?
-                    .checked_add(start)
+            .and_then(|(low, high)| {
+                let first = self.data.addr().checked_add_signed(start)?;
+                first.checked_add_signed(low.checked_mul(width as isize)?)?;
+                first.checked_add_signed(high.checked_add(1)?.checked_mul(width as isize)?)
             })
             .ok_or_else(|| PyValueError::new_err("invalid dlpack strides"))?;
         // SAFETY: `data` is not null, and the exporter's memory spans its byte offset.
@@ -454,7 +457,7 @@ def data(tensor):
 def offset(tensor):
     tensor.offset = 2**63
 def backward(tensor):
-    tensor.strides = (ctypes.c_int64 * 1)(-1)
+    tensor.strides = (ctypes.c_int64 * 1)(-(2**60))
 def overflow(tensor):
     tensor.strides = (ctypes.c_int64 * 1)(2**62)
 
@@ -481,14 +484,15 @@ for exporter, reason in (
 ");
     }
 
-    /// A strided DLPack source is copied in logical element order.
+    /// A strided DLPack source is copied in logical element order, a reversed axis from its end.
     #[test]
     fn copies_strided_dlpack_in_order() {
         run(c"
-source = np.arange(12, dtype=np.float32).reshape(3, 4).T
-host = Tensor.from_dlpack(source)
-assert host.shape == [4, 3]
-np.testing.assert_array_equal(host.numpy(), source)
+values = np.arange(12, dtype=np.float32).reshape(3, 4)
+for source in (values.T, np.flip(values), np.flip(values, 0), values[::-2, 1:], values.T[:, ::-1]):
+    host = Tensor.from_dlpack(source)
+    assert host.shape == list(source.shape)
+    np.testing.assert_array_equal(host.numpy(), source)
 ");
     }
 

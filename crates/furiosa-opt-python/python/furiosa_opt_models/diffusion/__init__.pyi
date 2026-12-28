@@ -30,7 +30,9 @@ class AudioVae(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
-        self, device: engine.Device, latents: engine.Tensor[engine.host.Dram]
+        self: AudioVae[engine.device.Dram],
+        device: engine.Device,
+        latents: engine.Tensor[engine.host.Dram],
     ) -> engine.Tensor[engine.host.Dram]:
         r"""
         Decode FP32 `latents` on `device` into FP32 waveform samples for each audio channel.
@@ -41,7 +43,9 @@ class AudioVae(typing.Generic[_M]):
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def __call__(
-        self, device: engine.Device, latents: engine.Tensor[engine.host.Dram]
+        self: AudioVae[engine.device.Dram],
+        device: engine.Device,
+        latents: engine.Tensor[engine.host.Dram],
     ) -> engine.Tensor[engine.host.Dram]:
         r"""
         Alias for `forward(device, latents)`.
@@ -54,7 +58,9 @@ class Denoiser(typing.Generic[_M]):
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
-    def forward(self, device: engine.Device, step: StepInput) -> StepOutput:
+    def forward(
+        self: Denoiser[engine.device.Dram], device: engine.Device, step: StepInput
+    ) -> StepOutput:
         r"""
         Evaluate one denoising step on `device`, computing every block and retaining no rows.
 
@@ -63,12 +69,14 @@ class Denoiser(typing.Generic[_M]):
             ValueError: The pipeline refuses an operand of `step`, or lies on another device.
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
-    def __call__(self, device: engine.Device, step: StepInput) -> StepOutput:
+    def __call__(
+        self: Denoiser[engine.device.Dram], device: engine.Device, step: StepInput
+    ) -> StepOutput:
         r"""
         Alias for `forward(device, step)`.
         """
     def forward_cached(
-        self,
+        self: Denoiser[engine.device.Dram],
         device: engine.Device,
         step: StepInput,
         decide: collections.abc.Callable[[tuple[float, float] | None], bool],
@@ -86,7 +94,7 @@ class Denoiser(typing.Generic[_M]):
             ValueError: The pipeline refuses an operand of `step`, or lies on another device.
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
-    def reset_cache(self) -> None:
+    def reset_cache(self: Denoiser[engine.device.Dram]) -> None:
         r"""
         Discard the rows `forward_cached` retained, once a running step ends, for a new generation.
 
@@ -242,7 +250,7 @@ class Text(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
-        self, device: engine.Device, tokens: typing.Sequence[builtins.int]
+        self: Text[engine.device.Dram], device: engine.Device, tokens: typing.Sequence[builtins.int]
     ) -> engine.Tensor[engine.host.Dram]:
         r"""
         Encode formatted prompt `tokens` on `device` into BF16 rows before final normalization,
@@ -255,7 +263,7 @@ class Text(typing.Generic[_M]):
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def __call__(
-        self, device: engine.Device, tokens: typing.Sequence[builtins.int]
+        self: Text[engine.device.Dram], device: engine.Device, tokens: typing.Sequence[builtins.int]
     ) -> engine.Tensor[engine.host.Dram]:
         r"""
         Alias for `forward(device, tokens)`.
@@ -295,7 +303,7 @@ class VideoVae(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
-        self,
+        self: VideoVae[engine.device.Dram],
         device: engine.Device,
         latents: engine.Tensor[engine.host.Dram],
         *,
@@ -312,7 +320,7 @@ class VideoVae(typing.Generic[_M]):
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def __call__(
-        self,
+        self: VideoVae[engine.device.Dram],
         device: engine.Device,
         latents: engine.Tensor[engine.host.Dram],
         *,

@@ -199,8 +199,8 @@ impl Tensor {
         ))
     }
 
-    /// Copy any host tensor that exports DLPack (NumPy, PyTorch, JAX); a strided source is
-    /// copied in logical order.
+    /// Copy any host tensor that exports DLPack (NumPy, PyTorch, JAX); a strided source, also one
+    /// that runs backward such as `numpy.flip` gives, is copied in logical order.
     ///
     /// Raises:
     ///     ValueError: The tensor is not on the host or its dtype is unsupported.

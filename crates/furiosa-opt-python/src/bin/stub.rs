@@ -104,7 +104,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 text = patch(
                     text,
                     "\n    def to_device(self, device: Device, out: Tensor[device.Dram] | None = None) -> Tensor[device.Dram] | Submitted:\n",
-                    "\n    @typing.overload\n    def to_device(self, device: Device, out: None = None) -> Tensor[device.Dram]: ...\n    @typing.overload\n    def to_device(self, device: Device, out: Tensor[device.Dram]) -> Submitted:\n",
+                    "\n    @typing.overload\n    def to_device(self: Tensor[host.Storage] | Tensor[host.Dram], device: Device, out: None = None) -> Tensor[device.Dram]: ...\n    @typing.overload\n    def to_device(self: Tensor[host.Storage] | Tensor[host.Dram], device: Device, out: Tensor[device.Dram]) -> Submitted:\n",
                 );
                 for class in ROOTS.iter().chain(&["Adapter", "Diffusion"]) {
                     text = patch(
@@ -117,7 +117,21 @@ fn main() -> pyo3_stub_gen::Result<()> {
                         ),
                     );
                 }
+                for class in ROOTS.iter().chain(&["Adapter", "Diffusion"]) {
+                    text = narrow(text, class, &["to_device"], &["host.Storage", "host.Dram"]);
+                }
+                for (methods, memories) in [
+                    (&["wait", "done"][..], &["host.Dram", "device.Dram"][..]),
+                    (
+                        &["numpy", "__dlpack__", "__dlpack_device__"][..],
+                        &["host.Dram"][..],
+                    ),
+                    (&["__getitem__"][..], &["device.Dram"][..]),
+                ] {
+                    text = narrow(text, "Tensor", methods, memories);
+                }
                 for class in ROOTS {
+                    text = narrow(text, class, &["forward", "__call__"], &["device.Dram"]);
                     let updated = ["_M", "host.Dram", "device.Dram"];
                     for (method, [any, host, device]) in [
                         (
@@ -187,6 +201,11 @@ fn main() -> pyo3_stub_gen::Result<()> {
         }
         if name == "engine.diffusion" {
             for class in ["AudioVae", "Denoiser", "Text", "VideoVae"] {
+                let methods: &[&str] = match class {
+                    "Denoiser" => &["forward", "__call__", "forward_cached", "reset_cache"],
+                    _ => &["forward", "__call__"],
+                };
+                text = narrow(text, class, methods, &["engine.device.Dram"]);
                 text = place_class(text, class);
             }
             text = declare_memory(text, "AudioVae", "engine.device.Dram");
@@ -241,6 +260,20 @@ fn edit_class(text: String, class: &str, edit: impl FnOnce(String) -> String) ->
         .map_or(text.len(), |next| body + next);
     let edited = edit(text[start..end].to_owned());
     [&text[..start], &edited, &text[end..]].concat()
+}
+
+/// `text` whose `methods` of `class` take only a `self` in one of `memories`.
+fn narrow(text: String, class: &str, methods: &[&str], memories: &[&str]) -> String {
+    let owners: Vec<_> = memories
+        .iter()
+        .map(|memory| format!("{class}[{memory}]"))
+        .collect();
+    edit_class(text, class, |body| {
+        methods.iter().fold(body, |body, method| {
+            let anchor = format!("\n    def {method}(self");
+            patch(body, &anchor, &format!("{anchor}: {}", owners.join(" | ")))
+        })
+    })
 }
 
 /// `text` with `class` generic over `_M`, the memory its values lie in.

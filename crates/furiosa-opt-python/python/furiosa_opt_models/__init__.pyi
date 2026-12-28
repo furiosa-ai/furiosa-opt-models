@@ -64,7 +64,9 @@ class Adapter(typing.Generic[_M]):
                 holds a tensor no adapted module reads.
             RuntimeError: The device fails.
         """
-    def to_device(self, device: Device) -> Adapter[device.Dram]:
+    def to_device(
+        self: Adapter[host.Storage] | Adapter[host.Dram], device: Device
+    ) -> Adapter[device.Dram]:
         r"""
         Load this adapter's terms from its checkpoint or host memory into the memory of `device`.
 
@@ -118,7 +120,9 @@ class Audio(typing.Generic[_M]):
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def to_device(self, device: Device) -> Audio[device.Dram]:
+    def to_device(
+        self: Audio[host.Storage] | Audio[host.Dram], device: Device
+    ) -> Audio[device.Dram]:
         r"""
         Load this audio encoder's weights from its checkpoint or host memory into the memory of
         `device`.
@@ -171,7 +175,7 @@ class Audio(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def forward(
-        self, device: Device, inputs: collections.abc.Sequence[encoder.Clip]
+        self: Audio[device.Dram], device: Device, inputs: collections.abc.Sequence[encoder.Clip]
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
         The rows of each clip of `inputs`, `[frames, width]` BF16 in order, returned once the device
@@ -184,7 +188,7 @@ class Audio(typing.Generic[_M]):
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, device: Device, inputs: collections.abc.Sequence[encoder.Clip]
+        self: Audio[device.Dram], device: Device, inputs: collections.abc.Sequence[encoder.Clip]
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
         Alias for `forward(device, inputs)`.
@@ -249,7 +253,9 @@ class CausalLM(typing.Generic[_M]):
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def to_device(self, device: Device) -> CausalLM[device.Dram]:
+    def to_device(
+        self: CausalLM[host.Storage] | CausalLM[host.Dram], device: Device
+    ) -> CausalLM[device.Dram]:
         r"""
         Load this causal language model's weights from its checkpoint or host memory into the memory
         of `device`.
@@ -302,7 +308,10 @@ class CausalLM(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def forward(
-        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
+        self: CausalLM[device.Dram],
+        device: Device,
+        caches: collections.abc.Sequence[decoder.Cache],
+        batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
         Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
@@ -317,7 +326,10 @@ class CausalLM(typing.Generic[_M]):
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
+        self: CausalLM[device.Dram],
+        device: Device,
+        caches: collections.abc.Sequence[decoder.Cache],
+        batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
         Alias for `forward(device, caches, batch)`.
@@ -407,7 +419,9 @@ class Classifier(typing.Generic[_M]):
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def to_device(self, device: Device) -> Classifier[device.Dram]:
+    def to_device(
+        self: Classifier[host.Storage] | Classifier[host.Dram], device: Device
+    ) -> Classifier[device.Dram]:
         r"""
         Load this sequence classifier's weights from its checkpoint or host memory into the memory
         of `device`.
@@ -460,7 +474,10 @@ class Classifier(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def forward(
-        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
+        self: Classifier[device.Dram],
+        device: Device,
+        caches: collections.abc.Sequence[decoder.Cache],
+        batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
         Run `batch` on `caches`, one for each of the limits' `cache` in order, returning
@@ -475,7 +492,10 @@ class Classifier(typing.Generic[_M]):
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
+        self: Classifier[device.Dram],
+        device: Device,
+        caches: collections.abc.Sequence[decoder.Cache],
+        batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
         Alias for `forward(device, caches, batch)`.
@@ -540,7 +560,9 @@ class Decoder(typing.Generic[_M]):
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def to_device(self, device: Device) -> Decoder[device.Dram]:
+    def to_device(
+        self: Decoder[host.Storage] | Decoder[host.Dram], device: Device
+    ) -> Decoder[device.Dram]:
         r"""
         Load this decoder's weights from its checkpoint or host memory into the memory of `device`.
 
@@ -592,7 +614,10 @@ class Decoder(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def forward(
-        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
+        self: Decoder[device.Dram],
+        device: Device,
+        caches: collections.abc.Sequence[decoder.Cache],
+        batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
         Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
@@ -607,7 +632,10 @@ class Decoder(typing.Generic[_M]):
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, device: Device, caches: collections.abc.Sequence[decoder.Cache], batch: decoder.Batch
+        self: Decoder[device.Dram],
+        device: Device,
+        caches: collections.abc.Sequence[decoder.Cache],
+        batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
         Alias for `forward(device, caches, batch)`.
@@ -728,7 +756,9 @@ class Diffusion(typing.Generic[_M]):
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def to_device(self, device: Device) -> Diffusion[device.Dram]:
+    def to_device(
+        self: Diffusion[host.Storage] | Diffusion[host.Dram], device: Device
+    ) -> Diffusion[device.Dram]:
         r"""
         Load this diffusion pipeline's weights from its checkpoint or host memory into the memory of
         `device`.
@@ -1028,13 +1058,13 @@ class Tensor(typing.Generic[_M]):
     @staticmethod
     def from_dlpack(value: object) -> Tensor[host.Dram]:
         r"""
-        Copy any host tensor that exports DLPack (NumPy, PyTorch, JAX); a strided source is
-        copied in logical order.
+        Copy any host tensor that exports DLPack (NumPy, PyTorch, JAX); a strided source, also one
+        that runs backward such as `numpy.flip` gives, is copied in logical order.
 
         Raises:
             ValueError: The tensor is not on the host or its dtype is unsupported.
         """
-    def __dlpack_device__(self) -> tuple[builtins.int, builtins.int]:
+    def __dlpack_device__(self: Tensor[host.Dram]) -> tuple[builtins.int, builtins.int]:
         r"""
         The DLPack device of the values: `(1, 0)`, the host's memory.
 
@@ -1042,7 +1072,7 @@ class Tensor(typing.Generic[_M]):
             TypeError: This tensor is not in `host.Dram`.
         """
     def __dlpack__(
-        self,
+        self: Tensor[host.Dram],
         *,
         stream: object | None = None,
         max_version: tuple[builtins.int, builtins.int] | None = None,
@@ -1099,14 +1129,14 @@ class Tensor(typing.Generic[_M]):
             TypeError: This tensor is not in `host.Dram`.
             ValueError: `len(bytes)` differs from the tensor size.
         """
-    def numpy(self) -> numpy.typing.NDArray[numpy.generic]:
+    def numpy(self: Tensor[host.Dram]) -> numpy.typing.NDArray[numpy.generic]:
         r"""
         Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
 
         Raises:
             TypeError: This tensor is not in `host.Dram`.
         """
-    def wait(self) -> None:
+    def wait(self: Tensor[host.Dram] | Tensor[device.Dram]) -> None:
         r"""
         Wait, without copying the tensor, for the calls and copies submitted before this one that
         write a device tensor, or for the copies that read or write a host tensor.
@@ -1115,7 +1145,7 @@ class Tensor(typing.Generic[_M]):
             TypeError: This tensor is in `host.Storage`.
             RuntimeError: One of them failed.
         """
-    def done(self) -> builtins.bool:
+    def done(self: Tensor[host.Dram] | Tensor[device.Dram]) -> builtins.bool:
         r"""
         Whether the calls and copies that `wait` waits for ended, without waiting for them.
 
@@ -1148,9 +1178,13 @@ class Tensor(typing.Generic[_M]):
             RuntimeError: The transfer fails, or a call that writes a device tensor failed.
         """
     @typing.overload
-    def to_device(self, device: Device, out: None = None) -> Tensor[device.Dram]: ...
+    def to_device(
+        self: Tensor[host.Storage] | Tensor[host.Dram], device: Device, out: None = None
+    ) -> Tensor[device.Dram]: ...
     @typing.overload
-    def to_device(self, device: Device, out: Tensor[device.Dram]) -> Submitted:
+    def to_device(
+        self: Tensor[host.Storage] | Tensor[host.Dram], device: Device, out: Tensor[device.Dram]
+    ) -> Submitted:
         r"""
         Copy to the memory of `device`, replicated on each chip: allocate and return a new
         `Tensor[device.Dram]` when `out` is `None`, or return a `Submitted` handle once submitted
@@ -1163,7 +1197,7 @@ class Tensor(typing.Generic[_M]):
             OSError: Reading a stored tensor fails.
             RuntimeError: The transfer fails.
         """
-    def __getitem__(self, rows: slice, /) -> Tensor[device.Dram]:
+    def __getitem__(self: Tensor[device.Dram], rows: slice, /) -> Tensor[device.Dram]:
         r"""
         The rows `start:stop` of a device tensor's leading axis, sharing storage.
 
@@ -1215,7 +1249,9 @@ class Vision(typing.Generic[_M]):
             ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
-    def to_device(self, device: Device) -> Vision[device.Dram]:
+    def to_device(
+        self: Vision[host.Storage] | Vision[host.Dram], device: Device
+    ) -> Vision[device.Dram]:
         r"""
         Load this vision encoder's weights from its checkpoint or host memory into the memory of
         `device`.
@@ -1268,7 +1304,7 @@ class Vision(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def forward(
-        self, device: Device, inputs: collections.abc.Sequence[encoder.Image]
+        self: Vision[device.Dram], device: Device, inputs: collections.abc.Sequence[encoder.Image]
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
         The rows of each image of `inputs`, `[patches, width]` BF16 in order, returned once the
@@ -1281,7 +1317,7 @@ class Vision(typing.Generic[_M]):
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self, device: Device, inputs: collections.abc.Sequence[encoder.Image]
+        self: Vision[device.Dram], device: Device, inputs: collections.abc.Sequence[encoder.Image]
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
         Alias for `forward(device, inputs)`.
