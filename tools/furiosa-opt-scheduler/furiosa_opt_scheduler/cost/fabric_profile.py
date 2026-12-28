@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from functools import lru_cache
 
 from ..ir import work
 from ..ir.work import Engine, HbmDirection
@@ -31,7 +30,6 @@ class Banks:
     address: int = 0
     spacing: int = 1
 
-    @lru_cache(maxsize=8192)
     def stall(self, length: int, start: int = 0, offset: int = 0) -> int:
         slot: int = offset
         access: int = 0
