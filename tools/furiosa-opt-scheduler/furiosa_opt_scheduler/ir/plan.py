@@ -52,6 +52,7 @@ class Method(StrEnum):
 
 
 class Collective(StrEnum):
+    ALL_TO_ALL = "AllToAll"
     ALL_REDUCE = "AllReduce"
     REDUCE_SCATTER = "ReduceScatter"
     ALL_GATHER = "AllGather"

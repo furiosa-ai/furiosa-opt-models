@@ -7,7 +7,7 @@ from math import prod
 
 from ...cost.transfer_synth import Boundary
 from ...ir import work
-from ...ir.plan import Decided, Kind, Method, Op, PlanError, Undecided
+from ...ir.plan import Collective, Decided, Kind, Method, Op, PlanError, Undecided
 from ...ir.work import MemorySpace as Mem
 from .contraction import Contraction
 from .fold import exchange
@@ -66,7 +66,9 @@ class Choices:
         op = self.op
         machine = self.limits.machine
         out = outputs[0]
-        if op.collective:
+        if op.collective and out.memory != Mem.HBM:
+            if op.collective == Collective.ALL_TO_ALL:
+                return
             yield from exchange(op, out, machine)
             return
 
@@ -128,6 +130,12 @@ class Choices:
                         yield Method.TDMA, (load(hbm, write, dm),), {}
                 return
             for method, items in routes(src, out).items():
+                if op.collective and not (
+                    len(items) == 1
+                    and isinstance(items[0], work.Link)
+                    and items[0].kind.value == op.collective.value
+                ):
+                    continue
                 if (
                     method == Method.IDENTITY
                     or src.memory == Mem.DM
