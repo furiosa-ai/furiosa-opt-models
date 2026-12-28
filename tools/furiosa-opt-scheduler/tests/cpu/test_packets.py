@@ -8,6 +8,7 @@ from furiosa_opt_scheduler.ir.visa.schema import RawTensorOp
 from furiosa_opt_scheduler.ir.visa.tu import Registers, lower_tu
 from furiosa_opt_scheduler.ir.work import Allocation, ComputeUnit, MemorySpace, Ve
 from furiosa_opt_scheduler.machine import Machine, MemoryContention
+from furiosa_opt_scheduler.search.space.packets import runs
 
 PRICE = Pricing(Machine(), MemoryContention.UNCONTENDED)
 MAIN, SUB = ComputeUnit.MAIN, ComputeUnit.SUB
@@ -82,6 +83,11 @@ def test_vector_clock() -> None:
     chip = PRICE.machine.chip
     service = 8192 / chip.cluster.pe.tu.ve.sfu_ops_per_cycle / (1 - chip.clock_tolerance)
     assert PRICE.ve(item).upper.microseconds == pytest.approx(0.22 + service / 1000)
+
+
+def test_run_domain() -> None:
+    assert set(runs(168)) == {1, 2, 3, 4, 7, 8}
+    assert set(runs(9)) == {1, 3}
 
 
 def test_interleaved_fetch() -> None:

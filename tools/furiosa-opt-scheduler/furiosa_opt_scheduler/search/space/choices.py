@@ -12,6 +12,7 @@ from ...ir.work import MemorySpace as Mem
 from .contraction import Contraction
 from .fold import exchange
 from .legality import Limits, Placement
+from .packets import orders
 from .resources import Candidate, Resources, Service
 
 __all__ = ["Choices"]
@@ -40,17 +41,24 @@ class Choices:
                     else p.slices * p.per_slice
                     for p in (inputs if op.kind == Kind.VIEW else row)
                 )
-                resources = Resources.measure(items, self.limits.machine, peak)
-                commands = tuple(Service.of(item, self.limits.machine) for item in items)
-                for seq in op.priorities(self.order):
-                    fixed = Op[Decided].model_validate(
-                        op.model_dump() | {"method": method, "sequence": seq, "routes": routes}
-                    )
-                    candidate = Candidate(fixed, inputs, outputs, items, resources, commands)
-                    yield candidate
-                    double = op.kind == Kind.TRANSFER and op.shifts == (0,)
-                    if storage and not op.sequence and double:
-                        yield replace(candidate, op=fixed.model_copy(update={"buffers": 2}))
+                for order, issued in orders(op, inputs, outputs, items, self.limits.machine.chip):
+                    resources = Resources.measure(issued, self.limits.machine, peak)
+                    commands = tuple(Service.of(item, self.limits.machine) for item in issued)
+                    for seq in op.priorities(self.order):
+                        fixed = Op[Decided].model_validate(
+                            op.model_dump()
+                            | {
+                                "method": method,
+                                "sequence": seq,
+                                "routes": routes,
+                                "packets": order,
+                            }
+                        )
+                        candidate = Candidate(fixed, inputs, outputs, issued, resources, commands)
+                        yield candidate
+                        double = op.kind == Kind.TRANSFER and op.shifts == (0,)
+                        if storage and not op.sequence and double:
+                            yield replace(candidate, op=fixed.model_copy(update={"buffers": 2}))
 
     def methods(
         self, inputs: tuple[Placement, ...], outputs: tuple[Placement, ...]

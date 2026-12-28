@@ -129,6 +129,7 @@ class Certificate(StrictModel):
                         o.model_copy(
                             update={
                                 "method": None,
+                                "packets": None,
                                 "sequence": s.sequence,
                                 "routes": {},
                                 "port_partitions": {},

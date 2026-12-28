@@ -145,6 +145,7 @@ class Tensor(StrictModel, Generic[State]):
 
 class Op(Pricing, Generic[State]):
     id: Name
+    packets: Literal["Sequential", "OwnerInnermost", 1, 2, 3, 4, 7, 8] | None = None
     fused: tuple[Name, ...] = ()
     kind: Kind
     monoid: Monoid | None = None
