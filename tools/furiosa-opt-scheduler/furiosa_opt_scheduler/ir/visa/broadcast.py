@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
 from pydantic import Field
 
-from ..mapping import Mapping, Padding, Pair
+from ..mapping import At, Broadcast, Mapping, Modulo, Padding, Pair, Resize, Shift, Stride, Symbol
 from ..schema import InputModel
 from .ve import RawVauArgs
 
@@ -153,8 +153,9 @@ class Placement:
                     stride = b.allocated()
                     right = positions(b)
                     return [i * stride + j for i in positions(a) for j in right]
-                case _:
+                case At() | Broadcast() | Modulo() | Resize() | Shift() | Stride() | Symbol():
                     return range(node.active_size())
+            assert_never(node)
 
         # Occupancy counts full PE equivalents; exclusion needs the actual padded addresses.
         mask = 0

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
 from pydantic import AliasChoices, Field, NonNegativeInt, PositiveInt
 
-from ..mapping import Pair, Symbol
+from ..mapping import At, Broadcast, Pair, Shift, Symbol, UnaryMapping
 from ..schema import InputModel, StrictModel
 
 if TYPE_CHECKING:
@@ -51,8 +51,9 @@ class Layout:
                 return cls(stride, outer.allocated())
             case Symbol(size=n):
                 return cls(stride, n)
-            case _:
+            case At() | Broadcast() | Shift() | UnaryMapping() | None:
                 return cls(stride)
+        assert_never(mapping)
 
 
 @dataclass(frozen=True, slots=True)

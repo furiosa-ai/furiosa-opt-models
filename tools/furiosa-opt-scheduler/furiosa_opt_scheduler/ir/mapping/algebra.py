@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping as PyMapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
 if TYPE_CHECKING:
     from .nodes import Mapping, MappingNode
@@ -54,7 +54,7 @@ def allocated(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> in
 
 def logical(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> int:
     """Evaluates unpadded logical element count, recombining `(X / n, X % n)`."""
-    from .nodes import Broadcast, Modulo, Padding, Pair, Resize, Shift, Stride, Symbol
+    from .nodes import At, Broadcast, Modulo, Padding, Pair, Resize, Shift, Stride, Symbol
 
     match node:
         case Symbol(symbol=sym, size=sz):
@@ -101,8 +101,10 @@ def logical(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> int:
                     else f.logical(sizes)
                 )
             return total
-        case _:
+        case At():
             return 1
+        case _:
+            raise TypeError(f"unsupported mapping node: {type(node).__name__}")
 
 
 def trips(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> int:
@@ -162,7 +164,7 @@ def rescale(node: MappingNode, axis: str, old: int, new: int) -> Mapping:
 def contiguous_run(src: Mapping, dst: Mapping | None = None) -> int:
     """Returns innermost contiguous element count of `src` within `dst`'s linear layout."""
     from .factors import factor_to_mapping, to_factors
-    from .nodes import Modulo, Padding, Pair, Resize, Shift, Stride, Symbol
+    from .nodes import At, Broadcast, Modulo, Padding, Pair, Resize, Shift, Stride, Symbol
 
     def flatten(node: Mapping) -> list[Mapping]:
         if isinstance(node, Pair):
@@ -190,8 +192,9 @@ def contiguous_run(src: Mapping, dst: Mapping | None = None) -> int:
             case Resize(inner=inner, resize=n):
                 r = radix(inner)
                 return (r[0], r[1], n) if r is not None else None
-            case _:
+            case At() | Broadcast() | Pair():
                 return None
+        assert_never(node)
 
     def normalize(node: Mapping) -> list[tuple[Mapping, tuple[str, int, int] | None]]:
         out: list[tuple[Mapping, tuple[str, int, int] | None]] = []
