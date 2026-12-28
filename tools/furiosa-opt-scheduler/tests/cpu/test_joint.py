@@ -118,6 +118,18 @@ def test_delayed_consumer() -> None:
     assert result and result.lower_ps == (2800 + 3600) // 2 + 500
 
 
+def test_store_contention() -> None:
+    tasks = [
+        Task("body", [Alternative(1000, 1, {})], {}),
+        Task("a", [Alternative(0, 2, {}, after=400)], {}, tail=("body",)),
+        Task("b", [Alternative(0, 2, {}, after=600)], {}, tail=("body",)),
+    ]
+    joint = Joint(tasks, (), launch=Launch(3))
+    result = joint.solve()
+    assert result and result.lower_ps == 4000
+    assert joint.solve(4000) is None
+
+
 def test_alternate_clock() -> None:
     """A rejected issue order leaves the reverse order of the same binding feasible."""
     tasks = [Task(n, [Alternative(500, 1, {})], {}) for n in ("a", "b")]

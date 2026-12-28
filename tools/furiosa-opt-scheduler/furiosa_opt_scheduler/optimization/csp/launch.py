@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import reduce
+from operator import and_
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from ortools.sat.python import cp_model as cp
@@ -31,7 +33,9 @@ class Launch(NamedTuple):
         for index in range(2):
             finish = model.new_int_var(0, ceiling, "finish")
             endpoints.append(finish)
-            ends: dict[str, cp.LinearExpr] = {}
+            ends: dict[str, cp.IntVar] = {}
+            stores: dict[int, list[cp.IntVar]] = {}
+            lengths: dict[int, list[cp.LinearExpr | int]] = {}
             period = joint.ii * TICK
             trips = self.trips * self.outer
             for task in joint.tasks:
@@ -55,10 +59,25 @@ class Launch(NamedTuple):
                         )
                 for src in task.tail:
                     model.add(end >= ends[src] + length)
+                if task.name not in joint.starts:
+                    mask = reduce(and_, (a.locks for a, _ in row))
+                    if mask:
+                        ready = model.new_int_var(0, ceiling, "ready")
+                        model.add_max_equality(ready, [ends[src] for src in task.tail])
+                        stores.setdefault(mask, []).append(ready)
+                        lengths.setdefault(mask, []).append(length)
                 one = before + end + (self.trips - 1) * period
                 enforce_if(model.add(finish >= one * self.outer), drain)
                 full = before + end + (trips - 1) * period
                 enforce_if(model.add(finish >= full), drain.negated())
+            for mask, releases in stores.items():
+                if len(releases) > 1:
+                    first = model.new_int_var(0, ceiling, "first")
+                    model.add_min_equality(first, releases)
+                    last = before + first + sum(lengths[mask])
+                    one = last + (self.trips - 1) * period
+                    enforce_if(model.add(finish >= one * self.outer), drain)
+                    enforce_if(model.add(finish >= last + (trips - 1) * period), drain.negated())
             for group in joint.locks:
                 load = sum(
                     (a.endpoints[index] if a.endpoints else a.ps) * pick

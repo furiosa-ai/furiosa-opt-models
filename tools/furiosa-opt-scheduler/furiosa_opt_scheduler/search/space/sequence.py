@@ -101,7 +101,9 @@ class Frontier:
                 options.append(
                     Alternative(
                         sum(s.ps for s in row.commands) if edge else 0,
-                        reduce(or_, (s.locks for s in row.commands), 0) if edge else 0,
+                        reduce(or_, (s.locks for s in row.commands), 0)
+                        if edge or (op.phase == "after" and len(row.commands) == 1)
+                        else 0,
                         indices,
                         sizes,
                         fixed,
