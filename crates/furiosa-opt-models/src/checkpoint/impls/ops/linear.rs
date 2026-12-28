@@ -376,29 +376,6 @@ leaves! {
     { weight: T, bias: B; shape: PhantomData }
 }
 
-fn tiled_blocks_reader<I: AxisName, O: AxisName>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<f8e4m3, m![O, I / 16]>, Error> {
-    let (name, tensor) = loader.tensor()?;
-    let invalid = |reason| Error::InvalidData {
-        name: name.clone(),
-        reason,
-    };
-    if tensor.dtype() != Dtype::F8E4M3 || tensor.shape() != [O::SIZE, I::SIZE / 16] {
-        return Err(invalid(format!(
-            "expected F8_E4M3 [{}, {}]",
-            O::SIZE,
-            I::SIZE / 16
-        )));
-    }
-    if tensor.data().iter().any(|&v| v & 0x7f == 0x7f || v > 0x80) {
-        return Err(invalid(
-            "block scales must be finite and nonnegative".into(),
-        ));
-    }
-    Ok(ready_bytes(name, tensor.data().to_vec()))
-}
-
 // nvfp4::tiled::Scales
 
 fn tiled_scale_reader(loader: &mut Loader<'_>) -> Result<HostReader<f32, m![1 # 8]>, Error> {
@@ -446,7 +423,7 @@ where
                 load_host(l, quant::nvfp4_code_reader::<Chip, I, O>)
             }))?;
             let weight_scale = children.ask(l.field("weight_scale", "weight_scale", |l| {
-                load_host(l, tiled_blocks_reader::<I, O>)
+                load_host(l, quant::nvfp4_scale_reader::<I, O>)
             }))?;
             let contract = children.ask(l.field("contract", "", Scales::<X>::load))?;
             let ((weight, weight_scale), contract) =
