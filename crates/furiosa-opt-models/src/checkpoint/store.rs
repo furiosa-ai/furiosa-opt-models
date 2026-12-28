@@ -205,7 +205,7 @@ fn shards(root: &Path, place: &Path) -> Result<BTreeSet<PathBuf>, Error> {
             }
             let shard = place.join(file).canonicalize()?;
             let inside = |folder: &PathBuf| shard.starts_with(folder);
-            match inside(&root) || blobs.as_ref().is_some_and(inside) {
+            match inside(&root) || blobs.iter().any(inside) {
                 true => Ok(shard),
                 false => Err(outside()),
             }
@@ -213,14 +213,16 @@ fn shards(root: &Path, place: &Path) -> Result<BTreeSet<PathBuf>, Error> {
         .collect()
 }
 
-/// Where the Hugging Face cache keeps the files that the snapshot `root` links to: `blobs`, beside
-/// its `snapshots/<revision>`.
-fn blobs(root: &Path) -> Option<PathBuf> {
-    let snapshots = root.parent()?;
-    match snapshots.file_name()? == "snapshots" {
-        true => snapshots.with_file_name("blobs").canonicalize().ok(),
-        false => None,
-    }
+/// Where the Hugging Face cache keeps the files that the snapshot `root` links to: the `blobs` of its
+/// repository, `<cache>/<repository>/snapshots/<revision>`, and those the cache's repositories share.
+fn blobs(root: &Path) -> Vec<PathBuf> {
+    let snapshots = root.parent();
+    let Some(snapshots) = snapshots.filter(|folder| folder.ends_with("snapshots")) else {
+        return Vec::new();
+    };
+    (snapshots.ancestors().skip(1).take(2))
+        .filter_map(|folder| folder.join("blobs").canonicalize().ok())
+        .collect()
 }
 
 /// The tensors of the safetensors file at `path` by name, their bytes mapped.
@@ -355,7 +357,7 @@ mod tests {
     }
 
     /// An index names files inside its checkpoint, or that a Hugging Face snapshot links to in its
-    /// own repository; a path or a link that leaves them is refused.
+    /// repository's or its cache's blobs; a path or a link that leaves them is refused.
     #[test]
     fn refuses_a_shard_outside_the_checkpoint() -> Result<(), Error> {
         let folder = tempfile::tempdir()?;
@@ -369,11 +371,18 @@ mod tests {
         write(&repository, "blobs/1", weights())?;
         write(&root, "part/inside.safetensors", weights())?;
         std::os::unix::fs::symlink("../../blobs/1", root.join("blob.safetensors"))?;
+        write(folder.path(), "blobs/ab/2", weights())?;
+        std::os::unix::fs::symlink("../../blobs/ab/2", repository.join("blobs/2"))?;
+        std::os::unix::fs::symlink("../../blobs/2", root.join("shared.safetensors"))?;
         std::os::unix::fs::symlink(
             folder.path().join("outside.safetensors"),
             root.join("link.safetensors"),
         )?;
-        for file in ["part/inside.safetensors", "blob.safetensors"] {
+        for file in [
+            "part/inside.safetensors",
+            "blob.safetensors",
+            "shared.safetensors",
+        ] {
             index(file)?;
             assert!(tensors(&root)?.keys().eq(["w"]), "{file}");
         }
