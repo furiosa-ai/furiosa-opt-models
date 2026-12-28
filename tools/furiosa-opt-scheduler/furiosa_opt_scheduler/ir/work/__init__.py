@@ -111,6 +111,7 @@ class Ve:
     packets: int | None = None
     route_first: bool = True
     dwell: int = 1
+    owners: int = 1
 
     def allocate(self, sizes: Iterable[int]) -> Ve:
         registers: list[range] = []

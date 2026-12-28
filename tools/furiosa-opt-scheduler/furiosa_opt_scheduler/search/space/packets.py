@@ -3,10 +3,37 @@ from dataclasses import replace
 
 from ...ir import work
 from ...ir.plan import Kind, Op, Undecided
+from ...ir.work import MemorySpace as Mem
 from ...machine import Chip
 from .legality import Placement
 
-__all__ = ["orders", "runs"]
+__all__ = ["orders", "runs", "vector"]
+
+
+def vector(
+    op: Op[Undecided],
+    inputs: tuple[Placement, ...],
+    out: Placement,
+    unit: work.ComputeUnit,
+    count: int,
+    slices: int,
+) -> work.Ve:
+    owners = max(p.owners(op.reduce_axes) for p in inputs) if op.reduce_axes else 1
+    return work.Ve(
+        op.id,
+        count,
+        sum(p.memory == Mem.VRF for p in inputs),
+        unit,
+        dtype=op.dtype,
+        slice_ops=(count + slices - 1) // slices,
+        reduce_stages=len(op.reduce_axes),
+        inter_slice=owners > 1,
+        linear_stages=op.linear,
+        sfu_ops=op.sfu,
+        fetch_bytes=max((p.per_slice for p in inputs if p.dm), default=0),
+        commit_bytes=out.per_slice if out.memory != Mem.HBM else out.volume // slices,
+        owners=owners,
+    ).allocate(p.per_slice for p in inputs if p.memory == Mem.VRF)
 
 
 def runs(packets: int) -> Iterator[int]:
@@ -25,10 +52,10 @@ def orders(
             yield None, items
         return
     body = items[-1]
-    src, dst = inputs[0], outputs[0]
+    dst = outputs[0]
     width = chip.cluster.pe.tu.ve.ways
     if body.unit == work.ComputeUnit.MAIN and body.inter_slice and body.route_first:
-        owners = src.owners(op.reduce_axes)
+        owners = body.owners
         if (
             owners > 1
             and dst.space.slice.axes()

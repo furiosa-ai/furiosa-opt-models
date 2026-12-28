@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from itertools import product
 from math import gcd, prod
@@ -26,9 +26,13 @@ class Placement:
     def slices(self) -> int:
         return prod(level.allocated(self.tensor.axes) for level in self.space.levels[1:3])
 
-    def owners(self, axes: tuple[str, ...]) -> int:
-        factors = mp.to_factors(self.space.slice, self.tensor.axes) or ()
-        return prod(f.extent for f in factors if f.axis in axes)
+    def owners(self, axes: Collection[str], level: mp.Mapping | None = None) -> int:
+        factors = mp.to_factors(level or self.space.slice, self.tensor.axes) or ()
+        return prod(f.extent for f in factors if f.kind == mp.FactorKind.AXIS and f.axis in axes)
+
+    @property
+    def workers(self) -> int:
+        return prod(self.owners(self.tensor.axes, m) for m in self.space.levels[1:3])
 
     @property
     def per_slice(self) -> int:
@@ -42,8 +46,7 @@ class Placement:
 
     @property
     def volume(self) -> int:
-        chip = self.space.chip
-        return self.tensor.volume // (chip.allocated(self.tensor.axes) if chip.axes() else 1)
+        return self.tensor.volume // self.owners(self.tensor.axes, self.space.chip)
 
     def contains(self, child: Placement, offsets: dict[str, int]) -> bool:
         if self.memory != MemorySpace.DM or child.memory != MemorySpace.DM:

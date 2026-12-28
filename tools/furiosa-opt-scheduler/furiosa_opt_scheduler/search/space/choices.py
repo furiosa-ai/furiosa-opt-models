@@ -13,7 +13,7 @@ from ...ir.work import MemorySpace as Mem
 from .contraction import Contraction
 from .fold import exchange
 from .legality import Limits, Placement
-from .packets import orders
+from .packets import orders, vector
 from .projection import operand
 from .resources import Candidate, Resources, Service
 
@@ -166,18 +166,20 @@ class Choices:
                 return
             ports[p.tensor.id] = target
             offers.append(routes(p, target))
-        if op.kind == Kind.REDUCE and not self.limits.reduces(
-            ports[op.inputs[0]], out, op.reduce_axes, op.local
+        consumers = tuple(ports[n] for n in op.inputs)
+        if op.kind == Kind.REDUCE and any(
+            not self.limits.reduces(p, out, op.reduce_axes, op.local)
+            for p in consumers
+            if not p.tensor.axes.keys().isdisjoint(op.reduce_axes)
         ):
             return
         chips = max(p.tensor.volume // p.volume for p in ports.values())
         count = (
             out.tensor.elements if op.kind in (Kind.GATHER, Kind.ROUTE) else prod(sizes.values())
         ) // chips
-        slices = max(p.slices for p in (*inputs, *outputs))
+        slices = max(p.workers for p in ports.values())
         if slices == 1 and all(p.memory == Mem.HBM for p in (*inputs, *outputs)):
             slices = machine.chip.slices
-        inter = any(p.space.slice.axes().intersection(op.reduce_axes) for p in inputs)
         for edges in product(*(offer.items() for offer in offers)):
             before = tuple(load(p, False, out) for p in inputs if p.memory == Mem.HBM)
             turns = tuple(item for _, items in edges for item in items)
@@ -237,22 +239,7 @@ class Choices:
                     ):
                         if any(p.memory == Mem.TRF for p in (*inputs, *outputs)):
                             continue
-                        body = work.Ve(
-                            op.id,
-                            count,
-                            sum(p.memory == Mem.VRF for p in inputs),
-                            unit,
-                            dtype=op.dtype,
-                            slice_ops=(count + slices - 1) // slices,
-                            reduce_stages=len(op.reduce_axes),
-                            inter_slice=inter,
-                            linear_stages=op.linear,
-                            sfu_ops=op.sfu,
-                            fetch_bytes=max((p.per_slice for p in inputs if p.dm), default=0),
-                            commit_bytes=out.per_slice
-                            if out.memory != Mem.HBM
-                            else out.volume // slices,
-                        ).allocate(p.per_slice for p in inputs if p.memory == Mem.VRF)
+                        body = vector(op, consumers, out, unit, count, slices)
                 yield (
                     method,
                     (*prefix, body, *after),
