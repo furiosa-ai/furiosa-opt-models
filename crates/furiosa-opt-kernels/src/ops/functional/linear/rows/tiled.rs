@@ -332,38 +332,16 @@ where
     Contract: FnMut(&mut Device, &Register<I, O, R, Chips>, &mut Result<D, I, O, R, Chips, RE>),
     Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
 {
-    let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
-        Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, landed.view())
-    };
-    let last = Blocks::SIZE - 1;
-    // Two results, so that a block contracts while the block before it is stored.
-    let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-    let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-    let register = fill(device, &first);
-    contract(device, &register, &mut kept);
-    pending.store(device, store);
-    rows.to_dm(device, 2.min(last), &mut first);
-    for pair in 0..last / 2 {
-        let block = 2 * pair + 1;
-        let next = fill(device, &second);
-        contract(device, &next, &mut held);
-        rows.to_dm(device, (block + 2).min(last), &mut second);
-        store(device, &kept, place(block - 1));
-        let register = fill(device, &first);
-        contract(device, &register, &mut kept);
-        rows.to_dm(device, (block + 3).min(last), &mut first);
-        store(device, &held, place(block));
-    }
-    if const { Blocks::SIZE % 2 == 0 } {
-        let register = fill(device, &second);
-        contract(device, &register, &mut held);
-        store(device, &kept, place(last - 1));
-        next(device, 0, &mut first);
-        next(device, 1, &mut second);
-        ((first, second), (held, place(last)))
-    } else {
-        next(device, 0, &mut first);
-        next(device, 1, &mut second);
-        ((first, second), (kept, place(last)))
-    }
+    let mut last: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+    super::live::trips_into::<Blocks, _, _, _, _, _, _, _, _, _, _, _, _, _>(
+        device,
+        (rows, &place, PhantomData),
+        (&mut first, &mut second),
+        &mut last,
+        pending,
+        next,
+        contract,
+        store,
+    );
+    ((first, second), (last, place(Blocks::SIZE - 1)))
 }

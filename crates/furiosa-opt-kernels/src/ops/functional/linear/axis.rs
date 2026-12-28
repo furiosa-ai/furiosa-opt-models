@@ -110,9 +110,21 @@ impl<'a, A: AxisName, D: Float, X: M, C: M, SrcS: ConstMapping, DstS: ConstMappi
     }
 }
 
-impl<'a, 'b, A: AxisName, X: M, SrcC: ConstMapping, DstC: ConstMapping, S: M, E: M + 'static>
-    Module<(&'a Dm<f32, X, SrcC, S, E>, &'b Dm<f32, X, SrcC, S, E>)>
-    for Sum<A, Dm<f32, X, DstC, S, E>, Direct<Main>>
+impl<
+    'a,
+    'b,
+    const T: Tu,
+    Unit,
+    A: AxisName,
+    X: M,
+    SrcC: ConstMapping,
+    DstC: ConstMapping,
+    S: M,
+    E: M + 'static,
+> Module<(&'a Dm<f32, X, SrcC, S, E>, &'b Dm<f32, X, SrcC, S, E>)>
+    for Sum<A, Dm<f32, X, DstC, S, E>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Dm<f32, X, DstC, S, E>;
 
@@ -121,28 +133,29 @@ impl<'a, 'b, A: AxisName, X: M, SrcC: ConstMapping, DstC: ConstMapping, S: M, E:
         device: &mut Device,
         (lhs, rhs): (&'a Dm<f32, X, SrcC, S, E>, &'b Dm<f32, X, SrcC, S, E>),
     ) -> Self::Output {
-        binary_reduce::<{ Monoid::Sum }, { Tu::Main }, Main, A, _, _, _, _, _>(device, lhs, rhs)
+        binary_reduce::<{ Monoid::Sum }, T, Unit, A, _, _, _, _, _>(device, lhs, rhs)
     }
 }
 
-impl<'a, 'b, A: AxisName, X: M, SrcC: ConstMapping, DstC: ConstMapping, S: M, E: M + 'static>
-    Module<(&'a Dm<f32, X, SrcC, S, E>, &'b Dm<f32, X, SrcC, S, E>)>
-    for Sum<A, Dm<f32, X, DstC, S, E>, Direct<Sub>>
-{
-    type Output = Dm<f32, X, DstC, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (&'a Dm<f32, X, SrcC, S, E>, &'b Dm<f32, X, SrcC, S, E>),
-    ) -> Self::Output {
-        binary_reduce::<{ Monoid::Sum }, { Tu::Sub }, Sub, A, _, _, _, _, _>(device, lhs, rhs)
-    }
-}
-
-impl<'a, 'b, A: AxisName, X: M, SrcC: ConstMapping, DstC: ConstMapping, S: M, E: M + 'static>
-    Module<(&'a Dm<bf16, X, SrcC, S, E>, &'b Dm<bf16, X, SrcC, S, E>)>
-    for Sum<A, Dm<bf16, X, DstC, S, E>, Direct<Main>>
+impl<
+    'a,
+    'b,
+    const T: Tu,
+    Unit,
+    A: AxisName,
+    X: M,
+    SrcC: ConstMapping,
+    DstC: ConstMapping,
+    S: M,
+    E: M + 'static,
+> Module<(&'a Dm<bf16, X, SrcC, S, E>, &'b Dm<bf16, X, SrcC, S, E>)>
+    for Sum<A, Dm<bf16, X, DstC, S, E>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
+    Target<Add, Dm<bf16, X, SrcC, S, E>, Direct<Unit>>: Module<
+            (&'a Dm<bf16, X, SrcC, S, E>, &'b Dm<bf16, X, SrcC, S, E>),
+            Output = Dm<bf16, X, SrcC, S, E>,
+        >,
 {
     type Output = Dm<bf16, X, DstC, S, E>;
 
@@ -158,34 +171,7 @@ impl<'a, 'b, A: AxisName, X: M, SrcC: ConstMapping, DstC: ConstMapping, S: M, E:
             );
         }
         let sum = Module::forward(
-            &Target::<Add, Dm<bf16, X, SrcC, S, E>, Direct<Main>>::new(Add),
-            device,
-            (lhs, rhs),
-        );
-        // SAFETY: validated SrcC -> DstC preserves physical cluster count.
-        unsafe { sum.reshape() }
-    }
-}
-
-impl<'a, 'b, A: AxisName, X: M, SrcC: ConstMapping, DstC: ConstMapping, S: M, E: M + 'static>
-    Module<(&'a Dm<bf16, X, SrcC, S, E>, &'b Dm<bf16, X, SrcC, S, E>)>
-    for Sum<A, Dm<bf16, X, DstC, S, E>, Direct<Sub>>
-{
-    type Output = Dm<bf16, X, DstC, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (&'a Dm<bf16, X, SrcC, S, E>, &'b Dm<bf16, X, SrcC, S, E>),
-    ) -> Self::Output {
-        const {
-            assert!(
-                SrcC::MAP.reduces_only_axis(DstC::MAP, type_name::<A>()),
-                "binary cluster Sum must reduce only the named axis A"
-            );
-        }
-        let sum = Module::forward(
-            &Target::<Add, Dm<bf16, X, SrcC, S, E>, Direct<Sub>>::default(),
+            &Target::<Add, Dm<bf16, X, SrcC, S, E>, Direct<Unit>>::new(Add),
             device,
             (lhs, rhs),
         );
@@ -219,29 +205,43 @@ impl<'a, A: AxisName, D: Float, X: M, C: M, S: M, Lead: M>
     }
 }
 
-impl<'a, A: AxisName, D: Float, X: M, C: M, SrcS: ConstMapping, DstS: ConstMapping, E: M + 'static>
-    Module<&'a Dm<D, X, C, SrcS, E>> for Max<A, Dm<f32, X, C, DstS, E>, Direct<Main>>
+impl<
+    'a,
+    const T: Tu,
+    Unit,
+    A: AxisName,
+    D: Float,
+    X: M,
+    C: M,
+    SrcS: ConstMapping,
+    DstS: ConstMapping,
+    E: M + 'static,
+> Module<&'a Dm<D, X, C, SrcS, E>> for Max<A, Dm<f32, X, C, DstS, E>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Dm<f32, X, C, DstS, E>;
 
     fn forward(&self, device: &mut Device, x: &'a Dm<D, X, C, SrcS, E>) -> Self::Output {
-        inter_f32::<{ Monoid::Max }, { Tu::Main }, Main, A, _, _, _, _, _, _>(device, x)
+        inter_f32::<{ Monoid::Max }, T, Unit, A, _, _, _, _, _, _>(device, x)
     }
 }
 
-impl<'a, A: AxisName, D: Float, X: M, C: M, SrcS: ConstMapping, DstS: ConstMapping, E: M + 'static>
-    Module<&'a Dm<D, X, C, SrcS, E>> for Max<A, Dm<f32, X, C, DstS, E>, Direct<Sub>>
-{
-    type Output = Dm<f32, X, C, DstS, E>;
-
-    fn forward(&self, device: &mut Device, x: &'a Dm<D, X, C, SrcS, E>) -> Self::Output {
-        inter_f32::<{ Monoid::Max }, { Tu::Sub }, Sub, A, _, _, _, _, _, _>(device, x)
-    }
-}
-
-impl<'a, 'b, A: AxisName, X: M, SrcC: ConstMapping, DstC: ConstMapping, S: M, E: M + 'static>
-    Module<(&'a Dm<f32, X, SrcC, S, E>, &'b Dm<f32, X, SrcC, S, E>)>
-    for Max<A, Dm<f32, X, DstC, S, E>, Direct<Main>>
+impl<
+    'a,
+    'b,
+    const T: Tu,
+    Unit,
+    A: AxisName,
+    X: M,
+    SrcC: ConstMapping,
+    DstC: ConstMapping,
+    S: M,
+    E: M + 'static,
+> Module<(&'a Dm<f32, X, SrcC, S, E>, &'b Dm<f32, X, SrcC, S, E>)>
+    for Max<A, Dm<f32, X, DstC, S, E>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Dm<f32, X, DstC, S, E>;
 
@@ -250,22 +250,7 @@ impl<'a, 'b, A: AxisName, X: M, SrcC: ConstMapping, DstC: ConstMapping, S: M, E:
         device: &mut Device,
         (lhs, rhs): (&'a Dm<f32, X, SrcC, S, E>, &'b Dm<f32, X, SrcC, S, E>),
     ) -> Self::Output {
-        binary_reduce::<{ Monoid::Max }, { Tu::Main }, Main, A, _, _, _, _, _>(device, lhs, rhs)
-    }
-}
-
-impl<'a, 'b, A: AxisName, X: M, SrcC: ConstMapping, DstC: ConstMapping, S: M, E: M + 'static>
-    Module<(&'a Dm<f32, X, SrcC, S, E>, &'b Dm<f32, X, SrcC, S, E>)>
-    for Max<A, Dm<f32, X, DstC, S, E>, Direct<Sub>>
-{
-    type Output = Dm<f32, X, DstC, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (&'a Dm<f32, X, SrcC, S, E>, &'b Dm<f32, X, SrcC, S, E>),
-    ) -> Self::Output {
-        binary_reduce::<{ Monoid::Max }, { Tu::Sub }, Sub, A, _, _, _, _, _>(device, lhs, rhs)
+        binary_reduce::<{ Monoid::Max }, T, Unit, A, _, _, _, _, _>(device, lhs, rhs)
     }
 }
 

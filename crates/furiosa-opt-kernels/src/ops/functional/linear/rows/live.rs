@@ -44,6 +44,20 @@ impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out, W>
 /// The storage layout determines how a row projection lands one weight slab.
 pub(crate) trait Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips>;
+
+    /// Weight pass `pass` over every block of `rows`, each block's result through `store`.
+    fn pass<Bias, D, SourceOrder, SinkOrder, S>(
+        &self,
+        device: &mut Device,
+        at: (&Bias, usize),
+        rows: &S,
+        store: impl FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
+    ) where
+        Bias: Offset<I, O, R, Chips>,
+        D: Rounding,
+        SourceOrder: M,
+        SinkOrder: M,
+        S: Source<I, O, R, Chips, Order = SourceOrder>;
 }
 
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
@@ -51,6 +65,56 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
 {
     fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips> {
         self.tile::<Chunked<I, O, R>>(device, pass)
+    }
+
+    fn pass<Bias, D, SourceOrder, SinkOrder, S>(
+        &self,
+        device: &mut Device,
+        (bias, pass): (&Bias, usize),
+        rows: &S,
+        mut store: impl FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
+    ) where
+        Bias: Offset<I, O, R, Chips>,
+        D: Rounding,
+        SourceOrder: M,
+        SinkOrder: M,
+        S: Source<I, O, R, Chips, Order = SourceOrder>,
+    {
+        let fill = |device: &mut Device, in_dm: &InDm<I, O, R, Chips, SourceOrder>| {
+            Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
+                .forward(device, in_dm.view())
+        };
+        let blocks = <Bs<R> as M>::SIZE;
+        let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+        let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+        // Two results, so that a block contracts while the block before it is stored.
+        let mut kept: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
+        let mut held: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
+        // The first rows are written ahead of the weight, which the first contraction waits for
+        // anyway.
+        rows.to_dm(device, 0, &mut first);
+        if const { <Bs<R> as M>::SIZE > 1 } {
+            rows.to_dm(device, 1, &mut second);
+        }
+        let slab = self.slab(device, pass);
+        let offsets = bias.pass(device, pass);
+        // Block b contracts while block b + 1 fills and block b + 2 arrives.
+        for pair in 0..blocks / 2 {
+            let block = 2 * pair;
+            let register = fill(device, &first);
+            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
+            let next = fill(device, &second);
+            rows.to_dm(device, (block + 2).min(blocks - 1), &mut first);
+            store(device, &kept, block);
+            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &next, &mut held);
+            rows.to_dm(device, (block + 3).min(blocks - 1), &mut second);
+            store(device, &held, block + 1);
+        }
+        if const { <Bs<R> as M>::SIZE % 2 == 1 } {
+            let register = fill(device, &first);
+            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
+            store(device, &kept, blocks - 1);
+        }
     }
 }
 
@@ -571,7 +635,7 @@ impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D
 
 /// The reference's fixed paired schedule for a full or head tile. Its final result remains
 /// in caller-owned storage so runtime tile selection does not merge tensor ownership.
-fn trips_into<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contract, Store>(
+pub(super) fn trips_into<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contract, Store>(
     device: &mut Device,
     (rows, place, _): (&S, Place, PhantomData<Blocks>),
     (first, second): (&mut InDm<I, O, R, Chips, LE>, &mut InDm<I, O, R, Chips, LE>),

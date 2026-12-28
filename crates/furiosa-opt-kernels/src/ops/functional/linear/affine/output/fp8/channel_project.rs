@@ -19,7 +19,7 @@ type First<Hidden, QWidth, Rows, D> = (
 
 /// What the second step leaves the third: the half of the sums a cluster keeps, the half it
 /// received, and the waves.
-type Second<Hidden, QWidth, Rows> = (
+pub(super) type Second<Hidden, QWidth, Rows> = (
     tiles::Half<Hidden, QWidth, Rows>,
     tiles::Half<Hidden, QWidth, Rows>,
     usize,
@@ -224,7 +224,7 @@ where
     }
 }
 
-fn input_rows<
+pub(super) fn input_rows<
     H: AxisName,
     Q: AxisName,
     Capacity: AxisName,
@@ -252,7 +252,7 @@ fn input_rows<
     )
 }
 
-fn exchange<
+pub(super) fn exchange<
     Hidden: AxisName,
     QWidth: AxisName,
     D: MaterializableScalar + FetchCast<f32>,
@@ -337,7 +337,7 @@ fn exchange_halves<Hidden: AxisName, QWidth: AxisName>(
     (own, received, waves)
 }
 
-fn sum_halves<Hidden: AxisName, QWidth: AxisName>(
+pub(super) fn sum_halves<Hidden: AxisName, QWidth: AxisName>(
     context: &mut Device,
     halves: Option<Second<Hidden, QWidth, Span>>,
     rows: usize,

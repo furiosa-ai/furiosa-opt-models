@@ -20,33 +20,14 @@ use crate::ops::primitives::method::{Direct, Sub};
 use crate::ops::primitives::{Contramap, Float, Fold, Main, Map, Monoid, Packets};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-pub(crate) use live::Projection as LiveProjection;
+pub(crate) use live::Projection;
+use live::Slab;
 
 pub(crate) mod grouped;
 mod live;
 pub(crate) mod panels;
 mod swiglu;
 mod tiled;
-
-/// Rows projected by `weight` plus `bias`, block by block, into `Out` rows.
-pub(crate) struct Projection<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out = bf16>
-{
-    weight: &'a HbmTensor<bf16, Chips, m![O, I]>,
-    bias: &'a Bias,
-    rows: PhantomData<(R, Out)>,
-}
-
-impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out>
-    Projection<'a, I, O, R, Chips, Bias, Out>
-{
-    pub(crate) const fn new(weight: &'a HbmTensor<bf16, Chips, m![O, I]>, bias: &'a Bias) -> Self {
-        Self {
-            weight,
-            bias,
-            rows: PhantomData,
-        }
-    }
-}
 
 /// BF16 elements one register fill holds a slice: one bank, so the next fill takes the other.
 const REGISTER: usize = 16_384;
@@ -240,8 +221,8 @@ type Heads<I, O, R, H> = m![
     O % ({ Symbol<H> })
 ];
 
-impl<'s, 't, I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T> Module<(&'s S, &'t mut T)>
-    for Projection<'_, I, O, R, Chips, Bias, Out>
+impl<'s, 't, I, O, R, Chips, Bias, Out, W, SourceOrder, SinkOrder, S, T> Module<(&'s S, &'t mut T)>
+    for Projection<'_, I, O, R, Chips, Bias, Out, W>
 where
     I: AxisName,
     O: AxisName,
@@ -249,6 +230,7 @@ where
     Chips: M,
     Bias: Offset<I, O, R, Chips>,
     Out: Rounding,
+    W: Slab<I, O, R, Chips>,
     SourceOrder: M,
     SinkOrder: M,
     S: Source<I, O, R, Chips, Order = SourceOrder>,
@@ -258,15 +240,13 @@ where
 
     fn forward(&self, device: &mut Device, (rows, output): (&'s S, &'t mut T)) {
         for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
-            Pass::<_, Out, SinkOrder>(self, PhantomData).forward(
+            self.weight.pass(
                 device,
-                (
-                    pass,
-                    rows,
-                    |device: &mut Device, kept: &Result<Out, I, O, R, Chips, SinkOrder>, block| {
-                        output.store(device, kept, (block, pass))
-                    },
-                ),
+                (self.bias, pass),
+                rows,
+                |device: &mut Device, kept: &Result<Out, I, O, R, Chips, SinkOrder>, block| {
+                    output.store(device, kept, (block, pass))
+                },
             );
         }
     }
@@ -274,7 +254,7 @@ where
 
 axes![Parts = 3];
 
-impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
+impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName, Storage>
     Module<(
         &'i HbmTensor<bf16, Chips, m![R, I]>,
         (
@@ -282,7 +262,9 @@ impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
             &'o mut HbmTensor<bf16, Chips, m![R, W]>,
             &'o mut HbmTensor<bf16, Chips, m![R, W]>,
         ),
-    )> for Projection<'_, I, O, R, Chips, ()>
+    )> for Projection<'_, I, O, R, Chips, (), bf16, Storage>
+where
+    Storage: Slab<I, O, R, Chips>,
 {
     type Output = ();
 
@@ -319,36 +301,18 @@ impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
                 ]>(block);
                 kept.view().to_hbm_view(&mut device.tdma, tile);
             };
-            Pass::<_, bf16, Rows<I, O, R>>(self, PhantomData).forward(
-                device,
-                (
-                    0,
-                    input,
-                    |device: &mut Device,
-                     kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-                     block| store_part(device, kept, first, block),
-                ),
-            );
-            Pass::<_, bf16, Rows<I, O, R>>(self, PhantomData).forward(
-                device,
-                (
-                    1,
-                    input,
-                    |device: &mut Device,
-                     kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-                     block| store_part(device, kept, second, block),
-                ),
-            );
-            Pass::<_, bf16, Rows<I, O, R>>(self, PhantomData).forward(
-                device,
-                (
-                    2,
-                    input,
-                    |device: &mut Device,
-                     kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-                     block| store_part(device, kept, third, block),
-                ),
-            );
+            let project =
+                |device: &mut Device,
+                 pass: usize,
+                 output: &mut HbmTensor<bf16, Chips, m![R, W]>| {
+                    self.weight
+                        .pass(device, (self.bias, pass), input, |device, kept, block| {
+                            store_part(device, kept, output, block)
+                        });
+                };
+            project(device, 0, first);
+            project(device, 1, second);
+            project(device, 2, third);
         } else {
             let mut joint: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
             self.forward(&mut *device, (input, &mut joint));
@@ -363,72 +327,6 @@ impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
             parts
                 .tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(2)
                 .to_hbm_view(&mut device.tdma, third.view_mut());
-        }
-    }
-}
-
-/// Weight pass `pass` over every block of `rows`, each block's result through `store`.
-struct Pass<'a, P, D, E>(&'a P, PhantomData<(D, E)>);
-
-impl<
-    's,
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    Bias: Offset<I, O, R, Chips>,
-    Scalar,
-    D,
-    SourceOrder,
-    SinkOrder,
-    S,
-    Store,
-> Module<(usize, &'s S, Store)>
-    for Pass<'_, Projection<'_, I, O, R, Chips, Bias, Scalar>, D, SinkOrder>
-where
-    D: Rounding,
-    SourceOrder: M,
-    SinkOrder: M,
-    S: Source<I, O, R, Chips, Order = SourceOrder>,
-    Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
-{
-    type Output = ();
-
-    fn forward(&self, device: &mut Device, (pass, rows, mut store): (usize, &'s S, Store)) {
-        let fill = |device: &mut Device, in_dm: &InDm<I, O, R, Chips, SourceOrder>| {
-            Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
-                .forward(device, in_dm.view())
-        };
-        let blocks = <Bs<R> as M>::SIZE;
-        let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-        let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-        // Two results, so that a block contracts while the block before it is stored.
-        let mut kept: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
-        let mut held: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
-        // The first rows are written ahead of the weight, which the first contraction waits for
-        // anyway.
-        rows.to_dm(device, 0, &mut first);
-        if const { <Bs<R> as M>::SIZE > 1 } {
-            rows.to_dm(device, 1, &mut second);
-        }
-        let slab: Weight<I, O, R, Chips> = self.0.weight.tile::<Chunked<I, O, R>>(device, pass);
-        let offsets = self.0.bias.pass(device, pass);
-        // Block b contracts while block b + 1 fills and block b + 2 arrives.
-        for pair in 0..blocks / 2 {
-            let block = 2 * pair;
-            let register = fill(device, &first);
-            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
-            let next = fill(device, &second);
-            rows.to_dm(device, (block + 2).min(blocks - 1), &mut first);
-            store(device, &kept, block);
-            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &next, &mut held);
-            rows.to_dm(device, (block + 3).min(blocks - 1), &mut second);
-            store(device, &held, block + 1);
-        }
-        if const { <Bs<R> as M>::SIZE % 2 == 1 } {
-            let register = fill(device, &first);
-            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
-            store(device, &kept, blocks - 1);
         }
     }
 }
