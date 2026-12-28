@@ -90,7 +90,6 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/linear/fp8/block.rs",
     "src/ops/functional/linear/nvfp4/rows.rs",
     "src/ops/functional/linear/nvfp4/summed.rs",
-    "src/ops/functional/linear/quantize.rs",
     "src/ops/functional/linear/restore.rs",
     "src/ops/functional/linear/stream.rs",
     "src/ops/functional/linear/vector.rs",

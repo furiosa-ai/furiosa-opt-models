@@ -31,6 +31,7 @@ pub use fold::{
 };
 pub use map::Map;
 pub use method::{Direct, Main, Pdma, Sub, Switch, Tdma};
+pub(crate) use pass::Sink;
 pub use pass::{InOrder, Ordered, Packets, Routed};
 pub use scan::{Cumsum, Scan};
 pub use stream::{Bare, Lanes, Pairs, Words};

@@ -139,7 +139,10 @@ where
                 || rows.view().tile::<Index<R>, 1, Selected<R, I>>(batch),
                 (&global, &restore),
             );
-            Batched::<I, R>::restored(&mut device.main, codes.view(), &scale).commit_view(
+            Batched::<I, R>::restored::<_, _, _, _, m![1], _>(
+                device,
+                codes.view(),
+                &scale,
                 rows.view_mut()
                     .tile::<Index<R>, 1, SelectedMut<R, I>>(batch),
             );

@@ -48,8 +48,7 @@ where
         let restore: Packet<I> = restore.to_dm(&mut device.tdma);
         let restore = scalar::register(device, &restore);
         let (codes, scale) = Single::<I>::codes(device, || input.view(), (&global, &restore));
-        let quantized: Grouped<I, bf16> =
-            Single::<I>::restored(&mut device.main, codes.view(), &scale).commit();
+        let quantized: Grouped<I, bf16> = Single::<I>::restored(device, codes.view(), &scale, ());
         // SAFETY: the inverse of the relabel above.
         unsafe { quantized.reshape() }
     }

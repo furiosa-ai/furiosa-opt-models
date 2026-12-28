@@ -3,9 +3,8 @@
 
 use crate::Module;
 use crate::ops::functional::activation::elementwise::cast::Finite;
-use crate::ops::functional::linear::vector;
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, ZipWith};
+use crate::ops::primitives::{Along, Contramap, Dense, Fold, Map, Monoid, Packets, Sink, ZipWith};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::BitReq::{Ignore, One};
 use furiosa_opt_std::prelude::*;
@@ -37,48 +36,34 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
     ) {
         // Rounding is monotone, so the largest rounded `|x| / 6 * global` of a block is the
         // reference's `global * (amax / 6)`.
-        let scale: DmTensor<f8e4m3, X, C, S, Units> = device
-            .main
-            .begin(input())
-            .fetch::<Units, m![Group]>()
-            .fetch_cast::<f32>()
-            .collect::<Eighths, m![Group % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_reinterpret::<i32>()
-            .vector_logic(LogicBinaryOpI32::BitAnd, i32::MAX)
-            .vector_reinterpret::<f32>()
-            .vector_narrow_split::<Fourths, m![Group % 4]>()
-            .vector_fp_binary(
-                FpBinaryOp::MulF(FpMulAlu::Mul0),
-                const { 1.0f32 / f4e2m1::LARGEST },
-            )
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), global)
-            .vector_intra_slice_reduce::<Group, Units, m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Min, f8e4m3::LARGEST)
-            .vector_final()
-            .cast::<f8e4m3, m![1 # 32]>()
-            .transpose::<Octets, m![{ Blocks } % 8 # 32]>()
-            .commit_trim::<m![{ Blocks } % 8]>()
-            .commit();
+        let scale: DmTensor<f8e4m3, X, C, S, Units> = Fold::<
+            { Monoid::Max },
+            DmTensor<f8e4m3, _, _, _, _>,
+            Along<
+                Group,
+                Packets<Eighths, m![Group % 8], m![Group % 8], Units, m![Group]>,
+                Units,
+                Dense,
+            >,
+        >::on(
+            Main,
+            |x| {
+                x.bits()
+                    .and(i32::MAX)
+                    .floats()
+                    .narrow()
+                    .mul(const { 1.0f32 / f4e2m1::LARGEST })
+                    .mul1(global)
+            },
+            |largest| largest.pad().min(f8e4m3::LARGEST),
+        )
+        .forward(&mut *device, input());
         // A zero scale gives an infinite reciprocal; capping it keeps `0 * reciprocal` finite.
-        let reciprocal: DmTensor<f32, X, C, S, Units> = device
-            .main
-            .begin(scale.view())
-            .fetch::<Octets, m![{ Blocks } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<Octets, m![{ Blocks } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Quads, m![{ Blocks } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), restore)
-            .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
-            .vector_widen_concat::<Octets, m![{ Blocks } % 8]>()
-            .vector_clip(ClipBinaryOpF32::Min, f32::MAX)
-            .vector_final()
-            .commit_trim::<m![{ Blocks } % 8]>()
-            .commit();
+        let reciprocal: DmTensor<f32, X, C, S, Units> =
+            Map::<DmTensor<f32, _, _, _, _>, Packets<Octets, m![{ Blocks } % 8]>>::on(Main, |x| {
+                x.narrow().mul(restore).rdiv(1.0f32).widen().min(f32::MAX)
+            })
+            .forward(&mut *device, scale.view());
         let reciprocal: VrfTensor<f32, X, C, S, Units> =
             Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
                 .forward(device, reciprocal.view());
@@ -123,22 +108,20 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
         (rounded, scale)
     }
 
-    /// The E2M1 `codes` times their blocks' `scale` in BF16, as the stream a caller commits.
-    pub(super) fn restored<'l, X: M, C: M, S: M, E: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
-        codes: DmTensorView<'l, f32, X, C, S, E>,
+    /// The E2M1 `codes` times their blocks' `scale` in BF16, stored in `sink`.
+    pub(super) fn restored<X: M, C: M, S: M, E: M, Elem: M, To>(
+        device: &mut Device,
+        codes: DmTensorView<'_, f32, X, C, S, E>,
         scale: &VrfTensor<f32, X, C, S, Units>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, bf16, X, C, S, Eighths, m![Group % 8]> {
-        let stream = main
-            .begin(codes)
-            .fetch::<Eighths, m![Group % 8]>()
-            .collect::<Eighths, m![Group % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Fourths, m![Group % 4]>();
-        vector::restore::<Eighths, m![Group % 8], _, _, _, _, _, _, _, _>(stream, scale, |values| {
-            values
+        sink: To,
+    ) -> To::Output
+    where
+        To: Sink<{ Tu::Main }, bf16, X, C, S, Elem>,
+    {
+        Map::<DmTensor<bf16, X, C, S, Elem>, Packets<Eighths, m![Group % 8]>>::on(Main, |x| {
+            x.narrow().mul(scale).widen()
         })
+        .forward(device, (codes, sink))
     }
 }
 
