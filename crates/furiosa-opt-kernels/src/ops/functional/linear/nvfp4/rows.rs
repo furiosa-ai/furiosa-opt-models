@@ -17,7 +17,7 @@ use crate::ops::functional::linear::quantize::{Group, Quantization};
 use crate::ops::functional::linear::tiling;
 use crate::ops::functional::normalization::Spread;
 use crate::ops::primitives::fold::dot::products::Plain;
-use crate::ops::primitives::method::{Direct, Sub, VRF};
+use crate::ops::primitives::method::{Direct, Main, Sub, VRF};
 use crate::ops::primitives::{Contramap, Fold, Monoid, Packets, Routed, Slices};
 use crate::tensor::axis::Tile;
 use crate::tensor::live::Live;
@@ -376,7 +376,7 @@ where
                 Packets<m![R / 8, O % ({ Block<I, O> })], m![R % 8]>,
                 Packets<m![R / 8, O % ({ Block<I, O> }) / 4, R % 8], m![O % 4]>,
             >,
-        >::rescaled(|x| x.narrow().mul(&scale).widen())
+        >::after(Main, |x| x.narrow().mul(&scale).widen())
         .forward(&mut *device, sums.view())
     }
 

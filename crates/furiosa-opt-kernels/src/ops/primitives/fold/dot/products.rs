@@ -3,14 +3,17 @@
 
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::stage::{self, Standalone, Tag, VeOrder, Way};
+use furiosa_opt_std::prelude::stage::{self, Tag};
 use furiosa_opt_std::prelude::*;
 
+use super::super::along::{Everywhere, Mapped as FoldMapped, Reaches};
 use crate::Module;
 use crate::ops::primitives::float::{Float, Stored};
 use crate::ops::primitives::fold::{Fold, Monoid, Reduced};
 use crate::ops::primitives::method::Main;
-use crate::ops::primitives::pass::{Eight, Interleaved, Looked, Order, Packets, ReadAs, Sink};
+use crate::ops::primitives::pass::{
+    Eight, InterEight, Interleaved, Looked, Order, Packets, ReadAs, Sink,
+};
 use crate::ops::primitives::stream::Lanes;
 
 /// How the products of a [`Fold`] are ordered, each a [`Packets`] of its packets in time and of one
@@ -52,6 +55,88 @@ impl<Rows> Between<Rows> {
         Self(PhantomData)
     }
 }
+
+/// The sums passed through the Vector Engine untagged, then turned.
+pub struct Tagged;
+
+/// The stage function of a contraction's sums, eight lanes wide.
+pub struct Mapped<F>(F);
+
+/// The sums that `End` leaves, `Kept` of the rows of each lane beside each other: `Time` packets of
+/// them.
+pub struct Turned<End, Time, Kept>(End, PhantomData<(Time, Kept)>);
+
+impl<End, Time, Kept> Turned<End, Time, Kept> {
+    pub const fn new(end: End) -> Self {
+        Self(end, PhantomData)
+    }
+}
+
+/// The sums times one number, on the unit before the vector engine's lanes.
+pub struct Scaled(pub f32);
+
+/// The sums times one number, plus registers added on the eight-lane clip unit.
+pub struct ScaledPlus<'a, Held>(pub f32, pub &'a Held);
+
+/// The sums [`Between`] slices in `Rows` packets, and then a stage function of them, eight lanes
+/// wide.
+pub struct Then<Rows, F>(F, PhantomData<Rows>);
+
+/// The sums of each slice folded over `Axis` to `RowTime` packets of `RowLane`: `f` of them before
+/// the fold and `g` after it.
+pub struct Folding<Axis, RowTime, RowLane, F, G, Reach = ()>(
+    F,
+    G,
+    PhantomData<(Axis, RowTime, RowLane, Reach)>,
+);
+
+/// Registers added to each slice's sums, and then the sums of the slices that the destination does
+/// not tell apart, together, in `Rows` packets.
+pub struct Before<'a, Rows, Held>(&'a Held, PhantomData<Rows>);
+
+impl<'a, Rows, Held> Before<'a, Rows, Held> {
+    pub const fn new(held: &'a Held) -> Self {
+        Self(held, PhantomData)
+    }
+}
+
+/// The sums [`Between`] slices in `Rows` packets, and then registers added to them.
+pub struct After<'a, Rows, Held>(&'a Held, PhantomData<Rows>);
+
+impl<'a, Rows, Held> After<'a, Rows, Held> {
+    pub const fn new(held: &'a Held) -> Self {
+        Self(held, PhantomData)
+    }
+}
+
+/// The sums combined across a runtime span of consecutive slices.
+pub struct Span(pub usize);
+
+/// The sums combined across a runtime span of consecutive slices, then mapped by `F`.
+pub struct SpanThen<F>(pub usize, F);
+
+/// `Fixed` time axes with a runtime prefix along `Pref`.
+pub struct Split<Fixed, Pref>(PhantomData<fn() -> (Fixed, Pref)>);
+
+/// How a contraction reads, sums its lanes and finishes.
+pub struct Contracted<Route, End, Time = ()> {
+    route: Route,
+    lanes: LaneMode,
+    end: End,
+    time: Time,
+}
+
+/// The sums of a contraction.
+pub(crate) type Summed<'l, Chip, Cluster, Slice, Sums> = ContractTensor<
+    'l,
+    { Tu::Main },
+    f32,
+    Chip,
+    Cluster,
+    Slice,
+    <Sums as Order>::Time,
+    <Sums as Order>::Packet,
+>;
 
 /// The path of a stream from the slices `From` to the contraction of the slices `To`.
 pub trait Path<From, To, P: Position> {
@@ -103,17 +188,36 @@ pub trait Finish<Chip, Cluster, Slice, To, Sums, Out> {
         Out: Stored;
 }
 
-/// The sums of a contraction.
-pub(crate) type Summed<'l, Chip, Cluster, Slice, Sums> = ContractTensor<
-    'l,
-    { Tu::Main },
-    f32,
-    Chip,
-    Cluster,
-    Slice,
-    <Sums as Order>::Time,
-    <Sums as Order>::Packet,
->;
+trait VectorEnd<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, D: VeScalar = f32> {
+    type Time: M;
+    type Packet: M;
+    type Kept: M;
+
+    fn end<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> VectorFinalTensor<'l, { Tu::Main }, D, Chip, Cluster, To, Self::Time, Self::Packet>;
+}
+
+impl<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, Out: Float, End, Time: M, Kept: M>
+    Finish<Chip, Cluster, Slice, To, Sums, Out> for Turned<End, Time, Kept>
+where
+    End: VectorEnd<Chip, Cluster, Slice, To, Sums, f32>,
+{
+    type Pos = PositionCommitTrim;
+    type Time = Time;
+    type Packet = Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Time, Kept>
+    where
+        Out: Stored,
+    {
+        Out::turn(self.0.end(sums))
+    }
+}
 
 impl<Chip, Cluster, Slice, Sums: Order, Out: Float> Finish<Chip, Cluster, Slice, Slice, Sums, Out>
     for Plain
@@ -169,7 +273,24 @@ where
     }
 }
 
-impl<Chip, Cluster, Slice, To, Sums: Order, Out: Float, Rows: M>
+impl<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, Rows: M>
+    VectorEnd<Chip, Cluster, Slice, To, Sums> for Between<Rows>
+{
+    type Time = Rows;
+    type Packet = Sums::Packet;
+    type Kept = Sums::Kept;
+
+    fn end<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chip, Cluster, To, Rows, Sums::Packet> {
+        sums.vector_init()
+            .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
+            .vector_final()
+    }
+}
+
+impl<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, Out: Float, Rows: M>
     Finish<Chip, Cluster, Slice, To, Sums, Out> for Between<Rows>
 {
     type Pos = PositionCommitTrim;
@@ -181,47 +302,31 @@ impl<Chip, Cluster, Slice, To, Sums: Order, Out: Float, Rows: M>
         sums: Summed<'l, Chip, Cluster, Slice, Sums>,
     ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Rows, Sums::Kept>
     where
-        Chip: M,
-        Cluster: M,
-        Slice: M,
-        To: M,
         Out: Stored,
     {
-        <Out as Float>::trim(
-            sums.vector_init()
-                .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
-                .vector_final(),
-        )
+        <Out as Float>::trim(<Self as VectorEnd<Chip, Cluster, Slice, To, Sums>>::end(
+            self, sums,
+        ))
     }
 }
 
-/// The sums passed through the Vector Engine untagged, then turned.
-pub struct Tagged;
-
-impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float, Time: M, Kept: M>
-    Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Turned<Tagged, Time, Kept>
+impl<Chip: M, Cluster: M, Slice: M, Sums: Order> VectorEnd<Chip, Cluster, Slice, Slice, Sums>
+    for Tagged
 {
-    type Pos = PositionCommitTrim;
-    type Time = Time;
-    type Packet = Kept;
+    type Time = Sums::Time;
+    type Packet = Sums::Packet;
+    type Kept = Sums::Kept;
 
-    fn finish<'l>(
+    fn end<'l>(
         &self,
         sums: Summed<'l, Chip, Cluster, Slice, Sums>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, Slice, Time, Kept>
-    where
-        Out: Stored,
+    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chip, Cluster, Slice, Sums::Time, Sums::Packet>
     {
-        Out::turn(
-            sums.vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_final(),
-        )
+        sums.vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_final()
     }
 }
-
-/// The stage function of a contraction's sums, eight lanes wide.
-pub struct Mapped<F>(F);
 
 impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Stored, F, Stage, Stashed>
     Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Mapped<F>
@@ -250,89 +355,27 @@ where
     fn finish<'l>(
         &self,
         sums: Summed<'l, Chip, Cluster, Slice, Sums>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, Slice, Sums::Time, Sums::Kept>
-    where
-        Out: Stored,
-    {
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, Slice, Sums::Time, Sums::Kept> {
         let stream = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero));
         Out::trim((self.0)(stream).0.vector_final())
     }
 }
 
-/// The sums that `End` leaves, `Kept` of the rows of each lane beside each other: `Time` packets of
-/// them.
-pub struct Turned<End, Time, Kept>(End, PhantomData<(Time, Kept)>);
-
-impl<End, Time, Kept> Turned<End, Time, Kept> {
-    pub const fn new(end: End) -> Self {
-        Self(end, PhantomData)
-    }
-}
-
-impl<Chip, Cluster, Slice, To, Sums: Order, Out: Float, Rows: M, Time: M, Kept: M>
-    Finish<Chip, Cluster, Slice, To, Sums, Out> for Turned<Between<Rows>, Time, Kept>
+impl<Chip: M, Cluster: M, Slice: M, Sums: Order> VectorEnd<Chip, Cluster, Slice, Slice, Sums>
+    for Scaled
 {
-    type Pos = PositionCommitTrim;
-    type Time = Time;
-    type Packet = Kept;
+    type Time = Sums::Time;
+    type Packet = Sums::Packet;
+    type Kept = Sums::Kept;
 
-    fn finish<'l>(
+    fn end<'l>(
         &self,
         sums: Summed<'l, Chip, Cluster, Slice, Sums>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Time, Kept>
-    where
-        Chip: M,
-        Cluster: M,
-        Slice: M,
-        To: M,
-        Out: Stored,
+    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chip, Cluster, Slice, Sums::Time, Sums::Packet>
     {
-        Out::turn(
-            sums.vector_init()
-                .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
-                .vector_final(),
-        )
+        sums.vector_init().vector_scale(self.0).vector_final()
     }
 }
-
-impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float, F, Stage, Stashed, Time: M, Kept: M>
-    Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Turned<Mapped<F>, Time, Kept>
-where
-    F: for<'l> Fn(
-        Eight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, Sums::Time, Sums::Packet>,
-    ) -> Eight<
-        'l,
-        { Tu::Main },
-        Stage,
-        Chip,
-        Cluster,
-        Slice,
-        Sums::Time,
-        Sums::Packet,
-        f32,
-        Stashed,
-    >,
-    Stage: stage::Stage,
-    Stashed: StashState,
-{
-    type Pos = PositionCommitTrim;
-    type Time = Time;
-    type Packet = Kept;
-
-    fn finish<'l>(
-        &self,
-        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, Slice, Time, Kept>
-    where
-        Out: Stored,
-    {
-        let stream = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero));
-        Out::turn((self.0.0)(stream).0.vector_final())
-    }
-}
-
-/// The sums times one number, on the unit before the vector engine's lanes.
-pub struct Scaled(pub f32);
 
 impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float>
     Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Scaled
@@ -348,12 +391,11 @@ impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float>
     where
         Out: Stored,
     {
-        <Out as Float>::trim(sums.vector_init().vector_scale(self.0).vector_final())
+        <Out as Float>::trim(<Self as VectorEnd<Chip, Cluster, Slice, Slice, Sums>>::end(
+            self, sums,
+        ))
     }
 }
-
-/// The sums times one number, plus registers added on the eight-lane clip unit.
-pub struct ScaledPlus<'a, Held>(pub f32, pub &'a Held);
 
 impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float, Held: M>
     Finish<Chip, Cluster, Slice, Slice, Sums, Out>
@@ -380,60 +422,12 @@ impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float, Held: M>
     }
 }
 
-impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float, Time: M, Kept: M>
-    Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Turned<Scaled, Time, Kept>
-{
-    type Pos = PositionCommitTrim;
-    type Time = Time;
-    type Packet = Kept;
-
-    fn finish<'l>(
-        &self,
-        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, Slice, Time, Kept>
-    where
-        Out: Stored,
-    {
-        Out::turn(sums.vector_init().vector_scale(self.0.0).vector_final())
-    }
-}
-
-/// The sums [`Between`] slices in `Rows` packets, and then a stage function of them, eight lanes
-/// wide.
-pub struct Then<Rows, F>(F, PhantomData<Rows>);
-
-impl<
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Sums: Order,
-    Out: Float,
-    Rows: M,
-    F,
-    Stage,
-    Stashed,
-    Time: M,
-    Kept: M,
-> Finish<Chip, Cluster, Slice, To, Sums, Out> for Turned<Then<Rows, F>, Time, Kept>
+impl<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, Rows: M, F, Stage, Stashed>
+    VectorEnd<Chip, Cluster, Slice, To, Sums> for Then<Rows, F>
 where
     F: for<'l> Fn(
-        Lanes<
-            'l,
-            { Tu::Main },
-            Tag,
-            Chip,
-            Cluster,
-            To,
-            Rows,
-            Sums::Packet,
-            f32,
-            Fresh,
-            Standalone,
-            { VeOrder::InterFirst },
-            { Way::Way8 },
-        >,
-    ) -> Lanes<
+        InterEight<'l, { Tu::Main }, Tag, Chip, Cluster, To, Rows, Sums::Packet>,
+    ) -> InterEight<
         'l,
         { Tu::Main },
         Stage,
@@ -442,61 +436,52 @@ where
         To,
         Rows,
         Sums::Packet,
-        f32,
         Stashed,
-        Standalone,
-        { VeOrder::InterFirst },
-        { Way::Way8 },
     >,
     Stage: stage::Stage,
     Stashed: StashState,
 {
-    type Pos = PositionCommitTrim;
-    type Time = Time;
-    type Packet = Kept;
+    type Time = Rows;
+    type Packet = Sums::Packet;
+    type Kept = Sums::Kept;
 
-    fn finish<'l>(
+    fn end<'l>(
         &self,
         sums: Summed<'l, Chip, Cluster, Slice, Sums>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Time, Kept>
-    where
-        Out: Stored,
-    {
+    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chip, Cluster, To, Rows, Sums::Packet> {
         let stream = sums
             .vector_init()
             .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
             .vector_intra_slice_tag(TagMode::Zero);
-        Out::turn((self.0.0)(Lanes(stream)).0.vector_final())
+        (self.0)(Lanes(stream)).0.vector_final()
     }
 }
-
-/// The sums of each slice folded over `Axis` to `RowTime` packets of `RowLane`: `f` of them before
-/// the fold and `g` after it.
-pub struct Folding<Axis, RowTime, RowLane, F, G>(F, G, PhantomData<(Axis, RowTime, RowLane)>);
 
 impl<
     Chip: M,
     Cluster: M,
     Slice: M,
+    To: M,
     Sums: Order,
-    Out: Float,
     Axis: AxisName,
     RowTime: M,
     RowLane: M,
     F,
     G,
+    Reach,
     First,
     Last,
-    FourTime,
-    Four,
-    Rows,
-    RowPacket,
-    Stashed,
-> Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Folding<Axis, RowTime, RowLane, F, G>
+    FourTime: M,
+    Four: M,
+    Rows: M,
+    RowPacket: M,
+    Stashed: StashState,
+> VectorEnd<Chip, Cluster, Slice, To, Sums> for Folding<Axis, RowTime, RowLane, F, G, Reach>
 where
+    Reach: Reaches<{ Monoid::Sum }, f32, Slice, To, Last>,
     F: for<'l> Fn(
         Eight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, Sums::Time, Sums::Packet>,
-    ) -> Lanes<
+    ) -> FoldMapped<
         'l,
         { Tu::Main },
         First,
@@ -509,7 +494,7 @@ where
         Stashed,
     >,
     G: for<'l> Fn(
-        Lanes<
+        FoldMapped<
             'l,
             { Tu::Main },
             stage::IntraSliceReduce,
@@ -535,11 +520,50 @@ where
     >,
     First: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
     Last: stage::Stage,
-    FourTime: M,
-    Four: M,
+{
+    type Time = Rows;
+    type Packet = RowPacket;
+    type Kept = RowPacket;
+
+    fn end<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chip, Cluster, To, Rows, RowPacket> {
+        let stream = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero));
+        let folded =
+            f32::within::<{ Monoid::Sum }, _, _, _, _, _, _, _, _, Axis, RowTime, RowLane>((self
+                .0)(
+                stream,
+            ));
+        Reach::reach((self.1)(folded))
+    }
+}
+
+impl<
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Sums: Order,
+    Out: Float,
+    Axis,
+    RowTime,
+    RowLane,
+    F,
+    G,
     Rows: M,
     RowPacket: M,
-    Stashed: StashState,
+> Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Folding<Axis, RowTime, RowLane, F, G>
+where
+    Self: VectorEnd<
+            Chip,
+            Cluster,
+            Slice,
+            Slice,
+            Sums,
+            Time = Rows,
+            Packet = RowPacket,
+            Kept = RowPacket,
+        >,
 {
     type Pos = PositionCommitTrim;
     type Time = Rows;
@@ -552,160 +576,48 @@ where
     where
         Out: Stored,
     {
-        let stream = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero));
-        let folded =
-            f32::within::<{ Monoid::Sum }, _, _, _, _, _, _, _, _, Axis, RowTime, RowLane>((self
-                .0)(
-                stream,
-            ));
-        <Out as Float>::trim((self.1)(folded).0.vector_final())
-    }
-}
-
-/// Those folds of the slices that the destination does not tell apart, together, and turned.
-impl<
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Time: M,
-    Kept: M,
-    Sums: Order,
-    Out: Float,
-    Axis: AxisName,
-    RowTime: M,
-    RowLane: M,
-    F,
-    G,
-    First,
-    Last,
-    FourTime,
-    Four,
-    Rows,
-    RowPacket,
-    Stashed,
-> Finish<Chip, Cluster, Slice, To, Sums, Out>
-    for Turned<Folding<Axis, RowTime, RowLane, F, G>, Time, Kept>
-where
-    F: for<'l> Fn(
-        Eight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, Sums::Time, Sums::Packet>,
-    ) -> Lanes<
-        'l,
-        { Tu::Main },
-        First,
-        Chip,
-        Cluster,
-        Slice,
-        FourTime,
-        Four,
-        f32,
-        Stashed,
-    >,
-    G: for<'l> Fn(
-        Lanes<
-            'l,
-            { Tu::Main },
-            stage::IntraSliceReduce,
-            Chip,
-            Cluster,
-            Slice,
-            RowTime,
-            RowLane,
-            f32,
-            Stashed,
-        >,
-    ) -> Eight<
-        'l,
-        { Tu::Main },
-        Last,
-        Chip,
-        Cluster,
-        Slice,
-        Rows,
-        RowPacket,
-        f32,
-        Stashed,
-    >,
-    First: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
-    Last: stage::IntraSliceStage + stage::CanTransitionTo<stage::InterSliceReduce>,
-    FourTime: M,
-    Four: M,
-    Rows: M,
-    RowPacket: M,
-    Stashed: StashState,
-{
-    type Pos = PositionCommitTrim;
-    type Time = Time;
-    type Packet = Kept;
-
-    fn finish<'l>(
-        &self,
-        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Time, Kept>
-    where
-        Out: Stored,
-    {
-        let stream = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero));
-        let Folding(f, g, _) = &self.0;
-        let folded = f32::within::<{ Monoid::Sum }, _, _, _, _, _, _, _, _, Axis, RowTime, RowLane>(
-            f(stream),
-        );
-        Out::turn(f32::across::<{ Monoid::Sum }, _, _, _, _, _, To, _, _, _>(
-            g(folded),
+        <Out as Float>::trim(<Self as VectorEnd<Chip, Cluster, Slice, Slice, Sums>>::end(
+            self, sums,
         ))
     }
 }
 
-/// Registers added to each slice's sums, and then the sums of the slices that the destination does
-/// not tell apart, together, in `Rows` packets.
-pub struct Before<'a, Rows, Held>(&'a Held, PhantomData<Rows>);
-
-impl<'a, Rows, Held> Before<'a, Rows, Held> {
-    pub const fn new(held: &'a Held) -> Self {
-        Self(held, PhantomData)
-    }
-}
-
-impl<
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Sums: Order,
-    Out: Float,
-    Held: M,
-    Rows: M,
-    Time: M,
-    Kept: M,
-> Finish<Chip, Cluster, Slice, To, Sums, Out>
-    for Turned<Before<'_, Rows, VrfTensor<f32, Chip, Cluster, Slice, Held>>, Time, Kept>
+impl<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, Held: M, Rows: M>
+    VectorEnd<Chip, Cluster, Slice, To, Sums>
+    for Before<'_, Rows, VrfTensor<f32, Chip, Cluster, Slice, Held>>
 {
-    type Pos = PositionCommitTrim;
-    type Time = Time;
-    type Packet = Kept;
+    type Time = Rows;
+    type Packet = Sums::Packet;
+    type Kept = Sums::Kept;
 
-    fn finish<'l>(
+    fn end<'l>(
         &self,
         sums: Summed<'l, Chip, Cluster, Slice, Sums>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Time, Kept>
-    where
-        Out: Stored,
-    {
-        let sums = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero)).plus(self.0.0);
-        Out::turn(
-            sums.0
-                .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
-                .vector_final(),
-        )
+    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chip, Cluster, To, Rows, Sums::Packet> {
+        let sums = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero)).plus(self.0);
+        sums.0
+            .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
+            .vector_final()
     }
 }
 
-/// The sums [`Between`] slices in `Rows` packets, and then registers added to them.
-pub struct After<'a, Rows, Held>(&'a Held, PhantomData<Rows>);
+impl<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, Held: M, Rows: M>
+    VectorEnd<Chip, Cluster, Slice, To, Sums>
+    for After<'_, Rows, VrfTensor<f32, Chip, Cluster, To, Held>>
+{
+    type Time = Rows;
+    type Packet = Sums::Packet;
+    type Kept = Sums::Kept;
 
-impl<'a, Rows, Held> After<'a, Rows, Held> {
-    pub const fn new(held: &'a Held) -> Self {
-        Self(held, PhantomData)
+    fn end<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chip, Cluster, To, Rows, Sums::Packet> {
+        let sums = sums
+            .vector_init()
+            .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
+            .vector_intra_slice_tag(TagMode::Zero);
+        Lanes(sums).narrow().add(self.0).widen().0.vector_final()
     }
 }
 
@@ -724,49 +636,11 @@ impl<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, Out: Float, Held: M, Row
     where
         Out: Stored,
     {
-        let sums = sums
-            .vector_init()
-            .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
-            .vector_intra_slice_tag(TagMode::Zero);
-        <Out as Float>::trim(Lanes(sums).narrow().add(self.0).widen().0.vector_final())
+        <Out as Float>::trim(<Self as VectorEnd<Chip, Cluster, Slice, To, Sums>>::end(
+            self, sums,
+        ))
     }
 }
-
-impl<
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    To: M,
-    Sums: Order,
-    Out: Float,
-    Held: M,
-    Rows: M,
-    Time: M,
-    Kept: M,
-> Finish<Chip, Cluster, Slice, To, Sums, Out>
-    for Turned<After<'_, Rows, VrfTensor<f32, Chip, Cluster, To, Held>>, Time, Kept>
-{
-    type Pos = PositionCommitTrim;
-    type Time = Time;
-    type Packet = Kept;
-
-    fn finish<'l>(
-        &self,
-        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Time, Kept>
-    where
-        Out: Stored,
-    {
-        let sums = sums
-            .vector_init()
-            .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
-            .vector_intra_slice_tag(TagMode::Zero);
-        Out::turn(Lanes(sums).narrow().add(self.0.0).widen().0.vector_final())
-    }
-}
-
-/// The sums combined across a runtime span of consecutive slices.
-pub struct Span(pub usize);
 
 impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float>
     Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Span
@@ -790,29 +664,12 @@ impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float>
     }
 }
 
-/// The sums combined across a runtime span of consecutive slices, then mapped by `F`.
-pub struct SpanThen<F>(pub usize, F);
-
 impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float, F, Stage, Stashed>
     Finish<Chip, Cluster, Slice, Slice, Sums, Out> for SpanThen<F>
 where
     F: for<'l> Fn(
-        Lanes<
-            'l,
-            { Tu::Main },
-            Tag,
-            Chip,
-            Cluster,
-            Slice,
-            Sums::Time,
-            Sums::Packet,
-            f32,
-            Fresh,
-            Standalone,
-            { VeOrder::InterFirst },
-            { Way::Way8 },
-        >,
-    ) -> Lanes<
+        InterEight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, Sums::Time, Sums::Packet>,
+    ) -> InterEight<
         'l,
         { Tu::Main },
         Stage,
@@ -821,11 +678,7 @@ where
         Slice,
         Sums::Time,
         Sums::Packet,
-        f32,
         Stashed,
-        Standalone,
-        { VeOrder::InterFirst },
-        { Way::Way8 },
     >,
     Stage: stage::Stage,
     Stashed: StashState,
@@ -848,9 +701,6 @@ where
         <Out as Float>::trim((self.1)(Lanes(stream)).0.vector_final())
     }
 }
-
-/// `Fixed` time axes with a runtime prefix along `Pref`.
-pub struct Split<Fixed, Pref>(PhantomData<fn() -> (Fixed, Pref)>);
 
 /// How a contraction's time axis is summed: statically or over a runtime prefix.
 pub trait Step<AddedTime> {
@@ -915,8 +765,89 @@ impl<Fixed: M, Pref: M> Step<Split<Fixed, Pref>> for usize {
     }
 }
 
+pub(crate) trait FetchSpec<D: MaterializableScalar> {
+    type Pos: Position;
+    type Element: MaterializableScalar + ContractionCast<Output = f32> + Cast<f32>;
+    type Order: Order;
+
+    fn fetch<'l, Chip: M, Cluster: M, From: M, BeginTime: M, BeginPacket: M>(
+        begun: BeginTensor<'l, { Tu::Main }, D, Chip, Cluster, From, BeginTime, BeginPacket>,
+    ) -> TuTensor<
+        'l,
+        { Tu::Main },
+        Self::Pos,
+        Self::Element,
+        Chip,
+        Cluster,
+        From,
+        <Self::Order as Order>::Time,
+        <Self::Order as Order>::Packet,
+    >;
+}
+
+impl<D, Time: M, Packet: M, Kept: M, FT: M, FP: M> FetchSpec<D>
+    for Packets<Time, Packet, Kept, FT, FP>
+where
+    D: MaterializableScalar + ContractionCast<Output = f32> + Cast<f32>,
+{
+    type Pos = PositionFetch;
+    type Element = D;
+    type Order = Self;
+
+    fn fetch<'l, Chip: M, Cluster: M, From: M, BeginTime: M, BeginPacket: M>(
+        begun: BeginTensor<'l, { Tu::Main }, D, Chip, Cluster, From, BeginTime, BeginPacket>,
+    ) -> FetchTensor<'l, { Tu::Main }, D, Chip, Cluster, From, Time, Packet> {
+        begun.fetch::<Time, Packet>()
+    }
+}
+
+impl<D, Code, O: Order> FetchSpec<D> for Looked<Code, O>
+where
+    D: MaterializableScalar + TableLookupCast<Code>,
+    Code: MaterializableScalar + ContractionCast<Output = f32> + Cast<f32>,
+{
+    type Pos = PositionFetchTableLookup;
+    type Element = Code;
+    type Order = O;
+
+    fn fetch<'l, Chip: M, Cluster: M, From: M, BeginTime: M, BeginPacket: M>(
+        begun: BeginTensor<'l, { Tu::Main }, D, Chip, Cluster, From, BeginTime, BeginPacket>,
+    ) -> TuTensor<
+        'l,
+        { Tu::Main },
+        PositionFetchTableLookup,
+        Code,
+        Chip,
+        Cluster,
+        From,
+        O::Time,
+        O::Packet,
+    > {
+        begun
+            .fetch::<O::Time, O::Packet>()
+            .fetch_table_lookup::<Code>()
+    }
+}
+
+impl<D, As, O: Order> FetchSpec<D> for ReadAs<As, O>
+where
+    D: MaterializableScalar + FetchCast<As>,
+    As: MaterializableScalar + ContractionCast<Output = f32> + Cast<f32>,
+{
+    type Pos = PositionFetchCast;
+    type Element = As;
+    type Order = O;
+
+    fn fetch<'l, Chip: M, Cluster: M, From: M, BeginTime: M, BeginPacket: M>(
+        begun: BeginTensor<'l, { Tu::Main }, D, Chip, Cluster, From, BeginTime, BeginPacket>,
+    ) -> TuTensor<'l, { Tu::Main }, PositionFetchCast, As, Chip, Cluster, From, O::Time, O::Packet>
+    {
+        begun.fetch::<O::Time, O::Packet>().fetch_cast::<As>()
+    }
+}
+
 /// A streamed contraction source: one view or two interleaved views, optionally cast or decoded.
-pub trait FetchInput<'a, Spec, Chip: M, Cluster: M> {
+pub(crate) trait FetchInput<'a, Spec, Chip: M, Cluster: M> {
     type From: M;
     type Pos: Position;
     type Element: MaterializableScalar + ContractionCast<Output = f32> + Cast<f32>;
@@ -940,39 +871,13 @@ pub trait FetchInput<'a, Spec, Chip: M, Cluster: M> {
         'a: 'l;
 }
 
-impl<'a, D, Chip: M, Cluster: M, From: M, Source: M, Time: M, Packet: M, Kept: M, FT: M, FP: M>
-    FetchInput<'a, Packets<Time, Packet, Kept, FT, FP>, Chip, Cluster>
-    for DmTensorView<'a, D, Chip, Cluster, From, Source>
-where
-    D: MaterializableScalar + ContractionCast<Output = f32> + Cast<f32>,
+impl<'a, D: MaterializableScalar, Chip: M, Cluster: M, From: M, Source: M, Spec: FetchSpec<D>>
+    FetchInput<'a, Spec, Chip, Cluster> for DmTensorView<'a, D, Chip, Cluster, From, Source>
 {
     type From = From;
-    type Pos = PositionFetch;
-    type Element = D;
-    type Order = Packets<Time, Packet, Kept, FT, FP>;
-
-    fn fetch<'l>(
-        self,
-        main: &'l mut TuContext<{ Tu::Main }>,
-    ) -> FetchTensor<'l, { Tu::Main }, D, Chip, Cluster, From, Time, Packet>
-    where
-        'a: 'l,
-    {
-        main.begin(self).fetch::<Time, Packet>()
-    }
-}
-
-impl<'a, D, Code, Chip: M, Cluster: M, From: M, Source: M, O: Order>
-    FetchInput<'a, Looked<Code, O>, Chip, Cluster>
-    for DmTensorView<'a, D, Chip, Cluster, From, Source>
-where
-    D: MaterializableScalar + TableLookupCast<Code>,
-    Code: MaterializableScalar + ContractionCast<Output = f32> + Cast<f32>,
-{
-    type From = From;
-    type Pos = PositionFetchTableLookup;
-    type Element = Code;
-    type Order = O;
+    type Pos = Spec::Pos;
+    type Element = Spec::Element;
+    type Order = Spec::Order;
 
     fn fetch<'l>(
         self,
@@ -980,120 +885,60 @@ where
     ) -> TuTensor<
         'l,
         { Tu::Main },
-        PositionFetchTableLookup,
-        Code,
+        Spec::Pos,
+        Spec::Element,
         Chip,
         Cluster,
         From,
-        O::Time,
-        O::Packet,
+        <Spec::Order as Order>::Time,
+        <Spec::Order as Order>::Packet,
     >
     where
         'a: 'l,
     {
-        main.begin(self)
-            .fetch::<O::Time, O::Packet>()
-            .fetch_table_lookup::<Code>()
-    }
-}
-
-impl<'a, D, As, Chip: M, Cluster: M, From: M, Source: M, O: Order>
-    FetchInput<'a, ReadAs<As, O>, Chip, Cluster>
-    for DmTensorView<'a, D, Chip, Cluster, From, Source>
-where
-    D: MaterializableScalar + FetchCast<As>,
-    As: MaterializableScalar + ContractionCast<Output = f32> + Cast<f32>,
-{
-    type From = From;
-    type Pos = PositionFetchCast;
-    type Element = As;
-    type Order = O;
-
-    fn fetch<'l>(
-        self,
-        main: &'l mut TuContext<{ Tu::Main }>,
-    ) -> TuTensor<'l, { Tu::Main }, PositionFetchCast, As, Chip, Cluster, From, O::Time, O::Packet>
-    where
-        'a: 'l,
-    {
-        main.begin(self)
-            .fetch::<O::Time, O::Packet>()
-            .fetch_cast::<As>()
+        Spec::fetch(main.begin(self))
     }
 }
 
 impl<
     'a,
-    D,
+    D: MaterializableScalar,
     Chip: M,
     Cluster: M,
     From: M,
     Source: M,
     Axis: AxisName,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    FT: M,
-    FP: M,
-> FetchInput<'a, Interleaved<Axis, Packets<Time, Packet, Kept, FT, FP>>, Chip, Cluster>
+    Spec: FetchSpec<D>,
+> FetchInput<'a, Interleaved<Axis, Spec>, Chip, Cluster>
     for (
         DmTensorView<'a, D, Chip, Cluster, From, Source>,
         DmTensorView<'a, D, Chip, Cluster, From, Source>,
     )
-where
-    D: MaterializableScalar + ContractionCast<Output = f32> + Cast<f32>,
 {
     type From = From;
-    type Pos = PositionFetch;
-    type Element = D;
-    type Order = Packets<Time, Packet, Kept, FT, FP>;
+    type Pos = Spec::Pos;
+    type Element = Spec::Element;
+    type Order = Spec::Order;
 
     fn fetch<'l>(
         self,
         main: &'l mut TuContext<{ Tu::Main }>,
-    ) -> FetchTensor<'l, { Tu::Main }, D, Chip, Cluster, From, Time, Packet>
+    ) -> TuTensor<
+        'l,
+        { Tu::Main },
+        Spec::Pos,
+        Spec::Element,
+        Chip,
+        Cluster,
+        From,
+        <Spec::Order as Order>::Time,
+        <Spec::Order as Order>::Packet,
+    >
     where
         'a: 'l,
     {
-        main.begin_interleaved::<Axis, _, _, _, _, _>(self.0, self.1)
-            .fetch::<Time, Packet>()
+        Spec::fetch(main.begin_interleaved::<Axis, _, _, _, _, _>(self.0, self.1))
     }
-}
-
-impl<'a, D, As, Chip: M, Cluster: M, From: M, Source: M, Axis: AxisName, O: Order>
-    FetchInput<'a, Interleaved<Axis, ReadAs<As, O>>, Chip, Cluster>
-    for (
-        DmTensorView<'a, D, Chip, Cluster, From, Source>,
-        DmTensorView<'a, D, Chip, Cluster, From, Source>,
-    )
-where
-    D: MaterializableScalar + FetchCast<As>,
-    As: MaterializableScalar + ContractionCast<Output = f32> + Cast<f32>,
-{
-    type From = From;
-    type Pos = PositionFetchCast;
-    type Element = As;
-    type Order = O;
-
-    fn fetch<'l>(
-        self,
-        main: &'l mut TuContext<{ Tu::Main }>,
-    ) -> TuTensor<'l, { Tu::Main }, PositionFetchCast, As, Chip, Cluster, From, O::Time, O::Packet>
-    where
-        'a: 'l,
-    {
-        main.begin_interleaved::<Axis, _, _, _, _, _>(self.0, self.1)
-            .fetch::<O::Time, O::Packet>()
-            .fetch_cast::<As>()
-    }
-}
-
-/// How a contraction reads, sums its lanes and finishes.
-pub struct Contracted<Route, End, Time = ()> {
-    route: Route,
-    lanes: LaneMode,
-    end: End,
-    time: Time,
 }
 
 impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, Added, Sums: Order>
@@ -1127,32 +972,8 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
         )
     }
 
-    /// As [`products`](Self::products), summing a runtime prefix of `units` steps.
-    pub const fn products_prefix<Route, End>(
-        route: Route,
-        lanes: LaneMode,
-        units: usize,
-        end: End,
-    ) -> Fold<
-        { Monoid::Sum },
-        DmTensor<Out, Chip, Cluster, To, Elem>,
-        Products<Fetches, Stream, Steps, Added, Sums>,
-        Main,
-        Contracted<Route, End, usize>,
-    > {
-        Fold(
-            Main,
-            Contracted {
-                route,
-                lanes,
-                end,
-                time: units,
-            },
-            PhantomData,
-        )
-    }
-
-    /// As [`products_prefix`](Self::products_prefix), across a runtime slice span then mapped by `f`.
+    /// As [`products`](Self::products), over a runtime prefix of `units` steps, across a runtime
+    /// slice span then mapped by `f`.
     pub const fn span_prefix<Route, F, Stage, Stashed>(
         route: Route,
         lanes: LaneMode,
@@ -1168,22 +989,8 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
     >
     where
         F: for<'l> Fn(
-            Lanes<
-                'l,
-                { Tu::Main },
-                Tag,
-                Chip,
-                Cluster,
-                To,
-                Sums::Time,
-                Sums::Packet,
-                f32,
-                Fresh,
-                Standalone,
-                { VeOrder::InterFirst },
-                { Way::Way8 },
-            >,
-        ) -> Lanes<
+            InterEight<'l, { Tu::Main }, Tag, Chip, Cluster, To, Sums::Time, Sums::Packet>,
+        ) -> InterEight<
             'l,
             { Tu::Main },
             Stage,
@@ -1192,20 +999,25 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
             To,
             Sums::Time,
             Sums::Packet,
-            f32,
             Stashed,
-            Standalone,
-            { VeOrder::InterFirst },
-            { Way::Way8 },
         >,
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        Self::products_prefix(route, lanes, units, SpanThen(depth, f))
+        Fold(
+            Main,
+            Contracted {
+                route,
+                lanes,
+                end: SpanThen(depth, f),
+                time: units,
+            },
+            PhantomData,
+        )
     }
 
     /// As [`products`](Self::products), [`Turned`] after `f` of the sums between slices.
-    pub const fn rescaled<Rows, Time, Kept, Route, F, Stage, Stashed>(
+    pub const fn rescaled<Rows: M, Time, Kept, Route, F, Stage, Stashed>(
         route: Route,
         lanes: LaneMode,
         f: F,
@@ -1217,24 +1029,9 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
         Contracted<Route, Turned<Then<Rows, F>, Time, Kept>>,
     >
     where
-        Rows: M,
         F: for<'l> Fn(
-            Lanes<
-                'l,
-                { Tu::Main },
-                Tag,
-                Chip,
-                Cluster,
-                To,
-                Rows,
-                Sums::Packet,
-                f32,
-                Fresh,
-                Standalone,
-                { VeOrder::InterFirst },
-                { Way::Way8 },
-            >,
-        ) -> Lanes<
+            InterEight<'l, { Tu::Main }, Tag, Chip, Cluster, To, Rows, Sums::Packet>,
+        ) -> InterEight<
             'l,
             { Tu::Main },
             Stage,
@@ -1243,11 +1040,7 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
             To,
             Rows,
             Sums::Packet,
-            f32,
             Stashed,
-            Standalone,
-            { VeOrder::InterFirst },
-            { Way::Way8 },
         >,
         Stage: stage::Stage,
         Stashed: StashState,
@@ -1258,19 +1051,19 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
     /// As [`products`](Self::products), the sums of each slice then folded over `Axis`: `f` of
     /// them before the fold and `g` after it.
     pub const fn folded<
-        Axis,
-        RowTime,
-        RowLane,
+        Axis: AxisName,
+        RowTime: M,
+        RowLane: M,
         Route,
         F,
         G,
         First,
         Last,
-        FourTime,
-        Four,
-        Rows,
-        RowPacket,
-        Stashed,
+        FourTime: M,
+        Four: M,
+        Rows: M,
+        RowPacket: M,
+        Stashed: StashState,
     >(
         route: Route,
         lanes: LaneMode,
@@ -1284,12 +1077,9 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
         Contracted<Route, Folding<Axis, RowTime, RowLane, F, G>>,
     >
     where
-        Axis: AxisName,
-        RowTime: M,
-        RowLane: M,
         F: for<'l> Fn(
             Eight<'l, { Tu::Main }, Tag, Chip, Cluster, To, Sums::Time, Sums::Packet>,
-        ) -> Lanes<
+        ) -> FoldMapped<
             'l,
             { Tu::Main },
             First,
@@ -1302,7 +1092,7 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
             Stashed,
         >,
         G: for<'l> Fn(
-            Lanes<
+            FoldMapped<
                 'l,
                 { Tu::Main },
                 stage::IntraSliceReduce,
@@ -1328,11 +1118,6 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
         >,
         First: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
         Last: stage::Stage,
-        FourTime: M,
-        Four: M,
-        Rows: M,
-        RowPacket: M,
-        Stashed: StashState,
     {
         Self::products(route, lanes, Folding(f, g, PhantomData))
     }
@@ -1342,20 +1127,20 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
     pub const fn gathered<
         Time,
         Kept,
-        Slice,
-        Axis,
-        RowTime,
-        RowLane,
+        Slice: M,
+        Axis: AxisName,
+        RowTime: M,
+        RowLane: M,
         Route,
         F,
         G,
         First,
         Last,
-        FourTime,
-        Four,
-        Rows,
-        RowPacket,
-        Stashed,
+        FourTime: M,
+        Four: M,
+        Rows: M,
+        RowPacket: M,
+        Stashed: StashState,
     >(
         route: Route,
         lanes: LaneMode,
@@ -1366,16 +1151,12 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
         DmTensor<Out, Chip, Cluster, To, Elem>,
         Products<Fetches, Stream, Steps, Added, Sums>,
         Main,
-        Contracted<Route, Turned<Folding<Axis, RowTime, RowLane, F, G>, Time, Kept>>,
+        Contracted<Route, Turned<Folding<Axis, RowTime, RowLane, F, G, Everywhere>, Time, Kept>>,
     >
     where
-        Slice: M,
-        Axis: AxisName,
-        RowTime: M,
-        RowLane: M,
         F: for<'l> Fn(
             Eight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, Sums::Time, Sums::Packet>,
-        ) -> Lanes<
+        ) -> FoldMapped<
             'l,
             { Tu::Main },
             First,
@@ -1388,7 +1169,7 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
             Stashed,
         >,
         G: for<'l> Fn(
-            Lanes<
+            FoldMapped<
                 'l,
                 { Tu::Main },
                 stage::IntraSliceReduce,
@@ -1414,11 +1195,6 @@ impl<Out: Stored, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, A
         >,
         First: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
         Last: stage::Stage,
-        FourTime: M,
-        Four: M,
-        Rows: M,
-        RowPacket: M,
-        Stashed: StashState,
     {
         Self::products(route, lanes, Turned::new(Folding(f, g, PhantomData)))
     }

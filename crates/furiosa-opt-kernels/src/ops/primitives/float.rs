@@ -6,6 +6,26 @@ use furiosa_opt_std::prelude::*;
 
 use super::fold::Reduced;
 
+/// Values of `D` in eight bytes, the least that data memory writes at once.
+#[derive(Clone, Debug)]
+pub struct Word<D>(PhantomData<D>);
+
+impl<D: MaterializableScalar> AxisName for Word<D> {
+    const NAME: Ident = Ident::new("Word");
+    const SIZE: usize = 64 / D::BITS;
+}
+
+type Packed<'l, const T: Tu, D, Chips, Cluster, Slice, Rows> = CommitTrimTensor<
+    'l,
+    { T },
+    D,
+    Chips,
+    Cluster,
+    Slice,
+    m![{ Rows } / ({ Symbol<Word<D>> })],
+    m![{ Rows } % ({ Symbol<Word<D>> })],
+>;
+
 /// Scalars widened to FP32 for arithmetic and converted back at the window boundary.
 pub trait Float: MaterializableScalar + FetchCast<f32> {
     const ZERO: Self;
@@ -23,10 +43,10 @@ pub trait Float: MaterializableScalar + FetchCast<f32> {
         Self::trim::<_, _, _, _, _, _, _, m![{ Elements } % 8]>(stream).commit()
     }
 
-    fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Output: M>(
-        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+    fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Pkt: M, Output: M>(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Pkt>,
     ) -> DmTensor<Self, Chips, Cluster, Slice, Output> {
-        Self::trim::<_, _, _, _, _, _, _, Packet>(stream).commit()
+        Self::trim::<_, _, _, _, _, _, _, Pkt>(stream).commit()
     }
 
     fn commit_view<
@@ -37,18 +57,18 @@ pub trait Float: MaterializableScalar + FetchCast<f32> {
         Cluster: M,
         Slice: M,
         Time: M,
-        Packet: M,
+        Pkt: M,
         Output: M,
     >(
-        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Pkt>,
         dst: DmTensorViewMut<'o, Self, Chips, Cluster, Slice, Output>,
     ) {
-        Self::trim::<_, _, _, _, _, _, _, Packet>(stream).commit_view(dst);
+        Self::trim::<_, _, _, _, _, _, _, Pkt>(stream).commit_view(dst);
     }
 
     /// The values `Kept` of every packet, rounded to this type.
-    fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
-        stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Packet>,
+    fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Pkt: M, Kept: M>(
+        stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
     ) -> CommitTrimTensor<'l, { T }, Self, Chips, Cluster, Slice, Time, Kept>
     where
         P: CanApplyCast + CanApplyCommitTrim;
@@ -74,16 +94,7 @@ pub trait Float: MaterializableScalar + FetchCast<f32> {
     /// The first value of every packet, rounded to this type and packed eight bytes together.
     fn pack<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Rows: M>(
         stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Rows, m![1 # 8]>,
-    ) -> CommitTrimTensor<
-        'l,
-        { T },
-        Self,
-        Chips,
-        Cluster,
-        Slice,
-        m![{ Rows } / ({ Symbol<Word<Self>> })],
-        m![{ Rows } % ({ Symbol<Word<Self>> })],
-    >
+    ) -> Packed<'l, T, Self, Chips, Cluster, Slice, Rows>
     where
         P: CanApplyCast + CanApplyTranspose;
 }
@@ -94,46 +105,28 @@ pub trait Stored: MaterializableScalar {
     type Lane: VeScalar + Reduced;
 
     /// The values `Kept` of every packet.
-    fn trim<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
-        stream: VectorFinalTensor<'l, T, Self::Lane, Chip, Cluster, Slice, Time, Packet>,
+    fn trim<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Pkt: M, Kept: M>(
+        stream: VectorFinalTensor<'l, T, Self::Lane, Chip, Cluster, Slice, Time, Pkt>,
     ) -> CommitTrimTensor<'l, { T }, Self, Chip, Cluster, Slice, Time, Kept>;
 
     /// The first value of every packet, packed eight bytes together.
     fn pack<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Rows: M>(
         stream: VectorFinalTensor<'l, T, Self::Lane, Chip, Cluster, Slice, Rows, m![1 # 8]>,
-    ) -> CommitTrimTensor<
-        'l,
-        { T },
-        Self,
-        Chip,
-        Cluster,
-        Slice,
-        m![{ Rows } / ({ Symbol<Word<Self>> })],
-        m![{ Rows } % ({ Symbol<Word<Self>> })],
-    >;
+    ) -> Packed<'l, T, Self, Chip, Cluster, Slice, Rows>;
 }
 
 impl<D: Float> Stored for D {
     type Lane = f32;
 
-    fn trim<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
-        stream: VectorFinalTensor<'l, T, f32, Chip, Cluster, Slice, Time, Packet>,
+    fn trim<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Pkt: M, Kept: M>(
+        stream: VectorFinalTensor<'l, T, f32, Chip, Cluster, Slice, Time, Pkt>,
     ) -> CommitTrimTensor<'l, { T }, Self, Chip, Cluster, Slice, Time, Kept> {
         <D as Float>::trim(stream)
     }
 
     fn pack<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Rows: M>(
         stream: VectorFinalTensor<'l, T, f32, Chip, Cluster, Slice, Rows, m![1 # 8]>,
-    ) -> CommitTrimTensor<
-        'l,
-        { T },
-        Self,
-        Chip,
-        Cluster,
-        Slice,
-        m![{ Rows } / ({ Symbol<Word<Self>> })],
-        m![{ Rows } % ({ Symbol<Word<Self>> })],
-    > {
+    ) -> Packed<'l, T, Self, Chip, Cluster, Slice, Rows> {
         <D as Float>::pack(stream)
     }
 }
@@ -141,24 +134,15 @@ impl<D: Float> Stored for D {
 impl Stored for i32 {
     type Lane = i32;
 
-    fn trim<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
-        stream: VectorFinalTensor<'l, T, i32, Chip, Cluster, Slice, Time, Packet>,
+    fn trim<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Pkt: M, Kept: M>(
+        stream: VectorFinalTensor<'l, T, i32, Chip, Cluster, Slice, Time, Pkt>,
     ) -> CommitTrimTensor<'l, { T }, Self, Chip, Cluster, Slice, Time, Kept> {
         stream.commit_trim::<Kept>()
     }
 
     fn pack<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Rows: M>(
         stream: VectorFinalTensor<'l, T, i32, Chip, Cluster, Slice, Rows, m![1 # 8]>,
-    ) -> CommitTrimTensor<
-        'l,
-        { T },
-        Self,
-        Chip,
-        Cluster,
-        Slice,
-        m![{ Rows } / ({ Symbol<Word<Self>> })],
-        m![{ Rows } % ({ Symbol<Word<Self>> })],
-    > {
+    ) -> Packed<'l, T, Self, Chip, Cluster, Slice, Rows> {
         stream
             .transpose::<
                 m![{ Rows } / ({ Symbol<Word<Self>> })],
@@ -166,15 +150,6 @@ impl Stored for i32 {
             >()
             .commit_trim()
     }
-}
-
-/// Values of `D` in eight bytes, the least that data memory writes at once.
-#[derive(Clone, Debug)]
-pub struct Word<D>(PhantomData<D>);
-
-impl<D: MaterializableScalar> AxisName for Word<D> {
-    const NAME: Ident = Ident::new("Word");
-    const SIZE: usize = 64 / D::BITS;
 }
 
 impl Float for f32 {
@@ -187,8 +162,8 @@ impl Float for f32 {
         input
     }
 
-    fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
-        stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Packet>,
+    fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Pkt: M, Kept: M>(
+        stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
     ) -> CommitTrimTensor<'l, { T }, Self, Chips, Cluster, Slice, Time, Kept>
     where
         P: CanApplyCast + CanApplyCommitTrim,
@@ -220,21 +195,11 @@ impl Float for f32 {
 
     fn pack<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Rows: M>(
         stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Rows, m![1 # 8]>,
-    ) -> CommitTrimTensor<
-        'l,
-        { T },
-        Self,
-        Chips,
-        Cluster,
-        Slice,
-        m![{ Rows } / ({ Symbol<Word<Self>> })],
-        m![{ Rows } % ({ Symbol<Word<Self>> })],
-    >
+    ) -> Packed<'l, T, Self, Chips, Cluster, Slice, Rows>
     where
         P: CanApplyCast + CanApplyTranspose,
     {
         stream
-
             .transpose::<
                 m![{ Rows } / ({ Symbol<Word<Self>> })],
                 m![{ Rows } % ({ Symbol<Word<Self>> }) # 8],
@@ -246,14 +211,14 @@ impl Float for f32 {
 impl Float for bf16 {
     const ZERO: Self = bf16::from_bits(0);
 
-    fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
-        stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Packet>,
+    fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Pkt: M, Kept: M>(
+        stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
     ) -> CommitTrimTensor<'l, { T }, Self, Chips, Cluster, Slice, Time, Kept>
     where
         P: CanApplyCast + CanApplyCommitTrim,
     {
         stream
-            .cast::<bf16, m![{ Packet } # 16]>()
+            .cast::<bf16, m![{ Pkt } # 16]>()
             .commit_trim::<Kept>()
     }
 
@@ -282,16 +247,7 @@ impl Float for bf16 {
 
     fn pack<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Rows: M>(
         stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Rows, m![1 # 8]>,
-    ) -> CommitTrimTensor<
-        'l,
-        { T },
-        Self,
-        Chips,
-        Cluster,
-        Slice,
-        m![{ Rows } / ({ Symbol<Word<Self>> })],
-        m![{ Rows } % ({ Symbol<Word<Self>> })],
-    >
+    ) -> Packed<'l, T, Self, Chips, Cluster, Slice, Rows>
     where
         P: CanApplyCast + CanApplyTranspose,
     {
@@ -308,14 +264,14 @@ impl Float for bf16 {
 impl Float for f8e4m3 {
     const ZERO: Self = f8e4m3::from_f32(0.0);
 
-    fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Kept: M>(
-        stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Packet>,
+    fn trim<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Time: M, Pkt: M, Kept: M>(
+        stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
     ) -> CommitTrimTensor<'l, { T }, Self, Chips, Cluster, Slice, Time, Kept>
     where
         P: CanApplyCast + CanApplyCommitTrim,
     {
         stream
-            .cast::<f8e4m3, m![{ Packet } # 32]>()
+            .cast::<f8e4m3, m![{ Pkt } # 32]>()
             .commit_trim::<Kept>()
     }
 
@@ -344,16 +300,7 @@ impl Float for f8e4m3 {
 
     fn pack<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Rows: M>(
         stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Rows, m![1 # 8]>,
-    ) -> CommitTrimTensor<
-        'l,
-        { T },
-        Self,
-        Chips,
-        Cluster,
-        Slice,
-        m![{ Rows } / ({ Symbol<Word<Self>> })],
-        m![{ Rows } % ({ Symbol<Word<Self>> })],
-    >
+    ) -> Packed<'l, T, Self, Chips, Cluster, Slice, Rows>
     where
         P: CanApplyCast + CanApplyTranspose,
     {

@@ -5,32 +5,29 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub use collective::{
-    AllGather, AllToAll, ChipShard, ClusterSwap, Cross4, Peer, Swap2, Swap4, TileWindow,
+    AllGather, AllToAll, ChipShard, ClusterSwap, Cross4, Halves, LandHalves, Peer, SendHalves,
+    SplitHalves, Swap2, Swap4, TileWindow,
 };
-pub use halves::{Halves, LandHalves, SendHalves, SplitHalves};
-pub use place::{LandTile, LoadTile, StageTile, StoreTile};
-pub use reorder::{Ring, Turn};
-
-pub use tile::{InnerTile, LeadingAxis};
-pub use view::{Prefix, at, at_mut};
+pub use tile::{InnerTile, LandTile, LeadingAxis, LoadTile, StageTile, StoreTile};
+pub use view::{Prefix, Ring, Turn, at, at_mut};
 
 use crate::Module;
 use crate::ops::primitives::method::{SLICES, Tdma, TransferMethod};
+use crate::tensor::mapping::Packet;
 use crate::tensor::memory::StackedTensor;
 use crate::tensor::quant::scaled::{ScaleFormat, Scaled};
 
 use register::check_vrf;
 
-mod chunk;
 mod collective;
-mod halves;
 mod ordered;
-mod place;
 mod register;
-mod reorder;
-pub mod route;
+pub(crate) mod route;
 mod tile;
 mod view;
+
+pub(super) type PktTime<D, E> = m![{ E } / ({ Symbol<Packet<D>> })];
+pub(super) type PktElem<D, E> = m![{ E } % ({ Symbol<Packet<D>> })];
 
 /// The values of a tensor at the places of `Dst`, moved by `Method`. It computes nothing: the
 /// destination's mapping names where every value comes from.

@@ -9,7 +9,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::rounded::Rounded;
+use super::Rounded;
 use crate::Module;
 
 /// `Lane` by `Groups` rows of `In % Chunk` inputs, input quads outermost.
@@ -163,51 +163,6 @@ where
     }
 }
 
-/// A weight slab against one batch's lanes, `Packet` by `Q` a packet: each slice's `Rows`
-/// outputs over `Inputs` inputs for each `Time` group, `Folded` ordering the sums to reduce.
-pub(crate) fn packets<
-    'l,
-    In: AxisName,
-    Rows: M,
-    Inputs: M,
-    Packet: M,
-    Time: M,
-    Folded: M,
-    Lane: M,
-    const Q: usize,
-    C: M,
-    S: M,
-    E: M,
-    L: M,
-    T: M,
-    X: M,
->(
-    device: &'l mut Device,
-    weight: &'l DmTensor<bf16, X, C, S, E>,
-    lanes: &'l TrfTensor<bf16, X, C, S, L, T>,
-) -> ContractTensor<'l, { Tu::Main }, f32, X, C, S, Folded, Lane> {
-    device
-        .main
-        .begin(weight.view())
-        .fetch::<m![{ Rows }, { Inputs }], m![{ Packet }, In % { Q }]>()
-        .collect::<
-            m![({ Rows }, { Inputs }), { Packet } / ({ Packet } / 2)],
-            m![{ Packet } % ({ Packet } / 2), In % { Q }],
-        >()
-        .contract_outer::<
-            m![{ Rows }, { Inputs }, { Time }],
-            m![{ Packet }, In % { Q }],
-            _,
-            _,
-            _,
-        >(
-            lanes,
-        )
-        .contract_packet::<Packet>()
-        .contract_time::<m![{ Rows }, { Time }]>()
-        .contract_lane::<Folded, Lane>(LaneMode::Interleaved)
-}
-
 fn partials<
     'l,
     const KEPT: usize,
@@ -234,20 +189,22 @@ fn partials<
             "a row register fills at most one of the two register banks"
         );
     }
-    packets::<
-        In,
-        m![{ Out } / 8],
-        m![In % ({ Chunk }) / 4],
-        m![{ Out } % 8],
-        Groups,
-        Partials<Out, Groups, KEPT>,
-        Lane,
-        4,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-    >(device, weight, register)
+    device
+        .main
+        .begin(weight.view())
+        .fetch::<m![{ Out } / 8, In % ({ Chunk }) / 4], m![{ Out } % 8, In % 4]>()
+        .collect::<
+            m![({ Out } / 8, In % ({ Chunk }) / 4), { Out } % 8 / ({ Out } % 8 / 2)],
+            m![{ Out } % 8 % ({ Out } % 8 / 2), In % 4],
+        >()
+        .contract_outer::<
+            m![{ Out } / 8, In % ({ Chunk }) / 4, { Groups }],
+            m![{ Out } % 8, In % 4],
+            _,
+            _,
+            _,
+        >(register)
+        .contract_packet::<m![{ Out } % 8]>()
+        .contract_time::<m![{ Out } / 8, { Groups }]>()
+        .contract_lane::<Partials<Out, Groups, KEPT>, Lane>(LaneMode::Interleaved)
 }

@@ -9,7 +9,7 @@ use dot::Contract;
 pub use parts::Parts;
 
 use super::pass::{Eight, Own, Plain, Quarter, read};
-use super::{Fetched, Float, Lanes, Words};
+use super::{Fetched, Float, Lanes};
 use crate::Module;
 use crate::ops::primitives::method::{ContractMethod, TensorUnit};
 use crate::tensor::map::{ConstMapping, SizeOf};
@@ -337,8 +337,31 @@ type Rows<
     ORDER,
     { Way4 },
 >;
-type WordRows<'l, const T: Tu, Stage, Chip, Cluster, Slice, Row, Over, Stashed = Fresh> =
-    Words<'l, T, Stage, Chip, Cluster, Slice, m![{ Row }, { Over } / 8], m![{ Over } % 8], Stashed>;
+type AcrossRows<'l, const T: Tu, Stage, Chip, Cluster, Group, Owner, Row, Over, Stashed = Fresh> =
+    Rows<
+        'l,
+        T,
+        Stage,
+        Chip,
+        Cluster,
+        Pair<Group, Owner>,
+        Row,
+        Symbol<Over>,
+        Stashed,
+        { InterFirst },
+    >;
+type WordRows<'l, const T: Tu, Stage, Chip, Cluster, Slice, Row, Over, Stashed = Fresh> = Eight<
+    'l,
+    T,
+    Stage,
+    Chip,
+    Cluster,
+    Slice,
+    m![{ Row }, { Over } / 8],
+    m![{ Over } % 8],
+    i32,
+    Stashed,
+>;
 
 impl<Dst> Fold<{ Monoid::Sum }, Dst> {
     pub const fn dot<Method: ContractMethod>(
@@ -421,16 +444,15 @@ where
             f32,
         ),
     ) -> Self::Output {
-        within::<BY, T, In, Chip, Cluster, Slice, Row, Over, Symbol<Over>, _, _, _>(
-            Unit::context(device),
-            input,
-            &self.1,
-            seed,
+        turn_rows(
+            within::<BY, T, In, Chip, Cluster, Slice, Row, Over, Symbol<Over>, _, _, _>(
+                Unit::context(device),
+                input,
+                &self.1,
+                seed,
+            )
+            .vector_final(),
         )
-        .vector_final()
-        .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
-        .commit_trim::<m![{ Row } % 2]>()
-        .commit()
     }
 }
 
@@ -482,7 +504,7 @@ where
         ),
     ) -> Self::Output {
         const { Slice::NO_COPIES };
-        let folded: DmTensor<f32, Chip, Cluster, Slice::Reduced, Row> =
+        let folded: DmTensor<f32, Chip, Cluster, Slice::Reduced, Row> = turn_rows(
             within::<BY, T, In, Chip, Cluster, Slice, Row, Over, m![Over % ({ Chunk })], _, _, _>(
                 Unit::context(device),
                 input,
@@ -490,10 +512,8 @@ where
                 seed,
             )
             .vector_inter_slice_reduce::<Slice::Reduced, Row>(const { BY.across() })
-            .vector_final()
-            .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
-            .commit_trim::<m![{ Row } % 2]>()
-            .commit();
+            .vector_final(),
+        );
         // SAFETY: every slice of a group holds the group's result.
         unsafe { folded.reshape() }
     }
@@ -541,30 +561,8 @@ where
     Seed: M,
     Unit: TensorUnit<Context = TuContext<T>>,
     F: for<'l> Fn(
-        Rows<
-            'l,
-            T,
-            Narrow,
-            Chip,
-            Cluster,
-            Pair<Group, Owner>,
-            Row,
-            Symbol<Over>,
-            Fresh,
-            { InterFirst },
-        >,
-    ) -> Rows<
-        'l,
-        T,
-        Stage,
-        Chip,
-        Cluster,
-        Pair<Group, Owner>,
-        Row,
-        Symbol<Over>,
-        Stashed,
-        { InterFirst },
-    >,
+        AcrossRows<'l, T, Narrow, Chip, Cluster, Group, Owner, Row, Over>,
+    ) -> AcrossRows<'l, T, Stage, Chip, Cluster, Group, Owner, Row, Over, Stashed>,
     Stage: stage::Stage + stage::CanTransitionTo<stage::IntraSliceReduce>,
     Stashed: StashState,
 {
@@ -594,15 +592,14 @@ where
             )
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_narrow_split::<m![{ Row }, Over / 4], m![Over % 4]>();
-        (self.1)(Lanes(stream))
-            .0
-            .vector_intra_slice_reduce::<Over, Row, m![1 # 4]>(const { BY.within() })
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(const { BY.seed() }, seed)
-            .vector_final()
-            .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
-            .commit_trim::<m![{ Row } % 2]>()
-            .commit()
+        turn_rows(
+            (self.1)(Lanes(stream))
+                .0
+                .vector_intra_slice_reduce::<Over, Row, m![1 # 4]>(const { BY.within() })
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_clip(const { BY.seed() }, seed)
+                .vector_final(),
+        )
     }
 }
 
@@ -616,30 +613,9 @@ impl<const BY: Monoid, Chip: M, Cluster: M, Group: M, Owner: M, Row: M, Over: Ax
     where
         Unit: TensorUnit<Context = TuContext<T>>,
         F: for<'l> Fn(
-            Rows<
-                'l,
-                T,
-                Narrow,
-                Chip,
-                Cluster,
-                Pair<Group, Owner>,
-                Row,
-                Symbol<Over>,
-                Fresh,
-                { InterFirst },
-            >,
-        ) -> Rows<
-            'l,
-            T,
-            Stage,
-            Chip,
-            Cluster,
-            Pair<Group, Owner>,
-            Row,
-            Symbol<Over>,
-            Stashed,
-            { InterFirst },
-        >,
+            AcrossRows<'l, T, Narrow, Chip, Cluster, Group, Owner, Row, Over>,
+        )
+            -> AcrossRows<'l, T, Stage, Chip, Cluster, Group, Owner, Row, Over, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {
@@ -779,8 +755,8 @@ impl<Chip: M, Cluster: M, Slice: M, Elem: M, Over: AxisName>
     where
         Unit: TensorUnit<Context = TuContext<T>>,
         F: for<'l> Fn(
-            Words<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8]>,
-        ) -> Words<
+            Eight<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8], i32>,
+        ) -> Eight<
             'l,
             T,
             Stage,
@@ -789,6 +765,7 @@ impl<Chip: M, Cluster: M, Slice: M, Elem: M, Over: AxisName>
             Slice,
             m![{ Elem } / 8],
             m![{ Elem } % 8],
+            i32,
             Stashed,
         >,
         Stage: stage::Stage,
@@ -809,8 +786,8 @@ where
     Over: AxisName,
     Unit: TensorUnit<Context = TuContext<T>>,
     F: for<'l> Fn(
-        Words<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8]>,
-    ) -> Words<
+        Eight<'l, T, Tag, Chip, Cluster, Slice, m![{ Elem } / 8], m![{ Elem } % 8], i32>,
+    ) -> Eight<
         'l,
         T,
         Stage,
@@ -819,6 +796,7 @@ where
         Slice,
         m![{ Elem } / 8],
         m![{ Elem } % 8],
+        i32,
         Stashed,
     >,
     Stage: stage::Stage + stage::CanTransitionTo<stage::Logic>,
@@ -915,16 +893,15 @@ where
             .collect::<m![{ Row }, Over / 8], m![Over % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero);
-        (self.1)(Lanes(stream))
-            .0
-            .vector_narrow_split::<m![{ Row }, Over / 4], m![Over % 4]>()
-            .vector_intra_slice_reduce::<Over, Row, m![1 # 4]>(const { BY.words().0 })
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(const { BY.words().2 }, seed)
-            .vector_final()
-            .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
-            .commit_trim::<m![{ Row } % 2]>()
-            .commit()
+        turn_rows(
+            (self.1)(Lanes(stream))
+                .0
+                .vector_narrow_split::<m![{ Row }, Over / 4], m![Over % 4]>()
+                .vector_intra_slice_reduce::<Over, Row, m![1 # 4]>(const { BY.words().0 })
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_clip(const { BY.words().2 }, seed)
+                .vector_final(),
+        )
     }
 }
 
@@ -1051,4 +1028,20 @@ where
         rows.vector_widen_pad::<m![1 # 8]>()
     };
     rows.vector_clip(const { BY.seed() }, seed)
+}
+
+fn turn_rows<
+    const T: Tu,
+    D: MaterializableScalar + VeScalar,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Row: M,
+>(
+    stream: VectorFinalTensor<'_, T, D, Chip, Cluster, Slice, Row, m![1 # 8]>,
+) -> DmTensor<D, Chip, Cluster, Slice, Row> {
+    stream
+        .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
+        .commit_trim::<m![{ Row } % 2]>()
+        .commit()
 }

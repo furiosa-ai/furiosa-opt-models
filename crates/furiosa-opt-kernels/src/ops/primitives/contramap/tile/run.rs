@@ -75,15 +75,11 @@ fn read_pair<
     index: usize,
 ) -> DmTensor<D, X, Cluster, Slice, Elem> {
     const {
-        let src_map = Pair::<Outer, Inner>::MAP;
-        let dst_all = Cluster::MAP.concat(Slice::MAP).concat(Elem::MAP);
-        let bcast_cluster = !Cluster::MAP.shares_axis(src_map)
-            && !Cluster::MAP.shares_axis(Slice::MAP)
-            && !Cluster::MAP.shares_axis(Elem::MAP);
+        let bcast_cluster = is_bcast_cluster::<Pair<Outer, Inner>, Cluster, Slice, Elem>();
         let chunk_map = if bcast_cluster {
             Slice::MAP.concat(Elem::MAP)
         } else {
-            dst_all
+            Cluster::MAP.concat(Slice::MAP).concat(Elem::MAP)
         };
         let covers = Inner::MAP.covers_named(chunk_map);
         let chunk = if bcast_cluster {
@@ -100,16 +96,12 @@ fn read_pair<
             "tiled HBM read chunk must match Inner, evenly divide source HBM volume, or cover a single prefix"
         );
         assert!(
-            covers || src_map.preserves_order(chunk_map),
+            covers || Pair::<Outer, Inner>::MAP.preserves_order(chunk_map),
             "tiled HBM read (Cluster, Slice, Elem) non-broadcast axes must preserve HBM row-major order"
         );
     }
     if const {
-        let src_map = Pair::<Outer, Inner>::MAP;
-        let bcast_cluster = !Cluster::MAP.shares_axis(src_map)
-            && !Cluster::MAP.shares_axis(Slice::MAP)
-            && !Cluster::MAP.shares_axis(Elem::MAP);
-        let chunk_map = if bcast_cluster {
+        let chunk_map = if is_bcast_cluster::<Pair<Outer, Inner>, Cluster, Slice, Elem>() {
             Slice::MAP.concat(Elem::MAP)
         } else {
             Cluster::MAP.concat(Slice::MAP).concat(Elem::MAP)
@@ -120,11 +112,7 @@ fn read_pair<
         src.view()
             .tile::<Outer, 1, m![1 # ({ Symbol<SizeOf<Outer>> }), { Inner }]>(tile)
             .to_dm(&mut device.tdma)
-    } else if const {
-        !Cluster::MAP.shares_axis(Pair::<Outer, Inner>::MAP)
-            && !Cluster::MAP.shares_axis(Slice::MAP)
-            && !Cluster::MAP.shares_axis(Elem::MAP)
-    } {
+    } else if const { is_bcast_cluster::<Pair<Outer, Inner>, Cluster, Slice, Elem>() } {
         read_chunk::<
             D,
             X,
@@ -228,6 +216,17 @@ fn read_cluster_chunk<
         { InnerChunk<Slice::Live, Elem::Live> }
     ]>(tile)
     .to_dm(&mut device.tdma)
+}
+
+const fn is_bcast_cluster<
+    Src: ConstMapping,
+    Cluster: ConstMapping,
+    Slice: ConstMapping,
+    Elem: ConstMapping,
+>() -> bool {
+    !Cluster::MAP.shares_axis(Src::MAP)
+        && !Cluster::MAP.shares_axis(Slice::MAP)
+        && !Cluster::MAP.shares_axis(Elem::MAP)
 }
 
 const fn is_cluster_outer(src: ConstMap, cluster: ConstMap) -> bool {
