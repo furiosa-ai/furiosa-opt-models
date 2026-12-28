@@ -6,12 +6,36 @@ from math import ceil, gcd, prod
 
 from ...cost.atoms import divisors
 from ...cost.logical import Floor
+from ...ir import mapping as mp
 from ...ir.graph import Graph
-from ...ir.plan import Collective, Factors, Kind, Layout, Partition, Plan, Tensor, Undecided
+from ...ir.plan import Collective, Factors, Kind, Layout, Op, Partition, Plan, Tensor, Undecided
 from ...ir.work import MemorySpace as Mem
+from .fold import distribute_results
 from .legality import DM_ALIGNMENT_BYTES, Limits, Placement
 
-__all__ = ["Projection", "project", "splits", "extents"]
+__all__ = ["Projection", "project", "splits", "extents", "operand"]
+
+
+def operand(op: Op[Undecided], src: Placement, dst: Placement, limits: Limits) -> Placement | None:
+    name, axes = src.tensor.id, src.tensor.axes
+    same = axes == dst.tensor.axes and src.memory == dst.memory == Mem.DM
+    space = op.ports.get(name, dst.space if same else src.space)
+    if name in op.port_partitions:
+        space = limits.partition(axes, op.port_partitions[name])
+        if not space:
+            return None
+    owners = dst.space.chip
+    replicas = (mp.Broadcast(size=1), mp.Broadcast(size=limits.machine.chips))
+    if op.local in src.space.chip.axes() and op.local in op.reduce_axes:
+        owners = src.space.chip
+    elif not owners.axes() <= axes.keys():
+        owners = replicas[0]
+    if src.space.chip in replicas and (not same or space == src.space):
+        owners = src.space.chip
+    explicit = name in op.ports or name in op.port_partitions
+    if explicit and space.chip != owners and not (space.chip in replicas and owners in replicas):
+        return None
+    return Placement(src.tensor, src.memory, space.model_copy(update={"chip": owners}))
 
 
 def extents(n: int, quantum: int, limits: Limits, shard: bool) -> list[int]:
@@ -181,7 +205,7 @@ class Projection:
                 ring = chip.cluster.pe.slices
                 for a in sorted(shape, key=lambda a: (a in local, shape[a]), reverse=reverse):
                     factor = gcd(left, shape[a])
-                    if local_roles and a in local:
+                    if a in roles[t.id]:
                         factor = gcd(ring, factor)
                         ring //= factor
                     elif local_roles and (a == axis or a in self.common) and len(shape) > 1:
@@ -218,6 +242,7 @@ class Projection:
                         )
             if ports:
                 ops[i] = op.model_copy(update={"port_partitions": ports})
+        distribute_results(ops, partition, chip.cluster.pe.slices)
         vectors = {Kind.POINTWISE, Kind.REDUCE, Kind.GATHER, Kind.ROUTE, Kind.SCATTER}
         flexible = {
             t.id

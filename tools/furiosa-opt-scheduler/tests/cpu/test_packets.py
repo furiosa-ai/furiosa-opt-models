@@ -3,12 +3,18 @@ import json
 import pytest
 
 from furiosa_opt_scheduler.cost.duration import Pricing
+from furiosa_opt_scheduler.ir.graph import Graph
 from furiosa_opt_scheduler.ir.mapping import Scalar
+from furiosa_opt_scheduler.ir.plan import Partition, Plan, Undecided
 from furiosa_opt_scheduler.ir.visa.schema import RawTensorOp
 from furiosa_opt_scheduler.ir.visa.tu import Registers, lower_tu
 from furiosa_opt_scheduler.ir.work import Allocation, ComputeUnit, MemorySpace, Ve
 from furiosa_opt_scheduler.machine import Machine, MemoryContention
+from furiosa_opt_scheduler.search.certificate import Certificate
+from furiosa_opt_scheduler.search.solve import solve
+from furiosa_opt_scheduler.search.space.legality import Limits
 from furiosa_opt_scheduler.search.space.packets import runs
+from furiosa_opt_scheduler.search.space.tiles import Table
 
 PRICE = Pricing(Machine(), MemoryContention.UNCONTENDED)
 MAIN, SUB = ComputeUnit.MAIN, ComputeUnit.SUB
@@ -88,6 +94,33 @@ def test_vector_clock() -> None:
 def test_run_domain() -> None:
     assert set(runs(168)) == {1, 2, 3, 4, 7, 8}
     assert set(runs(9)) == {1, 3}
+
+
+def test_graph_registers() -> None:
+    axes = dict(M=512, K=128)
+    part = Partition(cluster={"M": 2}, slice={"M": 256})
+    space = Limits(Machine(chips=1)).partition(axes, part)
+    assert space
+    tensors = [
+        dict(
+            id=n,
+            axes=list(axes),
+            memory="Vrf" if n == "s" else "Dm",
+            dtype="bf16",
+            space=space.model_dump(mode="json"),
+        )
+        for n in "xwsy"
+    ]
+    op = dict(id="zip", kind="ZipWith", inputs=list("xws"), outputs=["y"], dtype="bf16")
+    data = dict(chips=1, axes=axes, tensors=tensors, ops=[op])
+    graph = Graph.model_validate_json(json.dumps(data))
+    result = solve(graph)
+    assert isinstance(result, Certificate)
+    Certificate.model_validate_json(result.model_dump_json()).verify(graph)
+    fixed = Plan[Undecided].model_validate_json(result.plan.model_dump_json())
+    (item,) = Table.of(fixed).groups[0][0].rows[0].items
+    assert isinstance(item, Ve) and item.registers == (range(8),)
+    assert result.proof.fast_us == pytest.approx(0.250)
 
 
 def test_interleaved_fetch() -> None:

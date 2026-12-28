@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from itertools import product
 from math import prod
 
+from ...cost.logical import access
 from ...cost.transfer_synth import Boundary
 from ...ir import work
 from ...ir.plan import Collective, Decided, Kind, Method, Op, PlanError, Undecided
@@ -13,6 +14,7 @@ from .contraction import Contraction
 from .fold import exchange
 from .legality import Limits, Placement
 from .packets import orders
+from .projection import operand
 from .resources import Candidate, Resources, Service
 
 __all__ = ["Choices"]
@@ -80,10 +82,11 @@ class Choices:
         ports = {p.tensor.id: p for p in (*inputs, *outputs)}
 
         def load(p: Placement, write: bool, target: Placement) -> work.Hbm:
-            window = op.windows.get(p.tensor.id)
+            window = p.tensor.id in op.windows
+            view = ports[access(op, p.tensor.id)]
             if window:
-                target = ports[window]
-            volume = target.volume if window else p.volume
+                target = view
+            volume = view.volume
             gather = op.kind == Kind.GATHER and p.tensor.id == op.inputs[0]
             direction = work.HbmDirection.WRITE if write else work.HbmDirection.READ
             if gather:
@@ -155,22 +158,19 @@ class Choices:
         ):
             raise PlanError(f"{op.id}: output axes do not match operation")
         offers: list[dict[Method, tuple[work.Item, ...]]] = []
-        if op.kind == Kind.REDUCE and not self.limits.reduces(
-            inputs[0], out, op.reduce_axes, op.local
-        ):
+        if any(p.space.chip != out.space.chip for p in outputs[1:]):
             return
         for p in inputs:
-            name = p.tensor.id
-            same = p.tensor.axes == out.tensor.axes and p.memory == out.memory == Mem.DM
-            port = op.ports.get(name, out.space if same else p.space)
-            if name in op.port_partitions:
-                target = self.limits.partition(p.tensor.axes, op.port_partitions[name])
-                if target is None:
-                    return
-                port = target
-            ports[name] = Placement(p.tensor, p.memory, port)
-            offers.append(routes(p, ports[name]))
-        chips = max(p.tensor.volume // p.volume for p in (*inputs, out))
+            target = operand(op, p, out, self.limits)
+            if not target:
+                return
+            ports[p.tensor.id] = target
+            offers.append(routes(p, target))
+        if op.kind == Kind.REDUCE and not self.limits.reduces(
+            ports[op.inputs[0]], out, op.reduce_axes, op.local
+        ):
+            return
+        chips = max(p.tensor.volume // p.volume for p in ports.values())
         count = (
             out.tensor.elements if op.kind in (Kind.GATHER, Kind.ROUTE) else prod(sizes.values())
         ) // chips
@@ -250,7 +250,7 @@ class Choices:
                             commit_bytes=out.per_slice
                             if out.memory != Mem.HBM
                             else out.volume // slices,
-                        )
+                        ).allocate(p.per_slice for p in inputs if p.memory == Mem.VRF)
                 yield (
                     method,
                     (*prefix, body, *after),
