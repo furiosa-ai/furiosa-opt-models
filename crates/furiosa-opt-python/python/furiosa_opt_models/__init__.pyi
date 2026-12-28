@@ -1104,7 +1104,7 @@ class Tensor(typing.Generic[_M]):
             ValueError: `dtype` is unsupported or the byte length does not match `dtype` and
                 `shape`.
         """
-    def detach(self) -> Tensor[host.Storage]:
+    def detach(self: Tensor[host.Storage]) -> Tensor[host.Storage]:
         r"""
         This tensor with its bytes copied into host memory, apart from its checkpoint file.
 
@@ -1121,7 +1121,7 @@ class Tensor(typing.Generic[_M]):
         Raises:
             ValueError: The buffer is too small for `shape` and `dtype`.
         """
-    def write(self, bytes: bytes) -> None:
+    def write(self: Tensor[host.Dram], bytes: bytes) -> None:
         r"""
         Overwrite a host tensor's contents with raw little-endian `bytes`.
 

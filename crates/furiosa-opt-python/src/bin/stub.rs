@@ -123,9 +123,10 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 for (methods, memories) in [
                     (&["wait", "done"][..], &["host.Dram", "device.Dram"][..]),
                     (
-                        &["numpy", "__dlpack__", "__dlpack_device__"][..],
+                        &["numpy", "write", "__dlpack__", "__dlpack_device__"][..],
                         &["host.Dram"][..],
                     ),
+                    (&["detach"][..], &["host.Storage"][..]),
                     (&["__getitem__"][..], &["device.Dram"][..]),
                 ] {
                     text = narrow(text, "Tensor", methods, memories);
