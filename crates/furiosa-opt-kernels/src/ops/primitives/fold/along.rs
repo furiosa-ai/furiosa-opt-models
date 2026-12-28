@@ -553,6 +553,123 @@ where
     }
 }
 
+/// The tensor with the tag of each of its values in registers, and where the fold goes: `()` for a
+/// tensor of its own.
+impl<
+    'a,
+    'b,
+    const T: Tu,
+    const BY: Monoid,
+    S,
+    Tags,
+    In,
+    Mid,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    To,
+    Source,
+    Elem,
+    Axis,
+    O,
+    RowTime,
+    RowLane,
+    Rows,
+    RowPacket,
+    RowKept,
+    Reach,
+    Unit,
+    F,
+    G,
+    First,
+    Last,
+    FourTime,
+    Four,
+    Stashed,
+>
+    Module<(
+        (
+            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+            &'b VrfTensor<i4, Chip, Cluster, Slice, Tags>,
+        ),
+        S,
+    )>
+    for Fold<
+        BY,
+        DmTensor<Out, Chip, Cluster, To, Elem>,
+        Folded<Axis, O, RowTime, RowLane, Rows, RowPacket, RowKept, Reach>,
+        Unit,
+        Around<f32, Mid, F, G>,
+    >
+where
+    Tags: M,
+    S: Sink<T, Out, Chip, Cluster, To, Elem>,
+    In: MaterializableScalar + FetchCast<f32>,
+    Mid: Reduced,
+    Out: Stored,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Source: M,
+    Elem: M,
+    Axis: AxisName,
+    O: Fetching<In>,
+    RowTime: M,
+    RowLane: M,
+    Rows: M,
+    RowPacket: M,
+    RowKept: Keeps<Out, RowPacket>,
+    Reach: Reaches<BY, Out::Lane, Slice, To, Last>,
+    Unit: TensorUnit<Context = TuContext<T>>,
+    F: for<'l> Fn(
+        Eight<'l, T, Tag, Chip, Cluster, Slice, O::Time, O::Packet>,
+    ) -> Mapped<'l, T, First, Chip, Cluster, Slice, FourTime, Four, Mid, Stashed>,
+    G: for<'l> Fn(
+        Mapped<'l, T, IntraSliceReduce, Chip, Cluster, Slice, RowTime, RowLane, Mid, Stashed>,
+    )
+        -> Eight<'l, T, Last, Chip, Cluster, Slice, Rows, RowPacket, Out::Lane, Stashed>,
+    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
+    Last: stage::Stage,
+    FourTime: M,
+    Four: M,
+    Stashed: StashState,
+{
+    type Output = S::Output;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((input, tags), sink): (
+            (
+                DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+                &'b VrfTensor<i4, Chip, Cluster, Slice, Tags>,
+            ),
+            S,
+        ),
+    ) -> Self::Output {
+        let Around { f, g, .. } = &self.1;
+        let input = read::<T, O, _, _, _, _, _, _>(Unit::context(device), input);
+        let mapped = f(Lanes(input.vector_tagged(tags)));
+        let folded = g(Mid::within::<
+            BY,
+            T,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            Axis,
+            RowTime,
+            RowLane,
+        >(mapped));
+        RowKept::keep::<_, _, _, _, _, Elem, _>(Reach::reach(folded), sink)
+    }
+}
+
 /// A fold on `Main` hands its result to the vector registers.
 impl<
     'a,

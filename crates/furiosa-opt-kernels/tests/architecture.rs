@@ -83,7 +83,6 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/attention/full/paged/append/panel.rs",
     "src/ops/functional/attention/full/paged/append/wide_causal.rs",
     "src/ops/functional/attention/full/paged/causal/resident/state.rs",
-    "src/ops/functional/attention/full/paged/causal/streamed/score.rs",
     "src/ops/functional/attention/full/paged/gqa/items/attend.rs",
     "src/ops/functional/attention/full/paged/gqa/items/slots/attend.rs",
     "src/ops/functional/attention/gqa/shard.rs",

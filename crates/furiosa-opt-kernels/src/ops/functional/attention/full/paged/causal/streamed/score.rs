@@ -1,7 +1,7 @@
 //! Query-key scores and their peaks.
 
-use crate::ops::primitives::Contramap;
-use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Along, Contramap};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
@@ -115,48 +115,25 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>
             ),
         ),
     ) -> Self::Output {
-        masked(device, (scores, hidden))
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
-        .vector_intra_slice_reduce::<
-            Keys<KvHeads>,
-            m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2],
-            m![1 # 4],
-        >(IntraSliceReduceOpF32::Max)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .commit_trim::<m![1 # 2]>()
-        .commit()
+        type Rows<KvHeads, Groups> = m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2];
+        Fold::<
+            { Monoid::Max },
+            DmTensor<f32, _, _, _, _>,
+            Along<
+                Keys<KvHeads>,
+                Packets<m![{ Rows<KvHeads, Groups> }, { K<KvHeads> } / 8], m![{ K<KvHeads> } % 8]>,
+                Rows<KvHeads, Groups>,
+                m![1 # 2],
+            >,
+        >::on(
+            Main,
+            |x| {
+                x.select(HIDDEN, const { f32::from_bits(LOWEST) })
+                    .narrow()
+                    .mul(scale)
+            },
+            |peak| peak.pad(),
+        )
+        .forward(device, ((scores.view(), hidden), ()))
     }
-}
-
-pub(super) fn masked<'l, Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
-    device: &'l mut Device,
-    (scores, hidden): (
-        &'l Scores<Chips, KvHeads, Groups>,
-        &Hidden<Chips, KvHeads, Groups>,
-    ),
-) -> Masked<'l, Chips, KvHeads, Groups> {
-    let tagged = device
-        .main
-        .begin(scores.view())
-        .fetch::<
-            m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, { K<KvHeads> } / 8],
-            m![{ K<KvHeads> } % 8],
-        >()
-        .collect::<
-            m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, { K<KvHeads> } / 8],
-            m![{ K<KvHeads> } % 8],
-        >()
-        .vector_init()
-        .vector_tagged(hidden);
-    VectorTensor::<_, _, f32, _, _, _, _, _, _, _, _, _>::vector_logic_with_mode(
-        tagged,
-        LogicBinaryOpF32::BitAnd,
-        BinaryArgMode::Mode11,
-        Branched::imm(HIDDEN, f32::from_bits(LOWEST)),
-    )
-    .vector_narrow_split::<
-        m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, { K<KvHeads> } / 4],
-        m![{ K<KvHeads> } % 4],
-    >()
 }

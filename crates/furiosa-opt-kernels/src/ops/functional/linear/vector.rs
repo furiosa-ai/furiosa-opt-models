@@ -200,7 +200,7 @@ impl Add {
 pub(crate) mod norm {
     use core::marker::PhantomData;
 
-    use furiosa_opt_std::prelude::stage::{Standalone, VeOrder::IntraFirst, Way::Way4};
+    use furiosa_opt_std::prelude::stage::{VeOrder::IntraFirst, Way::Way4};
     use furiosa_opt_std::prelude::*;
 
     /// How a norm's passes move rows: `FetchTime` packets of `FetchPacket` from DM, FP32 `Time` packets

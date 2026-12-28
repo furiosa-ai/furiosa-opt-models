@@ -76,21 +76,6 @@ pub type Hidden<Chips, KvHeads, Groups> = VrfTensor<
     Slices<KvHeads>,
     m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, { K<KvHeads> }],
 >;
-pub type Masked<'l, Chips, KvHeads, Groups> = VectorTensor<
-    'l,
-    { Tu::Main },
-    stage::Narrow,
-    f32,
-    Chips,
-    Cluster<KvHeads>,
-    Slices<KvHeads>,
-    m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, { K<KvHeads> } / 4],
-    m![{ K<KvHeads> } % 4],
-    Fresh,
-    { stage::VeOrder::IntraFirst },
-    stage::Standalone,
-    { stage::Way::Way4 },
->;
 pub type Peak<Chips, KvHeads, Groups> = DmTensor<
     f32,
     Chips,
