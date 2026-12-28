@@ -84,7 +84,8 @@ def test_trf_slots(size: int) -> None:
 
 def test_shift_roundtrip() -> None:
     expr = mp.Shift(axis=mp.At(index=7), offset=-2)
-    assert mp.parse(mp.render(expr)) == Ok(expr)
+    assert mp.parse("m![At(7) - Shift(2)]") == Ok(expr)
+    assert not hasattr(mp, "render")
 
 
 def test_shift_capacity() -> None:

@@ -35,12 +35,12 @@ from .nodes import (
     UnaryMapping,
     size,
 )
-from .syntax import parse, render
+from .syntax import parse
 
 __all__ = [
     "STRICT", "At", "Broadcast", "DpePrecision", "Factor", "FactorKind", "Mapping", "MappingDoc",
     "MappingLeaf", "MappingNode", "Modulo", "MoveRule", "Padding", "PaddingKind", "Pair",
     "Resize", "Scalar", "Shift", "Stride", "StrictModel", "Symbol", "UnaryMapping",
     "coalesced_run", "contiguous_run", "factor_to_mapping", "factors_to_mapping", "merge_factors",
-    "move_factors", "parse", "permute_factors", "render", "size", "split_factor", "to_factors",
+    "move_factors", "parse", "permute_factors", "size", "split_factor", "to_factors",
 ]  # fmt: skip
