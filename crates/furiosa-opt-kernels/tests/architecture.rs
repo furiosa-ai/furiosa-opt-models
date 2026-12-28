@@ -78,8 +78,6 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/attention/flash.rs",
     "src/ops/functional/attention/flash/single_pass.rs",
     "src/ops/functional/attention/flash/single_pass/half.rs",
-    "src/ops/functional/attention/full/head.rs",
-    "src/ops/functional/attention/full/mod.rs",
     "src/ops/functional/attention/full/paged/append/fresh.rs",
     "src/ops/functional/attention/full/paged/append/history.rs",
     "src/ops/functional/attention/full/paged/append/panel.rs",

@@ -769,9 +769,9 @@ impl<D: Scalar, Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<D
 /// Head rows of a row sequence in HBM.
 pub(crate) mod heads {
     use crate::Module;
-    use crate::ops::functional::normalization::{self, Root, Scale, Squares};
-    use crate::ops::primitives::Contramap;
+    use crate::ops::functional::normalization::{self, Scale, Squares};
     use crate::ops::primitives::method::{Direct, Sub};
+    use crate::ops::primitives::{Contramap, Map, Packets};
     use crate::tensor::live::Live;
     use core::borrow::Borrow;
     use furiosa_opt_std::prelude::*;
@@ -966,12 +966,11 @@ pub(crate) mod heads {
                     .vector_final()
                     .commit_trim::<m![1 # 8]>()
                     .commit();
-                Root::<Rows<Count, Width, Head>, m![1 # 8]>::of(
-                    &mut device.sub,
-                    mean.view(),
-                    |square| square.vector_fp_binary(FpBinaryOp::AddF, epsilon),
+                Map::<VrfTensor<f32, _, _, _, _>, Packets<Rows<Count, Width, Head>, m![1 # 8]>>::on(
+                    Sub,
+                    |x| x.first().add(epsilon).rsqrt().pad(),
                 )
-                .to_vrf()
+                .forward(&mut *device, mean.view())
             };
 
             let scale = |device: &mut Device,
@@ -1156,12 +1155,11 @@ pub(crate) mod heads {
                     .vector_final()
                     .commit_trim::<m![1 # 8]>()
                     .commit();
-                Root::<Rows<Count, Width, Head>, m![1 # 8]>::of(
-                    &mut device.sub,
-                    mean.view(),
-                    |square| square.vector_fp_binary(FpBinaryOp::AddF, epsilon),
+                Map::<VrfTensor<f32, _, _, _, _>, Packets<Rows<Count, Width, Head>, m![1 # 8]>>::on(
+                    Sub,
+                    |x| x.first().add(epsilon).rsqrt().pad(),
                 )
-                .to_vrf()
+                .forward(&mut *device, mean.view())
             };
 
             let scale = |device: &mut Device,
@@ -1261,11 +1259,9 @@ pub(crate) mod heads {
     /// next tile arrives, and the last one stores, while the current one computes.
     pub(crate) mod tiles {
         use crate::Module as _;
-        use crate::ops::functional::normalization::{Root, Scale, Squares};
-        use crate::ops::primitives::Contramap;
-        use crate::ops::primitives::method::Main;
-        use crate::ops::primitives::method::{Direct, Sub};
-        use crate::ops::primitives::{Map, Packets};
+        use crate::ops::functional::normalization::{Scale, Squares};
+        use crate::ops::primitives::method::{Direct, Main, Sub};
+        use crate::ops::primitives::{Contramap, Map, Packets};
         use core::borrow::Borrow;
         use furiosa_opt_std::prelude::*;
         use std::marker::PhantomData;
@@ -1791,10 +1787,11 @@ pub(crate) mod heads {
                     .commit_trim::<m![1 # 8]>()
                     .commit();
                 let inverse: RowOperand<Width, Head, Chips, Q> =
-                    Root::<m![{ Q }], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| {
-                        square.vector_fp_binary(FpBinaryOp::AddF, &self.epsilon)
-                    })
-                    .to_vrf();
+                    Map::<VrfTensor<f32, _, _, _, _>, Packets<m![{ Q }], m![1 # 8]>>::on(
+                        Sub,
+                        |x| x.first().add(&self.epsilon).rsqrt().pad(),
+                    )
+                    .forward(&mut *device, mean.view());
                 Scale::<super::Norm<Q, Head>>::of(
                     &mut device.main,
                     rows.view(),

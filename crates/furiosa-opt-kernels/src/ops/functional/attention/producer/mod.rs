@@ -1,13 +1,10 @@
 use super::{Chip, geometry};
 use crate::Module;
 use crate::ops::functional::linear;
-use crate::ops::functional::normalization::{Lanes, RmsNorm, Root, Scale, Squares};
-use crate::ops::primitives::Fold;
-use crate::ops::primitives::Monoid;
-use crate::ops::primitives::Packets;
+use crate::ops::functional::normalization::{Lanes, RmsNorm, Scale, Squares};
 use crate::ops::primitives::fold::dot::products::{Between, Plain, Products, Stay, Turned};
 use crate::ops::primitives::method::{Direct, Sub};
-use crate::ops::primitives::{Contramap, Routed};
+use crate::ops::primitives::{Contramap, Fold, Map, Monoid, Packets, Routed};
 use crate::tensor::Weight;
 use crate::tensor::mapping::RowGroups as Layout;
 use furiosa_opt_std::prelude::*;
@@ -156,7 +153,10 @@ fn normalize<
     // SAFETY: the all-reduced statistic occupies every feature slice of its own head.
     let mean: DmTensor<f32, Chip, Chips, S, m![Rows, 1 # 8]> = unsafe { mean.reshape() };
     let inverse: VrfTensor<f32, Chip, Chips, S, m![Rows, 1 # 8]> =
-        Root::<m![Rows], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square).to_vrf();
+        Map::<VrfTensor<f32, _, _, _, _>, Packets<m![Rows], m![1 # 8]>>::on(Sub, |x| {
+            x.first().rsqrt().pad()
+        })
+        .forward(&mut *device, mean.view());
     let weight: DmTensor<bf16, Chip, Chips, S, m![Head % ({ Part })]> =
         norm.weight().tensor().to_dm(&mut device.tdma);
     let weight: VrfTensor<f32, Chip, Chips, S, m![Rows, Head % ({ Part }) # 8]> =

@@ -203,14 +203,6 @@ pub(crate) mod norm {
     use furiosa_opt_std::prelude::stage::{Standalone, VeOrder::IntraFirst, Way::Way4};
     use furiosa_opt_std::prelude::*;
 
-    /// FP32 rows in four lanes at stage `Stage` of a vector pass in unit `U`.
-    type Stream<'l, const U: Tu, Stage, X, C, S, T, P> =
-        VectorTensor<'l, U, Stage, f32, X, C, S, T, P, Fresh, { IntraFirst }, Standalone, { Way4 }>;
-
-    /// Each row's mean square at stage `Stage` of its root pass, one value in four lanes.
-    type Row<'l, const U: Tu, Stage, X, C, S, Rows> =
-        Stream<'l, U, Stage, X, C, S, Rows, m![1 # 4]>;
-
     /// How a norm's passes move rows: `FetchTime` packets of `FetchPacket` from DM, FP32 `Time` packets
     /// of `Packet`, four-lane `Narrow` packets of `Half` for arithmetic, `Stored` values back to DM.
     pub(crate) struct Lanes<
@@ -343,38 +335,6 @@ pub(crate) mod norm {
                     ClipBinaryOpF32::Add,
                     const { f32::from_bits(EPSILON as u32) / Slices::SIZE as f32 },
                 )
-        }
-    }
-
-    /// The inverse root of each of the `Rows` mean squares, read in `Fetched` packets.
-    pub(crate) struct Root<Rows, Fetched>(PhantomData<(Rows, Fetched)>);
-
-    impl<Rows: M, Fetched: M> Root<Rows, Fetched> {
-        /// `1 / sqrt(square + epsilon)` of each mean square in `statistic`, in the eight lanes a scale
-        /// pass reads; `epsilon` adds a loaded epsilon, or passes on a square that already holds it.
-        pub(crate) fn of<'l, const U: Tu, X: M, C: M, S: M, E: M, Added>(
-            tu: &'l mut TuContext<U>,
-            statistic: DmTensorView<'l, f32, X, C, S, E>,
-            epsilon: impl FnOnce(
-                Row<'l, U, stage::Narrow, X, C, S, Rows>,
-            ) -> Row<'l, U, Added, X, C, S, Rows>,
-        ) -> VectorFinalTensor<'l, U, f32, X, C, S, Rows, m![1 # 8]>
-        where
-            Added: stage::Stage + stage::CanTransitionTo<stage::Fp>,
-        {
-            let square = tu
-                .begin(statistic)
-                .fetch::<Rows, Fetched>()
-                .fetch_cast::<f32>()
-                .collect::<Rows, m![1 # 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_trim::<m![1 # 4]>();
-            epsilon(square)
-                .vector_fp_unary(FpUnaryOp::Sqrt)
-                .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_final()
         }
     }
 

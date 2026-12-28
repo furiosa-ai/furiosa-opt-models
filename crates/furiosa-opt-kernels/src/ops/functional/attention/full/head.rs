@@ -4,9 +4,9 @@ use crate::module::Begin;
 use crate::module::Either;
 use crate::ops::functional::normalization::span::kernel;
 use crate::ops::functional::normalization::tiling::whole;
-use crate::ops::functional::normalization::{self, Root, Scaled};
-use crate::ops::primitives::Contramap;
-use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::functional::normalization::{self, Scaled};
+use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Along, Contramap, Fold, Map, Monoid, Packets};
 use crate::tensor::Weight;
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
@@ -101,28 +101,24 @@ impl<Head: AxisName, L: M, K: M, C: M, P: M, const EPSILON: usize>
         let weight = unsafe { self.weight.view().reshape::<Chip, C, P, m![Head]>() };
         let gain: VrfTensor<f32, Chip, C, P, m![Head]> =
             Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, weight);
-        let variance: DmTensor<f32, Chip, C, P, m![{ T<L, K> }, 1 # 8]> = device
-            .main
-            .begin(rows.view())
-            .fetch::<m![{ T<L, K> }, Head / 8], m![Head % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ T<L, K> }, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ T<L, K> }, Head / 4], m![Head % 4]>()
-            .vector_stash()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-            .vector_intra_slice_reduce::<Head, T<L, K>, m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_fp_div(const { Head::SIZE as f32 })
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit();
-        let inverse: VrfTensor<f32, Chip, C, P, m![{ T<L, K> }, 1 # 8]> =
-            Root::<T<L, K>, m![1 # 2]>::of(&mut device.main, variance.view(), |square| {
-                square.vector_fp_binary(FpBinaryOp::AddF, f32::from_bits(EPSILON as u32))
-            })
-            .to_vrf(&mut device.sub);
+        let variance: DmTensor<f32, Chip, C, P, m![{ T<L, K> }, 1 # 8]> = Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, _, _, _, _>,
+            Along<Head, Packets<m![{ T<L, K> }, Head / 8], m![Head % 8]>, T<L, K>, m![1 # 2]>,
+        >::on(
+            Main,
+            |x| x.narrow().square(),
+            |sum| sum.div(const { Head::SIZE as f32 }).pad(),
+        )
+        .forward(&mut *device, rows.view());
+        let inverse: VrfTensor<f32, Chip, C, P, m![{ T<L, K> }, 1 # 8]> = Map::<
+            VrfTensor<f32, _, _, _, _>,
+            Packets<T<L, K>, m![1 # 8], m![1 # 8], T<L, K>, m![1 # 2]>,
+        >::on(
+            Main,
+            |x| x.first().add(f32::from_bits(EPSILON as u32)).rsqrt().pad(),
+        )
+        .forward(&mut *device, variance.view());
         let normalized: DmTensor<bf16, Chip, C, P, m![{ T<L, K> }, Head]> =
             normalization::Scale::<kernel::Rows<T<L, K>, m![Head]>>::of(
                 &mut device.main,
