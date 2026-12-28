@@ -89,8 +89,8 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
 <div class="fit" markdown>
 
-![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. The plugins, the Python package and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](assets/stack-light.svg#only-light)
-![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. The plugins, the Python package and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](assets/stack-dark.svg#only-dark)
+![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. furiosa-opt-models serves on the host, above the device kernels of furiosa-opt-kernels. The plugins and both crates make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](assets/stack-light.svg#only-light)
+![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. furiosa-opt-models serves on the host, above the device kernels of furiosa-opt-kernels. The plugins and both crates make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](assets/stack-dark.svg#only-dark)
 
 <div markdown>
 
