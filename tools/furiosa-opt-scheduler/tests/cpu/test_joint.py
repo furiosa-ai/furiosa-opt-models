@@ -153,6 +153,17 @@ def test_clique_consumer() -> None:
     assert joint.solve(5600) is None
 
 
+def test_joint_ceiling() -> None:
+    tasks = [Task(n, [Alternative(ps, 1, {})], {}) for n, ps in [("a", 1000), ("b", 500)]]
+    joint = Joint(tasks, (), launch=Launch(2))
+    assert joint.solve(3000) is None
+    assert joint.solve() is None
+    with pytest.raises(PlanError):
+        joint.solve(3001)
+    fresh = Joint(tasks, (), launch=Launch(2)).solve(3001)
+    assert fresh and fresh.lower_ps == 3000
+
+
 def test_canonical_clock() -> None:
     """Tied launches issue the short job first and visit each binding once."""
     tasks = [

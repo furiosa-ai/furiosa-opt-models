@@ -5,7 +5,7 @@ from typing import NamedTuple
 
 from ortools.sat.python import cp_model as cp
 
-from ...structures.cycle import Clock, Cycle, Job, Position
+from ...structures.cycle import Clock, Cycle, Job, PlanError, Position
 from .benders_master import MasterChoice, MasterModel
 from .launch import Launch
 from .modulo import TICK, Unresolved, configure_solver, enforce_if
@@ -128,9 +128,12 @@ class Joint:
         """Visit one clock per binding, not every replay-distinct issue order."""
         return self.master.add_nogood(result.choice)
 
-    def solve(self, ceiling: int = 1 << 60) -> Solution | None:
+    def solve(self, ceiling: int | None = None) -> Solution | None:
+        """Continue at the current ceiling or tighten it; relaxation requires a fresh model."""
         model = self.master.model
-        if ceiling < self.bound:
+        if ceiling is not None and ceiling > self.bound:
+            raise PlanError("cannot relax a joint ceiling; start a new search")
+        if ceiling is not None and ceiling < self.bound:
             for load in self.loads:
                 model.add(load < ceiling)
             if self.cost is not None:
