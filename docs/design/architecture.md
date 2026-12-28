@@ -8,27 +8,28 @@ Each concept has one owner. For API details, see the [models reference](../refer
 A serving call enters at the top and descends one layer at a time.
 Weights take the same path once, at load.
 
-![Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; Furiosa LLM, coming soon, runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](../assets/stack-light.svg#only-light)
-![Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; Furiosa LLM, coming soon, runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](../assets/stack-dark.svg#only-dark)
+| Layer | Components | Serving call | Weight load |
+| --- | --- | --- | --- |
+| Framework integrations | `furiosa-opt-vllm`, `furiosa-opt-sglang` | Schedules requests, packs device batches, samples outputs | Opens `Checkpoint`, chooses model root, allocates `Cache` |
+| Host serving | `furiosa-opt-models`, `furiosa-opt-python` | Plans batch & cache views, submits compiled device launches | Validates configs, stages & shards leaves (`Storage` → `Dram`) |
+| Device kernels | `furiosa-opt-kernels` | Runs compiled `Module<Args>` graphs on `device::Dram` | Defines typed weight trees (`Memory`, `StackedTensor`) |
+| Accelerator | RNGD (`furiosa-opt-std`) | Executes scheduled vISA kernels & PDMA transfers | Holds device HBM allocations |
 
 Dependencies point down only. No layer calls up, and each layer below works without the layers above it.
 A Rust caller can drive host serving directly, and a device kernel runs with no checkpoint at all.
 
 ## Terms
 
-Every section below uses the terms in this section.
-Read them first.
-
 ### Memory states
 
 The type parameter of a tensor or model root names the memory it lives in, and the same weights move through three states.
 Rust and Python use the same names; Python writes `host::Storage` as `host.Storage`.
 
-| State | A root holds | Callable |
+| Memory | What it holds | Operations |
 | --- | --- | --- |
-| `host::Storage` | A validated load plan. No weight bytes are loaded. | No |
-| `host::Dram` | Weights in kernel layout, in host memory | No |
-| `device::Dram` | Weights in device HBM | Yes, a call runs on a device |
+| `host::Storage` | Validated checkpoint metadata and mapped files (0 weight bytes loaded) | `spec`, `to_host`, `to_device` |
+| `host::Dram` | Kernel-laid-out weights in host DRAM | `spec`, `to_device`, `replace`, `overwrite` |
+| `device::Dram` | Kernel-laid-out weights in device HBM | `spec`, `forward`, `to_host`, `replace`, `overwrite` |
 
 ### Model taxonomy
 
@@ -50,7 +51,7 @@ Each row owns what its responsibility column names and leaves the rest to the ro
 | Layer | Components | Responsibility | Public surface | Leaves to others |
 | --- | --- | --- | --- | --- |
 | Framework integrations | `furiosa-opt-vllm`, `furiosa-opt-sglang` | Serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, HTTP and OpenAI API | Framework plugin interfaces | Device kernels, checkpoint packing, HBM layout |
-| Host serving | `furiosa-opt-models` (Rust crate), `furiosa-opt-python` (PyO3 binding, `furiosa_opt_models` wheel) | Checkpoint loading, config validation, registry, memory lifecycle, KV cache, batch planning, model roots | `Checkpoint`, `Tensor<M>`, `Cache`, `Batch`, `Adapter<M>`, `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, `Diffusion`, `new`, `spec`, `to_host`, `to_device`, `replace`, `overwrite`, and their `.pyi` stubs | Device vISA, request scheduling, cache block allocation, sampling, framework policy |
+| Host serving | `furiosa-opt-models` (Rust crate), `furiosa-opt-python` (PyO3 binding, `furiosa_opt_models` wheel) | Checkpoint loading, config validation, registry, memory lifecycle, KV cache, batch planning, model roots | Checkpoints, typed tensors, model roots, caches, batches, adapters, and their 1:1 Python bindings | Device vISA, request scheduling, cache block allocation, sampling, framework policy |
 | Device kernels | `furiosa-opt-kernels` | Numerical ops, reusable modules, sized model trees, schedules | `Module<Args>` (the only public device trait), `Memory` | Checkpoint I/O, host staging, registry, batching, serving |
 
 ## 1. Framework integrations

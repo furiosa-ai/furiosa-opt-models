@@ -4,12 +4,12 @@ Add a model whose leaf operations already have kernels.
 If one is missing, add it first, as the conditional first step below describes.
 The composition example is Mistral NeMo, and the later steps follow the Qwen3 files; to write the composition itself, see [Model composition](compose.md).
 
-A model whose family is already scheduled takes three edits: its file in `models/`, its checks and loads in `checkpoint/`, and its row in `registry/mod.rs`.
+A model whose kind is already scheduled takes three edits: its file in `models/`, its checks and loads in `checkpoint/`, and its row in `registry/mod.rs`.
 
 | Step | File |
 |---|---|
 | Add missing leaf ops (if needed) | `crates/furiosa-opt-kernels/src/ops/`, see [Writing a kernel](kernel.md) |
-| Define the composition | `crates/furiosa-opt-kernels/src/models/<family>/<model type>.rs` |
+| Define the composition | `crates/furiosa-opt-kernels/src/models/<kind>/<model type>.rs` |
 | Schedule it | [`models/decoder/tokenwise.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/tokenwise.rs) |
 | Validate its config | [`checkpoint/config/kinds/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/kinds/mod.rs) |
 | Load its weights | [`checkpoint/impls/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/impls/mod.rs) |
@@ -27,7 +27,7 @@ A leaf that lacks a kernel still lets the model compile and load, but its first 
 
 ## Define the composition
 
-Create the model type's file in its family's directory of `models/`, declare it in that directory's `mod.rs` with `pub mod <model type>;`, and compose existing modules at the checkpoint's dimensions:
+Create the model type's file in its kind's directory of `models/`, declare it in that directory's `mod.rs` with `pub mod <model type>;`, and compose existing modules at the checkpoint's dimensions:
 
 ```rust
 --8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
