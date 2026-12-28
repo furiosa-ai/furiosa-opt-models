@@ -24,6 +24,8 @@ class PreparedFrames:
     Per-call talker hidden state returned by `Speaker.forward` and consumed once by `Speaker.frames`.
     """
 
+    ...
+
 @typing.final
 class Speaker:
     r"""
