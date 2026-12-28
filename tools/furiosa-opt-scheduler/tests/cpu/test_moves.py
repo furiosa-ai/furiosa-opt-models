@@ -1,12 +1,14 @@
 import json
 
 import pytest
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from furiosa_opt_scheduler.cost.logical import Floor
+from furiosa_opt_scheduler.cost.transfer_synth import Boundary
 from furiosa_opt_scheduler.ir import mapping as mp
 from furiosa_opt_scheduler.ir.graph import Graph
-from furiosa_opt_scheduler.ir.plan import Partition
+from furiosa_opt_scheduler.ir.plan import Layout, Method, Partition
+from furiosa_opt_scheduler.ir.work import Link, LinkKind
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.optimization.csp.benders import SearchError
 from furiosa_opt_scheduler.search.certificate import Certificate
@@ -132,3 +134,84 @@ def test_replica_remap(transfer: bool) -> None:
     )
     with pytest.raises(SearchError):
         solve(graph)
+
+
+AXES = dict(M=1024, K=1024, B=64)
+LOCAL = {"B": 64}
+
+
+def links(src: Partition | Layout, dst: Partition | Layout) -> list[Link]:
+    machine = Machine(chips=4)
+    limits = Limits(machine)
+    a, b = (limits.partition(AXES, p) if isinstance(p, Partition) else p for p in (src, dst))
+    assert a and b
+    boundary = Boundary("x", mp.Scalar.BF16, AXES, 2 * 1024 * 1024 * 64)
+    routes = boundary.routes(a, b, machine)
+    assert Method.IDENTITY not in routes
+    return [item for items in routes.values() for item in items if isinstance(item, Link)]
+
+
+@pytest.mark.parametrize(
+    "src,dst,kind,share",
+    [
+        ({"M": 4}, {"K": 4}, LinkKind.ALL_TO_ALL, 3 / 16),
+        ({"M": 4}, {}, LinkKind.ALL_GATHER, 3 / 4),
+        ({"M": 2, "_": 2}, {"K": 2, "_": 2}, None, 0),
+        ({"M": 2, "_": 2}, {"K": 4}, None, 0),
+        ({"M": 4}, {"K": 2, "_": 2}, None, 0),
+        ({"M": 2, "_": 2}, {}, None, 0),
+    ],
+)
+def test_chip_replicas(
+    src: dict[str, int], dst: dict[str, int], kind: LinkKind | None, share: float
+) -> None:
+    """Collectives span every chip; partial replicas need a subgroup exchange."""
+    found = links(Partition(chip=src, slice=LOCAL), Partition(chip=dst, slice=LOCAL))
+    assert {(item.kind, item.bytes_count) for item in found} == (
+        {(kind, 2 * 1024 * 1024 * 64 * share)} if kind else set()
+    )
+
+
+@pytest.mark.parametrize("chip", [{"K": 2, "_": 2}, {}])
+def test_subgroup_exchange(chip: dict[str, int]) -> None:
+    axes = dict(M=1024, K=1024)
+    limits = Limits(Machine(chips=4))
+    parts = dict(x={"M": 2, "_": 2}, y=chip)
+    tensors: list[dict[str, str | list[str] | dict[str, JsonValue]]] = []
+    for name, part in parts.items():
+        space = limits.partition(axes, Partition(chip=part, slice={"K": 64}))
+        assert space
+        layout = space.model_dump(mode="json")
+        tensors.append(dict(id=name, axes=list(axes), memory="Dm", dtype="bf16", space=layout))
+    op = dict(id="copy", kind="Contramap", mapping="Transfer", dtype="bf16")
+    ops = [op | dict(inputs=["x"], outputs=["y"])]
+    graph = Graph.model_validate_json(
+        json.dumps(dict(chips=4, axes=axes, tensors=tensors, ops=ops))
+    )
+    with pytest.raises(SearchError):
+        solve(graph)
+
+
+@pytest.mark.parametrize("chip", [{"K": 4}, {}])
+@pytest.mark.parametrize(
+    "local",
+    [
+        Partition(slice={"K": 64}),
+        Partition(cluster={"K": 2}, slice=LOCAL),
+        Partition(slice=LOCAL, lane={"K": 8}),
+    ],
+)
+def test_chip_remap(chip: dict[str, int], local: Partition) -> None:
+    """A link does not also move data between slices, clusters or lanes."""
+    remote = local.model_copy(update={"chip": chip})
+    assert not links(Partition(chip={"M": 4}, slice=LOCAL), remote)
+
+
+@pytest.mark.parametrize("chip", [{"M": 4}, {"M": 2, "_": 2}])
+def test_root_gather(chip: dict[str, int]) -> None:
+    """One root receives every shard that it does not already hold."""
+    space = Limits(Machine(chips=4)).partition(AXES, Partition(slice=LOCAL))
+    assert space
+    root = space.model_copy(update={"chip": mp.At(index=0)})
+    volumes = {item.bytes_count for item in links(Partition(chip=chip, slice=LOCAL), root)}
+    assert volumes == ({2 * 1024 * 1024 * 64 * 3 // 4} if "_" not in chip else set())

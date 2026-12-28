@@ -4,8 +4,18 @@ import pytest
 
 from furiosa_opt_scheduler.ir.fusion import variants
 from furiosa_opt_scheduler.ir.graph import Graph
-from furiosa_opt_scheduler.ir.plan import Partition, Plan, Undecided
-from furiosa_opt_scheduler.ir.work import Ve
+from furiosa_opt_scheduler.ir.mapping import At, Scalar
+from furiosa_opt_scheduler.ir.plan import (
+    Decided,
+    Kind,
+    Method,
+    Op,
+    Partition,
+    Plan,
+    Tensor,
+    Undecided,
+)
+from furiosa_opt_scheduler.ir.work import MemorySpace, Ve
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.search.certificate import Certificate
 from furiosa_opt_scheduler.search.solve import solve
@@ -72,3 +82,37 @@ def test_fused_owners(order: str) -> None:
     )
     _, fused = variants(graph)
     assert not Search(fused, {}, limits, {}).winner(1 << 60)
+
+
+def test_replicated_floor() -> None:
+    """Chip replicas repeat array work instead of sharing it."""
+    axes = dict(M=2048, K=512, N=512)
+    limits = Limits(Machine(chips=4))
+    chip = {"M": 2, "_": 2}
+    parts = dict(
+        x=Partition(chip=chip, slice={"M": 256}),
+        w=Partition(slice={"_": 256}),
+        y=Partition(chip=chip, slice={"M": 256}),
+    )
+    tensors: list[Tensor[Decided]] = []
+    for (name, part), names in zip(parts.items(), ("MK", "KN", "MN"), strict=True):
+        shape = {a: axes[a] for a in names}
+        space = limits.partition(shape, part)
+        assert space
+        tensors.append(
+            Tensor[Decided](
+                id=name, axes=shape, dtype=Scalar.BF16, memory=MemorySpace.DM, space=space
+            )
+        )
+    dot = Op[Decided](
+        id="dot",
+        kind=Kind.CONTRACT,
+        inputs=("x", "w"),
+        outputs=("y",),
+        reduce_axes=("K",),
+        dtype=Scalar.BF16,
+        method=Method.MAIN,
+        sequence=At(index=0),
+    )
+    plan = Plan[Decided](chips=4, tensors=tuple(tensors), ops=(dot,))
+    assert Certificate.array_floor(plan) == pytest.approx(2.048)

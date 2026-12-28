@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Collection, Sequence
 from collections.abc import Mapping as PyMapping
-from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -19,6 +19,7 @@ __all__ = [
     "merge_factors",
     "move_factors",
     "permute_factors",
+    "shards",
     "split_factor",
     "to_factors",
 ]
@@ -147,6 +148,15 @@ def to_factors(node: Mapping, sizes: PyMapping[str, int]) -> tuple[Factor, ...] 
             return None
         return sp[0 if isinstance(node, Stride) else 1]
     return None
+
+
+def shards(node: Mapping, sizes: PyMapping[str, int], axes: Collection[str] | None = None) -> int:
+    """Counts distinct partitions of `axes`, excluding replicas and padding."""
+    return math.prod(
+        f.extent
+        for f in to_factors(node, sizes) or ()
+        if f.kind is FactorKind.AXIS and (axes is None or f.axis in axes)
+    )
 
 
 def factor_to_mapping(f: Factor, sizes: PyMapping[str, int]) -> Mapping:

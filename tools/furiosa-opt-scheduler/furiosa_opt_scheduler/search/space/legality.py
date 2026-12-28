@@ -27,8 +27,7 @@ class Placement:
         return prod(level.allocated(self.tensor.axes) for level in self.space.levels[1:3])
 
     def owners(self, axes: Collection[str], level: mp.Mapping | None = None) -> int:
-        factors = mp.to_factors(level or self.space.slice, self.tensor.axes) or ()
-        return prod(f.extent for f in factors if f.kind == mp.FactorKind.AXIS and f.axis in axes)
+        return mp.shards(level or self.space.slice, self.tensor.axes, axes)
 
     @property
     def workers(self) -> int:

@@ -14,6 +14,7 @@ from .factors import (
     merge_factors,
     move_factors,
     permute_factors,
+    shards,
     split_factor,
     to_factors,
 )
@@ -42,5 +43,5 @@ __all__ = [
     "MappingLeaf", "MappingNode", "Modulo", "MoveRule", "Padding", "PaddingKind", "Pair",
     "Resize", "Scalar", "Shift", "Stride", "StrictModel", "Symbol", "UnaryMapping",
     "coalesced_run", "contiguous_run", "factor_to_mapping", "factors_to_mapping", "merge_factors",
-    "move_factors", "parse", "permute_factors", "size", "split_factor", "to_factors",
+    "move_factors", "parse", "permute_factors", "shards", "size", "split_factor", "to_factors",
 ]  # fmt: skip

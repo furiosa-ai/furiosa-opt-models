@@ -30,8 +30,10 @@ class Boundary:
         chip = machine.chip
         if src.chip != dst.chip:
             count = machine.chips
-            if count < 2 or any(
-                mp.to_factors(m, self.axes) is None for m in (src.element, dst.element)
+            if (
+                count < 2
+                or src.levels[1:4] != dst.levels[1:4]
+                or any(mp.to_factors(m, self.axes) is None for m in (src.element, dst.element))
             ):
                 return out
             # Canonical unpartitioned storage uses a unit broadcast on each chip.
@@ -42,24 +44,22 @@ class Boundary:
                 owners = mp.to_factors(dst.chip, self.axes)
                 if source is None or target is None or owners is None:
                     return out
-                if src.levels[1:4] != dst.levels[1:4]:
-                    return out
                 if mp.merge_factors(source) == mp.merge_factors((*owners, *target)):
                     return {Method.IDENTITY: ()}
                 return out
+            # Partial replicas would exchange within subgroups, which `Link` cannot price.
+            for m in (src.chip, dst.chip):
+                if not (m in replicas or isinstance(m, mp.At) or mp.shards(m, self.axes) == count):
+                    return out
             gather = bool(src.chip.axes()) and dst.chip in replicas
             exchange = bool(src.chip.axes() and dst.chip.axes())
             volume = self.volume
             if src.chip.axes():
-                if src.chip.allocated(self.axes) != count or volume % count:
+                if volume % count:
                     return out
-                volume = volume // count * (count - 1 if gather else 1)
+                volume = volume // count * (1 if exchange else count - 1)
             if exchange:
-                if (
-                    dst.chip.allocated(self.axes) != count
-                    or volume % count
-                    or src.chip.axes() & dst.chip.axes()
-                ):
+                if volume % count or src.chip.axes() & dst.chip.axes():
                     return out
                 volume = volume // count * (count - 1)
             if not volume or volume % 8:

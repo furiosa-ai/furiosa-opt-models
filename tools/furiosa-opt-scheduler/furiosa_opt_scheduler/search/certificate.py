@@ -7,6 +7,7 @@ from typing import Literal, NamedTuple
 from pydantic import Field
 
 from ..cost.logical import Floor
+from ..ir import mapping as mp
 from ..ir.fusion import variants
 from ..ir.graph import Graph
 from ..ir.plan import Decided, Kind, Plan, PlanError, Undecided
@@ -65,8 +66,7 @@ class Certificate(StrictModel):
                 cols = dpe.fp8_cols if tensors[op.inputs[0]].dtype.bits <= 8 else dpe.bf16_cols
                 output = tensors[op.outputs[0]]
                 assert output.space is not None
-                split = output.space.chip
-                shards = split.allocated(output.axes) if split.axes() else 1
+                shards = mp.shards(output.space.chip, output.axes)
                 total += prod(axes.values()) / (dpe.mac_rows * cols * shards)
         return total * 1e6 / (chip.slices * chip.tcp_clock)
 
