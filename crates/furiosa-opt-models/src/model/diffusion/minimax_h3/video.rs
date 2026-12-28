@@ -156,13 +156,13 @@ impl Decoder {
         overwrite::<video::Decoder>(&mut self.model, delta, device)
     }
 
-    /// Size the actual queued workspace or the returned device frame tensor, whichever is larger.
+    /// Size the actual queued workspace or a chip's part of the frames, whichever is larger.
     pub(super) fn workspace_bytes(&self, device: &mut Device) -> Result<usize, Error> {
         let workspace = super::memory::measure(device, |device| {
             Workspace::allocate(device, Arc::clone(&self.context))
         })?;
         let output = video::tiling::OUTPUT_SHAPE.into_iter().product::<usize>() * size_of::<f32>();
-        Ok(workspace.max(output))
+        Ok(workspace.max(output / Chips::SIZE))
     }
 
     async fn submit(

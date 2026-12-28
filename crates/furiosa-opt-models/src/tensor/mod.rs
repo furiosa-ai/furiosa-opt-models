@@ -364,12 +364,16 @@ impl DeviceBuffer {
         let chip = Mapping::Broadcast {
             size: device.topology().chips.into(),
         };
-        let axes = shape.iter().enumerate().map(|(at, &size)| axis(at, size));
         Self {
             buffer,
-            mapping: Arc::new((chip, Mapping::pairs(axes))),
+            mapping: Arc::new((chip, axes(shape, 0))),
         }
     }
+}
+
+/// The axes of `shape`, the first of which is axis `from` of a tensor's shape, in row-major order.
+fn axes(shape: &[usize], from: usize) -> Mapping {
+    Mapping::pairs((from..).zip(shape).map(|(at, &size)| axis(at, size)))
 }
 
 /// Axis `at` of a tensor's shape, of `size` cells.
@@ -382,7 +386,7 @@ fn axis(at: usize, size: usize) -> Mapping {
 fn chip_shards(chip: &Mapping) -> usize {
     match chip {
         Mapping::Broadcast { .. } => 1,
-        Mapping::Symbol { size, .. } => *size,
+        Mapping::Symbol { .. } | Mapping::Stride { .. } => chip.size(),
         Mapping::Pair { left, right } => chip_shards(left) * chip_shards(right),
         _ => 1,
     }
@@ -612,6 +616,31 @@ impl Tensor<device::Dram> {
     pub fn empty(device: &Device, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
         let buffer = allocate(device, byte_size(dtype, &shape)?).map_err(device_error)?;
         Self::new(device, buffer, shape, dtype)
+    }
+
+    /// An uninitialized tensor of `shape` whose first `outer` axes, in row-major order, split
+    /// evenly over the chips of `device`.
+    pub(crate) fn sharded(
+        device: &Device,
+        shape: Vec<usize>,
+        outer: usize,
+        dtype: Dtype,
+    ) -> Result<Self, Error> {
+        let chips = usize::from(device.topology().chips);
+        let (split, inner) = shape.split_at(outer);
+        let split = axes(split, 0);
+        if split.size() == 0 || !split.size().is_multiple_of(chips) {
+            return Err(Error::InvalidInput(format!(
+                "the first {outer} axes of {shape:?} do not split over {chips} chips"
+            )));
+        }
+        let held = split.size() / chips;
+        let element = split.clone().modulo(held).pair(axes(inner, outer));
+        let buffer = DeviceBuffer {
+            buffer: allocate(device, byte_size(dtype, &shape)? / chips).map_err(device_error)?,
+            mapping: Arc::new((split.stride(held), element)),
+        };
+        Self::mapped(buffer, shape, dtype)
     }
 
     /// The mappings of the chips and of the elements each chip holds, as an `HbmTensor` names them.
@@ -1302,6 +1331,24 @@ mod tests {
 
         let scalar = Tensor::<device::Dram>::empty(&device, vec![], Dtype::I32)?;
         assert_eq!(scalar.mapping(), (&chips, &Mapping::identity()));
+        Ok(())
+    }
+
+    /// Each chip of a sharded tensor holds its own run of the leading axes, and a copy to the host
+    /// joins the runs; axes that do not split over the chips are refused.
+    #[tokio::test]
+    async fn splits_leading_axes_over_chips() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 4, pes: 8 });
+        let shape = vec![1, 3, 4, 2];
+        let stored =
+            Tensor::<host::Storage>::from_bytes((0..96).collect(), shape.clone(), Dtype::I32)?;
+        let mut placed = Tensor::<device::Dram>::sharded(&device, shape.clone(), 3, Dtype::I32)?;
+        assert_eq!(placed.buffer().size(), stored.bytes().len() / 4);
+        assert!(!placed.is_replicated());
+        stored.to_device(&mut device).output(&mut placed).await?;
+        assert_eq!(placed.to_host(&mut device).await?.bytes()?, stored.bytes());
+        let error = Tensor::<device::Dram>::sharded(&device, shape, 2, Dtype::I32).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)));
         Ok(())
     }
 
