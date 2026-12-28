@@ -182,7 +182,9 @@ class Choices:
             before = tuple(load(p, False, out) for p in inputs if p.memory == Mem.HBM)
             turns = tuple(item for _, items in edges for item in items)
             after = tuple(load(p, True, inputs[0]) for p in outputs if p.memory == Mem.HBM)
-            if op.windows and not turns and op.method in (None, Method.TDMA):
+            if op.windows:
+                if turns or op.method not in (None, Method.TDMA):
+                    continue
                 yield (
                     Method.TDMA,
                     before + after,

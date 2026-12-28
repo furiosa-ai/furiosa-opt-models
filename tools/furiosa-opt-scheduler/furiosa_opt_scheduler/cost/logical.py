@@ -20,7 +20,8 @@ def compulsory(plan: Plan[Undecided]) -> dict[str, Tensor[Undecided]]:
     for op in plan.ops:
         names = (*op.inputs, *op.outputs)
         if op.kind == Kind.VIEW or (
-            op.kind == Kind.TRANSFER and all(tensors[n].memory == MemorySpace.HBM for n in names)
+            op.kind == Kind.TRANSFER
+            and all(tensors[n].memory in (None, MemorySpace.HBM) for n in names)
         ):
             continue
         for name in names:
@@ -50,7 +51,7 @@ class Floor(StrictModel):
         tensors = {t.id: t for t in plan.tensors}
         array = vector = 0.0
         for op in plan.ops:
-            if op.windows:
+            if op.windows or op.kind == Kind.GATHER:
                 continue
             shape = {a: n for name in op.inputs for a, n in tensors[name].axes.items()}
             count = prod(shape.values())
@@ -59,15 +60,8 @@ class Floor(StrictModel):
                     dpe = tu.dpe
                     cols = dpe.fp8_cols if tensors[op.inputs[0]].dtype.bits <= 8 else dpe.bf16_cols
                     array += count / (dpe.mac_rows * cols)
-                case (
-                    Kind.POINTWISE
-                    | Kind.REDUCE
-                    | Kind.GATHER
-                    | Kind.ROUTE
-                    | Kind.SCATTER
-                    | Kind.TRANSPOSE
-                ):
-                    if op.kind in (Kind.GATHER, Kind.ROUTE):
+                case Kind.POINTWISE | Kind.REDUCE | Kind.ROUTE | Kind.SCATTER | Kind.TRANSPOSE:
+                    if op.kind == Kind.ROUTE:
                         count = tensors[op.outputs[0]].elements
                     ve = tu.ve
                     vector += count * max(

@@ -37,7 +37,16 @@ class Boundary:
             # Canonical unpartitioned storage uses a unit broadcast on each chip.
             replicas = (mp.Broadcast(size=1), mp.Broadcast(size=count))
             if src.chip in replicas and dst.chip.axes() and dst.chip.allocated(self.axes) == count:
-                return {Method.IDENTITY: ()}
+                source = mp.to_factors(src.element, self.axes)
+                target = mp.to_factors(dst.element, self.axes)
+                owners = mp.to_factors(dst.chip, self.axes)
+                if source is None or target is None or owners is None:
+                    return out
+                if src.levels[1:4] != dst.levels[1:4]:
+                    return out
+                if mp.merge_factors(source) == mp.merge_factors((*owners, *target)):
+                    return {Method.IDENTITY: ()}
+                return out
             gather = bool(src.chip.axes()) and dst.chip in replicas
             exchange = bool(src.chip.axes() and dst.chip.axes())
             volume = self.volume

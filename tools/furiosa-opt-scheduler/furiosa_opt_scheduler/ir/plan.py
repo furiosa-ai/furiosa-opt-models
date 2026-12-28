@@ -204,6 +204,9 @@ class Plan(StrictModel, Generic[State]):
             raise PlanError("multiple writers")
         used = set[str]()
         for op in self.ops:
+            move = op.windows or op.kind in (Kind.TRANSFER, Kind.GATHER, Kind.VIEW)
+            if move and (op.sfu or op.linear != 1):
+                raise PlanError(f"{op.id}: pure moves cannot declare compute work")
             if op.stages and bool(op.stages & Stage.SFU) != bool(op.sfu):
                 raise PlanError(f"{op.id}: inconsistent special function mask")
             used.update((*op.inputs, *op.outputs))
@@ -214,15 +217,12 @@ class Plan(StrictModel, Generic[State]):
             if op.kind == Kind.VIEW:
                 parent, child = tensors[op.inputs[0]], tensors[op.outputs[0]]
                 if (
-                    len(op.inputs) != 1
-                    or len(op.outputs) != 1
+                    (len(op.inputs), len(op.outputs)) != (1, 1)
                     or op.carry
                     or op.ports
                     or op.routes
                     or op.port_partitions
                     or op.strip
-                    or op.sfu
-                    or op.linear != 1
                     or parent.dtype != child.dtype
                     or not (child.axes.keys() | op.offsets.keys()) <= parent.axes.keys()
                     or any(
