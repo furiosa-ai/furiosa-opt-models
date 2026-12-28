@@ -158,6 +158,9 @@ nav:
       - Reranking and classification:
           - Qwen3:
               - models/qwen3-reranker.md
+      - Speech generation:
+          - Qwen3:
+              - models/qwen3-tts.md
   - Developer guide:
       - design/architecture.md
       - develop/compose.md

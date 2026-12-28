@@ -17,6 +17,7 @@ import torch
 from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime import (
     needs_omni_connector,
 )
+from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 
@@ -30,14 +31,20 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 ARCHITECTURE: Final = "Qwen3TTSCode2Wav"
+CONTEXT_FRAMES: Final = 72
 
 
 class Runner(OmniConnectorModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig) -> None:
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        self.async_chunk = bool(getattr(self.model_config, "async_chunk", False))
         # req_id -> its prompt, the frames' codes codebook-major, once the payload arrives.
         self.requests: dict[str, list[int]] = {}
+        # req_id -> sliding history of up to 72 previous codec frames `[F, groups]` for async_chunk.
+        self.history: dict[str, np.ndarray] = {}
+        # req_id -> left_context_size from additional_information when not in local stage payload.
+        self.pending_context: dict[str, int] = {}
         self.model_intermediate_buffer: dict[str, dict[str, Any]] = {}
         self.vocoder: engine.Vocoder | None = None
         self.vocoder_weights: engine.Weights | None = None
@@ -46,10 +53,10 @@ class Runner(OmniConnectorModelRunnerMixin):
 
     def load_model(self) -> None:
         location = checkpoint.located(self.model_config, self.vllm_config.load_config.download_dir)
-        source = engine.Checkpoint(location.directory)
-        vocoder = engine.Vocoder(source, architecture=ARCHITECTURE)
+        ckpt = engine.Checkpoint(location.directory)
+        vocoder = engine.Vocoder(ckpt, architecture=ARCHITECTURE)
         self.vocoder = vocoder
-        self.vocoder_weights = vocoder.load(source, stage.device())
+        self.vocoder_weights = vocoder.load(ckpt, stage.device())
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return {}
@@ -65,43 +72,89 @@ class Runner(OmniConnectorModelRunnerMixin):
         vocoder, vocoder_weights = self.vocoder, self.vocoder_weights
         if vocoder is None or vocoder_weights is None:
             raise RuntimeError("load_model must precede execution")
-        groups, entries, samples = vocoder.groups, vocoder.entries, vocoder.samples
+        groups, entries = vocoder.groups, vocoder.entries
         for handle in getattr(scheduler_output, "pending_input_registrations", ()):
             self.register_chunk_recv(handle)
         self.recv_full_payload_inputs(scheduler_output)
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
+            self.history.pop(req_id, None)
+            self.pending_context.pop(req_id, None)
             self.cleanup_finished_request(req_id)
         for new in scheduler_output.scheduled_new_reqs:
             self.requests[new.req_id] = list(new.prompt_token_ids or ())
+            info = deserialize_additional_information(getattr(new, "additional_information", None))
+            if isinstance(info, dict):
+                ctx = _integer(
+                    info.get("meta.left_context_size")
+                    or (info.get("meta", {}) if isinstance(info.get("meta"), dict) else {}).get(
+                        "left_context_size"
+                    )
+                    or info.get("left_context_size", 0)
+                )
+                if ctx > 0:
+                    self.pending_context[new.req_id] = ctx
         cached = scheduler_output.scheduled_cached_reqs
         for req_id, prompt in (getattr(cached, "prompt_token_ids", None) or {}).items():
-            if prompt:
-                self.requests[req_id] = list(prompt)
+            self.requests[req_id] = list(prompt or ())
         req_ids = list(scheduler_output.num_scheduled_tokens)
         if not req_ids:
             return self.attach_omni_connector_output(empty())
         audio: list[dict[str, object]] = []
         for req_id in req_ids:
             prompt = self.requests.get(req_id, [])
-            if not prompt or len(prompt) % groups:
+            payload = self.get_local_stage_payload(req_id) or {}
+            meta = payload.get("meta", {}) if isinstance(payload, dict) else {}
+            if not prompt and isinstance(payload, dict):
+                codes_payload = payload.get("codes", {})
+                if isinstance(codes_payload, dict):
+                    raw = codes_payload.get("audio")
+                    if isinstance(raw, torch.Tensor) and raw.numel() > 0:
+                        prompt = raw.reshape(-1).tolist()
+            if not prompt:
+                audio.append(
+                    {
+                        "model_outputs": torch.zeros(0, dtype=torch.float32),
+                        "sr": torch.tensor(vocoder.rate, dtype=torch.int32),
+                    }
+                )
+                continue
+            if len(prompt) % groups:
                 raise ValueError(
                     f"{req_id}: the prompt holds {len(prompt)} codes, not frames of {groups}"
                 )
             codes = np.asarray(prompt, dtype=np.int64).reshape(groups, -1).T
             # Rows of a frame with an entry outside the codebooks are vLLM-Omni's padding.
             codes = codes[((codes >= 0) & (codes < entries)).all(axis=1)]
-            payload = self.get_local_stage_payload(req_id) or {}
-            meta = payload.get("meta", {}) if isinstance(payload, dict) else {}
+            if not len(codes):
+                audio.append(
+                    {
+                        "model_outputs": torch.zeros(0, dtype=torch.float32),
+                        "sr": torch.tensor(vocoder.rate, dtype=torch.int32),
+                    }
+                )
+                continue
             context = _integer(meta.get("left_context_size", 0))
-            wave = (
-                vocoder.decode(vocoder_weights, codes.tolist())
-                if len(codes)
-                else np.zeros(0, np.float32)
-            )
+            if context == 0:
+                context = self.pending_context.pop(req_id, 0)
+            else:
+                self.pending_context.pop(req_id, None)
+            if self.async_chunk:
+                prev = self.history.get(req_id)
+                if prev is not None and len(prev) > 0:
+                    # Follow-up async chunk carries only new frames; prepend sliding history.
+                    full = np.concatenate([prev, codes], axis=0)
+                    effective_context = len(prev) + context
+                else:
+                    full = codes
+                    effective_context = context
+                self.history[req_id] = full[-CONTEXT_FRAMES:].copy()
+                wave = vocoder.decode(vocoder_weights, full.tolist(), context=effective_context)
+            else:
+                wave = vocoder.decode(vocoder_weights, codes.tolist(), context=context)
             audio.append(
                 {
-                    "model_outputs": torch.from_numpy(wave[context * samples :].copy()),
+                    "model_outputs": torch.from_numpy(wave.copy()),
                     "sr": torch.tensor(vocoder.rate, dtype=torch.int32),
                 }
             )

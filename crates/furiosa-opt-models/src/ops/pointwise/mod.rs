@@ -11,6 +11,7 @@ use std::marker::{ConstParamTy, PhantomData};
 pub mod abs;
 pub mod activation;
 pub mod add;
+pub mod add_pe4;
 mod arithmetic;
 pub mod cast;
 pub mod clamp;

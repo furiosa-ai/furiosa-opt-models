@@ -29,6 +29,7 @@ mod grouped;
 pub(crate) mod kernel;
 pub mod modulation;
 pub mod nvfp4;
+pub mod pe4;
 mod projection;
 mod quantize;
 pub(crate) mod rows;

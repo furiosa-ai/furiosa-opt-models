@@ -279,6 +279,88 @@ impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Exp {
     }
 }
 
+/// Exact `ELU(x) = x if x >= 0 else exp(x) - 1` on a single-chip tensor, in one HBM round trip.
+#[derive(Default, Clone, Copy, DeviceSend, Load)]
+pub struct Elu;
+
+impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for Elu {
+    type Output = HbmTensor<D, Chips, S>;
+
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+        Window::<S>::map(device, input, |device, input| {
+            let below: Rows<f32, S, Chips> = device
+                .main
+                .begin(input.view())
+                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpF32::Min, 0.0)
+                .vector_final()
+                .commit_trim::<m![{ Width<S> } % 8]>()
+                .commit();
+            let exp_below: Rows<f32, S, Chips> = device
+                .main
+                .begin(below.view())
+                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![{ Width<S> } % ({ Segment<S> }) / 4],
+                    m![{ Width<S> } % 4],
+                >()
+                .vector_fp_unary(FpUnaryOp::Exp)
+                .vector_fp_binary(FpBinaryOp::AddF, -1.0_f32)
+                .vector_widen_concat::<
+                    m![{ Width<S> } % ({ Segment<S> }) / 8],
+                    m![{ Width<S> } % 8],
+                >()
+                .vector_final()
+                .commit_trim::<m![{ Width<S> } % 8]>()
+                .commit();
+            let above: Rows<f32, S, Chips> = device
+                .main
+                .begin(input.view())
+                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpF32::Max, 0.0)
+                .vector_final()
+                .commit_trim::<m![{ Width<S> } % 8]>()
+                .commit();
+            let above_vrf: Registers<S, Chips> = device
+                .sub
+                .begin(above.view())
+                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .to_vrf();
+            device
+                .main
+                .begin(exp_below.view())
+                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![{ Width<S> } % ({ Segment<S> }) / 4],
+                    m![{ Width<S> } % 4],
+                >()
+                .vector_fp_binary(FpBinaryOp::AddF, &above_vrf)
+                .vector_widen_concat::<
+                    m![{ Width<S> } % ({ Segment<S> }) / 8],
+                    m![{ Width<S> } % 8],
+                >()
+                .vector_final()
+                .commit_trim::<m![{ Width<S> } % 8]>()
+                .commit()
+        })
+    }
+}
+
 /// `exp(min(x, 0)) - 1`, ELU's part below zero, whose sum with [`Relu`]'s is ELU: `min(x, 0)`,
 /// then its exponential less one, in two DM round trips, as the exponential of a large input
 /// leaves FP32.

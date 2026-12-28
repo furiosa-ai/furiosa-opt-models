@@ -117,3 +117,31 @@ curl http://127.0.0.1:8000/v1/audio/speech \
   -d "{\"model\":\"Qwen/Qwen3-TTS-12Hz-1.7B-Base\",\"input\":\"Hello there.\",\"task_type\":\"Base\",\"ref_audio\":\"$ref_audio\",\"ref_text\":\"Reference transcript.\",\"response_format\":\"wav\"}" \
   --output speech.wav
 ```
+
+#### Half-chip 4-PE fused profiles
+
+For single-stage fused serving on half-chip (4-PE) RNGD slices, the vLLM plugin includes two
+`pipeline: qwen3_tts_fused` profiles that colocate the talker, predictor, speaker encoder, speech
+tokenizer, and vocoder on one 4-PE slice (`max_num_seqs: 32`, `async_chunk: true`,
+`ref_code_context_frames: 16`). Launch two workers per RNGD card with `FURIOSA_PE_RANGE=0..4` and
+`FURIOSA_PE_RANGE=4..8` behind a load balancer to reach 64 concurrent streams per chip.
+
+| Profile | `max_num_batched_tokens` | `codec_chunk_ramp` | `busy_chunk_ramp` (`busy_streams`) | `max_codecs_per_step` | Intended workload |
+| --- | --- | --- | --- | --- | --- |
+| `qwen3_tts_pe4_stream.yaml` | `384` | `[2, 4, 8, 16, 28]` | `[4, 8, 26, 46]` (`4`) | `12` | Low-latency gap-free audio streaming (`edf_margin_s: 0.45`) |
+| `qwen3_tts_pe4_tput.yaml` | `4096` | `[1, 25]` | `[1, 25]` (`32`) | `24` | Peak aggregate throughput (`edf_margin_s: 0.40`, `rescue_margin_s: 0.0`) |
+
+Start two half-chip streaming workers on chip `0`:
+
+```bash
+FURIOSA_VISIBLE_CHIPS=0 FURIOSA_PE_RANGE=0..4 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-Base \
+  --omni --trust-remote-code --port 8000 \
+  --deploy-config integrations/furiosa-opt-vllm/furiosa_opt_vllm/omni/qwen3_tts_pe4_stream.yaml
+
+FURIOSA_VISIBLE_CHIPS=0 FURIOSA_PE_RANGE=4..8 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-Base \
+  --omni --trust-remote-code --port 8001 \
+  --deploy-config integrations/furiosa-opt-vllm/furiosa_opt_vllm/omni/qwen3_tts_pe4_stream.yaml
+```
+
+Substitute `qwen3_tts_pe4_tput.yaml` for the throughput profile. Runtime tuning switches are listed
+in [Environment variables](../reference/environment.md#qwen3-tts).

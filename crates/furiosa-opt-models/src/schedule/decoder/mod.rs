@@ -65,6 +65,7 @@ use furiosa_opt_std::prelude::*;
 
 mod channel;
 pub(crate) mod nvfp4;
+pub mod pe4;
 mod rows;
 
 /// The work between two attentions on one row tile: the end of `A`, then the start of `B`.

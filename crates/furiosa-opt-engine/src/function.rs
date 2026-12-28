@@ -157,6 +157,19 @@ where
 }
 // --8<-- [end:entry]
 
+/// Runs a module on one 4-PE half (1 cluster = 256 slices) of a chip.
+#[device(chip = 1, pe = 4)]
+pub fn forward_pe4<M, I, E, S, O>(device: &mut Device, module: &M, env: E, state: S, input: I) -> O
+where
+    M: DeviceSend + Module<I, E, S, Output = O>,
+    I: DeviceSend,
+    E: DeviceSend,
+    S: DeviceSend,
+    O: DeviceOutput,
+{
+    module.forward(device, env, state, input)
+}
+
 /// Runs a module on four chips, on the env, state and input its launch passes.
 #[device(chip = 4)]
 pub fn forward_four<M, I, E, S, O>(device: &mut Device, module: &M, env: E, state: S, input: I) -> O

@@ -24,14 +24,13 @@ class PreparedFrames:
     Per-call talker hidden state returned by `Speaker.forward` and consumed once by `Speaker.frames`.
     """
 
+    ...
+
 @typing.final
 class Speaker:
     r"""
     vLLM-Omni's `Qwen3TTSTalkerForConditionalGeneration`, loaded on a device: the talker, its
-    codec head and its code predictor, and the tables and projection its input rows read. A call
-    returns each kept row's FP32 scores of its frame's first entry, `[rows, 3328]`, together with
-    its typed `PreparedFrames` state; every input row is an override the caller builds with `text`,
-    `codec`, `add` and `frame_rows`.
+    codec head and its code predictor, and the tables and projection its input rows read.
     """
     @property
     def architecture(self) -> builtins.str: ...
@@ -51,6 +50,11 @@ class Speaker:
     def rows(self) -> builtins.int: ...
     @property
     def output(self) -> decoder.Output: ...
+    @property
+    def max_slots(self) -> builtins.int:
+        r"""
+        Dense 4-PE talker slot capacity (`32` on 4-PE half-chip, `0` on 8-PE paged fallback).
+        """
     def __new__(cls, checkpoint: engine.Checkpoint, device: engine.Device) -> Speaker:
         r"""
         Load Qwen3-TTS's talker and code predictor from `checkpoint` onto `device`.
@@ -62,7 +66,7 @@ class Speaker:
         """
     def forward(
         self,
-        requests: collections.abc.Sequence[decoder.Request],
+        requests: typing.Sequence[decoder.Request],
         cache: decoder.Cache,
         adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
     ) -> tuple[engine.HbmTensor, PreparedFrames]:
@@ -80,17 +84,33 @@ class Speaker:
     ) -> numpy.typing.NDArray[numpy.int32]:
         r"""
         The frames belonging to `prepared` whose first entries are `firsts`, one each in kept order:
-        `[rows, 16]` I32 on the host, the other fifteen entries drawn from the code
-        predictor's FP32 scores, the predictor fed the row's hidden values and the entries before.
-        A draw is the first highest at `temperature` 0, else from the softmax over `temperature`
-        of the `top_k` highest (all at 0) and of those the fewest whose mass reaches `top_p`; each
-        row draws from its seed of `seeds`. A call's frames are given once.
-
-        Raises:
-            ValueError: `prepared` does not belong to this speaker, its frame state was already
-                consumed, `firsts` or `seeds` has another count than its kept rows, or a first
-                entry or sampling parameter is out of range.
-            RuntimeError: The device fails.
+        `[rows, 16]` I32 on the host.
+        """
+    @staticmethod
+    def sample_first_batch(
+        scores: numpy.typing.NDArray[numpy.float32],
+        uniforms: typing.Sequence[builtins.float],
+        seen: typing.Sequence[typing.Sequence[builtins.int]],
+        mask_eos: typing.Sequence[builtins.bool],
+        include_eos: typing.Sequence[builtins.bool],
+        eos_id: builtins.int,
+        temperature: builtins.float,
+        top_k: builtins.int,
+        repetition_penalty: builtins.float,
+    ) -> builtins.list[builtins.int]:
+        r"""
+        Exact FP64 batched first-codebook top-k sampler matching `Sampler.first`.
+        """
+    def fast_frames(
+        self,
+        firsts: collections.abc.Sequence[int],
+        seeds: collections.abc.Sequence[int],
+        temperature: builtins.float = 0.0,
+        top_k: builtins.int = 0,
+        top_p: builtins.float = 1.0,
+    ) -> numpy.typing.NDArray[numpy.int32]:
+        r"""
+        The frames of the last `fast_decode` / `fast_prefill_head` / `fast_mixed_step` call.
         """
     def frame_rows(
         self,
@@ -98,99 +118,137 @@ class Speaker:
         texts: collections.abc.Sequence[engine.HbmTensor],
     ) -> engine.HbmTensor:
         r"""
-        The talker's input rows after `frames`, one a frame: its sixteen entries' table rows summed
-        in FP32 and rounded once to BF16, then the BF16 text row of `texts` at its index added, as
-        Transformers sums them; `[rows, 2048]` BF16. At most 16 frames.
-
-        Raises:
-            ValueError: The counts differ or exceed 16, an entry lies outside its codebook, or a
-                text row is not one BF16 row of 2048 on this device.
-            RuntimeError: The device fails.
+        The rows the talker reads after `frames`: each frame's sixteen codebook rows summed in
+        FP32 and rounded once, plus its text row of `texts`, `[rows, 2048]` BF16.
         """
     def text(self, ids: collections.abc.Sequence[int]) -> engine.HbmTensor:
         r"""
-        The talker's text rows of the text token IDs `ids`: `text_embedding`, then
-        `text_projection`, `[rows, 2048]` BF16.
-
-        Raises:
-            ValueError: An ID lies outside the text table.
-            RuntimeError: The device fails.
+        The talker's text rows of `ids`: `text_embedding` then `text_projection`, `[rows, 2048]` BF16.
         """
     def codec(self, ids: collections.abc.Sequence[int]) -> engine.HbmTensor:
         r"""
-        The talker's codec table rows of `ids`, which a prompt's control rows read: `[rows, 2048]`
-        BF16.
-
-        Raises:
-            ValueError: An ID lies outside the talker's 3072 rows.
-            RuntimeError: The device fails.
+        The talker's codec table rows of `ids`: `[rows, 2048]` BF16.
         """
     def add(
         self,
         pairs: collections.abc.Sequence[tuple[engine.HbmTensor | None, engine.HbmTensor | None]],
     ) -> engine.HbmTensor:
         r"""
-        The rows of `pairs`, each the BF16 sum of its two rows, `None` zero, as Transformers adds a
-        prompt's text and codec rows: `[rows, 2048]` BF16. A row is one BF16 row of 2048 on this
-        device, as `text` and `codec` rows index.
-
-        Raises:
-            ValueError: A row is not one BF16 row of 2048 on this device.
-            RuntimeError: The device fails.
+        The rows of `pairs`, each the BF16 sum of its two rows (`None` zero): `[rows, 2048]` BF16.
+        """
+    def add_with_prefix(
+        self,
+        prefix: engine.HbmTensor,
+        tail_pairs: collections.abc.Sequence[
+            tuple[engine.HbmTensor | None, engine.HbmTensor | None]
+        ],
+    ) -> engine.HbmTensor:
+        r"""
+        Copies `prefix` (`[M, 2048]` BF16) into `output[0..M]` and sums `tail_pairs` into
+        `output[M..]`, returning `[M + len(tail_pairs), 2048]` BF16.
+        """
+    def fast_prefill_batch(
+        self, items: collections.abc.Sequence[tuple[int, int, engine.HbmTensor]]
+    ) -> None:
+        r"""
+        Batched 4-PE prefill of `(slot, start_pos, rows)` items into dense `TalkKvPe4`.
+        """
+    def fast_decode(
+        self,
+        slots: collections.abc.Sequence[int],
+        positions: collections.abc.Sequence[int],
+        rows: collections.abc.Sequence[engine.HbmTensor],
+    ) -> numpy.typing.NDArray[numpy.float32]:
+        r"""
+        Decode one step across up to 32 active 4-PE `slots` at `positions` with 1-row BF16 `rows`,
+        saving hidden states for `fast_frames()` and returning `[len(slots), 3072]` FP32 scores.
+        """
+    def fast_prefill_head(
+        self, items: collections.abc.Sequence[tuple[int, int, engine.HbmTensor, bool]]
+    ) -> numpy.typing.NDArray[numpy.float32]:
+        r"""
+        Fused 4-PE prefill + codec head: prefills `(slot, start_pos, rows, keep_last)` items into
+        dense `TalkKvPe4`, saving kept rows' hidden states for `fast_frames()` and returning
+        `[num_kept, 3072]` FP32 scores.
+        """
+    def fast_mixed_step(
+        self,
+        prefill_items: collections.abc.Sequence[tuple[int, int, engine.HbmTensor]],
+        decode_slots: collections.abc.Sequence[int],
+        decode_positions: collections.abc.Sequence[int],
+        decode_rows: collections.abc.Sequence[engine.HbmTensor],
+    ) -> numpy.typing.NDArray[numpy.float32]:
+        r"""
+        Fused 4-PE mixed prefill + decode step: packs prefill `(slot, start_pos, rows)` items and
+        active decode `(slots, positions, rows)` into one 28-layer BF16 weight pass, saving decode
+        hidden states for `fast_frames()` and returning `[len(slots), 3072]` FP32 scores.
+        """
+    def reset_first_seen_pe4(self, slots: collections.abc.Sequence[int]) -> None:
+        r"""
+        Zeroes the on-device first-codebook repetition-penalty `seen_mask` rows for `slots` (`0..32`).
+        """
+    def sync_first_seen_pe4(
+        self, slot_tokens: collections.abc.Sequence[tuple[int, collections.abc.Sequence[int]]]
+    ) -> None:
+        r"""
+        Overwrites on-device first-codebook repetition-penalty `seen_mask` rows for `(slot, tokens)`.
+        """
+    def fast_step_pe4(
+        self,
+        prefill_items: collections.abc.Sequence[tuple[int, int, engine.HbmTensor]],
+        decode_slots: collections.abc.Sequence[int],
+        decode_positions: collections.abc.Sequence[int],
+        override_rows: collections.abc.Sequence[tuple[int, engine.HbmTensor]],
+        next_texts: collections.abc.Sequence[engine.HbmTensor],
+        reset_seen_slots: collections.abc.Sequence[int],
+        mask_eos: collections.abc.Sequence[bool],
+        first_seeds: collections.abc.Sequence[int],
+        pred_seeds: collections.abc.Sequence[int],
+        eos_id: builtins.int = 2150,
+        first_temperature: builtins.float = 0.9,
+        first_top_k: builtins.int = 50,
+        repetition_penalty: builtins.float = 1.05,
+        subtalker_temperature: builtins.float = 0.9,
+        subtalker_top_k: builtins.int = 50,
+        subtalker_top_p: builtins.float = 1.0,
+    ) -> builtins.list[builtins.list[builtins.int]]:
+        r"""
+        Zero-intermediate-host-sync 4-PE step: chains Talker -> FirstSamplerPe4 ->
+        FastPredictorPe4Launch -> 2 KB PDMA readback -> async FrameRowsPe4FromCodes.
         """
 
 @typing.final
 class SpeakerEncoder:
     r"""
-    The speaker encoder of a Qwen3-TTS Base checkpoint, the ECAPA-TDNN under `speaker_encoder`,
-    loaded on a device: its calls turn a reference clip's mel frames into the speaker embedding a
-    talker's prompt reads.
+    The speaker encoder of a Qwen3-TTS Base checkpoint, the ECAPA-TDNN under `speaker_encoder`.
     """
     def __new__(cls, checkpoint: engine.Checkpoint, device: engine.Device) -> SpeakerEncoder:
         r"""
-        The encoder under `speaker_encoder` of `checkpoint`, loaded strictly into HBM of `device`;
-        the talker is not read.
-
-        Raises:
-            ValueError: A tensor is missing, unexpected or malformed.
-            RuntimeError: The device fails.
+        Load `speaker_encoder` from `checkpoint` strictly into HBM of `device`.
         """
     def embed(self, mels: numpy.typing.NDArray[numpy.float32]) -> engine.HbmTensor:
         r"""
-        The speaker embedding of a clip's `mels`, `[frames, 128]` FP32 log-mel frames of 24 kHz
-        audio as qwen-tts computes them: `[1, 2048]` BF16 on the device, the talker's row of the
-        speaker. The encoder runs in BF16 as Transformers runs it, its statistics in FP32.
-
-        Raises:
-            ValueError: `mels` is not `[frames, 128]`, or holds fewer than 5 or more than 2048
-                frames, 21.8 s.
-            RuntimeError: The device fails.
+        The speaker embedding of `mels` (`[frames, 128]` FP32): `[1, 2048]` BF16 on device.
         """
 
 @typing.final
 class SpeechEncoder:
     r"""
-    The encoder of a Qwen3-TTS checkpoint's 12 Hz `speech_tokenizer`, loaded on a device: its calls
-    turn a reference clip's 24 kHz samples into the codec frames an in-context clone reads.
+    The encoder of a Qwen3-TTS checkpoint's 12 Hz `speech_tokenizer`, loaded on a device.
     """
     def __new__(cls, checkpoint: engine.Checkpoint, device: engine.Device) -> SpeechEncoder:
         r"""
-        The encoder in the `speech_tokenizer` folder of `checkpoint`, loaded strictly into HBM of
-        `device`; the tokenizer's decoder is not read.
-
-        Raises:
-            ValueError: A tensor is missing, unexpected or malformed.
-            RuntimeError: The device fails.
+        Load `speech_tokenizer` encoder from `checkpoint` strictly into HBM of `device`.
         """
     def encode(
         self, samples: numpy.typing.NDArray[numpy.float32]
     ) -> numpy.typing.NDArray[numpy.int32]:
         r"""
-        The codec frames of `samples`, a 24 kHz clip in [-1, 1] of up to 30.72 s: `[frames, 16]`
-        I32, `ceil(samples / 1920)` frames, as Transformers' encode returns them. The device runs
-        every layer, the codebooks' scores and the residuals; the host picks each code.
-
-        Raises:
-            ValueError: `samples` is empty or longer than 737280 samples.
-            RuntimeError: The device fails.
+        The codec frames of `samples` (24 kHz clip in [-1, 1]): `[frames, 16]` I32.
+        """
+    def latents(
+        self, samples: numpy.typing.NDArray[numpy.float32]
+    ) -> numpy.typing.NDArray[numpy.float32]:
+        r"""
+        The downsampled 12.5 Hz latents of `samples`: `[frames, 512]` FP32.
         """

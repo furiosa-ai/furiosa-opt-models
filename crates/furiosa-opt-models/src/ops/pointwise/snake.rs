@@ -22,6 +22,8 @@ use crate::ops::normalization::{Tile, TilePart, TileRows};
 /// The FP32 vectors of the features the second program keeps in its registers: the scale and its
 /// negation; the first keeps one, the frequency.
 const VECTORS: usize = 2;
+/// Fused `x + periodic(x)` keeps `frequency`, `scale`, `weight`, and `x` simultaneously in VRF.
+const FUSED_VECTORS: usize = 4;
 
 /// Integer bits of the turns' fixed-point copy: `|alpha x / pi| < 2^9`.
 const INTEGER: u32 = 10;
@@ -153,6 +155,117 @@ impl<W: AxisName, R: AxisName, Chips: M> Op<&HbmTensor<bf16, Chips, m![R, W]>>
                 .commit_trim::<m![W % 8]>()
                 .commit();
             term.view().to_hbm_view(
+                &mut device.tdma,
+                output
+                    .view_mut()
+                    .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 #{!} (R / ({ T<W> })), R % ({ T<W> }), W]>(at),
+            );
+        }
+        output
+    }
+}
+
+/// Fused SnakeBeta activation `x + c (1 - cos(2 alpha x))` in ONE HBM read and ONE HBM write:
+/// keeps each row tile `x` resident in DM while computing its periodic term, adds `x` in FP32, and
+/// rounds once to BF16 (eliminates the separate HBM `Add` roundtrip).
+#[derive(DeviceSend)]
+pub struct FusedSnake<'a, W: AxisName, Chips: M = m![1]>(pub &'a Periodic<W, Chips>);
+
+impl<'x, W: AxisName, R: AxisName, Chips: M> Op<&'x HbmTensor<bf16, Chips, m![R, W]>>
+    for FusedSnake<'_, W, Chips>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, W]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x HbmTensor<bf16, Chips, m![R, W]>,
+    ) -> Self::Output {
+        type T<W> = Symbol<TileRows<W, FUSED_VECTORS>>;
+        type Part<W> = TilePart<W, FUSED_VECTORS>;
+        let tiles = const {
+            assert!(
+                R::SIZE.is_multiple_of(TileRows::<W, FUSED_VECTORS>::SIZE),
+                "rows come in whole tiles"
+            );
+            R::SIZE / TileRows::<W, FUSED_VECTORS>::SIZE
+        };
+        let feature = |device: &mut Device, vector: &HbmTensor<f32, Chips, m![W]>| {
+            let in_dm: Tile<f32, R, W, FUSED_VECTORS, Chips> =
+                vector.view().to_dm(&mut device.tdma);
+            device
+                .sub
+                .begin(in_dm.view())
+                .fetch::<m![{ Part<W> } / 8], m![W % 8]>()
+                .collect::<m![{ Part<W> } / 8], m![W % 8]>()
+                .to_vrf::<Part<W>>()
+        };
+        let frequency = feature(device, &self.0.frequency);
+        let scale = feature(device, &self.0.scale);
+        let weight = feature(device, &self.0.weight);
+        let mut output = HbmTensor::new();
+        for at in 0..tiles {
+            let mut rows: Tile<bf16, R, W, FUSED_VECTORS, Chips> = DmTensor::new();
+            input
+                .view()
+                .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 # (R / ({ T<W> })), R % ({ T<W> }), W]>(at)
+                .to_dm_view(&mut device.tdma, rows.view_mut());
+            let turns: Tile<i32, R, W, FUSED_VECTORS, Chips> = device
+                .main
+                .begin(rows.view())
+                .fetch::<m![{ Part<W> } / 8], m![W % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Part<W> } / 8], m![W % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![{ Part<W> } / 8, W % 8 / 4 % 2], m![W % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &frequency)
+                .vector_widen_concat::<m![{ Part<W> } / 8], m![W % 8]>()
+                .vector_fp_to_fxp(INTEGER)
+                .vector_final()
+                .commit_trim::<m![W % 8]>()
+                .commit();
+            let term: Tile<f32, R, W, FUSED_VECTORS, Chips> = device
+                .main
+                .begin(turns.view())
+                .fetch::<m![{ Part<W> } / 8], m![W % 8]>()
+                .collect::<m![{ Part<W> } / 8], m![W % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::LeftShift, DROPPED as i32)
+                .vector_fxp(FxpBinaryOp::LogicRightShift, DROPPED as i32)
+                .vector_fxp_to_fp(INTEGER)
+                .vector_narrow_split::<m![{ Part<W> } / 8, W % 8 / 4 % 2], m![W % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), TAU)
+                .vector_fp_unary(FpUnaryOp::Cos)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &weight)
+                .vector_widen_concat::<m![{ Part<W> } / 8], m![W % 8]>()
+                .vector_clip(ClipBinaryOpF32::Add, &scale)
+                .vector_final()
+                .commit_trim::<m![W % 8]>()
+                .commit();
+            let x_vrf = device
+                .sub
+                .begin(rows.view())
+                .fetch::<m![{ Part<W> } / 8], m![W % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Part<W> } / 8], m![W % 8]>()
+                .to_vrf::<Part<W>>();
+            let out_tile: Tile<bf16, R, W, FUSED_VECTORS, Chips> = device
+                .main
+                .begin(term.view())
+                .fetch::<m![{ Part<W> } / 8], m![W % 8]>()
+                .collect::<m![{ Part<W> } / 8], m![W % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![{ Part<W> } / 8, W % 8 / 4 % 2], m![W % 4]>()
+                .vector_fp_binary(FpBinaryOp::AddF, &x_vrf)
+                .vector_widen_concat::<m![{ Part<W> } / 8], m![W % 8]>()
+                .vector_final()
+                .cast::<bf16, m![W % 8 # 16]>()
+                .commit_trim::<m![W % 8]>()
+                .commit();
+            out_tile.view().to_hbm_view(
                 &mut device.tdma,
                 output
                     .view_mut()
