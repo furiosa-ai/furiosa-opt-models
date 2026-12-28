@@ -10,18 +10,3 @@ Parameters belong to a module, and each call supplies operands and writable stat
 - [Testing and benchmarking](https://developer.furiosa.ai/furiosa-opt-models/develop/testing/)
 - [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#3-device-kernels)
 
-## Repository layout
-
-```text
-src/
-  lib.rs          Crate root; exports Module
-  module.rs       Module<Args> trait
-  ops/            Numerical operations and tensor layouts
-  modules/        Reusable function structures
-    generic/      Layer stacks and choice wrappers
-  models/         Model definitions, weight trees, and device entries
-```
-
-Add numerical behavior to an operation and connect it through a module composition.
-Model definitions choose those compositions and the checkpoint parameters they consume.
-
