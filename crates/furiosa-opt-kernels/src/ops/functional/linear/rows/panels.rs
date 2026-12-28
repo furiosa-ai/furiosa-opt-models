@@ -1,6 +1,6 @@
 //! Apply the existing projection tile to a prompt-sized row buffer.
 
-use super::{InDm, KeptOutputs, PassOutputs, Projection, Result, RowBlock, Rows, Sink, Source};
+use super::{InDm, KeptOutputs, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source};
 use crate::Module;
 use crate::ops::functional::linear::Affine;
 use crate::ops::functional::linear::panels::{Count, FeatureBlock, FeaturePanels, read};
@@ -337,7 +337,7 @@ fn project<I, O, R, T, C, X, Y>(
     X: Source<I, O, T, C, Envelope = R>,
     Y: Sink<bf16, I, O, T, C, Envelope = R>,
 {
-    Projection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
+    LiveProjection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
         device,
         input,
         work.with(()),
@@ -360,7 +360,7 @@ pub(crate) fn swiglu<
     work: &BlockPrefix<(), R, T>,
 ) -> FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C> {
     let mut output = FeaturePanels::new();
-    Projection::<I, O, T, C, ()>::new(gate, &()).swiglu_prefix(
+    LiveProjection::<I, O, T, C, ()>::new(gate, &()).swiglu_prefix(
         device,
         up,
         input,

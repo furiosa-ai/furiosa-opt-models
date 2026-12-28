@@ -13,10 +13,10 @@ mod weights;
 
 use std::path::Path;
 
+use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::joint::{
     BlockWeights, Chip, HiddenHbm, Leave, PackedCap, PackedHbm, Request, TimeHbm, Width,
 };
-use furiosa_opt_kernels::{Module, Optimized};
 use furiosa_opt_std::prelude::*;
 
 use reference::Official;
@@ -40,12 +40,12 @@ fn joint(
     input: &HiddenHbm,
     time: &TimeHbm,
 ) -> HiddenHbm {
-    Optimized(weights).forward(device, (request, input, time))
+    weights.forward(device, (request, input, time))
 }
 
 #[device(chip = 4)]
 fn leave(device: &mut Device, request: &Request, input: &HiddenHbm) -> PackedHbm {
-    Optimized(Leave).forward(device, (request, input))
+    Leave.forward(device, (request, input))
 }
 
 async fn run(device: &mut Device, w: &BlockWeights, x: &Inputs) -> Result<HiddenHbm, Error> {

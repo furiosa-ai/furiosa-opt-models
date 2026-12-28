@@ -13,8 +13,8 @@ use core::marker::PhantomData;
 pub(crate) use decode::Matrix;
 pub use experts::Experts;
 use furiosa_opt_std::prelude::*;
-pub(crate) use rows::Projection;
 pub use rows::panels::Blocked;
+pub(crate) use rows::{LiveProjection, Projection};
 
 pub mod affine;
 pub mod argmax;

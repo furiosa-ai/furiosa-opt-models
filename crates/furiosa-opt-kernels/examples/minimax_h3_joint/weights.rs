@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::path::Path;
 
+use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::joint::{
     Chip, EmbeddedTimeHbm, Enter, HiddenHbm, PackedCap, PackedHbm, Request, TimeFeatures, TimeHbm,
     TimeStep, Width, host::BlockSource,
@@ -11,7 +12,6 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{
     Capacity, DEFAULT_GATHER_ROWS, Modality, Plan,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::positions::Positions;
-use furiosa_opt_kernels::{Module, Optimized};
 use furiosa_opt_std::prelude::*;
 use memmap2::Mmap;
 use safetensors::SafeTensors;
@@ -29,7 +29,7 @@ fn enter(
     input: &PackedHbm,
     time: &EmbeddedTimeHbm,
 ) -> (HiddenHbm, TimeHbm) {
-    Optimized(Enter).forward(device, (request, input, time))
+    Enter.forward(device, (request, input, time))
 }
 
 /// One block's checkpoint tensors in BF16.
