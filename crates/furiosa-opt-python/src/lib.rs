@@ -9,7 +9,8 @@
 //!   thread may use it; its transfers and calls run one at a time.
 //! - A model root, called on a checkpoint, validates it without a device; `to_host()` stages its
 //!   weights in host memory, and `to_device(device)` loads them onto a device.
-//! - The submodule `decoder` holds the batches and caches a decoder's calls take; `encoder` the
+//! - The submodule `decoder` holds the batches a decoder's calls take, and `decoder.cache` the caches
+//!   they attend to; `encoder` the
 //!   images and clips `Vision` and `Audio` take; `diffusion` the component views of a `Diffusion`
 //!   pipeline; `checkpoint` the functions that read a directory's documents and tensors.
 //! - `Checkpoint` is a dataclass of the Python package; a root reads its `configs` and `tensors`.
@@ -45,12 +46,10 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<model::Diffusion>()?;
     module.add_class::<model::Vision>()?;
     module.add_class::<model::Audio>()?;
+    module.add_class::<model::Quantization>()?;
     // Memory
     module.add_class::<tensor::Placement>()?;
     module.add_class::<tensor::Device>()?;
-    module.add_class::<tensor::StorageBuffer>()?;
-    module.add_class::<tensor::HostBuffer>()?;
-    module.add_class::<tensor::DramBuffer>()?;
     module.add_class::<tensor::Submitted>()?;
     module.add_class::<tensor::Tensor>()?;
     // Submodules
@@ -62,21 +61,22 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     add_submodule(module, package, "host", memory::host::register)?;
     add_submodule(module, package, "device", memory::device::register)?;
     add_submodule(module, package, "checkpoint", model::checkpoint::register)?;
-    add_submodule(module, package, "decoder", decoder::register)?;
+    let decoder = add_submodule(module, package, "decoder", decoder::register)?;
+    let parent = format!("{package}.decoder");
+    add_submodule(&decoder, &parent, "cache", decoder::cache::register)?;
     add_submodule(module, package, "encoder", encoder::register)?;
-    // The wheel ships a Python package `diffusion`, which a child of the same name would hide.
-    add_submodule(module, native, "diffusion", model::diffusion::register)?;
+    add_submodule(module, package, "diffusion", model::diffusion::register)?;
     Ok(())
 }
 
 /// Adds the submodule `name`, whose classes `classes` adds, to `module`; Python imports it as
 /// `parent.name`.
-fn add_submodule(
-    module: &Bound<'_, PyModule>,
+fn add_submodule<'py>(
+    module: &Bound<'py, PyModule>,
     parent: &str,
     name: &str,
-    classes: impl FnOnce(&Bound<'_, PyModule>) -> PyResult<()>,
-) -> PyResult<()> {
+    classes: impl FnOnce(&Bound<'py, PyModule>) -> PyResult<()>,
+) -> PyResult<Bound<'py, PyModule>> {
     let py = module.py();
     let child = PyModule::new(py, name)?;
     classes(&child)?;
@@ -87,7 +87,8 @@ fn add_submodule(
     child.setattr("__name__", &qualified)?;
     py.import("sys")?
         .getattr("modules")?
-        .set_item(qualified, child)
+        .set_item(qualified, &child)?;
+    Ok(child)
 }
 
 /// An engine error, raised in Python by its cause as this module lists them, and a memory request

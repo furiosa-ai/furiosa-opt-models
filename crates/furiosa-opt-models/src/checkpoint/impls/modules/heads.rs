@@ -673,7 +673,7 @@ parameters! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Dtype, Tensor};
+    use crate::{Dtype, Tensor, host};
     use serde_json::json;
 
     /// A head read from vocabulary tokens takes their rows by the IDs `tokenizer.json` gives them,

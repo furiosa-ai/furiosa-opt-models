@@ -83,18 +83,13 @@ fn main() -> pyo3_stub_gen::Result<()> {
             None => {
                 text = patch(
                     text,
-                    "def __getitem__(self, rows: slice)",
-                    "def __getitem__(self, rows: slice, /)",
+                    "def __getitem__(self, rows: slice) -> Tensor[host.Dram] | Tensor[device.Dram]:",
+                    "def __getitem__(self, rows: slice, /) -> Tensor[_M]:",
                 );
                 text = patch(
                     text,
-                    "\n    def to_host(self, device: Device, out: HostBuffer | None = None) -> HostBuffer | Submitted:\n",
-                    "\n    @typing.overload\n    def to_host(self, device: Device, out: None = None) -> HostBuffer: ...\n    @typing.overload\n    def to_host(self, device: Device, out: HostBuffer) -> Submitted:\n",
-                );
-                text = patch(
-                    text,
-                    "\n    def to_device(self, device: Device, out: DramBuffer | None = None) -> DramBuffer | Submitted:\n",
-                    "\n    @typing.overload\n    def to_device(self, device: Device, out: None = None) -> DramBuffer: ...\n    @typing.overload\n    def to_device(self, device: Device, out: DramBuffer) -> Submitted:\n",
+                    "\n    @staticmethod\n    def empty(shape: list[int], dtype: builtins.str, *, device: Device | None = None) -> Tensor[host.Dram] | Tensor[device.Dram]:\n",
+                    "\n    @typing.overload\n    @staticmethod\n    def empty(shape: list[int], dtype: builtins.str, *, device: None = None) -> Tensor[host.Dram]: ...\n    @typing.overload\n    @staticmethod\n    def empty(shape: list[int], dtype: builtins.str, *, device: Device) -> Tensor[device.Dram]:\n",
                 );
                 text = patch(
                     text,
@@ -123,11 +118,17 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 for (methods, memories) in [
                     (&["wait", "done"][..], &["host.Dram", "device.Dram"][..]),
                     (
-                        &["numpy", "write", "__dlpack__", "__dlpack_device__"][..],
+                        &[
+                            "numpy",
+                            "write",
+                            "read_from_file",
+                            "__dlpack__",
+                            "__dlpack_device__",
+                        ][..],
                         &["host.Dram"][..],
                     ),
                     (&["detach"][..], &["host.Storage"][..]),
-                    (&["__getitem__"][..], &["device.Dram"][..]),
+                    (&["__getitem__"][..], &["host.Dram", "device.Dram"][..]),
                 ] {
                     text = narrow(text, "Tensor", methods, memories);
                 }
@@ -179,16 +180,20 @@ fn main() -> pyo3_stub_gen::Result<()> {
             Some(submodule) => {
                 text = text.replace("import engine\n", &format!("import {package} as engine\n"));
                 text = text.replace("from engine import ", &format!("from {package} import "));
-                if directory.join(submodule).is_dir() {
-                    format!("{submodule}/__init__.pyi")
+                text = text.replace("from engine.", &format!("from {package}."));
+                let file = submodule.replace('.', "/");
+                if module.submodules.is_empty() {
+                    format!("{file}.pyi")
                 } else {
-                    format!("{submodule}.pyi")
+                    format!("{file}/__init__.pyi")
                 }
             }
         };
         if name == "engine.decoder" {
             // `pyo3-stub-gen` qualifies `Sequence` as `decoder.Sequence` alongside `typing.Sequence`.
             text = text.replace("decoder.Sequence", "Sequence");
+            // A property `cache` hides the submodule from the annotations of its class.
+            text = text.replace("[cache.", "[engine.decoder.cache.");
             // The stub writes enums last, but a sequence's default `keep` names one.
             let start = text
                 .find("\n@typing.final\nclass Keep(")
@@ -212,6 +217,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
             text = declare_memory(text, "AudioVae", "engine.device.Dram");
         }
         let path = directory.join(file);
+        fs::create_dir_all(path.parent().expect("a stub lies in the package"))?;
         fs::write(&path, text)?;
         paths.push(path);
     }

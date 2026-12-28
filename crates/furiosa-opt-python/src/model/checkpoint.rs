@@ -195,7 +195,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tensors = checkpoint.tensors(tmp)
     assert list(tensors) == ['w']
     assert (tensors['w'].shape, tensors['w'].dtype) == ([2], 'float32')
-    assert bytes(tensors['w'].buffer) == raw
+    assert bytes(tensors['w']) == raw
     (pathlib.Path(tmp) / 'config.json').write_text(json.dumps({'a': [1, 0.5]}))
     (pathlib.Path(tmp) / 'model.safetensors').write_bytes(b'short')
     assert checkpoint.configs(tmp) == {'config.json': {'a': [1, 0.5]}}

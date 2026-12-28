@@ -385,7 +385,7 @@ where
                 unreachable!("a planned call holds the one cache its limits list");
             };
             let mut blocks = cache.lend(|layers| {
-                let layers = (layers.iter())
+                let layers: Vec<_> = (layers.iter())
                     .map(|layer| layer.clone().into_buffer())
                     .collect();
                 CacheBlocks::<KvHeads, Head>::from_buffers(layers).map_err(Error::from)

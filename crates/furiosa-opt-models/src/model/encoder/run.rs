@@ -581,7 +581,7 @@ mod tests {
     use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer};
     use crate::model::decoder::Rows;
     use crate::registry::ErasedEncoder;
-    use crate::tensor::{Dtype, Tensor};
+    use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::tensor::memory::Memory;
     use furiosa_opt_kernels::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;

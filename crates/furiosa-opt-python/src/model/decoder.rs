@@ -8,8 +8,35 @@ use furiosa_opt_models as models;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyRange, PyRangeMethods, PyTuple};
-use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyclass_enum, gen_stub_pymethods};
 use std::ops::Range;
+
+/// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
+/// codes, restored to BF16 before each contraction.
+#[gen_stub_pyclass_enum]
+#[pyclass(
+    frozen,
+    eq,
+    eq_int,
+    rename_all = "SCREAMING_SNAKE_CASE",
+    module = "engine"
+)]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Quantization {
+    /// One scale per projection, shared by the projections of one input that vLLM fuses.
+    Fp8PerTensor,
+    /// One scale per output channel.
+    Fp8PerChannel,
+}
+
+impl From<Quantization> for models::Quantization {
+    fn from(quantization: Quantization) -> Self {
+        match quantization {
+            Quantization::Fp8PerTensor => Self::Fp8PerTensor,
+            Quantization::Fp8PerChannel => Self::Fp8PerChannel,
+        }
+    }
+}
 
 /// Base model root in the memory its type names, whose calls return hidden values.
 #[gen_stub_pyclass]
@@ -51,7 +78,7 @@ impl Decoder {
         architecture: Option<String>,
         #[gen_stub(override_type(type_repr = "range | None"))] layers: Option<&Bound<'_, PyRange>>,
         batch_invariant: bool,
-        quantization: Option<String>,
+        quantization: Option<Quantization>,
         adapters: bool,
     ) -> Result<Self, Error> {
         let options = decoder_options(
@@ -80,7 +107,7 @@ impl Decoder {
     ///     ValueError: The configuration is malformed.
     ///     NotImplementedError: This decoder runs no adapters, or the configuration asks for an
     ///         update no term holds, such as DoRA, a bias or a rank past
-    ///         `spec.limits.adapters.rank`.
+    ///         `spec.adapters.rank`.
     #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
     fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
         let adapter = with_model!(self.0, py, model => model.adapter(&checkpoint.0));
@@ -153,7 +180,7 @@ impl Decoder {
         self.0.overwrite(py, args, kwargs)
     }
 
-    /// Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
+    /// Run `batch` on `caches`, one for each of `spec.cache` in order, returning the kept
     /// rows' hidden values, `[rows, hidden]` BF16 in sequence order and then position order, once
     /// the device accepted the call; reading them waits for it.
     ///
@@ -229,7 +256,7 @@ impl CausalLM {
         architecture: Option<String>,
         #[gen_stub(override_type(type_repr = "range | None"))] layers: Option<&Bound<'_, PyRange>>,
         batch_invariant: bool,
-        quantization: Option<String>,
+        quantization: Option<Quantization>,
         adapters: bool,
     ) -> Result<Self, Error> {
         let options = decoder_options(
@@ -258,7 +285,7 @@ impl CausalLM {
     ///     ValueError: The configuration is malformed.
     ///     NotImplementedError: This causal language model runs no adapters, or the configuration
     ///         asks for an update no term holds, such as DoRA, a bias or a rank past
-    ///         `spec.limits.adapters.rank`.
+    ///         `spec.adapters.rank`.
     #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
     fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
         let adapter = with_model!(self.0, py, model => model.adapter(&checkpoint.0));
@@ -332,7 +359,7 @@ impl CausalLM {
         self.0.overwrite(py, args, kwargs)
     }
 
-    /// Run `batch` on `caches`, one for each of the limits' `cache` in order, returning the kept
+    /// Run `batch` on `caches`, one for each of `spec.cache` in order, returning the kept
     /// rows' greedy token IDs, one-dimensional I32 in sequence order and then position order, once
     /// the device accepted the call; reading them waits for it.
     ///
@@ -374,7 +401,7 @@ pub(super) fn decoder_options(
     architecture: Option<String>,
     layers: Option<&Bound<'_, PyRange>>,
     batch_invariant: bool,
-    quantization: Option<String>,
+    quantization: Option<Quantization>,
     adapters: bool,
 ) -> Result<models::decoder::Options, Error> {
     let mut opts = models::decoder::Options::new();
@@ -393,8 +420,8 @@ pub(super) fn decoder_options(
     if batch_invariant {
         opts = opts.batch_invariant();
     }
-    if let Some(name) = quantization {
-        opts = opts.quantization(name.parse()?);
+    if let Some(quantization) = quantization {
+        opts = opts.quantization(quantization.into());
     }
     if adapters {
         opts = opts.adapters();

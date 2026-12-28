@@ -1,6 +1,7 @@
 //! Where a device opens, the opened device, and its batched copies.
 
-use super::buffer::{DramBuffer, HostBuffer, HostMemory, Running, Submitted};
+use super::host::{HostMemory, HostView, Submitted};
+use super::{Tensor, nbytes};
 use crate::Error;
 use furiosa_opt_models as models;
 use furiosa_opt_std::{ToPlacements, prelude};
@@ -164,7 +165,7 @@ pub(crate) struct Context {
 }
 
 /// An opened device, which every transfer and call on it takes; its memory sizes are bytes per
-/// chip. No tensor, buffer or model keeps it, so its chips close once nothing refers to it.
+/// chip. No tensor or model keeps it, so its chips close once nothing refers to it.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 pub(crate) struct Device {
@@ -313,62 +314,54 @@ impl Device {
         })
     }
 
-    /// Copy each `(source, host)` pair on this device in one batch; return once submitted.
+    /// Copy each `(source, host)` pair on this device in one batch; return once submitted. A `host`
+    /// holds the bytes of its `source` on every chip in turn, so `source.nbytes` times the chip
+    /// count.
     ///
     /// Raises:
-    ///     BufferError: A `memoryview` or another export of a host buffer's memory is held.
-    ///     ValueError: A buffer lies on another device, a pair has unequal chip and host lengths,
-    ///         or two destinations overlap in the same `HostBuffer`.
+    ///     TypeError: A `source` is not in `device.Dram`, or a `host` not in `host.Dram`.
+    ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
+    ///     ValueError: A tensor lies on another device, a pair has unequal chip and host lengths,
+    ///         or two host tensors overlap.
     ///     RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
     ///         the `Submitted` handle raises a later failure.
     fn to_host(
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[DramBuffer, HostBuffer]]",
+            type_repr = "collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[host.Dram]]]",
             imports = ("collections.abc",)
         ))]
-        pairs: Vec<(PyRef<'_, DramBuffer>, PyRef<'_, HostBuffer>)>,
+        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
     ) -> PyResult<Submitted> {
-        if pairs.is_empty() {
-            return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
-        }
-        let hosts: Vec<_> = pairs
-            .iter()
-            .map(|(_, host)| HostBuffer::clone(host))
-            .collect();
-        let owners = host_owners(&hosts);
-        let items = pairs
-            .iter()
-            .map(|(source, host)| {
-                let buffer = source.0.alias(..).map_err(Error::from)?;
-                Ok((
-                    buffer,
-                    owner_index(&owners, &host.memory),
-                    host.bytes.clone(),
-                ))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let (sources, hosts) = moved(pairs.iter().map(|(source, host)| (source, host)))?;
         drop(pairs);
+        if hosts.is_empty() {
+            return Ok(Submitted::ended());
+        }
+        let owners = host_owners(&hosts);
+        let ranges: Vec<_> = hosts
+            .iter()
+            .map(|host| (owner_index(&owners, &host.memory), host.bytes.clone()))
+            .collect();
         let copy = self.transfer(py, async move |device| {
             let mut guards = owners
                 .iter()
                 .map(|owner| owner.lend())
                 .collect::<PyResult<Vec<_>>>()?;
-            let mut host_slices: Vec<Option<prelude::HostBufferSliceMut<'_>>> =
-                (0..items.len()).map(|_| None).collect();
-            for (owner_idx, guard) in guards.iter_mut().enumerate() {
-                let mut entries: Vec<(usize, Range<usize>)> = items
+            let mut slices: Vec<Option<prelude::HostBufferSliceMut<'_>>> =
+                ranges.iter().map(|_| None).collect();
+            for (owner, guard) in guards.iter_mut().enumerate() {
+                let mut entries: Vec<(usize, Range<usize>)> = ranges
                     .iter()
                     .enumerate()
-                    .filter_map(|(idx, (_, owner, range))| {
-                        (*owner == owner_idx).then(|| (idx, range.clone()))
-                    })
+                    .filter(|(_, (held, _))| *held == owner)
+                    .map(|(index, (_, range))| (index, range.clone()))
                     .collect();
                 entries.sort_by_key(|(_, range)| (range.start, range.end));
                 let mut rest = guard.slice_mut(..)?;
                 let mut cursor = 0;
-                for (idx, range) in entries {
+                for (index, range) in entries {
                     if range.start < cursor {
                         return Err(
                             prelude::Error::Invalid("batched host destinations overlap").into()
@@ -378,65 +371,55 @@ impl Device {
                     let (piece, next) = tail.split_at(range.len())?;
                     rest = next;
                     cursor = range.end;
-                    host_slices[idx] = Some(piece);
+                    slices[index] = Some(piece);
                 }
             }
-            let batch = items.iter().zip(host_slices).map(|((source, _, _), host)| {
-                (source, host.expect("every pair receives a host slice"))
-            });
-            Ok::<Running, Error>(Box::pin(device.pdma.to_host(batch).submit()))
+            let slices = (slices.into_iter()).map(|slice| slice.expect("every pair has a slice"));
+            Ok::<_, Error>(models::download(device, .., sources.iter().zip(slices))?)
         })?;
         Submitted::on(py, copy, &hosts)
     }
 
-    /// Copy each `(host, target)` pair on this device in one batch; return once submitted.
+    /// Copy each `(host, target)` pair on this device in one batch; return once submitted. A `host`
+    /// holds the bytes of its `target` on every chip in turn, so `target.nbytes` times the chip
+    /// count.
     ///
     /// Raises:
-    ///     BufferError: A `memoryview` or another export of a host buffer's memory is held.
-    ///     ValueError: A buffer lies on another device, or a pair has unequal host and chip lengths.
+    ///     TypeError: A `host` is not in `host.Dram`, or a `target` not in `device.Dram`.
+    ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
+    ///     ValueError: A tensor lies on another device, or a pair has unequal host and chip lengths.
     ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
     ///         later failure.
     fn to_device(
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[HostBuffer, DramBuffer]]",
+            type_repr = "collections.abc.Sequence[tuple[Tensor[host.Dram], Tensor[device.Dram]]]",
             imports = ("collections.abc",)
         ))]
-        pairs: Vec<(PyRef<'_, HostBuffer>, PyRef<'_, DramBuffer>)>,
+        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
     ) -> PyResult<Submitted> {
-        if pairs.is_empty() {
-            return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
-        }
-        let hosts: Vec<_> = pairs
-            .iter()
-            .map(|(host, _)| HostBuffer::clone(host))
-            .collect();
-        let owners = host_owners(&hosts);
-        let mut items = pairs
-            .iter()
-            .map(|(host, target)| {
-                let buffer = target.0.alias(..).map_err(Error::from)?;
-                Ok((
-                    owner_index(&owners, &host.memory),
-                    host.bytes.clone(),
-                    buffer,
-                ))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let (mut targets, hosts) = moved(pairs.iter().map(|(host, target)| (target, host)))?;
         drop(pairs);
+        if hosts.is_empty() {
+            return Ok(Submitted::ended());
+        }
+        let owners = host_owners(&hosts);
+        let ranges: Vec<_> = hosts
+            .iter()
+            .map(|host| (owner_index(&owners, &host.memory), host.bytes.clone()))
+            .collect();
         let copy = self.transfer(py, async move |device| {
             let guards = owners
                 .iter()
                 .map(|owner| owner.lend())
                 .collect::<PyResult<Vec<_>>>()?;
-            let batch = items
-                .iter_mut()
-                .map(|(owner, range, target)| {
-                    Ok((guards[*owner].slice(range.clone())?, &mut *target))
-                })
+            let slices = ranges
+                .iter()
+                .map(|(owner, range)| guards[*owner].slice(range.clone()))
                 .collect::<Result<Vec<_>, prelude::Error>>()?;
-            Ok::<Running, Error>(Box::pin(device.pdma.to_hbm(batch).submit()))
+            let pairs = slices.into_iter().zip(&mut targets);
+            Ok::<_, Error>(models::upload(device, pairs))
         })?;
         Submitted::on(py, copy, &hosts)
     }
@@ -445,7 +428,8 @@ impl Device {
     /// once submitted.
     ///
     /// Raises:
-    ///     ValueError: A buffer lies on another device, a pair has unequal lengths or bytes that
+    ///     TypeError: A tensor is not in `device.Dram`.
+    ///     ValueError: A tensor lies on another device, a pair has unequal lengths or bytes that
     ///         are not whole aligned 4-byte words, or a target overlaps its own source.
     ///     NotImplementedError: The device has more than one chip.
     ///     RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
@@ -454,20 +438,19 @@ impl Device {
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[DramBuffer, DramBuffer]]",
+            type_repr = "collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[device.Dram]]]",
             imports = ("collections.abc",)
         ))]
-        pairs: Vec<(PyRef<'_, DramBuffer>, PyRef<'_, DramBuffer>)>,
+        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
     ) -> PyResult<Submitted> {
-        if pairs.is_empty() {
-            return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
-        }
         let mut items = pairs
             .iter()
-            .map(|(source, target)| Ok((source.0.alias(..)?, target.0.alias(..)?)))
-            .collect::<Result<Vec<_>, prelude::Error>>()
-            .map_err(Error::from)?;
+            .map(|(source, target)| Ok((source.as_device()?.clone(), target.as_device()?.clone())))
+            .collect::<PyResult<Vec<_>>>()?;
         drop(pairs);
+        if items.is_empty() {
+            return Ok(Submitted::ended());
+        }
         let copies = self
             .run(py, |context| {
                 models::copy(
@@ -478,19 +461,28 @@ impl Device {
                 Ok::<_, models::Error>(copies.collect::<Vec<_>>())
             })
             .map_err(Error::from)?;
-        Submitted::new(
-            py,
-            Box::pin(async move {
-                for copy in copies {
-                    copy.await?;
-                }
-                Ok::<_, prelude::Error>(())
-            }),
-        )
+        Submitted::new(py, async move {
+            for copy in copies {
+                copy.await?;
+            }
+            Ok::<_, models::Error>(())
+        })
     }
 }
 
-fn host_owners(hosts: &[HostBuffer]) -> Vec<Arc<HostMemory>> {
+/// The device and host tensors of a batch, without the pairs that move no bytes.
+fn moved<'a, 'py: 'a>(
+    pairs: impl Iterator<Item = (&'a PyRef<'py, Tensor>, &'a PyRef<'py, Tensor>)>,
+) -> PyResult<(Vec<models::Tensor>, Vec<HostView>)> {
+    let pairs = pairs
+        .map(|(placed, host)| Ok((placed.as_device()?.clone(), host.as_host()?.0.clone())))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((pairs.into_iter())
+        .filter(|(placed, host)| nbytes(placed) != 0 || host.len() != 0)
+        .unzip())
+}
+
+fn host_owners(hosts: &[HostView]) -> Vec<Arc<HostMemory>> {
     let mut owners: Vec<_> = hosts.iter().map(|host| Arc::clone(&host.memory)).collect();
     owners.sort_by_key(|owner| Arc::as_ptr(owner).addr());
     owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
@@ -501,7 +493,7 @@ fn owner_index(owners: &[Arc<HostMemory>], memory: &Arc<HostMemory>) -> usize {
     let addr = Arc::as_ptr(memory).addr();
     owners
         .binary_search_by_key(&addr, |owner| Arc::as_ptr(owner).addr())
-        .expect("every host buffer owner was collected")
+        .expect("every host tensor's owner was collected")
 }
 
 #[cfg(test)]
@@ -547,15 +539,15 @@ pub(super) mod tests {
 source = engine.Tensor([7, 8, 9]).to_device(device)
 target = engine.Tensor([10, 20, 30, 40]).to_device(device)
 copies = device.copy([
-    (source[:2].buffer, target[1:3].buffer),
-    (source[2:].buffer, target[:1].buffer),
+    (source[:2], target[1:3]),
+    (source[2:], target[:1]),
 ])
 copies.wait()
 assert copies.done() and device.copy([]).done()
 assert target.to_host(device).numpy().tolist() == [9, 7, 8, 40]
 assert source.to_host(device).numpy().tolist() == [7, 8, 9]
 try:
-    device.copy([(source.buffer, target.buffer)])
+    device.copy([(source, target)])
 except ValueError as error:
     assert str(error) == 'a copy of 12 bytes has a target of 16 bytes', error
 else:

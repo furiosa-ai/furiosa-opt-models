@@ -7,7 +7,7 @@ use super::{Checkpoint, Tier};
 use crate::Error;
 use crate::tensor::{Device, Tensor};
 use furiosa_opt_models::{self as root, diffusion};
-use furiosa_opt_std::prelude::{self, Device as NpuDevice};
+use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pymethods};
@@ -726,8 +726,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 fn host_copy(py: Python<'_>, tensor: &Tensor) -> Result<HostTensor, Error> {
     let (_, shape, dtype) = tensor.as_host()?;
     let bytes = tensor.read_host_bytes(py)?;
-    let buffer = root::HostBuffer::new(prelude::HostBuffer::from_vec(bytes));
-    Ok(HostTensor::new(buffer, shape.to_vec(), dtype)?)
+    Ok(HostTensor::from_bytes(&bytes, shape.to_vec(), dtype)?)
 }
 
 #[cfg(test)]

@@ -41,7 +41,7 @@ mod encoder;
 pub(crate) use adapter::Adapter;
 pub(crate) use checkpoint::Checkpoint;
 pub(crate) use classifier::Classifier;
-pub(crate) use decoder::{CausalLM, Decoder};
+pub(crate) use decoder::{CausalLM, Decoder, Quantization};
 pub(crate) use diffusion::Diffusion;
 pub(crate) use encoder::{Audio, Vision};
 
@@ -520,15 +520,15 @@ refuses(
 )
 spec = opened[CausalLM].spec
 assert spec == CausalLM(causal).spec != opened[Decoder].spec
-limits, (cache,) = spec.limits, spec.limits.cache
+(cache,) = spec.cache
 assert cache.layers == list(range(28))
-assert repr(cache).startswith('CacheSpec.paged([0, 1, '), cache
+assert repr(cache).startswith('Spec.paged([0, 1, '), cache
 assert repr(spec).startswith(\"Spec(architecture='Qwen3ForCausalLM', \"), spec
-assert repr(limits) in repr(spec), spec
+assert repr(cache) in repr(spec) and spec.rows > 0 and spec.window > 0, spec
 assert cache.fit(0) == 0 and 0 < cache.fit(2**30) <= cache.capacity
-assert limits.adapters.slots > 0 and limits.adapters.rank > 0
-assert repr(limits.adapters) in repr(limits), limits
-assert opened[Classifier].spec.limits.adapters is None
+assert spec.adapters.slots > 0 and spec.adapters.rank > 0
+assert repr(spec.adapters) in repr(spec), spec
+assert opened[Classifier].spec.adapters is None
 adapter = opened[CausalLM].adapter(Checkpoint({'adapter_config.json': {'peft_type': 'LORA', 'r': 8}}))
 assert type(adapter) is Adapter
 for refused in ({'adapter_config.json': {'peft_type': 'LOHA'}}, {'config.json': {'r': 8}}):
