@@ -309,8 +309,8 @@ pub(super) fn trips<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contra
     (rows, place, _): (&S, Place, PhantomData<Blocks>),
     (mut first, mut second): (InDm<I, O, R, Chips, LE>, InDm<I, O, R, Chips, LE>),
     pending: P,
-    mut next: Next,
-    mut contract: Contract,
+    next: Next,
+    contract: Contract,
     store: &mut Store,
 ) -> (
     (InDm<I, O, R, Chips, LE>, InDm<I, O, R, Chips, LE>),

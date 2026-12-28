@@ -82,7 +82,7 @@ impl<'i, Intermediate: AxisName, Rows: AxisName, S: M, D: MaterializableScalar +
     }
 }
 
-type Tile<Hidden, Intermediate, Rows> = DmTensor<
+pub(super) type Tile<Hidden, Intermediate, Rows> = DmTensor<
     bf16,
     Chip,
     Cluster<Intermediate>,

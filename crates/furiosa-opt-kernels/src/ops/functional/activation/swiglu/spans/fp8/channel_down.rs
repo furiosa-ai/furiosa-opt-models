@@ -1,6 +1,6 @@
 use super::*;
 use crate::ops::functional::normalization::span;
-use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Turned};
+use crate::ops::primitives::fold::dot::products::{Products, Stay};
 use crate::ops::primitives::{Contramap, Fold, Monoid, Ordered, Packets, Prefix, Sub};
 
 type Operand<H, I, Rows, Fill, const W: usize, const B: usize, const G: usize> = TrfTensor<
@@ -46,12 +46,12 @@ pub(super) fn trimmed<H: AxisName, I: AxisName, R: AxisName, const B: usize>(
 ) -> Partial<H, I, R> {
     if rows <= 32 {
         match rows.div_ceil(8) {
-            1 => project::<H, I, R, B, 32, 1>(context, weight, product, rows, Some(scales)),
-            2 => project::<H, I, R, B, 32, 2>(context, weight, product, rows, Some(scales)),
-            _ => project::<H, I, R, B, 32, 4>(context, weight, product, rows, Some(scales)),
+            1 => project::<H, I, R, B, 32, 1>(context, weight, product, rows, scales),
+            2 => project::<H, I, R, B, 32, 2>(context, weight, product, rows, scales),
+            _ => project::<H, I, R, B, 32, 4>(context, weight, product, rows, scales),
         }
     } else {
-        project::<H, I, R, B, WAVE, 4>(context, weight, product, rows, Some(scales))
+        project::<H, I, R, B, WAVE, 4>(context, weight, product, rows, scales)
     }
 }
 fn project<
@@ -80,7 +80,7 @@ fn project<
         m![Rows, Intermediate % { B }],
     >,
     rows: usize,
-    scales: Option<FusedScales<'_, Hidden, Intermediate, Rows>>,
+    (row_scales, channel): FusedScales<'_, Hidden, Intermediate, Rows>,
 ) -> Partial<Hidden, Intermediate, Rows> {
     const { assert!(Hidden::SIZE / 16 == 256, "written for 16-output slices") };
     type Batch<Rows, const W: usize> = m![Rows = { W }];
@@ -244,109 +244,70 @@ fn project<
         ];
         type Out<Hidden, Intermediate, Rows> =
             DmTensor<bf16, Chip, Cluster<Intermediate>, m![Hidden / 16], m![Rows, Hidden % 16]>;
-        if let Some((row, channel)) = scales {
-            // SAFETY: name the selected wave's row digits as the contraction does. The
-            // window retains canonical row order, including the second 256-row wave.
-            let row = unsafe {
-                row.clone().tile::<m![Rows], W, m![Rows = {W} # Rows]>(at)
-                    .unpad::<m![Rows = {W}]>()
-                    .reshape::<Chip, Cluster<Intermediate>, m![Hidden / 16],
-                        m![{Batch<Rows, W>} % {W} / 32, DownGroups, Rows % 8]>()
-            };
-            let row: VrfTensor<
-                f32,
-                Chip,
-                Cluster<Intermediate>,
-                m![Hidden / 16],
-                m![{ Batch<Rows, W> } % { W } / 32, DownGroups = { G }, Rows % 8],
-            > = Contramap::<
-                VrfTensor<_, _, _, _, _>,
-                Ordered<
-                    Packets<m![{ Batch<Rows, W> } % { W } / 32, DownGroups = { G }], m![Rows % 8]>,
-                    Sub,
-                >,
-            >::new()
-            .forward(
+        // SAFETY: name the selected wave's row digits as the contraction does. The
+        // window retains canonical row order, including the second 256-row wave.
+        let row = unsafe {
+            row_scales.clone().tile::<m![Rows], W, m![Rows = {W} # Rows]>(at)
+                .unpad::<m![Rows = {W}]>()
+                .reshape::<Chip, Cluster<Intermediate>, m![Hidden / 16],
+                    m![{Batch<Rows, W>} % {W} / 32, DownGroups, Rows % 8]>()
+        };
+        let row: VrfTensor<
+            f32,
+            Chip,
+            Cluster<Intermediate>,
+            m![Hidden / 16],
+            m![{ Batch<Rows, W> } % { W } / 32, DownGroups = { G }, Rows % 8],
+        > = Contramap::<
+            VrfTensor<_, _, _, _, _>,
+            Ordered<
+                Packets<m![{ Batch<Rows, W> } % { W } / 32, DownGroups = { G }], m![Rows % 8]>,
+                Sub,
+            >,
+        >::new()
+        .forward(
+            context,
+            row.tile::<m![DownGroups], G,
+                m![{Batch<Rows, W>} % {W} / 32, DownGroups = {G} # 4, Rows % 8]>(0),
+        );
+        // Scale the complete FP32 slice sum before its first BF16 rounding.
+        let pass = Fold::<
+            { Monoid::Sum },
+            Out<Hidden, Intermediate, Rows>,
+            Order<Hidden, Intermediate, Rows, W, B, G>,
+        >::rescaled::<
+            ReducedRows<Hidden, Rows, W, G>,
+            TurnedTime<Hidden, Rows, W, G>,
+            m![Hidden % 4],
+            _,
+            _,
+            _,
+            _,
+        >(Stay, LaneMode::Interleaved, |x| {
+            x.narrow().mul(&row).mul1(channel).widen()
+        });
+        if const { W == 32 } {
+            pass.forward(
                 context,
-                row.tile::<m![DownGroups], G,
-                    m![{Batch<Rows, W>} % {W} / 32, DownGroups = {G} # 4, Rows % 8]>(0),
+                (
+                    weight.clone(),
+                    lanes,
+                    output.tile::<m![DownGroups], G,
+                        m![{ Batch<Rows, W> } % { W } / 32 #{!} (Rows / 32), DownGroups = {G} #{!} 4, Rows % 8, Hidden % 16]>(0),
+                ),
             );
-            // Scale the complete FP32 slice sum before its first BF16 rounding. The
-            // channel path has no unscaled partial in DM; Qwen retains its old boundary.
-            let pass = Fold::<
-                { Monoid::Sum },
-                Out<Hidden, Intermediate, Rows>,
-                Order<Hidden, Intermediate, Rows, W, B, G>,
-            >::rescaled::<
-                ReducedRows<Hidden, Rows, W, G>,
-                TurnedTime<Hidden, Rows, W, G>,
-                m![Hidden % 4],
-                _,
-                _,
-                _,
-                _,
-            >(Stay, LaneMode::Interleaved, |x| {
-                x.narrow().mul(&row).mul1(channel).widen()
-            });
-            if const { W == 32 } {
-                pass.forward(
-                    context,
-                    (
-                        weight.clone(),
-                        lanes,
-                        output.tile::<m![DownGroups], G,
-                            m![{ Batch<Rows, W> } % { W } / 32 #{!} (Rows / 32), DownGroups = {G} #{!} 4, Rows % 8, Hidden % 16]>(0),
-                    ),
-                );
-            } else {
-                pass.forward(
-                    context,
-                    (
-                        weight.clone(),
-                        lanes,
-                        (
-                            output,
-                            Prefix::<m![{ Batch<Rows, W> } % { W } / 32]>::new(quarters),
-                        ),
-                    ),
-                );
-            }
         } else {
-            let pass = Fold::<
-                { Monoid::Sum },
-                Out<Hidden, Intermediate, Rows>,
-                Order<Hidden, Intermediate, Rows, W, B, G>,
-            >::products(
-                Stay,
-                LaneMode::Interleaved,
-                Turned::<_, TurnedTime<Hidden, Rows, W, G>, m![Hidden % 4]>::new(Between::<
-                    ReducedRows<Hidden, Rows, W, G>,
-                >::new(
-                )),
+            pass.forward(
+                context,
+                (
+                    weight.clone(),
+                    lanes,
+                    (
+                        output,
+                        Prefix::<m![{ Batch<Rows, W> } % { W } / 32]>::new(quarters),
+                    ),
+                ),
             );
-            if const { W == 32 } {
-                pass.forward(
-                    context,
-                    (
-                        weight.clone(),
-                        lanes,
-                        output.tile::<m![DownGroups], G,
-                            m![{ Batch<Rows, W> } % { W } / 32 #{!} (Rows / 32), DownGroups = {G} #{!} 4, Rows % 8, Hidden % 16]>(0),
-                    ),
-                );
-            } else {
-                pass.forward(
-                    context,
-                    (
-                        weight.clone(),
-                        lanes,
-                        (
-                            output,
-                            Prefix::<m![{ Batch<Rows, W> } % { W } / 32]>::new(quarters),
-                        ),
-                    ),
-                );
-            }
         }
     };
     let mut output: Partial<Hidden, Intermediate, Rows> = DmTensor::new();
