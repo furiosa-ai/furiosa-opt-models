@@ -700,26 +700,17 @@ impl Tensor {
         target: &models::Tensor,
     ) -> PyResult<Submitted> {
         let (source, shape, dtype) = self.as_host()?;
-        if target.shape() != shape || target.dtype() != dtype {
-            return Err(PyValueError::new_err(
-                "host tensor shape or dtype does not match device tensor",
-            ));
-        }
+        let mut target =
+            models::Replicated::new(target.clone(), shape, dtype).map_err(Error::from)?;
         if source.len() == 0 {
             return Ok(Submitted::ended());
         }
-        let mut target = target.clone();
         let memory = Arc::clone(&source.memory);
         let bytes = source.bytes.clone();
         let copy = device.transfer(py, async move |device| {
             let memory = memory.lend()?;
-            let chips = usize::from(device.topology().chips);
-            let share = memory.slice(bytes)?;
-            if chips == 1 {
-                return Ok::<_, Error>(models::upload(device, [(share, &mut target)]));
-            }
-            let copies = prelude::HostBuffer::from(share.bytes()?.repeat(chips).as_slice());
-            Ok(models::upload(device, [(copies.slice(..)?, &mut target)]))
+            let host = memory.slice(bytes)?;
+            Ok::<_, Error>(target.upload(device, host)?)
         })?;
         Submitted::on(py, copy, [source])
     }
@@ -731,21 +722,16 @@ impl Tensor {
         target: &Tensor,
     ) -> PyResult<Submitted> {
         let (host, shape, dtype) = target.as_host()?;
-        if source.shape() != shape || source.dtype() != dtype {
-            return Err(PyValueError::new_err(
-                "host tensor shape or dtype does not match device tensor",
-            ));
-        }
+        let source = models::Replicated::new(source.clone(), shape, dtype).map_err(Error::from)?;
         if host.len() == 0 {
             return Ok(Submitted::ended());
         }
-        let source = source.clone();
         let memory = Arc::clone(&host.memory);
         let bytes = host.bytes.clone();
         let copy = device.transfer(py, async move |device| {
             let mut memory = memory.lend()?;
-            let pair = (&source, memory.slice_mut(bytes)?);
-            Ok::<_, Error>(models::download(device, 0usize, [pair])?)
+            let host = memory.slice_mut(bytes)?;
+            Ok::<_, Error>(source.download(device, host)?)
         })?;
         Submitted::on(py, copy, [host])
     }
@@ -961,7 +947,7 @@ for rows in (2**62, 2**61):
             c"
 placed = engine.Tensor.empty([4], 'int32', device=device)
 short, host = engine.Tensor([1, 2]), engine.Tensor([1, 2, 3])
-shape = 'host tensor shape or dtype does not match device tensor'
+shape = 'invalid request: the host and device tensors differ in shape or dtype'
 length = 'invalid request: the host bytes do not match the memory on its chips'
 for transfer, reason in (
     (lambda: short.to_device(device, placed), shape),
