@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, assert_never
 
 from cyclopts import App, Parameter
 from cyclopts.exceptions import CycloptsError
@@ -49,7 +49,7 @@ def solve_plan(
 def run_cli(argv: Sequence[str] | None = None) -> ExitCode:
     """Dispatches CLI `argv`, prints stdout/stderr, and returns `ExitCode`."""
     try:
-        res: object = app(
+        res: Ok[CliResult] | Err[CliError] | None = app(
             list(argv) if argv is not None else None,
             exit_on_error=False,
             print_error=False,
@@ -59,11 +59,12 @@ def run_cli(argv: Sequence[str] | None = None) -> ExitCode:
         print(str(exc), file=sys.stderr)
         return ExitCode.INPUT_ERROR
     match res:
-        case Ok(CliResult() as val):
+        case Ok(val):
             sys.stdout.write(val.text)
             return val.code
-        case Err(CliError() as err):
+        case Err(err):
             print(f"error: {err.message}", file=sys.stderr)
             return err.code
-        case _:
+        case None:
             return ExitCode.OK
+    assert_never(res)
