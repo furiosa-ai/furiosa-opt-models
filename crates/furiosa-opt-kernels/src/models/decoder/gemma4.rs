@@ -23,6 +23,8 @@ use crate::tensor::cache::Blocks;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 
+pub mod large;
+
 /// Scaled embedding, `S` sliding and `F` full attention layers in order `O`, final norm and
 /// softcapped vocabulary logits, at geometry `G` with attention projections in form `P` and
 /// feed-forward projections in form `Q`.

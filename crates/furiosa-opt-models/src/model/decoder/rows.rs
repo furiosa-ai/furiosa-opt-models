@@ -9,15 +9,13 @@ use super::{Cache, Limits, Output, Plan, Root, Rows, Tiling, Tree, cache};
 use crate::tensor::alias;
 use crate::{Error, model::forward};
 use furiosa_opt_kernels::Optimized;
-use furiosa_opt_kernels::models::decoder::BlockIndex;
-use furiosa_opt_kernels::models::decoder::muse_glimmer::{
-    self, FULL, FullWindows, Head, KvHeads, ORDER, SLIDING, SlidingWindows, THETA, WINDOW,
-};
-use furiosa_opt_kernels::models::decoder::rows::{Capacity, Reads};
+use furiosa_opt_kernels::models::decoder::gemma4::large;
+use furiosa_opt_kernels::models::decoder::rows::{self, Capacity, Reads};
+use furiosa_opt_kernels::models::decoder::{Attention, BlockIndex, muse_glimmer};
 use furiosa_opt_kernels::modules::generic::Branch;
 use furiosa_opt_kernels::ops::functional::attention::gqa;
 use furiosa_opt_kernels::ops::functional::attention::table::PADDING_BIAS;
-use furiosa_opt_kernels::ops::functional::rotary::Rotation;
+use furiosa_opt_kernels::ops::functional::rotary::{PairFrequencies, Rotation};
 use furiosa_opt_kernels::ops::primitives::copy::copy;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_kernels::tensor::parallel::Chip;
@@ -186,7 +184,202 @@ fn spec<K: AxisName, H: AxisName>(
     }
 }
 
-/// Muse Glimmer writes each row's token; its sliding and full layers cache apart.
+/// The rotation of a row at `position` by the frequency of each pair, as [`Rotation`] holds a row.
+fn turns(pairs: &[f32], position: usize) -> [Vec<bf16>; 2] {
+    let row = |low: fn(f32) -> f32, high: fn(f32) -> f32| {
+        let half = |table: fn(f32) -> f32| {
+            (pairs.iter()).map(move |pair| bf16::from_f32(table(position as f32 * pair)))
+        };
+        half(low).chain(half(high)).collect()
+    };
+    [row(f32::cos, f32::sin), row(|angle| -angle.sin(), f32::cos)]
+}
+
+/// The next two of `views` as one group's rotation.
+fn rotation<R: AxisName>(
+    views: &mut impl Iterator<Item = HbmBuffer>,
+) -> Result<Rotation<R, Chip, Capacity>, Error> {
+    let mut next = || {
+        views
+            .next()
+            .unwrap_or_else(|| unreachable!("a view an array"))
+    };
+    Ok(Rotation {
+        low: alias(&next(), ..)?,
+        high: alias(&next(), ..)?,
+    })
+}
+
+type Tokens = HbmTensor<i32, Chip, m![Capacity]>;
+type Own<A> = Blocks<<A as Attention>::Heads, <A as Attention>::Head>;
+type Input<T, const S: usize, const F: usize> = rows::Input<
+    <T as Grouped<S, F>>::Rotations,
+    <<T as Grouped<S, F>>::Sliding as Attention>::Windows,
+    <<T as Grouped<S, F>>::Full as Attention>::Windows,
+>;
+
+/// A decoder of `S` sliding and `F` full layers, which cache apart.
+trait Grouped<const S: usize, const F: usize>: Sync {
+    type Sliding: Attention;
+    type Full: Attention;
+    type Rotations;
+
+    const ORDER: &'static [Branch];
+    /// Positions a row of a sliding layer attends.
+    const WINDOW: usize;
+
+    /// The pairs' frequencies of each rotation, in the order [`Self::rotations`] binds them.
+    fn frequencies() -> Result<Vec<Vec<f32>>, Error>;
+
+    fn rotations(views: &mut impl Iterator<Item = HbmBuffer>) -> Result<Self::Rotations, Error>;
+
+    /// Launches `input` on the sliding layers' caches and the full ones', returning once the
+    /// device accepted it.
+    fn submit(
+        &self,
+        device: &mut Device,
+        input: &Input<Self, S, F>,
+        caches: (&mut [Own<Self::Sliding>; S], &mut [Own<Self::Full>; F]),
+    ) -> Result<Tokens, Error>;
+
+    fn limits() -> Limits {
+        let window = <Self::Full as Attention>::Windows::SIZE * gqa::Cache::SIZE;
+        let sliding = cache::Window::Sliding(Self::WINDOW);
+        Limits {
+            window,
+            rows: window,
+            prompt_slots: None,
+            cache: vec![
+                spec::<<Self::Sliding as Attention>::Heads, <Self::Sliding as Attention>::Head>(
+                    Self::ORDER,
+                    Branch::First,
+                    sliding,
+                ),
+                spec::<<Self::Full as Attention>::Heads, <Self::Full as Attention>::Head>(
+                    Self::ORDER,
+                    Branch::Second,
+                    cache::Window::Full,
+                ),
+            ],
+            adapters: None,
+        }
+    }
+}
+
+/// Runs the call `batch` plans on `model` and returns its kept rows' tokens.
+async fn run<T: Grouped<S, F>, A, const S: usize, const F: usize>(
+    model: &T,
+    device: &mut Device,
+    caches: &[&Cache],
+    batch: Plan<'_, A>,
+) -> Result<Rows<i32, m![1]>, Error>
+where
+    Own<T::Sliding>: Send,
+    Own<T::Full>: Send,
+{
+    let &[sliding, full] = caches else {
+        unreachable!("a planned call holds the two caches its limits list");
+    };
+    let mut sliding =
+        sliding.lend(|buffers| -> Result<[Own<T::Sliding>; S], Error> { layers(buffers) })?;
+    let mut full = full.lend(|buffers| -> Result<[Own<T::Full>; F], Error> { layers(buffers) })?;
+    let (own, ids): (Vec<&Appended>, Vec<_>) = batch.requests(0).unzip();
+    let other: Vec<&Appended> = batch.requests(1).map(|(request, _)| request).collect();
+    let frequencies = T::frequencies()?;
+    let returned = batch.kept().len();
+    let output =
+        HbmBuffer::alloc(device, returned.max(1) * WORD).map_err(Error::device("decoder"))?;
+    for runs in split(own.iter().map(|request| request.rows.len())) {
+        let rows = |requests: &[&'_ Appended]| -> Vec<(usize, Vec<u32>)> {
+            (runs.iter())
+                .map(|(at, range)| {
+                    let request = requests[*at];
+                    (request.cached + range.start, request.blocks.clone())
+                })
+                .collect()
+        };
+        let (first, second) = (rows(&own), rows(&other));
+        fn borrow(rows: &[(usize, Vec<u32>)]) -> Vec<(usize, &[u32])> {
+            (rows.iter()).map(|(at, ids)| (*at, &ids[..])).collect()
+        }
+        let rotations = (frequencies.iter()).flat_map(|pairs| {
+            let rows = || first.iter().map(|&(position, _)| turns(pairs, position));
+            // A row's `2 * pairs` BF16 values fill `pairs` words.
+            [0, 1].map(|half| {
+                let values: Vec<bf16> = rows().flat_map(|row| row[half].clone()).collect();
+                (words(&values), Capacity::SIZE * pairs.len())
+            })
+        });
+        let arrays: Vec<Array> = [(vec![runs.len() as i32], 1)]
+            .into_iter()
+            .chain(rotations)
+            .chain(reads::<
+                <T::Sliding as Attention>::Heads,
+                <T::Sliding as Attention>::Head,
+                <T::Sliding as Attention>::Windows,
+            >(&borrow(&first), T::WINDOW))
+            .chain(reads::<
+                <T::Full as Attention>::Heads,
+                <T::Full as Attention>::Head,
+                <T::Full as Attention>::Windows,
+            >(&borrow(&second), usize::MAX))
+            .collect();
+        let ids = tokens::<Chip>(device, &ids, &runs, Capacity::SIZE).await?;
+        let mut views = place::<Chip>(device, &arrays).await?.into_iter();
+        let live = (views.next()).unwrap_or_else(|| unreachable!("a view an array"));
+        let input = rows::Input {
+            tokens: alias(&ids, ..)?,
+            live: alias(&live, ..)?,
+            rotation: T::rotations(&mut views)?,
+            sliding: bind(&mut views)?,
+            full: bind(&mut views)?,
+        };
+        let chosen = model.submit(device, &input, (&mut *sliding, &mut *full))?;
+        let call = (runs.iter()).map(|(at, range)| own[*at].rows.start + range.start);
+        let (from, to) = selected(call, batch.kept());
+        let pairs = from.into_iter().map(|at| at as usize).zip(to);
+        keep(device, &chosen.into_buffer(), &output, pairs)?;
+    }
+    Rows::new(&output, 0..returned)
+}
+
+/// Muse Glimmer rotates its sliding layers alone.
+impl Grouped<{ muse_glimmer::SLIDING }, { muse_glimmer::FULL }> for muse_glimmer::ForCausalLM {
+    type Sliding = muse_glimmer::SlidingGroup;
+    type Full = muse_glimmer::FullGroup;
+    type Rotations = Rotation<muse_glimmer::Head, Chip, Capacity>;
+
+    const ORDER: &'static [Branch] = muse_glimmer::ORDER;
+    const WINDOW: usize = muse_glimmer::WINDOW;
+
+    fn frequencies() -> Result<Vec<Vec<f32>>, Error> {
+        let pairs = PairFrequencies::<muse_glimmer::Head>::unscaled::<muse_glimmer::Head>(
+            muse_glimmer::THETA,
+        )?;
+        Ok(vec![pairs.pairs().to_vec()])
+    }
+
+    fn rotations(views: &mut impl Iterator<Item = HbmBuffer>) -> Result<Self::Rotations, Error> {
+        rotation(views)
+    }
+
+    fn submit(
+        &self,
+        device: &mut Device,
+        input: &muse_glimmer::Input,
+        caches: muse_glimmer::Caches<'_>,
+    ) -> Result<Tokens, Error> {
+        let mut tokens = DeviceOutput::alloc(device).map_err(Error::device("decoder"))?;
+        launch(forward, (&mut *device, &Optimized(self), (input, caches)))
+            .output(&mut tokens)
+            .submit()
+            .accepted()
+            .map(drop)
+            .map_err(Error::device("decoder"))?;
+        Ok(tokens)
+    }
+}
+
 impl Root for muse_glimmer::ForCausalLM {
     type Size = Self;
     type Scalar = i32;
@@ -197,17 +390,7 @@ impl Root for muse_glimmer::ForCausalLM {
     const CHIPS: usize = 1;
 
     fn limits(_: Tiling) -> Limits {
-        let sliding = cache::Window::Sliding(WINDOW);
-        Limits {
-            window: FullWindows::SIZE * gqa::Cache::SIZE,
-            rows: FullWindows::SIZE * gqa::Cache::SIZE,
-            prompt_slots: None,
-            cache: vec![
-                spec::<KvHeads, Head>(ORDER, Branch::First, sliding),
-                spec::<KvHeads, Head>(ORDER, Branch::Second, cache::Window::Full),
-            ],
-            adapters: None,
-        }
+        <Self as Grouped<{ muse_glimmer::SLIDING }, { muse_glimmer::FULL }>>::limits()
     }
 
     async fn call(
@@ -217,91 +400,84 @@ impl Root for muse_glimmer::ForCausalLM {
         batch: Plan<'_, Tree<Self>>,
         _: Tiling,
     ) -> Result<Rows<i32, m![1]>, Error> {
-        let &[sliding, full] = caches else {
-            unreachable!("a planned call holds the two caches its limits list");
-        };
-        let mut sliding = sliding.lend(layers::<KvHeads, Head, SLIDING>)?;
-        let mut full = full.lend(layers::<KvHeads, Head, FULL>)?;
-        let (own, ids): (Vec<&Appended>, Vec<_>) = batch.requests(0).unzip();
-        let other: Vec<&Appended> = batch.requests(1).map(|(request, _)| request).collect();
-        let returned = batch.kept().len();
-        let output =
-            HbmBuffer::alloc(device, returned.max(1) * WORD).map_err(Error::device("decoder"))?;
-        for runs in split(own.iter().map(|request| request.rows.len())) {
-            let rows = |requests: &[&'_ Appended]| -> Vec<(usize, Vec<u32>)> {
-                (runs.iter())
-                    .map(|(at, range)| {
-                        let request = requests[*at];
-                        (request.cached + range.start, request.blocks.clone())
-                    })
-                    .collect()
-            };
-            let (first, second) = (rows(&own), rows(&other));
-            fn borrow(rows: &[(usize, Vec<u32>)]) -> Vec<(usize, &[u32])> {
-                (rows.iter()).map(|(at, ids)| (*at, &ids[..])).collect()
-            }
-            let (low, high): (Vec<_>, Vec<_>) = (first.iter())
-                .map(|&(position, _)| Rotation::<Head>::coefficients(position, THETA))
-                .unzip();
-            let turns = Capacity::SIZE * Head::SIZE / 2;
-            let arrays: Vec<Array> = [
-                (vec![runs.len() as i32], 1),
-                (words(&low.concat()), turns),
-                (words(&high.concat()), turns),
-            ]
-            .into_iter()
-            .chain(reads::<KvHeads, Head, SlidingWindows>(
-                &borrow(&first),
-                WINDOW,
-            ))
-            .chain(reads::<KvHeads, Head, FullWindows>(
-                &borrow(&second),
-                usize::MAX,
-            ))
-            .collect();
-            let ids = tokens::<Chip>(device, &ids, &runs, Capacity::SIZE).await?;
-            let mut views = place::<Chip>(device, &arrays).await?.into_iter();
-            let mut next = || {
-                views
-                    .next()
-                    .unwrap_or_else(|| unreachable!("a view an array"))
-            };
-            let input = muse_glimmer::Input {
-                tokens: alias(&ids, ..)?,
-                live: alias(&next(), ..)?,
-                rotation: Rotation {
-                    low: alias(&next(), ..)?,
-                    high: alias(&next(), ..)?,
-                },
-                sliding: bind(&mut views)?,
-                full: bind(&mut views)?,
-            };
-            let mut chosen: muse_glimmer::Tokens =
-                DeviceOutput::alloc(device).map_err(Error::device("decoder"))?;
-            launch(
-                forward,
-                (
-                    &mut *device,
-                    &Optimized(self),
-                    (&input, (&mut *sliding, &mut *full)),
-                ),
-            )
-            .output(&mut chosen)
+        run::<Self, _, { muse_glimmer::SLIDING }, { muse_glimmer::FULL }>(
+            self, device, caches, batch,
+        )
+        .await
+    }
+}
+
+/// Gemma 4 31B rotates each group by its own base.
+impl Grouped<{ large::SLIDING }, { large::FULL }> for large::ForCausalLM {
+    type Sliding = large::sliding::Group;
+    type Full = large::full::Group;
+    type Rotations = large::Rotations;
+
+    const ORDER: &'static [Branch] = large::ORDER;
+    const WINDOW: usize = large::WINDOW;
+
+    fn frequencies() -> Result<Vec<Vec<f32>>, Error> {
+        let [own, global] = large::THETA;
+        let own = PairFrequencies::<large::sliding::Head>::unscaled::<large::sliding::Head>(own)?;
+        let global =
+            PairFrequencies::<large::full::Rotated>::unscaled::<large::full::Head>(global)?;
+        Ok(vec![own.pairs().to_vec(), global.pairs().to_vec()])
+    }
+
+    fn rotations(views: &mut impl Iterator<Item = HbmBuffer>) -> Result<Self::Rotations, Error> {
+        Ok(large::Rotations {
+            sliding: rotation(views)?,
+            full: rotation(views)?,
+        })
+    }
+
+    fn submit(
+        &self,
+        device: &mut Device,
+        input: &large::Input,
+        caches: large::Caches<'_>,
+    ) -> Result<Tokens, Error> {
+        let mut tokens = DeviceOutput::alloc(device).map_err(Error::device("decoder"))?;
+        launch(forward, (&mut *device, &Optimized(self), (input, caches)))
+            .output(&mut tokens)
             .submit()
             .accepted()
             .map(drop)
             .map_err(Error::device("decoder"))?;
-            let call = (runs.iter()).map(|(at, range)| own[*at].rows.start + range.start);
-            let (from, to) = selected(call, batch.kept());
-            let pairs = from.into_iter().map(|at| at as usize).zip(to);
-            keep(device, &chosen.into_buffer(), &output, pairs)?;
-        }
-        Rows::new(&output, 0..returned)
+        Ok(tokens)
+    }
+}
+
+impl Root for large::ForCausalLM {
+    type Size = Self;
+    type Scalar = i32;
+    type Row = m![1];
+    type Selected = m![Capacity];
+    type Adapting = Infallible;
+    const OUTPUT: Output = Output::Tokens;
+    const CHIPS: usize = 1;
+
+    fn limits(_: Tiling) -> Limits {
+        <Self as Grouped<{ large::SLIDING }, { large::FULL }>>::limits()
+    }
+
+    async fn call(
+        &self,
+        device: &mut Device,
+        caches: &[&Cache],
+        batch: Plan<'_, Tree<Self>>,
+        _: Tiling,
+    ) -> Result<Rows<i32, m![1]>, Error> {
+        run::<Self, _, { large::SLIDING }, { large::FULL }>(self, device, caches, batch).await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use furiosa_opt_kernels::models::decoder::muse_glimmer::{
+        Head, KvHeads, SlidingWindows, WINDOW,
+    };
+
     use super::*;
 
     /// A row reads exactly the positions of its window, through the blocks that hold them.
@@ -330,6 +506,23 @@ mod tests {
             let own = ids[position / Block::SIZE] as i32 * stride;
             let offset = (position % Block::SIZE) as i32 * Blocks::<KvHeads, Head>::ROW_STRIDE;
             assert_eq!(slots[1], own + offset);
+        }
+    }
+
+    /// A row's rotation is the one the kernels' own tables hold.
+    #[test]
+    fn turns_each_pair_by_its_angle() {
+        let pairs = PairFrequencies::<Head>::unscaled::<Head>(1e4).unwrap();
+        for position in [0, 1, 777, 131_071] {
+            let (low, high) = Rotation::<Head>::coefficients(position, 1e4);
+            let [cosines, sines] = turns(pairs.pairs(), position);
+            for (ours, theirs) in cosines.iter().chain(&sines).zip(low.iter().chain(&high)) {
+                let far = (ours.to_f32() - theirs.to_f32()).abs();
+                assert!(
+                    far < 0.05,
+                    "position {position}: {ours:?} against {theirs:?}"
+                );
+            }
         }
     }
 

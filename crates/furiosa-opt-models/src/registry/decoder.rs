@@ -2,7 +2,7 @@
 
 use super::{Entry, ErasedDecoder, Implementation, Matcher, PREFIX};
 use crate::checkpoint::config::{
-    Family,
+    Family, compiled,
     decoder::{Required, admits},
     kinds, language, refusal_load,
     scaling::TEMPERATURE,
@@ -12,6 +12,7 @@ use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
 use crate::{Dtype, Error};
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
+use furiosa_opt_kernels::models::decoder::gemma4::large;
 use furiosa_opt_kernels::models::decoder::llama::dense::{llama3_8b, mistral_7b};
 use furiosa_opt_kernels::models::decoder::qwen3::dense;
 use furiosa_opt_kernels::models::decoder::{
@@ -19,6 +20,7 @@ use furiosa_opt_kernels::models::decoder::{
     muse_glimmer, qwen3,
 };
 use furiosa_opt_kernels::ops::functional::activation::elementwise::multiply::QueryScale;
+use furiosa_opt_kernels::ops::functional::rotary::PairFrequencies;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 use furiosa_opt_std::prelude::AxisName;
@@ -45,6 +47,9 @@ pub(super) const MISTRAL3: &[Implementation] =
         <mistral::ministral::Size as Geometry>::SIZE,
         ministral,
     )];
+
+pub(super) const GEMMA4: &[Implementation] =
+    &[Implementation::nested::<large::ForCausalLM>("31B", gemma4)];
 
 pub(super) const MUSE_GLIMMER: &[Implementation] = &[Implementation::nested::<
     muse_glimmer::ForCausalLM,
@@ -370,6 +375,20 @@ fn ministral(source: View<'_>) -> Result<&'static str, Error> {
         });
     }
     admits::<form::Affine>(source).map(|()| "language_model")
+}
+
+/// Matches Gemma 4 31B's language model beside its vision tower, which the load leaves unread.
+fn gemma4(source: View<'_>) -> Result<&'static str, Error> {
+    use large::{FULL, ORDER, Projections, SLIDING, Sizes, THETA, WINDOW, full, sliding};
+    type Config = kinds::decoder::gemma4::Config<Sizes, Projections, SLIDING, FULL, ORDER>;
+    let text = language(source.config()).map_err(refusal_load)?;
+    let config = Config::parse(&text).map_err(refusal_load)?;
+    compiled("sliding_window", config.window, WINDOW).map_err(refusal_load)?;
+    let bases = PairFrequencies::unscaled::<sliding::Head>(THETA[0])
+        .and_then(|own| Ok((own, PairFrequencies::unscaled::<full::Head>(THETA[1])?)));
+    let bases = bases.map_err(refusal_load)?;
+    compiled("rope_parameters", config.rotary, bases).map_err(refusal_load)?;
+    admits::<Projections>(source).map(|()| "")
 }
 
 fn muse_glimmer(source: View<'_>) -> Result<&'static str, Error> {

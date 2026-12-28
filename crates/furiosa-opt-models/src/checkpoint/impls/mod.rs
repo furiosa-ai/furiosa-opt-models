@@ -23,6 +23,7 @@ use crate::tensor::Source;
 
 mod decoder;
 mod encoder;
+mod gemma4;
 mod minimax_h3;
 mod modules;
 mod muse_glimmer;

@@ -10,11 +10,12 @@ use crate::Module;
 use crate::modules::attention;
 use crate::modules::language::Greedy;
 use crate::ops::functional::attention::gqa::{Cache, Read};
-use crate::ops::functional::attention::table::BlockIndex;
+use crate::ops::functional::attention::table::{BlockIndex, ByteOffset};
+use crate::ops::functional::embedding::gather::Gather;
 use crate::ops::functional::embedding::scatter::{Scatter, Store};
 use crate::ops::functional::embedding::{Embedding, Ids};
-use crate::ops::functional::linear::Affine;
 use crate::ops::functional::linear::argmax::Argmax;
+use crate::ops::functional::linear::{Affine, Linear};
 use crate::ops::functional::normalization::Spread;
 use crate::ops::functional::rotary::{Rotary, Rotation};
 use crate::tensor::axis::{Eight, Single};
@@ -106,19 +107,16 @@ impl<Windows: AxisName> Reads<Windows> {
     }
 }
 
-/// Each row's token features.
+/// Each row's token features, a row a gather lane, so any width of features is one gather.
 impl<V: AxisName, H: AxisName, W> Module<&Ids<Capacity>> for Together<Embedding<V, H, Chip, W>>
 where
-    Embedding<V, H, Chip, W>: for<'x> Module<
-            (&'x Ids<Capacity>, Live<(), Capacity>),
-            Output = Live<Spread<H, Capacity>, Capacity>,
-        >,
+    W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
 {
     type Output = Rows<H>;
 
     fn forward(&self, device: &mut Device, ids: &Ids<Capacity>) -> Rows<H> {
-        let rows = self.0.forward(&mut *device, (ids, Live::all()));
-        Store.forward(device, rows.value())
+        let offsets = ByteOffset::<bf16, m![H], m![Capacity]>::default().forward(&mut *device, ids);
+        Gather.forward(device, (self.0.weight.borrow(), &offsets))
     }
 }
 
@@ -138,6 +136,31 @@ where
 
     fn forward(&self, device: &mut Device, rows: &Rows<I>) -> Rows<O> {
         self.0.forward(device, (Live::all(), rows))
+    }
+}
+
+/// Each row's BF16 projection.
+impl<I: AxisName, O: AxisName> Module<&Rows<I>> for Together<Linear<I, O>> {
+    type Output = Rows<O>;
+
+    fn forward(&self, device: &mut Device, rows: &Rows<I>) -> Rows<O> {
+        let rows: Spread<I, Capacity> = rows.to_dm(&mut device.tdma);
+        self.0.forward(&mut *device, &rows).to_hbm(&mut device.tdma)
+    }
+}
+
+/// Each row's BF16 projection of its heads, read as one row of features.
+impl<Heads: AxisName, Head: AxisName, I: AxisName, O: AxisName> Module<&HeadRows<Heads, Head>>
+    for Together<Linear<I, O>>
+{
+    type Output = Rows<O>;
+
+    fn forward(&self, device: &mut Device, rows: &HeadRows<Heads, Head>) -> Rows<O> {
+        const { assert!(Heads::SIZE * Head::SIZE == I::SIZE) };
+        // SAFETY: a row's heads are its features in order.
+        let rows = unsafe { rows.view().reshape::<Chip, m![Capacity, I]>() };
+        let rows: Spread<I, Capacity> = rows.to_dm(&mut device.tdma);
+        self.0.forward(&mut *device, &rows).to_hbm(&mut device.tdma)
     }
 }
 

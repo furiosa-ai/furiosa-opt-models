@@ -44,6 +44,12 @@ axes![
 
 pub type Hidden = geometry::Hidden<6656>;
 
+/// The sliding layers' attention group, and the full ones', whose heads nothing rotates.
+pub type SlidingGroup =
+    super::Group<KvHeads, Head, QueryGroups<16>, QueryWidth<4096>, KvWidth, Head, SlidingWindows>;
+pub type FullGroup =
+    super::Group<KvHeads, Head, QueryGroups<16>, QueryWidth<4096>, KvWidth, Head, FullWindows>;
+
 /// Layers whose rows attend [`WINDOW`] positions, and those that attend all of them.
 pub const SLIDING: usize = 39;
 pub const FULL: usize = 13;

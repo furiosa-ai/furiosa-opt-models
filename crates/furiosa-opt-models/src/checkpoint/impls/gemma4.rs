@@ -1,0 +1,186 @@
+//! Gemma 4's tree: a scaled embedding its head shares, layers scaled by their `layer_scalar`, and
+//! the language model beside the vision tower its checkpoint stores.
+
+use furiosa_opt_kernels::models::decoder::gemma4::large::ForCausalLM;
+use furiosa_opt_kernels::models::decoder::gemma4::{ScaledEmbedding, ScaledLayer};
+use furiosa_opt_kernels::models::decoder::rows::Together;
+use furiosa_opt_kernels::modules::language::Readout;
+use furiosa_opt_kernels::ops::functional::activation::elementwise::multiply::Scale;
+use furiosa_opt_kernels::ops::functional::embedding::Embedding;
+use furiosa_opt_kernels::tensor::parallel::Chip;
+use furiosa_opt_std::prelude::*;
+
+use super::{HostReader, Target, load_host_const, ready_vec};
+use crate::Error;
+use crate::checkpoint::{Children, Load, Loader};
+
+/// The table's rows scale by the square root of their width, rounded to BF16.
+impl<V: AxisName, H: AxisName, W, Factor> Load
+    for ScaledEmbedding<Together<Embedding<V, H, Chip, W>>, Scale<Factor>>
+where
+    Embedding<V, H, Chip, W>: Load,
+    Factor: Target<HostReader<f32, m![1 # 8]>>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let mut children = Children::default();
+            let table = children.ask(l.field("table", "", Load::load))?;
+            let factor = children.ask(l.field("scale", "", |l| {
+                load_host_const(l, |_| {
+                    let mut cells = vec![0.0; 8];
+                    cells[0] = bf16::from_f32((H::SIZE as f32).sqrt()).to_f32();
+                    Ok(ready_vec(cells))
+                })
+            }))?;
+            children
+                .node(table.zip(factor))
+                .map(|(table, factor)| Self {
+                    table,
+                    scale: Scale(factor),
+                })
+        })
+    }
+}
+
+leaves! {
+    ScaledEmbedding<Table, Scale> { table: Table, scale: Scale }
+}
+
+parameters! {
+    ScaledLayer<Layer, Scale> { layer: Layer = "", scale: Scale = "layer_scalar" }
+}
+
+impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        const TABLE: &str = "model.language_model.embed_tokens";
+        loader.strict(|l| {
+            for vision in ["vision_tower", "embed_vision"] {
+                l.ignore(&format!("model.{vision}"));
+            }
+            l.ties(&[TABLE], |l| {
+                let mut children = Children::default();
+                let body = children.ask(l.field("model", "model.language_model", Body::load))?;
+                let head = children.ask(l.tied("lm_head", "lm_head", TABLE, Head::load))?;
+                children
+                    .node(body.zip(head))
+                    .map(|(body, head)| Self(Readout(body, head)))
+            })
+        })
+    }
+}
+
+leaves! {
+    ForCausalLM<Tree> { 0: Tree }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use furiosa_opt_kernels::models::decoder::Attention;
+    use furiosa_opt_kernels::models::decoder::gemma4::large::{
+        self, Hidden, Intermediate, Vocabulary,
+    };
+    use furiosa_opt_kernels::modules::generic::Branch;
+
+    use super::*;
+    use crate::Dtype;
+    use crate::checkpoint::{Checkpoint, Transfer, load_at};
+    use crate::tensor::{Lazy, Source, Tensor};
+
+    /// The tensors the published checkpoint stores: ones for scales, and zeros no load reads.
+    fn stored() -> BTreeMap<String, Tensor<crate::host::Storage>> {
+        fn widths<A: Attention>() -> [usize; 3] {
+            [A::QueryWidth::SIZE, A::KvWidth::SIZE, A::Head::SIZE]
+        }
+        const HIDDEN: usize = Hidden::SIZE;
+        const INNER: usize = Intermediate::SIZE;
+        let zeros = |dtype: Dtype, shape: &[usize]| {
+            let bytes = vec![0; dtype.size() * shape.iter().product::<usize>()];
+            Tensor::from_bytes(bytes, shape.to_vec(), dtype).unwrap()
+        };
+        let one = || Tensor::from_bytes(1f32.to_le_bytes().to_vec(), vec![], Dtype::F32).unwrap();
+        let root = "model.language_model";
+        let mut tensors = BTreeMap::from([
+            (
+                format!("{root}.embed_tokens.weight"),
+                zeros(Dtype::Bf16, &[Vocabulary::SIZE, HIDDEN]),
+            ),
+            (format!("{root}.norm.weight"), zeros(Dtype::Bf16, &[HIDDEN])),
+            ("model.vision_tower.weight".into(), zeros(Dtype::Bf16, &[1])),
+            ("model.embed_vision.weight".into(), zeros(Dtype::Bf16, &[1])),
+        ]);
+        for (layer, branch) in large::ORDER.iter().enumerate() {
+            let layer = format!("{root}.layers.{layer}");
+            let sliding = matches!(branch, Branch::First);
+            let [query, kv, head] = match sliding {
+                true => widths::<large::sliding::Group>(),
+                false => widths::<large::full::Group>(),
+            };
+            let mut plain = |name: &str, shape: &[usize]| {
+                tensors.insert(format!("{layer}.{name}"), zeros(Dtype::Bf16, shape));
+            };
+            for side in [
+                "input",
+                "post_attention",
+                "pre_feedforward",
+                "post_feedforward",
+            ] {
+                plain(&format!("{side}_layernorm.weight"), &[HIDDEN]);
+            }
+            plain("layer_scalar", &[1]);
+            plain("self_attn.q_proj.weight", &[query, HIDDEN]);
+            plain("self_attn.k_proj.weight", &[kv, HIDDEN]);
+            plain("self_attn.o_proj.weight", &[HIDDEN, query]);
+            plain("self_attn.q_norm.weight", &[head]);
+            plain("self_attn.k_norm.weight", &[head]);
+            if sliding {
+                plain("self_attn.v_proj.weight", &[kv, HIDDEN]);
+            }
+            for (name, [rows, columns]) in [
+                ("gate_proj", [INNER, HIDDEN]),
+                ("up_proj", [INNER, HIDDEN]),
+                ("down_proj", [HIDDEN, INNER]),
+            ] {
+                let name = format!("{layer}.mlp.{name}");
+                // Two codes a byte, a scale for each sixteen of them.
+                let codes = zeros(Dtype::U8, &[rows, columns / 2]);
+                let scales = zeros(Dtype::F8E4M3, &[rows, columns / 16]);
+                tensors.insert(format!("{name}.weight"), codes);
+                tensors.insert(format!("{name}.weight_scale"), scales);
+                tensors.insert(format!("{name}.weight_scale_2"), one());
+                tensors.insert(format!("{name}.input_scale"), one());
+            }
+        }
+        tensors
+    }
+
+    /// The model reads every language tensor its checkpoint stores and no other: full layers take
+    /// their values from the key weight, and the head shares the embedding's table.
+    #[test]
+    fn takes_the_tensors_its_checkpoint_stores() {
+        // An unoptimized build moves the tree through frames larger than a test thread's stack.
+        let load = std::thread::Builder::new().stack_size(16 << 20);
+        load.spawn(check_stored).unwrap().join().unwrap();
+    }
+
+    fn check_stored() {
+        type Tree = <large::ForCausalLM as Transfer>::In<Lazy>;
+        let config = serde_json::json!({
+            "vocab_size": Vocabulary::SIZE, "tie_word_embeddings": true,
+        });
+        let checkpoint = Checkpoint {
+            configs: [("config.json".into(), config)].into(),
+            tensors: stored(),
+            ..Default::default()
+        };
+        let model: Tree = load_at(checkpoint.view(), "").unwrap();
+        let factor: &Source<f32, Chip, m![1 # 8]> = &model.0.0.body.embedding.0.scale.0;
+        let factor = Arc::try_unwrap(factor.to_host().unwrap())
+            .unwrap_or_else(|_| panic!("a fresh read is unshared"))
+            .into_vec()[0];
+        // The square root of 5376 is 73.32, whose nearest BF16 is 73.5.
+        assert_eq!(factor, 73.5);
+    }
+}
