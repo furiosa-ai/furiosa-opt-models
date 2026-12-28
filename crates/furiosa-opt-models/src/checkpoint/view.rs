@@ -189,9 +189,4 @@ impl<'a> View<'a> {
     pub(crate) fn header(self, name: &str) -> Option<(Dtype, &'a [usize])> {
         self.entry(name).map(StoredEntry::meta)
     }
-
-    /// Tensor `name` with its values.
-    pub(crate) fn get(self, name: &str) -> Result<Option<TensorView<'a>>, Error> {
-        self.entry(name).map(|entry| entry.view(name)).transpose()
-    }
 }

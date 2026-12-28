@@ -4,8 +4,9 @@
 use super::flight::{self, Flight};
 use crate::Error;
 use crate::checkpoint::borrow;
-use crate::model::{diffusion::block_on, forward};
+use crate::model::forward;
 use crate::tensor::alias;
+use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{Denoiser, launch as kernel},
     embeddings::{self, Chips, Condition as Encoded, Width},

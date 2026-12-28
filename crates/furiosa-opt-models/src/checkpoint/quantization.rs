@@ -6,17 +6,19 @@
 //! - [`read_quantized`] and [`precision`] give a load its source and projection dtype.
 //! - Native FP8 and NVFP4 helpers parse codes, channel scales, block-scale grids, and tensor
 //!   scales through [`Loader`].
+//! - Each helper checks headers and returns a [`Reader`], which converts the values and refuses
+//!   those that are not finite or positive when Stage 2 runs it.
 
 use std::fmt;
 use std::iter;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use furiosa_opt_kernels::tensor::quant::fp8::{Blocks, GROUP};
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HostBuffer;
 use serde_json::Value;
 
-use super::{Checkpoint, Children, Loader, View};
+use super::{Checkpoint, Children, Loader, Reader, View};
 use crate::Error;
 use crate::tensor::{Dtype, TensorView};
 
@@ -61,14 +63,11 @@ const FUSED: [&[&str]; 2] = [&["q_proj", "k_proj", "v_proj"], &["gate_proj", "up
 /// Accepted weight-scale spellings, canonical first: both multiply the E4M3 weight.
 const SCALE_SPELLINGS: [&str; 2] = ["weight_scale", "weight_scale_inv"];
 
-/// Host E4M3 codes of a channel-scaled `[Out, In]` weight on every chip of `C`.
-pub(crate) type Codes<In, Out, C> = HostTensor<f8e4m3, m![{ C }, { m![Out, In] }]>;
+const NOT_FINITE: &str = "holds a value that is not finite, so it has no scale";
 
-/// Host FP32 row scales of a channel-scaled weight on every chip of `C`, each in lane 0 of 8.
-pub(crate) type Scales<Out, C> = HostTensor<f32, m![{ C }, { m![Out, 1 # 8] }]>;
-
-/// Host codes and row scales produced by online FP8 quantization.
-pub(crate) type Quantized<In, Out, C> = (Codes<In, Out, C>, Scales<Out, C>);
+/// The E4M3 codes of a channel-scaled weight on every chip, and its FP32 row scales on every chip,
+/// each in lane 0 of 8.
+pub(crate) type Quantized = (Vec<f8e4m3>, Vec<f32>);
 
 /// A weight's finite FP32 values in whole rows of `inputs`.
 pub(crate) struct Finite {
@@ -143,249 +142,265 @@ pub(crate) fn fp8_block_layout<In: AxisName, Out: AxisName>(grid: &[f32]) -> Vec
 }
 
 impl View<'_> {
-    /// Reads the finite `[Out, In]` float weight at `loader`'s current position.
+    /// A reader of the finite `[Out, In]` float weight at `loader`'s current position.
     pub(crate) fn unquantized<In: AxisName, Out: AxisName>(
         &self,
         loader: &mut Loader<'_>,
-    ) -> Result<Finite, Error> {
-        let (name, view) = loader.tensor()?;
-        if Checkpoint::floats(&view).is_none() {
+    ) -> Result<Reader<Finite>, Error> {
+        let (name, (dtype, _)) = loader.header()?;
+        if !dtype.is_float() {
             return Err(Error::InvalidData {
                 name,
-                reason: format!("stored as {}, a load quantizes BF16", view.dtype()),
+                reason: format!("stored as {dtype}, a load quantizes BF16"),
             });
         }
-        let values = Checkpoint::value::<f32, m![Out, In], m![Out, In]>(&view, &name)?.into_vec();
-        Self::finite(values, In::SIZE, &name)
+        let values = self.host::<f32, m![Out, In], m![Out, In]>(loader)?;
+        Ok(Arc::new(move || {
+            Finite::new(values()?.into_vec(), In::SIZE).ok_or_else(|| Error::InvalidData {
+                name: name.clone(),
+                reason: NOT_FINITE.into(),
+            })
+        }))
     }
 
-    /// Validates that `values` are finite in rows of `inputs`.
-    pub(crate) fn finite(values: Vec<f32>, inputs: usize, name: &str) -> Result<Finite, Error> {
-        Finite::new(values, inputs).ok_or_else(|| Error::InvalidData {
-            name: name.into(),
-            reason: "holds a value that is not finite, so it has no scale".into(),
-        })
-    }
-
-    /// Quantizes `weight` into E4M3 codes and row scales as this load's quantization says,
-    /// folding fused sibling projections when tensor-scaled.
-    pub(crate) fn channel_scaled<In: AxisName, Out: AxisName, C: M>(
+    /// A reader that quantizes `weight` into E4M3 codes and row scales on every chip of `C` as this
+    /// load's quantization says, folding fused sibling projections when tensor-scaled.
+    pub(crate) fn channel_scaled<In: AxisName, Out: AxisName, C: M + 'static>(
         &self,
         loader: &mut Loader<'_>,
-        weight: Finite,
-    ) -> Result<Quantized<In, Out, C>, Error> {
+        weight: Reader<Finite>,
+    ) -> Result<Reader<Quantized>, Error> {
         let quantization = self
             .quantization()
             .expect("a load quantizes this checkpoint");
         let fused = match quantization {
             Quantization::Fp8PerTensor => self.fused(loader)?,
-            Quantization::Fp8PerChannel => 0.0,
+            Quantization::Fp8PerChannel => Vec::new(),
         };
-        let (codes, scales) = quantization.quantize(&weight, fused);
         let name = loader.name();
-        let codes = f8e4m3::to_buf(&codes);
-        let codes = TensorView::new(Dtype::F8E4M3, vec![Out::SIZE, In::SIZE], &codes);
-        let scales: Vec<u8> = scales
-            .iter()
-            .flat_map(|scale| scale.to_le_bytes())
-            .collect();
-        let scales = TensorView::new(Dtype::F32, vec![Out::SIZE], &scales);
-        Ok((
-            Checkpoint::value::<_, m![Out, In], _>(&codes.expect("a code an element"), &name)?,
-            Checkpoint::value::<_, m![Out, 1 # 8], _>(&scales.expect("a scale a row"), &name)?,
-        ))
+        Ok(Arc::new(move || {
+            // One sibling's values at a time, and none while the weight's own are held.
+            let mut largest = 0.0f32;
+            for sibling in &fused {
+                largest = largest.max(sibling()?);
+            }
+            let (codes, scales) = quantization.quantize(&weight()?, largest);
+            let codes = f8e4m3::to_buf(&codes);
+            let codes = TensorView::new(Dtype::F8E4M3, vec![Out::SIZE, In::SIZE], &codes);
+            let scales: Vec<u8> = scales
+                .iter()
+                .flat_map(|scale| scale.to_le_bytes())
+                .collect();
+            let scales = TensorView::new(Dtype::F32, vec![Out::SIZE], &scales);
+            let codes: HostTensor<f8e4m3, m![{ C }, { m![Out, In] }]> =
+                Checkpoint::value::<_, m![Out, In], _>(&codes.expect("a code an element"), &name)?;
+            let scales: HostTensor<f32, m![{ C }, { m![Out, 1 # 8] }]> =
+                Checkpoint::value::<_, m![Out, 1 # 8], _>(&scales.expect("a scale a row"), &name)?;
+            Ok((codes.into_vec(), scales.into_vec()))
+        }))
     }
 
-    fn fused(&self, loader: &mut Loader<'_>) -> Result<f32, Error> {
+    /// Readers of the largest magnitude of each weight fused with the one `loader` is at.
+    fn fused(&self, loader: &mut Loader<'_>) -> Result<Vec<Reader<f32>>, Error> {
         let name = loader.name();
         let own = name.rsplit('.').next().unwrap_or_default();
         let group = FUSED.iter().find(|group| group.contains(&own));
-        let mut siblings = group
+        let siblings = group
             .into_iter()
             .flat_map(|group| group.iter())
             .filter(|&&part| part != own);
-        siblings.try_fold(0.0f32, |largest, part| {
-            let name = format!("{}.weight", loader.sibling(part));
-            loader.read(&name);
-            let view = self
-                .get(&name)?
-                .ok_or_else(|| Error::Missing(vec![name.clone()]))?;
-            let invalid = || Error::InvalidData {
-                name: name.clone(),
-                reason: format!("stored as {}, a load quantizes BF16", view.dtype()),
-            };
-            let values = Checkpoint::floats(&view).ok_or_else(invalid)?;
-            let inputs = view.shape().last().copied().unwrap_or(1).max(1);
-            Ok(largest.max(Self::finite(values, inputs, &name)?.largest()))
-        })
+        siblings
+            .map(|part| {
+                let name = format!("{}.weight", loader.sibling(part));
+                loader.reader_of(
+                    name,
+                    |dtype, _| match dtype.is_float() {
+                        true => Ok(()),
+                        false => Err(format!("stored as {dtype}, a load quantizes BF16")),
+                    },
+                    |view| {
+                        let values = Checkpoint::floats(view).expect("a float dtype was admitted");
+                        let inputs = view.shape().last().copied().unwrap_or(1).max(1);
+                        let weight = Finite::new(values, inputs);
+                        Ok(weight.ok_or(NOT_FINITE)?.largest())
+                    },
+                )
+            })
+            .collect()
     }
 }
 
-/// Native E4M3 codes and finite positive channel scales at `loader`'s current position.
-pub(crate) fn fp8_channels<In: M, Out: M>(
+/// Readers of the native E4M3 codes at `loader`'s current position and of their finite positive
+/// channel scales.
+pub(crate) fn fp8_channels<In: M + 'static, Out: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<(Vec<f8e4m3>, Vec<f32>), Error> {
-    let (name, weight) = loader.tensor()?;
+) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<f32>>), Error> {
     let shape = [Out::SIZE, In::SIZE];
-    if weight.dtype() != Dtype::F8E4M3 || weight.shape() != shape {
-        return Err(Error::InvalidData {
-            name,
-            reason: format!("expected E4M3 codes of shape {shape:?}"),
-        });
-    }
-    let codes: Vec<_> = weight
-        .data()
-        .iter()
-        .map(|&code| <f8e4m3 as ScalarBytes>::from_le_bytes(&[code]))
-        .collect();
-    if codes.iter().any(|code| !code.to_f32().is_finite()) {
-        return Err(Error::InvalidData {
-            name,
-            reason: "weight codes must be finite".into(),
-        });
-    }
-    let scale_name = loader.sibling("weight_scale");
-    loader.read(&scale_name);
-    let scale = loader
-        .source()
-        .get(&scale_name)?
-        .ok_or_else(|| Error::Missing(vec![scale_name.clone()]))?;
-    if scale.shape() != [Out::SIZE, 1] || !matches!(scale.dtype(), Dtype::Bf16 | Dtype::F32) {
-        return Err(Error::InvalidData {
-            name: scale_name,
-            reason: format!(
+    let codes = loader.reader(
+        |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
+            true => Ok(()),
+            false => Err(format!("expected E4M3 codes of shape {shape:?}")),
+        },
+        |view| {
+            let codes: Vec<f8e4m3> = view
+                .data()
+                .iter()
+                .map(|&code| <f8e4m3 as ScalarBytes>::from_le_bytes(&[code]))
+                .collect();
+            match codes.iter().all(|code| code.to_f32().is_finite()) {
+                true => Ok(codes),
+                false => Err("weight codes must be finite".into()),
+            }
+        },
+    )?;
+    let scales = loader.reader_of(
+        loader.sibling("weight_scale"),
+        |dtype, stored| match stored == [Out::SIZE, 1] && scale_dtype(dtype) {
+            true => Ok(()),
+            false => Err(format!(
                 "expected BF16 or FP32 channel scales of shape [{}, 1]",
                 Out::SIZE
-            ),
-        });
-    }
-    let rows = Checkpoint::floats(&scale).expect("scale dtype checked above");
-    if rows.iter().any(|scale| !scale.is_finite() || *scale <= 0.0) {
-        return Err(Error::InvalidData {
-            name: scale_name,
-            reason: "scale must be finite and positive".into(),
-        });
-    }
-    Ok((codes, rows))
-}
-
-/// Native channel scales verified to be exact in BF16 storage without rounding.
-pub(crate) fn fp8_channels_bf16<In: M, Out: M>(
-    loader: &mut Loader<'_>,
-) -> Result<(Vec<f8e4m3>, Vec<bf16>), Error> {
-    let (codes, scales) = fp8_channels::<In, Out>(loader)?;
-    let scales = scales
-        .into_iter()
-        .map(|scale| {
-            let stored = bf16::from_f32(scale);
-            if stored.to_f32() == scale {
-                Ok(stored)
-            } else {
-                Err(Error::InvalidData {
-                    name: loader.sibling("weight_scale"),
-                    reason: "channel scale is not exactly representable in BF16 storage".into(),
-                })
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+            )),
+        },
+        positive,
+    )?;
     Ok((codes, scales))
 }
 
-/// Parses an `[out / 128, in / 128]` FP32 or BF16 block-scale grid under one of `names`.
-pub(crate) fn fp8_grid<In: M, Out: M>(
-    loader: &mut Loader<'_>,
-    names: [String; 2],
-) -> Result<Vec<f32>, Error> {
-    let source = loader.source();
-    let mut stored = names.iter().filter(|name| source.contains(name));
-    let (name, second) = (stored.next(), stored.next());
-    let Some(name) = name else {
-        loader.read(&names[0]);
-        return Err(Error::Missing(vec![names[0].clone()]));
-    };
-    loader.read(name);
-    let invalid = |reason: &str| Error::InvalidData {
-        name: name.clone(),
-        reason: reason.into(),
-    };
-    if second.is_some() {
-        return Err(invalid("scale has two spellings"));
-    }
-    let view = source.get(name)?.expect("found above");
-    let shape = [Out::SIZE.div_ceil(GROUP), In::SIZE.div_ceil(GROUP)];
-    if view.shape() != shape {
-        return Err(invalid(&format!(
-            "expected block scales of shape {shape:?}"
-        )));
-    }
-    let values = match view.dtype() {
-        Dtype::F32 | Dtype::Bf16 => Checkpoint::floats(&view),
-        _ => None,
-    };
-    let values = values.ok_or_else(|| invalid("expected FP32 or BF16 scales"))?;
-    match values.iter().all(|value| value.is_finite() && *value > 0.0) {
-        true => Ok(values),
-        false => Err(invalid("scale must be finite and positive")),
+/// Whether channel and block scales are stored in `dtype`.
+fn scale_dtype(dtype: Dtype) -> bool {
+    matches!(dtype, Dtype::Bf16 | Dtype::F32)
+}
+
+/// The scales `view` stores as [`scale_dtype`] admits, each finite and positive.
+fn positive(view: &TensorView<'_>) -> Result<Vec<f32>, String> {
+    let scales = Checkpoint::floats(view).expect("a scale dtype was admitted");
+    match scales.iter().all(|scale| scale.is_finite() && *scale > 0.0) {
+        true => Ok(scales),
+        false => Err("scale must be finite and positive".into()),
     }
 }
 
-/// Requantizes block-scaled E4M3 codes under each output row's largest block scale.
-pub(crate) fn fp8_folded<In: M, Out: M>(
+/// [`fp8_channels`] whose scales are read into BF16, refused unless each is exact there.
+pub(crate) fn fp8_channels_bf16<In: M + 'static, Out: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<(Vec<f8e4m3>, Vec<f32>), Error> {
+) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<bf16>>), Error> {
+    let (codes, scales) = fp8_channels::<In, Out>(loader)?;
+    let name = loader.sibling("weight_scale");
+    let scales: Reader<Vec<bf16>> = Arc::new(move || {
+        let stored = scales()?;
+        let scales: Vec<bf16> = stored.iter().map(|&scale| bf16::from_f32(scale)).collect();
+        match scales
+            .iter()
+            .zip(&stored)
+            .all(|(held, &scale)| held.to_f32() == scale)
+        {
+            true => Ok(scales),
+            false => Err(Error::InvalidData {
+                name: name.clone(),
+                reason: "channel scale is not exactly representable in BF16 storage".into(),
+            }),
+        }
+    });
+    Ok((codes, scales))
+}
+
+/// A reader of the `[out / 128, in / 128]` FP32 or BF16 block-scale grid under one of `names`.
+pub(crate) fn fp8_grid<In: M + 'static, Out: M + 'static>(
+    loader: &mut Loader<'_>,
+    names: [String; 2],
+) -> Result<Reader<Vec<f32>>, Error> {
+    let source = loader.source();
+    let [canonical, alias] = names;
+    let name = match (source.contains(&canonical), source.contains(&alias)) {
+        (true, true) => {
+            loader.read(&canonical);
+            return Err(Error::InvalidData {
+                name: canonical,
+                reason: "scale has two spellings".into(),
+            });
+        }
+        (false, true) => alias,
+        _ => canonical,
+    };
+    let shape = [Out::SIZE.div_ceil(GROUP), In::SIZE.div_ceil(GROUP)];
+    loader.reader_of(
+        name,
+        |dtype, stored| {
+            if stored != shape {
+                return Err(format!("expected block scales of shape {shape:?}"));
+            }
+            match scale_dtype(dtype) {
+                true => Ok(()),
+                false => Err("expected FP32 or BF16 scales".into()),
+            }
+        },
+        positive,
+    )
+}
+
+/// Readers of block-scaled E4M3 codes requantized under each output row's largest block scale, and
+/// of those row scales.
+pub(crate) fn fp8_folded<In: M + 'static, Out: M + 'static>(
+    loader: &mut Loader<'_>,
+) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<f32>>), Error> {
+    /// The largest scale of each of `rows` output rows, whose blocks lie `width` a grid row.
+    fn largest(blocks: &[f32], width: usize, rows: usize) -> Vec<f32> {
+        blocks
+            .chunks_exact(width)
+            .flat_map(|row| iter::repeat_n(row.iter().copied().fold(0.0, f32::max), GROUP))
+            .take(rows)
+            .collect()
+    }
+
     let shape = [Out::SIZE, In::SIZE];
     let mut children = Children::default();
-    let codes =
-        loader
-            .tensor()
-            .and_then(|(name, view)| match (view.dtype(), view.shape() == shape) {
-                (Dtype::F8E4M3, true) => Ok(view.data().to_vec()),
-                _ => Err(Error::InvalidData {
-                    name,
-                    reason: format!("expected E4M3 codes of shape {shape:?}"),
-                }),
-            });
-    let codes = children.ask(codes)?;
+    let codes = children.ask(loader.reader(
+        |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
+            true => Ok(()),
+            false => Err(format!("expected E4M3 codes of shape {shape:?}")),
+        },
+        |view| Ok(view.data().to_vec()),
+    ))?;
     let names = SCALE_SPELLINGS.map(|spelling| loader.sibling(spelling));
     let blocks = children.ask(fp8_grid::<In, Out>(loader, names))?;
     let (codes, blocks) = children.node(codes.zip(blocks))?;
-    let width = In::SIZE.div_ceil(GROUP);
-    let rows: Vec<f32> = blocks
-        .chunks_exact(width)
-        .flat_map(|row| iter::repeat_n(row.iter().copied().fold(0.0, f32::max), GROUP))
-        .take(Out::SIZE)
-        .collect();
-    let folded = codes
-        .iter()
-        .enumerate()
-        .map(|(index, &code)| {
-            let (row, column) = (index / In::SIZE, index % In::SIZE);
-            let block = blocks[row / GROUP * width + column / GROUP];
-            let value = <f8e4m3 as ScalarBytes>::from_le_bytes(&[code]).to_f32();
-            f8e4m3::from_f32(value * (block / rows[row]))
-        })
-        .collect();
+    let (width, inputs, outputs) = (In::SIZE.div_ceil(GROUP), In::SIZE, Out::SIZE);
+    let grid = Arc::clone(&blocks);
+    let folded: Reader<Vec<f8e4m3>> = Arc::new(move || {
+        let blocks = grid()?;
+        let rows = largest(&blocks, width, outputs);
+        let folded = codes()?
+            .iter()
+            .enumerate()
+            .map(|(index, &code)| {
+                let (row, column) = (index / inputs, index % inputs);
+                let block = blocks[row / GROUP * width + column / GROUP];
+                let value = <f8e4m3 as ScalarBytes>::from_le_bytes(&[code]).to_f32();
+                f8e4m3::from_f32(value * (block / rows[row]))
+            })
+            .collect();
+        Ok(folded)
+    });
+    let rows: Reader<Vec<f32>> = Arc::new(move || Ok(largest(&blocks()?, width, outputs)));
     Ok((folded, rows))
 }
 
-/// Packed E2M1 codes (`[Out, In / 2]` U8) at `loader`'s current position, replicated on `C`.
+/// A reader of the packed E2M1 codes (`[Out, In / 2]` U8) at `loader`'s current position,
+/// replicated on `C`.
 pub(crate) fn nvfp4_codes<C: M + 'static, In: AxisName, Out: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<HostTensor<f4e2m1, m![{ C }, { m![Out, In] }]>, Error> {
-    let (name, view) = loader.tensor()?;
+) -> Result<Reader<HostTensor<f4e2m1, m![{ C }, { m![Out, In] }]>>, Error> {
     let (rows, bytes) = (Out::SIZE, In::SIZE / 2);
-    if view.dtype() != Dtype::U8 || view.shape() != [rows, bytes] {
-        return Err(Error::InvalidData {
-            name,
-            reason: format!("expected U8 [{rows}, {bytes}], two E2M1 codes a byte"),
-        });
-    }
-    HostTensor::try_from(HostBuffer::from_vec(view.data().repeat(C::SIZE))).map_err(|error| {
-        Error::InvalidData {
-            name,
-            reason: error.to_string(),
-        }
-    })
+    loader.reader(
+        |dtype, stored| match dtype == Dtype::U8 && stored == [rows, bytes] {
+            true => Ok(()),
+            false => Err(format!(
+                "expected U8 [{rows}, {bytes}], two E2M1 codes a byte"
+            )),
+        },
+        |view| Checkpoint::packed(view.data().repeat(C::SIZE)),
+    )
 }
 
 /// Reads `N` finite positive FP32 scalar scales at `leaves`, reporting all absent ones together.

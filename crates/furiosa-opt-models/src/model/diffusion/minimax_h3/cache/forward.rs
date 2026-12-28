@@ -7,11 +7,9 @@ use super::{
     kernel, rows, stage,
 };
 use crate::Error;
-use crate::model::{
-    diffusion::{Completion, block_on},
-    forward,
-};
+use crate::model::forward;
 use crate::tensor::alias;
+use crate::work::{Completion, block_on};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{denoiser::DEPTH, embeddings::Chips};
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;

@@ -6,8 +6,8 @@
 use super::flight::{self, Flight};
 use crate::Error;
 use crate::checkpoint::{borrow, download};
-use crate::model::diffusion::block_on;
 use crate::tensor::{Dtype, Staged, Tensor, alias, host};
+use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, embeddings::Chips};
 use furiosa_opt_kernels::ops::convolution::{
     frames::{Stereo, Window},

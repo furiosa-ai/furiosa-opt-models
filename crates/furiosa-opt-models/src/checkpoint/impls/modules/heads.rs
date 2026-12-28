@@ -15,10 +15,12 @@ use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
-use super::super::{HostReader, Target, load_host, load_host_const, ready_vec};
+use super::super::{
+    HostReader, RawReader, Target, host_vec, load_host, load_host_const, mapped, ready_vec,
+};
 use crate::Error;
 use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer, View, lay_out,
+    Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer, lay_out,
 };
 use crate::tensor::{Delta, Lazy, Source, TensorView};
 
@@ -118,7 +120,21 @@ fn token_id(tokenizer: &serde_json::Value, token: &str) -> Option<usize> {
         .and_then(|id| usize::try_from(id).ok())
 }
 
-fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>, Error> {
+/// A reader of row `index`, `width` values long, of the float tensor `name`, whose header `loader`
+/// checked.
+fn float_row(loader: &Loader<'_>, name: &str, index: usize, width: usize) -> RawReader<f32> {
+    let (name, stored) = (name.to_owned(), loader.stored(name));
+    Arc::new(move || {
+        let view = stored.view(&name)?;
+        let bytes = width * view.dtype().size();
+        let row = &view.data()[index * bytes..][..bytes];
+        let row = TensorView::new(view.dtype(), vec![width], row)?;
+        Ok(Checkpoint::floats(&row).expect("a float dtype was admitted"))
+    })
+}
+
+/// Readers of the score head's rows, one a label.
+fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<RawReader<f32>>, Error> {
     let source = loader.source();
     let config = source.config();
     let tokens = config.get("classifier_from_token");
@@ -128,24 +144,28 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
         (Some(_), _) => loader.sibling("lm_head.weight"),
     };
     loader.read(&name);
-    let view = source
-        .get(&name)?
+    let (dtype, shape) = source
+        .header(&name)
         .ok_or_else(|| Error::Missing(vec![name.clone()]))?;
     let invalid = |name: &str, reason: String| Error::InvalidData {
         name: name.into(),
         reason,
     };
-    let values = Checkpoint::floats(&view)
-        .ok_or_else(|| invalid(&name, format!("stored as {}", view.dtype())))?;
-    if view.shape().len() != 2 || view.shape()[1] != H::SIZE {
-        return Err(invalid(
-            &name,
-            format!("shape {:?}, rows of {} features", view.shape(), H::SIZE),
-        ));
+    if !dtype.is_float() {
+        return Err(invalid(&name, format!("stored as {dtype}")));
     }
-    let row = |index: usize| values[index * H::SIZE..][..H::SIZE].to_vec();
-    let rows: Vec<Vec<f32>> = match tokens {
-        None => (0..view.shape()[0]).map(row).collect(),
+    let stored = match shape {
+        &[stored, width] if width == H::SIZE => stored,
+        _ => {
+            return Err(invalid(
+                &name,
+                format!("shape {shape:?}, rows of {} features", H::SIZE),
+            ));
+        }
+    };
+    let row = |index: usize| float_row(loader, &name, index, H::SIZE);
+    let rows: Vec<RawReader<f32>> = match tokens {
+        None => (0..stored).map(row).collect(),
         Some(tokens) => {
             let key = "config.json:classifier_from_token";
             let tokens = tokens
@@ -162,7 +182,7 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
                         .ok_or_else(|| invalid(key, format!("{token} is no token")))?;
                     let id = token_id(tokenizer, text)
                         .ok_or_else(|| invalid(TOKENIZER, format!("holds no ID of {text:?}")))?;
-                    if id >= view.shape()[0] {
+                    if id >= stored {
                         return Err(invalid(key, format!("{text:?}, ID {id}, has no head row")));
                     }
                     Ok(row(id))
@@ -177,7 +197,12 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
             match (method, rows.as_slice()) {
                 ("no_post_processing", _) => rows,
                 ("from_2_way_softmax", [no, yes]) => {
-                    vec![yes.iter().zip(no).map(|(yes, no)| yes - no).collect()]
+                    let (no, yes) = (Arc::clone(no), Arc::clone(yes));
+                    let margin: RawReader<f32> = Arc::new(move || {
+                        let rows = yes()?.into_iter().zip(no()?);
+                        Ok(rows.map(|(yes, no)| yes - no).collect())
+                    });
+                    vec![margin]
                 }
                 (method, _) => {
                     return Err(Error::Unsupported {
@@ -197,41 +222,44 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<Vec<f32>>
     Ok(rows)
 }
 
+/// Readers of the score head's biases at `loader`'s current name, each in lane 0 of 4, or `None`
+/// when the checkpoint holds none.
 fn classifier_bias(
-    source: View<'_>,
-    name: &str,
+    loader: &mut Loader<'_>,
     expected: Option<usize>,
-) -> Result<Option<Vec<Vec<f32>>>, Error> {
-    let Some(view) = source.get(name)? else {
+) -> Result<Option<Vec<RawReader<f32>>>, Error> {
+    let name = loader.name();
+    let Some((dtype, shape)) = loader.source().header(&name) else {
         return Ok(None);
     };
+    loader.read(&name);
     let invalid = |reason: String| Error::InvalidData {
-        name: name.into(),
+        name: name.clone(),
         reason,
     };
-    match expected {
-        Some(labels) if view.shape() != [labels] => {
+    let labels = match (expected, shape) {
+        (Some(expected), &[labels]) if labels == expected => labels,
+        (Some(expected), _) => {
             return Err(invalid(format!(
-                "shape {:?}, one bias per score label ({labels})",
-                view.shape()
+                "shape {shape:?}, one bias per score label ({expected})"
             )));
         }
-        None if view.shape().len() != 1 || !(1..=COLUMNS).contains(&view.shape()[0]) => {
+        (None, &[labels]) if (1..=COLUMNS).contains(&labels) => labels,
+        (None, _) => {
             return Err(invalid(format!(
-                "shape {:?}, expected 1 to {COLUMNS} score biases",
-                view.shape()
+                "shape {shape:?}, expected 1 to {COLUMNS} score biases"
             )));
         }
-        _ => {}
+    };
+    if !dtype.is_float() {
+        return Err(invalid(format!("stored as {dtype}, not a float")));
     }
-    let values = Checkpoint::floats(&view)
-        .ok_or_else(|| invalid(format!("stored as {}, not a float", view.dtype())))?;
-    Ok(Some(
-        values
-            .into_iter()
-            .map(|value| vec![value, 0.0, 0.0, 0.0])
-            .collect(),
-    ))
+    let lane = |label| {
+        mapped(float_row(loader, &name, label, 1), |bias: Vec<f32>| {
+            vec![bias[0], 0.0, 0.0, 0.0]
+        })
+    };
+    Ok(Some((0..labels).map(lane).collect()))
 }
 
 impl<H: AxisName> Load for Classifier<H, Lazy> {
@@ -245,7 +273,7 @@ impl<H: AxisName> Load for Classifier<H, Lazy> {
                 .map(|(label, row)| {
                     l.field(&label.to_string(), "", |l| {
                         load_host::<f32, m![H], Source<f32, m![1], m![H]>>(l, |_| {
-                            Ok(ready_vec(row.clone()))
+                            Ok(host_vec(Arc::clone(&row)))
                         })
                     })
                 })
@@ -257,17 +285,15 @@ impl<H: AxisName> Load for Classifier<H, Lazy> {
                     Vec::new()
                 }
                 None => l.field("bias", "bias", |l| {
-                    let name = l.name();
-                    let Some(rows) = classifier_bias(l.source(), &name, Some(labels))? else {
+                    let Some(rows) = classifier_bias(l, Some(labels))? else {
                         return Ok(Vec::new());
                     };
-                    l.read(&name);
                     rows.into_iter()
                         .enumerate()
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
                                 load_host::<f32, m![4], Source<f32, m![1], m![4]>>(l, |_| {
-                                    Ok(ready_vec(row.clone()))
+                                    Ok(host_vec(Arc::clone(&row)))
                                 })
                             })
                         })
@@ -291,7 +317,7 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
                                 load_host::<f32, m![H], Source<f32, m![1], m![H]>>(l, |_| {
-                                    Ok(ready_vec(row.clone()))
+                                    Ok(host_vec(Arc::clone(&row)))
                                 })
                                 .map(Some)
                             })
@@ -307,17 +333,15 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
                     vec![None; UNTOUCHED_LABELS]
                 }
                 None => l.field("bias", "bias", |l| {
-                    let name = l.name();
-                    let Some(rows) = classifier_bias(l.source(), &name, expected)? else {
+                    let Some(rows) = classifier_bias(l, expected)? else {
                         return Ok(vec![None; UNTOUCHED_LABELS]);
                     };
-                    l.read(&name);
                     rows.into_iter()
                         .enumerate()
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
                                 load_host::<f32, m![4], Source<f32, m![1], m![4]>>(l, |_| {
-                                    Ok(ready_vec(row.clone()))
+                                    Ok(host_vec(Arc::clone(&row)))
                                 })
                                 .map(Some)
                             })
@@ -424,10 +448,12 @@ impl<H: AxisName> Transfer for Classifier<H, Hbm> {
 
 // LoRA Term and GateUp
 
+/// One adapter module's factors: `[rank, inputs]` and `[outputs, rank]` values.
+#[derive(Clone)]
 struct StoredLora {
     rank: usize,
-    a: Vec<f32>,
-    b: Vec<f32>,
+    a: RawReader<f32>,
+    b: RawReader<f32>,
 }
 
 impl StoredLora {
@@ -440,8 +466,8 @@ impl StoredLora {
             ("lora_a.weight", LORA_FACTORS[0]),
             ("lora_b.weight", LORA_FACTORS[1]),
         ]
-        .map(|(tree, factor)| loader.field(tree, factor, Loader::tensor));
-        let ((a_name, a), (b_name, b)) = match (a, b) {
+        .map(|(tree, factor)| loader.field(tree, factor, Loader::header));
+        let ((a_name, (a_dtype, a)), (b_name, (b_dtype, b))) = match (a, b) {
             (Err(Error::Missing(_)), Err(Error::Missing(_))) => return Ok(None),
             (a, b) => {
                 let mut children = Children::default();
@@ -451,7 +477,7 @@ impl StoredLora {
             }
         };
         let invalid = |name: String, reason: String| Error::InvalidData { name, reason };
-        let rank = match a.shape() {
+        let rank = match a {
             &[rank, stored] if stored == inputs && (1..=columns).contains(&rank) => rank,
             &[rank, stored] if stored == inputs => {
                 let reason = format!("of rank {rank}, not 1 to the {columns} a term holds");
@@ -462,37 +488,71 @@ impl StoredLora {
                 return Err(invalid(a_name, reason));
             }
         };
-        if b.shape() != [outputs, rank] {
-            let reason = format!(
-                "shape {:?}, the module has {outputs} outputs and lora_A rank {rank}",
-                b.shape()
-            );
+        if b != [outputs, rank] {
+            let reason =
+                format!("shape {b:?}, the module has {outputs} outputs and lora_A rank {rank}");
             return Err(invalid(b_name, reason));
         }
-        let floats = |name: String, view: &TensorView<'_>| {
-            Checkpoint::floats(view)
-                .ok_or_else(|| invalid(name, format!("stored as {}, not a float", view.dtype())))
-        };
+        for (name, dtype) in [(&a_name, a_dtype), (&b_name, b_dtype)] {
+            if !dtype.is_float() {
+                let reason = format!("stored as {dtype}, not a float");
+                return Err(invalid(name.clone(), reason));
+            }
+        }
         Ok(Some(Self {
             rank,
-            a: floats(a_name, &a)?,
-            b: floats(b_name, &b)?,
+            a: float_row(loader, &a_name, 0, rank * inputs),
+            b: float_row(loader, &b_name, 0, outputs * rank),
         }))
     }
 }
 
+/// The term whose rank columns hold those of each of `parts` in turn, `columns` a part, and whose
+/// output rows are split evenly among them; an absent part is zero.
+fn joined_term<In: AxisName, Out: AxisName, K: AxisName, const N: usize>(
+    parts: [Option<StoredLora>; N],
+    columns: usize,
+) -> Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>> {
+    let expands = parts.clone();
+    let a: RawReader<bf16> = Arc::new(move || {
+        let mut a = vec![bf16::from_f32(0.0); K::SIZE * In::SIZE];
+        for (part, stored) in parts.iter().enumerate() {
+            let Some(stored) = stored else { continue };
+            for (into, value) in a[part * columns * In::SIZE..].iter_mut().zip((stored.a)()?) {
+                *into = bf16::from_f32(value);
+            }
+        }
+        Ok(a)
+    });
+    let b: RawReader<bf16> = Arc::new(move || {
+        let mut b = vec![bf16::from_f32(0.0); Out::SIZE * K::SIZE];
+        let rows = Out::SIZE / N;
+        for (part, stored) in expands.iter().enumerate() {
+            let Some(stored) = stored else { continue };
+            for (row, values) in (stored.b)()?.chunks_exact(stored.rank).enumerate() {
+                let into = &mut b[(part * rows + row) * K::SIZE + part * columns..];
+                for (into, &value) in into.iter_mut().zip(values) {
+                    *into = bf16::from_f32(value);
+                }
+            }
+        }
+        Ok(b)
+    });
+    lora_term(a, b)
+}
+
 fn lora_term<In: AxisName, Out: AxisName, K: AxisName>(
-    a: Vec<bf16>,
-    b: Vec<bf16>,
+    a: RawReader<bf16>,
+    b: RawReader<bf16>,
 ) -> Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>> {
     let lora_a = Source::new(move || {
         Ok(lay_out::<bf16, Chip, m![K, In], m![K, In]>(
-            HostTensor::from_vec(a.clone()),
+            HostTensor::from_vec(a()?),
         ))
     });
     let lora_b = Source::new(move || {
         Ok(lay_out::<bf16, Chip, m![Out, K], m![Out, K]>(
-            HostTensor::from_vec(b.clone()),
+            HostTensor::from_vec(b()?),
         ))
     });
     Term {
@@ -506,25 +566,8 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let zero = bf16::from_f32(0.0);
-            let (mut a, mut b) = (
-                vec![zero; K::SIZE * In::SIZE],
-                vec![zero; Out::SIZE * K::SIZE],
-            );
-            if let Some(stored) = StoredLora::read(l, (In::SIZE, Out::SIZE), K::SIZE)? {
-                a.iter_mut()
-                    .zip(&stored.a)
-                    .for_each(|(into, value)| *into = bf16::from_f32(*value));
-                for (row, values) in b
-                    .chunks_exact_mut(K::SIZE)
-                    .zip(stored.b.chunks_exact(stored.rank))
-                {
-                    row.iter_mut()
-                        .zip(values)
-                        .for_each(|(into, value)| *into = bf16::from_f32(*value));
-                }
-            }
-            Ok(lora_term(a, b))
+            let stored = StoredLora::read(l, (In::SIZE, Out::SIZE), K::SIZE)?;
+            Ok(joined_term([stored], K::SIZE))
         })
     }
 }
@@ -571,36 +614,10 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
         const { assert!(K::SIZE == 2 * RANK && Out::SIZE.is_multiple_of(2)) };
         let rows = Out::SIZE / 2;
         loader.strict(|l| {
-            let mut stored = Vec::with_capacity(2);
-            for part in ["gate_proj", "up_proj"] {
-                stored.push(l.field(part, part, |l| StoredLora::read(l, (In::SIZE, rows), RANK))?);
-            }
-            let zero = bf16::from_f32(0.0);
-            let (mut a, mut b) = (
-                vec![zero; K::SIZE * In::SIZE],
-                vec![zero; Out::SIZE * K::SIZE],
-            );
-            for (part, stored) in stored.iter().enumerate() {
-                let Some(StoredLora {
-                    rank,
-                    a: shrink,
-                    b: expand,
-                }) = stored
-                else {
-                    continue;
-                };
-                a[part * RANK * In::SIZE..]
-                    .iter_mut()
-                    .zip(shrink)
-                    .for_each(|(into, value)| *into = bf16::from_f32(*value));
-                for row in 0..rows {
-                    let into = &mut b[(part * rows + row) * K::SIZE + part * RANK..][..*rank];
-                    for (into, value) in into.iter_mut().zip(&expand[row * rank..]) {
-                        *into = bf16::from_f32(*value);
-                    }
-                }
-            }
-            Ok(GateUp(lora_term(a, b)))
+            let mut part =
+                |name| l.field(name, name, |l| StoredLora::read(l, (In::SIZE, rows), RANK));
+            let stored = [part("gate_proj")?, part("up_proj")?];
+            Ok(GateUp(joined_term(stored, RANK)))
         })
     }
 }
@@ -665,7 +682,10 @@ mod tests {
                     .collect(),
                 tensors: [("model.embed_tokens.weight".to_owned(), table)].into(),
             };
-            classifier_rows::<Width>(&mut Loader::new(checkpoint.view()))
+            classifier_rows::<Width>(&mut Loader::new(checkpoint.view()))?
+                .iter()
+                .map(|row| row())
+                .collect::<Result<Vec<_>, _>>()
         };
         let tokenizer = json!({
             "added_tokens": [{"id": 3, "content": "yes"}],

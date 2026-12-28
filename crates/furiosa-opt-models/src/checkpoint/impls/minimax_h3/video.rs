@@ -3,6 +3,7 @@
 
 use furiosa_opt_kernels::tensor::memory::{Hbm, Layered, Memory, StackedTensor};
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::input::{
     BiasLayout as InputBiasLayout, Folded, Layout as InputLayout,
@@ -26,11 +27,13 @@ use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
 use super::super::quant::round_f32;
-use super::super::{HostReader, Target, load_pair, load_triple, ready_bytes, ready_vec};
+use super::super::{
+    HostReader, RawReader, Target, host_vec, load_pair, load_triple, mapped, replicated,
+};
 use crate::Error;
 use crate::checkpoint::decode::convert;
-use crate::checkpoint::{Children, Load, Loader};
-use crate::tensor::Dtype;
+use crate::checkpoint::{Checkpoint, Children, Load, Loader};
+use crate::tensor::{Dtype, TensorView};
 
 const CHANNELS: usize = 24;
 
@@ -88,42 +91,36 @@ leaves! {
     { weight: T, bias: B; shape: PhantomData }
 }
 
-struct Fold {
-    quant: Vec<f32>,
-    quant_bias: Vec<f32>,
+/// The split coefficients of the embedding `embed` applied after the convolution `quant`.
+fn folded_parts(quant: &[f32], embed: &[f32]) -> Vec<bf16> {
+    let mut parts = vec![bf16::from_f32(0.0); Hidden::SIZE * Parts::SIZE];
+    for (row, embedded) in embed.chunks_exact(CHANNELS).enumerate() {
+        for input in 0..CHANNELS {
+            let product: f64 = (0..CHANNELS)
+                .map(|middle| {
+                    f64::from(embedded[middle]) * f64::from(quant[middle * CHANNELS + input])
+                })
+                .sum();
+            let [high, low] = split_bf16(product as f32);
+            let at = row * Parts::SIZE + input;
+            (parts[at], parts[at + CHANNELS], parts[at + 2 * CHANNELS]) = (high, high, low);
+        }
+    }
+    parts
 }
 
-impl Fold {
-    fn parts(&self, embed: &[f32]) -> Vec<bf16> {
-        let mut parts = vec![bf16::from_f32(0.0); Hidden::SIZE * Parts::SIZE];
-        for (row, embedded) in embed.chunks_exact(CHANNELS).enumerate() {
-            for input in 0..CHANNELS {
-                let product: f64 = (0..CHANNELS)
-                    .map(|middle| {
-                        f64::from(embedded[middle])
-                            * f64::from(self.quant[middle * CHANNELS + input])
-                    })
-                    .sum();
-                let [high, low] = split_bf16(product as f32);
-                let at = row * Parts::SIZE + input;
-                (parts[at], parts[at + CHANNELS], parts[at + 2 * CHANNELS]) = (high, high, low);
-            }
-        }
-        parts
-    }
-
-    fn bias(&self, embed: &[f32], offsets: Vec<f32>) -> Vec<f32> {
-        embed
-            .chunks_exact(CHANNELS)
-            .zip(offsets)
-            .map(|(embedded, offset)| {
-                let sum: f64 = (0..CHANNELS)
-                    .map(|middle| f64::from(embedded[middle]) * f64::from(self.quant_bias[middle]))
-                    .sum();
-                (sum + f64::from(offset)) as f32
-            })
-            .collect()
-    }
+/// The bias of [`folded_parts`]: the convolution's bias `quant` embedded, plus `offsets`.
+fn folded_bias(quant: &[f32], embed: &[f32], offsets: &[f32]) -> Vec<f32> {
+    embed
+        .chunks_exact(CHANNELS)
+        .zip(offsets)
+        .map(|(embedded, &offset)| {
+            let sum: f64 = (0..CHANNELS)
+                .map(|middle| f64::from(embedded[middle]) * f64::from(quant[middle]))
+                .sum();
+            (sum + f64::from(offset)) as f32
+        })
+        .collect()
 }
 
 fn folded_readers<C: M + 'static>(
@@ -158,13 +155,11 @@ fn folded_readers<C: M + 'static>(
     ))?;
     let (((quant, quant_bias), embed), bias) =
         children.node(quant.zip(quant_bias).zip(embed).zip(bias))?;
-    let fold = Fold { quant, quant_bias };
-    let weight = fold.parts(&embed);
-    let bias = fold.bias(&embed, bias);
-    Ok((
-        ready_vec(weight.repeat(C::SIZE)),
-        ready_vec(bias.repeat(C::SIZE)),
-    ))
+    let embedding = Arc::clone(&embed);
+    let weight: RawReader<bf16> = Arc::new(move || Ok(folded_parts(&quant()?, &embedding()?)));
+    let bias: RawReader<f32> =
+        Arc::new(move || Ok(folded_bias(&quant_bias()?, &embed()?, &bias()?)));
+    Ok((replicated::<C, _, _>(weight), replicated::<C, _, _>(bias)))
 }
 
 #[inline]
@@ -350,44 +345,39 @@ fn qkv_weights(
     ),
     Error,
 > {
-    let (name, view) = loader.tensor()?;
-    let invalid = |reason: String| Error::InvalidData {
-        name: name.clone(),
-        reason,
+    let mut part = |part| {
+        loader.reader(
+            |dtype, stored| {
+                let shape = [3 * AttentionWidth::SIZE, Hidden::SIZE];
+                if stored != shape {
+                    return Err(format!("shape {stored:?}, the leaf holds {shape:?}"));
+                }
+                match dtype.is_float() {
+                    true => Ok(()),
+                    false => Err(format!("stored as {dtype}, the leaf holds BF16")),
+                }
+            },
+            move |view| Checkpoint::packed(split_rows(view, part)),
+        )
     };
-    let shape = [3 * AttentionWidth::SIZE, Hidden::SIZE];
-    if view.shape() != shape {
-        let stored = view.shape();
-        return Err(invalid(format!(
-            "shape {stored:?}, the leaf holds {shape:?}"
-        )));
+    Ok((part(0)?, part(1)?, part(2)?))
+}
+
+/// The BF16 rows of `part` of the joined query, key and value weight `view`.
+fn split_rows(view: &TensorView<'_>, part: usize) -> Vec<u8> {
+    let (from, to) = (view.dtype(), Dtype::Bf16);
+    let (src_row, dst_row) = (Hidden::SIZE * from.size(), Hidden::SIZE * to.size());
+    let mut sources = vec![0; AttentionWidth::SIZE];
+    for (source, row) in row_map(part) {
+        sources[row] = source;
     }
-    let dtype = view.dtype();
-    if !matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16) {
-        return Err(invalid(format!("stored as {dtype}, the leaf holds BF16")));
-    }
-    let src = view.data();
-    let (src_row, dst_row) = (
-        Hidden::SIZE * dtype.size(),
-        Hidden::SIZE * size_of::<bf16>(),
-    );
-    let mut parts: [Vec<u8>; 3] = std::array::from_fn(|_| vec![0; AttentionWidth::SIZE * dst_row]);
-    parts.par_iter_mut().enumerate().for_each(|(part, dst)| {
-        for (from, to) in row_map(part) {
-            convert(
-                &mut dst[to * dst_row..][..dst_row],
-                &src[from * src_row..][..src_row],
-                dtype,
-                Dtype::Bf16,
-            );
-        }
-    });
-    let [query, key, value] = parts;
-    Ok((
-        ready_bytes(name.clone(), query),
-        ready_bytes(name.clone(), key),
-        ready_bytes(name, value),
-    ))
+    let mut rows = vec![0; AttentionWidth::SIZE * dst_row];
+    rows.par_chunks_exact_mut(dst_row)
+        .zip(sources)
+        .for_each(|(dst, source)| {
+            convert(dst, &view.data()[source * src_row..][..src_row], from, to);
+        });
+    rows
 }
 
 fn qkv_biases(
@@ -401,11 +391,11 @@ fn qkv_biases(
     Error,
 > {
     let bias = rounded(loader, &[3 * AttentionWidth::SIZE])?;
-    Ok((
-        ready_vec(split_bias(&bias, 0)),
-        ready_vec(split_bias(&bias, 1)),
-        ready_vec(split_bias(&bias, 2)),
-    ))
+    let part = |part| {
+        let split = move |bias: Vec<f32>| split_bias(&bias, part);
+        host_vec(mapped(Arc::clone(&bias), split))
+    };
+    Ok((part(0), part(1), part(2)))
 }
 
 // Source row `(head * 3 + part) * 64 + d` becomes `head * 64 + paired(d)` for Q/K; V stays intact.
@@ -450,8 +440,9 @@ fn check_shape(loader: &mut Loader<'_>, shape: &[usize]) -> Result<(), Error> {
     }
 }
 
-fn rounded(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f32>, Error> {
-    loader
-        .floats(shape)
-        .map(|values| values.into_iter().map(round_f32).collect())
+fn rounded(loader: &mut Loader<'_>, shape: &[usize]) -> Result<RawReader<f32>, Error> {
+    let values = loader.floats(shape)?;
+    Ok(mapped(values, |values| {
+        values.into_iter().map(round_f32).collect()
+    }))
 }

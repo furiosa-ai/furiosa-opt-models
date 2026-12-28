@@ -6,7 +6,8 @@
 
 use super::{audio, cache, components, denoiser, layout::Layout, text, video, weights};
 use crate::checkpoint::View;
-use crate::model::diffusion::{VideoTarget, block_on};
+use crate::model::diffusion::VideoTarget;
+use crate::work::block_on;
 use crate::{Dtype, Error, Tensor, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::{Chips, Condition, Latent, Patch, Width},

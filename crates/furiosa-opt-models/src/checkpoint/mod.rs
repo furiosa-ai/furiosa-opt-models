@@ -3,24 +3,25 @@
 //!
 //! Inside the crate, this module also loads weight trees from a checkpoint:
 //!
-//! - Stage 1 (`Load::load(&mut Loader<'_>)`) is host-only, 0-byte copy, and device-free, parsing the
-//!   `View` of a checkpoint into `Model<Lazy>` (strict full load) or `Model<Delta>` (partial
-//!   update).
+//! - Stage 1 (`Load::load(&mut Loader<'_>)`) is host-only and device-free, parsing the `View` of a
+//!   checkpoint into `Model<Lazy>` (strict full load) or `Model<Delta>` (partial update). It checks
+//!   names, dtypes and shapes and copies no weight bytes: a leaf holds a [`Reader`] of them.
+//! - Of the values, Stage 1 reads the scales of one element and compares a stored copy of a tied
+//!   weight. Every other refusal of a value, such as a scale that is not finite, is Stage 2's.
 //! - Stage 2 (`Transfer` via `LeafOp`, `PatchOp`) streams leaves between `Lazy`, `Staged`, `Hbm`,
-//!   and `&Hbm`, keeping peak host RAM to a single leaf during `Lazy -> Hbm`.
+//!   and `&Hbm`. It converts, quantizes, splits and packs a leaf when it moves it, so `Lazy -> Hbm`
+//!   holds the host copies of one leaf at a time.
 
 pub use store::{Checkpoint, configs, tensors};
 
-use std::sync::Arc;
-
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
-use furiosa_opt_std::prelude::{Device, HostTensor, M, MaterializableScalar};
+use furiosa_opt_std::prelude::{Device, M, MaterializableScalar};
 
 pub(crate) use leaf::{
     TieCache, alias_hbm, hbm_to_host, host_to_hbm, lay_out, map_source, map_stacked_sources,
     write_hbm,
 };
-pub(crate) use loader::Loader;
+pub(crate) use loader::{Loader, Reader};
 pub(crate) use quantization::{Quantization, precision, read_quantized};
 pub(crate) use view::View;
 
@@ -157,7 +158,7 @@ pub(crate) trait Transfer {
     ) -> Result<(), Error>;
 }
 
-/// Stage 1: parses `source` strictly into `T` with zero byte copies and no device.
+/// Stage 1: parses `source` strictly into `T`, copying no weight bytes and using no device.
 pub(crate) fn load<T: Load>(source: View<'_>) -> Result<T, Error> {
     Loader::new(source).strict(T::load)
 }
@@ -172,7 +173,7 @@ pub(crate) fn load_delta_at<T: Load>(updates: View<'_>, scope: &str) -> Result<T
     Loader::delta(updates).field("", scope, |l| l.strict(T::load))
 }
 
-/// Stage 2: materializes `Lazy` leaves into shared `Staged` tensors (`Arc<HostTensor>`).
+/// Stage 2: materializes `Lazy` leaves into shared `Staged` tensors.
 pub(crate) fn to_host<T: Transfer>(source: &T::In<Lazy>) -> Result<T::In<Staged>, Error> {
     T::map::<Lazy, Staged, _>(
         source,
@@ -193,7 +194,7 @@ pub(crate) fn download<T: Transfer>(
     )
 }
 
-/// Stage 2: streams `Lazy` leaves into `Hbm` one leaf at a time (peak host RAM = 1 leaf).
+/// Stage 2: streams `Lazy` leaves into `Hbm`, holding the host copies of one leaf at a time.
 pub(crate) fn to_hbm<T: Transfer>(
     source: &T::In<Lazy>,
     device: &mut Device,
@@ -205,7 +206,8 @@ pub(crate) fn to_hbm<T: Transfer>(
     )
 }
 
-/// Stage 2: uploads already-packed `Staged` leaves into `Hbm` via direct PDMA.
+/// Stage 2: uploads already-packed `Staged` leaves into `Hbm`, repeating a replicated leaf's image
+/// for its own upload alone.
 pub(crate) fn upload<T: Transfer>(
     source: &T::In<Staged>,
     device: &mut Device,
@@ -229,19 +231,20 @@ pub(crate) fn borrow_host<'a, T: Transfer>(tree: &'a T::In<Staged>) -> T::In<&'a
         .expect("borrowing host leaves is infallible")
 }
 
-/// Stage 2: aliases every `Hbm` leaf in `tree` in O(1).
+/// Stage 2: aliases every `Hbm` leaf in `tree`: O(1) a leaf whatever its size, O(leaves) a tree.
 pub(crate) fn clone_hbm<T: Transfer>(tree: &T::In<Hbm>) -> T::In<Hbm> {
     T::map::<Hbm, Hbm, _>(tree, &mut leaf::CloneHbmOp, &mut Path::default())
         .expect("aliasing HBM leaves is infallible")
 }
 
-/// Stage 2: clones every `Staged` leaf's [`Arc`] in O(1).
+/// Stage 2: shares every `Staged` leaf in `tree`: O(1) a leaf whatever its size, O(leaves) a tree.
 pub(crate) fn clone_host<T: Transfer>(tree: &T::In<Staged>) -> T::In<Staged> {
     T::map::<Staged, Staged, _>(tree, &mut leaf::CloneHostOp, &mut Path::default())
         .expect("cloning host leaves is infallible")
 }
 
-/// Stage 2: builds a new `Hbm` tree from `base` and `delta` (`Some` uploads, `None` aliases O(1)).
+/// Stage 2: builds a new `Hbm` tree from `base` and `delta`. It visits every leaf: `None` aliases
+/// in O(1), `Some` uploads, and a stack with any `Some` layer copies its other layers too.
 pub(crate) fn replace<T: Transfer>(
     base: &T::In<Hbm>,
     delta: &T::In<Delta>,
@@ -257,7 +260,8 @@ pub(crate) fn replace<T: Transfer>(
     Ok(out)
 }
 
-/// Stage 2: builds a new `Staged` tree from `base` and `delta` (`Some` loads, `None` clones).
+/// Stage 2: builds a new `Staged` tree from `base` and `delta`. It visits every leaf: `None` shares
+/// in O(1), `Some` loads.
 pub(crate) fn replace_host<T: Transfer>(
     base: &T::In<Staged>,
     delta: &T::In<Delta>,

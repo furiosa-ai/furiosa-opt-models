@@ -3,7 +3,8 @@
 //! - A public memory is a place and its medium: [`host::Storage`], [`host::Dram`] or
 //!   [`device::Dram`].
 //! - [`Lazy`] weight trees keep validated [`Source`] leaf recipes holding no weight bytes.
-//! - [`Staged`] weight trees keep shared, kernel-laid-out host tensors (`Arc<HostTensor<..>>`).
+//! - [`Staged`] weight trees keep shared, kernel-laid-out host bytes, one image of each leaf that
+//!   every chip replicates ([`StagedTensor`]).
 //! - [`Delta`] weight trees keep optional [`Source`] leaves of a partial update checkpoint.
 //! - [`Tensor`] gives a runtime [`Dtype`] and shape to a buffer of its memory: a
 //!   [`StorageBuffer`], a [`HostBuffer`] or a [`DramBuffer`], each cloned without copying bytes.
@@ -66,6 +67,11 @@ impl Dtype {
             Self::U32 | Self::I32 | Self::F32 => 4,
             Self::U64 | Self::I64 | Self::F64 => 8,
         }
+    }
+
+    /// Whether a load converts elements of this type to and from FP32.
+    pub(crate) const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::Bf16 | Self::F16)
     }
 
     /// The element type a safetensors header declares; one this crate does not name is refused.
@@ -222,13 +228,70 @@ impl memory::Memory for Lazy {
     type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = Source<D, C, S>;
 }
 
-/// Weight tree memory of [`host::Dram`]: each leaf is a shared, kernel-laid-out host tensor.
+/// Weight tree memory of [`host::Dram`]: each leaf is a shared, kernel-laid-out [`StagedTensor`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Staged;
 
 impl memory::Memory for Staged {
-    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> =
-        Arc<HostTensor<D, m![{ C }, { S }]>>;
+    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = StagedTensor<D, C, S>;
+}
+
+/// The host bytes of one leaf for the chips `C`, which every clone shares.
+pub(crate) enum StagedTensor<D: MaterializableScalar, C: M, S: M> {
+    /// The image `S` that each of several chips holds, kept once.
+    Replicated(Arc<prelude::HostBuffer>),
+    /// Each chip's own image, chip after chip.
+    Sharded(Arc<HostTensor<D, m![{ C }, { S }]>>),
+}
+
+impl<D: MaterializableScalar, C: M, S: M> StagedTensor<D, C, S> {
+    /// Keeps one image of `host` when its chips hold equal bytes, whatever its mapping says.
+    pub(crate) fn new(host: HostTensor<D, m![{ C }, { S }]>) -> Self {
+        if C::SIZE <= 1 {
+            return Self::Sharded(Arc::new(host));
+        }
+        let images = host.into_buffer();
+        let (first, rest) = images.split_at(images.len() / C::SIZE);
+        if rest.chunks(first.len().max(1)).all(|image| image == first) {
+            return Self::Replicated(Arc::new(prelude::HostBuffer::from_vec(first.to_vec())));
+        }
+        Self::Sharded(Arc::new(
+            HostTensor::try_from(images).expect("the buffer is the tensor's own"),
+        ))
+    }
+
+    /// Runs `copy` on every chip's image; those of a replicated leaf exist for this call alone.
+    pub(crate) fn with_chips<R>(
+        &self,
+        copy: impl FnOnce(&HostTensor<D, m![{ C }, { S }]>) -> R,
+    ) -> R {
+        match self {
+            Self::Replicated(image) => {
+                let images = prelude::HostBuffer::from_vec(image.repeat(C::SIZE));
+                copy(&HostTensor::try_from(images).expect("one image for each chip"))
+            }
+            Self::Sharded(host) => copy(host),
+        }
+    }
+
+    /// What names these bytes while another leaf or tree shares them.
+    pub(crate) fn shared(&self) -> Option<u64> {
+        let (owners, address) = match self {
+            Self::Replicated(image) => (Arc::strong_count(image), Arc::as_ptr(image).addr()),
+            Self::Sharded(host) => (Arc::strong_count(host), Arc::as_ptr(host).addr()),
+        };
+        (owners > 1).then_some(address as u64)
+    }
+}
+
+/// Another owner of the same bytes.
+impl<D: MaterializableScalar, C: M, S: M> Clone for StagedTensor<D, C, S> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Replicated(image) => Self::Replicated(Arc::clone(image)),
+            Self::Sharded(host) => Self::Sharded(Arc::clone(host)),
+        }
+    }
 }
 
 /// Weight tree memory of a partial update: each leaf is an optional validated [`Source`].

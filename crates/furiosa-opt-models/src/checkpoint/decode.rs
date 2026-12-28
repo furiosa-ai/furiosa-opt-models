@@ -6,6 +6,7 @@
 //!   value on every chip.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use furiosa_opt_std::prelude::{
     AxisTerm, HostTensor, Index, M, Mapping, MappingExt, MaterializableScalar, Pair, m,
@@ -13,7 +14,7 @@ use furiosa_opt_std::prelude::{
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
-use super::{Checkpoint, Loader, View};
+use super::{Checkpoint, Loader, Reader, View};
 use crate::Error;
 use crate::tensor::{Dtype, Source, TensorView, dtype};
 
@@ -27,44 +28,38 @@ struct Run {
 }
 
 impl View<'_> {
-    /// Prepares an owned host tensor laid out as `E` from the tensor or config at `loader`'s
-    /// current position, without touching a device.
-    pub(crate) fn host<D: MaterializableScalar, S: M, E: M>(
+    /// Validates the tensor or config at `loader`'s current position without copying bytes and
+    /// returns the reader that packs it into host layout `E` in Stage 2.
+    pub(crate) fn host<D: MaterializableScalar, S: M + 'static, E: M + 'static>(
         &self,
         loader: &mut Loader<'_>,
-    ) -> Result<HostTensor<D, E>, Error> {
-        if let Some(key) = loader.config_key().map(str::to_owned) {
-            let (name, value) = loader.config_number(&key)?;
-            return Checkpoint::config_host::<D, S, E>(value, &name);
-        }
-        let (name, view) = loader.tensor()?;
-        Checkpoint::value::<D, S, E>(&view, &name)
-    }
-
-    /// Validates the header at `loader`'s current position without copying bytes and returns a
-    /// lazy [`Source`] that packs into `m![{ C }, { S }]` when materialized in Stage 2.
-    pub(crate) fn source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &self,
-        loader: &mut Loader<'_>,
-    ) -> Result<Source<D, C, S>, Error> {
+    ) -> Result<Reader<HostTensor<D, E>>, Error> {
         if let Some(key) = loader.config_key().map(str::to_owned) {
             let (name, value) = loader.config_number(&key)?;
             let shape: Vec<usize> = Checkpoint::stored_axes(&S::to_value())
                 .iter()
                 .map(|axis| axis.size)
                 .collect();
-            Checkpoint::admit::<D, S, m![{ C }, { S }]>(Dtype::F32, &shape, &name)?;
-            return Ok(Source::new(move || {
-                Checkpoint::config_host::<D, S, m![{ C }, { S }]>(value, &name)
+            Checkpoint::admit::<D, S, E>(Dtype::F32, &shape, &name)?;
+            return Ok(Arc::new(move || {
+                Checkpoint::config_host::<D, S, E>(value, &name)
             }));
         }
         let (name, (dtype, shape)) = loader.header()?;
-        Checkpoint::admit::<D, S, m![{ C }, { S }]>(dtype, shape, &name)?;
+        Checkpoint::admit::<D, S, E>(dtype, shape, &name)?;
         let stored = loader.stored(&name);
-        Ok(Source::new(move || {
-            let view = stored.view(&name)?;
-            Checkpoint::value::<D, S, m![{ C }, { S }]>(&view, &name)
+        Ok(Arc::new(move || {
+            Checkpoint::value::<D, S, E>(&stored.view(&name)?, &name)
         }))
+    }
+
+    /// [`Self::host`] as the [`Source`] of a leaf laid out as `m![{ C }, { S }]`.
+    pub(crate) fn source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
+        &self,
+        loader: &mut Loader<'_>,
+    ) -> Result<Source<D, C, S>, Error> {
+        let read = self.host::<D, S, m![{ C }, { S }]>(loader)?;
+        Ok(Source::new(move || read()))
     }
 }
 
@@ -161,8 +156,7 @@ impl Checkpoint {
             name: name.into(),
             reason: error.to_string(),
         })?;
-        let float = |dtype| matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16);
-        match from == to || (float(from) && float(to)) {
+        match from == to || (from.is_float() && to.is_float()) {
             true => Ok(to),
             false => Err(invalid(format!("stored as {from}, the leaf holds {to}"))),
         }
@@ -245,10 +239,17 @@ impl Checkpoint {
             }
             image
         };
-        HostTensor::try_from(HostBuffer::from_vec(image)).map_err(|error| Error::InvalidData {
+        Self::packed(image).map_err(|reason| Error::InvalidData {
             name: name.into(),
-            reason: error.to_string(),
+            reason,
         })
+    }
+
+    /// The host tensor whose memory `bytes` are, refused with the reason alone.
+    pub(crate) fn packed<D: MaterializableScalar, E: M>(
+        bytes: Vec<u8>,
+    ) -> Result<HostTensor<D, E>, String> {
+        HostTensor::try_from(HostBuffer::from_vec(bytes)).map_err(|error| error.to_string())
     }
 
     /// The values of `view` as FP32, when it stores FP32, BF16, or F16 values.

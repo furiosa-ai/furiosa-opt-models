@@ -17,10 +17,8 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 pub(crate) mod minimax_h3;
-mod work;
 
 pub use minimax_h3::model::{Input as StepInput, Output as StepOutput};
-pub(crate) use work::{Completion, block_on};
 
 /// Choices for opening a [`Diffusion`] pipeline.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

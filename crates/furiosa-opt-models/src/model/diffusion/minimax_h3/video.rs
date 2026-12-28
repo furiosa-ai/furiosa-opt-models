@@ -10,9 +10,10 @@ use stitch::{FrameCount, Stitch};
 use super::flight::{self, Flight};
 use crate::Error;
 use crate::checkpoint::{borrow, download, host_to_hbm};
-use crate::model::diffusion::{VideoTarget, block_on};
+use crate::model::diffusion::VideoTarget;
 use crate::model::forward;
 use crate::tensor::{Dtype, Staged, Tensor, alias, host};
+use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rows as TileRows,
 };

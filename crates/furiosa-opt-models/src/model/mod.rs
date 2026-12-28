@@ -84,14 +84,17 @@ impl<T> HbmWeights<T> {
         Ok(())
     }
 
-    /// Writes the weights in place. An error of `write` poisons them, so `write` only transfers:
-    /// its caller parses the update before this call.
+    /// Writes the weights in place. They stay poisoned unless `write` returns `Ok`, so an error or
+    /// an unwind of it leaves no torn weights to serve; its caller parses the update before this.
     pub(crate) fn overwrite(
         &mut self,
         write: impl FnOnce(&mut T) -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.check_exclusive()?;
-        write(&mut self.inner).inspect_err(|_| self.poisoned = true)
+        self.poisoned = true;
+        write(&mut self.inner)?;
+        self.poisoned = false;
+        Ok(())
     }
 }
 
@@ -99,9 +102,10 @@ impl<T> HbmWeights<T> {
 mod tests {
     use super::{HbmWeights, forward};
     use crate::Error;
-    use crate::model::diffusion::Completion;
+    use crate::work::Completion;
     use furiosa_opt_kernels::Module;
     use furiosa_opt_std::prelude::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     type Scalar = HbmTensor<f32, m![1], m![1]>;
     axes![Width = 8];
@@ -273,10 +277,10 @@ mod tests {
         assert_eq!(*grandchild.check().unwrap(), 2);
     }
 
-    /// Any error returned by `HbmWeights::overwrite` poisons all later operations so torn HBM
+    /// Any error or panic of an `HbmWeights::overwrite` poisons all later operations so torn HBM
     /// weights can never be served.
     #[test]
-    fn poisons_hbm_weights_on_any_overwrite_error() {
+    fn poisons_hbm_weights_on_any_failed_overwrite() {
         let check_poisoned = |weights: &mut HbmWeights<usize>| {
             assert!(matches!(
                 weights.check(),
@@ -331,5 +335,15 @@ mod tests {
             assert_eq!(std::mem::discriminant(&returned), expected);
             check_poisoned(&mut weights);
         }
+
+        let mut weights = HbmWeights::new(0usize);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            weights.overwrite(|writes| {
+                *writes += 1;
+                panic!("controlled writer panic");
+            })
+        }));
+        assert!(unwound.is_err());
+        check_poisoned(&mut weights);
     }
 }

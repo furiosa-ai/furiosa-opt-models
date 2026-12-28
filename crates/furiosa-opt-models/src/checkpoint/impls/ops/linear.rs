@@ -2,6 +2,7 @@
 //! linear, split, modulation, tiled NVFP4, and SwiGLU ops.
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::linear::modulation::{self, HeadModulation, Modulations, ShiftScale};
 use furiosa_opt_kernels::ops::linear::nvfp4::tiled::output::{self, Output};
@@ -25,11 +26,11 @@ use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
 use super::super::{
-    HostReader, Target, load_host, load_host_const, load_pair, load_triple, quant, ready_bytes,
-    ready_vec,
+    HostReader, RawReader, Target, host_vec, load_host, load_host_const, load_pair, load_triple,
+    mapped, quant, ready_vec, replicated,
 };
 use crate::Error;
-use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_scales};
+use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_codes, nvfp4_scales};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::tensor::{Dtype, Source};
 
@@ -69,7 +70,7 @@ fn split_parts(weight: &[f32]) -> (Vec<bf16>, Vec<bf16>) {
 
 fn read_stored<In: AxisName, Out: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<(Vec<f32>, Vec<f32>), Error> {
+) -> Result<(RawReader<f32>, RawReader<f32>), Error> {
     let mut children = Children::default();
     let weight =
         children.ask(loader.field("weight", "weight", |l| l.floats(&[Out::SIZE, In::SIZE])))?;
@@ -87,18 +88,21 @@ fn embedding_pair<In: AxisName, Out: AxisName>(
     Error,
 > {
     let (weight, bias) = read_stored::<In, Out>(loader)?;
-    let (high, low) = split_parts(&weight);
-    let (inputs, outputs) = (In::SIZE, Out::SIZE);
-    let mut coefficients = vec![bf16::from_f32(0.0); 2 * outputs * 2 * inputs];
-    for (o, row) in high.chunks_exact(inputs).enumerate() {
-        let dst = &mut coefficients[o * 2 * inputs..][..2 * inputs];
-        dst[..inputs].copy_from_slice(row);
-        dst[inputs..].copy_from_slice(row);
-    }
-    for (o, row) in low.chunks_exact(inputs).enumerate() {
-        coefficients[(outputs + o) * 2 * inputs..][..inputs].copy_from_slice(row);
-    }
-    Ok((ready_vec(coefficients), ready_vec(bias)))
+    let coefficients = mapped(weight, |weight: Vec<f32>| {
+        let (high, low) = split_parts(&weight);
+        let (inputs, outputs) = (In::SIZE, Out::SIZE);
+        let mut coefficients = vec![bf16::from_f32(0.0); 2 * outputs * 2 * inputs];
+        for (o, row) in high.chunks_exact(inputs).enumerate() {
+            let dst = &mut coefficients[o * 2 * inputs..][..2 * inputs];
+            dst[..inputs].copy_from_slice(row);
+            dst[inputs..].copy_from_slice(row);
+        }
+        for (o, row) in low.chunks_exact(inputs).enumerate() {
+            coefficients[(outputs + o) * 2 * inputs..][..inputs].copy_from_slice(row);
+        }
+        coefficients
+    });
+    Ok((host_vec(coefficients), host_vec(bias)))
 }
 
 parameters! {
@@ -120,10 +124,13 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let (weight, bias) = load_pair(loader, |l| {
             let (weight, bias) = read_stored::<In, Out>(l)?;
-            let (high, low) = split_parts(&weight);
+            let stacked = mapped(weight, |weight: Vec<f32>| {
+                let (high, low) = split_parts(&weight);
+                [high, low].concat()
+            });
             Ok((
-                ready_vec::<bf16, m![{ Symbol<Stacked<Out>> }, In]>([high, low].concat()),
-                ready_vec::<f32, m![Out]>(bias),
+                host_vec::<bf16, m![{ Symbol<Stacked<Out>> }, In]>(stacked),
+                host_vec::<f32, m![Out]>(bias),
             ))
         })?;
         Ok(Self {
@@ -240,15 +247,19 @@ leaves! {
 
 // modulation
 
+/// Each of `values` in lane 0 of 8.
+fn widened(values: Vec<f32>) -> Vec<f32> {
+    values
+        .into_iter()
+        .flat_map(|value| [value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        .collect()
+}
+
 fn widened_reader<R: AxisName, C: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f32, m![{ C }, { m![{ Symbol<R> }, 1 # 8] }]>, Error> {
     let bias = loader.floats(&[R::SIZE])?;
-    let lanes: Vec<f32> = bias
-        .into_iter()
-        .flat_map(|value| [value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-        .collect();
-    Ok(ready_vec(lanes.repeat(C::SIZE)))
+    Ok(replicated::<C, _, _>(mapped(bias, widened)))
 }
 
 fn shares<W: AxisName, L: AxisName, Chips: M, V: Copy + Default + Send + Sync>(
@@ -283,33 +294,33 @@ fn shares<W: AxisName, L: AxisName, Chips: M, V: Copy + Default + Send + Sync>(
 fn modulation_weight<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, In] }]>, Error> {
-    let (name, view) = loader.tensor()?;
+    let (name, (dtype, stored)) = loader.header()?;
     let shape = [Modulations::<W>::SIZE, In::SIZE];
-    let float = matches!(view.dtype(), Dtype::Bf16 | Dtype::F32);
-    if !float || view.shape() != shape {
+    if !matches!(dtype, Dtype::Bf16 | Dtype::F32) || stored != shape {
         return Err(Error::InvalidData {
             name,
-            reason: format!(
-                "{} of shape {:?}, the leaf holds BF16 of shape {shape:?}",
-                view.dtype(),
-                view.shape()
-            ),
+            reason: format!("{dtype} of shape {stored:?}, the leaf holds BF16 of shape {shape:?}"),
         });
     }
-    let stored = Checkpoint::bf16(&view, &name)?;
-    let rows = shares::<W, L, Chips, u8>(&stored, In::SIZE * size_of::<bf16>());
-    Ok(ready_bytes(name, rows))
+    let stored = loader.stored(&name);
+    Ok(Arc::new(move || {
+        let view = stored.view(&name)?;
+        let weight = Checkpoint::bf16(&view, &name)?;
+        let rows = shares::<W, L, Chips, u8>(&weight, In::SIZE * size_of::<bf16>());
+        Checkpoint::packed(rows).map_err(|reason| Error::InvalidData {
+            name: name.clone(),
+            reason,
+        })
+    }))
 }
 
 fn modulation_bias<W: AxisName, Chips: M + 'static, L: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f32, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, 1 # 8] }]>, Error> {
     let bias = loader.floats(&[Modulations::<W>::SIZE])?;
-    let lanes: Vec<f32> = shares::<W, L, Chips, f32>(&bias, 1)
-        .into_iter()
-        .flat_map(|value| [value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-        .collect();
-    Ok(ready_vec(lanes))
+    Ok(host_vec(mapped(bias, |bias: Vec<f32>| {
+        widened(shares::<W, L, Chips, f32>(&bias, 1))
+    })))
 }
 
 // modulation::HeadModulation
@@ -381,24 +392,17 @@ leaves! {
 fn tiled_blocks_reader<I: AxisName, O: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f8e4m3, m![O, I / 16]>, Error> {
-    let (name, tensor) = loader.tensor()?;
-    let invalid = |reason| Error::InvalidData {
-        name: name.clone(),
-        reason,
-    };
-    if tensor.dtype() != Dtype::F8E4M3 || tensor.shape() != [O::SIZE, I::SIZE / 16] {
-        return Err(invalid(format!(
-            "expected F8_E4M3 [{}, {}]",
-            O::SIZE,
-            I::SIZE / 16
-        )));
-    }
-    if tensor.data().iter().any(|&v| v & 0x7f == 0x7f || v > 0x80) {
-        return Err(invalid(
-            "block scales must be finite and nonnegative".into(),
-        ));
-    }
-    Ok(ready_bytes(name, tensor.data().to_vec()))
+    let shape = [O::SIZE, I::SIZE / 16];
+    loader.reader(
+        |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
+            true => Ok(()),
+            false => Err(format!("expected F8_E4M3 {shape:?}")),
+        },
+        |view| match view.data().iter().any(|&v| v & 0x7f == 0x7f || v > 0x80) {
+            true => Err("block scales must be finite and nonnegative".into()),
+            false => Checkpoint::packed(view.data().to_vec()),
+        },
+    )
 }
 
 // nvfp4::tiled::Scales
@@ -445,7 +449,7 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", |l| {
-                load_host(l, quant::nvfp4_code_reader::<Chip, I, O>)
+                load_host(l, nvfp4_codes::<Chip, I, O>)
             }))?;
             let weight_scale = children.ask(l.field("weight_scale", "weight_scale", |l| {
                 load_host(l, tiled_blocks_reader::<I, O>)
@@ -650,14 +654,19 @@ fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let parts = children.node(parts.into_iter().collect::<Option<Vec<_>>>())?;
-    let parts: Vec<Vec<bf16>> = parts.into_iter().map(HostTensor::into_vec).collect();
     let share = ProjectionPart::<Out, N>::SIZE * In::SIZE;
-    let rows: Vec<bf16> = (0..Chips::SIZE)
-        .flat_map(|chip| parts.iter().map(move |part| &part[chip * share..][..share]))
-        .flatten()
-        .copied()
-        .collect();
-    Ok(ready_vec(rows))
+    Ok(Arc::new(move || {
+        let parts = parts
+            .iter()
+            .map(|read| Ok(read()?.into_vec()))
+            .collect::<Result<Vec<Vec<bf16>>, Error>>()?;
+        let rows: Vec<bf16> = (0..Chips::SIZE)
+            .flat_map(|chip| parts.iter().map(move |part| &part[chip * share..][..share]))
+            .flatten()
+            .copied()
+            .collect();
+        Ok(HostTensor::from_vec(rows))
+    }))
 }
 
 fn load_bf16_projections<In, Out, Chips, T, const N: usize>(
@@ -889,6 +898,11 @@ leaves! {
 
 // swiglu::spans::fp8
 
+/// The values of `first`, then those of `second`.
+fn concatenated<D: Copy + 'static>(first: RawReader<D>, second: RawReader<D>) -> RawReader<D> {
+    Arc::new(move || Ok([first()?, second()?].concat()))
+}
+
 impl<H: AxisName, I: AxisName, X: Memory> Load
     for swiglu::Mlp<H, I, spans::fp8::GateUpWeights<H, I, X>, spans::fp8::DownWeights<H, I, X>>
 where
@@ -922,12 +936,12 @@ where
                     }))?;
                     let ((gate, gates), (up, ups)) = children.node(gate.zip(up))?;
                     Ok((
-                        ready_vec::<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>(
-                            [gate, up].concat().repeat(Chip::SIZE),
-                        ),
-                        ready_vec::<f32, m![{ Chip }, { m![Term, I] }]>(
-                            [gates, ups].concat().repeat(Chip::SIZE),
-                        ),
+                        replicated::<Chip, _, m![{ Chip }, { m![Term, I, H] }]>(concatenated(
+                            gate, up,
+                        )),
+                        replicated::<Chip, _, m![{ Chip }, { m![Term, I] }]>(concatenated(
+                            gates, ups,
+                        )),
                     ))
                 })?;
                 Ok(spans::fp8::GateUpWeights(codes, scales))
@@ -938,8 +952,8 @@ where
                         l.field("weight", "weight", fp8_folded::<m![I], m![H]>)
                     })?;
                     Ok((
-                        ready_vec::<f8e4m3, m![{ Chip }, { m![H, I] }]>(codes.repeat(Chip::SIZE)),
-                        ready_vec::<f32, m![{ Chip }, { m![H] }]>(scales.repeat(Chip::SIZE)),
+                        replicated::<Chip, _, m![{ Chip }, { m![H, I] }]>(codes),
+                        replicated::<Chip, _, m![{ Chip }, { m![H] }]>(scales),
                     ))
                 })?;
                 Ok(spans::fp8::DownWeights(codes, scales))
@@ -1039,12 +1053,12 @@ where
                     }))?;
                     let ((gate, gates), (up, ups)) = children.node(gate.zip(up))?;
                     Ok((
-                        ready_vec::<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>(
-                            [gate, up].concat().repeat(Chip::SIZE),
-                        ),
-                        ready_vec::<bf16, m![{ Chip }, { m![Term, I] }]>(
-                            [gates, ups].concat().repeat(Chip::SIZE),
-                        ),
+                        replicated::<Chip, _, m![{ Chip }, { m![Term, I, H] }]>(concatenated(
+                            gate, up,
+                        )),
+                        replicated::<Chip, _, m![{ Chip }, { m![Term, I] }]>(concatenated(
+                            gates, ups,
+                        )),
                     ))
                 })?;
                 Ok(fp8::ChannelScaled::new(codes, scales))
@@ -1054,14 +1068,20 @@ where
                     let (codes, scales) = l.field("down_proj", "down_proj", |l| {
                         l.field("weight", "weight", fp8_channels_bf16::<m![I], m![H]>)
                     })?;
+                    let full = mapped(Arc::clone(&codes), |codes: Vec<f8e4m3>| {
+                        packed_down::<H, I, 64, 3>(&codes, 0)
+                    });
+                    let tail = mapped(codes, |codes: Vec<f8e4m3>| {
+                        packed_down::<H, I, 32, 1>(&codes, 192)
+                    });
                     Ok((
-                        ready_vec::<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 64, 3> }]>(
-                            packed_down::<H, I, 64, 3>(&codes, 0),
+                        host_vec::<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 64, 3> }]>(
+                            full,
                         ),
-                        ready_vec::<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 32, 1> }]>(
-                            packed_down::<H, I, 32, 1>(&codes, 192),
+                        host_vec::<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 32, 1> }]>(
+                            tail,
                         ),
-                        ready_vec::<bf16, m![{ Chip }, H]>(scales.repeat(Chip::SIZE)),
+                        replicated::<Chip, _, m![{ Chip }, H]>(scales),
                     ))
                 })?;
                 Ok(fp8::ChannelScaled::new((full, tail), scales))

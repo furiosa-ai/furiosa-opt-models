@@ -1,6 +1,8 @@
 //! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
 //! MiniMax H3 audio decoder and BigVGAN structs.
 
+use std::sync::Arc;
+
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::input::{
     BiasLayout, C1024, Folded, K7, Layout,
 };
@@ -11,7 +13,7 @@ use furiosa_opt_kernels::ops::convolution::Coefficients;
 use furiosa_opt_kernels::ops::convolution::input::{Latent, Lifted};
 use furiosa_opt_std::prelude::*;
 
-use super::super::{HostReader, Target, load_host, ready_vec};
+use super::super::{HostReader, Target, load_host, normed, replicated};
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
 
@@ -76,38 +78,21 @@ fn folded_coefficients<C: M + 'static>(
         normed(l, &[C1024::SIZE, PROJECTED, K7::SIZE])
     }))?;
     let ((projection, bias), pre) = children.node(projection.zip(bias).zip(pre))?;
-    let folded = Fold { projection, bias }.apply(pre);
-    let coefficients: Vec<bf16> = folded.into_iter().map(bf16::from_f32).collect();
-    Ok(ready_vec(coefficients.repeat(C::SIZE)))
+    Ok(Arc::new(move || {
+        let fold = Fold {
+            projection: projection()?,
+            bias: bias()?,
+        };
+        let folded = fold.apply(pre()?);
+        let coefficients: Vec<bf16> = folded.into_iter().map(bf16::from_f32).collect();
+        Ok(HostTensor::from_vec(coefficients.repeat(C::SIZE)))
+    }))
 }
 
 fn folded_bias<C: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f32, m![{ C }, { BiasLayout }]>, Error> {
-    let bias = loader.floats(&[C1024::SIZE])?;
-    Ok(ready_vec(bias.repeat(C::SIZE)))
-}
-
-fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, Error> {
-    let rows = shape[0];
-    let mut children = Children::default();
-    let magnitude =
-        children.ask(loader.field("weight_g", "weight_g", |l| l.floats(&[rows, 1, 1])))?;
-    let direction = children.ask(loader.field("weight_v", "weight_v", |l| l.floats(shape)))?;
-    let (magnitude, direction) = children.node(magnitude.zip(direction))?;
-    let row = direction.len() / rows;
-    let normed = direction
-        .chunks_exact(row)
-        .zip(magnitude)
-        .flat_map(|(row, g)| {
-            let norm = row
-                .iter()
-                .map(|&v| f64::from(v).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            row.iter().map(move |&v| f64::from(g) * f64::from(v) / norm)
-        });
-    Ok(normed.collect())
+    loader.floats(&[C1024::SIZE]).map(replicated::<C, _, _>)
 }
 
 struct Fold {

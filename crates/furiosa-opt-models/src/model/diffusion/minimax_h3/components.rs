@@ -6,7 +6,7 @@ use super::{
 use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::upload;
-use crate::model::diffusion::block_on;
+use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::{Chips, Condition, Width};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{Capacity, PARTS, Plan};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::request::Envelope;

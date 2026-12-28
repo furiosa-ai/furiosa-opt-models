@@ -38,7 +38,8 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::impls::{
-    HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, ready_vec,
+    HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, mapped,
+    normed, replicated,
 };
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 
@@ -46,43 +47,23 @@ fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
     Arc::new(move || Ok(values.clone()))
 }
 
-fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, Error> {
-    let rows = shape[0];
-    let mut children = Children::default();
-    let magnitude =
-        children.ask(loader.field("weight_g", "weight_g", |l| l.floats(&[rows, 1, 1])))?;
-    let direction = children.ask(loader.field("weight_v", "weight_v", |l| l.floats(shape)))?;
-    let (magnitude, direction) = children.node(magnitude.zip(direction))?;
-    let row = direction.len() / rows;
-    let normed = direction
-        .chunks_exact(row)
-        .zip(magnitude)
-        .flat_map(|(row, g)| {
-            let norm = row
-                .iter()
-                .map(|&v| f64::from(v).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            row.iter().map(move |&v| f64::from(g) * f64::from(v) / norm)
-        });
-    Ok(normed.collect())
-}
-
 fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<RawReader<bf16>, Error> {
     let (inputs, taps) = (In::SIZE, Tap::SIZE);
     let normed = normed(loader, &[Out::SIZE, inputs, taps])?;
-    let at = |index: usize| {
-        let (out, tap, input) = (
-            index / (taps * inputs),
-            index / inputs % taps,
-            index % inputs,
-        );
-        bf16::from_f32(normed[(out * inputs + input) * taps + tap] as f32)
-    };
-    let coefficients: Vec<bf16> = (0..normed.len()).map(at).collect();
-    Ok(ready_raw(coefficients.repeat(X::SIZE)))
+    Ok(mapped(normed, move |normed: Vec<f64>| {
+        let at = |index: usize| {
+            let (out, tap, input) = (
+                index / (taps * inputs),
+                index / inputs % taps,
+                index % inputs,
+            );
+            bf16::from_f32(normed[(out * inputs + input) * taps + tap] as f32)
+        };
+        let coefficients: Vec<bf16> = (0..normed.len()).map(at).collect();
+        coefficients.repeat(X::SIZE)
+    }))
 }
 
 fn band_values<C: AxisName, X: M + 'static>(
@@ -91,21 +72,23 @@ fn band_values<C: AxisName, X: M + 'static>(
     const TAPS: usize = 7;
     let channels = C::SIZE;
     let normed = normed(loader, &[1, channels, TAPS])?;
-    let band: Vec<bf16> = (0..Lane::SIZE)
-        .flat_map(|lane| {
-            let normed = &normed;
-            (0..Term::SIZE * Lag::SIZE).flat_map(move |row| {
-                (0..channels).map(move |channel| {
-                    let value = match row.checked_sub(lane).filter(|&tap| tap < TAPS) {
-                        Some(tap) => normed[channel * TAPS + tap] as f32,
-                        None => 0.0,
-                    };
-                    bf16::from_f32(value)
+    Ok(mapped(normed, move |normed: Vec<f64>| {
+        let band: Vec<bf16> = (0..Lane::SIZE)
+            .flat_map(|lane| {
+                let normed = &normed;
+                (0..Term::SIZE * Lag::SIZE).flat_map(move |row| {
+                    (0..channels).map(move |channel| {
+                        let value = match row.checked_sub(lane).filter(|&tap| tap < TAPS) {
+                            Some(tap) => normed[channel * TAPS + tap] as f32,
+                            None => 0.0,
+                        };
+                        bf16::from_f32(value)
+                    })
                 })
             })
-        })
-        .collect();
-    Ok(ready_raw(band.repeat(X::SIZE)))
+            .collect();
+        band.repeat(X::SIZE)
+    }))
 }
 
 fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'static>(
@@ -136,27 +119,27 @@ fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'st
     let bias = children.ask(loader.field("bias", "bias", |l| l.floats(&[outputs])))?;
     let (weight, bias) = children.node(weight.zip(bias))?;
     let padding = (kernel - STRIDE) / 2;
-    let mut phased = vec![0.0_f64; STRIDE * outputs * THREE * inputs];
-    for phase in 0..STRIDE {
-        for tap in 0..THREE {
-            let at = (STRIDE * (2 - tap) + phase + padding).checked_sub(STRIDE);
-            let Some(at) = at.filter(|&at| at < kernel) else {
-                continue;
-            };
-            for out in 0..outputs {
-                for input in 0..inputs {
-                    phased[((phase * outputs + out) * THREE + tap) * inputs + input] =
-                        weight[(input * outputs + out) * kernel + at];
+    let phased = mapped(weight, move |weight: Vec<f64>| {
+        let mut phased = vec![bf16::from_f32(0.0); STRIDE * outputs * THREE * inputs];
+        for phase in 0..STRIDE {
+            for tap in 0..THREE {
+                let at = (STRIDE * (2 - tap) + phase + padding).checked_sub(STRIDE);
+                let Some(at) = at.filter(|&at| at < kernel) else {
+                    continue;
+                };
+                for out in 0..outputs {
+                    for input in 0..inputs {
+                        let value = weight[(input * outputs + out) * kernel + at];
+                        phased[((phase * outputs + out) * THREE + tap) * inputs + input] =
+                            bf16::from_f32(value as f32);
+                    }
                 }
             }
         }
-    }
-    let phased: Vec<bf16> = phased.iter().map(|&v| bf16::from_f32(v as f32)).collect();
-    let bias = bias.repeat(STRIDE);
-    Ok((
-        ready_raw(phased.repeat(X::SIZE)),
-        ready_raw(bias.repeat(X::SIZE)),
-    ))
+        phased.repeat(X::SIZE)
+    });
+    let bias = mapped(bias, |bias: Vec<f32>| bias.repeat(STRIDE * X::SIZE));
+    Ok((phased, bias))
 }
 
 fn snake_forms<C: AxisName, X: M + 'static>(
@@ -173,16 +156,26 @@ fn snake_forms<C: AxisName, X: M + 'static>(
     let alpha = children.ask(loader.field("alpha", "alpha", |l| l.floats(&[C::SIZE])))?;
     let beta = children.ask(loader.field("beta", "beta", |l| l.floats(&[C::SIZE])))?;
     let (alpha, beta) = children.node(alpha.zip(beta))?;
-    let fixed = |value: f64, bits: i32| (value * 2f64.powi(bits)).round_ties_even() as i32;
-    let period = |a: &f32| fixed(f64::from(*a).exp() / PI, 30);
-    let periods: Vec<i32> = alpha.iter().map(period).collect();
-    let scale = |b: &f32| 0.5 / (f64::from(*b).exp() + 1e-9);
-    let offset: Vec<i32> = beta.iter().map(|b| fixed(scale(b), 21)).collect();
-    let weight: Vec<f32> = beta.iter().map(|b| -scale(b) as f32).collect();
+    fn fixed(value: f64, bits: i32) -> i32 {
+        (value * 2f64.powi(bits)).round_ties_even() as i32
+    }
+    fn scale(beta: f32) -> f64 {
+        0.5 / (f64::from(beta).exp() + 1e-9)
+    }
+    let periods = mapped(alpha, |alpha: Vec<f32>| -> Vec<i32> {
+        let period = |a: f32| fixed(f64::from(a).exp() / PI, 30);
+        alpha.into_iter().map(period).collect()
+    });
+    let offset = mapped(Arc::clone(&beta), |beta: Vec<f32>| -> Vec<i32> {
+        beta.into_iter().map(|b| fixed(scale(b), 21)).collect()
+    });
+    let weight = mapped(beta, |beta: Vec<f32>| -> Vec<f32> {
+        beta.into_iter().map(|b| -scale(b) as f32).collect()
+    });
     Ok((
-        ready_vec(periods.repeat(X::SIZE)),
-        ready_vec(offset.repeat(X::SIZE)),
-        ready_vec(weight.repeat(X::SIZE)),
+        replicated::<X, _, _>(periods),
+        replicated::<X, _, _>(offset),
+        replicated::<X, _, _>(weight),
     ))
 }
 
@@ -199,39 +192,38 @@ fn learned_registers<
             assert!(learned <= N);
         }
     }
-    let (name, view) = loader.tensor()?;
-    let invalid = |reason| Error::InvalidData {
-        name: name.clone(),
-        reason,
-    };
-    let shape = view.shape();
-    match SHAPE {
-        RegisterShape::Flattened => {
-            let rows: usize = shape
-                .split_last()
-                .map_or(0, |(_, rows)| rows.iter().product());
-            if shape.last() != Some(&W::SIZE) || rows > N {
-                return Err(invalid(format!(
-                    "shape {shape:?}, the leaf holds at most {N} rows of {}",
-                    W::SIZE
-                )));
+    loader.reader(
+        |dtype, shape| {
+            match SHAPE {
+                RegisterShape::Flattened => {
+                    let rows: usize = shape
+                        .split_last()
+                        .map_or(0, |(_, rows)| rows.iter().product());
+                    if shape.last() != Some(&W::SIZE) || rows > N {
+                        return Err(format!(
+                            "shape {shape:?}, the leaf holds at most {N} rows of {}",
+                            W::SIZE
+                        ));
+                    }
+                }
+                RegisterShape::Batched(learned) => {
+                    let expected = [1, learned, W::SIZE];
+                    if shape != expected {
+                        return Err(format!("shape {shape:?}, expected {expected:?}"));
+                    }
+                }
             }
-        }
-        RegisterShape::Batched(learned) => {
-            let expected = [1, learned, W::SIZE];
-            if shape != expected {
-                return Err(invalid(format!("shape {shape:?}, expected {expected:?}")));
+            match dtype.is_float() {
+                true => Ok(()),
+                false => Err(format!("stored as {dtype}, the leaf holds FP32 values")),
             }
-        }
-    }
-    let mut values = Checkpoint::floats(&view).ok_or_else(|| {
-        invalid(format!(
-            "stored as {}, the leaf holds FP32 values",
-            view.dtype()
-        ))
-    })?;
-    values.resize(N * W::SIZE, 0.0);
-    Ok(ready_raw(values.repeat(Chips::SIZE)))
+        },
+        |view| {
+            let mut values = Checkpoint::floats(view).expect("a float dtype was admitted");
+            values.resize(N * W::SIZE, 0.0);
+            Ok(values.repeat(Chips::SIZE))
+        },
+    )
 }
 
 // Convolution
