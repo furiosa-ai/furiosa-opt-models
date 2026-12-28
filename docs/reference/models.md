@@ -1,8 +1,10 @@
-# Python reference
+# Models reference
 
-furiosa-opt-models is the `furiosa_opt_models` package, which both plugins install as a dependency.
-This page documents the public Python API and groups its symbols by task.
-For a walkthrough, see [Using furiosa-opt-models from Python](../serving/python.md).
+`furiosa-opt-models` loads checkpoints and runs their models, with one API in Rust and Python.
+A Rust path `furiosa_opt_models::decoder::cache::Spec` is `furiosa_opt_models.decoder.cache.Spec` in Python.
+
+- **Rust:** the reference of [`furiosa_opt_models`]({{ config.site_url }}api/rust/furiosa_opt_models/index.html) is built from `main`. It also documents internal items, for developers adding a model.
+- **Python:** both plugins install the `furiosa_opt_models` package as a dependency. The rest of this page documents it, grouped by task; for a walkthrough, see [Using furiosa-opt-models from Python](../serving/python.md).
 
 ## Load a checkpoint
 
@@ -23,19 +25,13 @@ Each model root, called on a `Checkpoint`, validates its choices against it with
 
 ## Device memory
 
-A model, tensor, cache or buffer does not keep its `Device`: every call and transfer takes it, and the caller keeps it for as long as anything lies on it.
+A model, tensor or cache does not keep its `Device`: every call and transfer takes it, and the caller keeps it for as long as anything lies on it.
 
 ::: furiosa_opt_models.Placement
 
 ::: furiosa_opt_models.Device
 
 `Device.placement` is the immutable physical placement used to open that device.
-
-::: furiosa_opt_models.StorageBuffer
-
-::: furiosa_opt_models.HostBuffer
-
-::: furiosa_opt_models.DramBuffer
 
 ::: furiosa_opt_models.Submitted
 
@@ -46,7 +42,7 @@ A model, tensor, cache or buffer does not keep its `Device`: every call and tran
 The root names what a call returns of each kept row: `CausalLM` its greedy token ID, `Decoder` its hidden values and `Classifier` its scores.
 `spec` holds the model's topology and limits in every memory.
 `replace` and `overwrite` take a `dict` of `host.Storage` or `host.Dram` tensors by checkpoint name, after the device when the model lies on one.
-`forward(device, caches, batch)`, or calling the model, returns its output once the device accepts the call; a transfer into an existing buffer or tensor and the batched `device.to_host(pairs)` / `device.to_device(pairs)` / `device.copy(pairs)` return a `Submitted` handle ([asynchronous calls](../serving/python.md#run-calls-asynchronously)).
+`forward(device, caches, batch)`, or calling the model, returns its output once the device accepts the call; a transfer into an existing tensor and the batched `device.to_host(pairs)` / `device.to_device(pairs)` / `device.copy(pairs)` return a `Submitted` handle ([asynchronous calls](../serving/python.md#run-calls-asynchronously)).
 
 ::: furiosa_opt_models.CausalLM
 
@@ -58,11 +54,9 @@ The root names what a call returns of each kept row: `CausalLM` its greedy token
 
 ::: furiosa_opt_models.decoder.ClassifierSpec
 
-::: furiosa_opt_models.decoder.Limits
-
 ::: furiosa_opt_models.decoder.AdapterLimits
 
-::: furiosa_opt_models.decoder.Tiling
+::: furiosa_opt_models.Quantization
 
 `Vision` and `Audio` turn the media below into rows of the language model's width.
 
@@ -79,7 +73,7 @@ The root names what a call returns of each kept row: `CausalLM` its greedy token
 ## LoRA adapters
 
 A decoder root's `adapter(checkpoint)` validates a PEFT checkpoint, and `to_device(device)` loads it for `Sequence.adapter` ([LoRA adapters](../serving/python.md#run-sequences-with-lora-adapters)).
-`spec.limits.adapters` holds the highest `rank` of an adapter and the distinct adapters one call runs at most (`slots`), and is `None` for a model that runs none.
+`spec.adapters` holds the highest `rank` of an adapter and the distinct adapters one call runs at most (`slots`), and is `None` for a model that runs none.
 
 ::: furiosa_opt_models.Adapter
 
@@ -93,7 +87,7 @@ A running `forward` holds the device, so calls on that device from other threads
 `Denoiser.forward_cached(device, step, decide)` evaluates `step` as `forward` does and calls `decide` once while it runs.
 A call into the same pipeline from `decide` raises `RuntimeError`.
 Return from `decide` before waiting for a call on another thread, since that call waits for `decide` to finish.
-The running call holds the device, so using that device, or any tensor, buffer, cache or model on it, inside `decide` blocks forever.
+The running call holds the device, so using that device, or any tensor, cache or model on it, inside `decide` blocks forever.
 `Denoiser.reset_cache()` discards the retained rows before a new generation.
 
 See [Diffusion serving](../serving/diffusion.md) for the supported serving profile.
@@ -118,21 +112,17 @@ See [Diffusion serving](../serving/diffusion.md) for the supported serving profi
 
 ## Batches and caches
 
-A call takes one flat `Batch` of `device.Dram` tensors and a `Cache` for each `CacheSpec` of the model's `spec.limits.cache`, in order; each `Sequence` names the entries it reads and writes of each cache in a `Table`.
-An entry of a `CacheSpec.Paged` cache is a block of positions, and one of a `CacheSpec.Recurrent` cache a state.
-`Cache(spec, device, count)` allocates `count` entries of every layer on `device`, and `Cache.from_layers(spec, layers)` shares `DramBuffer`s the caller holds.
-Size a cache before loading weights: `CacheSpec.fit(bytes_per_chip)` is the entry count that fits a memory budget, `total_entry_bytes` what one entry takes across all layers, and `capacity` the most entries a `Cache` can address.
+A call takes one flat `Batch` of `device.Dram` tensors and a `Cache` for each `cache.Spec` of the model's `spec.cache`, in order; each `Sequence` names the entries it reads and writes of each cache in a `cache.Table`.
+An entry of a `cache.Spec.Paged` cache is a block of positions, and one of a `cache.Spec.Recurrent` cache a state.
+`Cache(spec, device, count)` allocates `count` entries of every layer on `device`, and `Cache.from_layers(spec, layers)` shares tensors the caller holds.
+Size a cache before loading weights: `cache.Spec.fit(bytes_per_chip)` is the entry count that fits a memory budget, `total_entry_bytes` what one entry takes across all layers, and `capacity` the most entries a `Cache` can address.
 `Cache.bytes` is what a cache holds on each chip.
 
 ::: furiosa_opt_models.decoder.Batch
 
 ::: furiosa_opt_models.decoder.Sequence
 
-::: furiosa_opt_models.decoder.Table
-
 ::: furiosa_opt_models.decoder.Input
-
-::: furiosa_opt_models.decoder.EmbeddingOverride
 
 ::: furiosa_opt_models.decoder.Position
 
@@ -140,8 +130,12 @@ Size a cache before loading weights: `CacheSpec.fit(bytes_per_chip)` is the entr
 
 ::: furiosa_opt_models.decoder.Keep
 
-::: furiosa_opt_models.decoder.CacheSpec
+::: furiosa_opt_models.decoder.cache.Spec
 
-::: furiosa_opt_models.decoder.Cache
+::: furiosa_opt_models.decoder.cache.Window
 
-::: furiosa_opt_models.decoder.Window
+::: furiosa_opt_models.decoder.cache.Table
+
+::: furiosa_opt_models.decoder.cache.Cache
+
+`decoder.Cache` is the same class.

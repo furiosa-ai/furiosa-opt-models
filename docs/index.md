@@ -89,8 +89,8 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
 <div class="fit" markdown>
 
-![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. furiosa-opt-models serves on the host, above the device kernels of furiosa-opt-kernels. The plugins and both crates make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](assets/stack-light.svg#only-light)
-![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. furiosa-opt-models serves on the host, above the device kernels of furiosa-opt-kernels. The plugins and both crates make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](assets/stack-dark.svg#only-dark)
+![Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; Furiosa LLM, coming soon, runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](assets/stack-light.svg#only-light)
+![Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; Furiosa LLM, coming soon, runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](assets/stack-dark.svg#only-dark)
 
 <div markdown>
 

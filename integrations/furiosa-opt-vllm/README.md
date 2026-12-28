@@ -1,6 +1,6 @@
 # furiosa-opt-vllm
 
-[![Python reference](https://img.shields.io/badge/reference-Python-blue)](https://developer.furiosa.ai/furiosa-opt-models/reference/python/)
+[![Models reference](https://img.shields.io/badge/reference-Models-blue)](https://developer.furiosa.ai/furiosa-opt-models/reference/models/)
 
 Use vLLM's Python and HTTP APIs with model functions on RNGD.
 The plugin registers the RNGD platform and adapts vLLM requests to `furiosa-opt-models`.

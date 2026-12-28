@@ -167,8 +167,8 @@ nav:
       - design/testing.md
       - design/ci.md
   - Reference:
-      - reference/python.md
-      - reference/rust.md
+      - reference/models.md
+      - reference/kernels.md
       - serving/vllm.md
       - serving/sglang.md
       - reference/environment.md

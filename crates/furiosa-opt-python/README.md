@@ -1,6 +1,6 @@
 # furiosa-opt-python
 
-[![Python reference](https://img.shields.io/badge/reference-Python-blue)](https://developer.furiosa.ai/furiosa-opt-models/reference/python/)
+[![Models reference](https://img.shields.io/badge/reference-Models-blue)](https://developer.furiosa.ai/furiosa-opt-models/reference/models/)
 
 Python bindings and wheel packaging for `furiosa-opt-models`, providing the `furiosa_opt_models` package for serving frameworks on RNGD.
 

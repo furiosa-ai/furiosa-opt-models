@@ -49,7 +49,7 @@ The server speaks vLLM's OpenAI-compatible API; [Quickstart](https://developer.f
 
 ## How it fits together
 
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-dark.svg"><img src="docs/assets/stack-light.svg" alt="Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. furiosa-opt-models serves on the host, above the device kernels of furiosa-opt-kernels. The plugins and both crates make up this repository; the kernels run on the RNGD accelerator." width="592"></picture></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-dark.svg"><img src="docs/assets/stack-light.svg" alt="Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; Furiosa LLM, coming soon, runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up this repository; the kernels run on the RNGD accelerator." width="592"></picture></p>
 
 - **Plugins.** [`furiosa-opt-vllm`](integrations/furiosa-opt-vllm/README.md) and [`furiosa-opt-sglang`](integrations/furiosa-opt-sglang/README.md) adapt each framework.
 - **Models.** [`furiosa-opt-models`](crates/furiosa-opt-models/README.md) loads checkpoints, launches model functions and stores the KV cache, behind Python bindings.

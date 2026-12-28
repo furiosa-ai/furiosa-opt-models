@@ -1,6 +1,6 @@
 # furiosa-opt-kernels
 
-[![Rust reference](https://img.shields.io/badge/reference-Rust-orange)](https://developer.furiosa.ai/furiosa-opt-models/reference/rust/)
+[![Kernels reference](https://img.shields.io/badge/reference-Kernels-blue)](https://developer.furiosa.ai/furiosa-opt-models/reference/kernels/)
 
 Build NPU functions from numerical operations and reusable module compositions.
 Parameters belong to a module, and each call supplies operands and writable state.

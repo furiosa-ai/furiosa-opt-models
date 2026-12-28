@@ -2,7 +2,7 @@
 
 Diffusion support uses each framework's native API, and furiosa-opt-models runs supported model computation on RNGD.
 The plugin adapts component calls; the serving framework keeps its Python and HTTP request/response APIs.
-To run a pipeline's components without a framework, see [Diffusion pipelines](../reference/python.md#diffusion-pipelines).
+To run a pipeline's components without a framework, see [Diffusion pipelines](../reference/models.md#diffusion-pipelines).
 
 ## Framework integrations
 
