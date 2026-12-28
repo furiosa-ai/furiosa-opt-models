@@ -435,11 +435,10 @@ impl SpeechEncoder {
     ///     RuntimeError: The device fails.
     #[new]
     fn new(py: Python<'_>, checkpoint: &Checkpoint, device: &Device) -> Result<Self, Error> {
+        let folder = checkpoint.0.folder("speech_tokenizer")?;
         let encoder = py.detach(|| {
             let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            checkpoint
-                .0
-                .load::<codec::encoder::Encoder>(&mut context.device)
+            folder.load::<codec::encoder::Encoder>(&mut context.device)
         })?;
         Ok(Self {
             encoder,
