@@ -74,9 +74,16 @@ impl<R: AxisName, K: AxisName, T: AxisName, A, V> State<R, K, T, A, V> {
 }
 
 /// Stateless denoising launcher; weights are borrowed from the pipeline owner on each call.
-#[derive(Clone, Copy)]
 pub(super) struct Denoiser<R, K, T, A, V> {
     shape: std::marker::PhantomData<(R, K, T, A, V)>,
+}
+
+impl<R, K, T, A, V> Copy for Denoiser<R, K, T, A, V> {}
+
+impl<R, K, T, A, V> Clone for Denoiser<R, K, T, A, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// Caller-owned embedded timesteps, kept live by the step workspace or step context.
@@ -326,18 +333,13 @@ impl<
             .map(HbmTensor::into_buffer)
             .map_err(Error::device("denoiser"))?;
         let mut flight = Flight::new((state, time, input.into_buffer(), video, audio), 2);
-        self.submit_heads(
-            weights,
-            device,
-            &mut flight,
-            |(state, time, input, video, audio)| HeadSlots {
-                state: state.as_ref(),
-                input,
-                time,
-                video,
-                audio,
-            },
-        )?;
+        self.submit_heads(weights, device, &mut flight, |work| HeadSlots {
+            state: work.0.as_ref(),
+            input: &work.2,
+            time: work.1.as_ref(),
+            video: &mut work.3,
+            audio: &mut work.4,
+        })?;
         flight.finish().await
     }
 

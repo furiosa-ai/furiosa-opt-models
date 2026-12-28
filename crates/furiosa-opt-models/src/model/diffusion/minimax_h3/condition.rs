@@ -36,9 +36,16 @@ pub(super) struct Text<T: AxisName> {
 }
 
 /// Stateless conditioning launcher; weights are borrowed from the pipeline owner on each call.
-#[derive(Clone, Copy)]
 pub(super) struct Conditioner<const N: usize, T: AxisName> {
     shape: std::marker::PhantomData<T>,
+}
+
+impl<const N: usize, T: AxisName> Copy for Conditioner<N, T> {}
+
+impl<const N: usize, T: AxisName> Clone for Conditioner<N, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
