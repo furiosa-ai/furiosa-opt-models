@@ -1,17 +1,51 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from math import ceil
+from math import ceil, prod
 
 from ...ir import work
-from ...ir.graph import Graph, Stage
-from ...ir.plan import Collective, Kind, Loop, Method, Op, Plan, PlanError, Tensor, Undecided
+from ...ir.graph import Stage
+from ...ir.plan import (
+    Collective,
+    Kind,
+    Loop,
+    Method,
+    Op,
+    Partition,
+    Plan,
+    Tensor,
+    Undecided,
+)
 from ...ir.work import Engine, MemorySpace
 from ...machine import Machine
 from .legality import Placement
 from .normalizer import pack
 
-__all__ = ["distribute", "exchange", "collectives", "verify_shards", "pad_shard", "forms"]
+__all__ = [
+    "distribute",
+    "exchange",
+    "collectives",
+    "pad_shard",
+    "forms",
+    "distribute_results",
+]
+
+
+def distribute_results(ops: list[Op[Undecided]], parts: dict[str, Partition], width: int) -> None:
+    consumers = {n: p for o in ops for n, p in o.port_partitions.items()}
+    for op in ops:
+        src, dst = op.inputs[0], op.outputs[0]
+        if op.kind != Kind.REDUCE or src not in parts or dst not in parts or op.carry:
+            continue
+        if dst in consumers:
+            parts[dst] = consumers[dst]
+        elif not parts[dst].slice:
+            kept = {
+                a: n for a, n in parts[src].slice.items() if a not in op.reduce_axes and a != "_"
+            }
+            copies = width // prod(kept.values())
+            if kept and copies:
+                parts[dst] = parts[dst].model_copy(update={"slice": kept | {"_": copies}})
 
 
 def forms(plan: Plan[Undecided]) -> Iterator[Plan[Undecided]]:
@@ -32,35 +66,6 @@ def pad_shard(plan: Plan[Undecided], loop: Loop[Undecided]) -> Plan[Undecided]:
         for t in plan.tensors
     )
     return plan.model_copy(update={"tensors": tensors})
-
-
-def verify_shards(graph: Graph, plan: Plan[Undecided], loop: Loop[Undecided]) -> None:
-    if loop.shard and (plan.chips == 1 or loop.shard not in graph.axes):
-        raise PlanError("invalid chip shard")
-    rows = [op for op in plan.ops if op.loop == loop.id]
-    scattered = {o.outputs[0] for o in rows if o.collective == Collective.REDUCE_SCATTER}
-    used = {n for o in rows for n in (*o.inputs, *o.outputs)}
-    pinned = {v.id for v in graph.tensors if v.space}
-    for t in plan.tensors:
-        if t.id not in used or t.id in pinned:
-            continue
-        assert t.space
-        chip = t.space.chip
-        axis = loop.shard
-        if t.id in scattered:
-            axis = next((a for a, n in reversed(t.axes.items()) if n % plan.chips == 0), None)
-        expected = frozenset([axis]) if axis and axis in t.axes else frozenset[str]()
-        axes = (
-            t.axes
-            if t.memory == MemorySpace.HBM
-            else {a: loop.step.get(a) or loop.tile.get(a) or size for a, size in t.axes.items()}
-        )
-        if chip.axes() != expected or expected and chip.allocated(axes) != plan.chips:
-            raise PlanError(f"{t.id}: inconsistent chip shard")
-        if loop.cluster and t.memory != MemorySpace.HBM:
-            cluster = t.space.cluster
-            if (loop.cluster in t.axes) != (loop.cluster in cluster.axes()):
-                raise PlanError(f"{t.id}: inconsistent cluster shard")
 
 
 def collectives(plan: Plan[Undecided]) -> Iterator[Plan[Undecided]]:
@@ -104,12 +109,20 @@ def collectives(plan: Plan[Undecided]) -> Iterator[Plan[Undecided]]:
 
 def distribute(plan: Plan[Undecided]) -> Plan[Undecided]:
     loop = plan.loops[0]
-    tensors = {t.id: t for t in plan.tensors}
+    tensors: dict[str, Tensor[Undecided]] = {t.id: t for t in plan.tensors}
     rows: list[Op[Undecided]] = []
     completed: set[str] = set()
     streaming = any(loop.axis in o.reduce_axes for o in plan.ops) and not any(
         o.carry for o in plan.ops
     )
+
+    def local(output: Tensor[Undecided], suffix: str) -> str:
+        name = f"{output.id}_{suffix}"
+        while name in tensors:
+            name += "_"
+        tensors[name] = output.model_copy(update={"id": name, "memory": MemorySpace.DM})
+        return name
+
     for op in plan.ops:
         dst = op.outputs[0]
         tile = loop.tile[loop.axis]
@@ -141,14 +154,7 @@ def distribute(plan: Plan[Undecided]) -> Plan[Undecided]:
             continue
         assert op.monoid
 
-        def local(suffix: str, output: Tensor[Undecided] = tensors[dst]) -> str:
-            name = f"{output.id}_{suffix}"
-            while name in tensors:
-                name += "_"
-            tensors[name] = output.model_copy(update={"id": name, "memory": MemorySpace.DM})
-            return name
-
-        partial = local("partial")
+        partial = local(tensors[dst], "partial")
         rows.append(
             op.model_copy(
                 update={
@@ -158,8 +164,8 @@ def distribute(plan: Plan[Undecided]) -> Plan[Undecided]:
             )
         )
         if temporal:
-            seed = local("identity")
-            total = local("total") if collective else dst
+            seed = local(tensors[dst], "identity")
+            total = local(tensors[dst], "total") if collective else dst
             rows.append(
                 Op[Undecided](
                     id=f"{op.id}_merge",
@@ -195,6 +201,20 @@ def distribute(plan: Plan[Undecided]) -> Plan[Undecided]:
                     sequence=None,
                 )
             )
+    late = {n for row in rows if row.phase == "after" for n in row.inputs}
+    early = {n for row in rows if row.phase == "before" for n in row.inputs}
+    if any(
+        n and n < t.axes.get(a, 0)
+        for a, n in loop.tile.items()
+        if a != loop.axis
+        for t in plan.tensors
+    ):
+        rows = [
+            row.model_copy(update={"buffers": 2})
+            if row.phase == "before" and row.outputs[0] in early & late
+            else row
+            for row in rows
+        ]
     return plan.model_copy(
         update={
             "ops": tuple(

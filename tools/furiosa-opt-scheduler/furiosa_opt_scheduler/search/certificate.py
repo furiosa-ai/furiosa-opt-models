@@ -13,11 +13,11 @@ from ..ir.plan import Decided, Kind, Plan, PlanError, Undecided
 from ..ir.schema import StrictModel
 from ..machine import Machine
 from .space.domain import Choice, Domain, Timing, ticks
-from .space.fold import verify_shards
 from .space.legality import Limits
 from .space.tiles import Table
 from .space.topology import Region
 from .space.transitions import regions
+from .validation import check_loop, runtime
 
 __all__ = ["PrunedCandidate", "Proof", "Certificate", "certify", "serial"]
 
@@ -71,9 +71,11 @@ class Certificate(StrictModel):
         return total * 1e6 / (chip.slices * chip.tcp_clock)
 
     def verify(self, source: Plan[Undecided] | Graph) -> None:
+        if not self.proof.lower_us <= self.proof.upper_us:
+            raise PlanError("inverted proof interval")
         if isinstance(source, Graph):
             fixed = Plan[Undecided].model_validate_json(self.plan.model_dump_json())
-            point = {a: n for t in fixed.tensors for a, n in t.axes.items() if a in source.runtime}
+            point = runtime(source, self.plan)
             ids = {o.id for o in fixed.ops} | {
                 n for o in fixed.ops if len(o.outputs) > 1 for n in o.fused
             }
@@ -92,16 +94,7 @@ class Certificate(StrictModel):
             for local in regions(fixed, logical, limits):
                 (loop,) = local.loops
                 rows = local.ops
-                verify_shards(source, local, loop)
-                if not loop.clock and (
-                    loop.repeat > 1
-                    or any(o.carry for o in rows)
-                    and any(
-                        (loop.tile[loop.axis] or 0) < t.axes.get(loop.axis, 0)
-                        for t in local.tensors
-                    )
-                ):
-                    raise PlanError("missing periodic schedule")
+                check_loop(source, local)
                 names = {n for o in rows for n in (o.id, *o.fused)}
                 members = tuple(o for o in logical.ops if o.id in names)
                 if not members:
