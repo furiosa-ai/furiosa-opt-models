@@ -4,9 +4,10 @@ use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub};
 use furiosa_opt_std::prelude::*;
 
-use super::score::masked;
 use super::*;
 use crate::Module;
+use crate::ops::primitives::fold::dot::products::{Plain, Products, Through};
+use crate::ops::primitives::{Bare, Fold, Main, Monoid, Packets, ZipWith};
 
 /// Weights `exp(scale * score - peak)` of the keys each query sees.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
@@ -32,17 +33,11 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>
             &Top<Chips, KvHeads, Groups>,
         ),
     ) -> Self::Output {
-        masked(device, (raw, hidden))
-        .vector_fp_ternary_with_mode(FpTernaryOp::FmaF, TernaryArgMode::Mode021, (top, -scale))
-        .vector_fp_unary(FpUnaryOp::NegExp)
-        .vector_widen_concat::<
-            m![{ Q<KvHeads> } % 2, Groups, { Q<KvHeads> } % 4 / 2, { K<KvHeads> } / 8],
-            m![{ K<KvHeads> } % 8],
-        >()
-        .vector_final()
-        .cast::<bf16, m![{ K<KvHeads> } % 8 # 16]>()
-        .commit_trim::<m![{ K<KvHeads> } % 8]>()
-        .commit()
+        ZipWith::<Weights<Chips, KvHeads, Groups>>::eights(Main, |x, (hidden, top)| {
+            let seen = Bare::tagged(x, hidden).select(HIDDEN, const { f32::from_bits(LOWEST) });
+            seen.narrow().fma_neg_scale(top, scale).neg_exp().widen()
+        })
+        .forward(device, (raw.view(), (hidden, top)))
     }
 }
 
@@ -84,41 +79,38 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
             &WeightRegister<Chips, KvHeads, Groups>,
         ),
     ) -> Self::Output {
-        device
-        .main
-        .begin(value.view())
-        .fetch::<m![{ C<Head> } / 32, { K<KvHeads> } % 4], m![{ C<Head> } % 32]>()
-        .switch::<Slices<KvHeads>, m![{ C<Head> } / 32, { K<KvHeads> } / 4, { K<KvHeads> } % 4]>(
-            SwitchConfig::Broadcast01 {
+        type Spread<KvHeads, Head> = m![{ C<Head> } / 32, { K<KvHeads> } / 4, { K<KvHeads> } % 4];
+        Fold::<
+            { Monoid::Sum },
+            Product<Chips, KvHeads, Groups, Head>,
+            Products<
+                Packets<m![{ C<Head> } / 32, { K<KvHeads> } % 4], m![{ C<Head> } % 32]>,
+                Packets<m![{ Spread<KvHeads, Head> }, { C<Head> } % 32 / 16], m![{ C<Head> } % 16]>,
+                Packets<
+                    m![{ Spread<KvHeads, Head> }, { Q<KvHeads> } % 4 / 2],
+                    m![{ C<Head> } % 32],
+                >,
+                Packets<m![{ C<Head> } / 32, { Q<KvHeads> } % 4 / 2], m![{ C<Head> } % 32]>,
+                Packets<
+                    m![
+                        { C<Head> } / 32,
+                        { Q<KvHeads> } % 4 / 2,
+                        { Q<KvHeads> } % 2,
+                        Groups,
+                        { C<Head> } % 32 / 8
+                    ],
+                    m![{ C<Head> } % 8],
+                >,
+            >,
+        >::products(
+            Through::<Spread<KvHeads, Head>>::new(SwitchConfig::Broadcast01 {
                 slice1: Keys::<KvHeads>::SIZE / 4,
                 slice0: 1,
                 time0: 4,
-            },
+            }),
+            LaneMode::Sequential,
+            Plain,
         )
-        .collect::<
-            m![{ C<Head> } / 32, { K<KvHeads> } / 4, { K<KvHeads> } % 4, { C<Head> } % 32 / 16],
-            m![{ C<Head> } % 16],
-        >()
-        .contract_outer::<
-            m![{ C<Head> } / 32, { K<KvHeads> } / 4, { K<KvHeads> } % 4, { Q<KvHeads> } % 4 / 2],
-            m![{ C<Head> } % 32],
-            _,
-            _,
-            _,
-        >(weights)
-        .contract_packet::<m![{ C<Head> } % 32]>()
-        .contract_time::<m![{ C<Head> } / 32, { Q<KvHeads> } % 4 / 2]>()
-        .contract_lane::<
-            m![
-                { C<Head> } / 32,
-                { Q<KvHeads> } % 4 / 2,
-                { Q<KvHeads> } % 2,
-                Groups,
-                { C<Head> } % 32 / 8
-            ],
-            m![{ C<Head> } % 8],
-        >(LaneMode::Sequential)
-        .commit_trim::<m![{ C<Head> } % 8]>()
-        .commit()
+        .forward(device, (value.view(), weights, ()))
     }
 }

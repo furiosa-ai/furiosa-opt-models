@@ -1,5 +1,5 @@
 //! An FP8 (`W8A8`) decoder of separate projections under channel scales: its catalog tree, the
-//! layer [`schedule`] and the launch that runs it.
+//! layer [`layers`] and the launch that runs it.
 //!
 //! - Each model's module includes this one by path, so device code is compiled for that model's
 //!   sizes; `super` names what differs, its [`Size`] and query-key-value stage.
@@ -36,7 +36,7 @@ use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-pub mod schedule;
+pub mod layers;
 
 const _: () = assert!(QueryHeads::<Size>::SIZE * Head::SIZE == ExtraQWidth::SIZE);
 

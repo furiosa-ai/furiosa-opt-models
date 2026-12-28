@@ -1,7 +1,9 @@
 use super::*;
 use crate::Module;
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::fold::dot::products::{Between, Products, Through};
 use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::{Fold, Monoid, Packets};
 
 /// The staged weight resident in the TRF.
 pub(super) struct Stage;
@@ -36,32 +38,15 @@ impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
         context: &mut Device,
         ((weight, input), (output, offset)): Operands<'a, Hidden, QWidth, Capacity>,
     ) {
-        context.main.begin(input.view().tile::<m![Capacity % (Capacity / 4) / 8], 1,
-            m![Capacity % (Capacity / 4) / 8 = 1 # (Capacity / 32), Capacity % 8, QWidth % 128]>(
-            offset))
-            .fetch::<m![Capacity % 8, QWidth % 128 / 64], m![QWidth % 64]>()
-            .switch::<
-                WeightSlices<Hidden, QWidth>,
-                m![Capacity % 8, QWidth % 128 / 64, Capacity / (Capacity / 4)],
-            >(
-                SwitchConfig::Broadcast1 { slice1: 4, slice0: 16 })
-            .collect::<m![Capacity % 8, QWidth % 128 / 64,
-                Capacity / (Capacity / 4), QWidth % 64 / 32], m![QWidth % 32]>()
-            .contract_outer::<m![Capacity % 8, QWidth % 128 / 64,
-                Capacity / (Capacity / 4), Hidden % 256 / 8], m![QWidth % 64], _, _, _>(weight)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![Capacity % 8, Capacity / (Capacity / 4), Hidden % 256 / 8]>()
-            .contract_lane::<m![Capacity % 8, Capacity / (Capacity / 4), Hidden % 256 / 8],
-                m![Hidden % 8]>(LaneMode::Interleaved)
-            .vector_init()
-            .vector_inter_slice_reduce::<m![Hidden / 16],
-                m![Capacity % 8, Capacity / (Capacity / 4), Hidden % 16 / 8]>(
-                InterSliceReduceOpF32::Add)
-            .vector_final().cast::<bf16, m![Hidden % 8 # 16]>()
-            .commit_trim::<m![Hidden % 8]>()
-            .commit_view(output.view_mut().tile::<m![Capacity % (Capacity / 4) / 8], 1,
-                m![Capacity % (Capacity / 4) / 8 = 1 #{!} (Capacity / 32),
-                    Capacity / (Capacity / 4), Capacity % 8, Hidden % 16]>(offset));
+        let input = input
+            .view()
+            .tile::<m![Capacity % (Capacity / 4) / 8], 1, m![
+                Capacity % (Capacity / 4) / 8 = 1 # (Capacity / 32), Capacity % 8, QWidth % 128
+            ]>(offset);
+        let output = output.view_mut().tile::<m![Capacity % (Capacity / 4) / 8], 1, m![
+            Capacity % (Capacity / 4) / 8 = 1 #{!} (Capacity / 32), Capacity / (Capacity / 4), Capacity % 8, Hidden % 16
+        ]>(offset);
+        products::<_, _, _, _, m![Capacity % 8]>(context, input, weight, output);
     }
 }
 
@@ -75,30 +60,53 @@ impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
         context: &mut Device,
         ((weight, input), (output, offset)): Operands<'a, Hidden, QWidth, Capacity>,
     ) {
-        context.main.begin(input.view().tile::<m![Capacity % (Capacity / 4) / 32], 1,
-            m![Capacity % (Capacity / 4) / 32 = 1 # 4, Capacity % 32, QWidth % 128]>(offset))
-            .fetch::<m![Capacity % 32, QWidth % 128 / 64], m![QWidth % 64]>()
-            .switch::<
-                WeightSlices<Hidden, QWidth>,
-                m![Capacity % 32, QWidth % 128 / 64, Capacity / (Capacity / 4)],
-            >(
-                SwitchConfig::Broadcast1 { slice1: 4, slice0: 16 })
-            .collect::<m![Capacity % 32, QWidth % 128 / 64,
-                Capacity / (Capacity / 4), QWidth % 64 / 32], m![QWidth % 32]>()
-            .contract_outer::<m![Capacity % 32, QWidth % 128 / 64,
-                Capacity / (Capacity / 4), Hidden % 256 / 8], m![QWidth % 64], _, _, _>(weight)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![Capacity % 32, Capacity / (Capacity / 4), Hidden % 256 / 8]>()
-            .contract_lane::<m![Capacity % 32, Capacity / (Capacity / 4), Hidden % 256 / 8],
-                m![Hidden % 8]>(LaneMode::Interleaved)
-            .vector_init()
-            .vector_inter_slice_reduce::<m![Hidden / 16],
-                m![Capacity % 32, Capacity / (Capacity / 4), Hidden % 16 / 8]>(
-                InterSliceReduceOpF32::Add)
-            .vector_final().cast::<bf16, m![Hidden % 8 # 16]>()
-            .commit_trim::<m![Hidden % 8]>()
-            .commit_view(output.view_mut().tile::<m![Capacity % (Capacity / 4) / 32], 1,
-                m![Capacity % (Capacity / 4) / 32 = 1 #{!} 4, Capacity % 32 / 8,
-                    Capacity / (Capacity / 4), Capacity % 8, Hidden % 16]>(offset));
+        let input = input
+            .view()
+            .tile::<m![Capacity % (Capacity / 4) / 32], 1, m![
+                Capacity % (Capacity / 4) / 32 = 1 # 4, Capacity % 32, QWidth % 128
+            ]>(offset);
+        let output = output.view_mut().tile::<m![Capacity % (Capacity / 4) / 32], 1, m![
+            Capacity % (Capacity / 4) / 32 = 1 #{!} 4, Capacity % 32 / 8, Capacity / (Capacity / 4), Capacity % 8, Hidden % 16
+        ]>(offset);
+        products::<_, _, _, _, m![Capacity % 32]>(context, input, weight, output);
     }
+}
+
+/// The rows `Rows` of every row owner by the resident weight, the slices of an output's input
+/// parts summed.
+fn products<Hidden: AxisName, QWidth: AxisName, Capacity: AxisName, Place: M, Rows: M>(
+    context: &mut Device,
+    input: DmTensorView<
+        '_,
+        f8e4m3,
+        Chip,
+        Cluster<QWidth>,
+        RowWise<Hidden, QWidth, Capacity>,
+        impl M,
+    >,
+    weight: &Resident<Hidden, QWidth>,
+    output: DmTensorViewMut<'_, bf16, Chip, Cluster<QWidth>, m![Hidden / 16], Place>,
+) {
+    type Spread<QWidth, Capacity, Rows> =
+        m![{ Rows }, QWidth % 128 / 64, Capacity / (Capacity / 4)];
+    type Outs<Hidden, Capacity, Rows> = m![{ Rows }, Capacity / (Capacity / 4), Hidden % 256 / 8];
+    Fold::<
+        { Monoid::Sum },
+        DmTensor<bf16, Chip, Cluster<QWidth>, m![Hidden / 16], m![1]>,
+        Products<
+            Packets<m![{ Rows }, QWidth % 128 / 64], m![QWidth % 64]>,
+            Packets<m![{ Spread<QWidth, Capacity, Rows> }, QWidth % 64 / 32], m![QWidth % 32]>,
+            Packets<m![{ Spread<QWidth, Capacity, Rows> }, Hidden % 256 / 8], m![QWidth % 64]>,
+            Packets<Outs<Hidden, Capacity, Rows>, m![1]>,
+            Packets<Outs<Hidden, Capacity, Rows>, m![Hidden % 8]>,
+        >,
+    >::products(
+        Through::<Spread<QWidth, Capacity, Rows>>::new(SwitchConfig::Broadcast1 {
+            slice1: 4,
+            slice0: 16,
+        }),
+        LaneMode::Interleaved,
+        Between::<m![{ Rows }, Capacity / (Capacity / 4), Hidden % 16 / 8]>::new(),
+    )
+    .forward(context, (input, weight, output));
 }

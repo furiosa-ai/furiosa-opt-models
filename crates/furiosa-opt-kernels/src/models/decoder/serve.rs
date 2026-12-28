@@ -1,7 +1,7 @@
-//! A launch of a decoder whose module gives [`Layers`](super::schedule::Layers): embedded rows, the
+//! A launch of a decoder whose module gives [`Layers`](super::layers::Layers): embedded rows, the
 //! layers, the final norm and the greedy head; and the names both schedules give a model's sizes.
 
-use super::{Base, ForCausalLM, Size, Stack, schedule::Layers};
+use super::{Base, ForCausalLM, Size, Stack, layers::Layers};
 use crate::Module;
 use crate::models::decoder::Decode;
 use crate::models::decoder::{

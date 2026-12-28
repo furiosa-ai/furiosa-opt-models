@@ -4,6 +4,8 @@ use furiosa_opt_std::prelude::*;
 
 use super::*;
 use crate::Module;
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay};
+use crate::ops::primitives::{Fold, Monoid, Packets};
 
 /// Sums a span's values and ones by the weights of head `.0.1`.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
@@ -32,32 +34,32 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
         type Steps<Groups, Head> = m![{ Fetch<Groups, Head> }, { Ch<Head> } % 16 / 8];
         type Sums<Groups, Head> =
             m![{ Row }, { Ch<Head> } / 16, { RowGroup }, Groups / 2, { Ch<Head> } % 16 / 8];
-        device
-            .main
-            .begin(weights.view().tile::<m![KvHeads % 2], 1, m![
-                KvHeads % 2 = 1 # 2,
-                Groups,
-                Queries % { TILE_ROWS },
-                Keys % { SLICE_KEYS }
-            ]>(head))
-            .fetch::<Fetch<Groups, Head>, m![Groups % 2, Keys % 16]>()
-            .collect::<m![{ Fetch<Groups, Head> }, Groups % 2], m![Keys % 16]>()
-            .contract_outer::<Steps<Groups, Head>, m![Groups % 2, Keys % 16], _, _, _>(&value)
-            .contract_packet::<m![Groups % 2]>()
-            .contract_time::<Sums<Groups, Head>>()
-            .contract_lane::<m![{ Sums<Groups, Head> }, Groups % 2], m![{ Ch<Head> } % 8]>(
-                LaneMode::Interleaved,
-            )
-            .vector_init()
-            .vector_inter_slice_reduce::<QuerySlices<Groups>, m![{ Row }, { Ch<Head> } / 8]>(
-                InterSliceReduceOpF32::Add,
-            )
-            .vector_final()
-            .commit_trim::<m![{ Ch<Head> } % 8]>()
-            .commit_view(product.view_mut().tile::<m![KvHeads % 2], 1, m![
-                KvHeads % 2 = 1 #{!} 2,
-                { Row },
-                { Ch<Head> }
-            ]>(head));
+        let weights = weights.view().tile::<m![KvHeads % 2], 1, m![
+            KvHeads % 2 = 1 # 2,
+            Groups,
+            Queries % { TILE_ROWS },
+            Keys % { SLICE_KEYS }
+        ]>(head);
+        let product = product.view_mut().tile::<m![KvHeads % 2], 1, m![
+            KvHeads % 2 = 1 #{!} 2,
+            { Row },
+            { Ch<Head> }
+        ]>(head);
+        Fold::<
+            { Monoid::Sum },
+            Output<Chips, KvHeads, Groups, Head>,
+            Products<
+                Packets<Fetch<Groups, Head>, m![Groups % 2, Keys % 16]>,
+                Packets<m![{ Fetch<Groups, Head> }, Groups % 2], m![Keys % 16]>,
+                Packets<Steps<Groups, Head>, m![Groups % 2, Keys % 16]>,
+                Packets<Sums<Groups, Head>, m![Groups % 2]>,
+                Packets<m![{ Sums<Groups, Head> }, Groups % 2], m![{ Ch<Head> } % 8]>,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Interleaved,
+            Between::<m![{ Row }, { Ch<Head> } / 8]>::new(),
+        )
+        .forward(device, (weights, &value, product));
     }
 }

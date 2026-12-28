@@ -38,13 +38,46 @@ const TREE: &[(&str, &[&str])] = &[
         &["lib.rs", "models", "module.rs", "modules", "ops", "tensor"],
     ),
     ("src/ops", &["functional", "mod.rs", "primitives"]),
+    // The functions of `torch.nn.functional`.
+    (
+        "src/ops/functional",
+        &[
+            "activation",
+            "attention",
+            "convolution",
+            "embedding",
+            "linear",
+            "mod.rs",
+            "normalization",
+            "rotary",
+            "routing.rs",
+        ],
+    ),
+];
+
+/// Models whose published name holds a version.
+const PUBLISHED: &[&str] = &["deepseek_v2"];
+
+/// Every layer, below the ones that may name it.
+const LAYERS: &[&str] = &["tensor", "ops", "modules", "models"];
+
+/// Files that still compile a decoder's layers for one size by including them by path.
+const INCLUDES: &[&str] = &[
+    "src/models/decoder/dense/layers.rs",
+    "src/models/decoder/dense/mod.rs",
+    "src/models/decoder/llama/dense.rs",
+    "src/models/decoder/llama/fp8.rs",
+    "src/models/decoder/llama/nvfp4.rs",
+    "src/models/decoder/qwen3/dense.rs",
+    "src/models/decoder/qwen3/fp8.rs",
 ];
 
 /// Files that still name an operator, and run their own passes.
 const OPERATORS: &[&str] = &[
-    "src/ops/functional/attention/flash/single_pass/half.rs",
-    "src/ops/functional/attention/flash/single_pass.rs",
+    "src/ops/functional/activation/swiglu/spans/fp8/channel_down.rs",
     "src/ops/functional/attention/flash.rs",
+    "src/ops/functional/attention/flash/single_pass.rs",
+    "src/ops/functional/attention/flash/single_pass/half.rs",
     "src/ops/functional/attention/full/head.rs",
     "src/ops/functional/attention/full/mod.rs",
     "src/ops/functional/attention/full/paged/append/fresh.rs",
@@ -52,11 +85,8 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/attention/full/paged/append/panel.rs",
     "src/ops/functional/attention/full/paged/append/state.rs",
     "src/ops/functional/attention/full/paged/append/wide_causal.rs",
-    "src/ops/functional/attention/full/paged/causal/resident/sample.rs",
-    "src/ops/functional/attention/full/paged/causal/resident/score.rs",
     "src/ops/functional/attention/full/paged/causal/resident/state.rs",
     "src/ops/functional/attention/full/paged/causal/streamed/score.rs",
-    "src/ops/functional/attention/full/paged/causal/streamed/weigh.rs",
     "src/ops/functional/attention/full/paged/gqa/items/attend.rs",
     "src/ops/functional/attention/full/paged/gqa/items/slots/attend.rs",
     "src/ops/functional/attention/gqa/shard.rs",
@@ -76,28 +106,24 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/linear/scale/pass.rs",
     "src/ops/functional/linear/split.rs",
     "src/ops/functional/linear/stream.rs",
-    "src/ops/functional/rotary.rs",
-    "src/ops/functional/swiglu/spans/fp8/channel_down.rs",
-    "src/ops/functional/vector/mod.rs",
+    "src/ops/functional/linear/vector.rs",
+    "src/ops/functional/rotary/mod.rs",
 ];
 
 /// Files that still run their own passes, and name no operator.
 const PASSES: &[&str] = &[
-    "src/ops/functional/attention/full/paged/causal/resident/weigh.rs",
+    "src/ops/functional/activation/swiglu/spans/fp8/contract.rs",
+    "src/ops/functional/activation/swiglu/spans/fp8/down.rs",
     "src/ops/functional/attention/full/paged/causal/streamed/mask.rs",
     "src/ops/functional/attention/producer/key_value.rs",
     "src/ops/functional/attention/producer/leaves.rs",
     "src/ops/functional/attention/producer/mod.rs",
     "src/ops/functional/convolution/output.rs",
     "src/ops/functional/convolution/transpose.rs",
-    "src/ops/functional/linear/affine/output/fp8/channel.rs",
-    "src/ops/functional/linear/affine/output/fp8/contract.rs",
     "src/ops/functional/linear/affine/query/fp8/mod.rs",
+    "src/ops/functional/linear/axis.rs",
     "src/ops/functional/linear/decode.rs",
     "src/ops/functional/linear/scale.rs",
-    "src/ops/functional/reduction/axis.rs",
-    "src/ops/functional/swiglu/spans/fp8/contract.rs",
-    "src/ops/functional/swiglu/spans/fp8/down.rs",
 ];
 
 /// Every Rust file of the crate's `folder`, by its path from the crate.
@@ -136,6 +162,14 @@ fn code(text: &str) -> String {
         .collect()
 }
 
+/// `text` before its inline tests.
+fn shipped(text: &str) -> &str {
+    text.split("#[cfg(test)]\nmod tests")
+        .next()
+        .and_then(|text| text.split("#[cfg(test)]\npub(crate) mod tests").next())
+        .unwrap()
+}
+
 fn names(code: &str, words: &[&str]) -> bool {
     words.iter().any(|word| code.contains(word))
 }
@@ -169,6 +203,51 @@ fn the_crate_holds_tensors_ops_modules_and_models() {
         found.sort();
         assert_eq!(found, *entries, "{folder}");
     }
+}
+
+/// Shipped code names only its own layer and the ones below. Inline tests may build on any.
+#[test]
+fn layers_point_down() {
+    let inverted: Vec<_> = (LAYERS.iter().enumerate())
+        .flat_map(|(level, layer)| {
+            let above = &LAYERS[level + 1..];
+            sources(&format!("src/{layer}"))
+                .into_iter()
+                .flat_map(move |(path, text)| {
+                    let code = code(shipped(&text));
+                    (above.iter())
+                        .filter(move |above| code.contains(&format!("crate::{above}")))
+                        .map(move |above| format!("{path} names {above}"))
+                })
+        })
+        .collect();
+    assert!(inverted.is_empty(), "{inverted:#?}");
+}
+
+#[test]
+fn models_include_no_file_by_path() {
+    let found: Vec<_> = sources("src/models")
+        .into_iter()
+        .filter(|(_, text)| code(text).contains("#[path"))
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(found, *INCLUDES);
+}
+
+/// A model file is named for its part of the model, neither for a version nor for how it is run.
+#[test]
+fn model_files_are_named_for_their_part() {
+    let named: Vec<_> = sources("src/models")
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| {
+            path.split('/').any(|part| {
+                let name = part.trim_end_matches(".rs");
+                name.contains("schedule") || (name.contains("_v2") && !PUBLISHED.contains(&name))
+            })
+        })
+        .collect();
+    assert!(named.is_empty(), "{named:#?}");
 }
 
 #[test]

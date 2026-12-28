@@ -6,6 +6,43 @@ use furiosa_opt_std::prelude::*;
 
 use super::*;
 use crate::Module;
+use crate::ops::primitives::fold::dot::products::{Products, Through};
+use crate::ops::primitives::{Fold, Monoid, Packets};
+
+/// A query pair's rows, once for each half of the keys, in every slice that holds keys.
+type Stream<Groups, Head> = m![
+    { RowPair },
+    Keys % { SLICE_KEYS } / 16,
+    { RowGroup },
+    Groups,
+    Head / 16
+];
+type Sums<Groups> = m![
+    { RowPair },
+    Keys % { SLICE_KEYS } / 16,
+    { RowGroup },
+    Groups,
+    Keys % 16 / 8
+];
+
+/// The product of every query of a block with the resident keys, stored in `Dst`.
+type Scoring<Dst, Groups, Head> = Fold<
+    { Monoid::Sum },
+    Dst,
+    Products<
+        Packets<m![{ RowPair }, Keys % { SLICE_KEYS } / 16, Head / 16], m![Queries % 2, Head % 16]>,
+        Packets<m![{ Stream<Groups, Head> }, Queries % 2], m![Head % 16]>,
+        Packets<m![{ Stream<Groups, Head> }, Keys % 16 / 8], m![Queries % 2, Head % 16]>,
+        Packets<Sums<Groups>, m![Queries % 2]>,
+        Packets<m![{ Sums<Groups> }, Queries % 2], m![Keys % 8]>,
+    >,
+>;
+
+const SPREAD: SwitchConfig = SwitchConfig::Broadcast01 {
+    slice1: Keys::SIZE / SLICE_KEYS,
+    slice0: 1,
+    time0: 8,
+};
 
 /// Fills the operand registers with head `.1` of a span's keys.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
@@ -73,43 +110,12 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
             &KeyRegister<Chips, KvHeads, Head>,
         ),
     ) -> Self::Output {
-        type Stream<Groups, Head> = m![
-            { RowPair },
-            Keys % { SLICE_KEYS } / 16,
-            { RowGroup },
-            Groups,
-            Head / 16
-        ];
-        type Steps<Groups, Head> = m![{ Stream<Groups, Head> }, Keys % 16 / 8];
-        type Sums<Groups> = m![
-            { RowPair },
-            Keys % { SLICE_KEYS } / 16,
-            { RowGroup },
-            Groups,
-            Keys % 16 / 8
-        ];
-        device
-        .main
-        .begin(query.view())
-        .fetch::<m![{ RowPair }, Keys % { SLICE_KEYS } / 16, Head / 16], m![Queries % 2, Head % 16]>()
-        .switch::<Slices, Stream<Groups, Head>>(SwitchConfig::Broadcast01 {
-            slice1: Keys::SIZE / SLICE_KEYS,
-            slice0: 1,
-            time0: 8,
-        })
-        .collect::<m![{ Stream<Groups, Head> }, Queries % 2], m![Head % 16]>()
-        .contract_outer::<Steps<Groups, Head>, m![Queries % 2, Head % 16], _, _, _>(key)
-        .contract_packet::<m![Queries % 2]>()
-        .contract_time::<Sums<Groups>>()
-        .contract_lane::<m![{ Sums<Groups> }, Queries % 2], m![Keys % 8]>(LaneMode::Interleaved)
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Sums<Groups> }, Queries % 2, Keys % 8 / 4], m![Keys % 4]>().vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
-            .vector_widen_concat::<m![{ Sums<Groups> }, Queries % 2], m![Keys % 8]>()
-            .vector_final()
-            .commit_trim::<m![Keys % 8]>()
-            .commit_cast::<bf16>()
-            .commit()
+        Scoring::<Scores<Chips, KvHeads, Groups>, Groups, Head>::mapped(
+            Through::<Stream<Groups, Head>>::new(SPREAD),
+            LaneMode::Interleaved,
+            |x| x.narrow().mul(scale).widen(),
+        )
+        .forward(device, (query.view(), key, ()))
     }
 }
 
@@ -141,45 +147,15 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
             usize,
         ),
     ) -> Self::Output {
-        type Stream<Groups, Head> = m![
-            { RowPair },
-            Keys % { SLICE_KEYS } / 16,
-            { RowGroup },
-            Groups,
-            Head / 16
-        ];
-        type Steps<Groups, Head> = m![{ Stream<Groups, Head> }, Keys % 16 / 8];
-        type Sums<Groups> = m![
-            { RowPair },
-            Keys % { SLICE_KEYS } / 16,
-            { RowGroup },
-            Groups,
-            Keys % 16 / 8
-        ];
-        device
-        .main
-        .begin(query.view())
-        .fetch::<m![{ RowPair }, Keys % { SLICE_KEYS } / 16, Head / 16], m![Queries % 2, Head % 16]>()
-        .switch::<Slices, Stream<Groups, Head>>(SwitchConfig::Broadcast01 {
-            slice1: Keys::SIZE / SLICE_KEYS,
-            slice0: 1,
-            time0: 8,
-        })
-        .collect::<m![{ Stream<Groups, Head> }, Queries % 2], m![Head % 16]>()
-        .contract_outer::<Steps<Groups, Head>, m![Queries % 2, Head % 16], _, _, _>(key)
-        .contract_packet::<m![Queries % 2]>()
-        .contract_time::<Sums<Groups>>()
-        .contract_lane::<m![{ Sums<Groups> }, Queries % 2], m![Keys % 8]>(LaneMode::Interleaved)
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Sums<Groups> }, Queries % 2, Keys % 8 / 4], m![Keys % 4]>().vector_fp_ternary_with_mode(FpTernaryOp::FmaF, TernaryArgMode::Mode021, (base, -scale))
-            .vector_fp_unary(FpUnaryOp::NegExp)
-            .vector_widen_concat::<m![{ Sums<Groups> }, Queries % 2], m![Keys % 8]>()
-            .vector_clip(ClipBinaryOpF32::Min, CEILING)
-            .vector_final()
-            .commit_trim::<m![Keys % 8]>()
-            .commit_cast::<bf16>()
-            .commit_view(head_mut(weights, head));
+        Scoring::<Weights<Chips, KvHeads, Groups>, Groups, Head>::mapped(
+            Through::<Stream<Groups, Head>>::new(SPREAD),
+            LaneMode::Interleaved,
+            |x| {
+                let weights = x.narrow().fma_neg_scale(base, scale).neg_exp().widen();
+                weights.min(CEILING)
+            },
+        )
+        .forward(device, (query.view(), key, head_mut(weights, head)));
     }
 }
 
@@ -207,45 +183,15 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
             &Base<Chips, KvHeads, Groups>,
         ),
     ) -> Self::Output {
-        type Stream<Groups, Head> = m![
-            { RowPair },
-            Keys % { SLICE_KEYS } / 16,
-            { RowGroup },
-            Groups,
-            Head / 16
-        ];
-        type Steps<Groups, Head> = m![{ Stream<Groups, Head> }, Keys % 16 / 8];
-        type Sums<Groups> = m![
-            { RowPair },
-            Keys % { SLICE_KEYS } / 16,
-            { RowGroup },
-            Groups,
-            Keys % 16 / 8
-        ];
-        device
-        .main
-        .begin(query.view())
-        .fetch::<m![{ RowPair }, Keys % { SLICE_KEYS } / 16, Head / 16], m![Queries % 2, Head % 16]>()
-        .switch::<Slices, Stream<Groups, Head>>(SwitchConfig::Broadcast01 {
-            slice1: Keys::SIZE / SLICE_KEYS,
-            slice0: 1,
-            time0: 8,
-        })
-        .collect::<m![{ Stream<Groups, Head> }, Queries % 2], m![Head % 16]>()
-        .contract_outer::<Steps<Groups, Head>, m![Queries % 2, Head % 16], _, _, _>(key)
-        .contract_packet::<m![Queries % 2]>()
-        .contract_time::<Sums<Groups>>()
-        .contract_lane::<m![{ Sums<Groups> }, Queries % 2], m![Keys % 8]>(LaneMode::Interleaved)
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ Sums<Groups> }, Queries % 2, Keys % 8 / 4], m![Keys % 4]>().vector_fp_ternary_with_mode(FpTernaryOp::FmaF, TernaryArgMode::Mode021, (base, -scale))
-            .vector_fp_unary(FpUnaryOp::NegExp)
-            .vector_widen_concat::<m![{ Sums<Groups> }, Queries % 2], m![Keys % 8]>()
-            .vector_clip(ClipBinaryOpF32::Min, CEILING)
-            .vector_final()
-            .commit_trim::<m![Keys % 8]>()
-            .commit_cast::<bf16>()
-            .commit()
+        Scoring::<Scores<Chips, KvHeads, Groups>, Groups, Head>::mapped(
+            Through::<Stream<Groups, Head>>::new(SPREAD),
+            LaneMode::Interleaved,
+            |x| {
+                let weights = x.narrow().fma_neg_scale(base, scale).neg_exp().widen();
+                weights.min(CEILING)
+            },
+        )
+        .forward(device, (query.view(), key, ()))
     }
 }
 

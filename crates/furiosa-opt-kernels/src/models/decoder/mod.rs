@@ -59,8 +59,8 @@ pub mod mixtral;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
-pub(crate) mod schedule;
 mod step;
+pub(crate) mod tokenwise;
 
 /// How a decode call of a model is compiled today, by the model's size: the rows of a call, the
 /// history each row attends, and the envelope one launch of the catalog model is compiled for.

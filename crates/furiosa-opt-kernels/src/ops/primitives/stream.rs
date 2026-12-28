@@ -450,6 +450,22 @@ impl<
         ))
     }
 
+    /// `value` where the stream's tags match `guard`, and the stream elsewhere.
+    pub fn select(
+        self,
+        guard: TagGuard,
+        value: f32,
+    ) -> Past8<'l, T, Logic, X, C, S, Time, Packet, f32, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Logic>,
+    {
+        Lanes(self.0.vector_logic_with_mode(
+            LogicBinaryOpF32::BitAnd,
+            BinaryArgMode::Mode11,
+            Branched::imm(guard, value),
+        ))
+    }
+
     pub fn max<By>(
         self,
         operand: By,

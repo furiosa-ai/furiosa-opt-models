@@ -15,6 +15,7 @@ mod fp8_channel;
 mod fp8_tensor;
 mod layout;
 mod native;
+pub(crate) mod products;
 pub(crate) mod rounded;
 pub(crate) mod rows;
 
