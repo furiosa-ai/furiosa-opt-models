@@ -5,7 +5,6 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::fold::Reduced;
-use crate::tensor::mapping::Packet;
 
 /// Values of `D` in eight bytes, the least that data memory writes at once.
 #[derive(Clone, Debug)]
@@ -218,7 +217,9 @@ impl Float for bf16 {
     where
         P: CanApplyCast + CanApplyCommitTrim,
     {
-        cast_trim(stream)
+        stream
+            .cast::<bf16, m![{ Pkt } # 16]>()
+            .commit_trim::<Kept>()
     }
 
     fn turn<
@@ -238,7 +239,10 @@ impl Float for bf16 {
     where
         P: CanApplyCast + CanApplyTranspose,
     {
-        cast_turn(stream)
+        stream
+            .cast::<bf16, m![{ Lanes } # 16]>()
+            .transpose::<Time, m![{ Kept } # 16]>()
+            .commit_trim::<Kept>()
     }
 
     fn pack<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Rows: M>(
@@ -247,7 +251,13 @@ impl Float for bf16 {
     where
         P: CanApplyCast + CanApplyTranspose,
     {
-        cast_pack(stream)
+        stream
+            .cast::<bf16, m![1 # 16]>()
+            .transpose::<
+                m![{ Rows } / ({ Symbol<Word<Self>> })],
+                m![{ Rows } % ({ Symbol<Word<Self>> }) # 16],
+            >()
+            .commit_trim()
     }
 }
 
@@ -260,7 +270,9 @@ impl Float for f8e4m3 {
     where
         P: CanApplyCast + CanApplyCommitTrim,
     {
-        cast_trim(stream)
+        stream
+            .cast::<f8e4m3, m![{ Pkt } # 32]>()
+            .commit_trim::<Kept>()
     }
 
     fn turn<
@@ -280,7 +292,10 @@ impl Float for f8e4m3 {
     where
         P: CanApplyCast + CanApplyTranspose,
     {
-        cast_turn(stream)
+        stream
+            .cast::<f8e4m3, m![{ Lanes } # 32]>()
+            .transpose::<Time, m![{ Kept } # 32]>()
+            .commit_trim::<Kept>()
     }
 
     fn pack<'l, const T: Tu, P, Chips: M, Cluster: M, Slice: M, Rows: M>(
@@ -289,7 +304,13 @@ impl Float for f8e4m3 {
     where
         P: CanApplyCast + CanApplyTranspose,
     {
-        cast_pack(stream)
+        stream
+            .cast::<f8e4m3, m![1 # 32]>()
+            .transpose::<
+                m![{ Rows } / ({ Symbol<Word<Self>> })],
+                m![{ Rows } % ({ Symbol<Word<Self>> }) # 32],
+            >()
+            .commit_trim()
     }
 }
 
@@ -304,74 +325,4 @@ impl Finite for f8e4m3 {
 
 impl Finite for f4e2m1 {
     const LARGEST: f32 = 6.0;
-}
-
-fn cast_trim<
-    'l,
-    const T: Tu,
-    D: MaterializableScalar,
-    P: CanApplyCast + CanApplyCommitTrim,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Pkt: M,
-    Kept: M,
->(
-    stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
-) -> CommitTrimTensor<'l, { T }, D, Chips, Cluster, Slice, Time, Kept>
-where
-    f32: CastEngineCast<D>,
-{
-    stream
-        .cast::<D, m![{ Pkt } # ({ Symbol<Packet<D>> })]>()
-        .commit_trim::<Kept>()
-}
-
-fn cast_turn<
-    'l,
-    const T: Tu,
-    D: MaterializableScalar,
-    P: CanApplyCast + CanApplyTranspose,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    Rows: M,
-    Lanes: M,
-    Time: M,
-    Kept: M,
->(
-    stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Rows, Lanes>,
-) -> CommitTrimTensor<'l, { T }, D, Chips, Cluster, Slice, Time, Kept>
-where
-    f32: CastEngineCast<D>,
-{
-    stream
-        .cast::<D, m![{ Lanes } # ({ Symbol<Packet<D>> })]>()
-        .transpose::<Time, m![{ Kept } # ({ Symbol<Packet<D>> })]>()
-        .commit_trim::<Kept>()
-}
-
-fn cast_pack<
-    'l,
-    const T: Tu,
-    D: MaterializableScalar,
-    P: CanApplyCast + CanApplyTranspose,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    Rows: M,
->(
-    stream: TuTensor<'l, { T }, P, f32, Chips, Cluster, Slice, Rows, m![1 # 8]>,
-) -> Packed<'l, T, D, Chips, Cluster, Slice, Rows>
-where
-    f32: CastEngineCast<D>,
-{
-    stream
-        .cast::<D, m![1 # ({ Symbol<Packet<D>> })]>()
-        .transpose::<
-            m![{ Rows } / ({ Symbol<Word<D>> })],
-            m![{ Rows } % ({ Symbol<Word<D>> }) # ({ Symbol<Packet<D>> })],
-        >()
-        .commit_trim()
 }

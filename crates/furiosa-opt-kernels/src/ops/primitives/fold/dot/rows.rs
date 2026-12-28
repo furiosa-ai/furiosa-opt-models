@@ -9,7 +9,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::rounded::Rounded;
+use super::Rounded;
 use crate::Module;
 
 /// `Lane` by `Groups` rows of `In % Chunk` inputs, input quads outermost.

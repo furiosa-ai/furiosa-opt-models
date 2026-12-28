@@ -206,32 +206,6 @@ where
     Route::resolve(SrcSlice::MAP, SrcTime::MAP, DstSlice::MAP, DstTime::MAP)
 }
 
-fn dm_switch<
-    const T: Tu,
-    D: MaterializableScalar,
-    Chips: M,
-    Cluster: M,
-    InSlice: M,
-    SrcElem: M,
-    FetchTime: M,
-    FetchPkt: M,
-    DstSlice: M,
-    OutTime: M,
-    OutPkt: M,
-    DstElem: M,
->(
-    tu: &mut TuContext<T>,
-    view: DmTensorView<'_, D, Chips, Cluster, InSlice, SrcElem>,
-    config: SwitchConfig,
-) -> DmTensor<D, Chips, Cluster, DstSlice, DstElem> {
-    tu.begin(view)
-        .fetch::<FetchTime, FetchPkt>()
-        .switch::<DstSlice, OutTime>(config)
-        .collect::<OutTime, OutPkt>()
-        .commit_trim::<OutPkt>()
-        .commit()
-}
-
 fn vrf_switch<
     D: MaterializableScalar + VeScalar,
     Chips: M,
@@ -250,31 +224,6 @@ fn vrf_switch<
         .switch::<DstSlice, PktTime<D, DstElem>>(config)
         .collect::<PktTime<D, DstElem>, PktElem<D, DstElem>>()
         .to_vrf()
-}
-
-fn trf_switch<
-    const T: Tu,
-    D: MaterializableScalar,
-    Chips: M,
-    Cluster: M,
-    InSlice: M,
-    SrcElem: M,
-    FetchTime: M,
-    FetchPkt: M,
-    DstSlice: M,
-    SwitchTime: M,
-    Lane: M,
-    DstElem: M,
->(
-    tu: &mut TuContext<T>,
-    view: DmTensorView<'_, D, Chips, Cluster, InSlice, SrcElem>,
-    config: SwitchConfig,
-) -> TrfTensor<D, Chips, Cluster, DstSlice, Lane, DstElem> {
-    tu.begin(view)
-        .fetch::<FetchTime, FetchPkt>()
-        .switch::<DstSlice, SwitchTime>(config)
-        .collect::<m![{ Lane }, { PktTime<D, DstElem> }], PktElem<D, DstElem>>()
-        .to_trf()
 }
 
 fn switch_dm<const T: Tu, D, Chips, Cluster, SrcSlice, SrcElem, DstSlice, DstElem>(
@@ -317,20 +266,13 @@ where
         let view = unsafe {
             input.reshape::<Chips, Cluster, <SrcSlice as AlignSlice<DstSlice>>::Aligned, SrcElem>()
         };
-        return dm_switch::<
-            T,
-            D,
-            Chips,
-            Cluster,
-            _,
-            SrcElem,
-            PktTime<D, SrcElem>,
-            PktElem<D, SrcElem>,
-            DstSlice,
-            BcastTime<SrcSlice, SrcElem, DstSlice, DstElem, D>,
-            PktElem<D, DstElem>,
-            DstElem,
-        >(tu, view, bcast.config);
+        return tu
+            .begin(view)
+            .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
+            .switch::<DstSlice, BcastTime<SrcSlice, SrcElem, DstSlice, DstElem, D>>(bcast.config)
+            .collect::<BcastTime<SrcSlice, SrcElem, DstSlice, DstElem, D>, PktElem<D, DstElem>>()
+            .commit_trim::<PktElem<D, DstElem>>()
+            .commit();
     }
     let config = Route::<SrcSlice, SrcElem, DstSlice, DstElem, Symbol<Packet<D>>>::CONFIG;
     let plan =
@@ -351,7 +293,7 @@ where
                     )))
     } {
         type FlatElem<E> = Symbol<SizeOf<E>>;
-        let out: DmTensor<D, Chips, Cluster, DstSlice, FlatElem<DstElem>> = if is_transpose {
+        let out = if is_transpose {
             // SAFETY: identical slice/element counts; PreTrans aligns Broadcast slots for Transpose.
             let flat = unsafe {
                 input.reshape::<
@@ -361,20 +303,12 @@ where
                     FlatElem<SrcElem>,
                 >()
             };
-            dm_switch::<
-                T,
-                D,
-                Chips,
-                Cluster,
-                _,
-                _,
-                PktTime<D, FlatElem<SrcElem>>,
-                PktElem<D, FlatElem<SrcElem>>,
-                DstSlice,
-                PktTime<D, FlatElem<DstElem>>,
-                PktElem<D, FlatElem<DstElem>>,
-                _,
-            >(tu, flat, config)
+            tu.begin(flat)
+                .fetch::<PktTime<D, FlatElem<SrcElem>>, PktElem<D, FlatElem<SrcElem>>>()
+                .switch::<DstSlice, PktTime<D, FlatElem<DstElem>>>(config)
+                .collect::<PktTime<D, FlatElem<DstElem>>, PktElem<D, FlatElem<DstElem>>>()
+                .commit_trim::<PktElem<D, FlatElem<DstElem>>>()
+                .commit::<FlatElem<DstElem>>()
         } else {
             // SAFETY: identical slice count and flat element count; pure slice routing preserves Elem.
             let flat = unsafe {
@@ -385,20 +319,12 @@ where
                     FlatElem<SrcElem>,
                 >()
             };
-            dm_switch::<
-                T,
-                D,
-                Chips,
-                Cluster,
-                _,
-                _,
-                PktTime<D, FlatElem<SrcElem>>,
-                PktElem<D, FlatElem<SrcElem>>,
-                DstSlice,
-                PktTime<D, FlatElem<DstElem>>,
-                PktElem<D, FlatElem<DstElem>>,
-                _,
-            >(tu, flat, config)
+            tu.begin(flat)
+                .fetch::<PktTime<D, FlatElem<SrcElem>>, PktElem<D, FlatElem<SrcElem>>>()
+                .switch::<DstSlice, PktTime<D, FlatElem<DstElem>>>(config)
+                .collect::<PktTime<D, FlatElem<DstElem>>, PktElem<D, FlatElem<DstElem>>>()
+                .commit_trim::<PktElem<D, FlatElem<DstElem>>>()
+                .commit::<FlatElem<DstElem>>()
         };
         // SAFETY: SrcElem == DstElem and FlatElem<DstElem>::SIZE == DstElem::SIZE.
         return unsafe { out.reshape::<Chips, Cluster, DstSlice, DstElem>() };
@@ -421,14 +347,9 @@ where
                     Symbol<Extent<{ Part::InterSlice }, false, SS, SE, DS, DE, Pkt<D>>>,
                 >,
             >;
-            return dm_switch::<
-                T,
-                D,
-                Chips,
-                Cluster,
-                _,
-                _,
-                PermTime<
+            return tu
+                .begin(input)
+                .fetch::<PermTime<
                     { Part::InterSource },
                     SrcSlice,
                     SrcElem,
@@ -436,10 +357,8 @@ where
                     DstElem,
                     D,
                     PktTime<D, SrcElem>,
-                >,
-                PktElem<D, SrcElem>,
-                DstSlice,
-                PermTime<
+                >, PktElem<D, SrcElem>>()
+                .switch::<DstSlice, PermTime<
                     { Part::InterTarget },
                     SrcSlice,
                     SrcElem,
@@ -447,44 +366,37 @@ where
                     DstElem,
                     D,
                     PktTime<D, DstElem>,
-                >,
-                PktElem<D, DstElem>,
-                _,
-            >(tu, input, plan.config);
+                >>(plan.config)
+                .collect::<PermTime<
+                    { Part::InterTarget },
+                    SrcSlice,
+                    SrcElem,
+                    DstSlice,
+                    DstElem,
+                    D,
+                    PktTime<D, DstElem>,
+                >, PktElem<D, DstElem>>()
+                .commit_trim::<PktElem<D, DstElem>>()
+                .commit();
         }
-        return dm_switch::<
-            T,
-            D,
-            Chips,
-            Cluster,
-            _,
-            _,
-            PktTime<D, SrcElem>,
-            PktElem<D, SrcElem>,
-            DstSlice,
-            PktTime<D, DstElem>,
-            PktElem<D, DstElem>,
-            _,
-        >(tu, input, config);
+        return tu
+            .begin(input)
+            .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
+            .switch::<DstSlice, PktTime<D, DstElem>>(config)
+            .collect::<PktTime<D, DstElem>, PktElem<D, DstElem>>()
+            .commit_trim::<PktElem<D, DstElem>>()
+            .commit();
     }
     // SAFETY: equivalent physical slice count; Broadcast slots carry identical data.
     let view = unsafe {
         input.reshape::<Chips, Cluster, <SrcSlice as AlignSlice<DstSlice>>::Aligned, SrcElem>()
     };
-    dm_switch::<
-        T,
-        D,
-        Chips,
-        Cluster,
-        _,
-        _,
-        PktTime<D, SrcElem>,
-        PktElem<D, SrcElem>,
-        DstSlice,
-        PktTime<D, DstElem>,
-        PktElem<D, DstElem>,
-        _,
-    >(tu, view, config)
+    tu.begin(view)
+        .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
+        .switch::<DstSlice, PktTime<D, DstElem>>(config)
+        .collect::<PktTime<D, DstElem>, PktElem<D, DstElem>>()
+        .commit_trim::<PktElem<D, DstElem>>()
+        .commit()
 }
 
 const fn trf_wide_packet<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>()
@@ -584,20 +496,18 @@ where
                 .reshape::<Chips, DstCluster, <SrcSlice as AlignSlice<DstSlice>>::Aligned, SrcElem>(
                 )
         };
-        return trf_switch::<
-            T,
-            D,
-            Chips,
-            DstCluster,
-            _,
-            _,
-            m![{ SrcElem } / ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
-            m![{ SrcElem } % ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
-            DstSlice,
-            m![{ Lane }, { DstElem } / ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
-            Lane,
-            DstElem,
-        >(tu, view, config);
+        return tu
+            .begin(view)
+            .fetch::<
+                m![{ SrcElem } / ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
+                m![{ SrcElem } % ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
+            >()
+            .switch::<
+                DstSlice,
+                m![{ Lane }, { DstElem } / ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
+            >(config)
+            .collect::<DstTime<D, Lane, DstElem>, PktElem<D, DstElem>>()
+            .to_trf();
     }
     if const {
         trf_wide_packet::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>().is_none()
@@ -609,39 +519,22 @@ where
     } {
         // SAFETY: equivalent physical cluster count; preserve SrcSlice for Transpose.
         let view = unsafe { input.reshape::<Chips, DstCluster, SrcSlice, SrcElem>() };
-        return trf_switch::<
-            T,
-            D,
-            Chips,
-            DstCluster,
-            _,
-            _,
-            PktTime<D, SrcElem>,
-            PktElem<D, SrcElem>,
-            DstSlice,
-            DstTime<D, Lane, DstElem>,
-            Lane,
-            DstElem,
-        >(tu, view, config);
+        return tu
+            .begin(view)
+            .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
+            .switch::<DstSlice, DstTime<D, Lane, DstElem>>(config)
+            .collect::<DstTime<D, Lane, DstElem>, PktElem<D, DstElem>>()
+            .to_trf();
     }
     // SAFETY: equivalent physical cluster/slice count; Broadcast slots carry identical data.
     let view = unsafe {
         input.reshape::<Chips, DstCluster, <SrcSlice as AlignSlice<DstSlice>>::Aligned, SrcElem>()
     };
-    trf_switch::<
-        T,
-        D,
-        Chips,
-        DstCluster,
-        _,
-        _,
-        PktTime<D, SrcElem>,
-        PktElem<D, SrcElem>,
-        DstSlice,
-        DstTime<D, Lane, DstElem>,
-        Lane,
-        DstElem,
-    >(tu, view, config)
+    tu.begin(view)
+        .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
+        .switch::<DstSlice, DstTime<D, Lane, DstElem>>(config)
+        .collect::<DstTime<D, Lane, DstElem>, PktElem<D, DstElem>>()
+        .to_trf()
 }
 
 #[cfg(test)]

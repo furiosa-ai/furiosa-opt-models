@@ -10,13 +10,13 @@ pub(crate) use fp8::Descale;
 use crate::ops::primitives::Float;
 use crate::ops::primitives::method::{ContractMethod, TRF, VRF};
 use crate::tensor::map::{AxisFactor, ConstMapping};
+use crate::tensor::mapping;
 
 pub(crate) mod blocks;
 mod fp8;
 mod layout;
 mod native;
 pub(crate) mod products;
-pub(crate) mod rounded;
 pub(crate) mod rows;
 
 /// TRF ping-pong half-bank budget per slice (`32 KiB`).
@@ -294,5 +294,40 @@ pub struct Contract<Dst, Method: ContractMethod>(PhantomData<fn() -> (Dst, Metho
 impl<Dst, Method: ContractMethod> Contract<Dst, Method> {
     pub const fn new() -> Self {
         Self(PhantomData)
+    }
+}
+
+/// The sums rounded once to a narrow output scalar.
+pub(crate) struct Rounded;
+
+impl Rounded {
+    pub(crate) fn tail<C: M, S: M, Time: M, P: M, L: M, Grouped: M, Packet: M, E: M, X: M>(
+        sums: VectorFinalTensor<'_, { Tu::Main }, f32, X, C, S, Time, P>,
+        into: DmTensorViewMut<'_, bf16, X, C, S, E>,
+    ) {
+        Self::rounded::<bf16, _, _, _, _, L, Grouped, Packet, _>(sums).commit_view(into);
+    }
+
+    pub(crate) fn rounded<
+        'l,
+        T: MaterializableScalar,
+        C: M,
+        S: M,
+        Time: M,
+        P: M,
+        L: M,
+        Grouped: M,
+        Packet: M,
+        X: M,
+    >(
+        sums: VectorFinalTensor<'l, { Tu::Main }, f32, X, C, S, Time, P>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, T, X, C, S, Grouped, Packet>
+    where
+        f32: CastEngineCast<T>,
+    {
+        type Word<D> = Symbol<mapping::Packet<D>>;
+        sums.cast::<T, m![{ L } # ({ Word<T> })]>()
+            .transpose::<Grouped, m![{ Packet } # ({ Word<T> })]>()
+            .commit_trim::<Packet>()
     }
 }

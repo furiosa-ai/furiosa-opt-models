@@ -78,34 +78,51 @@ struct TensorPacked<'a, Chips: M, Cluster: M, Slice: M, Lane: M, TrfElem: M, Wei
     weight: DmTensorView<'a, f8e4m3, Chips, Cluster, Slice, WeightElem>,
 }
 
+type ScaleStream<
+    'l,
+    const T: Tu,
+    Stage,
+    Chips,
+    Cluster,
+    Slice,
+    Time,
+    Lane,
+    const ORDER: stage::VeOrder,
+> = VectorTensor<
+    'l,
+    T,
+    Stage,
+    f32,
+    Chips,
+    Cluster,
+    Slice,
+    Time,
+    Lane,
+    Fresh,
+    ORDER,
+    stage::Standalone,
+    { stage::Way::Way4 },
+>;
+
 trait Scales<Chips: M, Cluster: M, DstSlice: M>: Copy {
-    fn scale_raw<'l, const T: Tu, Time: M, Lane: M>(
+    fn mul_scales<'l, const T: Tu, Time: M, Lane: M, const ORDER: stage::VeOrder>(
         self,
-        tu: &'l mut TuContext<T>,
-        raw: DmTensorView<'l, f32, Chips, Cluster, DstSlice, m![{ Time }, { Lane }]>,
-    ) -> VectorFinalTensor<'l, T, f32, Chips, Cluster, DstSlice, Time, Lane>;
+        stream: ScaleStream<'l, T, stage::Narrow, Chips, Cluster, DstSlice, Time, Lane, ORDER>,
+    ) -> ScaleStream<'l, T, stage::Fp, Chips, Cluster, DstSlice, Time, Lane, ORDER>;
 
-    fn scale_reduced<'l, Slice: M, Time: M, ReducedTime: M, Lane: M>(
-        self,
-        lane: ContractTensor<'l, { Tu::Main }, f32, Chips, Cluster, Slice, Time, Lane>,
-    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chips, Cluster, DstSlice, ReducedTime, Lane>;
-}
-
-impl<Chips: M, Cluster: M, DstSlice: M, Scale: M> Scales<Chips, Cluster, DstSlice>
-    for &VrfTensor<f32, Chips, Cluster, DstSlice, Scale>
-{
     fn scale_raw<'l, const T: Tu, Time: M, Lane: M>(
         self,
         tu: &'l mut TuContext<T>,
         raw: DmTensorView<'l, f32, Chips, Cluster, DstSlice, m![{ Time }, { Lane }]>,
     ) -> VectorFinalTensor<'l, T, f32, Chips, Cluster, DstSlice, Time, Lane> {
-        tu.begin(raw)
+        let narrow = tu
+            .begin(raw)
             .fetch::<Time, Lane>()
             .collect::<Time, Lane>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Time }, { Lane } / 4], m![{ Lane } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), self)
+            .vector_narrow_split::<m![{ Time }, { Lane } / 4], m![{ Lane } % 4]>();
+        self.mul_scales(narrow)
             .vector_widen_concat::<Time, Lane>()
             .vector_final()
     }
@@ -114,13 +131,25 @@ impl<Chips: M, Cluster: M, DstSlice: M, Scale: M> Scales<Chips, Cluster, DstSlic
         self,
         lane: ContractTensor<'l, { Tu::Main }, f32, Chips, Cluster, Slice, Time, Lane>,
     ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chips, Cluster, DstSlice, ReducedTime, Lane> {
-        lane.vector_init()
+        let narrow = lane
+            .vector_init()
             .vector_inter_slice_reduce::<DstSlice, ReducedTime>(InterSliceReduceOpF32::Add)
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ ReducedTime }, { Lane } / 4], m![{ Lane } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), self)
+            .vector_narrow_split::<m![{ ReducedTime }, { Lane } / 4], m![{ Lane } % 4]>();
+        self.mul_scales(narrow)
             .vector_widen_concat::<ReducedTime, Lane>()
             .vector_final()
+    }
+}
+
+impl<Chips: M, Cluster: M, DstSlice: M, Scale: M> Scales<Chips, Cluster, DstSlice>
+    for &VrfTensor<f32, Chips, Cluster, DstSlice, Scale>
+{
+    fn mul_scales<'l, const T: Tu, Time: M, Lane: M, const ORDER: stage::VeOrder>(
+        self,
+        stream: ScaleStream<'l, T, stage::Narrow, Chips, Cluster, DstSlice, Time, Lane, ORDER>,
+    ) -> ScaleStream<'l, T, stage::Fp, Chips, Cluster, DstSlice, Time, Lane, ORDER> {
+        stream.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), self)
     }
 }
 
@@ -131,35 +160,13 @@ impl<Chips: M, Cluster: M, DstSlice: M, WeightScale: M, ActScale: M>
         &VrfTensor<f32, Chips, Cluster, DstSlice, ActScale>,
     )
 {
-    fn scale_raw<'l, const T: Tu, Time: M, Lane: M>(
+    fn mul_scales<'l, const T: Tu, Time: M, Lane: M, const ORDER: stage::VeOrder>(
         self,
-        tu: &'l mut TuContext<T>,
-        raw: DmTensorView<'l, f32, Chips, Cluster, DstSlice, m![{ Time }, { Lane }]>,
-    ) -> VectorFinalTensor<'l, T, f32, Chips, Cluster, DstSlice, Time, Lane> {
-        tu.begin(raw)
-            .fetch::<Time, Lane>()
-            .collect::<Time, Lane>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Time }, { Lane } / 4], m![{ Lane } % 4]>()
+        stream: ScaleStream<'l, T, stage::Narrow, Chips, Cluster, DstSlice, Time, Lane, ORDER>,
+    ) -> ScaleStream<'l, T, stage::Fp, Chips, Cluster, DstSlice, Time, Lane, ORDER> {
+        stream
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), self.0)
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), self.1)
-            .vector_widen_concat::<Time, Lane>()
-            .vector_final()
-    }
-
-    fn scale_reduced<'l, Slice: M, Time: M, ReducedTime: M, Lane: M>(
-        self,
-        lane: ContractTensor<'l, { Tu::Main }, f32, Chips, Cluster, Slice, Time, Lane>,
-    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chips, Cluster, DstSlice, ReducedTime, Lane> {
-        lane.vector_init()
-            .vector_inter_slice_reduce::<DstSlice, ReducedTime>(InterSliceReduceOpF32::Add)
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ ReducedTime }, { Lane } / 4], m![{ Lane } % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), self.0)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), self.1)
-            .vector_widen_concat::<ReducedTime, Lane>()
-            .vector_final()
     }
 }
 

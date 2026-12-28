@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::stage::Way::Way4;
 use furiosa_opt_std::prelude::stage::{CanTransitionTo, Narrow, Standalone, VeOrder, Widen};
 use furiosa_opt_std::prelude::*;
 
-use super::dot::rounded::Rounded;
+use super::dot::Rounded;
 use super::{Fold, Monoid};
 use crate::Module;
 use crate::ops::primitives::Lanes;
