@@ -144,6 +144,13 @@ def test_remote_payload() -> None:
         Method.PDMA
     ]
     assert isinstance(link, work.Link) and link.bytes_count == 768
+    replica = limits.partition(axes, Partition())
+    assert replica
+    edge = Boundary("x", mp.Scalar.BF16, axes, 4096)
+    (gather,) = edge.routes(src, replica, limits.machine)[Method.PDMA]
+    assert isinstance(gather, work.Link) and gather.kind == work.LinkKind.ALL_GATHER
+    assert gather.bytes_count == 3072
+    assert edge.routes(replica, src, limits.machine) == {Method.IDENTITY: ()}
 
 
 def test_alignment() -> None:

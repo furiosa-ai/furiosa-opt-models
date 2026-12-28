@@ -34,7 +34,11 @@ class Boundary:
                 mp.to_factors(m, self.axes) is None for m in (src.element, dst.element)
             ):
                 return out
-            gather = bool(src.chip.axes()) and dst.chip == mp.Broadcast(size=count)
+            # Canonical unpartitioned storage uses a unit broadcast on each chip.
+            replicas = (mp.Broadcast(size=1), mp.Broadcast(size=count))
+            if src.chip in replicas and dst.chip.axes() and dst.chip.allocated(self.axes) == count:
+                return {Method.IDENTITY: ()}
+            gather = bool(src.chip.axes()) and dst.chip in replicas
             exchange = bool(src.chip.axes() and dst.chip.axes())
             volume = self.volume
             if src.chip.axes():
