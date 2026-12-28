@@ -10,8 +10,74 @@ use super::{
     VRF_SCALE_LIMIT, WeightDmElem,
 };
 use crate::ops::primitives::method::SLICES;
-use crate::tensor::map::ConstMapping;
+use crate::tensor::map::{ConstMapping, SizeOf};
 use crate::tensor::mapping;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, core::marker::ConstParamTy)]
+pub(super) enum PacketPart {
+    FetchPo,
+    KStep,
+    Pk,
+    Po,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PacketDim<const PART: PacketPart, W, T, const ELEM_BYTES: usize>(
+    PhantomData<fn() -> (W, T)>,
+);
+
+impl<const PART: PacketPart, W: WeightDmElem, T: ActTrfElem, const ELEM_BYTES: usize> AxisName
+    for PacketDim<PART, W, T, ELEM_BYTES>
+{
+    const NAME: Ident = Ident::new(match PART {
+        PacketPart::FetchPo => "FetchPo",
+        PacketPart::KStep => "PacketKStep",
+        PacketPart::Pk => "PacketPk",
+        PacketPart::Po => "PacketPo",
+    });
+    const SIZE: usize = {
+        let (po, pk) = Packet::<W, T, ELEM_BYTES>::resolve();
+        let unpacked = po == 1 && pk == DPE_CHUNK_BYTES / ELEM_BYTES;
+        match PART {
+            PacketPart::Po => {
+                if unpacked {
+                    2
+                } else {
+                    po
+                }
+            }
+            PacketPart::Pk => {
+                if unpacked {
+                    (DPE_CHUNK_BYTES / 2) / ELEM_BYTES
+                } else {
+                    pk
+                }
+            }
+            PacketPart::KStep => pk,
+            PacketPart::FetchPo => {
+                if unpacked {
+                    1
+                } else if po * pk * ELEM_BYTES == DPE_CHUNK_BYTES {
+                    if po >= 2 { po / 2 } else { 1 }
+                } else {
+                    po
+                }
+            }
+        }
+    };
+}
+
+pub(super) type PacketPo<W, T, const B: usize> = PacketDim<{ PacketPart::Po }, W, T, B>;
+pub(super) type PacketPk<W, T, const B: usize> = PacketDim<{ PacketPart::Pk }, W, T, B>;
+pub(super) type PacketKStep<W, T, const B: usize> = PacketDim<{ PacketPart::KStep }, W, T, B>;
+pub(super) type FetchPo<W, T, const B: usize> = PacketDim<{ PacketPart::FetchPo }, W, T, B>;
+
+pub(super) type DstOutRow<O, L, D> = m![{ D } % ({ Symbol<ActDstOut<O, L, D>> })];
+pub(super) type DstOutCol<O, L, D> = m![{ D } / ({ Symbol<ActDstRows<O, L, D>> })];
+pub(super) type DstTrfRow<O, L, D> =
+    m![{ D } / ({ Symbol<ActDstOut<O, L, D>> }) / ({ Symbol<SizeOf<L>> })];
+pub(super) type DstTrfCol<O, L, D> =
+    m![{ D } % ({ Symbol<ActDstRows<O, L, D>> }) / ({ Symbol<SizeOf<L>> })];
 
 /// Compile-time `(Po, Pk)` DPE packet geometry resolver and legality checker.
 #[derive(Clone, Copy, Debug, Default)]
@@ -98,69 +164,6 @@ impl<W: WeightDmElem, T: ActTrfElem, const ELEM_BYTES: usize> Packet<W, T, ELEM_
             );
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct PacketPo<W, T, const ELEM_BYTES: usize>(PhantomData<fn() -> (W, T)>);
-
-impl<W: WeightDmElem, T: ActTrfElem, const ELEM_BYTES: usize> AxisName
-    for PacketPo<W, T, ELEM_BYTES>
-{
-    const NAME: Ident = Ident::new("PacketPo");
-    const SIZE: usize = {
-        let (po, pk) = Packet::<W, T, ELEM_BYTES>::resolve();
-        if po == 1 && pk == DPE_CHUNK_BYTES / ELEM_BYTES {
-            2
-        } else {
-            po
-        }
-    };
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct PacketPk<W, T, const ELEM_BYTES: usize>(PhantomData<fn() -> (W, T)>);
-
-impl<W: WeightDmElem, T: ActTrfElem, const ELEM_BYTES: usize> AxisName
-    for PacketPk<W, T, ELEM_BYTES>
-{
-    const NAME: Ident = Ident::new("PacketPk");
-    const SIZE: usize = {
-        let (po, pk) = Packet::<W, T, ELEM_BYTES>::resolve();
-        if po == 1 && pk == DPE_CHUNK_BYTES / ELEM_BYTES {
-            (DPE_CHUNK_BYTES / 2) / ELEM_BYTES
-        } else {
-            pk
-        }
-    };
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct PacketKStep<W, T, const ELEM_BYTES: usize>(PhantomData<fn() -> (W, T)>);
-
-impl<W: WeightDmElem, T: ActTrfElem, const ELEM_BYTES: usize> AxisName
-    for PacketKStep<W, T, ELEM_BYTES>
-{
-    const NAME: Ident = Ident::new("PacketKStep");
-    const SIZE: usize = Packet::<W, T, ELEM_BYTES>::resolve().1;
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct FetchPo<W, T, const ELEM_BYTES: usize>(PhantomData<fn() -> (W, T)>);
-
-impl<W: WeightDmElem, T: ActTrfElem, const ELEM_BYTES: usize> AxisName
-    for FetchPo<W, T, ELEM_BYTES>
-{
-    const NAME: Ident = Ident::new("FetchPo");
-    const SIZE: usize = {
-        let (po, pk) = Packet::<W, T, ELEM_BYTES>::resolve();
-        if po == 1 && pk == DPE_CHUNK_BYTES / ELEM_BYTES {
-            1
-        } else if po * pk * ELEM_BYTES == DPE_CHUNK_BYTES {
-            if po >= 2 { po / 2 } else { 1 }
-        } else {
-            po
-        }
-    };
 }
 
 /// Inputs of an unsplit packet: a DPE chunk, or a flit where a slice's `K` is not whole chunks

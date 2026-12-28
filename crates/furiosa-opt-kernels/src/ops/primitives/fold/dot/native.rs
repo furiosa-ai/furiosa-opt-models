@@ -3,7 +3,7 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::layout::{ActDstOut, ActDstRows, Layout};
+use super::layout::{DstOutCol, DstOutRow, DstTrfCol, DstTrfRow, Layout};
 use super::{Contract, ContractScalar};
 use crate::Module;
 use crate::ops::primitives::method::{Direct, Main, SLICES, Switch};
@@ -43,14 +43,6 @@ where
     ) -> Self::Output {
         type Rows<T, L> = m![{ T }, { L }];
         type OutSlice<W, K> = m![{ W } / ({ Symbol<SizeOf<K>> })];
-        type RowSize<W, K, L, D> = Symbol<ActDstRows<OutSlice<W, K>, L, D>>;
-        type OutSize<W, K, L, D> = Symbol<ActDstOut<OutSlice<W, K>, L, D>>;
-        type DstRowsRow<W, K, L, D> = m![{ D } / ({ OutSize<W, K, L, D> })];
-        type DstRowsCol<W, K, L, D> = m![{ D } % ({ RowSize<W, K, L, D> })];
-        type DstTrfRow<W, K, L, D> = m![{ DstRowsRow<W, K, L, D> } / ({ Symbol<SizeOf<L>> })];
-        type DstTrfCol<W, K, L, D> = m![{ DstRowsCol<W, K, L, D> } / ({ Symbol<SizeOf<L>> })];
-        type DstOutRow<W, K, L, D> = m![{ D } % ({ OutSize<W, K, L, D> })];
-        type DstOutCol<W, K, L, D> = m![{ D } / ({ RowSize<W, K, L, D> })];
         type StagedDm<D, X, C, S, O, T, L> = DmTensor<D, X, C, S, m![{ O }, { T }, { L }]>;
 
         const {
@@ -80,43 +72,28 @@ where
         let mut out: DmTensor<DstD, Chips, Cluster, DstSlice, DstElem> = DmTensor::new();
         if const { Layout::scatter_transpose::<DstD, OutSlice<WeightElem, K>, Lane, DstElem>(false) }
         {
+            type O<W, K> = OutSlice<W, K>;
             let tmp: StagedDm<
                 DstD,
                 Chips,
                 Cluster,
                 DstSlice,
-                DstOutRow<WeightElem, K, Lane, DstElem>,
-                DstTrfRow<WeightElem, K, Lane, DstElem>,
+                DstOutRow<O<WeightElem, K>, Lane, DstElem>,
+                DstTrfRow<O<WeightElem, K>, Lane, DstElem>,
                 Lane,
             > = {
-                let contracted = device
-                    .main
-                    .begin(weight.view())
-                    .fetch::<m![{ OutSlice<WeightElem, K> }, { K } / 16], m![{ K } % 16]>()
-                    .collect::<m![{ OutSlice<WeightElem, K> }, { K } / 16], m![{ K } % 16]>()
-                    .contract_outer::<
-                        m![{ OutSlice<WeightElem, K> }, { K } / 32, { TrfRows }],
-                        m![{ K } % 32],
-                        _,
-                        _,
-                        _,
-                    >(act)
-                    .contract_packet::<m![1]>()
-                    .contract_time::<m![{ OutSlice<WeightElem, K> }, { TrfRows }]>()
-                    .contract_lane::<m![{ OutSlice<WeightElem, K> }, { TrfRows }], Lane>(
-                        LaneMode::Interleaved,
-                    );
+                let contracted = contract_bf16(&mut device.main, act, weight);
                 if const { Slice::MAP.eq(DstSlice::MAP) } {
                     let mut staged = DmTensor::new();
-                    DstD::commit_view(contracted, staged.view_mut());
+                    DstD::write_view(contracted, staged.view_mut());
                     staged
                 } else {
                     DstD::commit_owned(
                         contracted
                             .vector_init()
                             .vector_inter_slice_reduce::<DstSlice, m![
-                                { DstOutRow<WeightElem, K, Lane, DstElem> },
-                                { DstTrfRow<WeightElem, K, Lane, DstElem> }
+                                { DstOutRow<O<WeightElem, K>, Lane, DstElem> },
+                                { DstTrfRow<O<WeightElem, K>, Lane, DstElem> }
                             ]>(InterSliceReduceOpF32::Add)
                             .vector_final(),
                     )
@@ -126,8 +103,8 @@ where
                 _,
                 _,
                 _,
-                DstOutRow<WeightElem, K, Lane, DstElem>,
-                DstTrfRow<WeightElem, K, Lane, DstElem>,
+                DstOutRow<O<WeightElem, K>, Lane, DstElem>,
+                DstTrfRow<O<WeightElem, K>, Lane, DstElem>,
                 Lane,
                 _,
                 _,
@@ -136,34 +113,18 @@ where
             return unsafe { out.reshape::<Chips, DstCluster, DstSlice, DstElem>() };
         }
 
-        let contracted = device
-            .main
-            .begin(weight.view())
-            .fetch::<m![{ OutSlice<WeightElem, K> }, { K } / 16], m![{ K } % 16]>()
-            .collect::<m![{ OutSlice<WeightElem, K> }, { K } / 16], m![{ K } % 16]>()
-            .contract_outer::<
-                m![{ OutSlice<WeightElem, K> }, { K } / 32, { TrfRows }],
-                m![{ K } % 32],
-                _,
-                _,
-                _,
-            >(act)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![{ OutSlice<WeightElem, K> }, { TrfRows }]>()
-            .contract_lane::<m![{ OutSlice<WeightElem, K> }, { TrfRows }], Lane>(
-                LaneMode::Interleaved,
-            );
-
+        type O<W, K> = OutSlice<W, K>;
+        let contracted = contract_bf16(&mut device.main, act, weight);
         if const { Layout::act_out_major::<Lane, DstElem>() } {
             if const { Slice::MAP.eq(DstSlice::MAP) } {
-                DstD::commit_view(contracted, out.view_mut());
+                DstD::write_view(contracted, out.view_mut());
             } else {
-                DstD::commit_view(
+                DstD::write_view(
                     contracted
                         .vector_init()
                         .vector_inter_slice_reduce::<DstSlice, m![
-                            { DstOutCol<WeightElem, K, Lane, DstElem> },
-                            { DstTrfCol<WeightElem, K, Lane, DstElem> }
+                            { DstOutCol<O<WeightElem, K>, Lane, DstElem> },
+                            { DstTrfCol<O<WeightElem, K>, Lane, DstElem> }
                         ]>(InterSliceReduceOpF32::Add)
                         .vector_final(),
                     out.view_mut(),
@@ -178,8 +139,8 @@ where
                 _,
                 _,
                 _,
-                DstOutRow<WeightElem, K, Lane, DstElem>,
-                DstTrfRow<WeightElem, K, Lane, DstElem>,
+                DstOutRow<O<WeightElem, K>, Lane, DstElem>,
+                DstTrfRow<O<WeightElem, K>, Lane, DstElem>,
                 _,
             >(contracted, out.view_mut());
         } else {
@@ -191,15 +152,15 @@ where
                 _,
                 _,
                 _,
-                DstOutRow<WeightElem, K, Lane, DstElem>,
-                DstTrfRow<WeightElem, K, Lane, DstElem>,
+                DstOutRow<O<WeightElem, K>, Lane, DstElem>,
+                DstTrfRow<O<WeightElem, K>, Lane, DstElem>,
                 _,
             >(
                 contracted
                     .vector_init()
                     .vector_inter_slice_reduce::<DstSlice, m![
-                        { DstOutRow<WeightElem, K, Lane, DstElem> },
-                        { DstTrfRow<WeightElem, K, Lane, DstElem> }
+                        { DstOutRow<O<WeightElem, K>, Lane, DstElem> },
+                        { DstTrfRow<O<WeightElem, K>, Lane, DstElem> }
                     ]>(InterSliceReduceOpF32::Add)
                     .vector_final(),
                 out.view_mut(),
@@ -377,4 +338,43 @@ where
             .commit_view(out.view_mut());
         out
     }
+}
+
+fn contract_bf16<'l, Chips, Cluster, Slice, Lane, TrfRows, K, WeightElem>(
+    main: &'l mut TuContext<{ Tu::Main }>,
+    act: &'l TrfTensor<bf16, Chips, Cluster, Slice, Lane, Pair<TrfRows, K>>,
+    weight: &'l DmTensor<bf16, Chips, Cluster, Slice, WeightElem>,
+) -> ContractTensor<
+    'l,
+    { Tu::Main },
+    f32,
+    Chips,
+    Cluster,
+    Slice,
+    m![{ WeightElem } / ({ Symbol<SizeOf<K>> }), { TrfRows }],
+    Lane,
+>
+where
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    Lane: M,
+    TrfRows: M,
+    K: M + 'static,
+    WeightElem: M,
+{
+    type Out<W, K> = m![{ W } / ({ Symbol<SizeOf<K>> })];
+    main.begin(weight.view())
+        .fetch::<m![{ Out<WeightElem, K> }, { K } / 16], m![{ K } % 16]>()
+        .collect::<m![{ Out<WeightElem, K> }, { K } / 16], m![{ K } % 16]>()
+        .contract_outer::<
+            m![{ Out<WeightElem, K> }, { K } / 32, { TrfRows }],
+            m![{ K } % 32],
+            _,
+            _,
+            _,
+        >(act)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![{ Out<WeightElem, K> }, { TrfRows }]>()
+        .contract_lane::<m![{ Out<WeightElem, K> }, { TrfRows }], Lane>(LaneMode::Interleaved)
 }

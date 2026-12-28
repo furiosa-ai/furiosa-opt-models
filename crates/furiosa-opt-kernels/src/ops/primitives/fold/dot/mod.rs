@@ -5,14 +5,14 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-pub(crate) use fp8_channel::Descale;
+pub(crate) use fp8::Descale;
 
+use crate::ops::primitives::Float;
 use crate::ops::primitives::method::{ContractMethod, TRF, VRF};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 
 pub(crate) mod blocks;
-mod fp8_channel;
-mod fp8_tensor;
+mod fp8;
 mod layout;
 mod native;
 pub(crate) mod products;
@@ -136,9 +136,10 @@ impl<
 
 /// Output scalar supported by [`Contract`] (`f32` keeps full accumulator precision; `bf16` rounds
 /// once at commit).
-pub trait ContractScalar: MaterializableScalar {
+pub trait ContractScalar: Float {
     /// Maximum inner time extent that fits a single-flit fused transpose (`32B / (8 * sizeof)`).
     const FUSED_MAX_INNER: usize;
+    type Turn: Count;
 
     fn commit_owned<'l, P, Chips, Cluster, Slice, Time, Pkt, Elem>(
         stream: TuTensor<'l, { Tu::Main }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
@@ -150,9 +151,12 @@ pub trait ContractScalar: MaterializableScalar {
         Slice: M,
         Time: M,
         Pkt: M,
-        Elem: M;
+        Elem: M,
+    {
+        Self::trim::<_, _, _, _, _, _, _, Pkt>(stream).commit()
+    }
 
-    fn commit_view<'l, P, Chips, Cluster, Slice, DstSlice, Time, Pkt, Elem>(
+    fn write_view<'l, P, Chips, Cluster, Slice, DstSlice, Time, Pkt, Elem>(
         stream: TuTensor<'l, { Tu::Main }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
         dst: DmTensorViewMut<'l, Self, Chips, Cluster, DstSlice, Elem>,
     ) where
@@ -163,7 +167,10 @@ pub trait ContractScalar: MaterializableScalar {
         DstSlice: M,
         Time: M,
         Pkt: M,
-        Elem: M;
+        Elem: M,
+    {
+        Self::trim::<_, _, _, _, _, _, _, Pkt>(stream).commit_view(dst);
+    }
 
     fn commit_transposed<'l, P, Chips, Cluster, Slice, DstSlice, Time, Pkt, Outer, Inner, Elem>(
         stream: TuTensor<'l, { Tu::Main }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
@@ -178,7 +185,21 @@ pub trait ContractScalar: MaterializableScalar {
         Pkt: M,
         Outer: M,
         Inner: M,
-        Elem: M;
+        Elem: M,
+    {
+        Self::turn::<
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            m![{ Outer } / ({ Self::Turn }), { Inner }, { Pkt }],
+            m![{ Outer } % ({ Self::Turn })],
+        >(stream)
+        .commit_view(dst);
+    }
 
     fn transpose_dm<Chips, Cluster, Slice, Outer, Inner, Pkt, SrcElem, DstElem>(
         device: &mut Device,
@@ -197,58 +218,7 @@ pub trait ContractScalar: MaterializableScalar {
 
 impl ContractScalar for f32 {
     const FUSED_MAX_INNER: usize = 1;
-
-    fn commit_owned<'l, P, Chips, Cluster, Slice, Time, Pkt, Elem>(
-        stream: TuTensor<'l, { Tu::Main }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
-    ) -> DmTensor<Self, Chips, Cluster, Slice, Elem>
-    where
-        P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        Chips: M,
-        Cluster: M,
-        Slice: M,
-        Time: M,
-        Pkt: M,
-        Elem: M,
-    {
-        stream.commit_trim::<Pkt>().commit()
-    }
-
-    fn commit_view<'l, P, Chips, Cluster, Slice, DstSlice, Time, Pkt, Elem>(
-        stream: TuTensor<'l, { Tu::Main }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
-        dst: DmTensorViewMut<'l, Self, Chips, Cluster, DstSlice, Elem>,
-    ) where
-        P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        Chips: M,
-        Cluster: M,
-        Slice: M,
-        DstSlice: M,
-        Time: M,
-        Pkt: M,
-        Elem: M,
-    {
-        stream.commit_trim::<Pkt>().commit_view(dst);
-    }
-
-    fn commit_transposed<'l, P, Chips, Cluster, Slice, DstSlice, Time, Pkt, Outer, Inner, Elem>(
-        stream: TuTensor<'l, { Tu::Main }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
-        dst: DmTensorViewMut<'l, Self, Chips, Cluster, DstSlice, Elem>,
-    ) where
-        P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        Chips: M,
-        Cluster: M,
-        Slice: M,
-        DstSlice: M,
-        Time: M,
-        Pkt: M,
-        Outer: M,
-        Inner: M,
-        Elem: M,
-    {
-        stream
-            .transpose::<m![{ Outer } / 2, { Inner }, { Pkt }], m![{ Outer } % 2 # 8]>()
-            .commit_trim::<m![{ Outer } % 2]>()
-            .commit_view(dst);
-    }
+    type Turn = Broadcast<2>;
 
     fn transpose_dm<Chips, Cluster, Slice, Outer, Inner, Pkt, SrcElem, DstElem>(
         device: &mut Device,
@@ -277,65 +247,7 @@ impl ContractScalar for f32 {
 
 impl ContractScalar for bf16 {
     const FUSED_MAX_INNER: usize = 2;
-
-    fn commit_owned<'l, P, Chips, Cluster, Slice, Time, Pkt, Elem>(
-        stream: TuTensor<'l, { Tu::Main }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
-    ) -> DmTensor<Self, Chips, Cluster, Slice, Elem>
-    where
-        P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        Chips: M,
-        Cluster: M,
-        Slice: M,
-        Time: M,
-        Pkt: M,
-        Elem: M,
-    {
-        stream
-            .cast::<bf16, m![{ Pkt } # 16]>()
-            .commit_trim::<Pkt>()
-            .commit()
-    }
-
-    fn commit_view<'l, P, Chips, Cluster, Slice, DstSlice, Time, Pkt, Elem>(
-        stream: TuTensor<'l, { Tu::Main }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
-        dst: DmTensorViewMut<'l, Self, Chips, Cluster, DstSlice, Elem>,
-    ) where
-        P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        Chips: M,
-        Cluster: M,
-        Slice: M,
-        DstSlice: M,
-        Time: M,
-        Pkt: M,
-        Elem: M,
-    {
-        stream
-            .cast::<bf16, m![{ Pkt } # 16]>()
-            .commit_trim::<Pkt>()
-            .commit_view(dst);
-    }
-
-    fn commit_transposed<'l, P, Chips, Cluster, Slice, DstSlice, Time, Pkt, Outer, Inner, Elem>(
-        stream: TuTensor<'l, { Tu::Main }, P, f32, Chips, Cluster, Slice, Time, Pkt>,
-        dst: DmTensorViewMut<'l, Self, Chips, Cluster, DstSlice, Elem>,
-    ) where
-        P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        Chips: M,
-        Cluster: M,
-        Slice: M,
-        DstSlice: M,
-        Time: M,
-        Pkt: M,
-        Outer: M,
-        Inner: M,
-        Elem: M,
-    {
-        stream
-            .cast::<bf16, m![{ Pkt } # 16]>()
-            .transpose::<m![{ Outer } / 4, { Inner }, { Pkt }], m![{ Outer } % 4 # 16]>()
-            .commit_trim::<m![{ Outer } % 4]>()
-            .commit_view(dst);
-    }
+    type Turn = Broadcast<4>;
 
     fn transpose_dm<Chips, Cluster, Slice, Outer, Inner, Pkt, SrcElem, DstElem>(
         device: &mut Device,
