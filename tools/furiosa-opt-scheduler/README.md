@@ -16,6 +16,11 @@ The certificate covers the generated finite domain, not arbitrary kernels or sil
 Only `price` accepts a compiler dump. `solve` requires a logical plan.
 For a logical graph, verification checks the selected plan against the graph and replays its cost.
 Search uses a canonical clock per binding. Other issue orders at the same period can replay faster.
+For static contraction graphs, the partition search compares representative region schedules.
+It ranks tiles by padded work and traffic, then replays a feasible layout and both group boundaries
+where available. Carried reductions also compare layouts at decreasing trip counts.
+A Scan compares whole-body witnesses with a consistent feedback layout across iterations.
+The graph certificate does not prove global optimality over all tiles or engine assignments.
 For a plan with undecided slots, verification replays the generated assignments.
 The objective is the fluid midpoint rounded to picoseconds. Rate uncertainty is separate.
 The array floor assumes the selected output sharding and full utilization, not a feasible schedule.

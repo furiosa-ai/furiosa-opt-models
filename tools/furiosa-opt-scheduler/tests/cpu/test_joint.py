@@ -40,6 +40,7 @@ def test_region_shards() -> None:
     graph = Graph.model_validate_json(json.dumps(data))
     result = synthesize(graph, {})
     result.verify(graph)
+    assert result.proof.upper_us * 1e6 < result.counts["seed_ps"]
     assert [loop.shard for loop in result.plan.loops] == ["a", None, "b"]
     assert any(op.collective == Collective.ALL_GATHER for op in result.plan.ops)
 

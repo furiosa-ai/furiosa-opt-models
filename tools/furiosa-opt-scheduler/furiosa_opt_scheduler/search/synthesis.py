@@ -5,34 +5,23 @@ from math import ceil, prod
 
 from ..cost.logical import Floor
 from ..ir.fusion import variants
-from ..ir.graph import Graph, Order
+from ..ir.graph import Graph
 from ..ir.plan import Decided, Factors, Kind, Partition, Plan, Tensor, Undecided
 from ..ir.work import MemorySpace as Mem
 from ..machine import Machine
 from ..optimization.csp.benders import SearchError
 from .certificate import Certificate, serial
+from .partitions import Partitions, cuts
+from .space.geometry import Geometry
 from .space.legality import DM_ALIGNMENT_BYTES, Limits
 from .space.projection import Projection, splits
-from .space.sequence import Frontier
+from .space.sequence import Frontier, Policy
 from .space.tiles import Block, blocks
 from .space.topology import Region
-from .space.transitions import Boundary, Path
 
 __all__ = ["synthesize", "Memo", "cuts"]
 Key = tuple[str, ...]
 Memo = dict[tuple[Key, str, tuple[int, ...], int], Block | int]
-
-
-def cuts(graph: Graph, order: Order) -> list[frozenset[str]]:
-    writer = {n: o.id for o in order for n in o.outputs}
-    states: set[frozenset[str]] = {frozenset()}
-    for op in order:
-        deps = {writer[n] for n in op.inputs if n in writer}
-        states.update([s | {op.id} for s in states if deps <= s])
-    for axis, updates in graph.carries.items():
-        group = Region.members(order, axis, updates)
-        states = {s for s in states if not s & group or group <= s}
-    return sorted(states, key=lambda s: (len(s), sorted(s)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +35,33 @@ class Search:
 
     def price(self, region: Region, budget: int) -> Block | None:
         best: Block | None = None
+
+        def ceiling() -> int:
+            return best.cost if best else budget
+
+        if self.frontier.policy is Policy.CANONICAL:
+            geometry = Geometry(region, self.graph.extents, next(iter(self.split), None))
+            policy = Policy.CANONICAL if region.carries else Policy.EARLIEST
+            frontier = replace(self.frontier, policy=policy)
+            trips: int | None = None
+            for loop in geometry.ranked():
+                count = ceil(self.graph.extents[loop.axis] / (loop.tile[loop.axis] or 1))
+                if trips is not None and count >= trips:
+                    continue
+                for stage in region.stages(loop):
+                    priced = False
+                    for plan in Projection(stage, self.limits, region.common, self.split).layouts():
+                        for block in blocks(plan, loop, self.limits, frontier):
+                            self.frontier.counts["replayed"] += 1
+                            priced = True
+                            if block.cost < ceiling():
+                                best = block
+                        if priced and not region.carries:
+                            return best
+                    if priced:
+                        trips = count
+                        break
+            return best
         chip = self.limits.machine.chip
         floor = Floor.of(region.plan)
         tensors = {t.id: t for t in region.plan.tensors}
@@ -63,9 +79,6 @@ class Search:
                 for t in region.plan.tensors
             )
         )
-
-        def ceiling() -> int:
-            return best.cost if best else budget
 
         for loop in region.tiles(self.graph.extents, next(iter(self.split), None)):
             dims = {a: n for t in region.plan.tensors for a, n in t.axes.items()}
@@ -149,79 +162,17 @@ class Search:
             if region and (block := self.price(region, incumbent)):
                 return [block]
             return []
-        ordered = cuts(self.graph, source.ops)
-        empty, full = ordered[0], ordered[-1]
-        future = {s: {n for o in source.ops if o.id not in s for n in o.inputs} for s in ordered}
-        tensors = {t.id: t for t in source.tensors}
 
-        def compulsory(done: frozenset[str]) -> int:
-            ops = tuple(o for o in source.ops if o.id not in done)
-            floor = Floor.of(source.model_copy(update={"ops": ops}))
-            if any(o.kind == Kind.CONTRACT and tensors[o.inputs[0]].dtype.bits > 8 for o in ops):
-                return int(floor.us * 1e6)
-            clock = self.limits.machine.chip.clock_tolerance
-            array = floor.array_us * (1 + 1 / (1 - clock)) / 2
-            return int(max(floor.hbm_us, array + floor.vector_us) * 1e6)
+        partitions = Partitions(self.graph, self.point, self.limits, self.frontier)
+        if not self.point and any(o.kind == Kind.CONTRACT for o in source.ops):
+            search = replace(self, frontier=replace(self.frontier, policy=Policy.CANONICAL))
+            result = partitions.best(source, incumbent, search.transition)
+            if result or incumbent < 1 << 60:
+                return result
+        return partitions.best(source, incumbent, self.transition)
 
-        lower = {s: compulsory(s) for s in ordered}
-        states: dict[frozenset[str], dict[Boundary, Path]] = {s: {} for s in ordered}
-        states[empty][frozenset()] = Path(0, [], {})
-        prices: dict[Key, dict[str | None, Block | int]] = {}
-        for start in ordered:
-            if not states[start]:
-                continue
-            prefix = min(p.cost for p in states[start].values())
-            for end in reversed(ordered):
-                if not start < end:
-                    continue
-                budget = incumbent - prefix - lower[end]
-                if states[end] and self.graph.chips == 1:
-                    budget = min(budget, min(p.cost for p in states[end].values()) - prefix)
-                names = end - start
-                members = tuple(o for o in source.ops if o.id in names)
-                if int(Floor.of(source.model_copy(update={"ops": members})).us * 1e6) >= budget:
-                    self.frontier.counts["cut_bound"] += 1
-                    continue
-                region = Region.cut(self.graph, members, self.limits, self.point)
-                if not region:
-                    continue
-                floor = int(Floor.of(region.plan).us * 1e6)
-                cache = prices.setdefault(tuple(o.id for o in members), {})
-                for split in splits(self.graph, self.point, region.plan):
-                    axis = next(iter(split), None)
-                    budget = min(budget, incumbent - prefix - lower[end])
-                    cached = cache.get(axis, 0)
-                    if floor >= budget or isinstance(cached, int) and cached >= budget:
-                        self.frontier.counts["cut_bound"] += 1
-                        continue
-                    if isinstance(cached, Block):
-                        block = cached
-                    else:
-                        block = replace(self, split=split).price(region, budget)
-                        cache[axis] = block or budget
-                        if not block:
-                            continue
-                    bound = {
-                        n: t.space
-                        for n, t in block.tensors.items()
-                        if t.memory == Mem.HBM and t.space
-                    }
-                    for live, path in states[start].items():
-                        current = dict(live) | bound
-                        at = frozenset((n, v) for n, v in current.items() if n in future[end])
-                        previous = states[end].get(at)
-                        limit = incumbent - lower[end]
-                        if previous:
-                            limit = min(limit, previous.cost)
-                        if path.cost + block.cost >= limit:
-                            self.frontier.counts["cut_dominated"] += 1
-                            continue
-                        step = path.connect(live, block, self.limits)
-                        if step and step.cost < limit:
-                            states[end][at] = step
-                            if end == full:
-                                incumbent = step.cost
-        return states[full][frozenset()].blocks if states[full] else []
+    def transition(self, region: Region, split: Factors, budget: int) -> Block | None:
+        return replace(self, split=split).price(region, budget)
 
 
 def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certificate:
