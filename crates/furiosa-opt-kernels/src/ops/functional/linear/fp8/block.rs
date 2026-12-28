@@ -15,10 +15,10 @@ use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
 /// Multiplying by the reciprocal, not dividing, rounds each scale as the reference quantizer does.
-const RECIPROCAL: f32 = 1.0 / f8e4m3::LARGEST;
+pub(super) const RECIPROCAL: f32 = 1.0 / f8e4m3::LARGEST;
 
 /// The scale of a group whose magnitudes all stay below 1e-10.
-const FLOOR: f32 = 1e-10 * RECIPROCAL;
+pub(super) const FLOOR: f32 = 1e-10 * RECIPROCAL;
 
 /// The four output rows of a slice that one tile contracts.
 type Elements<O> = m![O % ({ Block<O> }) = 4];
@@ -262,7 +262,7 @@ pub(super) mod tests {
             .collect()
     }
 
-    fn layout<In: AxisName, Out: AxisName>(grid: &[f32]) -> Vec<f32> {
+    pub(in super::super) fn layout<In: AxisName, Out: AxisName>(grid: &[f32]) -> Vec<f32> {
         let (half, padded) = (In::SIZE / (2 * GROUP), Blocks::<In>::SIZE);
         (0..Out::SIZE / 4)
             .flat_map(|tile| (0..2 * padded).map(move |at| (tile, at / padded, at % padded)))
