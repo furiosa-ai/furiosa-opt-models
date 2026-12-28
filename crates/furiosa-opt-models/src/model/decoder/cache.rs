@@ -3,8 +3,8 @@
 //!
 //! - A `Spec` is layers that share one entry format: an entry is a block of positions in a paged
 //!   cache, and a state in a recurrent one. A decoder lists a spec for each cache its calls take.
-//! - A `Cache` holds `count` entries of every layer of one spec. Paged layers occupy consecutive
-//!   memory, in spec order.
+//! - A `Cache` holds `count` entries of every layer of one spec. The layers it allocates occupy
+//!   consecutive memory, in spec order; a paged cache on the caller's storage requires the same.
 //! - A `Table` names the entries of one cache that a sequence reads and writes.
 //! - A decoder's first call builds its views of a cache's layers; every later call borrows them,
 //!   one call at a time.
@@ -154,22 +154,18 @@ enum Views {
 impl Cache {
     /// Allocate `count` entries of every layer `spec` lists on `device`; refuses none, and more
     /// than the spec's capacity.
+    ///
+    /// The layers are slices of one allocation in spec order, so each starts `count` entries after
+    /// the one before it.
     pub fn new(device: &Device, spec: &Spec, count: usize) -> Result<Self, Error> {
         let size = spec.size(count)?;
-        let layers = match spec {
-            Spec::Paged { layers, .. } => {
-                let bytes = (size.checked_mul(layers.len()))
-                    .ok_or_else(|| invalid("cache size overflows usize"))?;
-                let backing = HbmBuffer::alloc(device, bytes).map_err(device_error)?;
-                (0..bytes)
-                    .step_by(size)
-                    .map(|start| backing.alias(start..start + size))
-                    .collect::<Result<Vec<_>, _>>()
-            }
-            Spec::Recurrent { layers, .. } => (layers.iter())
-                .map(|_| HbmBuffer::alloc(device, size))
-                .collect(),
-        };
+        let bytes = (size.checked_mul(spec.layers().len()))
+            .ok_or_else(|| invalid("cache size overflows usize"))?;
+        let backing = HbmBuffer::alloc(device, bytes).map_err(device_error)?;
+        let layers = (0..bytes)
+            .step_by(size)
+            .map(|start| backing.alias(start..start + size))
+            .collect::<Result<Vec<_>, _>>();
         Self::from_layers(spec, layers.map_err(device_error)?)
     }
 
@@ -337,8 +333,8 @@ mod tests {
         }
     }
 
-    /// Every layer holds each entry; paged layers follow one another, and `layer` finds a layer by
-    /// its model index.
+    /// Every layer holds each entry, the layers of either spec follow one another in memory, and
+    /// `layer` finds a layer by its model index.
     #[test]
     fn allocates_every_layer() -> Result<(), Error> {
         let device = device();
@@ -352,10 +348,9 @@ mod tests {
                 assert_eq!(cache.layer(id).unwrap().addr(), layer.addr());
             }
             assert!(cache.layer(0).is_none() && cache.layer(5).is_none());
-        }
-        let cache = Cache::new(&device, &paged(64, 0..3), 3)?;
-        for pair in cache.layers().windows(2) {
-            assert_eq!(pair[0].addr() + pair[0].size(), pair[1].addr());
+            for pair in cache.layers().windows(2) {
+                assert_eq!(pair[0].addr() + size, pair[1].addr());
+            }
         }
         Ok(())
     }
