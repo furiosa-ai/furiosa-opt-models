@@ -6,8 +6,7 @@ from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.sampling.sampling_params import SamplingParams
 
-from furiosa_opt_sglang.generation import Schedule
-from furiosa_opt_sglang.generation.inputs import Inputs
+from furiosa_opt_sglang.decoder.step import Inputs, Schedule
 
 
 def test_copies_scheduled_generation() -> None:

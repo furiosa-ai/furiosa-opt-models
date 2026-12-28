@@ -33,13 +33,14 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     from transformers import AutoConfig
 
     import furiosa_opt_models as engine
-    from furiosa_opt_sglang.cache import Cache, Pages
-    from furiosa_opt_sglang.decoder import PES, Decoder, Location
+    from furiosa_opt_sglang.checkpoint import Location
+    from furiosa_opt_sglang.decoder.cache import Cache, Pages
+    from furiosa_opt_sglang.decoder.step import Decoder
 
     download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
     directory = download(checkpoint, revision=revision)
     config = AutoConfig.from_pretrained(directory)
-    device = engine.Device(engine.Placement.visible([0], PES))
+    device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
     location = Location(directory, None)
     model = engine.CausalLM(location.mapped())
     decoder = Decoder.load(model, location, device, config.vocab_size, options={})
@@ -71,14 +72,15 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
     import furiosa_opt_models as engine
-    from furiosa_opt_sglang.cache import Cache, Pages
-    from furiosa_opt_sglang.decoder import PES, Decoder, Location
+    from furiosa_opt_sglang.checkpoint import Location
+    from furiosa_opt_sglang.decoder.cache import Cache, Pages
+    from furiosa_opt_sglang.decoder.step import Decoder
 
     download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
     directory = download(checkpoint, revision=revision)
     config = AutoConfig.from_pretrained(directory)
     tokenizer = AutoTokenizer.from_pretrained(directory)
-    device = engine.Device(engine.Placement.visible([0], PES))
+    device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
     location = Location(directory, None)
     model = engine.Decoder(location.mapped(), architecture="Qwen3Model")
     decoder = Decoder.load(

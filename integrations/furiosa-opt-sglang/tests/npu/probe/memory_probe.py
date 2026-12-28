@@ -17,14 +17,13 @@ def register() -> None:
 
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    from furiosa_opt_sglang.residency import served
     from furiosa_opt_sglang.worker import Worker
 
     def report(
         result: GetInternalStateReqOutput, scheduler: Scheduler, _request: GetInternalStateReq
     ) -> None:
         # SGLang leaves the scheduler's worker untyped; the plugin replaces SGLang's worker.
-        _, decoder, _ = served(cast("Worker", scheduler.tp_worker).runner.model)
+        decoder = cast("Worker", scheduler.tp_worker).runner.model.decoder
         result.internal_state["device_available"] = decoder.device.available
 
     # SGLang leaves its registry's entry parameters untyped.

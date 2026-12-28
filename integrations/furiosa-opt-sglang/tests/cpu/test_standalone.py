@@ -16,11 +16,16 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
 
-from furiosa_opt_sglang.decoder import Decoder
-from furiosa_opt_sglang.speculative import Decoding, Speculative
-from furiosa_opt_sglang.speculative import Worker as SpeculativeWorker
-from furiosa_opt_sglang.speculative.session import DraftRequest, DraftSession
-from furiosa_opt_sglang.speculative.standalone import Draft, pinned
+from furiosa_opt_sglang.decoder.speculative import (
+    Decoding,
+    Draft,
+    DraftRequest,
+    DraftSession,
+    Speculative,
+    pinned,
+)
+from furiosa_opt_sglang.decoder.speculative import Worker as SpeculativeWorker
+from furiosa_opt_sglang.decoder.step import Decoder
 
 
 @pytest.mark.parametrize("room", [0, -1])
@@ -40,7 +45,7 @@ def test_translates_decodings_to_shared_draft_requests() -> None:
 
     class Session:
         retained: tuple[str, ...] = ()
-        requests: tuple[DraftRequest[str], ...] = ()
+        requests: tuple[DraftRequest, ...] = ()
         retired: set[str]
         resets: int
 
@@ -52,7 +57,7 @@ def test_translates_decodings_to_shared_draft_requests() -> None:
             self.retained = sequences
 
         def propose(
-            self, model: object, requests: tuple[DraftRequest[str], ...]
+            self, model: object, requests: tuple[DraftRequest, ...]
         ) -> tuple[tuple[int, ...], ...]:
             assert model is loaded
             self.requests = requests
@@ -68,7 +73,7 @@ def test_translates_decodings_to_shared_draft_requests() -> None:
     loaded = object()
     draft = Draft.__new__(Draft)
     draft._decoder = cast(Decoder, SimpleNamespace(loaded=loaded))
-    draft._session = cast(DraftSession[str], session)
+    draft._session = cast(DraftSession, session)
     requests = (
         Decoding("first", (10, 11, 12), 2, (3, 4)),
         Decoding("second", (20,), 1, (7,)),

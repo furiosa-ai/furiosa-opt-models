@@ -20,12 +20,10 @@ from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.additional import Section
-from furiosa_opt_vllm.admission import Draft, speculative
-from furiosa_opt_vllm.decoder import Decoder
-from furiosa_opt_vllm.drafting import Drafter, Drafting
-from furiosa_opt_vllm.runner import Runner
-from furiosa_opt_vllm.selection import Speculation
+from furiosa_opt_vllm.decoder.admit import Draft, Section, speculative
+from furiosa_opt_vllm.decoder.runner import Causal
+from furiosa_opt_vllm.decoder.speculative import Drafter
+from furiosa_opt_vllm.decoder.step import Decoder
 
 if TYPE_CHECKING:
     from vllm import RequestOutput
@@ -116,7 +114,7 @@ def _propose_parallel_drafts(
     assert isinstance(cache, engine.decoder.cache.Spec.Paged)
     block = cache.block_size
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
-    runner = Runner(config)
+    runner = Causal(config)
     runner.input_batch = InputBatch(
         max_num_reqs=2,
         max_model_len=2048,
@@ -129,7 +127,7 @@ def _propose_parallel_drafts(
     )
     drafter = Drafter.load(draft, target, config.model_config)
     assert drafter.decoder.loaded is not None
-    drafting = Drafting(drafter, 256, runner.requests)
+    drafter.allocate(256, runner.requests)
     match AutoTokenizer.from_pretrained(DRAFT, revision=INVENTORY.revisions[DRAFT]):
         case PreTrainedTokenizerBase() as tokenizer:
             text = tokenizer.encode(
@@ -137,7 +135,7 @@ def _propose_parallel_drafts(
             )
         case _:
             raise TypeError("tokenizer loading must return a pretrained tokenizer")
-    rows = drafter.decoder.rows
+    rows = drafter.decoder.model.spec.rows
     prompts = {
         "short": text,
         "long": (text * (rows // len(text) + 2))[: rows + 3],
@@ -169,7 +167,7 @@ def _propose_parallel_drafts(
         }
         for req_id, tokens in sampled.items():
             runner.extend(runner.requests[req_id], tokens)
-        drafts = drafting.propose(runner.input_batch, list(sampled.values()), count)
+        drafts = drafter.propose(runner.input_batch, list(sampled.values()), count)
         proposed = dict(zip(prompts, drafts, strict=True))
         for req_id, prompt in prompts.items():
             known = [*prompt, *runner.requests[req_id].output_token_ids]
@@ -197,18 +195,16 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
 
     def residency(worker: FuriosaWorker) -> tuple[bool, ...]:
         runner = worker.runner
-        assert runner is not None
-        selection = runner.selection
-        assert isinstance(selection, Speculation)
+        assert isinstance(runner, Causal)
         target_model = runner.model
         assert isinstance(target_model, Decoder)
-        proposer = selection.proposer
-        assert isinstance(proposer, Drafting)
+        drafter = runner.selection.drafter
+        assert drafter is not None
         return (
             target_model.loaded is None,
             not runner.caches,
-            proposer.drafter.decoder.loaded is None,
-            proposer.session is None,
+            drafter.decoder.loaded is None,
+            drafter.session is None,
         )
 
     with Device.open(1) as device, device.bind():

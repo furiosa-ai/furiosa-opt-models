@@ -15,7 +15,7 @@ from integrations.h3 import (
     t2va_request,
 )
 
-from furiosa_opt_vllm.omni.inputs import CHIPS
+from furiosa_opt_vllm.diffusion.inputs import CHIPS
 
 
 @pytest.mark.filterwarnings(JIT_SCRIPT_DEPRECATION)

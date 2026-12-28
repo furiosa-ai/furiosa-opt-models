@@ -19,8 +19,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.watermarking import DualKeyGumbelWatermarker, create_watermarker
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
-from furiosa_opt_vllm.replay import Replay
-from furiosa_opt_vllm.selection import Sampling, choose
+from furiosa_opt_vllm.decoder.sampling import Replay, Sampling, choose
 
 VOCAB: Final = 32
 WIDTH: Final = 2

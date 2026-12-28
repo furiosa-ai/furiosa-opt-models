@@ -45,7 +45,7 @@ Pass `--max-model-len -1` so that vLLM takes the longest length that fits, or pa
 ### An option is refused
 
 ```text
-furiosa_opt_vllm.admission.Refused: furiosa-opt-vllm serves no LoRA adapter
+furiosa_opt_vllm.Refused: furiosa-opt-vllm serves no LoRA adapter
 ```
 
 The plugin cannot honor the option, and the message states what it accepts.

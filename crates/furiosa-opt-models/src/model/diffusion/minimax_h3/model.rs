@@ -8,7 +8,7 @@ use super::{audio, components, denoiser, layout, text, video, weights};
 use crate::checkpoint::View;
 use crate::model::HbmWeights;
 use crate::model::diffusion::{Input, Latent, Output};
-use crate::tensor::alias;
+use crate::tensor::{PreparedExt, alias};
 use crate::work::block_on;
 use crate::{Dtype, Error, Tensor, device, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
@@ -258,8 +258,8 @@ impl Model {
         core.encode(device, &ids).await
     }
 
-    /// Decodes FP32 `[1, 24, 37, 48, 84]` device latents into `[1, 3, 124, 768, 1344]` FP32 on
-    /// device.
+    /// Decodes FP32 `[1, 24, 37, 48, 84]` device latents into `[1, 3, 124, 768, 1344]` FP32 split
+    /// over the chips.
     pub(crate) async fn decode_video(
         &self,
         device: &mut Device,
@@ -281,7 +281,14 @@ impl Model {
         let input = video::Input::new(&host)?;
         let shape = input.output_shape();
         let frames = core.video().decode(device, input).await?;
-        upload_replicated(device, frames, &shape, Dtype::F32, "video decoder")
+        let host = host_tensor(frames, &shape, Dtype::F32)?;
+        // A whole copy a chip does not fit beside the encoder, so split the channel frames.
+        let mut output = Tensor::<device::Dram>::sharded(device, shape.to_vec(), 3, Dtype::F32)?;
+        host.to_device(device)
+            .output(&mut output)
+            .await
+            .map_err(Error::device("video decoder"))?;
+        Ok(output)
     }
 
     /// Decodes FP32 `[2, 32, 207]` device latents into `[2, 1, 165600]` FP32 waveform on device.

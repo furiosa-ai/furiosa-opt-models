@@ -10,9 +10,13 @@ import torch
 from sglang.srt.managers.schedule_batch import Modality
 from sglang.srt.multimodal.encoder_preprocessing import get_encoder_preprocessed_items
 
-from furiosa_opt_sglang.encoder import preprocess_media
-from furiosa_opt_sglang.encoder_adapter import PreprocessResult
-from furiosa_opt_sglang.encoder_adapters.positioned_encoder import _audio_rows, _vision_rows
+from furiosa_opt_sglang.encoder.adapt import (
+    Positioned,
+    PreprocessResult,
+    _audio_rows,
+    _vision_rows,
+)
+from furiosa_opt_sglang.encoder.runner import preprocess as preprocess_media
 
 
 class Processor:
@@ -169,8 +173,6 @@ def test_encoder_adapter_preprocesses_video_with_sglang_gemma_sampling(
     """Encoder preprocessing samples SGLang video decoders by Gemma's frame policy."""
     from sglang.srt.utils import video_decoder
 
-    from furiosa_opt_sglang.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
-
     class VideoDecoder:
         def __init__(self) -> None:
             self.indices: list[int] = []
@@ -214,9 +216,7 @@ def test_encoder_adapter_preprocesses_video_with_sglang_gemma_sampling(
         ) -> list[object]:
             return [decoder]
 
-    result = asyncio.run(
-        PositionedEncoderAdapter().preprocess_encoder_items(Preprocessor(), [], Modality.VIDEO)
-    )
+    result = asyncio.run(Positioned().preprocess_encoder_items(Preprocessor(), [], Modality.VIDEO))
 
     assert result is not None
     assert decoder.indices == [0, 2]

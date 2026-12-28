@@ -15,14 +15,15 @@ import sglang  # noqa: F401
 from numpy.typing import NDArray
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang import decoder as plugin
-from furiosa_opt_sglang.speculative import session as drafting
-from furiosa_opt_sglang.speculative.compatibility import (
+from furiosa_opt_sglang.decoder import speculative as drafting
+from furiosa_opt_sglang.decoder import step as plugin
+from furiosa_opt_sglang.decoder.speculative import (
+    DraftRequest,
+    DraftSession,
     resolve_mask_token,
     validate_draft_decoder,
     validate_draft_vocabulary,
 )
-from furiosa_opt_sglang.speculative.session import DraftRequest, DraftSession
 
 BLOCKS = 32
 VOCABULARY = 5
@@ -182,13 +183,13 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     return Model()
 
 
-def session_of(model: Model, mask: int | None = None) -> DraftSession[str]:
+def session_of(model: Model, mask: int | None = None) -> DraftSession:
     """A session over the recorder's caches."""
     return DraftSession(model.cache, DEVICE, BLOCKS, VOCABULARY, mask)
 
 
 def propose(
-    session: DraftSession[str], model: Model, *requests: DraftRequest[str]
+    session: DraftSession, model: Model, *requests: DraftRequest
 ) -> tuple[tuple[int, ...], ...]:
     """The drafts of `requests` by the recorder."""
     causal = cast("engine.CausalLM[engine.device.Dram]", cast(object, model))

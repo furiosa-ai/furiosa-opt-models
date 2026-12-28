@@ -42,16 +42,16 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
     import furiosa_opt_models as engine
-    from furiosa_opt_sglang.checkpoint import checkout
-    from furiosa_opt_sglang.decoder import PES, Decoder, Location
-    from furiosa_opt_sglang.platform import DraftPlacement
-    from furiosa_opt_sglang.speculative import Decoding, standalone
-    from furiosa_opt_sglang.speculative.standalone import Draft
+    from furiosa_opt_sglang.checkpoint import Location, checkout
+    from furiosa_opt_sglang.decoder import speculative
+    from furiosa_opt_sglang.decoder.admit import DraftPlacement
+    from furiosa_opt_sglang.decoder.speculative import Decoding, Draft
+    from furiosa_opt_sglang.decoder.step import Decoder
 
     target_directory = checkout(TARGET, INVENTORY.revisions[TARGET])
     target_config = AutoConfig.from_pretrained(target_directory)
     target_tokenizer = AutoTokenizer.from_pretrained(target_directory)
-    device = engine.Device(engine.Placement.visible([0], PES))
+    device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
     target_location = Location(target_directory, None)
     target = Decoder.load(
         engine.CausalLM(target_location.mapped()),
@@ -73,23 +73,26 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         speculative_draft_model_revision=INVENTORY.revisions[DRAFT],
         speculative_draft_kv_cache_dtype=None,
         draft_placement=(
-            DraftPlacement(chips=tuple(engine.Placement.visible([1], PES).chips), pes=(0, 8))
+            DraftPlacement(
+                chips=tuple(engine.Placement.visible([1], range(engine.Placement.PE_COUNT)).chips),
+                pes=(0, 8),
+            )
             if disjoint
             else None
         ),
     )
     with (
-        patch.object(standalone, "get_serving", return_value=serving),
-        patch.object(standalone, "get_model", return_value=model_config),
+        patch.object(speculative, "get_serving", return_value=serving),
+        patch.object(speculative, "get_model", return_value=model_config),
         patch.object(
-            standalone,
+            speculative,
             "get_exec",
             return_value=SimpleNamespace(
                 deterministic=SimpleNamespace(enable_deterministic_inference=True)
             ),
         ),
         patch.object(
-            standalone,
+            speculative,
             "get_tokenizer",
             side_effect=lambda name, **_kwargs: AutoTokenizer.from_pretrained(
                 name, revision=INVENTORY.revisions.get(name)

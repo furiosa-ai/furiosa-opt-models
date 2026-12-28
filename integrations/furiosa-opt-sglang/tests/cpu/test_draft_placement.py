@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -9,12 +10,17 @@ from typing import cast
 import pytest
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.decoder import Decoder, Location, budget
-from furiosa_opt_sglang.load import Options
-from furiosa_opt_sglang.paging import cache_blocks
-from furiosa_opt_sglang.platform import DRAFT_PLACEMENT_ENV, DraftPlacement, Refused, Standalone
-from furiosa_opt_sglang.speculative import standalone
-from furiosa_opt_sglang.speculative.standalone import Draft
+from furiosa_opt_sglang import Refused, checkpoint
+from furiosa_opt_sglang.checkpoint import Location
+from furiosa_opt_sglang.decoder import speculative
+from furiosa_opt_sglang.decoder.admit import (
+    DRAFT_PLACEMENT_ENV,
+    DraftPlacement,
+    Options,
+    Standalone,
+)
+from furiosa_opt_sglang.decoder.speculative import Draft
+from furiosa_opt_sglang.decoder.step import Decoder, budget
 
 
 def decoder(
@@ -47,9 +53,9 @@ def causal_model() -> SimpleNamespace:
     return SimpleNamespace(spec=SimpleNamespace(chips=2, window=2048, cache=cache))
 
 
-def test_backup_reopens_the_model_with_its_options() -> None:
-    """A load with a backup opens the model's class again, from the host copy, with the options the
-    model was opened with, and keeps them for the next load."""
+def test_backup_stages_the_model_and_keeps_its_options() -> None:
+    """A load with a backup reaches the device by way of host memory, which a resume loads from
+    again; without one, a resume opens the model's class on its files with the same options."""
     opened: list[tuple[object, dict[str, object]]] = []
 
     class Root:
@@ -58,22 +64,50 @@ def test_backup_reopens_the_model_with_its_options() -> None:
         def __init__(self, checkpoint: object, **options: object) -> None:
             opened.append((checkpoint, options))
 
+            self.source = checkpoint
+
+        def to_host(self) -> Root:
+            return self.staged_in("host")
+
         def to_device(self, _: object) -> Root:
-            return self
+            return self.staged_in("device")
+
+        def staged_in(self, memory: str) -> Root:
+            staged = object.__new__(Root)
+            staged.source = f"{self.source} {memory}"
+            return staged
 
     options: Options = {"architecture": "Qwen3Model", "batch_invariant": True}
-    location = SimpleNamespace(mapped=lambda: SimpleNamespace(read=lambda: "copy"))
-    loaded = Decoder.load(
-        cast("engine.CausalLM[engine.host.Storage]", cast(object, Root("files", **options))),
-        cast(Location, cast(object, location)),
-        cast(engine.Device, object()),
-        16,
-        options=options,
-        backup=True,
-    )
+    location = SimpleNamespace(mapped=lambda: "files again")
 
-    assert opened == [("files", options), ("copy", options)]
-    assert (loaded.options, loaded.copy) == (options, "copy")
+    def load(*, backup: bool) -> Decoder:
+        return Decoder.load(
+            cast("engine.CausalLM[engine.host.Storage]", cast(object, Root("files", **options))),
+            cast(Location, cast(object, location)),
+            cast(engine.Device, object()),
+            16,
+            options=options,
+            backup=backup,
+        )
+
+    def source(root: object) -> str:
+        return cast(Root, root).source
+
+    kept = load(backup=True)
+    assert source(kept.loaded) == "files host device"
+    assert source(kept.staged) == "files host"
+    resumed = replace(kept, loaded=None).resumed()
+    assert source(resumed.loaded) == "files host device"
+    assert resumed.staged is kept.staged
+    assert opened == [("files", options)]
+
+    opened.clear()
+    dropped = load(backup=False)
+    assert (source(dropped.loaded), dropped.staged) == ("files device", None)
+    resumed = replace(dropped, loaded=None).resumed()
+    assert source(resumed.loaded) == "files again device"
+    assert opened == [("files", options), ("files again", options)]
+    assert resumed.options == options
 
 
 def test_sizes_shared_draft_against_target_device() -> None:
@@ -85,7 +119,7 @@ def test_sizes_shared_draft_against_target_device() -> None:
     draft_decoder = decoder(device, 5, [])
     draft = draft_for(draft_decoder)
 
-    count = cache_blocks(target, 600, 0.8, draft)
+    count = draft.capacity(target, 600, 0.8)
 
     assert count == 7
     assert calls == [(600, (draft_decoder,))]
@@ -109,7 +143,7 @@ def test_caps_disjoint_draft_by_each_device(target_blocks: int, expected: int) -
     draft_decoder = decoder(draft_device, 7, draft_calls)
     draft = draft_for(draft_decoder)
 
-    count = cache_blocks(target, 800, 0.8, draft)
+    count = draft.capacity(target, 800, 0.8)
 
     assert count == expected
     assert calls == [(800, ())]
@@ -204,26 +238,26 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
         mapped_calls.append(location)
         return object()
 
-    monkeypatch.setattr(standalone, "checkout", checkout)
+    monkeypatch.setattr(checkpoint, "checkout", checkout)
     monkeypatch.setattr(
-        standalone,
+        speculative,
         "get_serving",
         lambda: SimpleNamespace(
             tokenizer_mode="auto", tokenizer_backend="auto", tokenizer_path="target"
         ),
     )
     monkeypatch.setattr(
-        standalone,
+        speculative,
         "get_model",
         lambda: SimpleNamespace(trust_remote_code=False, revision=None, kv_cache_dtype="auto"),
     )
     monkeypatch.setattr(
-        standalone,
+        speculative,
         "get_tokenizer",
         get_tokenizer,
     )
     monkeypatch.setattr(
-        standalone,
+        speculative,
         "get_exec",
         lambda: SimpleNamespace(
             deterministic=SimpleNamespace(enable_deterministic_inference=False)

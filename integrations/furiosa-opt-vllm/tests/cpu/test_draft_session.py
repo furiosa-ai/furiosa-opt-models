@@ -13,8 +13,12 @@ import pytest
 from numpy.typing import NDArray
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import device, draft_session
-from furiosa_opt_vllm.draft_session import DraftRequest, DraftSession, validate_draft_decoder
+from furiosa_opt_vllm.decoder import speculative, step
+from furiosa_opt_vllm.decoder.speculative import (
+    DraftRequest,
+    DraftSession,
+    validate_draft_decoder,
+)
 
 BLOCKS = 32
 VOCABULARY = 5
@@ -158,8 +162,8 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
             Keep=engine.decoder.Keep,
         ),
     )
-    monkeypatch.setattr(draft_session, "engine", fake)
-    monkeypatch.setattr(device, "engine", fake)
+    monkeypatch.setattr(speculative, "engine", fake)
+    monkeypatch.setattr(step, "engine", fake)
     return Model()
 
 
@@ -294,7 +298,7 @@ def test_writes_a_shared_block_once_a_call(model: Model, mask: int | None) -> No
 def test_refuses_an_id_outside_the_vocabulary(token: int) -> None:
     """The engine embeds an ID unread, so none outside the vocabulary reaches it."""
     with pytest.raises(ValueError, match="vocabulary of 5 tokens"):
-        _ = device.upload([0, token], VOCABULARY, NPU)
+        _ = step.upload([0, token], VOCABULARY, NPU)
 
 
 def test_requires_matching_blocks_and_context() -> None:

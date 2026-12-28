@@ -8,7 +8,8 @@ import pytest
 import torch
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
 
-from furiosa_opt_sglang import embedding
+from furiosa_opt_sglang.decoder import runner as plugin
+from furiosa_opt_sglang.decoder.runner import Pooling
 
 DEVICE = object()
 
@@ -44,6 +45,14 @@ def forward_batch() -> SimpleNamespace:
     )
 
 
+def pooling(num_labels: int | None, pooler: object) -> Pooling:
+    """The pooling runner over a decoder on `DEVICE`, without SGLang's initialization."""
+    runner = object.__new__(Pooling)
+    runner.model = SimpleNamespace(decoder=SimpleNamespace(device=DEVICE, num_labels=num_labels))
+    runner.pooler = pooler
+    return runner
+
+
 def test_score_rows_are_not_pooled_again(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep one-label scores and ignore the unspecified padded columns."""
     scores = torch.full((2, 256), 1_000.0)
@@ -58,13 +67,10 @@ def test_score_rows_are_not_pooled_again(monkeypatch: pytest.MonkeyPatch) -> Non
         def forward(self, *_: object) -> EmbeddingPoolerOutput:
             raise AssertionError("score rows already contain one result per sequence")
 
-    monkeypatch.setattr(embedding.sequence, "forward", run)
-    model = SimpleNamespace(
-        core=SimpleNamespace(device=DEVICE, num_labels=1),
-        pooler=UnusedPooler(),
-    )
+    monkeypatch.setattr(plugin, "forward", run)
+    runner = pooling(1, UnusedPooler())
 
-    output = embedding.pool(object(), model, scheduled_batch(), forward_batch())
+    output = runner.pool(scheduled_batch(), forward_batch())
 
     assert calls == [False]
     assert output.embeddings.shape == (2, 1)
@@ -78,13 +84,10 @@ def test_score_rows_join_calls_and_keep_their_labels(monkeypatch: pytest.MonkeyP
     def run(*args: object, every: bool, **kwargs: object) -> object:
         return iter([(None, Block(scores[:1])), (None, Block(scores[1:]))])
 
-    monkeypatch.setattr(embedding.sequence, "forward", run)
-    model = SimpleNamespace(
-        core=SimpleNamespace(device=DEVICE, num_labels=3),
-        pooler=None,
-    )
+    monkeypatch.setattr(plugin, "forward", run)
+    runner = pooling(3, None)
 
-    output = embedding.pool(object(), model, scheduled_batch(), forward_batch())
+    output = runner.pool(scheduled_batch(), forward_batch())
 
     assert torch.equal(output.embeddings, scores[:, :3])
 
@@ -98,13 +101,10 @@ def test_hidden_rows_keep_last_pooling(monkeypatch: pytest.MonkeyPatch) -> None:
         calls.append(every)
         return iter([(None, Block(rows))])
 
-    monkeypatch.setattr(embedding.sequence, "forward", run)
-    model = SimpleNamespace(
-        core=SimpleNamespace(device=DEVICE, num_labels=None),
-        pooler=Pooler(PoolingType.LAST, normalize=False),
-    )
+    monkeypatch.setattr(plugin, "forward", run)
+    runner = pooling(None, Pooler(PoolingType.LAST, normalize=False))
 
-    output = embedding.pool(object(), model, scheduled_batch(), forward_batch())
+    output = runner.pool(scheduled_batch(), forward_batch())
 
     assert calls == [True]
     assert torch.equal(output.embeddings, rows[[1, 2]])

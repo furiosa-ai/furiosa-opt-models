@@ -15,9 +15,9 @@ from vllm_omni.diffusion.cache.teacache.state import TeaCacheState
 from vllm_omni.diffusion.hooks import HookRegistry
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.omni import inputs as h3_inputs
-from furiosa_opt_vllm.omni import teacache
-from furiosa_opt_vllm.omni.components import TransformerAdapter
+from furiosa_opt_vllm.diffusion import inputs as h3_inputs
+from furiosa_opt_vllm.diffusion import teacache
+from furiosa_opt_vllm.diffusion.adapter import TransformerAdapter
 
 _REAL_FROM_DLPACK = engine.Tensor.from_dlpack
 

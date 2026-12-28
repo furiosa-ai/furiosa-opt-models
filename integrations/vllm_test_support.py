@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from vllm import LLM
     from vllm.engine.arg_utils import EngineArgs
 
-    from furiosa_opt_vllm.admission import Refused
+    from furiosa_opt_vllm import Refused
 
 
 # Unknown flags fail the row's tests rather than reach `LLM` unchecked.
@@ -383,12 +383,12 @@ def platform_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def refused(arguments: EngineArgs) -> Refused:
     """The platform's refusal while vLLM configures `arguments`."""
-    from furiosa_opt_vllm.admission import Refused as AdmissionRefused
+    from furiosa_opt_vllm import Refused as PluginRefused
 
     with pytest.raises(ValidationError) as error:
         _ = arguments.create_engine_config()
     refusal = error.value.errors()[0].get("ctx", {}).get("error")
-    assert isinstance(refusal, AdmissionRefused)
+    assert isinstance(refusal, PluginRefused)
     return refusal
 
 

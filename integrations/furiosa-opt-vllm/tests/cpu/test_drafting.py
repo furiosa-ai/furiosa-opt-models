@@ -18,9 +18,8 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import admission
-from furiosa_opt_vllm.additional import Section
-from furiosa_opt_vllm.admission import Draft, Refused, speculative
+from furiosa_opt_vllm import Refused, checkpoint
+from furiosa_opt_vllm.decoder.admit import Draft, Section, speculative
 
 TARGET: Final = "Qwen/Qwen3-0.6B"
 PARALLEL: Final = "amd/PARD-Qwen3-0.6B"
@@ -98,7 +97,7 @@ def test_refuses_recurrent_draft(
     ) -> None:
         read.append(option)
 
-    monkeypatch.setattr(admission, "verify_checkpoint", serves)
+    monkeypatch.setattr(checkpoint, "verify", serves)
     error = refused(
         EngineArgs(
             model=TARGET,

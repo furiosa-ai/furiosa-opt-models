@@ -18,7 +18,7 @@ def test_t2va_generation(
     path = checkpoint(local_checkpoint)
 
     monkeypatch.setenv("SGLANG_DIFFUSION_PLATFORM_OVERRIDE", "cpu")
-    monkeypatch.setenv("SGLANG_EXTERNAL_MODEL_PACKAGE", "furiosa_opt_sglang.minimax_h3")
+    monkeypatch.setenv("SGLANG_EXTERNAL_MODEL_PACKAGE", "furiosa_opt_sglang.diffusion")
 
     from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import DiffGenerator
 

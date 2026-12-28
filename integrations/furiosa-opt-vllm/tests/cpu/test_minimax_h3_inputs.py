@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.omni import inputs as h3_inputs
-from furiosa_opt_vllm.omni.inputs import transformer_inputs
+from furiosa_opt_vllm.diffusion import inputs as h3_inputs
+from furiosa_opt_vllm.diffusion.inputs import transformer_inputs
 
 
 def _prompt(fill: float) -> object:

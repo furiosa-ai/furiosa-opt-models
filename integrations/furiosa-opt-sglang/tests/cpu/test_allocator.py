@@ -1,7 +1,7 @@
 import torch
 from sglang.srt.mem_cache.memory_pool import NoOpMHATokenToKVPool
 
-from furiosa_opt_sglang.cache import Allocator
+from furiosa_opt_sglang.decoder.cache import Allocator
 
 
 def test_extension_preserves_the_partial_prefix_page() -> None:

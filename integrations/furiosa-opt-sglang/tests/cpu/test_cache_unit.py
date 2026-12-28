@@ -14,7 +14,7 @@ def test_hierarchical_cache_moves_whole_pages(slots: Sequence[int], pages: list[
     """SGLang's hierarchical cache names the pages it moves by their token slots, in its order."""
     import torch
 
-    from furiosa_opt_sglang import offload
+    from furiosa_opt_sglang.decoder import offload
 
     assert offload.pages(torch.tensor(list(slots), dtype=torch.int64), 16) == pages
 
@@ -32,7 +32,7 @@ def test_hierarchical_cache_refuses_partial_pages(slots: Sequence[int], reason: 
     """Token slots that are not whole pages of consecutive slots name no pages."""
     import torch
 
-    from furiosa_opt_sglang import offload
+    from furiosa_opt_sglang.decoder import offload
 
     with pytest.raises(ValueError, match=reason):
         _ = offload.pages(torch.tensor(list(slots), dtype=torch.int64), 16)
@@ -47,7 +47,7 @@ def test_hierarchical_cache_refuses_other_slot_tensors(
     """Token slots in a tensor other than a 1-D integer tensor name no pages."""
     import torch
 
-    from furiosa_opt_sglang import offload
+    from furiosa_opt_sglang.decoder import offload
 
     dtype = torch.float32 if floating else torch.int64
     with pytest.raises(ValueError, match="by a 1-D integer tensor"):
@@ -69,7 +69,7 @@ def test_hierarchical_cache_moves_adjacent_pages_in_one_copy(
     device: list[int], host: list[int], chips: int, moved: list[tuple[int, int, int]]
 ) -> None:
     """Adjacent pages coalesce on one chip and stay single-page on multi-chip caches."""
-    from furiosa_opt_sglang import offload
+    from furiosa_opt_sglang.decoder import offload
 
     assert offload.runs(device, host, chips) == moved
 
@@ -88,7 +88,7 @@ def test_mamba_pool_copies_and_restores_slots() -> None:
     )
     from sglang.srt.sampling.sampling_params import SamplingParams
 
-    from furiosa_opt_sglang.recurrent import Config
+    from furiosa_opt_sglang.decoder.cache import Config
 
     config = Config(hidden_size=8, num_hidden_layers=2)
     pool = HybridReqToTokenPool(
