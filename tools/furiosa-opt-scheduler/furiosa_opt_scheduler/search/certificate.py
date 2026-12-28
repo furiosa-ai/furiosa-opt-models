@@ -9,7 +9,7 @@ from pydantic import Field
 from ..cost.logical import Floor
 from ..ir.fusion import variants
 from ..ir.graph import Graph
-from ..ir.plan import Decided, Kind, Op, Plan, PlanError, Undecided
+from ..ir.plan import Decided, Kind, Plan, PlanError, Undecided
 from ..ir.schema import StrictModel
 from ..machine import Machine
 from .space.domain import Choice, Domain, Timing, ticks
@@ -17,6 +17,7 @@ from .space.fold import verify_shards
 from .space.legality import Limits
 from .space.tiles import Table
 from .space.topology import Region
+from .space.transitions import regions
 
 __all__ = ["PrunedCandidate", "Proof", "Certificate", "certify", "serial"]
 
@@ -88,16 +89,16 @@ class Certificate(StrictModel):
             if not fixed.loops or fixed.chips != logical.chips:
                 raise PlanError("invalid graph order")
             limits = Limits(Machine(chips=fixed.chips))
-            tensors = {t.id: t for t in fixed.tensors}
-            for loop in fixed.loops:
-                rows = tuple(o for o in fixed.ops if o.loop == loop.id)
-                verify_shards(source, fixed, loop)
+            for local in regions(fixed, logical, limits):
+                (loop,) = local.loops
+                rows = local.ops
+                verify_shards(source, local, loop)
                 if not loop.clock and (
                     loop.repeat > 1
                     or any(o.carry for o in rows)
                     and any(
                         (loop.tile[loop.axis] or 0) < t.axes.get(loop.axis, 0)
-                        for t in fixed.tensors
+                        for t in local.tensors
                     )
                 ):
                     raise PlanError("missing periodic schedule")
@@ -111,11 +112,10 @@ class Certificate(StrictModel):
                 ) not in region.tiles(source.extents, loop.shard):
                     raise PlanError("invalid fusion or tile")
 
-                def matches(
-                    stage: Plan[Undecided], actual: tuple[Op[Undecided], ...] = rows
-                ) -> bool:
-                    if len(stage.ops) != len(actual):
+                def matches(stage: Plan[Undecided], actual: Plan[Undecided] = local) -> bool:
+                    if len(stage.ops) != len(actual.ops):
                         return False
+                    tensors = {t.id: t for t in actual.tensors}
                     for t in stage.tensors:
                         value = tensors.get(t.id)
                         if (
@@ -136,7 +136,7 @@ class Certificate(StrictModel):
                             }
                         )
                         == s
-                        for o, s in zip(actual, stage.ops, strict=True)
+                        for o, s in zip(actual.ops, stage.ops, strict=True)
                     )
 
                 if not any(matches(stage) for stage in region.stages(loop)):

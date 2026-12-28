@@ -1,13 +1,35 @@
 from pathlib import Path
 
+import pytest
+
 from furiosa_opt_scheduler.ir.graph import Graph
+from furiosa_opt_scheduler.ir.plan import Partition, Plan, PlanError, Undecided
+from furiosa_opt_scheduler.ir.work import Link, LinkKind
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.optimization.csp.joint_modulo import Alternative, Joint, Task
 from furiosa_opt_scheduler.optimization.csp.launch import Launch
 from furiosa_opt_scheduler.search.space.legality import Limits
 from furiosa_opt_scheduler.search.space.projection import splits
 from furiosa_opt_scheduler.search.space.topology import Region
+from furiosa_opt_scheduler.search.space.transitions import Transition
 from furiosa_opt_scheduler.search.synthesis import cuts
+
+
+def test_exchange_payload() -> None:
+    limits = Limits(Machine(4))
+    graph = Graph.model_validate_json(Path(__file__).with_name("h3_block.json").read_bytes())
+    tensor = next(t for t in graph.bind({}).tensors if t.id == "query")
+    src, dst = (limits.partition(tensor.axes, Partition(chip={a: 4})) for a in ("Q", "Heads"))
+    assert src and dst
+    edge = Transition(tensor, src, dst)
+    block = edge.price(limits)
+    assert block
+    (link,) = block.rows[0].items
+    assert isinstance(link, Link) and link.kind == LinkKind.ALL_TO_ALL
+    assert link.bytes_count == tensor.volume * 3 // 16
+    plan = Plan[Undecided].model_validate_json(edge.plan(limits).model_dump_json())
+    with pytest.raises(PlanError):
+        edge.check(limits, plan.loops[0].model_copy(update={"repeat": 2}), plan.ops)
 
 
 def test_finite_launch() -> None:
