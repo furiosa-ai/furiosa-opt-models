@@ -18,7 +18,7 @@ use crate::models::decoder::{
     self, Decode,
     catalog::{self, Geometry, Head, KvHeads},
     form, qwen3,
-    serve::{Decoded, HiddenHbm, SCALE},
+    serve::{HiddenHbm, SCALE},
 };
 use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
 use crate::modules::feedforward::glu::Glu;
@@ -744,7 +744,7 @@ impl<C: Config<EPSILON>, const EPSILON: usize> Mode<Restored<C, EPSILON>> for Ma
     }
 }
 
-/// Runs a restored-NVFP4 causal LM through its [`Optimized`](crate::Optimized) dense layer stack.
+/// Runs a restored-NVFP4 causal LM through its dense layer stack.
 #[inline]
 pub fn forward_lm<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
     device: &mut Device,
@@ -759,15 +759,18 @@ pub fn forward_lm<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const 
         decoder::State<'s, C::Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     ),
 ) {
-    let (head, selected) = Decoded::<
+    let (head, selected) = decoder::serve::run_body::<
         C::Size,
         Stack<C, DEPTH, EPSILON>,
         form::Nvfp4BlockScaled<W4A16>,
-        super::layer::Layers<Restored<C, EPSILON>, DEPTH, EPSILON>,
         DEPTH,
         EPSILON,
-    >::new(&model.model)
-    .forward(device, (input, body));
+    >(
+        device,
+        &model.model,
+        (input, body),
+        super::layer::forward::<Restored<C, EPSILON>, DEPTH, EPSILON>,
+    );
     model.lm_head.read(device, &head, selected, tokens);
 }
 
@@ -784,12 +787,17 @@ pub fn run_layers<C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
     slots: &HbmTensor<i32, Chip, m![{ Symbol<<C::Size as Decode>::Reach> }]>,
     work: &decoder::serve::Work<C::Size>,
 ) -> HiddenHbm<C::Size> {
-    decoder::serve::run_layers::<
-        C::Size,
-        Stack<C, DEPTH, EPSILON>,
-        super::layer::Layers<Restored<C, EPSILON>, DEPTH, EPSILON>,
-        DEPTH,
-    >(device, stack, rows, input, rotation, blocks, slots, work)
+    decoder::serve::run_layers::<C::Size, Stack<C, DEPTH, EPSILON>, DEPTH>(
+        device,
+        stack,
+        rows,
+        input,
+        rotation,
+        blocks,
+        slots,
+        work,
+        super::layer::forward::<Restored<C, EPSILON>, DEPTH, EPSILON>,
+    )
 }
 
 #[inline]

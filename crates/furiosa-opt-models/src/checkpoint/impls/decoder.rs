@@ -5,10 +5,11 @@ use std::f32::consts::FRAC_PI_2;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
+use furiosa_opt_kernels::Optimized;
 use furiosa_opt_kernels::models::decoder::catalog::{Geometry, Model};
 use furiosa_opt_kernels::models::decoder::{
     ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, Over, ProjectedHeads, Scaled,
-    Scheduled, form, llama, qwen3,
+    form, llama, qwen3,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
@@ -100,15 +101,7 @@ parameters! {
 }
 
 parameters! {
-    Scheduled<Inner> { model: Inner = "" }
-}
-
-parameters! {
-    qwen3::fp8::ForCausalLM<Inner> { model: Inner = "" }
-}
-
-parameters! {
-    llama::fp8::ForCausalLM<Inner> { model: Inner = "" }
+    Optimized<Inner> { 0: Inner = "" }
 }
 
 // llama::nvfp4::Calibration & ForCausalLM

@@ -6,8 +6,8 @@
 
 use crate::Module;
 pub use crate::models::ScalarTensor;
-use crate::modules::gaussian::{self, Mode, Sample};
 pub use crate::modules::gaussian::Moments;
+use crate::modules::gaussian::{self, Mode, Sample};
 use crate::modules::{self, convolution, residual};
 use crate::modules::{attention::Full, language};
 use crate::ops::functional::attention;

@@ -860,7 +860,7 @@ where
 }
 
 /// The causal model over its size's own schedule is that model to a caller.
-impl<R: Root> Root for decoder::Scheduled<R>
+impl<R: Root> Root for furiosa_opt_kernels::Optimized<R>
 where
     Self: DeviceSend + Send + Sync,
     Slots<R::Size, decoder::Layer>: TryFrom<Vec<decoder::Layer>> + DeviceSend,

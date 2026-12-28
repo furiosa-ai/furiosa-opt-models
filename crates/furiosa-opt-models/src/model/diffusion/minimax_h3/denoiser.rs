@@ -9,7 +9,6 @@ use crate::Error;
 use crate::checkpoint::{borrow, download};
 use crate::model::{diffusion::Completion, forward};
 use crate::tensor::{Staged, alias};
-use furiosa_opt_kernels::Optimized;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{self as model, DEPTH, launch as kernel},
     embeddings::{Chips, Latent, Patch, Width},
@@ -176,23 +175,21 @@ impl<
         .map_err(Error::device("denoiser"))?;
         Loadable::<(
             &mut Device,
-            &Optimized<Enter>,
+            &Enter,
             (&Request, &PackedHbm, &EmbeddedTimeHbm),
         )>::load(forward, device)
         .map_err(Error::device("denoiser"))?;
         Loadable::<(
             &mut Device,
-            &Optimized<Probe<&BlockWeights>>,
+            &Probe<&BlockWeights>,
             (&Request, &HiddenHbm, &TimeHbm),
         )>::load(forward, device)
         .map_err(Error::device("denoiser"))?;
-        Loadable::<(
-            &mut Device,
-            &Optimized<&BlockWeights>,
-            (&Request, &HiddenHbm, &TimeHbm),
-        )>::load(forward, device)
+        Loadable::<(&mut Device, &BlockWeights, (&Request, &HiddenHbm, &TimeHbm))>::load(
+            forward, device,
+        )
         .map_err(Error::device("denoiser"))?;
-        Loadable::<(&mut Device, &Optimized<Leave>, (&Request, &HiddenHbm))>::load(forward, device)
+        Loadable::<(&mut Device, &Leave, (&Request, &HiddenHbm))>::load(forward, device)
             .map_err(Error::device("denoiser"))?;
         Loadable::<(
             &mut Device,
@@ -333,7 +330,7 @@ impl<
                 forward,
                 (
                     &mut *device,
-                    &Optimized(Enter),
+                    &Enter,
                     (&state.request.joint, &input, &embedded),
                 ),
             )
@@ -369,7 +366,7 @@ impl<
                 forward,
                 (
                     &mut *device,
-                    &Optimized(Probe(weights)),
+                    &Probe(weights),
                     (&state.request.joint, &input, &time),
                 ),
             )
@@ -405,22 +402,16 @@ impl<
                 if let Some(weights) = self.model.blocks.layers.get(at) {
                     let time: TimeHbm = alias(&time.active, ..)?;
                     let mut output = grouped(output)?;
-                    launch(
-                        forward,
-                        (&mut *device, &Optimized(weights), (request, &input, &time)),
-                    )
-                    .output(&mut output)
-                    .submit()
-                    .accepted()
+                    launch(forward, (&mut *device, weights, (request, &input, &time)))
+                        .output(&mut output)
+                        .submit()
+                        .accepted()
                 } else {
                     let mut output: PackedHbm = alias(output, ..)?;
-                    launch(
-                        forward,
-                        (&mut *device, &Optimized(Leave), (request, &input)),
-                    )
-                    .output(&mut output)
-                    .submit()
-                    .accepted()
+                    launch(forward, (&mut *device, &Leave, (request, &input)))
+                        .output(&mut output)
+                        .submit()
+                        .accepted()
                 }
                 .map(Completion::new)
                 .map_err(Error::device("denoiser"))?

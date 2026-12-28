@@ -210,7 +210,7 @@ pub trait Spec: Sized + 'static {
         RmsNorm<Head, EPSILON, Chip, ()>: for<'a> Module<(&'a T, &'a HeadGainDm<S>), Output = T>;
 }
 
-/// Runs a channel-scaled FP8 `ForCausalLM` through its [`Optimized`] layer stack and greedy head.
+/// Runs a channel-scaled FP8 `ForCausalLM` through its layer stack and greedy head.
 #[inline]
 pub fn forward_lm<'i, 'a, 's, 'b, C: Spec, const DEPTH: usize, const EPSILON: usize>(
     device: &mut Device,
@@ -221,14 +221,38 @@ pub fn forward_lm<'i, 'a, 's, 'b, C: Spec, const DEPTH: usize, const EPSILON: us
     ),
 ) {
     let (body, tokens) = state;
-    let (head, selected) = decoder::serve::Decoded::<
-        C::Size,
-        Stack<C, DEPTH, EPSILON>,
-        C::Form,
-        layer::Layers<C, DEPTH, EPSILON>,
-        DEPTH,
-        EPSILON,
-    >::new(&model.model)
-    .forward(device, (input, body));
+    let (head, selected) =
+        decoder::serve::run_body::<C::Size, Stack<C, DEPTH, EPSILON>, C::Form, DEPTH, EPSILON>(
+            device,
+            &model.model,
+            (input, body),
+            layer::forward::<C, DEPTH, EPSILON>,
+        );
     model.lm_head.read(device, &head, selected, tokens);
+}
+
+/// Runs a channel-scaled FP8 layer stack alone over the live `rows` of `input`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn run_layers<C: Spec, const DEPTH: usize, const EPSILON: usize>(
+    device: &mut Device,
+    stack: &Stack<C, DEPTH, EPSILON>,
+    rows: &crate::tensor::scalar::Value,
+    input: &decoder::serve::HiddenHbm<C::Size>,
+    rotation: &crate::ops::functional::rotary::Rotation<Head, Chip, Capacity>,
+    blocks: &mut crate::tensor::cache::Blocks<KvHeads, Head>,
+    slots: &HbmTensor<i32, Chip, m![Reach]>,
+    work: &decoder::serve::Work<C::Size>,
+) -> decoder::serve::HiddenHbm<C::Size> {
+    decoder::serve::run_layers::<C::Size, Stack<C, DEPTH, EPSILON>, DEPTH>(
+        device,
+        stack,
+        rows,
+        input,
+        rotation,
+        blocks,
+        slots,
+        work,
+        layer::forward::<C, DEPTH, EPSILON>,
+    )
 }

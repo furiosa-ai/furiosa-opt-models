@@ -18,7 +18,7 @@ use crate::models::decoder::{
     catalog::{Geometry, Head, KvHeads},
     form::Affine,
     qwen3,
-    serve::{Decoded, HiddenHbm},
+    serve::HiddenHbm,
 };
 use crate::ops::functional::activation::swiglu::Down as SwiGluDown;
 use crate::ops::functional::normalization::RmsNorm;
@@ -438,7 +438,7 @@ impl<'i, 'a, 's, 'b, 't, S, Root, Output, const DEPTH: usize, const N: usize>
     Module<(
         &'i mut decoder::Input<'a, S>,
         Adapted<'s, 'b, 't, S, DEPTH, N, Output>,
-    )> for decoder::Scheduled<Root>
+    )> for crate::Optimized<Root>
 where
     S: Geometry + Decode + 'static,
     Root: Module<
@@ -460,11 +460,11 @@ where
             Adapted<'s, 'b, 't, S, DEPTH, N, Output>,
         ),
     ) {
-        self.model.forward(device, args);
+        self.0.forward(device, args);
     }
 }
 
-/// Runs a BF16 catalog causal LM through its [`Optimized`](crate::Optimized) dense layer stack.
+/// Runs a BF16 catalog causal LM through its dense layer stack.
 #[inline]
 pub fn forward_lm<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
     device: &mut Device,
@@ -488,19 +488,22 @@ pub fn forward_lm<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const 
         >,
     qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>: 'static,
 {
-    let (head, selected) = Decoded::<
+    let (head, selected) = decoder::serve::run_body::<
         C::Size,
         qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
         Affine,
-        super::layer::Layers<Plain<C, EPSILON>, DEPTH, EPSILON>,
         DEPTH,
         EPSILON,
-    >::new(&model.model)
-    .forward(device, (input, body));
+    >(
+        device,
+        &model.model,
+        (input, body),
+        super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>,
+    );
     model.lm_head.read(device, &head, selected, tokens);
 }
 
-/// Runs a BF16 catalog base model through its [`Optimized`](crate::Optimized) dense layer stack.
+/// Runs a BF16 catalog base model through its dense layer stack.
 #[inline]
 pub fn forward_base<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
     device: &mut Device,
@@ -529,19 +532,22 @@ pub fn forward_base<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, cons
         >,
     qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>: 'static,
 {
-    let (head, selected) = Decoded::<
+    let (head, selected) = decoder::serve::run_body::<
         C::Size,
         qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
         Affine,
-        super::layer::Layers<Plain<C, EPSILON>, DEPTH, EPSILON>,
         DEPTH,
         EPSILON,
-    >::new(base)
-    .forward(device, (input, body));
+    >(
+        device,
+        base,
+        (input, body),
+        super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>,
+    );
     selected.hidden(device, &head, rows);
 }
 
-/// Runs a BF16 catalog sequence classifier through its [`Optimized`](crate::Optimized) dense layer stack.
+/// Runs a BF16 catalog sequence classifier through its dense layer stack.
 #[inline]
 pub fn forward_classifier<
     'i,
@@ -578,15 +584,18 @@ pub fn forward_classifier<
         >,
     qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>: 'static,
 {
-    let (head, selected) = Decoded::<
+    let (head, selected) = decoder::serve::run_body::<
         C::Size,
         qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
         Affine,
-        super::layer::Layers<Plain<C, EPSILON>, DEPTH, EPSILON>,
         DEPTH,
         EPSILON,
-    >::new(&classifier.model)
-    .forward(device, (input, body));
+    >(
+        device,
+        &classifier.model,
+        (input, body),
+        super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>,
+    );
     classifier.score.read(device, &head, selected, scores);
 }
 
@@ -609,7 +618,16 @@ where
     decoder::serve::run_layers::<
         C::Size,
         qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
-        super::layer::Layers<Plain<C, EPSILON>, DEPTH, EPSILON>,
         DEPTH,
-    >(device, stack, rows, input, rotation, blocks, slots, work)
+    >(
+        device,
+        stack,
+        rows,
+        input,
+        rotation,
+        blocks,
+        slots,
+        work,
+        super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>,
+    )
 }

@@ -110,13 +110,6 @@ pub type Base<S, P, X = Hbm> = Over<S, CatalogBody<S, P, bf16, X>, P, X>;
 /// The catalog's causal model of size `S` in form `P`: the base model and the greedy head.
 pub type Model<S, P, X = Hbm> = ForCausalLM<S, Base<S, P, X>, LmHead<S, X>, P>;
 
-/// The catalog's causal model whose launches without adapters run over the schedule its size
-/// compiles for the projections' form, and those with adapters over the family's loop.
-#[derive(DeviceSend)]
-pub struct Scheduled<Model> {
-    pub model: Model,
-}
-
 /// The catalog's sequence classifier of size `S` in form `P`: the base model and its score head.
 pub type Classifier<S, P, X = Hbm> =
     ForSequenceClassification<S, Base<S, P, X>, language::Classifier<Hidden<S>, X>, P>;

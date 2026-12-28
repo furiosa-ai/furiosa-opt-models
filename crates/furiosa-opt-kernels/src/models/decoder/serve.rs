@@ -5,6 +5,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+use crate::Module;
 use crate::models::decoder::{
     self, Decode,
     catalog::{Geometry, Head, KvHeads},
@@ -26,7 +27,6 @@ use crate::tensor::{
     parallel::Chip,
     scalar::Value,
 };
-use crate::{Module, Optimized};
 
 pub type Hidden<S> = <S as Geometry>::Hidden;
 pub type Intermediate<S> = <S as Geometry>::Intermediate;
@@ -114,106 +114,72 @@ pub(crate) type DecoderBody<S, Stack, const EPSILON: usize> = Normalized<
     Backbone<Embed<S>, crate::modules::generic::Layers<Stack>>,
     Norm<Hidden<S>, EPSILON>,
 >;
-/// A launch's rows out of the last layer and its norm, over the base model `Base`, and the ones of
-/// them its head reads.
-pub struct Decoded<
-    'm,
-    S: Geometry + Decode + 'static,
-    Stack,
-    Form,
-    Run,
-    const DEPTH: usize,
-    const EPSILON: usize,
->(
-    pub &'m decoder::Over<S, DecoderBody<S, Stack, EPSILON>, Form, Hbm>,
-    PhantomData<fn() -> Run>,
-);
-
-impl<'m, S: Geometry + Decode + 'static, Stack, Form, Run, const DEPTH: usize, const EPSILON: usize>
-    Decoded<'m, S, Stack, Form, Run, DEPTH, EPSILON>
-{
-    #[inline]
-    pub const fn new(
-        base: &'m decoder::Over<S, DecoderBody<S, Stack, EPSILON>, Form, Hbm>,
-    ) -> Self {
-        Self(base, PhantomData)
-    }
-}
-
-impl<'i, 'a, 's, 'b, S, Stack, Form, Run, const DEPTH: usize, const EPSILON: usize>
-    Module<(
+/// Runs embedding, the layer stack, and the final norm over the base model, returning the
+/// normalized rows and the selected row mask for the head.
+#[inline]
+pub(crate) fn run_body<'i, 'a, 's, 'b, S, Stack, Form, const DEPTH: usize, const EPSILON: usize>(
+    device: &mut Device,
+    base: &decoder::Over<S, DecoderBody<S, Stack, EPSILON>, Form, Hbm>,
+    (input, state): (
         &'i mut decoder::Input<'a, S>,
         decoder::Body<'s, S, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
-    )> for Decoded<'_, S, Stack, Form, Run, DEPTH, EPSILON>
+    ),
+    run_stack: impl FnOnce(&mut Device, &Stack, HiddenHbm<S>, Launch<'_, S>) -> HiddenHbm<S>,
+) -> (
+    HbmTensor<bf16, Chip, Blocked<Hidden<S>, Capacity<S>>>,
+    &'a Selected<Capacity<S>>,
+)
 where
     S: Geometry + Decode + 'static,
-    Run: Default,
-    for<'l> Optimized<Run>: Module<(&'l Stack, HiddenHbm<S>, Launch<'l, S>), Output = HiddenHbm<S>>,
 {
-    type Output = (
-        HbmTensor<bf16, Chip, Blocked<Hidden<S>, Capacity<S>>>,
-        &'a Selected<Capacity<S>>,
+    let ((embedded, (blocks, _slots)), ()) = state;
+    let live = Live::<(), Capacity<S>>::read(&input.count);
+    let (
+        crate::modules::attention::Context {
+            positions: group_rot,
+            write: slots,
+            read: work_ctx,
+        },
+        selected,
+    ) = base
+        .rotary_emb
+        .forward(&mut *device, (live, &mut input.cache));
+    let (rot_low, rot_high) = split_rotary::<S>(&mut *device, &group_rot.frequency, live);
+    let Normalized {
+        body: Backbone { embedding, body },
+        norm,
+    } = &base.body;
+    embedding.0.forward(
+        &mut *device,
+        embedding::Launch {
+            ids: &input.tokens,
+            count: live,
+            output: embedded,
+        },
     );
-
-    #[inline]
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, state): (
-            &'i mut decoder::Input<'a, S>,
-            decoder::Body<'s, S, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
-        ),
-    ) -> Self::Output {
-        let ((embedded, (blocks, _slots)), ()) = state;
-        let live = Live::<(), Capacity<S>>::read(&input.count);
-        let (
-            crate::modules::attention::Context {
-                positions: group_rot,
-                write: slots,
-                read: work_ctx,
-            },
-            selected,
-        ) = self
-            .0
-            .rotary_emb
-            .forward(&mut *device, (live, &mut input.cache));
-        let (rot_low, rot_high) = split_rotary::<S>(&mut *device, &group_rot.frequency, live);
-        let Normalized {
-            body: Backbone { embedding, body },
-            norm,
-        } = &self.0.body;
-        embedding.0.forward(
-            &mut *device,
-            embedding::Launch {
-                ids: &input.tokens,
-                count: live,
-                output: embedded,
-            },
-        );
-        let hidden = blocked_to_rows::<S>(&mut *device, embedded, live);
-        let stride = blocks.tokens.len() / DEPTH;
-        let cache = paged::Cache {
-            blocks: &mut **blocks,
-            slots,
-            rows: live,
-            stride,
-        };
-        let launch = Launch {
-            rows: live.rows(),
-            rotation: (&rot_low, &rot_high),
-            cache,
-            work: &work_ctx,
-        };
-        let out = Optimized(Run::default()).forward(&mut *device, (&body.layers, hidden, launch));
-        let head = normalize_to_blocked::<S, EPSILON>(&mut *device, norm, &out, live);
-        (head, selected)
-    }
+    let hidden = blocked_to_rows::<S>(&mut *device, embedded, live);
+    let stride = blocks.tokens.len() / DEPTH;
+    let cache = paged::Cache {
+        blocks: &mut **blocks,
+        slots,
+        rows: live,
+        stride,
+    };
+    let launch = Launch {
+        rows: live.rows(),
+        rotation: (&rot_low, &rot_high),
+        cache,
+        work: &work_ctx,
+    };
+    let out = run_stack(&mut *device, &body.layers, hidden, launch);
+    let head = normalize_to_blocked::<S, EPSILON>(&mut *device, norm, &out, live);
+    (head, selected)
 }
 
 /// Runs a layer stack alone over the live `rows` of `input`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub fn run_layers<S, Stack, Run, const DEPTH: usize>(
+pub(crate) fn run_layers<S, Stack, const DEPTH: usize>(
     device: &mut Device,
     stack: &Stack,
     rows: &Value,
@@ -222,11 +188,10 @@ pub fn run_layers<S, Stack, Run, const DEPTH: usize>(
     blocks: &mut Blocks<KvHeads, Head>,
     slots: &HbmTensor<i32, Chip, m![{ Symbol<Reach<S>> }]>,
     work: &Work<S>,
+    run_stack: impl FnOnce(&mut Device, &Stack, HiddenHbm<S>, Launch<'_, S>) -> HiddenHbm<S>,
 ) -> HiddenHbm<S>
 where
     S: Geometry + Decode + 'static,
-    Run: Default,
-    for<'l> Optimized<Run>: Module<(&'l Stack, HiddenHbm<S>, Launch<'l, S>), Output = HiddenHbm<S>>,
 {
     let live = Live::<(), Capacity<S>>::read(rows);
     let work = work.read::<Capacity<S>>();
@@ -244,7 +209,7 @@ where
         },
         work: &work,
     };
-    Optimized(Run::default()).forward(device, (stack, hidden, launch))
+    run_stack(device, stack, hidden, launch)
 }
 #[inline]
 fn split_rotary<S: Geometry + Decode + 'static>(

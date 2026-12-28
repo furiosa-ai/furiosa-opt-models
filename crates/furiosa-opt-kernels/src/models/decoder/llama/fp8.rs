@@ -8,7 +8,6 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Module;
 use crate::models::decoder::channel_fp8::{self, HeadGainDm};
 pub use crate::models::decoder::channel_fp8::{
     Capacity, ClDown, ClO, ClQ, Groups, Hidden, KvCodes, KvS, KvWeight, OCodes, OE, OS, OWeight,
@@ -28,6 +27,7 @@ use crate::tensor::{
     memory::{Hbm, Layered, Memory},
     parallel::Chip,
 };
+use crate::{Module, Optimized};
 pub use serve::layers;
 
 pub type Size = super::Size31<"FP8">;
@@ -127,10 +127,8 @@ pub type Body<X = Hbm> = channel_fp8::Body<Spec, DEPTH, EPSILON, X>;
 pub type Base = channel_fp8::Base<Spec, DEPTH, EPSILON>;
 
 /// The model's Hugging Face causal LM, its projections E4M3 codes under one scale an output row.
-#[derive(DeviceSend)]
-pub struct ForCausalLM<Model = decoder::ForCausalLM<Size, Base, LmHead<Size, Hbm>, TokenScaled>> {
-    pub model: Model,
-}
+pub type ForCausalLM<Model = decoder::ForCausalLM<Size, Base, LmHead<Size, Hbm>, TokenScaled>> =
+    Optimized<Model>;
 
 impl<'i, 'a, 's, 'b>
     Module<(
@@ -149,16 +147,15 @@ impl<'i, 'a, 's, 'b>
             decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
-        channel_fp8::forward_lm::<Spec, DEPTH, EPSILON>(device, &self.model, args);
+        channel_fp8::forward_lm::<Spec, DEPTH, EPSILON>(device, &self.0, args);
     }
 }
 
 pub mod serve {
-    use super::{Capacity, DEPTH, EPSILON, HiddenHbm, Reach, Size, Spec, Stack, Work};
+    use super::{Capacity, DEPTH, EPSILON, HiddenHbm, Reach, Spec, Stack, Work};
     use crate::models::decoder::{
         catalog::{Head, KvHeads},
-        channel_fp8::layer::Layers,
-        serve as driver,
+        channel_fp8,
     };
     use crate::ops::functional::rotary::Rotation;
     use crate::tensor::{cache::Blocks, parallel::Chip, scalar::Value};
@@ -177,7 +174,7 @@ pub mod serve {
         slots: &HbmTensor<i32, Chip, m![Reach]>,
         work: &Work,
     ) -> HiddenHbm {
-        driver::run_layers::<Size, Stack<DEPTH>, Layers<Spec, DEPTH, EPSILON>, DEPTH>(
+        channel_fp8::run_layers::<Spec, DEPTH, EPSILON>(
             device, stack, rows, input, rotation, blocks, slots, work,
         )
     }

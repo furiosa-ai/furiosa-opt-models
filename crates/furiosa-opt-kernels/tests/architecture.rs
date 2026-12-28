@@ -266,3 +266,26 @@ fn no_file_names_a_customer_model() {
         .collect();
     assert!(named.is_empty(), "{named:#?}");
 }
+
+#[test]
+fn optimized_wraps_only_models() {
+    let forbidden = ["Enter", "Leave", "Probe", "Layers", "BlockWeights"];
+    let bad: Vec<_> = sources("src")
+        .into_iter()
+        .flat_map(|(path, text)| {
+            let clean = code(&text);
+            let mut hits = Vec::new();
+            for (at, _) in clean
+                .match_indices("for Optimized<")
+                .chain(clean.match_indices("for crate::Optimized<"))
+            {
+                let head = &clean[at..(at + 80).min(clean.len())];
+                if let Some(name) = forbidden.iter().find(|name| head.contains(*name)) {
+                    hits.push(format!("{path}: wraps {name}"));
+                }
+            }
+            hits
+        })
+        .collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+}

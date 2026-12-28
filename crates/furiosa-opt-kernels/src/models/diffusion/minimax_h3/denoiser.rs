@@ -5,11 +5,16 @@
 //! metadata, refined text and scratch remain outside this tree. The parent pipeline supplies
 //! the transformer's physical checkpoint prefix; this owner consumes its whole weight subtree.
 
-use super::{embeddings, joint::BlockWeights, transformer};
+use super::{
+    embeddings,
+    joint::{self, BlockWeights, Enter, Leave},
+    transformer,
+};
 use crate::modules::diffusion::PairedHead;
 use crate::modules::generic::{Layers, Named, Rolled};
 use crate::tensor::memory::Hbm;
-use furiosa_opt_std::prelude::DeviceSend;
+use crate::{Module, Optimized};
+use furiosa_opt_std::prelude::{Device, DeviceSend, Topology};
 
 pub mod cache;
 pub mod launch;
@@ -81,3 +86,23 @@ pub struct Model<Embeddings, Refiner, Blocks, Heads> {
 }
 
 pub const DEPTH: usize = 50;
+
+impl Module<(&joint::Request, &joint::PackedHbm, &joint::EmbeddedTimeHbm)>
+    for Optimized<&Denoiser<Hbm>>
+{
+    type Output = joint::PackedHbm;
+
+    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (request, input, time): (&joint::Request, &joint::PackedHbm, &joint::EmbeddedTimeHbm),
+    ) -> joint::PackedHbm {
+        let (mut hidden, table) = Enter.forward(device, (request, input, time));
+        for block in &self.0.blocks.layers {
+            hidden = block.forward(device, (request, &hidden, &table));
+        }
+        Leave.forward(device, (request, &hidden))
+    }
+}

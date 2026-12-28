@@ -41,8 +41,8 @@ use std::fmt::{self, Debug};
 use std::marker::PhantomData;
 #[doc(hidden)]
 pub use step::{
-    Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Scheduled, Selection,
-    Selections, Stack, State, Terms, Waves, Work, adapted,
+    Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Selection, Selections,
+    Stack, State, Terms, Waves, Work, adapted,
 };
 pub use step::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
 

@@ -6,7 +6,6 @@
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Module;
 use crate::models::decoder::{
     self,
     catalog::{self, Geometry},
@@ -17,6 +16,7 @@ use crate::tensor::{
     memory::{Hbm, Memory},
     quant::nvfp4::W4A16,
 };
+use crate::{Module, Optimized};
 
 pub type Size = super::Size31<"NVFP4">;
 pub type Hidden = <Size as Geometry>::Hidden;
@@ -91,6 +91,35 @@ impl<'i, 'a, 's, 'b>
     Module<(
         &'i mut decoder::Input<'a, Size>,
         decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+    )>
+    for Optimized<
+        &catalog::ForCausalLM<
+            Size,
+            decoder::Over<Size, Body<Hbm>, form::Nvfp4BlockScaled<W4A16>, Hbm>,
+            qwen3::LmHead<Size, Hbm>,
+            form::Nvfp4BlockScaled<W4A16>,
+        >,
+    >
+{
+    type Output = ();
+
+    #[inline]
+    fn forward(
+        &self,
+        device: &mut Device,
+        args: (
+            &'i mut decoder::Input<'a, Size>,
+            decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+        ),
+    ) {
+        restored::forward_lm::<Spec, DEPTH, EPSILON>(device, self.0, args);
+    }
+}
+
+impl<'i, 'a, 's, 'b>
+    Module<(
+        &'i mut decoder::Input<'a, Size>,
+        decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for ForCausalLM
 {
     type Output = ();
@@ -104,7 +133,7 @@ impl<'i, 'a, 's, 'b>
             decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
-        restored::forward_lm::<Spec, DEPTH, EPSILON>(device, &self.model, args);
+        Optimized(&self.model).forward(device, args);
     }
 }
 

@@ -10,12 +10,11 @@ use crate::checkpoint::config::{
 use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
+use furiosa_opt_kernels::Optimized;
 use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::decoder::llama::dense::{llama3_8b, mistral_7b};
 use furiosa_opt_kernels::models::decoder::qwen3::dense;
-use furiosa_opt_kernels::models::decoder::{
-    Base, Classifier, Model, Scheduled, Tiling, form, llama, qwen3,
-};
+use furiosa_opt_kernels::models::decoder::{Base, Classifier, Model, Tiling, form, llama, qwen3};
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 
@@ -85,19 +84,19 @@ pub(super) const QWEN3_BASE: &[Implementation] = &[
 ];
 
 pub(super) const QWEN3_CLASSIFIER: &[Implementation] = &[
-    Implementation::of::<Scheduled<Classifier<qwen3::Size<"0.6B">, form::Affine>>>(
+    Implementation::of::<Optimized<Classifier<qwen3::Size<"0.6B">, form::Affine>>>(
         <qwen3::Size<"0.6B">>::SIZE,
         root::<qwen3::Size<"0.6B">, form::Affine>,
     ),
-    Implementation::of::<Scheduled<Classifier<qwen3::Size<"1.7B">, form::Affine>>>(
+    Implementation::of::<Optimized<Classifier<qwen3::Size<"1.7B">, form::Affine>>>(
         <qwen3::Size<"1.7B">>::SIZE,
         root::<qwen3::Size<"1.7B">, form::Affine>,
     ),
-    Implementation::of::<Scheduled<Classifier<qwen3::Size<"4B">, form::Affine>>>(
+    Implementation::of::<Optimized<Classifier<qwen3::Size<"4B">, form::Affine>>>(
         <qwen3::Size<"4B">>::SIZE,
         root::<qwen3::Size<"4B">, form::Affine>,
     ),
-    Implementation::of::<Scheduled<Classifier<qwen3::Size<"8B">, form::Affine>>>(
+    Implementation::of::<Optimized<Classifier<qwen3::Size<"8B">, form::Affine>>>(
         <qwen3::Size<"8B">>::SIZE,
         root::<qwen3::Size<"8B">, form::Affine>,
     ),
@@ -155,10 +154,10 @@ impl Implementation {
         D::In<Lazy>: Load,
         D::In<Delta>: Load,
         D::In<Staged>: Send + Sync + 'static,
-        Scheduled<D>: Transfer<In<Hbm> = Scheduled<D>> + Root,
-        <Scheduled<D> as Transfer>::In<Lazy>: Load,
-        <Scheduled<D> as Transfer>::In<Delta>: Load,
-        <Scheduled<D> as Transfer>::In<Staged>: Send + Sync + 'static,
+        Optimized<D>: Transfer<In<Hbm> = Optimized<D>> + Root,
+        <Optimized<D> as Transfer>::In<Lazy>: Load,
+        <Optimized<D> as Transfer>::In<Delta>: Load,
+        <Optimized<D> as Transfer>::In<Staged>: Send + Sync + 'static,
     {
         Self {
             size,
@@ -169,7 +168,7 @@ impl Implementation {
                 serve: |tiling, adapters, checkpoint, scope, quantization| match adapters {
                     true => decoder::serve::<D>(tiling, checkpoint, scope, quantization),
                     false => {
-                        decoder::serve::<Scheduled<D>>(tiling, checkpoint, scope, quantization)
+                        decoder::serve::<Optimized<D>>(tiling, checkpoint, scope, quantization)
                     }
                 },
             },

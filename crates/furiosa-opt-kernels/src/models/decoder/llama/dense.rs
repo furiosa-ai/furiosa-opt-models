@@ -39,7 +39,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
     Module<(
         &'i mut decoder::Input<'a, super::Size<N>>,
         decoder::State<'s, super::Size<N>, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
-    )> for decoder::Scheduled<decoder::Model<super::Size<N>, Affine>>
+    )> for crate::Optimized<decoder::Model<super::Size<N>, Affine>>
 where
     super::Size<N>: LlamaConfig<DEPTH>,
     SwiGluDown<<super::Size<N> as Geometry>::Intermediate>: AxisName,
@@ -67,9 +67,7 @@ where
         ),
     ) {
         affine::forward_lm::<<super::Size<N> as LlamaConfig<DEPTH>>::Spec, DEPTH, EPSILON>(
-            device,
-            &self.model,
-            args,
+            device, &self.0, args,
         );
     }
 }
@@ -83,7 +81,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
             decoder::Stack<'b, [decoder::Layer; DEPTH]>,
             decoder::Values<super::Size<N>>,
         >,
-    )> for decoder::Scheduled<decoder::Base<super::Size<N>, Affine>>
+    )> for crate::Optimized<decoder::Base<super::Size<N>, Affine>>
 where
     super::Size<N>: LlamaConfig<DEPTH>,
     SwiGluDown<<super::Size<N> as Geometry>::Intermediate>: AxisName,
@@ -116,9 +114,7 @@ where
         ),
     ) {
         affine::forward_base::<<super::Size<N> as LlamaConfig<DEPTH>>::Spec, DEPTH, EPSILON>(
-            device,
-            &self.model,
-            args,
+            device, &self.0, args,
         );
     }
 }
@@ -132,7 +128,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
             decoder::Stack<'b, [decoder::Layer; DEPTH]>,
             decoder::Scores<super::Size<N>>,
         >,
-    )> for decoder::Scheduled<decoder::Classifier<super::Size<N>, Affine>>
+    )> for crate::Optimized<decoder::Classifier<super::Size<N>, Affine>>
 where
     super::Size<N>: LlamaConfig<DEPTH>,
     SwiGluDown<<super::Size<N> as Geometry>::Intermediate>: AxisName,
@@ -165,9 +161,7 @@ where
         ),
     ) {
         affine::forward_classifier::<<super::Size<N> as LlamaConfig<DEPTH>>::Spec, DEPTH, EPSILON>(
-            device,
-            &self.model,
-            args,
+            device, &self.0, args,
         );
     }
 }
@@ -182,7 +176,7 @@ pub mod llama3_8b {
     use furiosa_opt_std::prelude::*;
 
     pub type Size = super::super::Size<"8B">;
-    pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
+    pub type ForCausalLM = crate::Optimized<decoder::Model<Size, Affine>>;
     pub const DEPTH: usize = <Size as Geometry>::LAYERS;
 
     axes![
@@ -311,7 +305,7 @@ pub mod mistral_7b {
     use furiosa_opt_std::prelude::*;
 
     pub type Size = super::super::Size<"Mistral-7B">;
-    pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
+    pub type ForCausalLM = crate::Optimized<decoder::Model<Size, Affine>>;
     pub const DEPTH: usize = <Size as Geometry>::LAYERS;
 
     axes![

@@ -13,6 +13,7 @@
 
 use furiosa_opt_std::prelude::*;
 
+use crate::Module;
 use crate::models::diffusion::minimax_h3::embeddings;
 use crate::ops::functional::activation::Silu;
 use crate::ops::functional::activation::elementwise::Zero;
@@ -25,7 +26,6 @@ use crate::ops::primitives::{
 };
 use crate::tensor::mapping::name_copies;
 use crate::tensor::memory::{self, Memory};
-use crate::{Module, Optimized};
 use mapping::*;
 pub use mapping::{
     Chip, EmbeddedTime as EmbeddedTimeHbm, Hidden as HiddenHbm, Packed as PackedHbm, PackedCap,
@@ -93,7 +93,7 @@ pub struct Leave;
 #[derive(Clone, Copy, Debug, DeviceSend)]
 pub struct Probe<Weights>(pub Weights);
 
-impl Module<(&Request, &Hidden, &TimeTable)> for Optimized<&BlockWeights> {
+impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
     type Output = Hidden;
 
     const TOPOLOGY: Topology = TOPOLOGY;
@@ -103,7 +103,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for Optimized<&BlockWeights> {
         device: &mut Device,
         (request, input, time): (&Request, &Hidden, &TimeTable),
     ) -> Hidden {
-        let weights = self.0;
+        let weights = self;
         let live_joined_rows = request.joined_rows.extent::<m![JoinedCap]>();
         let row_tiles = request
             .local_rows
@@ -1914,7 +1914,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for Optimized<&BlockWeights> {
     }
 }
 
-impl Module<(&Request, &Packed, &EmbeddedTime)> for Optimized<Enter> {
+impl Module<(&Request, &Packed, &EmbeddedTime)> for Enter {
     type Output = (Hidden, TimeTable);
 
     const TOPOLOGY: Topology = TOPOLOGY;
@@ -1973,7 +1973,7 @@ impl Module<(&Request, &Packed, &EmbeddedTime)> for Optimized<Enter> {
     }
 }
 
-impl Module<(&Request, &Hidden)> for Optimized<Leave> {
+impl Module<(&Request, &Hidden)> for Leave {
     type Output = Packed;
 
     const TOPOLOGY: Topology = TOPOLOGY;
@@ -2000,7 +2000,7 @@ impl Module<(&Request, &Hidden)> for Optimized<Leave> {
     }
 }
 
-impl Module<(&Request, &Hidden, &TimeTable)> for Optimized<Probe<&BlockWeights>> {
+impl Module<(&Request, &Hidden, &TimeTable)> for Probe<&BlockWeights> {
     type Output = Packed;
 
     const TOPOLOGY: Topology = TOPOLOGY;
@@ -2010,7 +2010,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for Optimized<Probe<&BlockWeights>>
         device: &mut Device,
         (request, input, time): (&Request, &Hidden, &TimeTable),
     ) -> Packed {
-        let Probe(weights) = self.0;
+        let Probe(weights) = *self;
         let row_tiles = request
             .local_rows
             .extent::<m![LocalCap]>()

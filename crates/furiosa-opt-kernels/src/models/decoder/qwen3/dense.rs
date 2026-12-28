@@ -27,7 +27,7 @@ use crate::tensor::{
     memory::{Hbm, Layered},
     parallel::Chip,
 };
-use crate::{Module, modules::generic::Named};
+use crate::{Module, Optimized, modules::generic::Named};
 
 /// Maps a Qwen3 size marker onto its BF16 tiling [`affine::Config`].
 trait QwenConfig<const DEPTH: usize>:
@@ -40,7 +40,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
     Module<(
         &'i mut decoder::Input<'a, qwen3::Size<N>>,
         decoder::State<'s, qwen3::Size<N>, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
-    )> for decoder::Scheduled<decoder::Model<qwen3::Size<N>, Affine>>
+    )> for crate::Optimized<decoder::Model<qwen3::Size<N>, Affine>>
 where
     qwen3::Size<N>: QwenConfig<DEPTH>,
     SwiGluDown<<qwen3::Size<N> as Geometry>::Intermediate>: AxisName,
@@ -68,9 +68,7 @@ where
         ),
     ) {
         affine::forward_lm::<<qwen3::Size<N> as QwenConfig<DEPTH>>::Spec, DEPTH, EPSILON>(
-            device,
-            &self.model,
-            args,
+            device, &self.0, args,
         );
     }
 }
@@ -84,7 +82,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
             decoder::Stack<'b, [decoder::Layer; DEPTH]>,
             decoder::Values<qwen3::Size<N>>,
         >,
-    )> for decoder::Scheduled<decoder::Base<qwen3::Size<N>, Affine>>
+    )> for crate::Optimized<decoder::Base<qwen3::Size<N>, Affine>>
 where
     qwen3::Size<N>: QwenConfig<DEPTH>,
     SwiGluDown<<qwen3::Size<N> as Geometry>::Intermediate>: AxisName,
@@ -117,9 +115,7 @@ where
         ),
     ) {
         affine::forward_base::<<qwen3::Size<N> as QwenConfig<DEPTH>>::Spec, DEPTH, EPSILON>(
-            device,
-            &self.model,
-            args,
+            device, &self.0, args,
         );
     }
 }
@@ -133,7 +129,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
             decoder::Stack<'b, [decoder::Layer; DEPTH]>,
             decoder::Scores<qwen3::Size<N>>,
         >,
-    )> for decoder::Scheduled<decoder::Classifier<qwen3::Size<N>, Affine>>
+    )> for crate::Optimized<decoder::Classifier<qwen3::Size<N>, Affine>>
 where
     qwen3::Size<N>: QwenConfig<DEPTH>,
     SwiGluDown<<qwen3::Size<N> as Geometry>::Intermediate>: AxisName,
@@ -166,9 +162,7 @@ where
         ),
     ) {
         affine::forward_classifier::<<qwen3::Size<N> as QwenConfig<DEPTH>>::Spec, DEPTH, EPSILON>(
-            device,
-            &self.model,
-            args,
+            device, &self.0, args,
         );
     }
 }
@@ -186,7 +180,7 @@ pub mod b0_6 {
     use furiosa_opt_std::prelude::*;
 
     pub type Size = super::super::Size<"0.6B">;
-    pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
+    pub type ForCausalLM = crate::Optimized<decoder::Model<Size, Affine>>;
     pub const DEPTH: usize = <Size as Geometry>::LAYERS;
 
     axes![
@@ -322,7 +316,7 @@ pub mod b1_7 {
     use furiosa_opt_std::prelude::*;
 
     pub type Size = super::super::Size<"1.7B">;
-    pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
+    pub type ForCausalLM = crate::Optimized<decoder::Model<Size, Affine>>;
     pub const DEPTH: usize = <Size as Geometry>::LAYERS;
 
     axes![
@@ -458,7 +452,7 @@ pub mod b4 {
     use furiosa_opt_std::prelude::*;
 
     pub type Size = super::super::Size<"4B">;
-    pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
+    pub type ForCausalLM = crate::Optimized<decoder::Model<Size, Affine>>;
     pub const DEPTH: usize = <Size as Geometry>::LAYERS;
 
     axes![
@@ -594,7 +588,7 @@ pub mod b8 {
     use furiosa_opt_std::prelude::*;
 
     pub type Size = super::super::Size<"8B">;
-    pub type ForCausalLM = decoder::Scheduled<decoder::Model<Size, Affine>>;
+    pub type ForCausalLM = crate::Optimized<decoder::Model<Size, Affine>>;
     pub const DEPTH: usize = <Size as Geometry>::LAYERS;
 
     axes![
