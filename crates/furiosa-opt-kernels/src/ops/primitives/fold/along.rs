@@ -955,14 +955,12 @@ impl<const BY: Monoid, Dst: Destination, O: Order, Kept> Fold<BY, Dst, Slices<O,
     pub const fn new<Unit: TensorUnit>(unit: Unit) -> Fold<BY, Dst, Slices<O, Kept>, Unit> {
         Fold(unit, (), PhantomData)
     }
-}
 
-impl<const BY: Monoid, Dst: Destination, O: Order> Fold<BY, Dst, Slices<O>> {
     /// Folds `f` of a stream of what the lanes of `Dst` hold.
     pub const fn on<const T: Tu, Slice: M, Unit, F, Stage, Stashed>(
         unit: Unit,
         f: F,
-    ) -> Fold<BY, Dst, Slices<O>, Unit, Eights<F, Alone, Dst::Lane>>
+    ) -> Fold<BY, Dst, Slices<O, Kept>, Unit, Eights<F, Alone, Dst::Lane>>
     where
         Unit: TensorUnit<Context = TuContext<T>>,
         F: OfEights<
@@ -981,6 +979,50 @@ impl<const BY: Monoid, Dst: Destination, O: Order> Fold<BY, Dst, Slices<O>> {
         Stashed: StashState,
     {
         Fold(unit, Eights::new(None, f), PhantomData)
+    }
+
+    /// Folds the values across slices on `unit`, then runs `f` on the reduced stream.
+    pub const fn after<const T: Tu, Unit, F, Stage, Stashed>(
+        unit: Unit,
+        f: F,
+    ) -> Fold<BY, Dst, Slices<O, Kept>, Unit, Rescaled<F>>
+    where
+        Unit: TensorUnit<Context = TuContext<T>>,
+        F: for<'l> Fn(
+            Lanes<
+                'l,
+                T,
+                Tag,
+                Dst::Chip,
+                Dst::Cluster,
+                Dst::Slice,
+                O::Time,
+                O::Packet,
+                f32,
+                Fresh,
+                stage::Standalone,
+                { stage::VeOrder::InterFirst },
+                { stage::Way::Way8 },
+            >,
+        ) -> Lanes<
+            'l,
+            T,
+            Stage,
+            Dst::Chip,
+            Dst::Cluster,
+            Dst::Slice,
+            O::Time,
+            O::Packet,
+            f32,
+            Stashed,
+            stage::Standalone,
+            { stage::VeOrder::InterFirst },
+            { stage::Way::Way8 },
+        >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Fold(unit, Rescaled(f), PhantomData)
     }
 }
 
@@ -1315,5 +1357,137 @@ where
         sink.store(Out::turn::<_, _, _, _, _, _, _, Time, Kept>(
             (self.1.0)(Lanes(stream)).0.vector_final(),
         ))
+    }
+}
+
+impl<
+    'a,
+    const T: Tu,
+    const BY: Monoid,
+    Args,
+    S,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    To,
+    Source,
+    Elem,
+    O,
+    Unit,
+    F,
+    Stage,
+    Stashed,
+> Module<Args> for Fold<BY, DmTensor<Out, Chip, Cluster, To, Elem>, Slices<O>, Unit, Rescaled<F>>
+where
+    Args: Call<Alone, Inputs = DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Sink = S>,
+    S: Sink<T, Out, Chip, Cluster, To, Elem>,
+    In: MaterializableScalar + FetchCast<f32>,
+    Out: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Source: M,
+    Elem: M,
+    O: Fetching<In>,
+    Unit: TensorUnit<Context = TuContext<T>>,
+    F: for<'l> Fn(
+        Lanes<
+            'l,
+            T,
+            Tag,
+            Chip,
+            Cluster,
+            To,
+            O::Time,
+            O::Packet,
+            f32,
+            Fresh,
+            stage::Standalone,
+            { stage::VeOrder::InterFirst },
+            { stage::Way::Way8 },
+        >,
+    ) -> Lanes<
+        'l,
+        T,
+        Stage,
+        Chip,
+        Cluster,
+        To,
+        O::Time,
+        O::Packet,
+        f32,
+        Stashed,
+        stage::Standalone,
+        { stage::VeOrder::InterFirst },
+        { stage::Way::Way8 },
+    >,
+    Stage: stage::Stage,
+    Stashed: StashState,
+{
+    type Output = S::Output;
+
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let (input, sink) = args.split();
+        let stream = read::<T, O, _, f32, _, _, _, _>(Unit::context(device), input)
+            .vector_inter_slice_reduce::<To, O::Time>(const { BY.across() })
+            .vector_intra_slice_tag(TagMode::Zero);
+        sink.store(<Out as Float>::trim::<_, _, _, _, _, _, _, O::Kept>(
+            (self.1.0)(Lanes(stream)).0.vector_final(),
+        ))
+    }
+}
+
+impl<'a, const BY: Monoid, In, Chip, Cluster, Slice, To, Source, Elem, O, Rows, F, Stage, Stashed>
+    Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
+    for Fold<
+        BY,
+        VrfTensor<f32, Chip, Cluster, To, Elem>,
+        Slices<O, Rows>,
+        Main,
+        Eights<F, Alone, f32>,
+    >
+where
+    In: MaterializableScalar + FetchCast<f32>,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Source: M,
+    Elem: M,
+    O: Fetching<In>,
+    Rows: M,
+    F: for<'l> Fn(
+        Eight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, O::Time, O::Packet>,
+    ) -> Eight<
+        'l,
+        { Tu::Main },
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        O::Time,
+        O::Packet,
+        f32,
+        Stashed,
+    >,
+    Stage: IntraSliceStage + CanTransitionTo<InterSliceReduce>,
+    Stashed: StashState,
+{
+    type Output = VrfTensor<f32, Chip, Cluster, To, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+    ) -> Self::Output {
+        let input = read::<_, O, _, _, _, _, _, _>(&mut device.main, input);
+        (self.1.f)(Lanes(input.vector_intra_slice_tag(TagMode::Zero)))
+            .0
+            .vector_inter_slice_reduce::<To, Rows>(const { BY.across() })
+            .vector_final()
+            .to_vrf(&mut device.sub)
     }
 }

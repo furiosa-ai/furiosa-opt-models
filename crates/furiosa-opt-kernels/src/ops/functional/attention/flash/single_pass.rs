@@ -20,12 +20,14 @@ use super::{
 };
 use crate::Module;
 use crate::ops::functional::attention::{Attention, Flash, Strategy};
-use crate::ops::primitives::Fold;
-use crate::ops::primitives::Monoid;
-use crate::ops::primitives::Packets;
-use crate::ops::primitives::fold::dot::products::{Between, Products, Stay};
-use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, Turn, ZipWith};
+use crate::ops::primitives::fold::dot::products::{
+    Between, Narrowed, Products, Stay, Through, Turned,
+};
+use crate::ops::primitives::method::{Direct, Main, Sub, TensorUnit};
+use crate::ops::primitives::{
+    Along, Contramap, Everywhere, Fold, Interleave, Monoid, Ordered, Packets, Slices as SliceFold,
+    Turn, ZipWith,
+};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
@@ -204,7 +206,7 @@ impl<
                 values,
             } = landed;
             let scored = {
-                let score = LoadScore.forward(&mut device.main, keys);
+                let score = LoadScore.forward(device, Main, keys);
                 Calculate.forward(device, (score, &rows))
             };
             {
@@ -368,7 +370,7 @@ impl<
             later,
             values,
         } = ready;
-        let score = LoadScore.forward(&mut device.main, later);
+        let score = LoadScore.forward(device, Main, later);
         let mut held = Peak::<Chips>::new();
         held.view_mut().memset(START, &mut device.sub);
         let previous = Maximum.forward(device, &held);
@@ -447,7 +449,7 @@ impl<
         } = following;
         let top = Raise.forward(device, (&scored, previous, scale));
         let next = {
-            let score = LoadScore.forward(&mut device.main, keys);
+            let score = LoadScore.forward(device, Main, keys);
             Calculate.forward(device, (score, &rows))
         };
         let (weights, softmax) = Weigh.forward(device, (softmax, (scored, top), scale));
@@ -631,7 +633,7 @@ impl<
         }
         let (softmax, previous, _sum) = Absorb.forward(device, (softmax, product));
         Trip {
-            score: LoadScore.forward(&mut device.main, next_keys),
+            score: LoadScore.forward(device, Main, next_keys),
             scored: next,
             previous,
             values: next_values,
@@ -645,19 +647,23 @@ struct Score<Chips: M>(KeyRegister<Chips>);
 struct LoadScore;
 
 impl LoadScore {
-    /// `key` into the register file by `context`: a load by Main holds Sub too, while Sub can load
+    /// `key` into the register file by `unit`: a load by Main holds Sub too, while Sub can load
     /// under a running product.
-    fn forward<const T: Tu, Chips: M>(
+    fn forward<const T: Tu, Unit: TensorUnit<Context = TuContext<T>>, Chips: M>(
         &self,
-        context: &mut TuContext<T>,
+        device: &mut Device,
+        _: Unit,
         key: Key<Chips>,
     ) -> Score<Chips> {
         Score(
-            context
-                .begin(key.view())
-                .fetch::<m![Span % 8, Span % 64 / 16, Head / 16, Span % 16 / 8], m![Head % 16]>()
-                .collect::<m![Span % 8, Span % 64 / 16, Head / 16, Span % 16 / 8], m![Head % 16]>()
-                .to_trf(),
+            Contramap::<
+                KeyRegister<Chips>,
+                Ordered<
+                    Packets<m![Span % 8, Span % 64 / 16, Head / 16, Span % 16 / 8], m![Head % 16]>,
+                    Unit,
+                >,
+            >::new()
+            .forward(device, key.view()),
         )
     }
 }
@@ -683,24 +689,26 @@ impl<Chips: M> Module<(Score<Chips>, &Query<Chips>)> for Calculate {
             Span % 16 / 8
         ];
         let mut scores = Scores::<Chips>::new();
-        device
-            .main
-            .begin(query.view())
-            .fetch::<m![Rows % 16 / 2, Span % 64 / 16, Head / 16], m![Rows % 2, Head % 16]>()
-            .switch::<Slices, Stream>(SwitchConfig::Broadcast01 {
+        Fold::<
+            { Monoid::Sum },
+            Scores<Chips>,
+            Products<
+                Packets<m![Rows % 16 / 2, Span % 64 / 16, Head / 16], m![Rows % 2, Head % 16]>,
+                Packets<m![{ Stream }, Rows % 2], m![Head % 16]>,
+                Packets<Steps, m![Rows % 2, Head % 16]>,
+                Packets<Sums, m![Rows % 2]>,
+                Packets<m![{ Sums }, Rows % 2], m![Span % 8]>,
+            >,
+        >::products(
+            Through::<Stream>::new(SwitchConfig::Broadcast01 {
                 slice1: 32,
                 slice0: 1,
                 time0: 8,
-            })
-            .collect::<m![{ Stream }, Rows % 2], m![Head % 16]>()
-            .contract_outer::<Steps, m![Rows % 2, Head % 16], _, _, _>(&score.0)
-            .contract_packet::<m![Rows % 2]>()
-            .contract_time::<Sums>()
-            .contract_lane::<m![{ Sums }, Rows % 2], m![Span % 8]>(LaneMode::Interleaved)
-            // The commit adapter narrows, so the Vector Engine stays free for Sub's passes.
-            .commit_trim::<m![Span % 8]>()
-            .commit_cast::<bf16>()
-            .commit_view(scores.view_mut());
+            }),
+            LaneMode::Interleaved,
+            Narrowed,
+        )
+        .forward(device, (query.view(), &score.0, scores.view_mut()));
         scores
     }
 }
@@ -728,26 +736,25 @@ impl<Chips: M> Module<(&Scores<Chips>, AgreedTop<Chips>, f32)> for Raise {
     ) -> Self::Output {
         // SAFETY: a group's key slices hold the same running maximum; only the slice axis is renamed.
         let held: Top<Chips> = unsafe { held.reshape() };
-        let raised: DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]> = device
-            .sub
-            .begin(scores.view())
-            .fetch::<m![Rows % 512, Span % 64 / 16], m![Span % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Rows % 512, Span % 64 / 8], m![Span % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % 512, Span % 64 / 4], m![Span % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
-            .vector_intra_slice_reduce::<Span, m![Rows % 512], m![1 # 4]>(
-                IntraSliceReduceOpF32::Max,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, &held)
-            .vector_inter_slice_reduce::<Agreed, m![Rows % 512]>(InterSliceReduceOpF32::Max)
-            .vector_final()
-            .transpose::<m![Rows % 512 / 2], m![Rows % 2 # 8]>()
-            .commit_trim::<m![Rows % 2]>()
-            .commit();
+        let raised: DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]> =
+            Fold::<
+                { Monoid::Max },
+                DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]>,
+                Along<
+                    Span,
+                    Packets<
+                        m![Rows % 512, Span % 64 / 8],
+                        m![Span % 8],
+                        m![Span % 8],
+                        m![Rows % 512, Span % 64 / 16],
+                        m![Span % 16],
+                    >,
+                    m![Rows % 512],
+                    Turned<(), m![Rows % 512 / 2], m![Rows % 2]>,
+                    Everywhere,
+                >,
+            >::on(Sub, |x| x.narrow().mul(scale), |m| m.pad().max(&held))
+            .forward(device, scores.view());
         // SAFETY: every key slice of a group received the same maximum.
         unsafe { raised.reshape() }
     }
@@ -801,20 +808,12 @@ impl<Chips: M> Module<(&Peak<Chips>, &AgreedTop<Chips>)> for Decay {
             held.view()
                 .reshape::<Chips, Cluster, Agreed, m![Rows % 512]>()
         };
-        device
-            .main
-            .begin(held)
-            .fetch::<m![Rows % 512 / 8], m![Rows % 8]>()
-            .collect::<m![Rows % 512 / 8], m![Rows % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % 512 / 4], m![Rows % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, raised)
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_widen_concat::<m![Rows % 512 / 8], m![Rows % 8]>()
-            .vector_inter_slice_reduce::<QuerySlices, m![Rows % 16 / 8]>(InterSliceReduceOpF32::Max)
-            .vector_final()
-            .to_vrf(&mut device.sub)
+        Fold::<
+            { Monoid::Max },
+            DecayOperand<Chips>,
+            SliceFold<Packets<m![Rows % 512 / 8], m![Rows % 8]>, m![Rows % 16 / 8]>,
+        >::on(Main, |x| x.narrow().sub(raised).exp().widen())
+        .forward(device, held)
     }
 }
 
@@ -848,12 +847,11 @@ impl<Chips: M> Module<&Transposed<Chips>> for Register {
     type Output = ValueRegister<Chips>;
 
     fn forward(&self, device: &mut Device, value: &Transposed<Chips>) -> Self::Output {
-        device
-            .main
-            .begin(value.view())
-            .fetch::<m![Channel % 8, Span % 64 / 16, Channel / 8], m![Span % 16]>()
-            .collect::<m![Channel % 8, Span % 64 / 16, Channel / 8], m![Span % 16]>()
-            .to_trf()
+        Contramap::<
+            ValueRegister<Chips>,
+            Ordered<Packets<m![Channel % 8, Span % 64 / 16, Channel / 8], m![Span % 16]>, Main>,
+        >::new()
+        .forward(device, value.view())
     }
 }
 
@@ -907,13 +905,20 @@ impl<Chips: M, Spans: AxisName> Module<(&Key<Chips>, &Visible<Spans, Chips>, usi
         // SAFETY: both clusters and every query group hold the same visibility; only broadcast axes
         // are named.
         let seen: Seen<Chips> = unsafe { seen.reshape() };
-        let keep: VrfTensor<f32, Chips, Cluster, Slices, m![Span % 64]> = device
-            .sub
-            .begin(seen.view())
-            .fetch::<m![Span % 64 / 16], m![Span % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Span % 64 / 8], m![Span % 8]>()
-            .to_vrf();
+        let keep: VrfTensor<f32, Chips, Cluster, Slices, m![Span % 64]> = Contramap::<
+            VrfTensor<_, _, _, _, _>,
+            Ordered<
+                Packets<
+                    m![Span % 64 / 8],
+                    m![Span % 8],
+                    m![Span % 8],
+                    m![Span % 64 / 16],
+                    m![Span % 16],
+                >,
+                Sub,
+            >,
+        >::new()
+        .forward(device, seen.view());
         let kept: Key<Chips> =
             ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Sub, |x, keep| x.mul(keep))
                 .forward(device, (value.view(), &keep));
@@ -940,13 +945,11 @@ impl<Chips: M> Module<((&Key<Chips>, &Seen<Chips>), &mut Transposed<Chips>)> for
         // SAFETY: each mass channel holds the same visibility; only the broadcast axis is renamed.
         let mass =
             unsafe { mass.reshape::<Chips, Cluster, Slices, m![[8] #{!} Channel, Span % 64]>() };
-        device
-            .sub
-            .begin(seen.view())
-            .fetch::<m![8, Span % 64 / 16], m![Span % 16]>()
-            .collect::<m![8, Span % 64 / 16], m![Span % 16]>()
-            .commit_trim::<m![Span % 16]>()
-            .commit_view(mass);
+        Contramap::<
+            DmTensor<bf16, Chips, Cluster, Slices, m![[8], Span % 64]>,
+            Ordered<Packets<m![8, Span % 64 / 16], m![Span % 16]>, Sub>,
+        >::new()
+        .forward(device, (seen.view(), mass));
     }
 }
 
@@ -1038,20 +1041,11 @@ impl<Chips: M> Module<(&Product<Chips>, &Product<Chips>, &DecayOperand<Chips>)> 
         device: &mut Device,
         (sum, product, decay): (&Product<Chips>, &Product<Chips>, &DecayOperand<Chips>),
     ) -> Self::Output {
-        device
-            .main
-            .begin_interleaved::<Term, _, _, _, _, _>(sum.view(), product.view())
-            .fetch::<m![Rows % 16, Term, Channel / 8], m![Channel % 8]>()
-            .collect::<m![Rows % 16, Term, Channel / 8], m![Channel % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Term, m![Rows % 16, Channel / 8]>()
-            .vector_narrow_split::<m![Rows % 16, Channel / 8, Channel % 8 / 4], m![Channel % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), decay, ())
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<m![Rows % 16, Channel / 8], m![Channel % 8]>()
-            .vector_final()
-            .commit_trim::<m![Channel % 8]>()
-            .commit()
+        ZipWith::<Product<Chips>, Interleave<m![Rows % 16], m![Channel / 8]>>::on(
+            Main,
+            |pair, decay| pair.mul(decay, ()).zip_add(),
+        )
+        .forward(device, (sum.view(), product.view(), decay))
     }
 }
 

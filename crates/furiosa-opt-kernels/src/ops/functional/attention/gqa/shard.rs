@@ -1,7 +1,10 @@
 use crate::Module;
 use crate::ops::functional::attention::softmax::merge::merge;
+use crate::ops::primitives::fold::dot::products::{Products, Stay, Turned};
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, Map, ZipWith};
+use crate::ops::primitives::{
+    Along, Contramap, Down, Fold, Map, Monoid, Ordered, Packets, ZipWith,
+};
 use furiosa_opt_std::prelude::*;
 
 type Chip<G> = <G as Partition>::Chip;
@@ -136,36 +139,30 @@ pub(crate) trait Partition: Sized {
         lse: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, L>,
     ) {
         let logits: Slots<Self, Count> =
-            qk_logits::<Self, Count, _, _, _>(device, query, key, bias)
-                .cast::<bf16, m![{Self::Keys} % 8 # 16]>()
-                .commit_trim::<m![{ Self::Keys } % 8]>()
-                .commit();
+            qk_logits::<Self, Count, bf16, _, _, _>(device, query, key, bias);
         // Shard-local softmax avoids broadcasting scores and three inter-slice reductions.
         // Its sum returns as a register operand for normalizing the shard's weighted values.
-        let max: Statistics<Self, Count> = device
-            .main
-            .begin(logits.view())
-            .fetch::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 16],
-                m![{ Self::Keys } % 16],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 4],
-                m![{ Self::Keys } % 4],
-            >()
-            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
-                IntraSliceReduceOpF32::Max,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .to_vrf(&mut device.sub);
+        type WideKeys<G, Count> = Packets<
+            m![
+                { Count },
+                { <G as Partition>::Groups },
+                { <G as Partition>::Keys } / 8
+            ],
+            m![{ <G as Partition>::Keys } % 8],
+            m![{ <G as Partition>::Keys } % 8],
+            m![
+                { Count },
+                { <G as Partition>::Groups },
+                { <G as Partition>::Keys } / 16
+            ],
+            m![{ <G as Partition>::Keys } % 16],
+        >;
+        let max: Statistics<Self, Count> = Fold::<
+            { Monoid::Max },
+            Statistics<Self, Count>,
+            Along<Self::Key, WideKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
+        >::on(Main, |x| x.narrow(), |m| m.pad())
+        .forward(device, logits.view());
         let weight: Slots<Self, Count> =
             ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, max| {
                 x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
@@ -176,32 +173,12 @@ pub(crate) trait Partition: Sized {
             })
             .forward(device, (logits.view(), &max));
         // Empty shards need a finite divisor before their mass is marked absent.
-        let sum: Local<Self, Count> = device
-            .main
-            .begin(weight.view())
-            .fetch::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 16],
-                m![{ Self::Keys } % 16],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 4],
-                m![{ Self::Keys } % 4],
-            >()
-            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
-                IntraSliceReduceOpF32::Add,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Add, 1e-6f32)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let sum: Local<Self, Count> = Fold::<
+            { Monoid::Sum },
+            Local<Self, Count>,
+            Along<Self::Key, WideKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
+        >::on(Main, |x| x.narrow(), |s| s.pad().plus(1e-6f32))
+        .forward(device, weight.view());
         let total = operand::<Self, Count>(device, &sum);
         ZipWith::<DmTensor<f32, _, _, _, m![{ Count }, { Self::Groups }, 1 # 8]>>::eights(
             Main,
@@ -221,30 +198,21 @@ pub(crate) trait Partition: Sized {
         lse: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, L>,
     ) {
         let logits: Slots<Self, Count, f32> =
-            qk_logits::<Self, Count, _, _, _>(device, query, key, bias)
-                .commit_trim::<m![{ Self::Keys } % 8]>()
-                .commit();
-        let max: Statistics<Self, Count> = device
-            .main
-            .begin(logits.view())
-            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 4],
-                m![{ Self::Keys } % 4],
-            >()
-            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
-                IntraSliceReduceOpF32::Max,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .to_vrf(&mut device.sub);
+            qk_logits::<Self, Count, f32, _, _, _>(device, query, key, bias);
+        type NarrowKeys<G, Count> = Packets<
+            m![
+                { Count },
+                { <G as Partition>::Groups },
+                { <G as Partition>::Keys } / 8
+            ],
+            m![{ <G as Partition>::Keys } % 8],
+        >;
+        let max: Statistics<Self, Count> = Fold::<
+            { Monoid::Max },
+            Statistics<Self, Count>,
+            Along<Self::Key, NarrowKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
+        >::on(Main, |x| x.narrow(), |m| m.pad())
+        .forward(device, logits.view());
         let weight: Slots<Self, Count, f32> =
             ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, max| {
                 x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
@@ -255,29 +223,12 @@ pub(crate) trait Partition: Sized {
             })
             .forward(device, (logits.view(), &max));
         // Empty shards need a finite divisor before their mass is marked absent.
-        let sum: Local<Self, Count> = device
-            .main
-            .begin(weight.view())
-            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
-                m![{ Self::Keys } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Count }, { Self::Groups }, { Self::Keys } / 4],
-                m![{ Self::Keys } % 4],
-            >()
-            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
-                IntraSliceReduceOpF32::Add,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Add, 1e-6f32)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+        let sum: Local<Self, Count> = Fold::<
+            { Monoid::Sum },
+            Local<Self, Count>,
+            Along<Self::Key, NarrowKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
+        >::on(Main, |x| x.narrow(), |s| s.pad().plus(1e-6f32))
+        .forward(device, weight.view());
         let total = operand::<Self, Count>(device, &sum);
         ZipWith::<DmTensor<f32, _, _, _, m![{ Count }, { Self::Groups }, 1 # 8]>>::eights(
             Main,
@@ -287,15 +238,20 @@ pub(crate) trait Partition: Sized {
         // Retain the softmax rounding residual through a second BF16 contraction.
         let high: Slots<Self, Count> =
             Map::<DmTensor<bf16, _, _, _, _>>::cast(Main).forward(device, weight.view());
-        let rounded: Mask<Self, Count> = device
-            .sub
-            .begin(high.view())
-            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 16], m![{ Self::Keys } % 16]>(
-            )
-            .fetch_cast::<f32>()
-            .collect::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>(
-            )
-            .to_vrf();
+        let rounded: Mask<Self, Count> = Contramap::<
+            Mask<Self, Count>,
+            Ordered<
+                Packets<
+                    m![{ Count }, { Self::Groups }, { Self::Keys } / 8],
+                    m![{ Self::Keys } % 8],
+                    m![{ Self::Keys } % 8],
+                    m![{ Count }, { Self::Groups }, { Self::Keys } / 16],
+                    m![{ Self::Keys } % 16],
+                >,
+                Sub,
+            >,
+        >::new()
+        .forward(device, high.view());
         let low: Slots<Self, Count> =
             ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, rounded| {
                 x.plain().narrow().sub(rounded).widen()
@@ -334,18 +290,11 @@ pub(crate) trait Partition: Sized {
                      shifted: &Local<Self>,
                      divisor: &Statistics<Self>|
          -> Statistics<Self> {
-            device
-                .main
-                .begin(shifted.view())
-                .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
-                .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_trim::<m![1 # 4]>()
-                .vector_fp_div(divisor)
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_final()
-                .to_vrf(&mut device.sub)
+            Map::<Statistics<Self>, Packets<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>>::on(
+                Main,
+                |x| x.first().div(divisor).pad(),
+            )
+            .forward(device, shifted.view())
         };
         let scaled = |device: &mut Device,
                       term: &Partial<Self>,
@@ -369,18 +318,11 @@ pub(crate) trait Partition: Sized {
             );
         };
         let held: Statistics<Self> = operand::<Self, _>(device, running);
-        let top: Statistics<Self> = device
-            .main
-            .begin(lse.view())
-            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
-            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, &held)
-            .vector_final()
-            .to_vrf(&mut device.sub);
+        let top: Statistics<Self> = Map::<
+            Statistics<Self>,
+            Packets<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>,
+        >::on(Main, |x| x.first().pad().max(&held))
+        .forward(device, lse.view());
         let old = shifted(device, running, &top);
         let new = shifted(device, lse, &top);
         let new_operand: Statistics<Self> = operand::<Self, _>(device, &new);
@@ -395,43 +337,25 @@ pub(crate) trait Partition: Sized {
         scaled(device, carry, &old_share, &mut terms, 0);
         let new_share = share(device, &new, &divisor);
         scaled(device, partial, &new_share, &mut terms, 1);
-        let folded: Partial<Self> = device
-            .main
-            .begin(terms.view())
-            .fetch::<
-                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand],
-                m![{ Self::Head } % 8],
-            >()
-            .collect::<
-                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand],
-                m![{ Self::Head } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![
-                    { Self::Rows },
-                    { Self::Groups },
-                    { Self::Head } / 8,
-                    Summand,
-                    { Self::Head } % 8 / 4
-                ],
-                m![{ Self::Head } % 4],
-            >()
-            .vector_intra_slice_reduce::<
+        let folded: Partial<Self> = Fold::<
+            { Monoid::Sum },
+            Partial<Self>,
+            Down<
                 Summand,
-                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, { Self::Head } % 8 / 4],
-                m![{ Self::Head } % 4],
-            >(
-                IntraSliceReduceOpF32::Add,
-            )
-            .vector_widen_concat::<
+                Packets<
+                    m![
+                        { Self::Rows },
+                        { Self::Groups },
+                        { Self::Head } / 8,
+                        Summand
+                    ],
+                    m![{ Self::Head } % 8],
+                >,
                 m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
                 m![{ Self::Head } % 8],
-            >()
-            .vector_final()
-            .commit_trim::<m![{ Self::Head } % 8]>()
-            .commit();
+            >,
+        >::on(Main, |x| x.narrow(), |s| s.widen())
+        .forward(device, terms.view());
         let statistic: Local<Self> =
             ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, top| {
                 x.plain().first().ln().add(top).pad()
@@ -444,60 +368,36 @@ pub(crate) trait Partition: Sized {
 const PRESENT: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
 
-fn qk_logits<'a, G: Partition, Count: M, Q: M, K: M, B: M>(
-    device: &'a mut Device,
-    query: DmTensorView<'a, bf16, Chip<G>, G::Cluster, G::Slices, Q>,
+fn qk_logits<G: Partition, Count: M, Out: crate::ops::primitives::Float, Q: M, K: M, B: M>(
+    device: &mut Device,
+    query: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, Q>,
     chunk: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, K>,
     bias: DmTensorView<'_, f32, Chip<G>, G::Cluster, G::Slices, B>,
-) -> VectorFinalTensor<
-    'a,
-    { Tu::Main },
-    f32,
-    Chip<G>,
-    G::Cluster,
-    G::Slices,
-    m![{ Count }, { G::Groups }, { G::Keys } / 8],
-    m![{ G::Keys } % 8],
-> {
-    let mask: Mask<G, Count> = device
-        .main
-        .begin(bias.clone())
-        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([
-            Cmp::Equal(0.0f32),
-            Cmp::Equal(0.0f32),
-            Cmp::Equal(0.0f32),
-            Cmp::Equal(0.0f32),
-        ]))
-        .vector_logic(LogicBinaryOpF32::BitAnd, 0.0f32)
-        .vector_logic(
-            LogicBinaryOpF32::BitOr,
-            Branched::imm(
+) -> Slots<G, Count, Out> {
+    type BiasOrder<G, Count> = Packets<
+        m![
+            { Count },
+            { <G as Partition>::Groups },
+            { <G as Partition>::Keys } / 8
+        ],
+        m![{ <G as Partition>::Keys } % 8],
+    >;
+    let mask: Mask<G, Count> =
+        Map::<Mask<G, Count>, BiasOrder<G, Count>>::tagged(Main, [Cmp::Equal(0.0f32); 4], |x| {
+            x.and(0.0f32).or(Branched::imm(
                 TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]),
                 f32::from_bits(u32::MAX),
-            ),
-        )
-        .vector_final()
-        .to_vrf(&mut device.sub);
-    let bias: Mask<G, Count> = device
-        .main
-        .begin(bias.clone())
-        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(0.0f32); 4]))
-        .vector_logic(LogicBinaryOpF32::BitAnd, 0.0f32)
-        .vector_logic(
-            LogicBinaryOpF32::BitOr,
-            Branched::imm(
+            ))
+        })
+        .forward(device, bias.clone());
+    let bias: Mask<G, Count> =
+        Map::<Mask<G, Count>, BiasOrder<G, Count>>::tagged(Main, [Cmp::Equal(0.0f32); 4], |x| {
+            x.and(0.0f32).or(Branched::imm(
                 TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]),
                 f32::NEG_INFINITY,
-            ),
-        )
-        .vector_final()
-        .to_vrf(&mut device.sub);
+            ))
+        })
+        .forward(device, bias);
     let key: TrfTensor<
         bf16,
         Chip<G>,
@@ -506,37 +406,23 @@ fn qk_logits<'a, G: Partition, Count: M, Q: M, K: M, B: M>(
         m![{ G::Keys } % 8],
         m![{ Count }, { G::Keys } / 8, { G::Head }],
     > = Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, chunk);
-    device
-        .main
-        .begin(query)
-        .fetch::<m![{ Count }, { G::Groups }, { G::Head } / 16], m![{ G::Head } % 16]>()
-        .collect::<m![{ Count }, { G::Groups }, { G::Head } / 16], m![{ G::Head } % 16]>()
-        .contract_outer::<
-            m![{ Count }, { G::Groups }, { G::Head } / 32, { G::Keys } / 8],
-            m![{ G::Head } % 32],
-            _,
-            _,
-            _,
-        >(
-            &key,
-        )
-        .contract_packet::<m![1]>()
-        .contract_time::<m![{ Count }, { G::Groups }, { G::Keys } / 8]>()
-        .contract_lane::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>(
-            LaneMode::Interleaved,
-        )
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_logic(LogicBinaryOpF32::BitAnd, &mask)
-        .vector_narrow_split::<
-            m![{ Count }, { G::Groups }, { G::Keys } / 8, { G::Keys } % 8 / 4],
-            m![{ G::Keys } % 4],
-        >(
-        )
-        .vector_fp_div(G::DIVISOR)
-        .vector_widen_concat::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .vector_clip(ClipBinaryOpF32::Add, &bias)
-        .vector_final()
+    Fold::<
+        { Monoid::Sum },
+        Slots<G, Count, Out>,
+        Products<
+            Packets<m![{ Count }, { G::Groups }, { G::Head } / 16], m![{ G::Head } % 16]>,
+            Packets<m![{ Count }, { G::Groups }, { G::Head } / 16], m![{ G::Head } % 16]>,
+            Packets<
+                m![{ Count }, { G::Groups }, { G::Head } / 32, { G::Keys } / 8],
+                m![{ G::Head } % 32],
+            >,
+            Packets<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![1]>,
+            Packets<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>,
+        >,
+    >::mapped(Stay, LaneMode::Interleaved, |x| {
+        x.and(&mask).narrow().div(G::DIVISOR).widen().plus(&bias)
+    })
+    .forward(device, (query, &key, ()))
 }
 
 fn weighted_sum<G: Partition, Count: M, K: M, P: M>(
@@ -552,18 +438,18 @@ fn weighted_sum<G: Partition, Count: M, K: M, P: M>(
         G::Cluster,
         G::Slices,
         m![{ Count }, { G::Head }, { G::Keys }],
-    > =
-        device
-            .main
-            .begin(chunk)
-            .fetch::<m![{ Count }, { G::Head } / 8, { G::Keys }], m![{ G::Head } % 8 # 16]>()
-            .collect::<m![{ Count }, { G::Head } / 8, { G::Keys }], m![{ G::Head } % 8 # 16]>()
-            .transpose::<
+    > = Contramap::<
+        DmTensor<_, _, _, _, _>,
+        Ordered<
+            Turned<
+                Packets<m![{ Count }, { G::Head } / 8, { G::Keys }], m![{ G::Head } % 8 # 16]>,
                 m![{ Count }, { G::Head } / 8, { G::Keys } / 4, { G::Head } % 8],
-                m![{ G::Keys } % 4 # 16],
-            >()
-            .commit_trim::<m![{ G::Keys } % 4]>()
-            .commit();
+                m![{ G::Keys } % 4],
+            >,
+            Main,
+        >,
+    >::new()
+    .forward(device, chunk);
     let value: TrfTensor<
         bf16,
         Chip<G>,
@@ -572,36 +458,23 @@ fn weighted_sum<G: Partition, Count: M, K: M, P: M>(
         m![{ G::Head } % 8],
         m![{ Count }, { G::Head } / 8, { G::Keys }],
     > = Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, value.view());
-    device
-        .main
-        .begin(weight.view())
-        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 16], m![{ G::Keys } % 16]>()
-        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 16], m![{ G::Keys } % 16]>()
-        .contract_outer::<
-            m![{ Count }, { G::Groups }, { G::Keys } / 16, { G::Head } / 8],
-            m![{ G::Keys } % 16],
-            _,
-            _,
-            _,
-        >(
-            &value,
-        )
-        .contract_packet::<m![1]>()
-        .contract_time::<m![{ Count }, { G::Groups }, { G::Head } / 8]>()
-        .contract_lane::<m![{ Count }, { G::Groups }, { G::Head } / 8], m![{ G::Head } % 8]>(
-            LaneMode::Interleaved,
-        )
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![{ Count }, { G::Groups }, { G::Head } / 8, { G::Head } % 8 / 4],
-            m![{ G::Head } % 4],
-        >()
-        .vector_fp_div(total)
-        .vector_widen_concat::<m![{ Count }, { G::Groups }, { G::Head } / 8], m![{ G::Head } % 8]>()
-        .vector_final()
-        .commit_trim::<m![{ G::Head } % 8]>()
-        .commit_view(output);
+    Fold::<
+        { Monoid::Sum },
+        Partial<G, Count>,
+        Products<
+            Packets<m![{ Count }, { G::Groups }, { G::Keys } / 16], m![{ G::Keys } % 16]>,
+            Packets<m![{ Count }, { G::Groups }, { G::Keys } / 16], m![{ G::Keys } % 16]>,
+            Packets<
+                m![{ Count }, { G::Groups }, { G::Keys } / 16, { G::Head } / 8],
+                m![{ G::Keys } % 16],
+            >,
+            Packets<m![{ Count }, { G::Groups }, { G::Head } / 8], m![1]>,
+            Packets<m![{ Count }, { G::Groups }, { G::Head } / 8], m![{ G::Head } % 8]>,
+        >,
+    >::mapped(Stay, LaneMode::Interleaved, |x| {
+        x.narrow().div(total).widen()
+    })
+    .forward(device, (weight.view(), &value, output));
 }
 
 fn operand<G: Partition, Count: M>(

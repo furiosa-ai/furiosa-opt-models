@@ -41,6 +41,9 @@ impl<Time> Through<Time> {
 /// The sums as they leave the contraction.
 pub struct Plain;
 
+/// The sums trimmed and rounded in the commit adapter, leaving the Vector Engine free.
+pub struct Narrowed;
+
 /// The sums of the slices that the destination does not tell apart, together, in `Rows` packets.
 pub struct Between<Rows>(PhantomData<Rows>);
 
@@ -83,13 +86,14 @@ impl<From: M, To: M, Time: M, P: Position + CanApplySwitch> Path<From, To, P> fo
 
 /// What a contraction does to its sums before it stores them in the slices `To`.
 pub trait Finish<Chip, Cluster, Slice, To, Sums, Out> {
+    type Pos: Position + CanApplyCommit;
     type Time: M;
     type Packet: M;
 
     fn finish<'l>(
         &self,
         sums: Summed<'l, Chip, Cluster, Slice, Sums>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Self::Time, Self::Packet>
+    ) -> TuTensor<'l, { Tu::Main }, Self::Pos, Out, Chip, Cluster, To, Self::Time, Self::Packet>
     where
         Chip: M,
         Cluster: M,
@@ -114,6 +118,7 @@ pub(crate) type Summed<'l, Chip, Cluster, Slice, Sums> = ContractTensor<
 impl<Chip, Cluster, Slice, Sums: Order, Out: Float> Finish<Chip, Cluster, Slice, Slice, Sums, Out>
     for Plain
 {
+    type Pos = PositionCommitTrim;
     type Time = Sums::Time;
     type Packet = Sums::Kept;
 
@@ -131,9 +136,43 @@ impl<Chip, Cluster, Slice, Sums: Order, Out: Float> Finish<Chip, Cluster, Slice,
     }
 }
 
+impl<Chip, Cluster, Slice, Sums: Order, Out: MaterializableScalar>
+    Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Narrowed
+where
+    f32: CommitCast<Out>,
+{
+    type Pos = PositionCommitCast;
+    type Time = Sums::Time;
+    type Packet = Sums::Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> TuTensor<
+        'l,
+        { Tu::Main },
+        PositionCommitCast,
+        Out,
+        Chip,
+        Cluster,
+        Slice,
+        Sums::Time,
+        Sums::Kept,
+    >
+    where
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        Out: Stored,
+    {
+        sums.commit_trim::<Sums::Kept>().commit_cast::<Out>()
+    }
+}
+
 impl<Chip, Cluster, Slice, To, Sums: Order, Out: Float, Rows: M>
     Finish<Chip, Cluster, Slice, To, Sums, Out> for Between<Rows>
 {
+    type Pos = PositionCommitTrim;
     type Time = Rows;
     type Packet = Sums::Kept;
 
@@ -179,6 +218,7 @@ where
     Stage: stage::Stage,
     Stashed: StashState,
 {
+    type Pos = PositionCommitTrim;
     type Time = Sums::Time;
     type Packet = Sums::Kept;
 
@@ -207,6 +247,7 @@ impl<End, Time, Kept> Turned<End, Time, Kept> {
 impl<Chip, Cluster, Slice, To, Sums: Order, Out: Float, Rows: M, Time: M, Kept: M>
     Finish<Chip, Cluster, Slice, To, Sums, Out> for Turned<Between<Rows>, Time, Kept>
 {
+    type Pos = PositionCommitTrim;
     type Time = Time;
     type Packet = Kept;
 
@@ -249,6 +290,7 @@ where
     Stage: stage::Stage,
     Stashed: StashState,
 {
+    type Pos = PositionCommitTrim;
     type Time = Time;
     type Packet = Kept;
 
@@ -270,6 +312,7 @@ pub struct Scaled(pub f32);
 impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float, Time: M, Kept: M>
     Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Turned<Scaled, Time, Kept>
 {
+    type Pos = PositionCommitTrim;
     type Time = Time;
     type Packet = Kept;
 
@@ -337,6 +380,7 @@ where
     Stage: stage::Stage,
     Stashed: StashState,
 {
+    type Pos = PositionCommitTrim;
     type Time = Time;
     type Packet = Kept;
 
@@ -426,6 +470,7 @@ where
     RowPacket: M,
     Stashed: StashState,
 {
+    type Pos = PositionCommitTrim;
     type Time = Rows;
     type Packet = RowPacket;
 
@@ -518,6 +563,7 @@ where
     RowPacket: M,
     Stashed: StashState,
 {
+    type Pos = PositionCommitTrim;
     type Time = Time;
     type Packet = Kept;
 
@@ -563,6 +609,7 @@ impl<
 > Finish<Chip, Cluster, Slice, To, Sums, Out>
     for Turned<Before<'_, Rows, VrfTensor<f32, Chip, Cluster, Slice, Held>>, Time, Kept>
 {
+    type Pos = PositionCommitTrim;
     type Time = Time;
     type Packet = Kept;
 
@@ -595,6 +642,7 @@ impl<Chip: M, Cluster: M, Slice: M, To: M, Sums: Order, Out: Float, Held: M, Row
     Finish<Chip, Cluster, Slice, To, Sums, Out>
     for After<'_, Rows, VrfTensor<f32, Chip, Cluster, To, Held>>
 {
+    type Pos = PositionCommitTrim;
     type Time = Rows;
     type Packet = Sums::Kept;
 
@@ -627,6 +675,7 @@ impl<
 > Finish<Chip, Cluster, Slice, To, Sums, Out>
     for Turned<After<'_, Rows, VrfTensor<f32, Chip, Cluster, To, Held>>, Time, Kept>
 {
+    type Pos = PositionCommitTrim;
     type Time = Time;
     type Packet = Kept;
 
@@ -651,6 +700,7 @@ pub struct Span(pub usize);
 impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out: Float>
     Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Span
 {
+    type Pos = PositionCommitTrim;
     type Time = Sums::Time;
     type Packet = Sums::Kept;
 
@@ -709,6 +759,7 @@ where
     Stage: stage::Stage,
     Stashed: StashState,
 {
+    type Pos = PositionCommitTrim;
     type Time = Sums::Time;
     type Packet = Sums::Kept;
 

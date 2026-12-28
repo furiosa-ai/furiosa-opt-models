@@ -5,8 +5,13 @@
 //!   running maximum then covers fewer absent keys, which may round the weights differently.
 //! - The product of the half span is the full span's [`Product`], so the unit finishes as before.
 
+use crate::ops::primitives::fold::dot::products::{
+    Between, Narrowed, Products, Stay, Through, Turned,
+};
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, Turn, ZipWith};
+use crate::ops::primitives::{
+    Along, Contramap, Everywhere, Fold, Monoid, Ordered, Packets, Turn, ZipWith,
+};
 use furiosa_opt_std::prelude::*;
 
 use super::{
@@ -15,10 +20,6 @@ use super::{
     Ready, Register, Rows, Span, Sweep, Trip, Unit, Visibility, Weigh,
 };
 use crate::Module;
-use crate::ops::primitives::Fold;
-use crate::ops::primitives::Monoid;
-use crate::ops::primitives::Packets;
-use crate::ops::primitives::fold::dot::products::{Between, Products, Stay};
 use crate::tensor::parallel::Chip;
 
 axes![HalfSpan = 1024];
@@ -89,23 +90,26 @@ impl<Chips: M> Module<(Score<Chips>, &Query<Chips>)> for CalculateHalf {
             HalfSpan % 16 / 8
         ];
         let mut scores = Scores::<Chips>::new();
-        device
-            .main
-            .begin(query.view())
-            .fetch::<m![Rows % 16 / 2, HalfSpan % 32 / 16, Head / 16], m![Rows % 2, Head % 16]>()
-            .switch::<Slices, Stream>(SwitchConfig::Broadcast01 {
+        Fold::<
+            { Monoid::Sum },
+            Scores<Chips>,
+            Products<
+                Packets<m![Rows % 16 / 2, HalfSpan % 32 / 16, Head / 16], m![Rows % 2, Head % 16]>,
+                Packets<m![{ Stream }, Rows % 2], m![Head % 16]>,
+                Packets<Steps, m![Rows % 2, Head % 16]>,
+                Packets<Sums, m![Rows % 2]>,
+                Packets<m![{ Sums }, Rows % 2], m![HalfSpan % 8]>,
+            >,
+        >::products(
+            Through::<Stream>::new(SwitchConfig::Broadcast01 {
                 slice1: 32,
                 slice0: 1,
                 time0: 8,
-            })
-            .collect::<m![{ Stream }, Rows % 2], m![Head % 16]>()
-            .contract_outer::<Steps, m![Rows % 2, Head % 16], _, _, _>(&score.0)
-            .contract_packet::<m![Rows % 2]>()
-            .contract_time::<Sums>()
-            .contract_lane::<m![{ Sums }, Rows % 2], m![HalfSpan % 8]>(LaneMode::Interleaved)
-            .commit_trim::<m![HalfSpan % 8]>()
-            .commit_cast::<bf16>()
-            .commit_view(scores.view_mut());
+            }),
+            LaneMode::Interleaved,
+            Narrowed,
+        )
+        .forward(device, (query.view(), &score.0, scores.view_mut()));
         scores
     }
 }
@@ -128,26 +132,25 @@ impl<Chips: M> Module<(&Scores<Chips>, AgreedTop<Chips>, f32)> for RaiseHalf {
         // SAFETY: a group's key slices hold the same running maximum; only the slice axis is renamed.
         let held: VrfTensor<f32, Chips, Cluster, Slices, m![Rows % 512]> =
             unsafe { held.reshape() };
-        let raised: DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]> = device
-            .sub
-            .begin(scores.view())
-            .fetch::<m![Rows % 512, HalfSpan % 32 / 16], m![HalfSpan % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Rows % 512, HalfSpan % 32 / 8], m![HalfSpan % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % 512, HalfSpan % 32 / 4], m![HalfSpan % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
-            .vector_intra_slice_reduce::<HalfSpan, m![Rows % 512], m![1 # 4]>(
-                IntraSliceReduceOpF32::Max,
-            )
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, &held)
-            .vector_inter_slice_reduce::<Agreed, m![Rows % 512]>(InterSliceReduceOpF32::Max)
-            .vector_final()
-            .transpose::<m![Rows % 512 / 2], m![Rows % 2 # 8]>()
-            .commit_trim::<m![Rows % 2]>()
-            .commit();
+        let raised: DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]> =
+            Fold::<
+                { Monoid::Max },
+                DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]>,
+                Along<
+                    HalfSpan,
+                    Packets<
+                        m![Rows % 512, HalfSpan % 32 / 8],
+                        m![HalfSpan % 8],
+                        m![HalfSpan % 8],
+                        m![Rows % 512, HalfSpan % 32 / 16],
+                        m![HalfSpan % 16],
+                    >,
+                    m![Rows % 512],
+                    Turned<(), m![Rows % 512 / 2], m![Rows % 2]>,
+                    Everywhere,
+                >,
+            >::on(Sub, |x| x.narrow().mul(scale), |m| m.pad().max(&held))
+            .forward(device, scores.view());
         // SAFETY: every key slice of a group received the same maximum.
         unsafe { raised.reshape() }
     }
@@ -195,12 +198,14 @@ impl<Chips: M> Module<&Transposed<Chips>> for RegisterHalf {
     type Output = ValueRegister<Chips>;
 
     fn forward(&self, device: &mut Device, value: &Transposed<Chips>) -> Self::Output {
-        device
-            .main
-            .begin(value.view())
-            .fetch::<m![Channel % 8, HalfSpan % 32 / 16, Channel / 8], m![HalfSpan % 16]>()
-            .collect::<m![Channel % 8, HalfSpan % 32 / 16, Channel / 8], m![HalfSpan % 16]>()
-            .to_trf()
+        Contramap::<
+            ValueRegister<Chips>,
+            Ordered<
+                Packets<m![Channel % 8, HalfSpan % 32 / 16, Channel / 8], m![HalfSpan % 16]>,
+                Main,
+            >,
+        >::new()
+        .forward(device, value.view())
     }
 }
 
@@ -216,13 +221,20 @@ impl<Chips: M> Module<(&Key<Chips>, Seen<Chips>)> for VisibleHalf {
         device: &mut Device,
         (value, seen): (&Key<Chips>, Seen<Chips>),
     ) -> Self::Output {
-        let keep: VrfTensor<f32, Chips, Cluster, Slices, m![HalfSpan % 32]> = device
-            .sub
-            .begin(seen.view())
-            .fetch::<m![HalfSpan % 32 / 16], m![HalfSpan % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![HalfSpan % 32 / 8], m![HalfSpan % 8]>()
-            .to_vrf();
+        let keep: VrfTensor<f32, Chips, Cluster, Slices, m![HalfSpan % 32]> = Contramap::<
+            VrfTensor<_, _, _, _, _>,
+            Ordered<
+                Packets<
+                    m![HalfSpan % 32 / 8],
+                    m![HalfSpan % 8],
+                    m![HalfSpan % 8],
+                    m![HalfSpan % 32 / 16],
+                    m![HalfSpan % 16],
+                >,
+                Sub,
+            >,
+        >::new()
+        .forward(device, seen.view());
         let kept: Key<Chips> =
             ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Sub, |x, keep| x.mul(keep))
                 .forward(device, (value.view(), &keep));
@@ -250,13 +262,11 @@ impl<Chips: M> Module<(&Key<Chips>, Seen<Chips>)> for VisibleHalf {
         let mass = unsafe {
             mass.reshape::<Chips, Cluster, Slices, m![[8] #{!} Channel, HalfSpan % 32]>()
         };
-        device
-            .sub
-            .begin(seen.view())
-            .fetch::<m![8, HalfSpan % 32 / 16], m![HalfSpan % 16]>()
-            .collect::<m![8, HalfSpan % 32 / 16], m![HalfSpan % 16]>()
-            .commit_trim::<m![HalfSpan % 16]>()
-            .commit_view(mass);
+        Contramap::<
+            DmTensor<bf16, Chips, Cluster, Slices, m![[8], HalfSpan % 32]>,
+            Ordered<Packets<m![8, HalfSpan % 32 / 16], m![HalfSpan % 16]>, Sub>,
+        >::new()
+        .forward(device, (seen.view(), mass));
         transposed
     }
 }
@@ -383,7 +393,7 @@ impl<
         let (weights, softmax) = Weigh.forward(device, (softmax, (scored, top), scale));
         let vreg = Register.forward(device, &*transposed);
         let product = Multiply.forward(device, (weights, vreg));
-        let score = LoadScore.forward(&mut device.sub, keys);
+        let score = LoadScore.forward(device, Sub, keys);
         let cleared = VisibleHalf.forward(device, (&values, seen));
         drop(values);
         let (softmax, previous, retired) = Absorb.forward(device, (softmax, product));

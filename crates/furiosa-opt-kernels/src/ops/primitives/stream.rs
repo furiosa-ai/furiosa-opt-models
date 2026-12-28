@@ -447,6 +447,17 @@ impl<
         Lanes(self.0.vector_logic(LogicBinaryOpF32::BitAnd, operand))
     }
 
+    pub fn or<By>(
+        self,
+        operand: By,
+    ) -> Past8<'l, T, Logic, X, C, S, Time, Packet, f32, By::Next, ORDER>
+    where
+        Stage: CanTransitionTo<Logic>,
+        By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way8 }>,
+    {
+        Lanes(self.0.vector_logic(LogicBinaryOpF32::BitOr, operand))
+    }
+
     pub fn abs(self) -> Past8<'l, T, Logic, X, C, S, Time, Packet, f32, Stashed, ORDER>
     where
         Stage: CanTransitionTo<Logic>,

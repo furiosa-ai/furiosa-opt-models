@@ -74,19 +74,15 @@ const INCLUDES: &[&str] = &[
 
 /// Files that still name an operator, and run their own passes.
 const OPERATORS: &[&str] = &[
-    "src/ops/functional/attention/flash.rs",
-    "src/ops/functional/attention/flash/single_pass.rs",
-    "src/ops/functional/attention/flash/single_pass/half.rs",
     "src/ops/functional/attention/full/paged/append/history.rs",
     "src/ops/functional/attention/full/paged/append/panel.rs",
     "src/ops/functional/attention/full/paged/append/wide_causal.rs",
-    "src/ops/functional/attention/full/paged/causal/resident/state.rs",
     "src/ops/functional/attention/full/paged/gqa/items/attend.rs",
     "src/ops/functional/attention/full/paged/gqa/items/slots/attend.rs",
 ];
 
 /// Files that still run their own passes, and name no operator.
-const PASSES: &[&str] = &["src/ops/functional/attention/gqa/shard.rs"];
+const PASSES: &[&str] = &[];
 
 /// Every Rust file of the crate's `folder`, by its path from the crate.
 fn sources(folder: &str) -> Vec<(String, String)> {

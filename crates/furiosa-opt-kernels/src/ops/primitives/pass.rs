@@ -560,9 +560,9 @@ impl<A, B, Held, Place, Row> Call<Twice> for (A, B, Held, Place, Prefix<Row>) {
 pub trait Sink<const T: Tu, D: MaterializableScalar, Chip: M, Cluster: M, Slice: M, Elem: M> {
     type Output;
 
-    fn store<Time: M, Packet: M>(
+    fn store<P: Position + CanApplyCommit, Time: M, Packet: M>(
         self,
-        stream: CommitTrimTensor<'_, { T }, D, Chip, Cluster, Slice, Time, Packet>,
+        stream: TuTensor<'_, { T }, P, D, Chip, Cluster, Slice, Time, Packet>,
     ) -> Self::Output;
 }
 
@@ -571,9 +571,9 @@ impl<const T: Tu, D: MaterializableScalar, Chip: M, Cluster: M, Slice: M, Elem: 
 {
     type Output = DmTensor<D, Chip, Cluster, Slice, Elem>;
 
-    fn store<Time: M, Packet: M>(
+    fn store<P: Position + CanApplyCommit, Time: M, Packet: M>(
         self,
-        stream: CommitTrimTensor<'_, { T }, D, Chip, Cluster, Slice, Time, Packet>,
+        stream: TuTensor<'_, { T }, P, D, Chip, Cluster, Slice, Time, Packet>,
     ) -> Self::Output {
         stream.commit()
     }
@@ -584,9 +584,9 @@ impl<const T: Tu, D: MaterializableScalar, Chip: M, Cluster: M, Slice: M, To: M,
 {
     type Output = ();
 
-    fn store<Time: M, Packet: M>(
+    fn store<P: Position + CanApplyCommit, Time: M, Packet: M>(
         self,
-        stream: CommitTrimTensor<'_, { T }, D, Chip, Cluster, Slice, Time, Packet>,
+        stream: TuTensor<'_, { T }, P, D, Chip, Cluster, Slice, Time, Packet>,
     ) {
         stream.commit_view(self);
     }
@@ -610,9 +610,9 @@ impl<
 {
     type Output = ();
 
-    fn store<Time: M, Packet: M>(
+    fn store<P: Position + CanApplyCommit, Time: M, Packet: M>(
         self,
-        stream: CommitTrimTensor<'_, { T }, D, Chip, Cluster, Slice, Time, Packet>,
+        stream: TuTensor<'_, { T }, P, D, Chip, Cluster, Slice, Time, Packet>,
     ) {
         stream.commit_prefix::<Row, _, _>(self.0, self.1.0);
     }
