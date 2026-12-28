@@ -9,7 +9,7 @@ use super::super::{ClInter, ClO, Intermediate, OWeight, Spec, Stack};
 use super::{Rows8, map::*};
 use crate::Module;
 use crate::models::decoder::catalog::Head;
-use crate::models::decoder::launch::{HiddenHbm, Launch};
+use crate::models::decoder::serve::{HiddenHbm, Launch};
 use crate::ops::functional::attention::full::paged;
 use crate::ops::functional::embedding::gather::Gather;
 use crate::ops::functional::embedding::scatter::Scatter;

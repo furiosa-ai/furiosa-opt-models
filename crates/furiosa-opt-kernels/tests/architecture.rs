@@ -62,13 +62,7 @@ const PUBLISHED: &[&str] = &["deepseek_v2"];
 const LAYERS: &[&str] = &["tensor", "ops", "modules", "models"];
 
 /// Files that still compile a decoder's layers for one size by including them by path.
-const INCLUDES: &[&str] = &[
-    "src/models/decoder/dense/layer.rs",
-    "src/models/decoder/dense/mod.rs",
-    "src/models/decoder/llama/dense.rs",
-    "src/models/decoder/llama/nvfp4.rs",
-    "src/models/decoder/qwen3/dense.rs",
-];
+const INCLUDES: &[&str] = &[];
 
 /// Files that still name an operator, and run their own passes.
 const OPERATORS: &[&str] = &[];

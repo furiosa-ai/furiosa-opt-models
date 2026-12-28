@@ -10,7 +10,7 @@ use furiosa_opt_std::prelude::*;
 use super::super::{ClO, Spec, Stack};
 use super::{map::*, tiled::pair, whole::tile::*};
 use crate::Module;
-use crate::models::decoder::launch::{HiddenHbm, Launch};
+use crate::models::decoder::serve::{HiddenHbm, Launch};
 use crate::ops::functional::embedding::scatter::Scatter;
 use crate::ops::primitives::method::Main;
 use gated::{GatedWaves, Half, Middle};

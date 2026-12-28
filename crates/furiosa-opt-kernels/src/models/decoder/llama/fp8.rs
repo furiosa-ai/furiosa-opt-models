@@ -2,7 +2,7 @@
 //! are rotated as projected.
 //!
 //! - The checkpoint's codes and channel scales load unchanged, and each token's activation is
-//!   scaled at launch, as the checkpoint declares.
+//!   scaled at serve, as the checkpoint declares.
 
 use core::marker::PhantomData;
 
@@ -14,7 +14,7 @@ pub use crate::models::decoder::channel_fp8::{
     Capacity, ClDown, ClO, ClQ, Groups, Hidden, KvCodes, KvS, KvWeight, OCodes, OE, OS, OWeight,
     Projections, QCodes, QE, QS, QWeight, QWidth, Reach, Sequences, Slots, Waves, Windows,
 };
-use crate::models::decoder::launch;
+use crate::models::decoder::serve as driver;
 use crate::models::decoder::{
     self,
     catalog::{Geometry, Head},
@@ -28,16 +28,17 @@ use crate::tensor::{
     memory::{Hbm, Layered, Memory},
     parallel::Chip,
 };
+pub use serve::layers;
 
 pub type Size = super::Size31<"FP8">;
 pub type Intermediate = <Size as Geometry>::Intermediate;
 pub type Vocabulary = <Size as Geometry>::Vocabulary;
 pub const DEPTH: usize = <Size as Geometry>::LAYERS;
 pub const EPSILON: usize = <Size as Geometry>::EPSILON;
-pub type Norm<W, X = Hbm> = launch::Norm<W, EPSILON, X>;
-pub type HiddenHbm = launch::HiddenHbm<Size>;
-pub type RotHbm = launch::RotHbm<Size>;
-pub type Work = launch::Work<Size>;
+pub type Norm<W, X = Hbm> = driver::Norm<W, EPSILON, X>;
+pub type HiddenHbm = driver::HiddenHbm<Size>;
+pub type RotHbm = driver::RotHbm<Size>;
+pub type Work = driver::Work<Size>;
 
 // A cluster's half of the feed-forward's hidden features, then their 16th, 32nd and 64th parts.
 axes![
@@ -157,7 +158,7 @@ pub mod serve {
     use crate::models::decoder::{
         catalog::{Head, KvHeads},
         channel_fp8::layer::Layers,
-        launch,
+        serve as driver,
     };
     use crate::ops::functional::rotary::Rotation;
     use crate::tensor::{cache::Blocks, parallel::Chip, scalar::Value};
@@ -176,7 +177,7 @@ pub mod serve {
         slots: &HbmTensor<i32, Chip, m![Reach]>,
         work: &Work,
     ) -> HiddenHbm {
-        launch::run_layers::<Size, Stack<DEPTH>, Layers<Spec, DEPTH, EPSILON>, DEPTH>(
+        driver::run_layers::<Size, Stack<DEPTH>, Layers<Spec, DEPTH, EPSILON>, DEPTH>(
             device, stack, rows, input, rotation, blocks, slots, work,
         )
     }

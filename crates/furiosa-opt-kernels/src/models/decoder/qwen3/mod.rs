@@ -326,7 +326,7 @@ pub type Qwen3Model<
 >;
 
 /// What the one catalog binding is generic over, private to Qwen3.
-mod catalog {
+pub(crate) mod catalog {
     /// The catalog binding's body of `ModelSize` in `Projection` form, with `Element` rotary values
     /// over `Mem`, at the layer count the size's layer array holds.
     pub trait Depth<ModelSize, Projection, Element, Mem> {

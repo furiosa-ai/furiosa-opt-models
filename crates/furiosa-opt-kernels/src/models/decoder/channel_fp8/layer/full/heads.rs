@@ -14,7 +14,7 @@ use super::super::{map::*, tiled::pair::OWeightDm, whole::tile::*};
 use super::wave::*;
 use crate::Module;
 use crate::models::decoder::catalog::{Head, KvHeads};
-use crate::models::decoder::launch::{HiddenHbm, RotHbm};
+use crate::models::decoder::serve::{HiddenHbm, RotHbm};
 use crate::ops::{
     functional::{
         linear::dot::{Contract, Descale},

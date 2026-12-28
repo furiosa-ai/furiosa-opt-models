@@ -1,185 +1,450 @@
 //! BF16 weights as the catalog stores them, an output row at a time: how each reaches the slices
 //! that multiply it.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
+use super::layer::rows::{
+    DownTrf, GateTrf, KeyTrf, KvStore, Lowered, MlpOut, OutputTrf, Projected, QProduct, QueryTrf,
+};
 use super::{
-    DownIn, DownPart, DownTile, GatePad, HeadGain, HeadsIn, HeadsPad, HiddenHalf, InterHalf,
-    InterPart, InterTile, KeysIn, KeysPad, MlpIn, OPart, OutputIn, OutputPad, Size, gain,
-    stack::{
-        ClInter, ClO, ClQ, DEPTH, EPSILON, Groups, Hidden, Intermediate, QWidth, serve::Decoded,
-    },
+    ClInter, ClO, ClQ, DownE, DownWS, Few, GateE, GateS, Groups, HeadGainDm, Hidden, Intermediate,
+    KeyE, KeyS, Many, Mode, Multiply, OutputE, OutputS, QueryE, QueryS, Spec,
 };
 use crate::Module;
 use crate::models::decoder::{
-    self,
-    catalog::{Head, KvHeads},
+    self, Decode,
+    catalog::{Geometry, Head, KvHeads},
     form::Affine,
     qwen3,
+    serve::{Decoded, HiddenHbm},
 };
+use crate::ops::functional::activation::swiglu::Down as SwiGluDown;
+use crate::ops::functional::normalization::RmsNorm;
 use crate::tensor::{
+    map::ConstMapping,
     memory::{Hbm, Layered},
     parallel::Chip,
 };
-use furiosa_opt_std::prelude::*;
-pub use plain::{self as few, self as many};
 
 axes![Term = 2];
 
-pub type Base = decoder::Base<Size, Affine>;
-pub type Stack<const L: usize> = qwen3::Layer<Size, Affine, bf16, Layered<L, Hbm>>;
-pub type Layer = qwen3::Layer<Size, Affine, bf16, Hbm>;
+/// Tiling and optional head-norm configuration for a BF16 catalog decoder.
+pub trait Config<const EPSILON: usize>: Sized + 'static {
+    type Size: Geometry<
+            Hidden = Self::HiddenAxis,
+            Norm<Self::HiddenAxis, Hbm> = decoder::serve::Norm<Self::HiddenAxis, EPSILON>,
+        > + qwen3::Front
+        + Decode
+        + 'static;
+    type HiddenAxis: AxisName;
+
+    type HiddenHalf: AxisName;
+    type OPart: AxisName;
+    type DownPart: AxisName;
+    type DownTile: AxisName;
+    type InterHalf: AxisName;
+    type InterPart: AxisName;
+    type InterTile: AxisName;
+    type Wide: AxisName;
+
+    type RowsIn: ConstMapping + Count + 'static;
+    type RowsPad: ConstMapping + Count + 'static;
+    type HeadsIn: ConstMapping + Count + 'static;
+    type KeysIn: ConstMapping + Count + 'static;
+    type OutputIn: ConstMapping + Count + 'static;
+    type MlpIn: ConstMapping + Count + 'static;
+    type DownIn: ConstMapping + Count + 'static;
+    type HeadsPad: ConstMapping + Count + 'static;
+    type KeysPad: ConstMapping + Count + 'static;
+    type OutputPad: ConstMapping + Count + 'static;
+    type GatePad: ConstMapping + Count + 'static;
+
+    type HeadGain<S: M>;
+
+    fn layer<const L: usize>(
+        stack: &qwen3::Layer<Self::Size, Affine, bf16, Layered<L, Hbm>>,
+        index: usize,
+    ) -> qwen3::Layer<Self::Size, Affine, bf16, Hbm>
+    where
+        SwiGluDown<<Self::Size as Geometry>::Intermediate>: AxisName;
+
+    fn head_gains<Q: M, K: M>(
+        device: &mut Device,
+        layer: &qwen3::Layer<Self::Size, Affine, bf16, Hbm>,
+    ) -> (Self::HeadGain<Q>, Self::HeadGain<K>)
+    where
+        SwiGluDown<<Self::Size as Geometry>::Intermediate>: AxisName;
+
+    fn normalize_head<T, S: M, const E: usize>(
+        device: &mut Device,
+        rows: T,
+        gain: &Self::HeadGain<S>,
+    ) -> T
+    where
+        RmsNorm<Head, E, Chip, ()>: for<'a> Module<(&'a T, &'a HeadGainDm<S>), Output = T>;
+}
+
+/// [`Spec`] adapter for any BF16 catalog decoder implementing [`Config`].
+pub struct Plain<C, const EPSILON: usize>(PhantomData<fn() -> C>);
 
 /// A weight whose transfer is queued; BF16 is multiplied as it lands.
 pub type Staged<C, S, E> = DmTensor<bf16, Chip, C, S, E>;
 
-pub type QuerySplit = m![KvHeads % 4, Groups];
-pub type QueryOut = m![Head];
-pub type HeadRows = m![Hidden / ({ HeadsIn })];
-pub type QueryS = m![1 # ({ HeadsPad }), KvHeads % 4, Groups, Hidden / ({ HeadsIn })];
-pub type KeyS = m![1 # ({ KeysPad }), KvHeads % 4, Hidden / ({ KeysIn })];
-pub type QueryE = m![Head, Hidden % ({ HeadsIn })];
-pub type KeyE = m![Head, Hidden % ({ KeysIn })];
-pub type OutputS = m![1 # ({ OutputPad }), Hidden % HiddenHalf / OPart, QWidth / ({ OutputIn })];
-pub type OutputE = m![Hidden % OPart, QWidth % ({ OutputIn })];
-pub type GateS = m![1 # ({ GatePad }), Intermediate % InterHalf / InterPart, Hidden / ({ MlpIn })];
-pub type GateE = m![Intermediate % InterTile, Hidden % ({ MlpIn })];
-pub type DownWS = m![Hidden % HiddenHalf / DownPart, Intermediate / ({ DownIn })];
-pub type DownE = m![Hidden % DownTile, Intermediate % ({ DownIn })];
-
-type Heads = (
-    Staged<ClQ, QueryS, QueryE>,
-    Staged<ClQ, KeyS, KeyE>,
-    Staged<ClQ, KeyS, KeyE>,
-);
-type GateUp = (Staged<ClInter, GateS, GateE>, Staged<ClInter, GateS, GateE>);
-
-/// What restoring a weight reads beside it: nothing.
-pub type Constants = ();
-
-/// BF16 is multiplied as it landed, whatever its rows.
-pub mod plain {
-    use super::*;
-
-    #[inline]
-    pub fn ready<C: M, S: M, E: M>(
-        _: &mut Device,
-        (): &Constants,
-        _: usize,
-        weight: Staged<C, S, E>,
-    ) -> Staged<C, S, E> {
-        weight
-    }
-}
-
-/// What only the key and the value projection read: their share of the features is not the query's.
-pub type Apart<T> = T;
-
 /// The output projection's weights, which the attention before it loads into their place once its
 /// last history read is in flight: the scores that follow need no transfer.
-pub struct Guest<'l>(pub &'l Layer);
+pub struct Guest<'l, C: Config<EPSILON>, const EPSILON: usize>(
+    pub &'l qwen3::Layer<C::Size, Affine, bf16, Hbm>,
+)
+where
+    SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName;
 
-impl Guest<'_> {
-    /// Where the weights go.
-    #[inline]
-    pub fn place() -> Staged<ClO, OutputS, OutputE> {
-        DmTensor::new()
-    }
-}
-
-impl Module<&mut Staged<ClO, OutputS, OutputE>> for Guest<'_> {
+impl<C: Config<EPSILON>, const EPSILON: usize>
+    Module<
+        &mut Staged<ClO<Plain<C, EPSILON>>, OutputS<Plain<C, EPSILON>>, OutputE<Plain<C, EPSILON>>>,
+    > for Guest<'_, C, EPSILON>
+where
+    SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName,
+{
     type Output = ();
 
     #[inline]
-    fn forward(&self, device: &mut Device, place: &mut Staged<ClO, OutputS, OutputE>) {
+    fn forward(
+        &self,
+        device: &mut Device,
+        place: &mut Staged<
+            ClO<Plain<C, EPSILON>>,
+            OutputS<Plain<C, EPSILON>>,
+            OutputE<Plain<C, EPSILON>>,
+        >,
+    ) {
         let output = self.0.self_attn.output.0.weight.view();
         output.to_dm_view(&mut device.tdma, place.view_mut());
     }
 }
 
-/// The base model's launch: the selected rows' hidden values.
-impl<'i, 'a, 's, 'b>
-    Module<(
-        &'i mut decoder::Input<'a, Size>,
-        decoder::State<
-            's,
-            Size,
-            decoder::Stack<'b, [decoder::Layer; DEPTH]>,
-            decoder::Values<Size>,
-        >,
-    )> for decoder::Scheduled<Base>
+impl<C: Config<EPSILON>, const EPSILON: usize> Spec for Plain<C, EPSILON>
+where
+    SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName,
 {
-    type Output = ();
+    type Size = C::Size;
+
+    type HiddenHalf = C::HiddenHalf;
+    type OPart = C::OPart;
+    type DownPart = C::DownPart;
+    type DownTile = C::DownTile;
+    type InterHalf = C::InterHalf;
+    type InterPart = C::InterPart;
+    type InterTile = C::InterTile;
+    type Wide = C::Wide;
+
+    type RowsIn = C::RowsIn;
+    type RowsPad = C::RowsPad;
+    type HeadsIn = C::HeadsIn;
+    type KeysIn = C::KeysIn;
+    type OutputIn = C::OutputIn;
+    type MlpIn = C::MlpIn;
+    type DownIn = C::DownIn;
+    type HeadsPad = C::HeadsPad;
+    type KeysPad = C::KeysPad;
+    type OutputPad = C::OutputPad;
+    type GatePad = C::GatePad;
+
+    type QuerySplit = m![KvHeads % 4, { Symbol<Groups<Self>> }];
+    type QueryOut = m![Head];
+    type HeadRows = m![{ Symbol<Hidden<Self>> } / ({ Self::HeadsIn })];
+
+    type Stack<const L: usize> = qwen3::Layer<C::Size, Affine, bf16, Layered<L, Hbm>>;
+    type Layer = qwen3::Layer<C::Size, Affine, bf16, Hbm>;
+    type Constants = ();
+    type Apart<T> = T;
+    type HeadGain<S: M> = C::HeadGain<S>;
+
+    type StagedQuery = Staged<ClQ, QueryS<Self>, QueryE<Self>>;
+    type StagedKey = Staged<ClQ, KeyS<Self>, KeyE<Self>>;
+    type StagedOutput = Staged<ClO<Self>, OutputS<Self>, OutputE<Self>>;
+    type StagedGate = Staged<ClInter<Self>, GateS<Self>, GateE<Self>>;
+    type StagedDown = Staged<ClO<Self>, DownWS<Self>, DownE<Self>>;
+
+    type Guest<'l> = Guest<'l, C, EPSILON>;
 
     #[inline]
-    fn forward(
-        &self,
+    fn layer<const L: usize>(stack: &Self::Stack<L>, index: usize) -> Self::Layer {
+        C::layer(stack, index)
+    }
+
+    #[inline]
+    fn constants<const L: usize>(_: &mut Device, _: &Self::Stack<L>) -> Self::Constants {}
+
+    #[inline]
+    fn input_norm(layer: &Self::Layer) -> &HbmTensor<bf16, Chip, m![{ Symbol<Hidden<Self>> }]> {
+        &layer.input_layernorm.weight.tensor
+    }
+
+    #[inline]
+    fn post_norm(layer: &Self::Layer) -> &HbmTensor<bf16, Chip, m![{ Symbol<Hidden<Self>> }]> {
+        &layer.post_attention_layernorm.weight.tensor
+    }
+
+    #[inline]
+    fn guest(layer: &Self::Layer) -> Self::Guest<'_> {
+        Guest(layer)
+    }
+
+    #[inline]
+    fn output_place() -> Self::StagedOutput {
+        DmTensor::new()
+    }
+
+    #[inline]
+    fn head_gains<Q: M, K: M>(
         device: &mut Device,
-        (input, (body, rows)): (
-            &'i mut decoder::Input<'a, Size>,
-            decoder::State<
-                's,
-                Size,
-                decoder::Stack<'b, [decoder::Layer; DEPTH]>,
-                decoder::Values<Size>,
-            >,
-        ),
-    ) {
-        let (head, selected) = Decoded(&self.model).forward(device, (input, body));
-        selected.hidden(device, &head, rows);
+        layer: &Self::Layer,
+    ) -> (Self::HeadGain<Q>, Self::HeadGain<K>) {
+        C::head_gains(device, layer)
+    }
+
+    #[inline]
+    fn normalize_head<T, S: M, const E: usize>(
+        device: &mut Device,
+        rows: T,
+        gain: &Self::HeadGain<S>,
+    ) -> T
+    where
+        RmsNorm<Head, E, Chip, ()>: for<'a> Module<(&'a T, &'a HeadGainDm<S>), Output = T>,
+    {
+        C::normalize_head::<T, S, E>(device, rows, gain)
+    }
+
+    #[inline]
+    fn apart<T>(device: &mut Device, make: impl FnOnce(&mut Device) -> T) -> Self::Apart<T> {
+        make(device)
+    }
+
+    #[inline]
+    fn apart_from<T, U>(
+        device: &mut Device,
+        from: &Self::Apart<T>,
+        make: impl FnOnce(&mut Device, &T) -> U,
+    ) -> Self::Apart<U> {
+        make(device, from)
+    }
+
+    #[inline]
+    fn key_register<'a, R: AxisName>(
+        _: &'a QueryTrf<Self, R>,
+        key: &'a Self::Apart<KeyTrf<Self, R>>,
+    ) -> &'a KeyTrf<Self, R> {
+        key
+    }
+
+    #[inline]
+    fn split_heads<S: M, E: M, T: M, F: M>(
+        _: &mut Device,
+        heads: DmTensor<bf16, Chip, ClQ, S, E>,
+    ) -> DmTensor<bf16, Chip, ClQ, T, F> {
+        // SAFETY: the projection leaves a head's rows in the slices, and the order, the stores name.
+        unsafe { heads.reshape() }
+    }
+
+    #[inline]
+    fn stage_heads(
+        device: &mut Device,
+        layer: &Self::Layer,
+    ) -> (Self::StagedQuery, Self::StagedKey, Self::StagedKey) {
+        let heads = &layer.self_attn.qkv.projection.projection;
+        // SAFETY: a query head is its group of its KV head, in the same order.
+        let query = unsafe {
+            let query = heads.query.0.weight.view();
+            query.reshape::<Chip, m![KvHeads, { Symbol<Groups<Self>> }, Head, { Symbol<Hidden<Self>> }]>()
+        };
+        (
+            query.to_dm(&mut device.tdma),
+            heads.key.0.weight.to_dm(&mut device.tdma),
+            heads.value.0.weight.to_dm(&mut device.tdma),
+        )
+    }
+
+    #[inline]
+    fn stage_output(device: &mut Device, layer: &Self::Layer) -> Self::StagedOutput {
+        let output = &layer.self_attn.output.0.weight;
+        output.to_dm(&mut device.tdma)
+    }
+
+    #[inline]
+    fn stage_gate_up(
+        device: &mut Device,
+        layer: &Self::Layer,
+        tile: usize,
+    ) -> (Self::StagedGate, Self::StagedGate) {
+        let (weights, _) = layer.mlp.parts();
+        let mut term = |term: usize| -> Self::StagedGate {
+            // SAFETY: the gate's output rows come first, then the up projection's.
+            let weights = unsafe {
+                let weights = weights.affine.weight.view();
+                weights.reshape::<Chip, m![Term, { Symbol<Intermediate<Self>> }, { Symbol<Hidden<Self>> }]>()
+            };
+            weights
+                .tile::<
+                    m![Term],
+                    1,
+                    m![Term = 1 # Term, { Symbol<Intermediate<Self>> }, { Symbol<Hidden<Self>> }],
+                >(term)
+                .tile::<
+                    m![{ Symbol<Intermediate<Self>> } % ({ Symbol<C::InterPart> }) / ({ Symbol<C::InterTile> })],
+                    1,
+                    m![
+                        Term = 1 # Term,
+                        { Symbol<Intermediate<Self>> } / ({ Symbol<C::InterPart> }),
+                        { Symbol<Intermediate<Self>> } % ({ Symbol<C::InterPart> }) / ({ Symbol<C::InterTile> })
+                            = 1 # ({ Symbol<C::InterPart> } / ({ Symbol<C::InterTile> })),
+                        { Symbol<Intermediate<Self>> } % ({ Symbol<C::InterTile> }),
+                        { Symbol<Hidden<Self>> }
+                    ],
+                >(tile)
+                .to_dm(&mut device.tdma)
+        };
+        (term(0), term(1))
+    }
+
+    #[inline]
+    fn stage_down(device: &mut Device, layer: &Self::Layer, tile: usize) -> Self::StagedDown {
+        let (_, down) = layer.mlp.parts();
+        down.affine
+            .weight
+            .view()
+            .tile::<
+                m![{ Symbol<Hidden<Self>> } % ({ Symbol<C::DownPart> }) / ({ Symbol<C::DownTile> })],
+                1,
+                m![
+                    { Symbol<Hidden<Self>> } / ({ Symbol<C::DownPart> }),
+                    { Symbol<Hidden<Self>> } % ({ Symbol<C::DownPart> }) / ({ Symbol<C::DownTile> })
+                        = 1 # ({ Symbol<C::DownPart> } / ({ Symbol<C::DownTile> })),
+                    { Symbol<Hidden<Self>> } % ({ Symbol<C::DownTile> }),
+                    { Symbol<Intermediate<Self>> }
+                ],
+            >(tile)
+            .to_dm(&mut device.tdma)
     }
 }
 
-/// The sequence classifier's launch: the selected rows' scores.
-impl<'i, 'a, 's, 'b>
-    Module<(
-        &'i mut decoder::Input<'a, Size>,
-        decoder::State<
-            's,
-            Size,
-            decoder::Stack<'b, [decoder::Layer; DEPTH]>,
-            decoder::Scores<Size>,
-        >,
-    )> for decoder::Scheduled<decoder::Classifier<Size, Affine>>
+trait PlainMode {}
+impl PlainMode for Few {}
+impl PlainMode for Many {}
+
+impl<C: Config<EPSILON>, M: PlainMode, const EPSILON: usize> Mode<Plain<C, EPSILON>> for M
+where
+    SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName,
 {
-    type Output = ();
+    type ReadyQuery = <Plain<C, EPSILON> as Spec>::StagedQuery;
+    type ReadyKey = <Plain<C, EPSILON> as Spec>::StagedKey;
+    type ReadyOutput = <Plain<C, EPSILON> as Spec>::StagedOutput;
+    type ReadyGate = <Plain<C, EPSILON> as Spec>::StagedGate;
+    type ReadyDown = <Plain<C, EPSILON> as Spec>::StagedDown;
 
     #[inline]
-    fn forward(
-        &self,
+    fn ready_query(_: &mut Device, (): &(), _: usize, w: Self::ReadyQuery) -> Self::ReadyQuery {
+        w
+    }
+    #[inline]
+    fn ready_key(_: &mut Device, (): &(), _: usize, w: Self::ReadyKey) -> Self::ReadyKey {
+        w
+    }
+    #[inline]
+    fn ready_output(_: &mut Device, (): &(), _: usize, w: Self::ReadyOutput) -> Self::ReadyOutput {
+        w
+    }
+    #[inline]
+    fn ready_gate(_: &mut Device, (): &(), _: usize, w: Self::ReadyGate) -> Self::ReadyGate {
+        w
+    }
+    #[inline]
+    fn ready_down(_: &mut Device, (): &(), _: usize, w: Self::ReadyDown) -> Self::ReadyDown {
+        w
+    }
+
+    #[inline]
+    fn mul_query<R: AxisName>(
         device: &mut Device,
-        (input, (body, scores)): (
-            &'i mut decoder::Input<'a, Size>,
-            decoder::State<
-                's,
-                Size,
-                decoder::Stack<'b, [decoder::Layer; DEPTH]>,
-                decoder::Scores<Size>,
-            >,
-        ),
-    ) {
-        let (head, selected) = Decoded(&self.model.model).forward(device, (input, body));
-        self.model.score.read(device, &head, selected, scores);
+        rows: &QueryTrf<Plain<C, EPSILON>, R>,
+        weight: &Self::ReadyQuery,
+        constants: &(),
+        entry: usize,
+    ) -> QProduct<Plain<C, EPSILON>, R> {
+        Multiply::<QProduct<Plain<C, EPSILON>, R>>::new()
+            .forward(device, (rows, weight, constants, entry))
+    }
+
+    #[inline]
+    fn mul_key<R: AxisName>(
+        device: &mut Device,
+        rows: &KeyTrf<Plain<C, EPSILON>, R>,
+        weight: &Self::ReadyKey,
+        constants: &(),
+        entry: usize,
+    ) -> KvStore<Plain<C, EPSILON>, R> {
+        Multiply::<KvStore<Plain<C, EPSILON>, R>>::new()
+            .forward(device, (rows, weight, constants, entry))
+    }
+
+    #[inline]
+    fn mul_output<R: AxisName>(
+        device: &mut Device,
+        rows: &OutputTrf<Plain<C, EPSILON>, R>,
+        weight: &Self::ReadyOutput,
+        constants: &(),
+        entry: usize,
+    ) -> Projected<Plain<C, EPSILON>, R> {
+        Multiply::<Projected<Plain<C, EPSILON>, R>>::new()
+            .forward(device, (rows, weight, constants, entry))
+    }
+
+    #[inline]
+    fn mul_gate<R: AxisName>(
+        device: &mut Device,
+        rows: &GateTrf<Plain<C, EPSILON>, R>,
+        weight: &Self::ReadyGate,
+        constants: &(),
+        entry: usize,
+    ) -> MlpOut<Plain<C, EPSILON>, R> {
+        Multiply::<MlpOut<Plain<C, EPSILON>, R>>::new()
+            .forward(device, (rows, weight, constants, entry))
+    }
+
+    #[inline]
+    fn mul_down<R: AxisName>(
+        device: &mut Device,
+        rows: &DownTrf<Plain<C, EPSILON>, R>,
+        weight: &Self::ReadyDown,
+        constants: &(),
+        entry: usize,
+    ) -> Lowered<Plain<C, EPSILON>, R> {
+        Multiply::<Lowered<Plain<C, EPSILON>, R>>::new()
+            .forward(device, (rows, weight, constants, entry))
     }
 }
 
 /// The state of a launch whose layers run `N` adapters.
-type Adapted<'s, 'b, 't, const N: usize, Output> = decoder::State<
+type Adapted<'s, 'b, 't, S, const DEPTH: usize, const N: usize, Output> = decoder::State<
     's,
-    Size,
-    decoder::Stack<'b, [decoder::Layer<decoder::Adapted<'t, Size, N>>; DEPTH]>,
+    S,
+    decoder::Stack<'b, [decoder::Layer<decoder::Adapted<'t, S, N>>; DEPTH]>,
     Output,
 >;
 
 /// A launch that runs adapters takes the family's loop, whose projections add their terms.
-impl<'i, 'a, 's, 'b, 't, Root, Output, const N: usize>
+impl<'i, 'a, 's, 'b, 't, S, Root, Output, const DEPTH: usize, const N: usize>
     Module<(
-        &'i mut decoder::Input<'a, Size>,
-        Adapted<'s, 'b, 't, N, Output>,
+        &'i mut decoder::Input<'a, S>,
+        Adapted<'s, 'b, 't, S, DEPTH, N, Output>,
     )> for decoder::Scheduled<Root>
 where
+    S: Geometry + Decode + 'static,
     Root: Module<
             (
-                &'i mut decoder::Input<'a, Size>,
-                Adapted<'s, 'b, 't, N, Output>,
+                &'i mut decoder::Input<'a, S>,
+                Adapted<'s, 'b, 't, S, DEPTH, N, Output>,
             ),
             Output = (),
         >,
@@ -191,119 +456,160 @@ where
         &self,
         device: &mut Device,
         args: (
-            &'i mut decoder::Input<'a, Size>,
-            Adapted<'s, 'b, 't, N, Output>,
+            &'i mut decoder::Input<'a, S>,
+            Adapted<'s, 'b, 't, S, DEPTH, N, Output>,
         ),
     ) {
         self.model.forward(device, args);
     }
 }
 
+/// Runs a BF16 catalog causal LM through its [`Optimized`](crate::Optimized) dense layer stack.
 #[inline]
-pub fn layer<const L: usize>(stack: &Stack<L>, index: usize) -> Layer {
-    qwen3::layer::<Size, Affine, bf16, Hbm, Hidden, EPSILON, L>(stack, index)
-}
-
-#[inline]
-pub fn constants<const L: usize>(_: &mut Device, _: &Stack<L>) -> Constants {}
-
-#[inline]
-pub fn apart<T>(device: &mut Device, make: impl FnOnce(&mut Device) -> T) -> Apart<T> {
-    make(device)
-}
-
-#[inline]
-pub fn apart_from<T, U>(
+pub fn forward_lm<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
     device: &mut Device,
-    from: &Apart<T>,
-    make: impl FnOnce(&mut Device, &T) -> U,
-) -> Apart<U> {
-    make(device, from)
+    model: &decoder::Model<C::Size, Affine>,
+    (input, (body, tokens)): (
+        &'i mut decoder::Input<'a, C::Size>,
+        decoder::State<'s, C::Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+    ),
+) where
+    SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName,
+    <C::Size as Geometry>::Layers<()>: qwen3::catalog::Depth<
+            C::Size,
+            Affine,
+            bf16,
+            Hbm,
+            Body = decoder::serve::DecoderBody<
+                C::Size,
+                qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
+                EPSILON,
+            >,
+        >,
+    qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>: 'static,
+{
+    let (head, selected) = Decoded::<
+        C::Size,
+        qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
+        Affine,
+        super::layer::Layers<Plain<C, EPSILON>, DEPTH, EPSILON>,
+        DEPTH,
+        EPSILON,
+    >::new(&model.model)
+    .forward(device, (input, body));
+    model.lm_head.read(device, &head, selected, tokens);
 }
 
-/// The register the key and the value projection read.
+/// Runs a BF16 catalog base model through its [`Optimized`](crate::Optimized) dense layer stack.
 #[inline]
-pub fn key_register<'a, Q, K>(_: &'a Q, key: &'a Apart<K>) -> &'a K {
-    key
+pub fn forward_base<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
+    device: &mut Device,
+    base: &decoder::Base<C::Size, Affine>,
+    (input, (body, rows)): (
+        &'i mut decoder::Input<'a, C::Size>,
+        decoder::State<
+            's,
+            C::Size,
+            decoder::Stack<'b, [decoder::Layer; DEPTH]>,
+            decoder::Values<C::Size>,
+        >,
+    ),
+) where
+    SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName,
+    <C::Size as Geometry>::Layers<()>: qwen3::catalog::Depth<
+            C::Size,
+            Affine,
+            bf16,
+            Hbm,
+            Body = decoder::serve::DecoderBody<
+                C::Size,
+                qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
+                EPSILON,
+            >,
+        >,
+    qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>: 'static,
+{
+    let (head, selected) = Decoded::<
+        C::Size,
+        qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
+        Affine,
+        super::layer::Layers<Plain<C, EPSILON>, DEPTH, EPSILON>,
+        DEPTH,
+        EPSILON,
+    >::new(base)
+    .forward(device, (input, body));
+    selected.hidden(device, &head, rows);
 }
 
-/// Each query head has its own slices already.
+/// Runs a BF16 catalog sequence classifier through its [`Optimized`](crate::Optimized) dense layer stack.
 #[inline]
-pub fn split_heads<S: M, E: M, T: M, F: M>(
-    _: &mut Device,
-    heads: DmTensor<bf16, Chip, ClQ, S, E>,
-) -> DmTensor<bf16, Chip, ClQ, T, F> {
-    // SAFETY: the projection leaves a head's rows in the slices, and the order, the stores name.
-    unsafe { heads.reshape() }
+pub fn forward_classifier<
+    'i,
+    'a,
+    's,
+    'b,
+    C: Config<EPSILON>,
+    const DEPTH: usize,
+    const EPSILON: usize,
+>(
+    device: &mut Device,
+    classifier: &decoder::Classifier<C::Size, Affine>,
+    (input, (body, scores)): (
+        &'i mut decoder::Input<'a, C::Size>,
+        decoder::State<
+            's,
+            C::Size,
+            decoder::Stack<'b, [decoder::Layer; DEPTH]>,
+            decoder::Scores<C::Size>,
+        >,
+    ),
+) where
+    SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName,
+    <C::Size as Geometry>::Layers<()>: qwen3::catalog::Depth<
+            C::Size,
+            Affine,
+            bf16,
+            Hbm,
+            Body = decoder::serve::DecoderBody<
+                C::Size,
+                qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
+                EPSILON,
+            >,
+        >,
+    qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>: 'static,
+{
+    let (head, selected) = Decoded::<
+        C::Size,
+        qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
+        Affine,
+        super::layer::Layers<Plain<C, EPSILON>, DEPTH, EPSILON>,
+        DEPTH,
+        EPSILON,
+    >::new(&classifier.model)
+    .forward(device, (input, body));
+    classifier.score.read(device, &head, selected, scores);
 }
 
+/// Runs a BF16 catalog layer stack alone.
 #[inline]
-pub fn stage_heads(device: &mut Device, layer: &Layer) -> Heads {
-    let heads = &layer.self_attn.qkv.projection.projection;
-    // SAFETY: a query head is its group of its KV head, in the same order.
-    let query = unsafe {
-        let query = heads.query.0.weight.view();
-        query.reshape::<Chip, m![KvHeads, Groups, Head, Hidden]>()
-    };
-    (
-        query.to_dm(&mut device.tdma),
-        heads.key.0.weight.to_dm(&mut device.tdma),
-        heads.value.0.weight.to_dm(&mut device.tdma),
-    )
-}
-
-#[inline]
-pub fn stage_output(device: &mut Device, layer: &Layer) -> Staged<ClO, OutputS, OutputE> {
-    let output = &layer.self_attn.output.0.weight;
-    output.to_dm(&mut device.tdma)
-}
-
-/// Output tile `tile` of the gate and of the up projection.
-#[inline]
-pub fn stage_gate_up(device: &mut Device, layer: &Layer, tile: usize) -> GateUp {
-    let (weights, _) = layer.mlp.parts();
-    let mut term = |term: usize| -> Staged<ClInter, GateS, GateE> {
-        // SAFETY: the gate's output rows come first, then the up projection's.
-        let weights = unsafe {
-            let weights = weights.affine.weight.view();
-            weights.reshape::<Chip, m![Term, Intermediate, Hidden]>()
-        };
-        weights
-            .tile::<m![Term], 1, m![Term = 1 # Term, Intermediate, Hidden]>(term)
-            .tile::<m![Intermediate % InterPart / InterTile], 1, m![
-                Term = 1 # Term,
-                Intermediate / InterPart,
-                Intermediate % InterPart / InterTile = 1 # (InterPart / InterTile),
-                Intermediate % InterTile,
-                Hidden
-            ]>(tile)
-            .to_dm(&mut device.tdma)
-    };
-    (term(0), term(1))
-}
-
-/// Output tile `tile` of the down projection.
-#[inline]
-pub fn stage_down(device: &mut Device, layer: &Layer, tile: usize) -> Staged<ClO, DownWS, DownE> {
-    let (_, down) = layer.mlp.parts();
-    down.affine
-        .weight
-        .view()
-        .tile::<m![Hidden % DownPart / DownTile], 1, m![
-            Hidden / DownPart,
-            Hidden % DownPart / DownTile = 1 # (DownPart / DownTile),
-            Hidden % DownTile,
-            Intermediate
-        ]>(tile)
-        .to_dm(&mut device.tdma)
-}
-
-/// The gains of `layer`'s query and key heads.
-#[inline]
-pub fn head_gains<Q: M, K: M>(device: &mut Device, layer: &Layer) -> (HeadGain<Q>, HeadGain<K>) {
-    let heads = &layer.self_attn.qkv.projection;
-    (
-        gain(device, &heads.query_norm),
-        gain(device, &heads.key_norm),
-    )
+#[allow(clippy::too_many_arguments)]
+pub fn run_layers<C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
+    device: &mut Device,
+    stack: &qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
+    rows: &crate::tensor::scalar::Value,
+    input: &HiddenHbm<C::Size>,
+    rotation: &crate::ops::functional::rotary::Rotation<Head, Chip, decoder::Capacity<C::Size>>,
+    blocks: &mut crate::tensor::cache::Blocks<KvHeads, Head>,
+    slots: &HbmTensor<i32, Chip, m![{ Symbol<<C::Size as Decode>::Reach> }]>,
+    work: &decoder::serve::Work<C::Size>,
+) -> HiddenHbm<C::Size>
+where
+    SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName,
+{
+    decoder::serve::run_layers::<
+        C::Size,
+        qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
+        super::layer::Layers<Plain<C, EPSILON>, DEPTH, EPSILON>,
+        DEPTH,
+    >(device, stack, rows, input, rotation, blocks, slots, work)
 }

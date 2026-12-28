@@ -9,7 +9,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::{Capacity, Spec, Stack};
-use crate::models::decoder::launch::{HiddenHbm, Launch};
+use crate::models::decoder::serve::{HiddenHbm, Launch};
 use crate::{Module, Optimized};
 
 mod full;

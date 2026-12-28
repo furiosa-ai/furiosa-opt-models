@@ -10,7 +10,7 @@ use super::super::{
 };
 use crate::Module;
 use crate::models::decoder::catalog::{Head, KvHeads};
-use crate::models::decoder::launch::SCALE;
+use crate::models::decoder::serve::SCALE;
 use crate::ops::functional::activation::SwiGlu;
 use crate::ops::functional::activation::elementwise::add::Add;
 use crate::ops::functional::attention;
