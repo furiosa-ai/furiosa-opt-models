@@ -1,7 +1,8 @@
 use super::*;
 use crate::Module;
-use crate::ops::primitives::Contramap;
+use crate::ops::primitives::fold::dot::products::{Products, Stay};
 use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::{Contramap, Fold, Monoid, Packets, Prefix};
 use core::marker::PhantomData;
 use std::borrow::Borrow;
 
@@ -63,40 +64,35 @@ where
             Reduced<G, Heads, G::Copies>,
             m![Heads % (Heads / 8), Tile % 8, Head],
         > = DmTensor::new();
-        let products = context.main.begin(weight.view())
-            .fetch::<Outputs<Heads, Head>, m![Hidden % 64]>()
-            .collect::<m![{ Outputs<Heads, Head> }, Hidden % 64 / 32], m![Hidden % 32]>()
-            .contract_outer::<
-                m![{ Outputs<Heads, Head> }, G, Tile / 8],
-                m![Hidden % 64],
-                _,
-                _,
-                _,
-            >(lanes)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![{ Outputs<Heads, Head> }, G, Tile / 8]>()
-            .contract_lane::<
-                m![{ Outputs<Heads, Head> }, G, Tile / 8],
-                m![Tile % 8],
-            >(LaneMode::Interleaved)
-            .vector_init()
-            .vector_inter_slice_reduce::<Reduced<G, Heads, G::Copies>,
-                m![Heads % (Heads / 8), Head / 64, Head % 64]>(InterSliceReduceOpF32::Add)
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Heads % (Heads / 8), Head / 64, Head % 64, Tile % 8 / 4],
-                m![Tile % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &row)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), head)
-            .vector_widen_concat::<m![Heads % (Heads / 8), Head / 64, Head % 64], m![Tile % 8]>()
-            .vector_final()
-            .cast::<bf16, m![Tile % 8 # 16]>()
-            .transpose::<m![Heads % (Heads / 8), Head / 64, Head % 64 / 4, Tile % 8],
-                m![Head % 4 # 16]>()
-            .commit_trim::<m![Head % 4]>();
+        let products = Fold::<
+            { Monoid::Sum },
+            DmTensor<bf16, Chip, Cluster<Heads>, Reduced<G, Heads, G::Copies>, m![1]>,
+            Products<
+                Packets<Outputs<Heads, Head>, m![Hidden % 64]>,
+                Packets<m![{ Outputs<Heads, Head> }, Hidden % 64 / 32], m![Hidden % 32]>,
+                Packets<m![{ Outputs<Heads, Head> }, G, Tile / 8], m![Hidden % 64]>,
+                Packets<m![{ Outputs<Heads, Head> }, G, Tile / 8], m![1]>,
+                Packets<m![{ Outputs<Heads, Head> }, G, Tile / 8], m![Tile % 8]>,
+            >,
+        >::rescaled::<
+            m![Heads % (Heads / 8), Head / 64, Head % 64],
+            m![Heads % (Heads / 8), Head / 64, Head % 64 / 4, Tile % 8],
+            m![Head % 4],
+            _,
+            _,
+            _,
+            _,
+        >(Stay, LaneMode::Interleaved, |x| {
+            x.narrow().mul(&row).mul1(head).widen()
+        });
         if const { G::SIZE == 1 } {
-            products.commit_prefix::<m![Tile / 8], _, _>(output.view_mut(), groups)
+            let live = Prefix::<m![Tile / 8]>::new(groups);
+            products.forward(
+                &mut *context,
+                (weight.view(), lanes, (output.view_mut(), live)),
+            );
         } else {
-            products.commit_view(output.view_mut())
+            products.forward(&mut *context, (weight.view(), lanes, output.view_mut()));
         }
         // SAFETY: BF16's slice names for Reduced's slices; no sum moves.
         unsafe { output.reshape() }

@@ -3,7 +3,7 @@
 
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::stage::{self, Tag};
+use furiosa_opt_std::prelude::stage::{self, Standalone, Tag, VeOrder, Way};
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
@@ -284,6 +284,77 @@ impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out, Time: M, Kept: M>
     }
 }
 
+/// The sums [`Between`] slices in `Rows` packets, and then a stage function of them, eight lanes
+/// wide.
+pub struct Then<Rows, F>(F, PhantomData<Rows>);
+
+impl<
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Sums: Order,
+    Out,
+    Rows: M,
+    F,
+    Stage,
+    Stashed,
+    Time: M,
+    Kept: M,
+> Finish<Chip, Cluster, Slice, To, Sums, Out> for Turned<Then<Rows, F>, Time, Kept>
+where
+    F: for<'l> Fn(
+        Lanes<
+            'l,
+            { Tu::Main },
+            Tag,
+            Chip,
+            Cluster,
+            To,
+            Rows,
+            Sums::Packet,
+            f32,
+            Fresh,
+            Standalone,
+            { VeOrder::InterFirst },
+            { Way::Way8 },
+        >,
+    ) -> Lanes<
+        'l,
+        { Tu::Main },
+        Stage,
+        Chip,
+        Cluster,
+        To,
+        Rows,
+        Sums::Packet,
+        f32,
+        Stashed,
+        Standalone,
+        { VeOrder::InterFirst },
+        { Way::Way8 },
+    >,
+    Stage: stage::Stage,
+    Stashed: StashState,
+{
+    type Time = Time;
+    type Packet = Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Time, Kept>
+    where
+        Out: Float,
+    {
+        let stream = sums
+            .vector_init()
+            .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
+            .vector_intra_slice_tag(TagMode::Zero);
+        Out::turn((self.0.0)(Lanes(stream)).0.vector_final())
+    }
+}
+
 /// How a contraction reads, sums its lanes and finishes.
 pub struct Contracted<Route, End> {
     route: Route,
@@ -311,6 +382,57 @@ impl<Out: Float, Chip: M, Cluster: M, To: M, Elem: M, Fetches, Stream, Steps, Ad
         Contracted<Route, End>,
     > {
         Fold(Main, Contracted { route, lanes, end }, PhantomData)
+    }
+
+    /// As [`products`](Self::products), [`Turned`] after `f` of the sums between slices.
+    pub const fn rescaled<Rows, Time, Kept, Route, F, Stage, Stashed>(
+        route: Route,
+        lanes: LaneMode,
+        f: F,
+    ) -> Fold<
+        { Monoid::Sum },
+        DmTensor<Out, Chip, Cluster, To, Elem>,
+        Products<Fetches, Stream, Steps, Added, Sums>,
+        Main,
+        Contracted<Route, Turned<Then<Rows, F>, Time, Kept>>,
+    >
+    where
+        Rows: M,
+        F: for<'l> Fn(
+            Lanes<
+                'l,
+                { Tu::Main },
+                Tag,
+                Chip,
+                Cluster,
+                To,
+                Rows,
+                Sums::Packet,
+                f32,
+                Fresh,
+                Standalone,
+                { VeOrder::InterFirst },
+                { Way::Way8 },
+            >,
+        ) -> Lanes<
+            'l,
+            { Tu::Main },
+            Stage,
+            Chip,
+            Cluster,
+            To,
+            Rows,
+            Sums::Packet,
+            f32,
+            Stashed,
+            Standalone,
+            { VeOrder::InterFirst },
+            { Way::Way8 },
+        >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Self::products(route, lanes, Turned::new(Then(f, PhantomData)))
     }
 
     /// As [`products`](Self::products), with `f` of the sums of each slice.
