@@ -118,6 +118,8 @@ class Projection:
         recurrent = any(o.monoid and o.monoid.op == "OnlineSoftmax" for o in plan.ops)
         slices = chip.cluster.pe.slices * chip.cluster.pes
         rows = chip.cluster.pe.tu.dpe.mac_rows
+        if recurrent and reverse:
+            rows = slices // chip.cluster.pe.slices
         tensors = {t.id: t for t in plan.tensors}
         regs = {t.id for t in plan.tensors if t.memory == Mem.TRF}
         regs.update(
@@ -182,7 +184,7 @@ class Projection:
                     if local_roles and a in local:
                         factor = gcd(ring, factor)
                         ring //= factor
-                    elif local_roles and a == axis and len(shape) > 1:
+                    elif local_roles and (a == axis or a in self.common) and len(shape) > 1:
                         factor = gcd(factor, max(1, shape[a] // quantum))
                     if factor > 1:
                         sl[a] = factor
