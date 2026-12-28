@@ -12,17 +12,8 @@ from .schema import StrictModel
 from .work import MemorySpace
 
 __all__ = [
-    "Graph",
-    "Order",
-    "Map",
-    "ZipWith",
-    "Contramap",
-    "Fold",
-    "Scan",
-    "FlatMap",
-    "Monoid",
-    "Stage",
-]
+    "Graph", "Order", "Map", "ZipWith", "Contramap", "Fold", "Scan", "FlatMap", "Monoid", "Stage",
+]  # fmt: skip
 Order = tuple[Op[Undecided], ...]
 
 
