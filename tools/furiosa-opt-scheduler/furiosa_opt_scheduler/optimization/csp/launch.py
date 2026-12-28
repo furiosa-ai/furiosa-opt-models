@@ -78,13 +78,14 @@ class Launch(NamedTuple):
                     one = last + (self.trips - 1) * period
                     enforce_if(model.add(finish >= one * self.outer), drain)
                     enforce_if(model.add(finish >= last + (trips - 1) * period), drain.negated())
-            for group in joint.locks:
+            for group, release in zip(joint.locks, joint.releases, strict=True):
                 load = sum(
                     (a.endpoints[index] if a.endpoints else a.ps) * pick
                     for a, pick in (alternatives[i] for i in group)
                 )
-                model.add(finish >= before + load * trips)
-                enforce_if(model.add(finish >= (before + load * self.trips) * self.outer), drain)
+                start = before + release * TICK
+                model.add(finish >= start + load * trips)
+                enforce_if(model.add(finish >= (start + load * self.trips) * self.outer), drain)
         cost = model.new_int_var(0, ceiling, "midpoint")
         model.add(2 * cost + 1 >= sum(endpoints))
         return cost

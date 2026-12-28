@@ -92,6 +92,12 @@ class Joint:
             model.add(sum(alternatives[i][0].ticks * alternatives[i][1] for i in group) <= ii)
         starts = {t.name: model.new_int_var(0, (depth + 1) * self.upper, t.name) for t in self.jobs}
         self.starts = starts
+        owners = [t.name for t in tasks for _ in t.alternatives]
+        self.releases: list[cp.IntVar] = []
+        for group in self.locks:
+            first = model.new_int_var(0, (depth + 1) * self.upper, "release")
+            model.add_min_equality(first, [starts[n] for n in {owners[i] for i in group}])
+            self.releases.append(first)
         if starts:
             model.add_min_equality(0, list(starts.values()))
         prior = {u.name: u.deps for u in self.jobs}

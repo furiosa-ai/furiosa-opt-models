@@ -130,6 +130,18 @@ def test_store_contention() -> None:
     assert joint.solve(4000) is None
 
 
+def test_delayed_clique() -> None:
+    tasks = [
+        Task("load", [Alternative(500, 1, {})], {}),
+        Task("a", [Alternative(500, 2, {}, endpoints=(300, 700))], {"load": 0}),
+        Task("b", [Alternative(500, 2, {}, endpoints=(300, 700))], {"load": 0}),
+    ]
+    joint = Joint(tasks, (), launch=Launch(4))
+    result = joint.solve()
+    assert result and result.lower_ps == (4300 + 6100) // 2
+    assert joint.solve(5200) is None
+
+
 def test_alternate_clock() -> None:
     """A rejected issue order leaves the reverse order of the same binding feasible."""
     tasks = [Task(n, [Alternative(500, 1, {})], {}) for n in ("a", "b")]
