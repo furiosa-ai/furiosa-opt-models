@@ -136,6 +136,8 @@ class Search:
                     self.frontier.counts["replayed"] += 1
                     if b.cost < ceiling():
                         best = b
+                        if region.scan:
+                            return best
             if reusable:
                 self.memo[signature] = best if best and best is not initial else ceiling()
         return best

@@ -202,6 +202,10 @@ def test_layer_feedback() -> None:
     (loop,) = region.tiles(graph.extents)
     assert loop.repeat == graph.scan.count
     assert loop.tile[loop.axis] == graph.extents[loop.axis]
+    result = synthesize(graph, {})
+    result.verify(graph)
+    storage = {t.id: t.space for t in result.plan.tensors}
+    assert all(storage[a] == storage[b] for a, b in graph.scan.feedback.items())
 
 
 def test_score_precision() -> None:

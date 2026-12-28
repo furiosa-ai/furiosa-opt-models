@@ -125,6 +125,15 @@ class Projection:
         )
         partition: dict[str, Partition] = {}
         reduced = {a for o in plan.ops for a in o.reduce_axes}
+        roles = {t.id: set[str]() for t in plan.tensors}
+        for op in reversed(plan.ops):
+            for name in op.inputs:
+                roles[name].update(op.reduce_axes)
+                if tensors[name].axes == tensors[op.outputs[0]].axes:
+                    roles[name].update(roles[op.outputs[0]])
+        dpe = chip.cluster.pe.tu.dpe
+        quantum = rows * dpe.fp8_cols // dpe.bf16_cols
+        local_roles = not recurrent and any(o.kind == Kind.CONTRACT for o in plan.ops)
         outer = [a for a in sizes if a in self.common and a != axis]
         stripe = next((a for a in outer if sizes[a] % slices == 0), None)
         fan = slices // rows
@@ -166,8 +175,15 @@ class Projection:
                 ):
                     count //= 2
                 left = count
-                for a in sorted(shape, key=lambda a: (a in reduced, shape[a]), reverse=reverse):
+                local = roles[t.id] if local_roles else reduced
+                ring = chip.cluster.pe.slices
+                for a in sorted(shape, key=lambda a: (a in local, shape[a]), reverse=reverse):
                     factor = gcd(left, shape[a])
+                    if local_roles and a in local:
+                        factor = gcd(ring, factor)
+                        ring //= factor
+                    elif local_roles and a == axis and len(shape) > 1:
+                        factor = gcd(factor, max(1, shape[a] // quantum))
                     if factor > 1:
                         sl[a] = factor
                         left //= factor
@@ -187,6 +203,7 @@ class Projection:
                     broadcast = {a: n for a, n in dst.slice.items() if a not in tensors[name].axes}
                     if (
                         broadcast
+                        and prod(src.slice.values()) == prod(dst.slice.values())
                         and src.cluster == dst.cluster
                         and src.slice.keys() <= dst.slice.keys()
                         and not src.slice.keys() & set(op.reduce_axes)
