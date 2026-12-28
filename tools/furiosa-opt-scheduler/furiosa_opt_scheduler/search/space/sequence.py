@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import reduce
+from itertools import groupby
 from operator import or_
 from typing import NamedTuple
 
@@ -81,6 +82,18 @@ class Frontier:
         )
         labels: dict[str, dict[Binding, int]] = {}
         edges = dependencies(base) if base.trips > 1 else {}
+        if edges:
+            # Packet runs share an engine binding. Prefer the least solo service before replay.
+            groups = [
+                tuple(
+                    min(runs, key=lambda r: sum(c.ps for c in r.commands))
+                    for _, runs in groupby(
+                        group,
+                        lambda r: (r.inputs, r.outputs, r.op.method, r.op.routes, r.op.sequence),
+                    )
+                )
+                for group in groups
+            ]
         owned = {n for row in base.rows for n in row.op.outputs}
         producers: dict[str, str] = {}
         tasks: list[Task] = []
